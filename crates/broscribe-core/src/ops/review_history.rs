@@ -2431,8 +2431,8 @@ impl ReviewEdit {
                 }
             }
         }
-        // One reading of the queue serves every meeting. Several take a while,
-        // so they are checked again just before the first change.
+        // One reading of the queue serves every meeting. Loading them takes a
+        // while, so they are checked again just before the first change.
         const IGNORED_JOBS: &[&str] = &[
             queue::CONFIRM_KIND,
             queue::VECTORS_KIND,
@@ -3040,11 +3040,11 @@ impl ReviewEdit {
             }
         }
 
-        if originals.len() > 1 {
-            let active_jobs = queue.active_jobs()?;
-            for meeting in originals.values() {
-                active_jobs.check_meeting_idle_except(meeting, IGNORED_JOBS)?;
-            }
+        // Held to the end: no job starts between this check and the last write.
+        let _fence = crate::cleanup::claim_fence(tx.root())?;
+        let active_jobs = queue.active_jobs()?;
+        for meeting in originals.values() {
+            active_jobs.check_meeting_idle_except(meeting, IGNORED_JOBS)?;
         }
 
         // A completed confirmation is already represented by its samples.

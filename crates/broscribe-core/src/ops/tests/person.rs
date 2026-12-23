@@ -1519,44 +1519,118 @@ fn an_undo_lists_every_meeting_before_its_first_change() {
     }
 }
 
-#[test]
-fn an_undo_reads_the_queue_twice_and_refuses_a_job_that_starts_in_between() {
-    use crate::queue::{AFTER_ACTIVE_JOBS, ENRICH_KIND, Queue};
-    let (_tmp, lib) = three_meetings();
-    let mut edit = merged(&lib);
-    let queue = Queue::open(lib.root()).unwrap();
+/// A queued enrichment of `meeting` whose record reads as `state`.
+fn enrichment(lib: &Library, meeting: &str, state: &str) -> (crate::queue::JobId, PathBuf) {
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
     let job = lib
-        .write(|tx| queue.enqueue(tx, ENRICH_KIND, MC, serde_json::Value::Null))
+        .write(|tx| {
+            queue.enqueue(
+                tx,
+                crate::queue::ENRICH_KIND,
+                meeting,
+                serde_json::Value::Null,
+            )
+        })
         .unwrap();
     let record = lib
         .root()
         .join(paths::QUEUE_DIR)
         .join(job.as_str())
         .join("job.json");
-    let queued = fs::read(&record).unwrap();
-    let mut done: serde_json::Value = serde_json::from_slice(&queued).unwrap();
-    done["state"] = "done".into();
-    fs::write(&record, serde_json::to_vec(&done).unwrap()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    value["state"] = state.into();
+    value["attempts"] = 1.into();
+    fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    (job, record)
+}
 
-    let before = library_files(&lib);
-    let (path, bytes) = (record.clone(), queued.clone());
-    AFTER_ACTIVE_JOBS.set(Some(Box::new(move || fs::write(&path, &bytes).unwrap())));
-    let error = edit.replay(&lib, false).unwrap_err();
-    AFTER_ACTIVE_JOBS.set(None);
-    assert_eq!(error.code(), "library_busy", "{error}");
-    fs::write(&record, serde_json::to_vec(&done).unwrap()).unwrap();
-    let after = changed_files(&lib, &before);
-    assert!(
-        after.iter().all(|file| file.ends_with("job.json")),
-        "nothing changed: {after:?}"
-    );
+#[test]
+fn an_undo_reads_the_queue_twice_and_refuses_a_job_that_starts_in_between() {
+    use crate::queue::AFTER_ACTIVE_JOBS;
+    for meetings in [
+        vec![ana_named(MA, 1)],
+        vec![ana_named(MA, 1), ana_named(MB, 2), ana_named(MC, 3)],
+    ] {
+        let last = meetings.last().unwrap().id.clone();
+        let (_tmp, lib) = setup(
+            vec![
+                (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+                (Person::new(pid(BIA), "Bia Example"), vec![]),
+            ],
+            meetings,
+        );
+        let mut edit = merged(&lib);
+        let (_, record) = enrichment(&lib, last.as_str(), "queued");
+        let queued = fs::read(&record).unwrap();
+        fs::remove_dir_all(record.parent().unwrap()).unwrap();
+        enrichment(&lib, last.as_str(), "done");
+        let done = fs::read(&record).unwrap();
 
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-    let count = reads.clone();
-    AFTER_ACTIVE_JOBS.set(Some(Box::new(move || count.set(count.get() + 1))));
-    edit.replay(&lib, false).unwrap();
-    AFTER_ACTIVE_JOBS.set(None);
-    assert_eq!(reads.get(), 2, "not once per meeting");
+        let before = library_files(&lib);
+        let path = record.clone();
+        AFTER_ACTIVE_JOBS.set(Some(Box::new(move || fs::write(&path, &queued).unwrap())));
+        let error = edit.replay(&lib, false).unwrap_err();
+        AFTER_ACTIVE_JOBS.set(None);
+        assert_eq!(error.code(), "library_busy", "{error}");
+        fs::write(&record, done).unwrap();
+        assert_eq!(changed_files(&lib, &before), [""; 0], "nothing changed");
+
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        AFTER_ACTIVE_JOBS.set(Some(Box::new(move || count.set(count.get() + 1))));
+        edit.replay(&lib, false).unwrap();
+        AFTER_ACTIVE_JOBS.set(None);
+        assert_eq!(reads.get(), 2, "not once per meeting");
+    }
+}
+
+struct OwnProcess;
+impl crate::process::ProcessProbe for OwnProcess {
+    fn is_alive(&self, pid: u32) -> bool {
+        pid == self.current_pid()
+    }
+    fn current_pid(&self) -> u32 {
+        4242
+    }
+}
+
+#[test]
+fn a_job_claimed_at_the_last_check_waits_for_the_whole_undo_or_redo() {
+    let (_tmp, lib) = three_meetings();
+    let mut edit = merged(&lib);
+    for (redo, shown) in [(false, ANA), (true, BIA)] {
+        // A failed job is not active, and a worker may claim it for a retry
+        // without the library lock.
+        let (job, record) = enrichment(&lib, MC, "failed");
+        let (sender, claimed) = std::sync::mpsc::channel();
+        let mut reads = 0;
+        let writer = lib.clone();
+        crate::queue::AFTER_ACTIVE_JOBS.set(Some(Box::new(move || {
+            reads += 1;
+            if reads != 2 {
+                return;
+            }
+            let (lib, job, sender) = (writer.clone(), job.clone(), sender.clone());
+            let (started, held) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let fence =
+                    crate::lock::CleanupFence::acquire(lib.root(), std::time::Duration::ZERO);
+                started.send(fence.is_err()).unwrap();
+                let queue = crate::queue::Queue::open(lib.root()).unwrap();
+                let lease = queue.claim(&lib, &job, &OwnProcess).unwrap();
+                let named = lib.load_meeting(&mid(MC)).unwrap().speakers[0]
+                    .person_id
+                    .clone();
+                sender.send((lease.is_some(), named)).unwrap();
+            });
+            assert!(held.recv().unwrap(), "no claim passes the last check");
+        })));
+        edit.replay(&lib, redo).unwrap();
+        crate::queue::AFTER_ACTIVE_JOBS.set(None);
+        let claimed = claimed.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(claimed.unwrap(), (true, Some(pid(shown))), "redo {redo}");
+        fs::remove_dir_all(record.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]

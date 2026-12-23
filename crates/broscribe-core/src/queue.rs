@@ -621,20 +621,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-struct AfterActiveJobs;
-
-#[cfg(test)]
-impl Drop for AfterActiveJobs {
-    fn drop(&mut self) {
-        AFTER_ACTIVE_JOBS.with_borrow_mut(|hook| {
-            if let Some(hook) = hook {
-                hook();
-            }
-        });
-    }
-}
-
 impl ActiveJobSnapshot {
     /// Returns `Error::LibraryBusy` when any active job in this snapshot
     /// (excluding `ignored` kinds) refers to `meeting`.
@@ -1458,8 +1444,6 @@ impl Queue {
     }
 
     fn active_jobs_locked(&self) -> Result<ActiveJobSnapshot> {
-        #[cfg(test)]
-        let _after = AfterActiveJobs;
         let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
         let at = now();
         let jobs = self
@@ -1467,6 +1451,8 @@ impl Queue {
             .into_iter()
             .filter(|job| job.kind != TRANSLATE_KIND && job.is_active(at, stale_after))
             .collect();
+        #[cfg(test)]
+        AFTER_ACTIVE_JOBS.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
         Ok(ActiveJobSnapshot { jobs })
     }
 
