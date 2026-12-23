@@ -313,8 +313,9 @@ pub struct PanelModel {
     /// A `record.live` snapshot is due (reconnect, lag, new session, stale
     /// decision).
     snapshot_wanted: bool,
-    /// Turns updated since the snapshot in flight was requested.
-    snapshot_pending: Option<BTreeSet<String>>,
+    /// Turns changed since the snapshot in flight was requested, and whether
+    /// each one is new since then.
+    snapshot_pending: Option<BTreeMap<String, bool>>,
     /// Whether an identity event arrived during that request.
     snapshot_identity_event: bool,
     /// Bumped by every change except meters: the panel redoes its
@@ -878,11 +879,11 @@ impl PanelModel {
         if self.active_session() != Some(turn.session_id.as_str()) {
             return false;
         }
-        if let Some(pending) = &mut self.snapshot_pending {
-            pending.insert(turn.turn_id.clone());
-        }
         if self.turn(&turn.turn_id).is_some() {
             return self.replace_turn(turn);
+        }
+        if let Some(pending) = &mut self.snapshot_pending {
+            pending.insert(turn.turn_id.clone(), true);
         }
         self.arrivals.push_back(turn.turn_id.clone());
         let at = self
@@ -911,6 +912,11 @@ impl PanelModel {
         };
         if held.revision > turn.revision || *held == turn {
             return false;
+        }
+        // An event or the answer to a naming: either is newer than the
+        // snapshot in flight.
+        if let Some(pending) = &mut self.snapshot_pending {
+            pending.entry(turn.turn_id.clone()).or_insert(false);
         }
         *held = turn;
         self.rows_revision += 1;
@@ -953,7 +959,7 @@ impl PanelModel {
         }
         let session = self.active_session()?.to_owned();
         self.snapshot_wanted = false;
-        self.snapshot_pending = Some(BTreeSet::new());
+        self.snapshot_pending = Some(BTreeMap::new());
         self.snapshot_identity_event = false;
         Some(session)
     }
@@ -961,8 +967,9 @@ impl PanelModel {
     /// Applies the answer to the snapshot request made for `session`
     /// (`None`: it failed). An answer for a session that is no longer active
     /// changes nothing. The snapshot replaces every row, except turns that
-    /// changed after it was requested and are newer than its copy; the
-    /// agent's bound applies to the result.
+    /// changed after it was requested and have a higher revision than its
+    /// copy, such as one the user just named; the agent's bound applies to
+    /// the result.
     pub fn apply_snapshot(&mut self, session: &str, snapshot: Option<LiveSnapshot>) -> bool {
         if self.active_session() != Some(session) {
             return false;
@@ -980,17 +987,21 @@ impl PanelModel {
         let mut arrivals: VecDeque<String> = turns.iter().map(|t| t.turn_id.clone()).collect();
         let held = std::mem::take(&mut self.turns);
         let held_order = std::mem::take(&mut self.arrivals);
-        for id in held_order.into_iter().filter(|id| pending.contains(id)) {
+        for id in held_order {
+            let Some(&new) = pending.get(&id) else {
+                continue;
+            };
             let Some(held) = held.iter().find(|t| t.turn_id == id) else {
                 continue;
             };
             match turns.iter_mut().find(|t| t.turn_id == id) {
                 Some(t) if t.revision < held.revision => *t = held.clone(),
-                Some(_) => {}
-                None => {
+                None if new => {
                     turns.push(held.clone());
                     arrivals.push_back(id);
                 }
+                // The snapshot has it as new, or the agent dropped it.
+                _ => {}
             }
         }
         turns.sort_by(|a, b| {
@@ -10073,6 +10084,56 @@ mod tests {
             now,
         );
         assert_eq!(model.capture_warnings().count(), 0);
+    }
+
+    /// The answer to a naming can overtake a snapshot asked for before it.
+    #[test]
+    fn a_late_snapshot_keeps_a_name_just_given() {
+        let turn = |id: &str, revision: u64| -> LiveTurn {
+            serde_json::from_value(live_turn(id, revision, "preview", json!({}))).unwrap()
+        };
+        let mut model = PanelModel::default();
+        model.apply(&recording("s1"), Instant::now());
+        model.upsert_turn(turn("mic-0", 1));
+        model.upsert_turn(turn("mic-16000", 1));
+        // Each time, the first row was named while the snapshot was on its way.
+        let mut answer = |named: u64, snapshot: Vec<LiveTurn>| {
+            model.want_snapshot();
+            model.take_snapshot_request().unwrap();
+            assert!(model.replace_turn(turn("mic-0", named)));
+            model.apply_snapshot(
+                "s1",
+                Some(LiveSnapshot {
+                    session_id: "s1".into(),
+                    track_pauses: vec![],
+                    identity: LiveIdentityState {
+                        status: LiveIdentityStatus::Ready,
+                        epoch: 1,
+                    },
+                    evidence: String::new(),
+                    turns: snapshot,
+                }),
+            );
+            let rows = model.turns.iter();
+            rows.map(|t| (t.turn_id.clone(), t.revision))
+                .collect::<Vec<_>>()
+        };
+        let row = |id: &str, revision: u64| (id.to_owned(), revision);
+        assert_eq!(
+            answer(2, vec![turn("mic-0", 1), turn("mic-16000", 1)]),
+            [row("mic-0", 2), row("mic-16000", 1)],
+            "the name is newer than the snapshot"
+        );
+        assert_eq!(
+            answer(3, vec![turn("mic-0", 4), turn("mic-16000", 1)]),
+            [row("mic-0", 4), row("mic-16000", 1)],
+            "the snapshot is newer than the name"
+        );
+        assert_eq!(
+            answer(5, vec![turn("mic-16000", 1)]),
+            [row("mic-16000", 1)],
+            "the agent dropped the row"
+        );
     }
 
     #[gpui::test]
