@@ -26,9 +26,7 @@ use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
 use super::search::{bad_row, fts_terms, open_word, parse_enum, timestamp, typed_fts_query};
-use super::{
-    Index, action_status_str, db, enum_str, fold, fts_query, projection_json, status_source_str,
-};
+use super::{Index, action_status_str, db, enum_str, fold, projection_json, status_source_str};
 use crate::render::{self, PeopleLookup};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
 use crate::{MeetingId, PersonId, Result, SpeakerId};
@@ -1081,7 +1079,10 @@ impl Index {
                 );
                 fp.text(
                     "manual_text",
-                    q.text.as_deref().and_then(fts_query).as_deref(),
+                    q.text
+                        .as_deref()
+                        .and_then(|text| typed_fts_query(text, q.prefix))
+                        .as_deref(),
                 );
                 fp.text("owner", q.owner.as_ref().map(PersonId::as_str));
                 let status = q.status.as_ref().map(enum_str).transpose()?;

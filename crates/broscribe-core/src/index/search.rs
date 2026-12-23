@@ -377,7 +377,7 @@ pub(super) fn open_word(text: &str) -> bool {
         .chars()
         .rev()
         .take_while(|c| c.is_alphanumeric() || is_combining_mark(*c))
-        .filter(|c| c.is_alphanumeric());
+        .filter(|c| !is_combining_mark(*c));
     letters.count() >= 3 && text.matches('"').count().is_multiple_of(2)
 }
 
@@ -2045,8 +2045,8 @@ impl Index {
         Ok(scored)
     }
 
-    /// The hit a fused window is shown as: its best keyword segment, else
-    /// its longest segment; scored by cosine (semantic) or fused RRF score.
+    /// The hits fused windows are shown as, in order: the best keyword segment,
+    /// else the longest; scored by cosine (semantic) or fused RRF score.
     fn fused_hits(
         &self,
         q: &SearchQuery,

@@ -708,6 +708,9 @@ fn a_word_being_typed_also_matches_the_words_it_starts() {
     assert_eq!(found(&typed("caf\u{e9}")), [1]);
     assert_eq!(found(&typed("cafe\u{301}")), [1]);
     assert_eq!(found(&typed("ca\u{301}")), [] as [u32; 0]);
+    // Nor do the marks that are letters of their own to Unicode.
+    assert!(!search::open_word("\u{915}\u{93f}\u{924}"));
+    assert!(search::open_word("\u{915}\u{93f}\u{924}\u{93e}\u{92c}"));
     // Too short, finished, quoted, or not the last word: the whole word only.
     for whole in [
         "bu",
