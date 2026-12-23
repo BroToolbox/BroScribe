@@ -112,8 +112,8 @@ use super::settings::parse_models_list;
 use super::settings::{
     ChoiceGroup, ModelRow, PullCancel, PullState, RetentionGuard, RetentionTrigger, args, choice,
     error_line, hotword_note, mark_setup_completed, mark_step, muted, reload_config,
-    request_retention_change, required_profile_models, row, spawn_pull, storage_section,
-    update_config,
+    request_retention_change, required_profile_models, retention_days_text, row, spawn_pull,
+    storage_section, update_config,
 };
 use crate::daemon::DaemonEvent;
 use crate::i18n::{self, Key, Locale};
@@ -2756,14 +2756,10 @@ impl SetupAssistant {
                 .rows(6)
                 .placeholder(i18n::t(Key::SetupWordsHint, cx))
         });
-        let days = match config.retention {
-            Retention::DeleteAfterDays { days } => days,
-            _ => 30,
-        };
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupDaysHint, cx))
-                .default_value(days.to_string())
+                .default_value(retention_days_text(&config))
         });
         let downloads = state.read(cx).model_downloads().clone();
         let model_catalog = state.read(cx).model_catalog().clone();
@@ -2804,10 +2800,12 @@ impl SetupAssistant {
                     this.save_retention_days(window, cx);
                 }
             }),
-            cx.observe(&state, |this, _, cx| {
+            cx.observe_in(&state, window, |this, _, window, cx| {
                 this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
+                let saved = retention_days_text(this.state.read(cx).config());
+                this.retention.follow_days(saved, window, cx);
                 cx.notify();
             }),
             // Quitting: invalidate an enrollment token under the lock, then
@@ -5583,22 +5581,33 @@ impl SetupAssistant {
 
     // ---- 7 Words and people ----
 
-    fn save_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.retention.checking_or_confirming() {
-            return;
+    fn clear_days_error(&mut self) {
+        if matches!(
+            self.legacy_outcome,
+            Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+        ) {
+            self.legacy_outcome = None;
         }
-        let text = self.retention_days.read(cx).value().to_string();
+    }
+
+    fn save_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_days_error();
+        cx.notify();
+        let Some(text) = self.retention.days_to_save(cx) else {
+            return;
+        };
         match super::settings::parse_retention_days(&text) {
             Some(days) => {
-                let retention = Retention::DeleteAfterDays { days };
-                if self.state.read(cx).config().retention != retention {
-                    self.request_retention(retention, RetentionTrigger::DaysSave, window, cx);
-                }
+                self.request_retention(
+                    Retention::DeleteAfterDays { days },
+                    RetentionTrigger::DaysSave,
+                    window,
+                    cx,
+                );
             }
             None => {
                 self.legacy_outcome =
                     Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid));
-                cx.notify();
             }
         }
     }
@@ -6011,7 +6020,13 @@ impl SetupAssistant {
             |this| &mut this.retention,
             retention,
             trigger,
-            |_, cx| cx.notify(),
+            |this, cx| {
+                // A number typed since keeps its own error.
+                if this.retention.days_to_save(cx).is_none() {
+                    this.clear_days_error();
+                }
+                cx.notify();
+            },
             window,
             cx,
         );
@@ -11688,6 +11703,171 @@ mod tests {
     #[gpui::test]
     fn r52_setup_confirms_when_only_staged_audio_is_due(cx: &mut TestAppContext) {
         setup_confirms_staged_copies(cx, 0);
+    }
+
+    /// Tabbing through the days field is not a choice to delete recordings:
+    /// it shows 30 while they are kept forever. Only the number the user
+    /// typed last, or the option they clicked last, is saved.
+    #[gpui::test]
+    fn only_an_edited_days_field_turns_on_deletion(cx: &mut TestAppContext) {
+        use crate::views::settings::hold_next_retention_write;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        paths.library_from_env = None;
+        // The library the settings name, so its policy may change here.
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        // Recordings a policy would delete now (none: no dialog), or -1 for
+        // a check that fails.
+        let due = std::sync::Arc::new(AtomicI64::new(0));
+        let found = due.clone();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths,
+                    Config::default(),
+                    library,
+                    move |req, _| {
+                        let recordings = found.load(Ordering::SeqCst);
+                        if recordings < 0 {
+                            return Err(CliError::new("spawn", "synthetic failure"));
+                        }
+                        let words = req.words();
+                        Ok(serde_json::json!({
+                            "dry_run": true, "policy": words.last().map(AsRef::as_ref),
+                            "recordings": recordings, "bytes": 0, "kept_for_live_jobs": 0,
+                            "kept_for_live_jobs_bytes": 0, "enrollment_files_removed": 0,
+                            "unreadable": 0, "unreadable_people": 0,
+                        }))
+                    },
+                ),
+                cx,
+            )
+        });
+        cx.update(crate::ui::theme::init);
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SetupAssistant>>>> =
+            Default::default();
+        let (out, for_window) = (slot.clone(), state.clone());
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(for_window, fake_deps(), window, cx));
+            *out.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        visual.simulate_resize(gpui::size(px(710.), px(900.)));
+        let view = slot.borrow().clone().unwrap();
+        view.update(visual, |this, cx| this.go_to(Step::Storage, cx));
+        visual.run_until_parked();
+        let days = view.read_with(visual, |this, _| this.retention_days.clone());
+        let leave = |visual: &mut gpui::VisualTestContext, text: Option<&'static str>| {
+            visual.update(|window, cx| {
+                days.update(cx, |input, cx| {
+                    if let Some(text) = text {
+                        input.set_value(text, window, cx);
+                    }
+                    cx.emit(InputEvent::Blur);
+                });
+            });
+        };
+        let saved = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            let shown = days.read_with(visual, |days, _| days.value().to_string());
+            (
+                state.read_with(visual, |state, _| state.config().retention),
+                shown,
+            )
+        };
+        let after = |days| Retention::DeleteAfterDays { days };
+        let kept = (Retention::KeepForever, "30".to_owned());
+
+        leave(visual, None);
+        assert_eq!(saved(visual), kept);
+        // Clicked while the typed number is still being saved, the selected
+        // option wins over it.
+        let release = hold_next_retention_write();
+        leave(visual, Some("60"));
+        visual.run_until_parked();
+        click_setup_control(visual, "Forever");
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), kept);
+        // The option beside the field takes the typed number.
+        let release = hold_next_retention_write();
+        leave(visual, Some("045"));
+        visual.run_until_parked();
+        click_setup_control(visual, "Delete after 30 days");
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), (after(45), "45".to_owned()));
+        // A correction typed while the first number is being saved stays,
+        // also when it goes back to the number saved before.
+        for (typed, again) in [("90", 90), ("90", 90), ("45", 45)] {
+            let release = hold_next_retention_write();
+            leave(visual, Some("7"));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                days.update(cx, |input, cx| input.set_value(typed, window, cx));
+            });
+            release.send(()).unwrap();
+            assert_eq!(saved(visual), (after(7), typed.to_owned()));
+            leave(visual, None);
+            assert_eq!(saved(visual), (after(again), typed.to_owned()));
+        }
+        // Leaving the field with it before the save ends saves it too.
+        let release = hold_next_retention_write();
+        leave(visual, Some("7"));
+        visual.run_until_parked();
+        leave(visual, Some("45"));
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), (after(45), "45".to_owned()));
+        // A number out of range is not replaced with another one, and its
+        // error goes once the field holds the saved number again.
+        let refused = |visual: &mut gpui::VisualTestContext| {
+            view.read_with(visual, |this, _| {
+                matches!(this.legacy_outcome, Some(Outcome::Invalid(_)))
+            })
+        };
+        leave(visual, Some("3651"));
+        click_setup_control(visual, "Delete after 45 days");
+        assert_eq!(saved(visual), (after(45), "3651".to_owned()));
+        assert!(refused(visual));
+        leave(visual, Some("45"));
+        assert!(!refused(visual));
+        // The untouched field follows a policy saved in another window, also
+        // while another choice is checked and that check then fails.
+        let save_elsewhere = |visual: &mut gpui::VisualTestContext, retention| {
+            state.update(visual, |state, cx| {
+                let mut config = state.config().clone();
+                config.retention = retention;
+                state.set_config(config, cx);
+            });
+        };
+        due.store(-1, Ordering::SeqCst);
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let choice = Retention::DeleteImmediately {
+                    wait_until_named: false,
+                };
+                this.request_retention(choice, RetentionTrigger::Immediate, window, cx);
+            });
+        });
+        save_elsewhere(visual, Retention::KeepForever);
+        assert_eq!(saved(visual), kept);
+        due.store(0, Ordering::SeqCst);
+        leave(visual, None);
+        assert_eq!(saved(visual), kept);
+        // The confirmation takes the focus from a number being typed: it is
+        // not saved, and Cancel leaves it in the field.
+        due.store(1, Ordering::SeqCst);
+        leave(visual, Some("7"));
+        visual.update(|window, cx| {
+            days.update(cx, |input, cx| input.set_value("36", window, cx));
+        });
+        visual.run_until_parked();
+        due.store(0, Ordering::SeqCst);
+        leave(visual, None);
+        let typed = (Retention::KeepForever, "36".to_owned());
+        assert_eq!(saved(visual), typed);
+        click_setup_control(visual, "Cancel");
+        assert_eq!(saved(visual), typed);
     }
 
     fn setup_confirms_staged_copies(cx: &mut TestAppContext, kept: usize) {

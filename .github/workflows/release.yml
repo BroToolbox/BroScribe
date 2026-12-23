@@ -504,7 +504,8 @@ jobs:
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
       - name: Shipping-script unit tests (offline fixtures)
-        run: python3 -m unittest discover -s scripts/tests
+        # One process per test file, the largest files first.
+        run: cd scripts/tests && ls -S test_*.py | xargs -n 1 -P 4 python3 -m unittest
 
       - name: Lock-file publish age, yanked versions, checksums and sources
         run: python3 scripts/check-publish-age.py Cargo.lock
@@ -1106,12 +1107,7 @@ jobs:
             fi
           fi
           scripts/build-target.sh "$RELEASE_TARGET" clippy --locked --workspace --all-targets -- -D warnings
-          shipped="$(cargo tree --locked --offline --target "$RELEASE_TARGET" --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$shipped"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+          scripts/check-shipping-features.sh "$RELEASE_TARGET"
           scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --no-fail-fast
           if [[ "$RUNNER_OS" == macOS ]]; then
             scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
