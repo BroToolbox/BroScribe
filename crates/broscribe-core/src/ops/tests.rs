@@ -3598,72 +3598,233 @@ fn queued_jobs(lib: &Library) -> usize {
     }
 }
 
-/// A line correction leaves the speaker's earlier sample in place. An edit
-/// that then withdraws it gives it back on Undo, unless the line was given to
-/// someone else again or the voice was forgotten in between.
-#[test]
-fn undo_returns_a_contradicted_sample_while_nothing_else_changed() {
-    for (rename, between) in [
-        (true, "nothing"),
-        (true, "line"),
-        (true, "forget"),
-        (false, "nothing"),
-        (false, "line"),
-        (false, "forget"),
-    ] {
-        let case = format!("rename: {rename}, in between: {between}");
-        let mut speaker = Speaker::new(sid(1), "t0");
-        speaker.centroid = Some(Centroid::new(MODEL, &basis(0), 2));
-        let (_tmp, lib) = setup(Vec::new(), vec![meeting(MA, 1, vec![speaker])]);
-        let name = |person: &str| {
-            with_index(&lib, |tx, index| {
-                record_review_edit(tx, index, MODEL, |tx, index| {
-                    name_speaker(tx, index, &mid(MA), sid(1), person, Vec::new(), MODEL)
-                })
-            })
-            .unwrap()
-        };
-        let blair = name("Blair Example").0.person_id;
-        attribute(&lib, &[0], Some("Alex Example")).unwrap();
-        let prints = || lib.load_voiceprints(&blair).unwrap().embeddings;
-        let before = prints();
-        assert_eq!(before.len(), 1, "{case}");
-        let edit = if rename {
-            name("Casey Example").1
-        } else {
-            lib.write(|tx| {
-                let mut index = Index::open(tx.root())?;
-                record_review_edit(tx, &mut index, MODEL, |tx, _| {
-                    remove_voice_sample(tx, &blair, &before[0].id)
-                })
-            })
-            .unwrap()
-            .1
-        };
-        let mut edit = edit.unwrap();
+/// Undoes `edit`. `returned` gives the samples of `person` it must bring back;
+/// without it, Undo must refuse and leave the meeting and the profile alone.
+fn check_sample_undo(
+    lib: &Library,
+    person: &PersonId,
+    mut edit: ReviewEdit,
+    returned: Option<&[Voiceprint]>,
+    case: &str,
+) {
+    let files = [
+        lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_JSON),
+        lib.person_dir(person).join(paths::VOICEPRINTS_JSON),
+    ];
+    let read = || files.each_ref().map(|file| fs::read(file).ok());
+    let prints = || lib.load_voiceprints(person).unwrap().embeddings;
+    assert!(prints().is_empty(), "{case}");
+    let before = read();
+    let undone = edit.replay(lib, false);
+    if let Some(returned) = returned {
+        undone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(prints(), returned, "{case}");
+        edit.replay(lib, true).unwrap();
         assert!(prints().is_empty(), "{case}");
-        match between {
-            "line" => {
-                attribute(&lib, &[0], Some("Devon Example")).unwrap();
+    } else {
+        let code = undone.map_err(|e| e.code());
+        assert_eq!(code, Err("identity_edit_changed"), "{case}");
+        assert!(read() == before, "{case}: files changed");
+    }
+}
+
+fn recorded_removal(lib: &Library, person: &PersonId, sample: &str) -> ReviewEdit {
+    let removed = with_index(lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, _| {
+            remove_voice_sample(tx, person, sample)
+        })
+    });
+    removed.unwrap().1.unwrap()
+}
+
+/// A line correction leaves the speaker's earlier sample in place. An edit
+/// that then withdraws it gives it back on Undo, but only under exactly the
+/// same decisions about who speaks. The text and the notes do not matter.
+#[test]
+fn undo_returns_a_contradicted_sample_only_under_the_same_decisions() {
+    for between in [
+        "nothing",
+        "text",
+        "note",
+        "bookmark",
+        "line given to someone else",
+        "line cleared",
+        "line's person forgotten",
+        "line's voice forgotten",
+        "voice forgotten",
+        "audio moved to another voice",
+    ] {
+        for rename in [true, false] {
+            let case = format!("{between}, rename: {rename}");
+            let mut speaker = Speaker::new(sid(1), "t0");
+            let mut voice = Centroid::new(MODEL, &basis(0), 2);
+            if between == "audio moved to another voice" {
+                // Taken from more than the lines, so no line explains all of it.
+                voice.ranges = vec![[0.0, 4.5]];
             }
-            "forget" => {
-                with_index(&lib, |tx, index| forget_voice(tx, index, blair.as_str())).unwrap();
+            speaker.centroid = Some(voice);
+            let mut m = meeting(MA, 1, vec![speaker, Speaker::new(sid(2), "t0")]);
+            m.segments.push(seg(2, 1, 2.0, "Two words"));
+            let (_tmp, lib) = setup(Vec::new(), vec![m]);
+            let name = |person: &str| {
+                with_index(&lib, |tx, index| {
+                    record_review_edit(tx, index, MODEL, |tx, index| {
+                        name_speaker(tx, index, &mid(MA), sid(1), person, Vec::new(), MODEL)
+                    })
+                })
+                .unwrap()
+            };
+            let blair = name("Blair Example").0.person_id;
+            let alex = attribute(&lib, &[0], Some("Alex Example")).unwrap();
+            let alex = alex.utterance_people[0].person_id.clone();
+            let before = lib.load_voiceprints(&blair).unwrap().embeddings;
+            assert_eq!(before.len(), 1, "{case}");
+            let edit = if rename {
+                name("Casey Example").1.unwrap()
+            } else {
+                recorded_removal(&lib, &blair, &before[0].id)
+            };
+            with_index(&lib, |tx, index| {
+                let meeting = tx.load_meeting(&mid(MA))?;
+                let line = segment_fingerprint(&meeting.segments[0]);
+                match between {
+                    "text" => {
+                        let edit = SegmentTextEdit {
+                            fingerprint: line,
+                            text: "Other words".into(),
+                        };
+                        edit_transcript_text(tx, index, &mid(MA), &[edit], None, None)?;
+                    }
+                    "note" => {
+                        set_meeting_notes(tx, index, &mid(MA), Some("A note"), None)?;
+                    }
+                    "bookmark" => {
+                        let bookmark = schema::Bookmark {
+                            at_s: 1.0,
+                            label: None,
+                        };
+                        tx.update_meeting(&mid(MA), |m| {
+                            m.bookmarks.push(bookmark);
+                            Ok(())
+                        })?;
+                    }
+                    "line given to someone else" => {
+                        let devon = Some("Devon Example");
+                        set_utterance_people(tx, index, &mid(MA), &[line], devon, MODEL)?;
+                    }
+                    "line cleared" => {
+                        set_utterance_people(tx, index, &mid(MA), &[line], None, MODEL)?;
+                    }
+                    "line's person forgotten" => {
+                        forget_person(tx, index, alex.as_str())?;
+                    }
+                    "line's voice forgotten" => {
+                        forget_voice(tx, index, alex.as_str())?;
+                    }
+                    "voice forgotten" => {
+                        forget_voice(tx, index, blair.as_str())?;
+                    }
+                    "audio moved to another voice" => {
+                        let target = SplitSpeakerTarget::Speaker { speaker_id: sid(2) };
+                        let own = meeting.segments.iter().find(|s| s.start == 2.0).unwrap();
+                        let mut spec = plan_line_split(&meeting, &[own.id], 1, target)?;
+                        spec.split_segment.as_mut().unwrap().split_at_s = Some(3.0);
+                        split_transcript_line(tx, index, &mid(MA), &spec, MODEL)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let allowed = ["nothing", "text", "note", "bookmark"].contains(&between);
+            check_sample_undo(&lib, &blair, edit, allowed.then_some(&before[..]), &case);
+        }
+    }
+}
+
+/// The same for a caption sample whose speaker is unnamed or merged into
+/// another one, and for a sample that no single speaker explains.
+#[test]
+fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
+    for (start, between) in [
+        ("unnamed", "nothing"),
+        ("unnamed", "rejected"),
+        ("unnamed", "dismissed"),
+        ("merged into someone else", "nothing"),
+        ("merged into someone else", "group renamed"),
+        ("line of a merged voice", "nothing"),
+        ("line of a merged voice", "line given to someone else"),
+        ("no single speaker", "nothing"),
+    ] {
+        let case = format!("{start}: {between}");
+        let [blair, bo] = [(ANA, "Blair Example"), (BIA, "Bo Example")]
+            .map(|(id, name)| Person::new(pid(id), name));
+        let mut m = meeting(
+            MA,
+            1,
+            vec![Speaker::new(sid(1), "t0"), Speaker::new(sid(2), "t0")],
+        );
+        let mut sample = confirmed_print(&blair.id, &basis(0), 5.0);
+        sample.source.kind = VoiceprintKind::Captions;
+        sample.source.meeting_id = Some(m.id.clone());
+        sample.source.speaker_id = Some(sid(2));
+        let mut given = Some("Alex Example");
+        match start {
+            "merged into someone else" | "line of a merged voice" => {
+                let merged = start == "line of a merged voice";
+                m.speakers[0].assignment = Assignment::Confirmed;
+                m.speakers[0].person_id = Some(if merged { &blair.id } else { &bo.id }.clone());
+                let group = SpeakerGroup::new(sid(1), [sid(2)], GroupOrigin::User);
+                m.speaker_groups.push(group);
+                if merged {
+                    sample.source.speaker_id = Some(sid(1));
+                    sample.source.start = 0.0;
+                    sample.source.ranges = vec![[0.0, 2.0], [5.0, 7.0]];
+                } else {
+                    given = None;
+                }
+            }
+            "no single speaker" => {
+                sample.source.kind = VoiceprintKind::Confirmation;
+                sample.source.speaker_id = None;
+                sample.source.start = 0.0;
             }
             _ => {}
         }
-        let undone = edit.replay(&lib, false);
-        if between == "nothing" {
-            undone.unwrap();
-            assert_eq!(prints(), before, "{case}");
-            edit.replay(&lib, true).unwrap();
-        } else {
-            assert_eq!(
-                undone.unwrap_err().code(),
-                "identity_edit_changed",
-                "{case}"
-            );
+        let person = blair.id.clone();
+        let (_tmp, lib) = setup(vec![(blair, Vec::new()), (bo, Vec::new())], vec![m]);
+        lib.write(|tx| tx.upsert_voiceprints(&person, vec![sample.clone()]))
+            .unwrap();
+        if given.is_some() {
+            attribute(&lib, &[1], given).unwrap();
         }
-        assert!(prints().is_empty(), "{case}");
+        let before = lib.load_voiceprints(&person).unwrap().embeddings;
+        assert_eq!(before.len(), 1, "{case}");
+        let edit = recorded_removal(&lib, &person, &sample.id);
+        with_index(&lib, |tx, index| {
+            let id = &mid(MA);
+            match between {
+                "rejected" => {
+                    let who = Some(person.as_str());
+                    reject_suggestion(tx, index, id, sid(2), who, MODEL, None)?;
+                }
+                "dismissed" => {
+                    let fence = SpeakerFence::of(&tx.load_meeting(id)?);
+                    dismiss_review(tx, index, id, sid(2), &fence)?;
+                }
+                "group renamed" => {
+                    name_speaker(tx, index, id, sid(1), "Casey Example", Vec::new(), MODEL)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        if between == "line given to someone else" {
+            attribute(&lib, &[1], Some("Devon Example")).unwrap();
+        }
+        let allowed = between == "nothing" && start != "no single speaker";
+        check_sample_undo(&lib, &person, edit, allowed.then_some(&before[..]), &case);
     }
 }
 

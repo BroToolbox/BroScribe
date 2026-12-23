@@ -282,42 +282,6 @@ impl ReaderOwner {
     }
 }
 
-/// What decides whether a sample still fits its meeting: for each speaker it
-/// can come from, their name, whether they still own the audio, and the lines
-/// in it that were given to someone.
-type SampleStanding = Vec<(
-    SpeakerId,
-    Assignment,
-    Option<PersonId>,
-    bool,
-    Vec<super::identity_conflict::NamedLine>,
-)>;
-
-fn sample_standing(
-    meeting: &Meeting,
-    evidence: &UserSpeakerEvidence,
-    print: &Voiceprint,
-) -> SampleStanding {
-    meeting
-        .speakers
-        .iter()
-        .filter(|sp| sample_of_speaker(print, meeting, sp.id, None))
-        .map(|sp| {
-            let lines = evidence.raw_lines(sp.id).iter().filter(|line| {
-                let mut ranges = print.source.audio_ranges();
-                ranges.any(|[a, b]| line.start < f64::from(b) && line.end > f64::from(a))
-            });
-            (
-                sp.id,
-                sp.assignment,
-                sp.person_id.clone(),
-                sample_matches_speech(meeting, sp, print),
-                lines.cloned().collect(),
-            )
-        })
-        .collect()
-}
-
 fn speaker_sample_supported(
     meeting: &Meeting,
     print: &Voiceprint,
@@ -348,6 +312,68 @@ fn speaker_sample_supported(
         }
         sample_matches_speech(meeting, sp, print)
     })
+}
+
+/// Everything decided about who speaks in `meeting`: names, rejections,
+/// groups, line corrections and whose voice each segment is. Never the text.
+/// Suggestions are left out, since a background recheck renews them.
+fn identity_decisions(meeting: &Meeting) -> Result<String> {
+    let speakers: Vec<_> = meeting
+        .speakers
+        .iter()
+        .map(|s| {
+            (
+                s.id,
+                s.assignment == Assignment::Confirmed,
+                s.named_person(),
+                &s.rejected_person_ids,
+                &s.live_promotion,
+                s.review_dismissed_at,
+            )
+        })
+        .collect();
+    let segments = meeting.segments.iter();
+    let turns: Vec<_> = segments.map(|s| (s.speaker, s.start, s.end)).collect();
+    // `attribution_revision` would also change with the text of a line.
+    let lines = meeting.utterance_people.iter();
+    let lines: Vec<_> = lines
+        .map(|l| (&l.track, l.start, l.end, &l.person_id))
+        .collect();
+    let groups = meeting.grouping_revision();
+    super::identity_review::review_revision(&(speakers, turns, lines, groups))
+}
+
+/// A line correction leaves the speaker's earlier samples in place, so an edit
+/// can withdraw one that its meeting already contradicts. Remember under which
+/// decisions, and watch the people on its lines for a later forget. A sample
+/// without a known speaker is left to the usual check, which refuses it.
+fn note_contradicted(
+    meeting: &Meeting,
+    people: &mut BTreeMap<PersonId, ProfileChange>,
+    affected: &mut BTreeSet<PersonId>,
+) -> Result<()> {
+    let evidence = UserSpeakerEvidence::of(meeting);
+    for (person, change) in people {
+        let withdrawn = change.prints.values().filter(|c| c.after.is_none());
+        let contradicted: Vec<_> = withdrawn
+            .filter_map(|c| c.before.as_ref())
+            .filter(|print| {
+                let mut speakers = meeting.speakers.iter();
+                print.source.meeting_id.as_ref() == Some(&meeting.id)
+                    && speakers.any(|s| sample_of_speaker(print, meeting, s.id, None))
+                    && !change.allows_sample(meeting, &evidence, print, person)
+            })
+            .map(|print| print.id.clone())
+            .collect();
+        if contradicted.is_empty() {
+            continue;
+        }
+        let decisions = identity_decisions(meeting)?;
+        let noted = contradicted.into_iter().map(|id| (id, decisions.clone()));
+        change.contradicted.extend(noted);
+        affected.extend(meeting.utterance_people.iter().map(|l| l.person_id.clone()));
+    }
+    Ok(())
 }
 
 fn line_maps(meeting: &Meeting) -> LineMaps {
@@ -992,9 +1018,9 @@ struct ProfileChange {
     known_prints: BTreeMap<String, Voiceprint>,
     known_removals: BTreeMap<String, schema::ConfirmationRemoval>,
     removed_readers: BTreeMap<String, ReaderOwner>,
-    /// Withdrawn samples that the meeting already contradicted before the
-    /// edit, with what contradicted them.
-    contradicted: BTreeMap<String, SampleStanding>,
+    /// Withdrawn samples that their meeting already contradicted, with its
+    /// [`identity_decisions`] before the edit.
+    contradicted: BTreeMap<String, String>,
     removed_confirmations: BTreeMap<String, Change<Option<schema::RemovalDecision>>>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
@@ -1389,8 +1415,7 @@ impl ProfileChange {
 
     // A correction can withdraw a speaker's sample without changing that
     // speaker in the receipt. Check the owner and audio in the meeting
-    // being evaluated, even when it has no groups or line corrections. What
-    // already contradicted a sample before the edit cannot keep it out.
+    // being evaluated, even when it has no groups or line corrections.
     fn allows_sample(
         &self,
         meeting: &Meeting,
@@ -1398,7 +1423,7 @@ impl ProfileChange {
         print: &Voiceprint,
         person: &PersonId,
     ) -> bool {
-        let supported = evidence.allows_voiceprint(meeting, print, person)
+        evidence.allows_voiceprint(meeting, print, person)
             && (print.source.line.is_some()
                 || !requires_current_attribution(print)
                 || speaker_sample_supported(
@@ -1406,41 +1431,51 @@ impl ProfileChange {
                     print,
                     person,
                     self.removed_readers.get(&print.id),
-                ));
-        supported
-            || self
-                .contradicted
-                .get(&print.id)
-                .is_some_and(|before| *before == sample_standing(meeting, evidence, print))
+                ))
     }
 
-    // A line correction leaves the speaker's earlier samples in place, so an
-    // edit can withdraw one that the meeting already contradicts. Undo still
-    // gives it back, unless something else contradicts it by then.
-    fn note_contradicted(&mut self, meeting: &Meeting, person: &PersonId) {
-        let evidence = UserSpeakerEvidence::of(meeting);
-        let contradicted: Vec<_> = self
-            .prints
-            .values()
-            .filter_map(|delta| delta.before.as_ref())
-            .filter(|print| {
-                print.source.meeting_id.as_ref() == Some(&meeting.id)
-                    && print.source.line.is_none()
-                    && !self.allows_sample(meeting, &evidence, print, person)
-            })
-            .map(|print| (print.id.clone(), sample_standing(meeting, &evidence, print)))
-            .collect();
-        self.contradicted.extend(contradicted);
+    // A sample its meeting already contradicted returns only to exactly the
+    // same decisions, even if a later one would now support it.
+    fn may_return(
+        &self,
+        meeting: &Meeting,
+        evidence: &UserSpeakerEvidence,
+        decisions: &str,
+        print: &Voiceprint,
+        person: &PersonId,
+    ) -> bool {
+        match self.contradicted.get(&print.id) {
+            Some(before) => before == decisions,
+            None => self.allows_sample(meeting, evidence, print, person),
+        }
     }
 
-    // A line merge withdraws a sample because it is contradicted, not along
-    // with a name. Its Undo leaves the sample out, with its Keep decision.
-    fn retire_contradicted(&mut self) {
-        let mut retired = std::mem::take(&mut self.contradicted);
-        retired.retain(|id, _| self.prints.get(id).is_some_and(|c| c.after.is_none()));
-        let retired: BTreeSet<_> = retired.into_keys().collect();
-        self.prints.retain(|id, _| !retired.contains(id));
-        self.removed_readers.retain(|id, _| !retired.contains(id));
+    // A line merge withdraws a sample because it is incompatible. That one
+    // stays out, along with its Keep decision, even on immediate Undo.
+    fn retire_conflicting_samples(
+        &mut self,
+        meeting: &Meeting,
+        evidence: &UserSpeakerEvidence,
+        person: &PersonId,
+    ) {
+        let mut retired = BTreeSet::new();
+        for (key, delta) in &self.prints {
+            if delta.after.is_none()
+                && let Some(print) = &delta.before
+                && print.source.meeting_id.as_ref() == Some(&meeting.id)
+                && print.source.line.is_none()
+                && !self.allows_sample(meeting, evidence, print, person)
+            {
+                retired.insert(key.clone());
+            }
+        }
+        if retired.is_empty() {
+            return;
+        }
+        for key in &retired {
+            self.prints.remove(key);
+            self.removed_readers.remove(key);
+        }
         self.kept_checks
             .retain(|key, _| !identity_checks::sample_key_matches(key, &retired));
     }
@@ -2079,20 +2114,21 @@ impl ReviewCapture {
                     profile.removed_readers.insert(key, owner);
                 }
             }
-            if self.merge.is_none() && !self.line_merge && !self.meetings.contains_key(&source.id) {
-                for (person, change) in &mut people {
-                    change.note_contradicted(source, person);
-                }
+            if !(self.line_merge || self.merge.is_some()) && !self.meetings.contains_key(&source.id)
+            {
+                note_contradicted(source, &mut people, &mut affected)?;
             }
         }
         // Check the original meeting with the same owner snapshots Undo uses.
         if self.merge.is_none() && people.values().any(|change| !change.prints.is_empty()) {
             for meeting in self.meetings.values() {
+                if !self.line_merge {
+                    note_contradicted(meeting, &mut people, &mut affected)?;
+                    continue;
+                }
+                let evidence = UserSpeakerEvidence::of(meeting);
                 for (person, change) in &mut people {
-                    change.note_contradicted(meeting, person);
-                    if self.line_merge {
-                        change.retire_contradicted();
-                    }
+                    change.retire_conflicting_samples(meeting, &evidence, person);
                 }
             }
         }
@@ -2462,12 +2498,14 @@ impl ReviewEdit {
             // turn or clearing a correction leaves the namespace unchanged.
             if self.merge.is_none() {
                 let evidence = UserSpeakerEvidence::of(&source);
+                let decisions = identity_decisions(&source)?;
                 for (person, profile) in &self.people {
                     for delta in profile.prints.values() {
                         if let Some(print) = delta.sides(redo).1
                             && print.source.meeting_id.as_ref() == Some(id)
-                            && requires_current_attribution(print)
-                            && !profile.allows_sample(&source, &evidence, print, person)
+                            && (requires_current_attribution(print)
+                                || profile.contradicted.contains_key(&print.id))
+                            && !profile.may_return(&source, &evidence, &decisions, print, person)
                         {
                             return Err(changed());
                         }
@@ -2981,6 +3019,7 @@ impl ReviewEdit {
             if self.merge.is_none() && !change.prints.is_empty() {
                 for meeting in meetings.values() {
                     let evidence = UserSpeakerEvidence::of(meeting);
+                    let decisions = identity_decisions(meeting)?;
                     if profile.prints.embeddings.iter().any(|print| {
                         print.source.meeting_id.as_ref() == Some(&meeting.id)
                             && print.source.line.is_none()
@@ -2988,7 +3027,7 @@ impl ReviewEdit {
                             && !extra_sample_withdrawals
                                 .get(id)
                                 .is_some_and(|ids| ids.contains(&print.id))
-                            && !change.allows_sample(meeting, &evidence, print, id)
+                            && !change.may_return(meeting, &evidence, &decisions, print, id)
                     }) {
                         return Err(changed());
                     }
