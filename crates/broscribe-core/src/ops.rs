@@ -561,14 +561,18 @@ const BESIDE_CONFIRM: &[&str] = &[
 
 /// The meeting, if a user edit (`what`, e.g. "correcting lines") may change
 /// it now: processing done (`invalid_input` after a failure, else
-/// `library_busy`) and no job of the `busy` set working on it.
+/// `library_busy`) and no job of the `busy` set working on it. An edit that
+/// waits for voice jobs first queues the requests the meeting still keeps.
 pub(crate) fn editable_meeting(
-    tx: &WriteTx<'_>,
+    tx: &mut WriteTx<'_>,
     meeting_id: &MeetingId,
     what: &str,
     busy: EditBusy,
 ) -> Result<Meeting> {
-    let meeting = processed_meeting(tx, meeting_id, what)?;
+    let mut meeting = processed_meeting(tx, meeting_id, what)?;
+    if matches!(busy, EditBusy::AnyMeetingJob | EditBusy::ExceptVectors) {
+        queue::dispatch_confirmations(tx, &mut meeting)?;
+    }
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
         EditBusy::AnyMeetingJob => queue.check_meeting_idle(&meeting)?,

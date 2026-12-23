@@ -1293,14 +1293,11 @@ fn recorded(id: &str, day: u32, speakers: Vec<Speaker>) -> Meeting {
     m
 }
 
-/// A writer that dies right after it saved a name loses nothing: the voice
-/// request came with the name and holds the recording until it is queued.
-#[test]
-fn a_name_is_saved_together_with_its_voice_request() {
-    let (tmp, lib) = setup(
-        Vec::new(),
-        vec![recorded(MA, 1, vec![spk(1, Some(basis(0)))])],
-    );
+/// The library after its writer named the first voice as Ana Example and
+/// died right after it saved the meeting, before it asked the queue.
+fn named_then_crashed() -> (TempDir, Library) {
+    let voices = vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))];
+    let (tmp, lib) = setup(Vec::new(), vec![recorded(MA, 1, voices)]);
     crate::library::CRASH_AFTER_MEETING_JSON.set(true);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_index(&lib, |tx, index| {
@@ -1308,9 +1305,15 @@ fn a_name_is_saved_together_with_its_voice_request() {
         })
     }));
     assert!(crashed.is_err());
-    drop(lib);
-
     let lib = Library::open(tmp.path()).unwrap();
+    (tmp, lib)
+}
+
+/// A writer that dies right after it saved a name loses nothing: the voice
+/// request came with the name and holds the recording until it is queued.
+#[test]
+fn a_name_is_saved_together_with_its_voice_request() {
+    let (_tmp, lib) = named_then_crashed();
     let queue = Queue::open(lib.root()).unwrap();
     assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
     let mut saved = lib.load_meeting(&mid(MA)).unwrap();
@@ -1320,6 +1323,44 @@ fn a_name_is_saved_together_with_its_voice_request() {
         .unwrap();
     assert!(saved.pending_confirmations.is_empty());
     assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+}
+
+/// Merging would change the turns of a voice request the queue never got, so
+/// it hands the request over and waits for it like for any other voice job.
+#[test]
+fn grouping_waits_for_a_voice_request_the_queue_never_got() {
+    for automatic in [false, true] {
+        let (_tmp, lib) = named_then_crashed();
+        let fence = SpeakerFence::of(&lib.load_meeting(&mid(MA)).unwrap());
+        let busy = with_index(&lib, |tx, index| {
+            if automatic {
+                let out = auto_group_meeting(tx, index, &mid(MA), MODEL, None)?;
+                return Ok(out.skipped.is_some());
+            }
+            let origin = GroupOrigin::User;
+            let merged = group_speakers(
+                tx,
+                index,
+                &mid(MA),
+                sid(1),
+                &[sid(2)],
+                origin,
+                &fence,
+                MODEL,
+                None,
+            );
+            Ok(merged.is_err_and(|e| e.code() == "library_busy"))
+        });
+        assert!(busy.unwrap(), "automatic: {automatic}");
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert!(saved.speaker_groups.is_empty());
+        let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].input["naming_revision"],
+            queue::naming_revision(&saved, sid(1)).unwrap()
+        );
+    }
 }
 
 /// "Can't tell" on another voice changes nothing the voice job is bound to,

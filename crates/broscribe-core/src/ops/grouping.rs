@@ -582,7 +582,7 @@ pub fn check_speaker_fence_at(
 /// The meeting, if "Can't tell" may change it now: processing done and no job
 /// working on it ([`crate::queue::Queue::check_meeting_idle`]). A voice job
 /// learns the same turns whatever is dismissed.
-pub(super) fn dismissable_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
+pub(super) fn dismissable_meeting(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
     super::editable_meeting(
         tx,
         meeting_id,
@@ -593,7 +593,7 @@ pub(super) fn dismissable_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId) -> R
 
 /// [`dismissable_meeting`] for grouping, which changes the turns a voice job is
 /// bound to and so waits for it.
-pub(super) fn writable_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
+pub(super) fn writable_meeting(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
     super::editable_meeting(tx, meeting_id, WRITING, super::EditBusy::ExceptVectors)
 }
 
@@ -1176,8 +1176,14 @@ fn auto_group_meeting_inner(
     }
     out.speakers_before = count_shown(&meeting);
     out.speakers_after = out.speakers_before;
+    // As `editable_meeting`; the jobs read before do not list these.
+    let queued = !meeting.pending_confirmations.is_empty();
+    if queued {
+        let mut saved = tx.load_meeting(meeting_id)?;
+        crate::queue::dispatch_confirmations(tx, &mut saved)?;
+    }
     let editable_err = match meeting.processing.status {
-        ProcessingStatus::Done => match active_jobs {
+        ProcessingStatus::Done => match active_jobs.filter(|_| !queued) {
             Some(snapshot) => snapshot
                 .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
                 .err(),
