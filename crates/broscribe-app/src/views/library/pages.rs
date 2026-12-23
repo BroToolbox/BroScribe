@@ -420,6 +420,13 @@ impl MeetingSearch {
         true
     }
 
+    /// Empties the list at once if it still shows an earlier query's.
+    pub fn forget_earlier_results(&mut self) {
+        if !self.lists_current_query() {
+            self.clear_results();
+        }
+    }
+
     /// Empties the list and everything read with it, so no query's
     /// meetings are listed.
     fn clear_results(&mut self) {

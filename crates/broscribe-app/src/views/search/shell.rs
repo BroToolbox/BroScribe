@@ -86,6 +86,11 @@ impl Surface {
 
     /// The choice is turned off last: until then, any read is by keywords.
     fn forget_searches(shell: &mut MainWindow, window: &mut Window, cx: &mut Context<MainWindow>) {
+        // An input method may still deliver a word begun under the lock.
+        if shell.toolbar_search.read(cx).is_composing() || shell.library.read(cx).is_composing(cx) {
+            return;
+        }
+        shell.history_target = None;
         shell.search.pending = None;
         shell
             .library

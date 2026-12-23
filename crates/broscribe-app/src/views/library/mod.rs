@@ -1380,6 +1380,11 @@ impl LibraryView {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_search_input(&self) -> &Entity<InputState> {
+        &self.search_input
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_scroll(&self) -> &gpui::ScrollHandle {
         self.scroll.base_handle()
     }
@@ -1526,6 +1531,10 @@ impl LibraryView {
         }
         self.state
             .update(cx, |state, cx| state.search_meetings(query, cx));
+    }
+
+    pub(crate) fn is_composing(&self, cx: &App) -> bool {
+        self.search_input.read(cx).is_composing()
     }
 
     /// Without a search to undo, the list stays as it is.

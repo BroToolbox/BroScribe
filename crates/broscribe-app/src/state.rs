@@ -1207,7 +1207,9 @@ impl AppState {
     /// Searches read the choice as they start, so turned on, they run again.
     pub(crate) fn set_keywords_only(&mut self, on: bool, cx: &mut Context<Self>) {
         crate::ui_state::remember_keywords_only(on, cx);
-        if on && self.search.query().text.is_some() {
+        if !on {
+            self.search.forget_earlier_results();
+        } else if self.search.query().text.is_some() {
             self.rerun_search_if_visible(cx);
         }
         cx.notify();
