@@ -332,37 +332,66 @@ impl CalendarEvent {
     }
 }
 
-/// Where each service puts its meetings, *verify*. Meet has them at the root.
-const MEETING_PATHS: [(&str, &[&str]); 3] = [
-    ("teams", &["/l/meetup-join/", "/meet/"]),
-    ("webex", &["/j.php", "/meet/", "/join/"]),
-    ("zoom", &["/j/", "/w/", "/s/", "/my/"]),
+type IsName = fn(&str) -> bool;
+
+/// What comes before the name of a meeting in each service's links, and what that name
+/// looks like, *verify*.
+const MEETINGS: [(&str, &str, IsName); 10] = [
+    ("meet", "/", |name| {
+        name.split('-').map(str::len).eq([3, 4, 3])
+    }),
+    ("teams", "/l/meetup-join/", named),
+    ("teams", "/meet/", named),
+    ("webex", "/j.php?mtid=", named),
+    ("webex", "/join/", named),
+    ("webex", "/meet/", named),
+    ("zoom", "/j/", numbered),
+    ("zoom", "/my/", named),
+    ("zoom", "/s/", numbered),
+    ("zoom", "/w/", numbered),
 ];
+
+fn named(name: &str) -> bool {
+    name.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn numbered(name: &str) -> bool {
+    named(name) && name.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The link a Join button may open for `app`. Anyone can send an invitation, so it must be
 /// `https` to a host of that service, with only URL characters, no user name and no other
 /// port. A link to a meeting comes before the service's other pages.
 pub(crate) fn join_link<'a>(links: &'a [String], app: &str) -> Option<&'a str> {
-    let safe = |link: &&String| {
-        let Some((scheme, rest)) = link.split_once("://") else {
-            return false;
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let parts = |link: &'a String| {
+        let (scheme, rest) = link.split_once("://")?;
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (host, path) = rest.split_at(end);
+        Some((scheme, host.strip_suffix(":443").unwrap_or(host), path))
+    };
+    let safe = |link: &&'a String| {
         let only = |text: &str, marks: &[u8]| {
             let mut bytes = text.bytes();
-            !text.is_empty() && bytes.all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
+            bytes.all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
         };
-        scheme.eq_ignore_ascii_case("https")
-            && host.split('.').all(|label| only(label, b"-"))
-            && host_app(&host.to_ascii_lowercase()) == Some(app)
-            && only(rest, b"-._~:/?#@!$&'()*+,;=%")
+        parts(link).is_some_and(|(scheme, host, path)| {
+            scheme.eq_ignore_ascii_case("https")
+                && host
+                    .split('.')
+                    .all(|label| named(label) && only(label, b"-"))
+                && host_app(&host.to_ascii_lowercase()) == Some(app)
+                && only(path, b"-._~:/?#@!$&'()*+,;=%")
+        })
     };
-    let meeting = |link: &&String| {
-        let page = link.split(['?', '#']).next().unwrap_or_default();
-        let page = page.to_ascii_lowercase();
-        let mut paths = MEETING_PATHS.iter().filter(|(service, _)| *service == app);
-        paths.any(|(_, paths)| paths.iter().any(|path| page.contains(path)))
+    let meeting = |link: &&'a String| {
+        let path = parts(link).map_or(String::new(), |(.., path)| path.to_ascii_lowercase());
+        let mut known = MEETINGS.iter().filter(|(service, ..)| *service == app);
+        known.any(|(_, before, is_name)| {
+            path.split_once(before).is_some_and(|(site, rest)| {
+                let name = rest.split(['/', '?', '#', '&']).next();
+                !site.contains(['?', '#']) && name.is_some_and(is_name)
+            })
+        })
     };
     let mut safe = links.iter().filter(safe);
     let first = safe.clone().next();

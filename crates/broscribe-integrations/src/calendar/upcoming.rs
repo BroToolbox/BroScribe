@@ -756,6 +756,39 @@ mod tests {
                 "https://teams.live.com",
                 "https://teams.live.com/meet/1",
             ),
+            // A path without its meeting, or a home page, is no meeting.
+            ("zoom", "https://zoom.us/j/", "https://zoom.us/j/123456789"),
+            (
+                "zoom",
+                "https://zoom.us/j/../download",
+                "https://zoom.us/w/1?tk=a",
+            ),
+            ("zoom", "https://zoom.us?next=/j/1", "https://zoom.us/s/1"),
+            (
+                "zoom",
+                "https://zoom.us/j/new",
+                "https://zoom.us/my/synthetic",
+            ),
+            (
+                "teams",
+                "https://teams.live.com/meet/?p=a",
+                "https://teams.live.com/meet/1?p=a",
+            ),
+            (
+                "webex",
+                "https://a.webex.com/a/j.php",
+                "https://a.webex.com/meet/synthetic",
+            ),
+            (
+                "meet",
+                "https://meet.google.com/",
+                "https://meet.google.com/abc-defg-hij",
+            ),
+            (
+                "meet",
+                "https://meet.google.com/new",
+                "https://meet.google.com/abc-defg-hij?hs=1",
+            ),
             (
                 "webex",
                 "https://synthetic.webex.com/webappng/sites/synthetic/recording/1",
