@@ -5012,6 +5012,7 @@ mod tests {
         let (server, requests) = Server::new(&deps, lib, tmp.path().join("data"));
         // As an edit does while it waits for the library.
         let history = Arc::clone(&server.edit_history);
+        let shared = Arc::clone(&history);
         let (held_tx, held) = std_mpsc::channel();
         let (release, release_rx) = std_mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
@@ -5024,13 +5025,23 @@ mod tests {
             let preview = json!({ "edit": {
                 "action": "remove_sample", "person": "Ana Example", "sample_id": "vp-synthetic",
             }});
-            c.call(1, "edit_meeting_session", preview.clone()).await;
+            let idle = Arc::strong_count(&shared);
+            c.call(1, "edit_meeting_session", preview).await;
             c.call(
                 2,
                 "edit_meeting_session",
                 json!({ "edit": { "action": "unconfirm", "meeting": id.as_str(), "speaker": "S1" } }),
             )
             .await;
+            // Each preview shares the history once it is at its lock.
+            let waiting = async {
+                while Arc::strong_count(&shared) < idle + 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(BARRIER, waiting)
+                .await
+                .expect("both previews reached the history");
             c.cancel(1).await;
             c.call(3, "get_meeting", json!({ "meeting_id": id.as_str() }))
                 .await;
