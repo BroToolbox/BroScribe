@@ -57,8 +57,10 @@ pub use reembed::{ReembedReport, reembed};
 pub trait ProgressSink {
     fn say(&self, line: std::fmt::Arguments<'_>);
 
-    /// The share of the job's speech recognised so far, from 0 to 1.
-    fn recognized(&self, _share: f64) {}
+    fn recognition(&self, _step: Recognition) {}
+
+    /// The whole percent a job's own lease accepted.
+    fn percent(&self, _percent: u8) {}
 
     fn kept_audio(&self, path: &std::path::Path, reason: &str) {
         self.say(format_args!("{} stays in place. {reason}", path.display()));
@@ -81,6 +83,12 @@ pub struct Env<'a> {
 }
 
 impl Env<'_> {
+    pub(crate) fn recognition(&self, step: Recognition) {
+        if let Some(progress) = self.progress {
+            progress.recognition(step);
+        }
+    }
+
     /// Sends one notice through the invocation's transport when enabled.
     pub fn say(&self, line: impl std::fmt::Display) {
         if let Some(progress) = self.progress {

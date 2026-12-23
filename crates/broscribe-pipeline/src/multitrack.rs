@@ -1,9 +1,9 @@
 //! Independent, track-addressable sources merged on one recording timeline.
-use crate::Recognition;
 use crate::analyze::{self, Analysis, AnalyzeOptions, Turn};
 use crate::audio::TARGET_RATE;
 use crate::manifest::{MAX_SOURCE_OFFSET_S, ManifestSource};
 use crate::record::MeEvidence;
+use crate::{ProgressSink, Recognition};
 use broscribe_core::schema::{LanguageSpan, TrackRole};
 use broscribe_core::{Error, MeetingId, Result, SpeakerId};
 use broscribe_models::ModelSet;
@@ -73,9 +73,9 @@ fn one_voice_turns(
     samples: &[f32],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<(Vec<analyze::AsrRegion>, Vec<Turn>)> {
-    let regions = analyze::transcribe_speech(samples, models, languages, recognition)?;
+    let regions = analyze::transcribe_speech(samples, models, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns = regions
         .iter()
@@ -98,9 +98,9 @@ pub(crate) fn one_voice_transcript_with(
     vad: &mut dyn broscribe_models::Vad,
     asr: &dyn broscribe_models::Asr,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
-    let regions = analyze::transcribe_regions(samples, vad, asr, languages, recognition)?;
+    let regions = analyze::transcribe_regions(samples, vad, asr, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns: Vec<Turn> = regions
         .iter()
@@ -130,9 +130,9 @@ pub(crate) fn single_person(
     samples: &[f32],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
-    let (regions, turns) = one_voice_turns(samples, models, languages, recognition)?;
+    let (regions, turns) = one_voice_turns(samples, models, languages, progress)?;
     let mut ranges: Vec<_> = turns
         .iter()
         .filter(|t| t.end - t.start >= analyze::MIN_CLEAN_S)
@@ -439,13 +439,7 @@ fn analyze_sources_core<'a>(
 ) -> Result<Analysis> {
     let mut out = empty();
     let pair = mic_system_pair(sources.iter().map(|s| s.role));
-    // The pair is one part: it splits its own between its two tracks.
-    let parts = sources.len() - usize::from(pair.is_some());
-    let mut part = 0;
-    let mut next_part = || {
-        part += 1;
-        Recognition::of(env).part(part - 1, parts)
-    };
+    env.recognition(Recognition::Tracks(sources.len()));
     if let Some((mic, system)) = pair {
         let mic_samples = get_track(mic, &sources[mic])?;
         let sys_samples = get_track(system, &sources[system])?;
@@ -469,7 +463,6 @@ fn analyze_sources_core<'a>(
             setup,
             handling,
             me,
-            next_part(),
         )?;
         on_track(mic, &mic_samples, &out, models)?;
         on_track(system, &sys_samples, &out, models)?;
@@ -490,7 +483,7 @@ fn analyze_sources_core<'a>(
             models,
             &track_languages,
             &mut out,
-            next_part(),
+            env.progress,
         )?;
         on_track(i, &samples, &out, models)?;
     }
@@ -522,7 +515,6 @@ fn analyze_mic_system_pair(
     setup: Option<broscribe_dsp::Setup>,
     handling: Option<broscribe_dsp::EchoHandling>,
     me: Option<&MeEvidence>,
-    recognition: Recognition<'_>,
 ) -> Result<Analysis> {
     // Integer placement: the padded timeline always holds every
     // visible frame, whatever the rounding of either offset.
@@ -561,7 +553,6 @@ fn analyze_mic_system_pair(
         models,
         languages,
         me,
-        recognition,
     )?;
     // Padding establishes a common DSP timeline, not extra source audio.
     // Constrain even ASR hallucinations in padding to the original support.
@@ -655,7 +646,7 @@ fn analyze_independent_track(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
     out: &mut Analysis,
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<()> {
     let offset = source.offset_s.max(0.0);
     let (skip, _) = placement(offset_frames, samples.len());
@@ -669,13 +660,13 @@ fn analyze_independent_track(
         })
         .collect();
     let analysis = if source.role == TrackRole::Participant {
-        single_person(visible, models, &local_languages, recognition)?
+        single_person(visible, models, &local_languages, progress)?
     } else {
         analyze::analyze_with_languages(
             visible,
             models,
             AnalyzeOptions {
-                recognition,
+                progress,
                 ..Default::default()
             },
             &local_languages,
@@ -1134,7 +1125,7 @@ mod participant_tests {
         let mut set = models();
         set.diarizer = Box::new(RejectDiarization);
         let audio = conversation(&[(Some(0), 1.5), (Some(1), 1.5)]);
-        let analysis = single_person(&audio, &mut set, &[], Recognition::default()).unwrap();
+        let analysis = single_person(&audio, &mut set, &[], None).unwrap();
         let [speaker] = analysis.speakers.as_slice() else {
             panic!("expected the VAD-only participant fallback");
         };
@@ -1146,19 +1137,14 @@ mod participant_tests {
     fn multitrack_participant_skips_diarization_unless_windows_contain_distinct_voices() {
         let mut single = models();
         single.diarizer = Box::new(RejectDiarization);
-        let analysis = single_person(
-            &conversation(&[(Some(0), 6.0)]),
-            &mut single,
-            &[],
-            Recognition::default(),
-        )
-        .unwrap();
+        let analysis =
+            single_person(&conversation(&[(Some(0), 6.0)]), &mut single, &[], None).unwrap();
         assert_eq!(analysis.speakers.len(), 1);
         let analysis = single_person(
             &conversation(&[(Some(0), 4.0), (Some(1), 4.0)]),
             &mut models(),
             &[],
-            Recognition::default(),
+            None,
         )
         .unwrap();
         assert_eq!(analysis.speakers.len(), 2);
@@ -1194,7 +1180,7 @@ mod participant_tests {
             inner: set.embedder,
             calls: calls.clone(),
         });
-        let analysis = single_person(&long_single, &mut set, &[], Recognition::default()).unwrap();
+        let analysis = single_person(&long_single, &mut set, &[], None).unwrap();
         assert_eq!(analysis.speakers.len(), 1);
         assert!(
             calls.load(SeqCst) <= 24,
@@ -1210,8 +1196,7 @@ mod participant_tests {
 
         // Even subsampling still catches a distinct voice appearing mid-track.
         let switched = conversation(&[(Some(0), 60.0), (Some(1), 15.0), (Some(0), 60.0)]);
-        let analysis =
-            single_person(&switched, &mut models(), &[], Recognition::default()).unwrap();
+        let analysis = single_person(&switched, &mut models(), &[], None).unwrap();
         assert_eq!(analysis.speakers.len(), 2);
     }
 
@@ -1245,13 +1230,7 @@ mod participant_tests {
             inner: set.embedder,
             calls: AtomicUsize::new(0),
         });
-        let err = single_person(
-            &conversation(&[(Some(0), 6.0)]),
-            &mut set,
-            &[],
-            Recognition::default(),
-        )
-        .unwrap_err();
+        let err = single_person(&conversation(&[(Some(0), 6.0)]), &mut set, &[], None).unwrap_err();
         assert!(
             err.to_string().contains("diarization"),
             "non-finite embedding must trip conflict gate and invoke diarization: {err}"

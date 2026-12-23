@@ -878,12 +878,15 @@ fn parity_job_fraction_is_tied_to_a_standalone_worker_lease() {
         .write(|tx| broscribe_core::queue::request_vectors(tx, &mid.parse().unwrap(), None))
         .unwrap();
     let lease = queue
+        .clone()
+        .with_heartbeat(std::time::Duration::from_millis(5))
         .claim(&lib, &id, deps.process.as_ref())
         .unwrap()
         .unwrap();
-    queue
-        .report_progress(&id, deps.process.as_ref(), 0.42)
-        .unwrap();
+    lease.advance(42);
+    while queue.get(&id).unwrap().progress.is_none() {
+        std::thread::yield_now();
+    }
     let status = || {
         command(
             &deps,

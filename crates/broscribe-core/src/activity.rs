@@ -3192,8 +3192,16 @@ mod tests {
             panic!("missing fixture jobs");
         };
         let probe = Probe(true);
-        let running = queue.claim(&lib, record, &probe).unwrap().unwrap();
-        queue.report_progress(record, &probe, 0.41).unwrap();
+        let running = queue
+            .clone()
+            .with_heartbeat(std::time::Duration::from_millis(5))
+            .claim(&lib, record, &probe)
+            .unwrap()
+            .unwrap();
+        running.advance(41);
+        while queue.get(record).unwrap().progress.is_none() {
+            std::thread::yield_now();
+        }
         std::fs::write(
             queue.job_dir(record).join(RECORD_MEETING_ID_FILE),
             meeting.id.as_str(),

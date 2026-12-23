@@ -120,16 +120,7 @@ pub fn analyze_tracks(
 ) -> Result<(Analysis, EchoReport)> {
     let me = MeEvidence::load(env.lib, models.embedder.model_id(), held_out)?;
     analyze_tracks_with(
-        env,
-        mic,
-        system,
-        rate,
-        setup,
-        handling,
-        models,
-        languages,
-        &me,
-        Recognition::of(env),
+        env, mic, system, rate, setup, handling, models, languages, &me,
     )
 }
 
@@ -146,7 +137,6 @@ pub(crate) fn analyze_tracks_with(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
     me: &MeEvidence,
-    recognition: Recognition<'_>,
 ) -> Result<(Analysis, EchoReport)> {
     if me.model != models.embedder.model_id() {
         return Err(Error::Internal(format!(
@@ -156,9 +146,8 @@ pub(crate) fn analyze_tracks_with(
         )));
     }
     let effective_handling = handling.unwrap_or_else(|| EchoHandling::for_setup(setup));
-    let [mic_part, system_part] = [0, 1].map(|track| recognition.part(track, 2));
-    let track_options = |recognition| AnalyzeOptions {
-        recognition,
+    let options = AnalyzeOptions {
+        progress: env.progress,
         ..Default::default()
     };
     let (echo_report, mic, mut mic_analysis, system_analysis) = if setup.is_room() || rate == 0 {
@@ -178,14 +167,8 @@ pub(crate) fn analyze_tracks_with(
         // before resampling the system track or running inference.
         let mic = resample_to_target(echo_mic, rate);
         let system = resample_borrowed_to_target(system, rate);
-        let mic_analysis =
-            analyze::analyze_with_languages(&mic, models, track_options(mic_part), languages)?;
-        let system_analysis = analyze::analyze_with_languages(
-            &system,
-            models,
-            track_options(system_part),
-            languages,
-        )?;
+        let mic_analysis = analyze::analyze_with_languages(&mic, models, options, languages)?;
+        let system_analysis = analyze::analyze_with_languages(&system, models, options, languages)?;
         (echo_report, mic, mic_analysis, system_analysis)
     } else {
         // Non-room recording: the mic holds one voice (no diarization), while
@@ -217,14 +200,14 @@ pub(crate) fn analyze_tracks_with(
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
-                    mic_part,
+                    env.progress,
                 )?;
                 let system_regions = analyze::transcribe_regions(
                     system_ref,
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
-                    system_part,
+                    env.progress,
                 )?;
                 Ok((echo_report, mic_16k, mic_analysis, system_regions))
             })();
@@ -1243,6 +1226,7 @@ fn publish_pass(
     let model = models.embedder.model_id().to_owned();
     let me = MeEvidence::load(env.lib, &model, &[])?;
     let [mic, system] = analysis_timeline.read_both_tracks()?;
+    env.recognition(Recognition::Tracks(2));
     let setup = crate::setup_final::resolve_final_setup(
         &manifest.meta,
         &system,
@@ -1268,7 +1252,6 @@ fn publish_pass(
                 models,
                 languages,
                 &me,
-                Recognition::of(env),
             );
             let encode_res = match encode_handle.join() {
                 Ok(res) => Some(res),
@@ -1288,7 +1271,6 @@ fn publish_pass(
                 models,
                 languages,
                 &me,
-                Recognition::of(env),
             ),
             None,
         )

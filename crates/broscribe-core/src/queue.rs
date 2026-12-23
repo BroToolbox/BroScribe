@@ -58,7 +58,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -2588,36 +2588,6 @@ impl Queue {
         self.holder(job, probe, at).may_write()
     }
 
-    /// Publish an observation by the worker process, without touching the
-    /// job's state, lease or queue position. Progress is disposable.
-    pub fn report_progress(
-        &self,
-        id: &JobId,
-        probe: &dyn ProcessProbe,
-        fraction: f64,
-    ) -> Result<()> {
-        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
-            return Ok(());
-        }
-        let _lock = self.lock(Duration::from_millis(10))?;
-        let mut job = self.get(id)?;
-        if !matches!(job.state, JobState::Running | JobState::Analyzed)
-            || job
-                .lease
-                .as_ref()
-                .is_none_or(|lease| lease.pid != probe.current_pid())
-            || !self.is_held(&job, probe)
-        {
-            return Ok(());
-        }
-        let rounded = (fraction * 100.0).round() / 100.0;
-        if job.progress != Some(rounded) {
-            job.progress = Some(rounded);
-            self.store_job(&job, false)?;
-        }
-        Ok(())
-    }
-
     /// Whether job `job`'s folder holds the user's only copy of a moved
     /// original: a kept file ([`Job::keeps`]), or an unfinished or
     /// conflicting move journal.
@@ -4632,6 +4602,8 @@ pub struct LeaseHandle {
     /// The record as the claim wrote it, under the queue lock.
     job: Job,
     token: String,
+    /// See [`Self::advance`]; 0 until something is measured.
+    percent: Arc<AtomicU8>,
     lost: Arc<AtomicBool>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -4646,6 +4618,7 @@ enum FailureBudget {
 impl LeaseHandle {
     fn start(queue: Queue, job: Job, token: String) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
+        let percent = Arc::new(AtomicU8::new(0));
         let (stop, stopped) = mpsc::channel::<()>();
         let interval = queue.heartbeat;
         // Waiting longer than one interval for the lock would only delay the
@@ -4655,6 +4628,7 @@ impl LeaseHandle {
             let id = job.id.clone();
             let token = token.clone();
             let lost = Arc::clone(&lost);
+            let percent = Arc::clone(&percent);
             std::thread::Builder::new()
                 .name(format!("lease-{id}"))
                 .spawn(move || {
@@ -4663,7 +4637,7 @@ impl LeaseHandle {
                             Err(RecvTimeoutError::Timeout) => {}
                             Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        match renew(&queue, interval, &id, &token) {
+                        match renew(&queue, interval, &id, &token, &percent) {
                             Ok(Renewal::Renewed) => {}
                             Ok(Renewal::Lost) => {
                                 lost.store(true, Ordering::SeqCst);
@@ -4688,6 +4662,7 @@ impl LeaseHandle {
             queue,
             job,
             token,
+            percent,
             lost,
             stop: Some(stop),
             thread,
@@ -4715,9 +4690,10 @@ impl LeaseHandle {
         self.queue.job_dir(&self.job.id)
     }
 
-    /// [`Queue::report_progress`] for this job.
-    pub fn report_progress(&self, probe: &dyn ProcessProbe, fraction: f64) -> Result<()> {
-        self.queue.report_progress(&self.job.id, probe, fraction)
+    /// Raises this run's whole percent; the next heartbeat stores it with the
+    /// lease. False when it is no higher or the lease is lost.
+    pub fn advance(&self, percent: u8) -> bool {
+        !self.is_lost() && self.percent.fetch_max(percent, Ordering::SeqCst) < percent
     }
 
     /// [`Queue::read_metadata`] for this job.
@@ -5200,8 +5176,14 @@ impl fmt::Debug for LeaseHandle {
 }
 
 /// One heartbeat: under the queue lock (waiting up to `wait`), re-read the job
-/// and renew if the token is ours.
-fn renew(queue: &Queue, wait: Duration, id: &JobId, token: &str) -> Result<Renewal> {
+/// and renew if the token is ours, storing the run's latest percent with it.
+fn renew(
+    queue: &Queue,
+    wait: Duration,
+    id: &JobId,
+    token: &str,
+    percent: &AtomicU8,
+) -> Result<Renewal> {
     let _q = queue.lock(wait)?;
     let mut job = match queue.get(id) {
         Ok(job) => job,
@@ -5211,6 +5193,8 @@ fn renew(queue: &Queue, wait: Duration, id: &JobId, token: &str) -> Result<Renew
     match job.lease.as_mut() {
         Some(lease) if lease.token == token => {
             lease.renewed_at = queue.lease_now();
+            let percent = percent.load(Ordering::SeqCst);
+            job.progress = (percent > 0).then(|| f64::from(percent) / 100.0);
             queue.store_job(&job, false)?;
             Ok(Renewal::Renewed)
         }
@@ -5854,6 +5838,35 @@ mod tests {
         // The old holder's heartbeat notices.
         assert!(wait_until(BEAT * 10, || holder.is_lost()));
         assert_eq!(q.get(&id).unwrap().lease.unwrap().token, taker.token());
+    }
+
+    #[test]
+    fn only_the_current_claim_stores_a_percent() {
+        let (_tmp, lib, q) = setup();
+        let mut q = q.with_heartbeat(Duration::from_secs(60));
+        let clock = Arc::new(std::sync::Mutex::new(now()));
+        q.lease_clock = Some(clock.clone());
+        let id = enqueue(&lib, &q, "k");
+        let probe = Probe::new(100, &[]);
+        let beat = |lease: &LeaseHandle| {
+            renew(&q, BEAT, &id, lease.token(), &lease.percent).unwrap();
+            q.get(&id).unwrap().progress
+        };
+        let stale = q.claim(&lib, &id, &probe).unwrap().unwrap();
+        assert_eq!(beat(&stale), None);
+        assert!(stale.advance(40) && !stale.advance(39));
+        assert_eq!(beat(&stale), Some(0.4));
+
+        // The same process claims the job again: it starts without a number.
+        *clock.lock().unwrap() += Queue::REVOKED_HOLDER_GRACE * 2;
+        let current = q.claim(&lib, &id, &probe).unwrap().unwrap();
+        assert!(stale.advance(80));
+        assert_eq!(beat(&stale), None);
+        assert!(current.advance(5));
+        assert_eq!(beat(&current), Some(0.05));
+        // A handle that knows it lost the job reports nothing.
+        stale.fail(&lib, "late").unwrap_err();
+        assert!(!stale.advance(90));
     }
 
     #[test]

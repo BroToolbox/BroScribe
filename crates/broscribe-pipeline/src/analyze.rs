@@ -10,9 +10,9 @@ use broscribe_core::{Error, Result, SpeakerId};
 use broscribe_models::{Asr, AsrToken, DiarSegment, ModelSet, SpeakerEmbedder, SpeechModels, Vad};
 use serde::{Deserialize, Serialize};
 
-use crate::Recognition;
 use crate::audio::{TARGET_RATE, slice_s};
 use crate::ranges::{self, Range};
+use crate::{ProgressSink, Recognition};
 
 /// The single track of an imported file.
 pub const TRACK_ID: &str = "t0";
@@ -32,14 +32,15 @@ pub struct AnalyzeOptions<'a> {
     /// `false` skips VAD and ASR: speakers come from diarization only and
     /// `segments` stays empty (calibration).
     pub run_asr: bool,
-    pub recognition: Recognition<'a>,
+    /// Told what speech is found and recognised.
+    pub progress: Option<&'a dyn ProgressSink>,
 }
 
 impl Default for AnalyzeOptions<'_> {
     fn default() -> Self {
         Self {
             run_asr: true,
-            recognition: Recognition::default(),
+            progress: None,
         }
     }
 }
@@ -80,11 +81,11 @@ fn run_asr_and_diarization(
     asr: &dyn Asr,
     diarizer: &mut (dyn broscribe_models::Diarizer + Send),
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> (Result<Vec<AsrRegion>>, Result<Vec<DiarSegment>>) {
     std::thread::scope(|s| {
         let diar_handle = s.spawn(move || diarizer.diarize(samples));
-        let asr_res = transcribe_regions(samples, vad, asr, languages, recognition);
+        let asr_res = transcribe_regions(samples, vad, asr, languages, progress);
         let diar_res = match diar_handle.join() {
             Ok(res) => res,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -110,7 +111,7 @@ pub fn analyze_with_languages(
             models.asr.as_ref(),
             models.diarizer.as_mut(),
             languages,
-            opts.recognition,
+            opts.progress,
         )
     } else {
         (Ok(Vec::new()), models.diarizer.diarize(samples))
@@ -128,14 +129,14 @@ pub fn analyze_speech(
     samples: &[f32],
     models: &mut SpeechModels,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
     let regions = transcribe_regions(
         samples,
         models.vad.as_mut(),
         models.asr.as_ref(),
         languages,
-        recognition,
+        progress,
     )?;
     assemble(samples, regions, Vec::new(), None)
 }
@@ -153,7 +154,7 @@ pub fn analyze_ephemeral(
         models.asr.as_ref(),
         models.diarizer.as_mut(),
         languages,
-        Recognition::default(),
+        None,
     );
     assemble(samples, regions?, label_turns(&diar?), None)
 }
@@ -171,7 +172,7 @@ pub fn analyze_ephemeral_models(
         models.asr.as_ref(),
         models.diarizer.as_mut(),
         languages,
-        Recognition::default(),
+        None,
     );
     assemble(samples, regions?, label_turns(&diar?), None)
 }
@@ -202,14 +203,14 @@ pub fn transcribe_speech(
     samples: &[f32],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
     transcribe_regions(
         samples,
         models.vad.as_mut(),
         models.asr.as_ref(),
         languages,
-        recognition,
+        progress,
     )
 }
 
@@ -218,7 +219,7 @@ pub(crate) fn transcribe_regions(
     vad: &mut dyn Vad,
     asr: &dyn Asr,
     languages: &[LanguageSpan],
-    recognition: Recognition<'_>,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
     let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
@@ -228,20 +229,22 @@ pub(crate) fn transcribe_regions(
             }
         }
     }
-    if pieces.is_empty() {
-        recognition.report(1.0);
-        return Ok(Vec::new());
-    }
     let inputs: Vec<(&[f32], Option<&str>)> = pieces
         .iter()
         .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
         .collect();
-    let total: usize = inputs.iter().map(|(samples, _)| samples.len()).sum();
-    let mut recognized = 0;
-    let outputs = asr.transcribe_batch(&inputs, &mut |samples| {
-        recognized += samples;
-        recognition.report(recognized as f64 / total as f64);
-    })?;
+    let tell = |step| {
+        if let Some(progress) = progress {
+            progress.recognition(step);
+        }
+    };
+    tell(Recognition::Speech(
+        inputs.iter().map(|(samples, _)| samples.len()).sum(),
+    ));
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outputs = asr.transcribe_batch(&inputs, &mut |samples| tell(Recognition::Done(samples)))?;
     if outputs.len() != pieces.len() {
         return Err(Error::Inference(format!(
             "ASR batch returned {} result(s) for {} input piece(s)",
@@ -1245,8 +1248,7 @@ mod tests {
         let mut speech = FakeModelProvider::default()
             .load_speech(&Profile::default())
             .unwrap();
-        let audio =
-            analyze_speech(&samples, &mut speech, &languages, Recognition::default()).unwrap();
+        let audio = analyze_speech(&samples, &mut speech, &languages, None).unwrap();
         assert!(audio.speakers.is_empty() && audio.diar_segments.is_empty());
         assert_eq!(audio.segments.len(), 2);
         assert_eq!(audio.segments[1].words[0].start, 3.0);
@@ -1411,8 +1413,7 @@ mod multitrack_turn_tests {
         let pcm = vec![0.0f32; 4 * TARGET_RATE as usize];
         let mut vad = TwoSegmentVad;
         let asr = ShortBatchAsr;
-        let err =
-            transcribe_regions(&pcm, &mut vad, &asr, &[], Recognition::default()).unwrap_err();
+        let err = transcribe_regions(&pcm, &mut vad, &asr, &[], None).unwrap_err();
         assert_eq!(err.code(), "inference");
         assert!(err.to_string().contains("1 result(s) for 2 input piece(s)"));
     }

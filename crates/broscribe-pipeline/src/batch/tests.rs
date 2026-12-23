@@ -1798,8 +1798,20 @@ fn me_forgotten_during_pair_analysis_is_never_published_from_the_stale_pass() {
             .unwrap();
         }))),
     });
+    #[derive(Default)]
+    struct Percents(std::cell::RefCell<Vec<u8>>);
+    impl crate::ProgressSink for Percents {
+        fn say(&self, _: std::fmt::Arguments<'_>) {}
+        fn percent(&self, percent: u8) {
+            self.0.borrow_mut().push(percent);
+        }
+    }
+    let percents = Percents::default();
     let s = import_manifest(
-        &fx.env(),
+        &crate::Env {
+            progress: Some(&percents),
+            ..fx.env()
+        },
         &mut m,
         &manifest(Vec::new(), vec![e]),
         &BatchOptions {
@@ -1810,6 +1822,8 @@ fn me_forgotten_during_pair_analysis_is_never_published_from_the_stale_pass() {
     .unwrap();
     assert!(s.failed.is_empty(), "{:?}", s.failed);
     assert_eq!(s.analyzed, 1);
+    // The second pass stays at the first one's percent.
+    assert_eq!(*percents.0.borrow(), [45, 90]);
     assert!(fx.lib.self_person().unwrap().is_none());
     let meeting = meeting_by_source(&fx.lib, "other-tool-0");
     assert!(

@@ -40,6 +40,7 @@ use crate::audio::{decode_16k, file_sha256, hash_audio};
 use crate::finish::{
     ShaLookupCache, audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path,
 };
+use crate::recognition::JobProgress;
 
 pub use broscribe_core::import_files::MEDIA_EXTENSIONS;
 use broscribe_core::import_files::folder_media;
@@ -551,7 +552,6 @@ fn import_with_sha_cache(
         return Ok(ImportOutcome::existing(&m, &path));
     }
     let queue = Queue::open(env.lib.root())?;
-    let direct = matches!(request, Request::Direct(..));
     let (lease, stored) = match request {
         Request::Direct(opts, folder, check) => {
             // Probe the media before taking the library lock.
@@ -591,14 +591,17 @@ fn import_with_sha_cache(
             return Err(e);
         }
     };
-    let result = {
-        // A resumed import reports through its worker.
-        let progress = direct.then(|| crate::recognition::stored(env, &lease));
-        let env = progress.as_ref().map_or(*env, |progress| progress.env(env));
-        run_import(
-            &env, analysis, &lease, &path, &sha, bytes, handling, &resolved, sha_cache,
-        )
-    };
+    let result = run_import(
+        &JobProgress::new(env, &lease).env(env),
+        analysis,
+        &lease,
+        &path,
+        &sha,
+        bytes,
+        handling,
+        &resolved,
+        sha_cache,
+    );
     let mut result = if recover_interrupted_moves {
         result
     } else {

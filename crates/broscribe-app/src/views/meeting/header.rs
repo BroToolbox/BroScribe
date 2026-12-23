@@ -1,5 +1,6 @@
 //! Meeting facts, header actions, processing feedback and playback transport.
 
+use broscribe_core::activity::{ActivityKind, ActivityState};
 use broscribe_core::queue::{
     MANIFEST_KIND, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND,
     is_import_kind,
@@ -140,15 +141,33 @@ fn display_path(path: &Path) -> String {
 
 impl MeetingView {
     pub(super) fn job_display(&self, cx: &App) -> JobDisplay {
-        let jobs = &self.state.read(cx).jobs().active;
+        let state = self.state.read(cx);
+        let jobs = &state.jobs().active;
+        // The final pass of a draft names its session, not its meeting.
+        let session = self
+            .data
+            .as_ref()
+            .filter(|data| data.meeting.source == Source::Recording)
+            .and_then(|data| data.meeting.source_id.as_deref());
         JobDisplay {
-            processing: jobs
+            processing: state
+                .activity()
+                .read(cx)
+                .items()
                 .iter()
-                .find(|job| {
-                    job.meeting_id.as_ref() == Some(&self.meeting_id)
-                        && job.kind.as_deref().is_some_and(transcribes)
+                .find(|item| {
+                    item.state == ActivityState::Running
+                        && matches!(
+                            item.kind,
+                            ActivityKind::Transcription | ActivityKind::Import
+                        )
+                        && (item
+                            .meeting
+                            .as_ref()
+                            .is_some_and(|meeting| meeting.id == self.meeting_id)
+                            || (session.is_some() && item.session_id.as_deref() == session))
                 })
-                .map(|job| job.fraction.and_then(progress_value)),
+                .map(|item| item.progress.fraction.and_then(progress_value)),
             preparing_cache: self
                 .playback
                 .cache_job
@@ -251,7 +270,11 @@ impl MeetingView {
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::MeetingIdentifying).into(),
             ),
-            (_, Some(HeaderJob::Running), _) | (_, _, Some(_)) => (
+            (_, _, Some(Some(_))) => (
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::RecordSavingTranscribing).into(),
+            ),
+            (_, Some(HeaderJob::Running), _) | (_, _, Some(None)) => (
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
             ),
@@ -287,12 +310,21 @@ impl MeetingView {
         };
         let failed = kind == StatusKind::Failed;
         // Beside the announced status, so a new percentage is not read out.
-        let percent = live.flatten().filter(|_| {
-            !matches!(
-                phase,
-                ProcessingStatus::Provisional | ProcessingStatus::Analyzed
-            )
-        });
+        let percent = live
+            .flatten()
+            .filter(|_| phase != ProcessingStatus::Analyzed)
+            .map(|percent| {
+                let percent = percent_in(locale, percent);
+                if phase == ProcessingStatus::Provisional {
+                    i18n::fmt_in(
+                        locale,
+                        Key::RecordSavingTranscribingPercent,
+                        &[("percent", &percent)],
+                    )
+                } else {
+                    format!("· {percent}")
+                }
+            });
         let can_retry = matches!(data.audio, AudioSource::Available { .. });
         Some(
             div()
@@ -318,12 +350,8 @@ impl MeetingView {
                         ))
                         .when_some(percent, |row, percent| {
                             row.child(
-                                text_line(
-                                    "meeting-processing-percent",
-                                    Role::Label,
-                                    format!("· {}", percent_in(locale, percent)),
-                                )
-                                .text_role(TextRole::Caption),
+                                text_line("meeting-processing-percent", Role::Label, percent)
+                                    .text_role(TextRole::Caption),
                             )
                         }),
                 )

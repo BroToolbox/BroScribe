@@ -117,6 +117,7 @@ pub(super) fn work(ctx: &mut Ctx<'_>, json_progress: bool, once: bool) -> Result
     };
     let human = !json_progress && !ctx.json;
     let mut pipe_broken = false;
+    let mut printed = 0;
     let summary = {
         let out = &mut *ctx.out;
         let err = &mut *ctx.err;
@@ -130,6 +131,18 @@ pub(super) fn work(ctx: &mut Ctx<'_>, json_progress: bool, once: bool) -> Result
                     .and_then(|line| writeln!(out, "{line}"))
                     .and_then(|()| out.flush())
             } else if human {
+                // A measured job prints a line every 10 %.
+                if let (WorkerEventKind::Progress, None, Some(f)) =
+                    (e.event, &e.message, e.fraction)
+                {
+                    let tenth = (f * 10.0) as u8;
+                    if tenth <= printed {
+                        return;
+                    }
+                    printed = tenth;
+                } else if e.event == WorkerEventKind::JobStarted {
+                    printed = 0;
+                }
                 writeln!(out, "{}", human_line(e))
             } else {
                 Ok(())

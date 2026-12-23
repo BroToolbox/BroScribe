@@ -3238,6 +3238,11 @@ impl MeetingView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
+            cx.observe_in(
+                &state.read(cx).activity().clone(),
+                window,
+                |this, _, window, cx| this.state_changed(window, cx),
+            ),
             cx.observe(
                 &state.read(cx).model_catalog().clone(),
                 |this, catalog, cx| {
@@ -14874,6 +14879,64 @@ mod tests {
         );
     }
 
+    fn run_at_42_percent(
+        lib: &Library,
+        job: &broscribe_core::queue::JobId,
+    ) -> broscribe_core::queue::LeaseHandle {
+        let queue = Queue::open(lib.root())
+            .unwrap()
+            .with_heartbeat(Duration::from_millis(5));
+        let lease = queue
+            .claim(lib, job, &*NativePlatform::process_probe())
+            .unwrap()
+            .unwrap();
+        lease.advance(42);
+        while queue.get(job).unwrap().progress.is_none() {
+            std::thread::yield_now();
+        }
+        lease
+    }
+
+    #[gpui::test]
+    fn an_open_draft_shows_the_percent_of_its_final_pass(cx: &mut TestAppContext) {
+        let session = "s-20260109-120000-beef";
+        let (handle, app, lib, _, _dir) = open_edited(cx, |m, _| {
+            m.source = broscribe_core::schema::Source::Recording;
+            m.source_id = Some(session.into());
+            m.processing.status = ProcessingStatus::Provisional;
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        let job = lib
+            .write(|tx| {
+                Queue::open(lib.root())?.enqueue(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session, "journal_dir": "synthetic"}),
+                )
+            })
+            .unwrap();
+        let _lease = run_at_42_percent(&lib, &job);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for (id, expected) in [
+            (
+                "meeting-processing",
+                (
+                    "Status",
+                    "Draft transcript · the final transcript replaces it when it’s ready",
+                ),
+            ),
+            (
+                "meeting-processing-percent",
+                ("Label", "Transcribing · 42%"),
+            ),
+        ] {
+            assert_eq!(tree.read(tree.find(id)), expected);
+        }
+    }
+
     #[gpui::test]
     fn meeting_header_processing_and_load_states_offer_bound_recovery(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
@@ -14919,23 +14982,13 @@ mod tests {
             report(&mut visual, "meeting-processing").1,
             "Queued · 1 job ahead"
         );
-        app.update(&mut visual, |app, cx| {
-            app.daemon_progress(
-                &broscribe_ipc::JobProgress {
-                    job_id: job.as_str().into(),
-                    kind: broscribe_core::queue::REPROCESS_KIND.into(),
-                    meeting_id: Some(fixture.meeting.clone()),
-                    phase: "progress".into(),
-                    fraction: Some(0.42),
-                    failure_attempt: None,
-                    message: None,
-                },
-                cx,
-            )
-        });
+        // Another process runs it: only the queue knows its percent.
+        let _lease = run_at_42_percent(&lib, &job);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
         assert_eq!(
             report(&mut visual, "meeting-processing"),
-            ("Status".to_owned(), "Transcribing…".to_owned()),
+            ("Status".to_owned(), "Transcribing".to_owned()),
             "the announced status must not change with the percentage"
         );
         let commands = calls(dir.path()).len();

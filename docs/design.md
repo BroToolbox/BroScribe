@@ -1910,14 +1910,17 @@ Human-readable transcript output calls unnamed speakers “Voice N” and qualif
 Activity reads the queue and current lease progress without claiming work.
 Rows include a state in words and a measured fraction when available. Recording
 transcription, imports and reprocessing measure their speech recognition: the
-samples recognised out of the speech found, track by track, in whole percents
-that never go back within a run. Recognition ends at 90 %, because naming
-speakers, encoding and publication follow without a number. Until something is
-measured, a job says “In progress” without one. Each new percent goes to
-`job.json` under the run's own lease, also for an import the app or a terminal
-runs directly. That write waits at most 10 ms for the queue, otherwise it skips
-the percent, and it never touches the recording journal. The agent passes the
-same value to the app. Percentages stay outside announced statuses. Terminal
+samples recognised out of all the speech of the job, in whole percents. A job
+says “In progress” without a number until every track is measured. Recognition
+ends at 90 %, because naming speakers, encoding and publication follow without
+one. The percent never goes back within a claim, also when a pass is repeated.
+It lives in the lease handle, and the lease's own five-second heartbeat stores
+it in `job.json` after checking the token. Nothing else writes it, so a replaced
+claim cannot. Worker events carry the same accepted value. The meeting page
+reads the same Activity row, also for a direct reprocessing and for the final
+pass of an open draft, whose warning stays beside the percent. Percentages stay
+outside announced statuses. `queue work` prints a line every 10 % in a terminal.
+Terminal
 failures say so in their titles, for example “Summary failed” or “Draft
 transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start
