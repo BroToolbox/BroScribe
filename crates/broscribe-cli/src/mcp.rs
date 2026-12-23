@@ -67,7 +67,7 @@ use broscribe_models::{ExecutionContext, SpeakerEmbedder};
 use broscribe_pipeline::retention::RetentionReport;
 use broscribe_pipeline::vectors::{SearchPublication, indexed_publications};
 use broscribe_pipeline::{retention, vectors};
-use broscribe_platform::{SecretStore, resolve_paths};
+use broscribe_platform::{ResolvedPaths, SecretStore, resolve_paths};
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -143,13 +143,17 @@ impl ServerRuntime {
         }
     }
 
-    pub(super) fn resolve_paths(self, deps: &Deps) -> Result<broscribe_platform::ResolvedPaths> {
-        match self.env_selectors() {
+    /// The folders of the admitted profile `data_dir`, with its own cache.
+    fn resolve_paths(self, deps: &Deps, data_dir: &Path) -> Result<ResolvedPaths> {
+        let mut paths = match self.env_selectors() {
             crate::EnvSelectors::Process => resolve_paths(deps.paths.as_ref()),
             crate::EnvSelectors::Ignore => {
                 broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
             }
-        }
+        }?;
+        paths.data_dir = data_dir.to_owned();
+        paths.cache_dir = broscribe_core::maintenance::profile_storage(data_dir, &paths.cache_dir);
+        Ok(paths)
     }
 }
 
@@ -219,7 +223,7 @@ where
         .root()
         .canonicalize()
         .map_err(|error| Error::io("resolving the BroScribe library", error))?;
-    let lib = Library::open_existing(canonical)?.with_cleanup_profile(&data_dir);
+    let lib = Library::open_existing(canonical)?;
     let (mut server, requests) = Server::new(deps, lib, data_dir);
     server.mode = admission.mode();
     server.profile_claims_error = admission.profile_claims_error();
@@ -233,7 +237,7 @@ where
 /// and every blocking task the server started has ended.
 fn run<R, W>(
     deps: &Deps,
-    server: Server,
+    mut server: Server,
     mut requests: mpsc::Receiver<WorkerJob>,
     reader: R,
     writer: W,
@@ -243,8 +247,11 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    // Resolved once: a profile marker that later cannot be read must not
+    // point a deletion at the default profile's cache.
+    let paths = runtime_mode.resolve_paths(deps, &server.data_dir)?;
+    server.lib = crate::library_on_profile(deps, &paths, server.lib);
     let lib = server.lib.clone();
-    let data_dir = server.data_dir.clone();
     let text_models_ttl = server.text_models.ttl;
     let embedder_clock: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
     let evict_wake = Arc::clone(&server.text_models.wake);
@@ -336,10 +343,11 @@ where
                 WorkerJob::Command(mut job) => {
                     let reply = Arc::new(Mutex::new(job.reply.take()));
                     let thread_reply = Arc::clone(&reply);
+                    let paths = paths.clone();
                     if let Err(err) = std::thread::Builder::new()
                         .name("broscribe-mcp-command".into())
                         .spawn_scoped(scope, move || {
-                            job.run_with_reply(deps, runtime_mode, thread_reply)
+                            job.run_with_reply(deps, paths, runtime_mode, thread_reply)
                         })
                         && let Some(tx) = reply.lock().unwrap_or_else(|e| e.into_inner()).take()
                     {
@@ -368,15 +376,13 @@ where
                     let _ = job.reply.send(samples);
                 }
                 WorkerJob::Retention { target, reply } => {
-                    let result = runtime_mode.resolve_paths(deps).and_then(|paths| {
-                        retention::apply_targets(
-                            &lib,
-                            &data_dir,
-                            deps.process.as_ref(),
-                            std::slice::from_ref(&target),
-                            &paths.cache_dir,
-                        )
-                    });
+                    let result = retention::apply_targets(
+                        &lib,
+                        &paths.data_dir,
+                        deps.process.as_ref(),
+                        std::slice::from_ref(&target),
+                        &paths.cache_dir,
+                    );
                     let _ = reply.send(result);
                 }
             }
@@ -402,7 +408,7 @@ fn init_tracing() {
 /// Whether the request that owns some work was cancelled by the client (or
 /// the client went away).
 #[derive(Clone)]
-struct Cancel(Arc<dyn Fn() -> bool + Send + Sync>);
+pub(crate) struct Cancel(Arc<dyn Fn() -> bool + Send + Sync>);
 
 impl Cancel {
     fn of(ctx: &RequestContext<RoleServer>) -> Self {
@@ -410,12 +416,12 @@ impl Cancel {
         Self(Arc::new(move || token.is_cancelled()))
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         (self.0)()
     }
 
     /// `cancelled` once the request was cancelled.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.is_cancelled() {
             Err(cancelled())
         } else {
@@ -424,7 +430,7 @@ impl Cancel {
     }
 }
 
-fn cancelled() -> Error {
+pub(crate) fn cancelled() -> Error {
     Error::Service {
         code: CANCELLED,
         message: "the client cancelled the request".into(),
@@ -1232,7 +1238,8 @@ struct Server {
 #[derive(Clone, Default)]
 struct Hooks {
     /// Called once a write passed its first cancellation check, before the
-    /// enabled check and the library lock.
+    /// enabled check and the library lock, or once an edit preview passed
+    /// both, before it waits for the edit history.
     admitted: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called when a write's blocking work ended: its error code, if any.
     ended: Option<Arc<dyn Fn(Option<&'static str>) + Send + Sync>>,
@@ -1259,7 +1266,7 @@ impl Server {
     fn new(deps: &Deps, lib: Library, data_dir: PathBuf) -> (Self, mpsc::Receiver<WorkerJob>) {
         let (jobs, requests) = mpsc::channel(WORKER_QUEUE);
         let server = Self {
-            lib: lib.with_cleanup_profile(&data_dir),
+            lib,
             data_dir,
             mode: broscribe_core::maintenance::Mode::Normal,
             profile_claims_error: None,
@@ -1877,8 +1884,8 @@ impl Server {
         reply(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = ops::IdentityCheckDecision {
-                    meeting_id: MeetingId::parse(&p.meeting_id)?,
-                    speaker_id: p.speaker_id.parse()?,
+                    meeting_id: meeting_id(&p.meeting_id)?,
+                    speaker_id: speaker_id(&p.speaker_id)?,
                     person_id: broscribe_core::PersonId::parse(&p.person_id)?,
                     revision: p.revision,
                 };
@@ -1958,12 +1965,8 @@ impl Server {
                         "give both meeting_id and speaker_id".into(),
                     ));
                 }
-                let mid = p.meeting_id.as_deref().map(MeetingId::parse).transpose()?;
-                let sid = p
-                    .speaker_id
-                    .as_deref()
-                    .map(|s| s.parse::<SpeakerId>())
-                    .transpose()?;
+                let mid = p.meeting_id.as_deref().map(meeting_id).transpose()?;
+                let sid = p.speaker_id.as_deref().map(speaker_id).transpose()?;
                 let model = &config.profile.speaker_embedding;
                 let (person_id, reopened) = lib.write(|tx| {
                     cancel.check()?;
@@ -2363,22 +2366,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<UndoLiveNameParams>,
     ) -> CallToolResult {
-        let mut result = self
-            .gated_write(&ctx, move |lib, _, cancel| {
-                let meeting = MeetingId::parse(&p.meeting_id)?;
-                let speaker = SpeakerId::parse(&p.speaker_id)?;
-                let undone = ops::with_index_checked(
-                    &lib,
-                    || cancel.check(),
-                    |tx, index| crate::cmd::undo_recording_name(tx, index, &meeting, speaker),
-                )?;
-                Ok(json!({"meeting_id": meeting, "speaker_id": speaker, "undone": undone}))
-            })
-            .await;
-        if let Ok(value) = &mut result {
-            value["agent_notified"] = self.kick_agent().await.into();
-        }
-        reply_value(result)
+        reply_value(self.undo_live_name(&ctx, p).await)
     }
 
     #[tool(
@@ -2681,15 +2669,8 @@ impl Server {
             .await?;
         let mut value = crate::to_value(&outcome)?;
         value["meeting_id"] = json!(id);
-        if let Some(target) = outcome.retention {
-            if let Some(code) = self
-                .refresh_vectors(vec![target.revision().clone()], search_config)
-                .await
-            {
-                value["vectors_error"] = code.into();
-            }
-            self.report_retention(target, &mut value).await?;
-        }
+        self.after_identity(outcome.retention, search_config, &mut value)
+            .await?;
         self.kick_agent().await;
         Ok(value)
     }
@@ -2749,15 +2730,8 @@ impl Server {
             .await?;
         let mut value = crate::to_value(&outcome)?;
         value["meeting_id"] = json!(id);
-        if let Some(target) = outcome.retention {
-            if let Some(code) = self
-                .refresh_vectors(vec![target.revision().clone()], search_config)
-                .await
-            {
-                value["vectors_error"] = code.into();
-            }
-            self.report_retention(target, &mut value).await?;
-        }
+        self.after_identity(outcome.retention, search_config, &mut value)
+            .await?;
         self.kick_agent().await;
         Ok(value)
     }
@@ -2936,6 +2910,51 @@ impl Server {
             Err(error) => value["retention_error"] = error.code().into(),
         }
         Ok(())
+    }
+
+    /// Search and retention for the transcript a committed identity change
+    /// published; failures are reported beside its result.
+    async fn after_identity(
+        &self,
+        target: Option<RetentionTarget>,
+        config: Arc<Config>,
+        value: &mut Value,
+    ) -> Result<()> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        if let Some(code) = self
+            .refresh_vectors(vec![target.revision().clone()], config)
+            .await
+        {
+            value["vectors_error"] = code.into();
+        }
+        self.report_retention(target, value).await
+    }
+
+    async fn undo_live_name(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        p: UndoLiveNameParams,
+    ) -> Result<Value> {
+        let meeting = meeting_id(&p.meeting_id)?;
+        let speaker = speaker_id(&p.speaker_id)?;
+        let id = meeting.clone();
+        let (undone, publication, search_config) = self
+            .gated_write(ctx, move |lib, config, cancel| {
+                let (undone, publication) = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| crate::cmd::undo_recording_name(tx, index, &id, speaker),
+                )?;
+                Ok((undone, publication, config))
+            })
+            .await?;
+        let mut value = json!({"meeting_id": meeting, "speaker_id": speaker, "undone": undone});
+        self.after_identity(publication.retention_target(), search_config, &mut value)
+            .await?;
+        value["agent_notified"] = self.kick_agent().await.into();
+        Ok(value)
     }
 
     async fn name(&self, ctx: &RequestContext<RoleServer>, p: NameSpeakerParams) -> Result<Value> {
@@ -3157,6 +3176,7 @@ impl ServerHandler for Server {
              Live suggestions are provisional. Diagnostics: counts and capabilities. \
              CLI/app: meeting deletion, speaker merges, generation. \
              Long calls support progressToken and cancellation. \
+             A cancelled call gets no answer: read back what it may have changed. \
              Cite meeting ID, offset and speaker. Transcript: meeting://<id>/transcript.md.",
         )
     }
@@ -4446,7 +4466,7 @@ mod tests {
         }
     }
 
-    fn deps(root: &Path) -> Deps {
+    pub(super) fn deps(root: &Path) -> Deps {
         use broscribe_platform::fakes::{
             FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
             FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
@@ -4480,7 +4500,7 @@ mod tests {
 
     /// One `done` meeting with two speakers (centroids of the default
     /// embedding model, no recording), written through core and indexed.
-    fn seed(lib_dir: &Path) -> MeetingId {
+    pub(super) fn seed(lib_dir: &Path) -> MeetingId {
         let lib = Library::open(lib_dir).unwrap();
         let id = lib.new_meeting_id().unwrap();
         let started = chrono::DateTime::parse_from_rfc3339("2026-10-05T14:00:00-03:00").unwrap();
@@ -4532,7 +4552,7 @@ mod tests {
 
     /// Every file of the library but its lock files and the rebuildable
     /// index: meetings, people, voiceprints and the queue.
-    fn library_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub(super) fn library_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
@@ -4978,6 +4998,70 @@ mod tests {
             library_files(&lib_dir) == before,
             "the cancelled forget changed the library"
         );
+    }
+
+    /// Edit previews wait for a running edit without holding up the
+    /// connection: other requests are answered and a waiting preview can be
+    /// cancelled. One still waiting when MCP is turned off reads nothing.
+    #[test]
+    fn edit_previews_waiting_for_an_edit_leave_the_connection_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let data_dir = tmp.path().join("data");
+        let (mut server, requests) = Server::new(&deps, lib, data_dir.clone());
+        let (admitted_tx, admitted) = std_mpsc::channel();
+        server.hooks.admitted = Some(Arc::new(move || admitted_tx.send(()).unwrap()));
+        // As an edit does while it waits for the library.
+        let history = Arc::clone(&server.edit_history);
+        let (held_tx, held) = std_mpsc::channel();
+        let (release, release_rx) = std_mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _edit = history.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held.recv_timeout(BARRIER).expect("an edit is running");
+        serve_script(&deps, server, requests, move |mut c| async move {
+            let preview = json!({ "edit": {
+                "action": "remove_sample", "person": "Ana Example", "sample_id": "vp-synthetic",
+            }});
+            c.call(1, "edit_meeting_session", preview).await;
+            c.call(
+                2,
+                "edit_meeting_session",
+                json!({ "edit": { "action": "unconfirm", "meeting": id.as_str(), "speaker": "S1" } }),
+            )
+            .await;
+            for _ in 0..2 {
+                admitted
+                    .recv_timeout(BARRIER)
+                    .expect("both previews reached the history");
+            }
+            c.cancel(1).await;
+            c.call(3, "get_meeting", json!({ "meeting_id": id.as_str() }))
+                .await;
+            c.ok(3).await;
+            Config::update(&data_dir, |config| {
+                config.mcp.enabled = Some(false);
+                Ok(())
+            })
+            .unwrap();
+            release.send(()).unwrap();
+            let refused = c.answer(2).await;
+            let error = &refused["result"]["structuredContent"]["error"];
+            assert_eq!(error["code"], "mcp_disabled", "{refused}");
+            assert!(
+                !c.seen
+                    .iter()
+                    .any(|m| m["id"] == 1 && m.get("method").is_none()),
+                "a cancelled preview is never answered: {:?}",
+                c.seen
+            );
+        });
+        holder.join().unwrap();
     }
 
     /// A forget still running when its connection ends purges every cached

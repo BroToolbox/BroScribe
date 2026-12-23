@@ -465,6 +465,19 @@ impl LibrarySource {
     }
 }
 
+/// `lib` bound to the profile of `paths`, whose cache folder is already the
+/// profile's own ([`broscribe_core::maintenance::profile_storage`]).
+pub(crate) fn library_on_profile(deps: &Deps, paths: &ResolvedPaths, lib: Library) -> Library {
+    lib.with_cleanup_profile(&paths.data_dir)
+        .with_playback_cache(&broscribe_platform::stable_path(&paths.cache_dir))
+        .with_managed_media_roots([
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            deps.paths.data_dir(),
+            deps.paths.cache_dir(),
+        ])
+}
+
 /// One command invocation: dependencies, resolved folders and output streams.
 pub(crate) struct Ctx<'a> {
     pub deps: &'a Deps,
@@ -485,6 +498,9 @@ pub(crate) struct Ctx<'a> {
     pub(crate) request_library: Option<PathBuf>,
     /// Cancellation belongs to a single MCP invocation.
     pub(crate) request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// That request's own cancellation, seen before its dropped handler
+    /// raises `request_cancel`.
+    pub(crate) request_token: Option<mcp::Cancel>,
     pub(crate) request_progress: Option<tokio::sync::watch::Sender<Option<(f64, f64)>>>,
     pub(crate) request_edit_history:
         Option<std::sync::Arc<std::sync::Mutex<cmd::identity_review::EditHistory>>>,
@@ -538,6 +554,7 @@ impl Ctx<'_> {
                 request_input: None,
                 request_library: None,
                 request_cancel: None,
+                request_token: None,
                 request_progress: None,
                 request_edit_history: None,
                 capture_json: false,
@@ -560,12 +577,24 @@ impl Ctx<'_> {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
         {
-            return Err(Error::Service {
-                code: "cancelled",
-                message: "the client cancelled the request".into(),
-            });
+            return Err(mcp::cancelled());
         }
-        Ok(())
+        self.request_token
+            .as_ref()
+            .map_or(Ok(()), mcp::Cancel::check)
+    }
+
+    /// Whether `flag` was raised or this request cancelled, for work that
+    /// stops itself.
+    pub(crate) fn stop_check(
+        &self,
+        flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let (flag, token) = (flag.clone(), self.request_token.clone());
+        std::sync::Arc::new(move || {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+                || token.as_ref().is_some_and(mcp::Cancel::is_cancelled)
+        })
     }
 
     pub(crate) fn input_json<T: serde::de::DeserializeOwned>(&self, command: &str) -> Result<T> {
@@ -686,25 +715,15 @@ impl Ctx<'_> {
 
     /// Explicit initialization paths (import and setup) may create the library.
     pub fn create_library(&self, config: &Config) -> Result<Library> {
-        Library::open(self.resolved_library_path(config).0).map(|lib| self.library_profile(lib))
+        Library::open(self.resolved_library_path(config).0)
+            .map(|lib| library_on_profile(self.deps, &self.paths, lib))
     }
 
     /// Commands on an existing library never create a folder on a wrong path.
     /// Missing libraries report `not_found`, including for write operations.
     pub fn library_existing(&self, config: &Config) -> Result<Library> {
         Library::open_existing(self.resolved_library_path(config).0)
-            .map(|lib| self.library_profile(lib))
-    }
-
-    fn library_profile(&self, lib: Library) -> Library {
-        lib.with_cleanup_profile(self.data_dir())
-            .with_playback_cache(&broscribe_platform::stable_path(&self.paths.cache_dir))
-            .with_managed_media_roots([
-                self.data_dir().to_owned(),
-                self.paths.cache_dir.clone(),
-                self.deps.paths.data_dir(),
-                self.deps.paths.cache_dir(),
-            ])
+            .map(|lib| library_on_profile(self.deps, &self.paths, lib))
     }
 
     /// Attempt the one-time Review backfill when writes are admitted.
