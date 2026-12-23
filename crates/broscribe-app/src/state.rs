@@ -72,10 +72,17 @@ struct ShownMeeting {
 #[derive(Clone)]
 pub(crate) struct MeetingPlace {
     pub notes_draft: Option<crate::views::meeting::NotesDraft>,
+    pub line_drafts: Vec<crate::views::meeting::LineDraft>,
     pub tab: crate::views::meeting::MeetingTab,
     pub playback_s: f64,
     pub transcript: gpui::ListOffset,
     pub overview: gpui::Point<gpui::Pixels>,
+}
+
+impl MeetingPlace {
+    fn has_unsaved_text(&self) -> bool {
+        self.notes_draft.is_some() || !self.line_drafts.is_empty()
+    }
 }
 
 /// What one watched generation job read: the job, and the meeting's title
@@ -2359,7 +2366,7 @@ impl AppState {
         // explicit save/discard, even when many other meetings are opened.
         let mut clean = 0;
         self.meeting_places.retain(|(_, place)| {
-            if place.notes_draft.is_some() {
+            if place.has_unsaved_text() {
                 return true;
             }
             clean += 1;
@@ -2370,19 +2377,24 @@ impl AppState {
     pub(crate) fn pending_notes(&self, active: Option<&MeetingId>) -> Option<MeetingId> {
         self.meeting_places
             .iter()
-            .find(|(id, place)| Some(id) != active && place.notes_draft.is_some())
+            .find(|(id, place)| Some(id) != active && place.has_unsaved_text())
             .map(|(id, _)| id.clone())
     }
 
     pub(crate) fn review_notes(&mut self, id: &MeetingId) {
         if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
-            place.tab = crate::views::meeting::MeetingTab::Notes;
+            place.tab = if place.line_drafts.is_empty() {
+                crate::views::meeting::MeetingTab::Notes
+            } else {
+                crate::views::meeting::MeetingTab::Transcript
+            };
         }
     }
 
     pub(crate) fn discard_notes_draft(&mut self, id: &MeetingId) {
         if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
             place.notes_draft = None;
+            place.line_drafts.clear();
         }
     }
 

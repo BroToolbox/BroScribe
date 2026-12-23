@@ -39,6 +39,7 @@
 mod about;
 mod document;
 pub(crate) use document::{NotesDraft, confirm_pending_notes, notes_exit_blocked, pending_notes};
+pub(crate) use saved_transcript::LineDraft;
 mod follow_up;
 mod header;
 mod history;
@@ -3050,6 +3051,7 @@ pub struct MeetingView {
     transcript_menu: Option<kit::RowPopup>,
     transcript_copy_status: Option<saved_transcript::CopyStatus>,
     transcript_text_edit: Option<saved_transcript::TranscriptTextEdit>,
+    line_drafts: Vec<LineDraft>,
     transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
     transcript_edit_generation: u64,
     vector_refresh_failed: Option<MeetingCause>,
@@ -3295,7 +3297,9 @@ impl MeetingView {
             // Playback this view started ends with it; the app no longer
             // counts it as shown.
             cx.on_release(move |this, cx| {
+                this.keep_line_draft(cx);
                 let place = crate::state::MeetingPlace {
+                    line_drafts: std::mem::take(&mut this.line_drafts),
                     notes_draft: this.notes.draft(this.state.read(cx).library().root(), cx),
                     // The rail sits beside the main tab in a wide window.
                     tab: if this.tab == MeetingTab::Speakers && !this.stacked {
@@ -3397,6 +3401,10 @@ impl MeetingView {
             transcript_menu: None,
             transcript_copy_status: None,
             transcript_text_edit: None,
+            line_drafts: restore_place
+                .as_ref()
+                .map(|place| place.line_drafts.clone())
+                .unwrap_or_default(),
             transcript_split_edit: None,
             transcript_edit_generation: 0,
             vector_refresh_failed: None,
@@ -3776,6 +3784,7 @@ impl MeetingView {
                 self.close_merge(cx);
                 let was_editing =
                     self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
+                self.keep_line_draft(cx);
                 if let Some(prev) = self.transcript_text_edit.take() {
                     self.stop_transcript_edit_previews(cx);
                     self.remeasure_transcript_line(&prev.segment_ids);
@@ -4032,6 +4041,7 @@ impl MeetingView {
                 self.samples.stop(&self.state, cx);
                 self.sample_cursor = SampleCursor::default();
                 self.end_naming(cx);
+                self.keep_line_draft(cx);
                 self.transcript_text_edit = None;
                 self.transcript_split_edit = None;
                 self.speaker_details = None;
@@ -4404,19 +4414,20 @@ impl MeetingView {
         });
         let current_fence = SpeakerFence::of(&data.meeting);
         let mut closed_editors: Vec<Vec<u32>> = Vec::new();
-        if self.transcript_text_edit.as_ref().is_some_and(|edit| {
-            edit.fence != current_fence
-                || !data
-                    .lines
-                    .iter()
-                    .any(|line| line.segment_ids == edit.segment_ids)
-                || !saved_transcript::line_fingerprints_match(
-                    &data.meeting,
-                    &edit.segment_ids,
-                    &edit.fingerprints,
-                )
-        }) && let Some(edit) = self.transcript_text_edit.take()
-        {
+        let edited_line_shown = self.transcript_text_edit.as_ref().is_some_and(|edit| {
+            saved_transcript::unchanged_line(&data, &edit.segment_ids, &edit.fingerprints)
+                .is_some_and(|ix| self.transcript_row(ix).is_some())
+        });
+        if edited_line_shown {
+            // Regrouped speakers don't change the words being edited. Save
+            // checks the speakers now shown.
+            if let Some(edit) = &mut self.transcript_text_edit {
+                edit.fence = current_fence.clone();
+            }
+        } else {
+            self.keep_line_draft(cx);
+        }
+        if !edited_line_shown && let Some(edit) = self.transcript_text_edit.take() {
             let had_focus = edit.form_focus.contains_focused(window, cx);
             self.stop_transcript_edit_previews(cx);
             closed_editors.push(edit.segment_ids);
@@ -4450,6 +4461,8 @@ impl MeetingView {
             }
             closed_editors.push(ids);
         }
+        // A save can finish after its editor closed.
+        self.line_drafts.retain(|draft| !draft.saved_in(&data));
         self.notes.sync(&data.meeting, window, cx);
         // An async translation can arrive while the original is being edited.
         // Leave the original visible and focused until the editor closes.
@@ -17525,5 +17538,78 @@ mod lane_tests {
             assert_eq!(view.data.as_ref().unwrap().lines[1].text, "bravo");
             assert_eq!(view.focused_transcript_row(window), Some(1));
         });
+    }
+
+    #[gpui::test]
+    fn typed_line_text_survives_the_rail_a_regrouping_and_other_tabs(cx: &mut TestAppContext) {
+        use crate::views::person_picker::fixtures;
+        let (meeting, visual, _app, lib, s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
+        let id = &s.meeting;
+        let type_in = |visual: &mut gpui::VisualTestContext, line, text: &str| {
+            meeting.update_in(visual, |view, window, cx| {
+                view.open_transcript_text_edit(line, window, cx);
+                let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+                input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+            });
+        };
+        let typed = |visual: &mut gpui::VisualTestContext| {
+            meeting.read_with(visual, |view, cx| {
+                let edit = view.transcript_text_edit.as_ref()?;
+                Some(edit.textarea.read(cx).value().to_string())
+            })
+        };
+        let kept = Some("Synthetic correction".to_owned());
+
+        type_in(visual, 0, "Synthetic correction");
+        for control in ["speaker-details-1", "speaker-name-1"] {
+            fixture::click_meeting_control(visual, control);
+            assert_eq!(typed(visual), kept, "{control}");
+            visual.simulate_keystrokes("escape");
+        }
+        // A background voice check groups two speakers.
+        let fence = SpeakerFence::of(&lib.load_meeting(id).unwrap());
+        ops::with_index(&lib, |tx, index| {
+            ops::group_speakers(
+                tx,
+                index,
+                id,
+                fixtures::sid(1),
+                &[fixtures::sid(3)],
+                GroupOrigin::Auto { score: 0.9 },
+                &fence,
+                &fixtures::voice_model(),
+                None,
+            )
+        })
+        .unwrap();
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        assert_eq!(typed(visual), kept);
+        meeting.update_in(visual, |view, window, cx| {
+            assert_ne!(view.shown_fence(), Some(fence));
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(typed(visual), None);
+        assert_eq!(
+            lib.load_meeting(id).unwrap().segments[0].text,
+            "Synthetic correction"
+        );
+        assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
+
+        type_in(visual, 1, "Second correction");
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
+        assert_eq!(typed(visual), None);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), Some(id.clone()));
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Transcript, cx);
+            view.open_transcript_text_edit(1, window, cx);
+        });
+        assert_eq!(typed(visual).as_deref(), Some("Second correction"));
+        // Cancel is a decision: nothing is kept.
+        meeting.update_in(visual, |view, window, cx| {
+            view.cancel_transcript_text_edit(window, cx)
+        });
+        assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
     }
 }

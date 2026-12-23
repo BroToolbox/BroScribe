@@ -40,6 +40,45 @@ pub(super) struct TranscriptTextEdit {
     pub(super) _subscription: Subscription,
 }
 
+impl TranscriptTextEdit {
+    /// The typed text, unless it says what the line already says.
+    fn draft(&self, cx: &App) -> Option<LineDraft> {
+        let text = self.textarea.read(cx).value();
+        let typed = text.trim();
+        (!typed.is_empty() && typed != self.current_text.trim()).then(|| LineDraft {
+            segment_ids: self.segment_ids.clone(),
+            fingerprints: self.fingerprints.clone(),
+            start: self.line_start,
+            text: text.to_string(),
+        })
+    }
+}
+
+/// Text from a line editor that closed without Save or Cancel. In memory
+/// only, like [`NotesDraft`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct LineDraft {
+    segment_ids: Vec<u32>,
+    fingerprints: Vec<ops::SegmentFingerprint>,
+    start: f64,
+    text: String,
+}
+
+impl LineDraft {
+    /// Whether a line made of its segments already says this.
+    pub(super) fn saved_in(&self, data: &MeetingData) -> bool {
+        data.lines.iter().any(|line| {
+            line.segment_ids
+                .iter()
+                .any(|id| self.segment_ids.contains(id))
+                && line
+                    .text
+                    .split_whitespace()
+                    .eq(self.text.split_whitespace())
+        })
+    }
+}
+
 pub(super) struct TranscriptSplitEdit {
     pub(super) generation: u64,
     pub(super) segment_ids: Vec<u32>,
@@ -66,6 +105,18 @@ pub(super) fn line_fingerprints_match(
                 .find(|s| s.id == *seg_id)
                 .is_some_and(|s| ops::segment_fingerprint(s) == *fp)
         })
+}
+
+/// The shown line made of exactly these segments, with the same words.
+pub(super) fn unchanged_line(
+    data: &MeetingData,
+    segment_ids: &[u32],
+    fingerprints: &[ops::SegmentFingerprint],
+) -> Option<usize> {
+    data.lines
+        .iter()
+        .position(|line| line.segment_ids == segment_ids)
+        .filter(|_| line_fingerprints_match(&data.meeting, segment_ids, fingerprints))
 }
 
 const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
@@ -580,6 +631,7 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
+        self.keep_line_draft(cx);
         if let Some(prev) = self.transcript_text_edit.take() {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
@@ -592,7 +644,13 @@ impl MeetingView {
         self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
-        let initial = line.text.clone();
+        let initial = self
+            .line_drafts
+            .iter()
+            .position(|draft| {
+                draft.segment_ids == line.segment_ids && draft.fingerprints == fingerprints
+            })
+            .map_or_else(|| line.text.clone(), |ix| self.line_drafts.remove(ix).text);
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(i18n::t(Key::MeetingLineText, cx))
@@ -633,6 +691,119 @@ impl MeetingView {
         });
         self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
+    }
+
+    /// Keeps changed text of the open line editor, before something other
+    /// than Save or Cancel closes it.
+    pub(super) fn keep_line_draft(&mut self, cx: &App) {
+        if let Some(draft) = self
+            .transcript_text_edit
+            .as_ref()
+            .and_then(|edit| edit.draft(cx))
+        {
+            self.line_drafts.push(draft);
+        }
+    }
+
+    /// Whether a line editor, open or closed, holds unsaved text.
+    pub(super) fn line_text_unsaved(&self, cx: &App) -> bool {
+        !self.line_drafts.is_empty()
+            || self
+                .transcript_text_edit
+                .as_ref()
+                .is_some_and(|edit| edit.draft(cx).is_some())
+    }
+
+    pub(super) fn discard_line_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_drafts.clear();
+        self.finish_transcript_text_edit(false, window, cx);
+    }
+
+    /// Kept line text, with a way back to its line while that is unchanged.
+    pub(super) fn line_draft_rows(&self, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+        let data = self.data.as_ref();
+        let can_edit = !self.translation.active()
+            && data.is_some_and(|data| data.meeting.processing.status == ProcessingStatus::Done);
+        self.line_drafts
+            .iter()
+            .enumerate()
+            .map(|(n, draft)| {
+                let line = data
+                    .and_then(|data| unchanged_line(data, &draft.segment_ids, &draft.fingerprints));
+                let message = if line.is_some() || data.is_none() {
+                    Key::MeetingLineUnsaved
+                } else {
+                    Key::MeetingLineUnsavedChanged
+                };
+                let time = format_clock(draft.start);
+                let message = i18n::fmt(message, &[("time", &time)], cx);
+                let copied = draft.text.clone();
+                let discarded = draft.clone();
+                div()
+                    .id(("line-draft-row", n))
+                    .role(Role::Group)
+                    .aria_label(message.clone())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .px(kit::SPACE_3)
+                    .py(kit::SPACE_1)
+                    .child(kit::status_line(
+                        ("line-draft", n),
+                        StatusKind::Attention,
+                        message,
+                        cx,
+                    ))
+                    .when_some(line, |row, ix| {
+                        let segment = draft.segment_ids[0];
+                        row.child(
+                            button(
+                                ("line-draft-edit", n),
+                                i18n::fmt(Key::MeetingLineEditAt, &[("time", &time)], cx),
+                                can_edit,
+                                cx,
+                                move |this, window, cx| {
+                                    this.reveal_transcript_segment(segment, false, window, cx);
+                                    this.open_transcript_text_edit(ix, window, cx);
+                                },
+                            )
+                            .ghost()
+                            .small(),
+                        )
+                    })
+                    .child(
+                        button(
+                            ("line-draft-copy", n),
+                            i18n::t(Key::MenuEditCopy, cx),
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                this.transcript_copy_status = Some(CopyStatus::Line);
+                                cx.notify();
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("line-draft-discard", n),
+                            i18n::t(Key::MeetingNotesDiscard, cx),
+                            true,
+                            cx,
+                            move |this, window, cx| {
+                                this.line_drafts.retain(|draft| *draft != discarded);
+                                this.detail_focus().clone().focus(window, cx);
+                                cx.notify();
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+            })
+            .collect()
     }
 
     pub(super) fn cancel_transcript_text_edit(
@@ -1107,6 +1278,7 @@ impl MeetingView {
         let fence = SpeakerFence::of(&data.meeting);
         self.dismiss_line_naming(window, cx);
         self.transcript_menu = None;
+        self.keep_line_draft(cx);
         if let Some(prev) = self.transcript_text_edit.take() {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
@@ -1932,6 +2104,7 @@ impl MeetingView {
         if self.transcript_speaker == key {
             return;
         }
+        self.keep_line_draft(cx);
         self.finish_transcript_text_edit(false, window, cx);
         self.finish_transcript_split_edit(false, window, cx);
         self.close_merge(cx);
