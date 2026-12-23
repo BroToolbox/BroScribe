@@ -16,7 +16,7 @@ use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
     PageKind, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
 };
-use super::schema::{PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
+use super::schema::{INDEX_V18_VERSION, PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
 use super::{Index, db, enum_str, fold, projection_json, text_hashes};
@@ -630,47 +630,87 @@ struct MeetingDetails {
     provisional_session_id: Option<String>,
 }
 
-fn matched_person(conn: &Connection, meeting: &str, people: &str) -> Result<Option<String>> {
-    use crate::names::folded_name;
-    let matches: Vec<_> = people
-        .split('\u{1f}')
-        .skip(1)
-        .step_by(2)
-        .map(folded_name)
-        .filter(|term| !term.is_empty())
-        .collect();
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
+/// The people part of a meeting's `meetings_fts` row, in its order: each
+/// participant as listed, then the linked people by name. Yields the person's
+/// ID, if linked, the name to show and the indexed text. `relations`:
+/// [`Index::relations_ready`].
+pub(super) fn people_texts(
+    conn: &Connection,
+    meeting: &str,
+    relations: bool,
+) -> Result<Vec<(Option<String>, String, String)>> {
+    let linked = if relations {
+        "SELECT person_id FROM person_meetings
+         WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')"
+    } else {
+        "SELECT person_id FROM participants WHERE meeting_id = ?1
+         UNION SELECT person_id FROM speakers
+         WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
+         UNION SELECT person_id FROM utterances WHERE meeting_id = ?1"
+    };
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT t.person_id, coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
                 coalesce(t.name, '') || ' ' || coalesce(t.email, '')
          FROM participants t LEFT JOIN people p ON p.id = t.person_id
-         WHERE t.meeting_id = ?1
-         UNION ALL
-         SELECT p.name, p.name FROM people p WHERE p.id IN (
-             SELECT person_id FROM participants WHERE meeting_id = ?1
-             UNION SELECT person_id FROM speakers WHERE meeting_id = ?1
-                AND assignment IN ('confirmed', 'auto')
-             UNION SELECT person_id FROM utterances WHERE meeting_id = ?1
-         )",
-        )
-        .map_err(db)?;
-    let mut candidates = statement.query([meeting]).map_err(db)?;
-    let mut best = None;
-    let mut best_score = 0;
-    while let Some(row) = candidates.next().map_err(db)? {
-        let name: String = row.get(0).map_err(db)?;
-        let key: String = row.get(1).map_err(db)?;
-        let key = folded_name(&format!("{name} {key}"));
-        let score = matches
-            .iter()
-            .filter(|term| key.contains(term.as_str()))
-            .count();
-        if score > best_score && !name.is_empty() {
-            best_score = score;
-            best = Some(name);
+         WHERE t.meeting_id = ?1 ORDER BY t.rowid",
+        &format!("SELECT id, name, name FROM people WHERE id IN ({linked}) ORDER BY name_fold, id"),
+    ] {
+        let mut statement = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = statement.query([meeting]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            out.push((
+                row.get(0).map_err(db)?,
+                row.get(1).map_err(db)?,
+                row.get(2).map_err(db)?,
+            ));
         }
     }
-    Ok(best)
+    Ok(out)
+}
+
+/// The first person whose indexed texts hold most of the words marked in
+/// `people` ([`MATCHED_PEOPLE`]), each counted once: an address may repeat a
+/// name. A linked person's roster entries and profile count together. `None`
+/// when the texts are not the indexed ones or every match spans two of them.
+fn matched_person(people: &str, texts: Vec<(Option<String>, String, String)>) -> Option<String> {
+    let mut plain = String::with_capacity(people.len());
+    let mut matches = Vec::new();
+    for (i, part) in people.split('\u{1f}').enumerate() {
+        let start = plain.len();
+        plain.push_str(part);
+        if i % 2 == 1 {
+            matches.push((start, plain.len()));
+        }
+    }
+    let mut found: Vec<(Option<String>, String, HashSet<String>)> = Vec::new();
+    let mut start = 0;
+    for (id, name, text) in texts {
+        let end = start + text.len();
+        if plain.get(start..end) != Some(text.as_str()) {
+            return None;
+        }
+        let known = found
+            .iter()
+            .position(|(known, ..)| id.is_some() && *known == id);
+        let entry = known.unwrap_or_else(|| {
+            found.push((id, name, HashSet::new()));
+            found.len() - 1
+        });
+        for &(from, to) in matches.iter().filter(|m| start <= m.0 && m.1 <= end) {
+            let marked = fold_search_text(&plain[from..to]);
+            found[entry]
+                .2
+                .extend(search_words(&marked).map(str::to_owned));
+        }
+        start = end + 1;
+    }
+    found
+        .into_iter()
+        .filter(|(_, name, words)| !name.is_empty() && !words.is_empty())
+        .rev() // `max_by_key` keeps the last of equals
+        .max_by_key(|(.., words)| words.len())
+        .map(|(_, name, _)| name)
 }
 
 /// Query text under construction with its positional parameters.
@@ -749,6 +789,21 @@ impl Sql {
         Ok(())
     }
 
+    /// Matches the transcript's full text. In one meeting the scan is bounded
+    /// to the range of its rows; [`Sql::meeting_filters`] still decides.
+    fn transcript_match(&mut self, q: &SearchQuery, text: &str) {
+        let n = self.bind(text.to_owned());
+        self.push(&format!(" AND utterances_fts MATCH ?{n}"));
+        if let Some(id) = &q.meeting {
+            let n = self.bind(id.as_str().to_owned());
+            self.push(&format!(
+                " AND utterances_fts.rowid BETWEEN
+                      (SELECT min(id) FROM utterances WHERE meeting_id = ?{n})
+                      AND (SELECT max(id) FROM utterances WHERE meeting_id = ?{n})"
+            ));
+        }
+    }
+
     /// Filters on the named person of utterance or window alias `alias`.
     fn person_filter(&mut self, q: &SearchQuery, alias: &str) {
         if let Some(person) = &q.person {
@@ -762,17 +817,28 @@ impl Sql {
 
     /// Filters meeting alias `m` on the person: named speakers,
     /// participants (linked person, name or e-mail) and people a line is
-    /// attributed to.
-    fn meeting_person_filter(&mut self, q: &SearchQuery) {
+    /// attributed to. `relations`: [`Index::relations_ready`].
+    fn meeting_person_filter(&mut self, q: &SearchQuery, relations: bool) {
         if let Some(person) = &q.person {
             let n = self.bind(fold(person));
             let ids = person_ids_sql(n);
+            let linked = if relations {
+                format!(
+                    "SELECT meeting_id FROM person_meetings
+                     WHERE relation IN ('participant', 'speaker', 'line') AND person_id IN ({ids})"
+                )
+            } else {
+                format!(
+                    "SELECT meeting_id FROM speakers
+                     WHERE assignment IN ('confirmed', 'auto') AND person_id IN ({ids})
+                     UNION SELECT meeting_id FROM participants WHERE person_id IN ({ids})
+                     UNION SELECT meeting_id FROM utterances WHERE person_id IN ({ids})"
+                )
+            };
             self.push(&format!(
-                " AND (m.id IN (SELECT meeting_id FROM speakers
-                               WHERE assignment IN ('confirmed', 'auto') AND person_id IN ({ids}))
+                " AND (m.id IN ({linked})
                        OR m.id IN (SELECT meeting_id FROM participants
-                                   WHERE person_id IN ({ids}) OR email_fold = ?{n} OR name_fold = ?{n})
-                       OR m.id IN (SELECT meeting_id FROM utterances WHERE person_id IN ({ids})))"
+                                   WHERE email_fold = ?{n} OR name_fold = ?{n}))"
             ));
         }
     }
@@ -1182,24 +1248,32 @@ impl Index {
         };
         let labels = self.version >= LABELS_VERSION;
         let Some(text) = text else {
-            // Drive unfiltered transcript listings from `meetings_started`
+            // Drive transcript listings from `meetings_started`
             // (`started_unix DESC, id`) so SQLite stops after the requested
-            // page instead of sorting every utterance in the library. When a
-            // person filter is supplied (without a single-meeting scope), run a
-            // tiny index-only cardinality probe on `utterances_person`: broad
-            // speakers (≥ 257 utterances) win 100–500× from meetings-first,
-            // while sparse speakers stay on the utterances-first index plan.
+            // page instead of sorting every matching utterance. When a person
+            // filter is supplied (without a single-meeting scope), run a tiny
+            // index-only cardinality probe on `utterances_person`: speakers
+            // with 257 utterances and more than this read takes win 100–500×
+            // from meetings-first, while the others, who might never fill it,
+            // stay on the utterances-first index plan.
             let drive_from_meetings = if q.person.is_none() {
                 true
             } else if q.meeting.is_some() {
                 false
             } else {
-                self.person_utterances_at_least(q, 257)?
+                self.person_utterances_at_least(q, take.clamp(256, MAX_PAGE_SIZE) + 1)?
             };
             let mut sql = Sql::new(hit_columns(labels));
             if drive_from_meetings {
+                // Else a source or app filter picks its own index, and every
+                // line it leaves is sorted before the first is returned.
+                let by_date = if q.meeting.is_none() && self.version >= INDEX_V18_VERSION {
+                    "INDEXED BY meetings_started"
+                } else {
+                    ""
+                };
                 sql.push(&format!(
-                    "u.text, m.started_unix, u.id FROM {} m CROSS JOIN utterances u ON u.meeting_id = m.id{}",
+                    "u.text, m.started_unix, u.id FROM {} m {by_date} CROSS JOIN utterances u ON u.meeting_id = m.id{}",
                     self.dated_meetings(),
                     hit_joins_from_meetings(labels),
                 ));
@@ -1213,6 +1287,19 @@ impl Index {
             }
             sql.push(" WHERE 1 = 1");
             sql.person_filter(q, "u");
+            if let Some(person) = &q.person
+                && drive_from_meetings
+                && self.relations_ready()?
+            {
+                // Skips the meetings they never spoke in, however old theirs
+                // are. `= 1` keeps SQLite on the date-ordered scan.
+                let n = sql.bind(fold(person));
+                sql.push(&format!(
+                    " AND (m.id IN (SELECT meeting_id FROM person_meetings
+                           WHERE relation IN ('speaker', 'line') AND person_id IN ({}))) = 1",
+                    person_ids_sql(n)
+                ));
+            }
             sql.meeting_filters(q, voices)?;
             match after {
                 None => {}
@@ -1276,8 +1363,7 @@ impl Index {
                  JOIN {meetings} m ON m.id = u.meeting_id
                  WHERE 1 = 1",
             ));
-            let n = sql.bind(text.clone());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, &text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(
@@ -1294,8 +1380,7 @@ impl Index {
                      JOIN {meetings} m ON m.id = u.meeting_id
                      WHERE 1 = 1",
             ));
-            let n = sql.bind(text.clone());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, &text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(") SELECT uid, score, started, mid, st, seg FROM hits WHERE 1 = 1");
@@ -1447,8 +1532,7 @@ impl Index {
                      JOIN {meetings} m ON m.id = u.meeting_id
                      WHERE 1 = 1",
                 ));
-                let n = sql.bind(text.clone());
-                sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+                sql.transcript_match(q, &text);
                 sql.person_filter(q, "u");
                 sql.meeting_filters(q, &voices)?;
                 sql.push(
@@ -1593,8 +1677,7 @@ impl Index {
              JOIN {meetings} m ON m.id = u.meeting_id
              WHERE 1 = 1"
         ));
-        let n = sql.bind(text.to_owned());
-        sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+        sql.transcript_match(q, text);
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;
         sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
@@ -1648,6 +1731,10 @@ impl Index {
         limit: Option<usize>,
         voices: &MeetingVoices,
     ) -> Result<Vec<SearchHit>> {
+        if let (None, Some(limit)) = (text, limit) {
+            let rows = self.keyword_page_rows(q, None, limit, voices)?;
+            return Ok(rows.into_iter().map(|(hit, _)| hit).collect());
+        }
         let labels = self.version >= LABELS_VERSION;
         // Defer snippet() and display-name joins until after bm25 ranking + LIMIT
         // when searching with text and a limit, matching `keyword_page_rows`.
@@ -1660,8 +1747,7 @@ impl Index {
                  JOIN {meetings} m ON m.id = u.meeting_id
                  WHERE 1 = 1"
             ));
-            let n = sql.bind(text.to_owned());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
@@ -1710,8 +1796,7 @@ impl Index {
         }
         sql.push(" WHERE 1 = 1");
         if let Some(text) = text {
-            let n = sql.bind(text.to_owned());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, text);
         }
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;
@@ -1720,7 +1805,6 @@ impl Index {
         } else {
             sql.push(" ORDER BY m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
         }
-        sql.limit(limit);
 
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         let rows: Vec<RawHit> = stmt
@@ -2414,7 +2498,7 @@ impl Index {
                 " AND m.id IN (SELECT value FROM json_each(?{param}))"
             ));
         }
-        sql.meeting_person_filter(q);
+        sql.meeting_person_filter(q, self.relations_ready()?);
         sql.meeting_filters(q, voices)?;
         if text.is_some() {
             sql.push(" ORDER BY bm25(meetings_fts), m.started_unix DESC, m.id, meetings_fts.rowid");
@@ -2496,7 +2580,7 @@ impl Index {
             let mut sql = Sql::new(format!(
                 "SELECT {MEETING_COLUMNS}, NULL, NULL, NULL, m.started_unix FROM {meetings} m WHERE 1 = 1",
             ));
-            sql.meeting_person_filter(q);
+            sql.meeting_person_filter(q, self.relations_ready()?);
             sql.meeting_filters(q, voices)?;
             match after {
                 None => {}
@@ -2555,7 +2639,7 @@ impl Index {
         ));
         let n = sql.bind(text.clone());
         sql.push(&format!(" AND meetings_fts MATCH ?{n}"));
-        sql.meeting_person_filter(q);
+        sql.meeting_person_filter(q, self.relations_ready()?);
         sql.meeting_filters(q, voices)?;
         sql.push(") SELECT fts_row, score, started, mid FROM hits WHERE 1 = 1");
         match after {
@@ -2621,6 +2705,14 @@ impl Index {
         Ok(hits.into_iter().zip(page_keys).collect())
     }
 
+    /// Whether `person_meetings` holds every indexed meeting's people. It
+    /// does not before layout 8, nor after an upgrade from there until the
+    /// next rebuild: read the source tables then.
+    fn relations_ready(&self) -> Result<bool> {
+        Ok(self.version >= RELATIONS_VERSION
+            && !super::schema::relations_rebuild_required(&self.conn)?)
+    }
+
     /// Batch-loads summary/status/import-kind facts and top-N participants for
     /// all distinct meeting IDs in `ids_json` using 2 SQL queries instead of
     /// 2*N per-meeting queries. Shared by [`Self::hydrate_meeting_hits`] and
@@ -2675,9 +2767,7 @@ impl Index {
             "0"
         };
         let name = display_name_sql("p");
-        let attendees = if self.version >= RELATIONS_VERSION
-            && !super::schema::relations_rebuild_required(&self.conn)?
-        {
+        let attendees = if self.relations_ready()? {
             "SELECT DISTINCT pm.meeting_id, pm.person_id
              FROM person_meetings pm
              JOIN target_ids t ON t.meeting_id = pm.meeting_id
@@ -2817,6 +2907,7 @@ impl Index {
         // 2 & 3. Batch facts and top-N participants via shared helper.
         let mut details_by_meeting = self.batch_meeting_details(&ids_json, voices, true)?;
 
+        let relations = self.relations_ready()?;
         let mut out = Vec::with_capacity(rows.len());
         for raw in rows {
             let (
@@ -2852,7 +2943,10 @@ impl Index {
                 metadata_match: metadata_match.map(parse_enum).transpose()?,
                 matched_person: people
                     .and_then(|people| people.contains('\u{1f}').then_some(people))
-                    .map(|people| matched_person(&self.conn, &id, &people))
+                    .map(|people| {
+                        let texts = people_texts(&self.conn, &id, relations)?;
+                        Ok::<_, Error>(matched_person(&people, texts))
+                    })
                     .transpose()?
                     .flatten(),
             });
@@ -3356,9 +3450,7 @@ impl Index {
         id: &PersonId,
     ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
-            if self.version < RELATIONS_VERSION
-                || super::schema::relations_rebuild_required(&self.conn)?
-            {
+            if !self.relations_ready()? {
                 return Err(Error::Schema(
                     "the index predates its person relations; run `broscribe index rebuild`".into(),
                 ));
