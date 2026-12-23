@@ -151,6 +151,11 @@ fn reembed_in(
             continue;
         }
         let tracks = meeting_tracks(&meeting);
+        // Only a sole original track can stand for a print without one.
+        let single_track = match tracks.as_slice() {
+            [only] => Some(only.track.clone()),
+            _ => None,
+        };
         let mut available_tracks = Vec::new();
         for source in tracks {
             // `join` keeps an absolute path as it is.
@@ -166,8 +171,6 @@ fn reembed_in(
         }
         let available_names: std::collections::HashSet<&str> =
             available_tracks.iter().map(|s| s.track.as_str()).collect();
-        let single_track =
-            (available_tracks.len() == 1).then(|| available_tracks[0].track.as_str());
         let mut speakers_by_track: BTreeMap<&str, Vec<SpeakerId>> = BTreeMap::new();
         for id in speakers {
             let track = meeting.speaker(id).map(|s| s.track.as_str()).unwrap_or("");
@@ -217,8 +220,8 @@ fn reembed_in(
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(s, _)| s.track.as_str());
                 inferred_track
+                    .or(single_track.as_deref())
                     .filter(|t| available_names.contains(t))
-                    .or(single_track)
             };
             let Some(track) = selected else {
                 report.voiceprints_kept += 1;
@@ -853,6 +856,68 @@ mod tests {
             &conversation(&[(Some(0), 3.0)]),
         );
         assert_eq!(unreachable(&fx, &dir).voiceprints_added, 1);
+    }
+
+    /// Two people talk at once on separate tracks and the first track's file
+    /// is gone. The track that is left holds the other person's voice.
+    #[test]
+    fn a_remaining_track_never_stands_in_for_a_missing_one() {
+        let fx = crate::testutil::Fixture::new();
+        let file = fx.wav("system.wav", &[(Some(1), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let old_model = fx.config.profile.speaker_embedding.as_str();
+        let voice = [1.0, 0.0];
+        let print = |id, model| {
+            let source = source(VoiceprintKind::Hint, Some(out.meeting_id.clone()), None);
+            old_print(id, model, &voice, source)
+        };
+        // One print matches the microphone's speaker, the other no speaker.
+        let person = save_prints(&fx, vec![print("mic", old_model), print("older", "older")]);
+        let single = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&out.meeting_id, |m| {
+                    let system = m.tracks[0].id.clone();
+                    m.tracks.insert(
+                        0,
+                        schema::Track {
+                            id: "mic".into(),
+                            role: schema::TrackRole::Mic,
+                        },
+                    );
+                    let id = SpeakerId::new(2).unwrap();
+                    let mut speaker = schema::Speaker::new(id, "mic");
+                    speaker.centroid = Some(schema::Centroid::new(old_model, &voice, 1));
+                    m.speakers.push(speaker);
+                    let mut segment = m.segments[0].clone();
+                    assert_eq!(segment.track, system);
+                    segment.id = m.segments.len() as u32;
+                    segment.track = "mic".into();
+                    segment.speaker = Some(id);
+                    m.segments.push(segment);
+                    let recording = m.recording.as_mut().unwrap();
+                    recording.sources = [fx.input.join("gone.wav"), file.clone()]
+                        .map(|path| schema::RecordingSource {
+                            path,
+                            track_index: 0,
+                            offset_s: 0.0,
+                            sha256: recording.sha256.clone(),
+                        })
+                        .into();
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let embedder = ToneEmbedder::new("new", 8);
+        let r = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+        assert_eq!((r.voiceprints_added, r.voiceprints_kept), (0, 2));
+        let prints = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        assert_eq!(prints().len(), 2);
+
+        // With a single original track there is nothing to mistake.
+        fx.lib.write(|tx| tx.save_meeting(&single)).unwrap();
+        let r = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+        assert_eq!(r.voiceprints_added, 2);
     }
 
     #[test]
