@@ -1274,7 +1274,8 @@ earlier read: a failure of the disk offers only to read it again, and a file
 that is damaged or from a newer BroScribe, which also fails every new
 dictation, says so and is recovered with the confirmed Clear, whose count is
 unknown. That Clear checks once more and removes nothing when the file can be
-read by then. A Recent clip plays through the
+read by then. The list is also read again when the main window becomes active
+on the Dictation tab or its settings. A Recent clip plays through the
 app's player with a Stop button; removing it, clearing Recents or leaving the
 tab stops it, and a clip that cannot play says so. The popup is a
 nonactivating panel (pill at the bottom or top following the theme, or black
