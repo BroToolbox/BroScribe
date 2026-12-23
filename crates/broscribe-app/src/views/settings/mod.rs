@@ -82,7 +82,6 @@ mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
 mod speech_and_voices;
-pub(crate) use speech_and_voices::format_hotword_note_in;
 mod speech_models;
 mod storage;
 mod summaries;
@@ -8422,7 +8421,7 @@ mod tests {
         assert_eq!(note.model, "Acorn Voice");
         assert_eq!(note.profiles, ["Clover Voice"]);
         assert_eq!(
-            format_hotword_note_in(crate::i18n::Locale::EnUs, &note),
+            speech_and_voices::format_hotword_note_in(crate::i18n::Locale::EnUs, &note),
             "Acorn Voice doesn’t use your word list. Clover Voice does."
         );
         // Takes hints, or the list does not say: no note.
@@ -8941,11 +8940,8 @@ mod tests {
         let pending = |window: gpui::WindowHandle<SettingsView>, cx: &mut TestAppContext| {
             window
                 .update(cx, |this, _, cx| {
-                    let p = this.providers.read(cx);
-                    (
-                        p.key_form_provider().map(str::to_owned),
-                        p.pending_consent().map(str::to_owned),
-                    )
+                    let (form, consent) = this.providers.read(cx).open_drafts();
+                    (form.map(str::to_owned), consent.map(str::to_owned))
                 })
                 .unwrap()
         };
@@ -8953,7 +8949,7 @@ mod tests {
             window
                 .update(cx, |this, window, cx| {
                     this.providers.update(cx, |p, cx| {
-                        p.open_key_form("remote".into(), window, cx);
+                        p.type_api_key("remote", "sk-synthetic", window, cx);
                         p.request_consent("remote".into(), cx);
                     })
                 })
@@ -13605,7 +13601,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     }
 
     #[gpui::test]
-    fn p4_6c_calendars_in_meetings_toggles_invitees_opens_notifications_and_omits_in_setup(
+    fn p4_6c_calendars_in_meetings_toggles_invitees_and_opens_notifications(
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -13648,25 +13644,98 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         visual.update(|_, cx| {
             assert_eq!(view.read(cx).window_page, SettingsPage::Notifications);
         });
+    }
 
-        // Setup embeds IntegrationsView::in_setup(), which must not show the In meetings card.
-        let setup_window = visual.add_window(|window, cx| {
-            let cal = cx.new(|cx| {
-                crate::views::integrations::IntegrationsView::new(state.clone(), window, cx)
-                    .in_setup()
+    /// Clicks the element `selector` names without running background
+    /// work, so a child the click starts has not run yet.
+    fn click_without_running(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.update(|window, cx| {
+            for input in [
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: at,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position: at,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }),
+            ] {
+                window.dispatch_event(input, cx);
+            }
+        });
+    }
+
+    /// A browser sign-in started on the Calendars page is cancelled, under
+    /// its own attempt, when the user opens another page or leaves Settings.
+    #[gpui::test]
+    fn leaving_calendars_or_settings_cancels_its_running_sign_in(cx: &mut TestAppContext) {
+        for leave_settings in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let cli = TestCli::fake(move |req, _| {
+                crate::test_support::append_log_line(&log_for_fake, &req.full_joined());
+                let joined = req.joined();
+                if joined.contains("integrations cancel-login google") {
+                    Ok(serde_json::json!({"cancelled": true}))
+                } else if joined.contains("integrations login google") {
+                    crate::test_support::cli_result_raw(
+                        1,
+                        br#"{"error":{"code":"login_cancelled","message":"Nothing from it was saved"}}"#,
+                    )
+                } else if joined.contains("integrations status") {
+                    Ok(serde_json::json!({
+                        "integrations": [{
+                            "integration": "google",
+                            "configured": true,
+                            "state": {"status": "signed_out"}
+                        }]
+                    }))
+                } else {
+                    Ok(serde_json::json!({}))
+                }
             });
-            gpui::component::Root::new(cal, window, cx)
-        });
-        let mut setup_vcx = gpui::VisualTestContext::from_window(setup_window.into(), visual);
-        setup_vcx.run_until_parked();
-        setup_vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(
-                tree.all("settings-calendars-in-meetings-heading")
-                    .is_empty()
+            let (_, view, cx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+            cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
+            view.update_in(cx, |this, window, cx| {
+                this.set_page(SettingsPage::Calendars, window, cx)
+            });
+            cx.run_until_parked();
+            crate::ui::kit::dialog_gate::draw(cx);
+            // Linux and Windows show direct sign-in without a disclosure.
+            if let Some(advanced) = cx.debug_bounds("integrations-advanced") {
+                cx.simulate_click(advanced.center(), gpui::Modifiers::none());
+                crate::ui::kit::dialog_gate::draw(cx);
+            }
+            click_without_running(cx, "integration-login-google");
+            view.update_in(cx, |this, window, cx| {
+                if leave_settings {
+                    this.on_leave_embedded(window, cx);
+                } else {
+                    this.set_page(SettingsPage::AiTools, window, cx);
+                }
+            });
+            cx.run_until_parked();
+
+            let log = std::fs::read_to_string(&log).unwrap();
+            let login = log
+                .lines()
+                .find(|line| line.contains("integrations login google --attempt "))
+                .expect("the sign-in started");
+            let attempt = login.rsplit(' ').next().unwrap();
+            let cancel = format!("integrations cancel-login google --attempt {attempt}");
+            assert_eq!(
+                log.lines().filter(|line| line.ends_with(&cancel)).count(),
+                1,
+                "leave Settings: {leave_settings}\n{log}"
             );
-            assert!(tree.all("settings-calendar-invitees").is_empty());
-        });
+        }
     }
 
     #[gpui::test]

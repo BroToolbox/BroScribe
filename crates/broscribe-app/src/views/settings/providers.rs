@@ -6,8 +6,8 @@
 //!
 //! Every action is a `broscribe providers …` CLI child. An API key goes to
 //! `providers set-key` on stdin only (never argv or logs) from a masked draft
-//! bound to its provider; opening another form, saving, removing, cancelling
-//! and [`ProvidersView::reset_drafts`] drop the draft. When a command ends,
+//! bound to its provider; opening another form, saving, cancelling and
+//! [`ProvidersView::reset_drafts`] drop the draft. When a command ends,
 //! [`AppState`] re-reads `config.toml` whether or not this view still exists,
 //! so a command finishing after its view closed never leaves stale policy in
 //! memory. Commands are tracked per provider and operation
@@ -245,14 +245,9 @@ impl ProviderRow {
     }
 }
 
-/// The masked API-key draft of one HTTP provider. Opening a form (for any
-/// provider), saving, removing or cancelling drops it, so a draft typed for
-/// one provider can never be stored for another and no undo history keeps it.
-struct KeyForm {
-    provider: String,
-    input: Entity<InputState>,
-}
-
+/// The server dialog of one HTTP provider. Opening it (for any provider),
+/// saving or cancelling drops what was typed, so a key typed for one provider
+/// can never be stored for another and no undo history keeps it.
 struct HttpForm {
     provider: String,
     address: Entity<InputState>,
@@ -337,7 +332,6 @@ pub enum ProviderOp {
     Enable,
     Disable,
     Test,
-    SetKey,
     DeleteKey,
 }
 
@@ -348,8 +342,7 @@ pub enum ProviderOp {
 pub enum ProviderControl {
     /// Enable (after consent) and Disable: `provider-consent-result-<id>`.
     Consent,
-    /// The API key form's Save key and Remove key:
-    /// `provider-key-result-<id>`, beside the form.
+    /// The server dialog's Save and Remove key: `provider-key-result-<id>`.
     Key,
     /// Test: `provider-result-<id>`.
     Test,
@@ -372,7 +365,7 @@ impl ProviderOp {
     pub fn control(self) -> ProviderControl {
         match self {
             Self::Enable | Self::Disable => ProviderControl::Consent,
-            Self::SetKey | Self::DeleteKey => ProviderControl::Key,
+            Self::DeleteKey => ProviderControl::Key,
             Self::Test => ProviderControl::Test,
         }
     }
@@ -396,7 +389,6 @@ impl ProviderOp {
                 Key::SettingsProvidersWaitTest,
                 &[("provider", name)],
             ),
-            Self::SetKey => i18n::t_in(locale, Key::SettingsProvidersWaitSetKey).to_owned(),
             Self::DeleteKey => i18n::t_in(locale, Key::SettingsProvidersWaitDeleteKey).to_owned(),
         }
     }
@@ -406,7 +398,6 @@ impl ProviderOp {
             Self::Enable => VERB_ENABLE,
             Self::Disable => "disable",
             Self::Test => "test",
-            Self::SetKey => VERB_SET_KEY,
             Self::DeleteKey => "delete-key",
         }
     }
@@ -417,7 +408,6 @@ impl ProviderOp {
             Self::Enable => Key::SettingsProvidersFailEnable,
             Self::Disable => Key::SettingsProvidersFailDisable,
             Self::Test => Key::SettingsProvidersFailTest,
-            Self::SetKey => Key::SettingsProvidersFailSetKey,
             Self::DeleteKey => Key::SettingsProvidersFailDeleteKey,
         }
     }
@@ -472,8 +462,6 @@ pub struct ProvidersView {
     /// The provider whose consent text is shown, awaiting an explicit answer.
     consent_for: Option<String>,
     consent_origin: Option<String>,
-    /// The open API-key form; at most one, bound to its provider.
-    key_form: Option<KeyForm>,
     /// The commands running, by provider.
     running: BTreeMap<String, Vec<ProviderOp>>,
     /// The last outcome of each control, by provider.
@@ -617,7 +605,6 @@ impl ProvidersView {
             last_state_snapshot,
             consent_for: None,
             consent_origin: None,
-            key_form: None,
             running: BTreeMap::new(),
             results: BTreeMap::new(),
             _state_observer,
@@ -648,16 +635,6 @@ impl ProvidersView {
     /// Whether the last provider listing failed.
     pub fn has_error(&self) -> bool {
         self.error.is_some()
-    }
-
-    /// The provider whose consent text is open, if any.
-    pub fn pending_consent(&self) -> Option<&str> {
-        self.consent_for.as_deref()
-    }
-
-    /// The provider whose API-key form is open, if any.
-    pub fn key_form_provider(&self) -> Option<&str> {
-        self.key_form.as_ref().map(|form| form.provider.as_str())
     }
 
     /// The commands running for `id`.
@@ -1422,12 +1399,14 @@ impl ProvidersView {
     ) {
         if self.is_saving_model_for(&provider.id)
             || self.is_configuring(&provider.id)
-            || !ProviderOp::SetKey.may_start(self.running(&provider.id))
             || self.state.read(cx).is_provider_writing(&provider.id)
         {
             return;
         }
         self.reset_drafts(cx);
+        // The dialog never opens beside its last save's outcome.
+        self.results
+            .remove(&(provider.id.clone(), ProviderControl::Key));
         let config = self
             .state
             .read(cx)
@@ -1630,22 +1609,11 @@ impl ProvidersView {
             cx.refresh_windows();
             return;
         }
-        let key = form.key.read(cx).value().to_string();
-        let key = if key.trim().is_empty() {
-            None
-        } else {
-            match set_key_command(&id, &key) {
-                Ok(key) => Some(key),
-                Err(cause) => {
-                    self.tell(id, ProviderControl::Key, Err(cause));
-                    cx.refresh_windows();
-                    return;
-                }
-            }
-        };
+        // The key goes to `providers set-key` on stdin, never into argv.
+        let key = form.key.read(cx).value().trim().as_bytes().to_vec();
+        let key = (!key.is_empty()).then_some(key);
         if self.is_saving_model_for(&id)
             || self.is_configuring(&id)
-            || !ProviderOp::SetKey.may_start(self.running(&id))
             || self.state.read(cx).is_provider_writing(&id)
         {
             return;
@@ -1836,7 +1804,6 @@ impl ProvidersView {
     /// page or closing the assistant); nothing typed or pending survives it.
     pub fn reset_drafts(&mut self, cx: &mut Context<Self>) {
         self.http_form = None;
-        self.key_form = None;
         self.consent_for = None;
         self.other_model = None;
         self.prefer_notice = None;
@@ -1893,16 +1860,16 @@ impl ProvidersView {
             return;
         }
         let command = provider_args(VERB_ENABLE, &id, origin.as_deref());
-        self.run_command(ProviderOp::Enable, id, None, command, cx);
+        self.run_command(ProviderOp::Enable, id, command, cx);
     }
 
     /// `providers disable`, which also withdraws consent (`consented_at`).
     pub fn disable(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run(ProviderOp::Disable, id, None, cx);
+        self.run(ProviderOp::Disable, id, cx);
     }
 
     pub fn test(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run(ProviderOp::Test, id, None, cx);
+        self.run(ProviderOp::Test, id, cx);
     }
 
     /// The registry consent text shown before enabling `id`, if the list has it.
@@ -1913,19 +1880,18 @@ impl ProvidersView {
             .and_then(|r| r.consent_text.as_deref())
     }
 
-    /// Runs `providers <verb> <id>`; `stdin` carries the API key for
-    /// `set-key`. Refused while a conflicting command of the same provider
-    /// runs ([`ProviderOp::may_start`]); other providers stay usable.
-    fn run(&mut self, op: ProviderOp, id: String, stdin: Option<Vec<u8>>, cx: &mut Context<Self>) {
+    /// Runs `providers <verb> <id>`. Refused while a conflicting command of
+    /// the same provider runs ([`ProviderOp::may_start`]); other providers
+    /// stay usable.
+    fn run(&mut self, op: ProviderOp, id: String, cx: &mut Context<Self>) {
         let command = provider_args(op.verb(), &id, None);
-        self.run_command(op, id, stdin, command, cx);
+        self.run_command(op, id, command, cx);
     }
 
     fn run_command(
         &mut self,
         op: ProviderOp,
         id: String,
-        stdin: Option<Vec<u8>>,
         command: Vec<OsString>,
         cx: &mut Context<Self>,
     ) {
@@ -1951,23 +1917,14 @@ impl ProvidersView {
         self.results.remove(&(id.clone(), op.control()));
         self.running.entry(id.clone()).or_default().push(op);
         cx.notify();
-        let task = match stdin {
-            Some(input) => self.state.read(cx).cli().run_with_stdin(
-                command,
-                ChildKind::Command,
-                input,
-                cx.background_executor(),
-            ),
-            None => self.state.read(cx).run_cli(command, ChildKind::Command, cx),
-        };
+        let task = self.state.read(cx).run_cli(command, ChildKind::Command, cx);
         let state = self.state.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             // The child may have changed `config.toml`: the app takes it in
             // even when this view (or the assistant showing it) is gone.
             cx.update(|cx| reload_config(&state, cx)).await;
-            let key_invalidated =
-                matches!(op, ProviderOp::SetKey | ProviderOp::DeleteKey) && result.is_ok();
+            let key_invalidated = op == ProviderOp::DeleteKey && result.is_ok();
             if op.changes() {
                 cx.update(|cx| {
                     state.update(cx, |s, cx| {
@@ -2027,74 +1984,7 @@ impl ProvidersView {
         .detach();
     }
 
-    /// Opens a fresh, empty API-key form for `id`, discarding any other draft.
-    /// Reopening the same provider's form keeps its draft.
-    pub fn open_key_form(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.key_form_provider() == Some(id.as_str()) {
-            return;
-        }
-        // A new action on the key control: its last outcome goes, as the
-        // consent control's does when its dialog opens, so the form never
-        // sits beside an older line.
-        self.results.remove(&(id.clone(), ProviderControl::Key));
-        self.key_form = Some(KeyForm {
-            provider: id,
-            input: masked_key_input(window, cx),
-        });
-        cx.notify();
-    }
-
-    /// Closes the API-key form, dropping its draft.
-    pub fn close_key_form(&mut self, cx: &mut Context<Self>) {
-        self.key_form = None;
-        cx.notify();
-    }
-
-    /// Stores the draft typed for `id` with `providers set-key` (key on stdin
-    /// only), then drops the form. A draft typed for another provider is
-    /// never sent; while another change of `id` runs the draft is kept and
-    /// nothing is sent.
-    pub fn save_api_key(&mut self, id: String, cx: &mut Context<Self>) {
-        if !ProviderOp::SetKey.may_start(self.running(&id))
-            || self.is_configuring(&id)
-            || self.is_saving_model_for(&id)
-            || self.state.read(cx).is_provider_writing(&id)
-        {
-            return;
-        }
-        let key = match &self.key_form {
-            Some(form) if form.provider == id => form.input.read(cx).value().to_string(),
-            _ => String::new(),
-        };
-        match set_key_command(&id, &key) {
-            Ok(stdin) => {
-                let origin = self
-                    .rows
-                    .iter()
-                    .find(|r| r.id == id)
-                    .and_then(|row| effective_origin(row, self.state.read(cx).config()))
-                    .or_else(|| {
-                        self.state
-                            .read(cx)
-                            .config()
-                            .provider(&id)
-                            .and_then(|p| p.base_url.as_deref())
-                            .and_then(|url| {
-                                broscribe_core::provider_address::normalized_origin(url).ok()
-                            })
-                    });
-                self.key_form = None;
-                let command = provider_args(VERB_SET_KEY, &id, origin.as_deref());
-                self.run_command(ProviderOp::SetKey, id, Some(stdin), command, cx);
-            }
-            Err(message) => {
-                self.tell(id, ProviderControl::Key, Err(message));
-                cx.notify();
-            }
-        }
-    }
-
-    /// Deletes the stored key for `id` and drops any open draft.
+    /// Deletes the stored key for `id`.
     pub fn remove_api_key(&mut self, id: String, cx: &mut Context<Self>) {
         if !ProviderOp::DeleteKey.may_start(self.running(&id))
             || self.is_configuring(&id)
@@ -2103,8 +1993,7 @@ impl ProvidersView {
         {
             return;
         }
-        self.key_form = None;
-        self.run(ProviderOp::DeleteKey, id, None, cx);
+        self.run(ProviderOp::DeleteKey, id, cx);
     }
 
     /// The rows to show: the scope's listed providers, then (all purposes
@@ -2300,18 +2189,6 @@ fn masked_key_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
     })
 }
 
-/// The stdin of `providers set-key <id>`: the key never goes into argv.
-fn set_key_command(id: &str, key: &str) -> Result<Vec<u8>, ProviderText> {
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(ProviderText::Provider(
-            Key::SettingsProvidersKeyEmpty,
-            id.to_owned(),
-        ));
-    }
-    Ok(key.as_bytes().to_vec())
-}
-
 /// The provider a command ran for: its id and the name it is shown by.
 struct Tested<'a> {
     id: &'a str,
@@ -2487,7 +2364,6 @@ fn provider_summary(op: ProviderOp, tested: &Tested<'_>, v: &Value) -> ProviderR
     let key = match op {
         ProviderOp::Enable => Key::SettingsProvidersEnabledOk,
         ProviderOp::Disable => Key::SettingsProvidersDisabledOk,
-        ProviderOp::SetKey => Key::SettingsProvidersKeyStoredOk,
         ProviderOp::DeleteKey if v["deleted"].as_bool() == Some(false) => {
             Key::SettingsProvidersKeyNoneStored
         }
@@ -3654,19 +3530,28 @@ pub(crate) mod tests {
         window
     }
 
-    fn type_key(this: &ProvidersView, text: &str, window: &mut Window, cx: &mut App) {
-        let input = this.key_form.as_ref().unwrap().input.clone();
-        input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
-    }
+    impl ProvidersView {
+        /// Opens the server dialog of HTTP provider `id` and types `key`.
+        pub(crate) fn type_api_key(
+            &mut self,
+            id: &str,
+            key: &str,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let row = synthetic_provider_row(id, Some("llm"), true, ProviderLocation::Local);
+            self.open_http_form(&row, cx.focus_handle(), window, cx);
+            let input = self.http_form.as_ref().unwrap().key.clone();
+            input.update(cx, |input, cx| input.set_value(key.to_owned(), window, cx));
+        }
 
-    /// The open form's provider and draft.
-    fn key_draft(this: &ProvidersView, cx: &App) -> Option<(String, String)> {
-        this.key_form.as_ref().map(|form| {
+        /// The providers whose server dialog and consent text are open.
+        pub(crate) fn open_drafts(&self) -> (Option<&str>, Option<&str>) {
             (
-                form.provider.clone(),
-                form.input.read(cx).value().to_string(),
+                self.http_form.as_ref().map(|form| form.provider.as_str()),
+                self.consent_for.as_deref(),
             )
-        })
+        }
     }
 
     fn providers_root(
@@ -3912,7 +3797,7 @@ pub(crate) mod tests {
                     input.set_value("http://example.invalid/v1", window, cx)
                 });
                 form.key.update(cx, |input, cx| {
-                    input.set_value("synthetic-stdin-key", window, cx)
+                    input.set_value(" synthetic-stdin-key ", window, cx)
                 });
                 this.save_http_form(window, cx);
                 assert!(this.http_form.as_ref().unwrap().invalid_address);
@@ -3940,9 +3825,7 @@ pub(crate) mod tests {
         assert!(log.contains("providers set-key remote"));
         assert!(!log.contains("synthetic-stdin-key"));
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("stdin.bin"))
-                .unwrap()
-                .trim(),
+            std::fs::read_to_string(dir.path().join("stdin.bin")).unwrap(),
             "synthetic-stdin-key"
         );
     }
@@ -4031,11 +3914,6 @@ pub(crate) mod tests {
                 "--",
                 "--"
             ])
-        );
-        assert!(set_key_command("remote", "  ").is_err());
-        assert_eq!(
-            set_key_command("remote", " sk-synthetic\n").unwrap(),
-            b"sk-synthetic"
         );
         let remote = Tested {
             id: "remote",
@@ -4391,8 +4269,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each control keeps its own line: a key refused while a test runs is
-    /// shown and announced beside the key form at once, and the test's
+    /// Each control keeps its own line: a server refused while a test runs is
+    /// shown and announced on the key control's line at once, and the test's
     /// wait and later outcome never replace it.
     #[gpui::test]
     fn a_running_test_never_hides_the_key_controls_outcome(cx: &mut TestAppContext) {
@@ -4408,7 +4286,8 @@ pub(crate) mod tests {
             ProviderConfig {
                 enabled: true,
                 consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
-                ..Default::default()
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("invented-model".into()),
             },
         );
         let state = providers_state_with(cx, dir.path(), Some(config));
@@ -4449,15 +4328,17 @@ pub(crate) mod tests {
             "provider-saving-*",
         ];
         let (test_line, key_line) = ("provider-result-remote", "provider-key-result-remote");
-        let refused = "Type the API key for remote first.";
+        let refused = i18n::t_in(Locale::EnUs, Key::SettingsProvidersSetupModelInvalid);
 
-        // Test starts; then Save key with nothing typed is refused while the
-        // test still runs.
+        // Test starts; then Save without a model is refused while the test
+        // still runs.
         window
             .update(cx, |this, window, cx| {
                 this.test("remote".into(), cx);
-                this.open_key_form("remote".into(), window, cx);
-                this.save_api_key("remote".into(), cx);
+                this.type_api_key("remote", "sk-synthetic", window, cx);
+                let model = this.http_form.as_ref().unwrap().model.clone();
+                model.update(cx, |input, cx| input.set_value("", window, cx));
+                this.save_http_form(window, cx);
                 assert_eq!(this.running("remote"), [ProviderOp::Test]);
             })
             .unwrap();
@@ -4495,12 +4376,35 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// An outcome goes when its control goes or is used again: a disabled
-    /// provider loses its Test button and the last test's line; opening the
-    /// API-key form drops the key's last line, as opening the consent
-    /// dialog drops the consent's. Other controls and providers keep theirs.
+    /// The server dialog opens without its provider's last outcome; another
+    /// provider's stays.
     #[gpui::test]
-    fn disable_and_a_new_key_form_drop_the_lines_they_outdate(cx: &mut TestAppContext) {
+    fn opening_the_server_dialog_drops_its_last_outcome(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = providers_state(cx, dir.path());
+        let (view, window) = providers_root(cx, state);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.update_in(&mut visual, |this, window, cx| {
+            for id in ["remote", "embed"] {
+                let saved = Ok(ProviderText::Label(Key::SettingsProvidersSetupSaved));
+                this.tell(id.into(), ProviderControl::Key, saved);
+            }
+            let row = this.rows().find(|row| row.id == "remote").unwrap().clone();
+            this.open_http_form(&row, cx.focus_handle(), window, cx);
+            assert_eq!(this.result("remote", ProviderControl::Key), None);
+            assert!(this.result("embed", ProviderControl::Key).is_some());
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("provider-setup-title");
+            assert!(tree.all("provider-key-result-remote").is_empty());
+        });
+    }
+
+    /// An outcome goes when its control goes: a disabled provider loses its
+    /// Test button and the last test's line. Other controls keep theirs.
+    #[gpui::test]
+    fn disable_drops_the_test_line_it_outdates(cx: &mut TestAppContext) {
         use crate::ui::spoken_log::{self, has};
 
         let dir = tempfile::tempdir().unwrap();
@@ -4530,40 +4434,18 @@ pub(crate) mod tests {
                 })
                 .unwrap()
         };
-        let refused = Err("Type the API key for remote first.".to_owned());
-        let other_key = Err(ProviderText::Label(Key::SettingsProvidersFailSetKey));
+        let refused = Err(ProviderText::Label(Key::SettingsProvidersSetupModelInvalid));
 
-        // A passed test, a refused key, and another provider's key line.
+        // A passed test and a refused server.
         window
-            .update(cx, |this, window, cx| {
+            .update(cx, |this, _, cx| {
                 this.test("remote".into(), cx);
-                this.open_key_form("remote".into(), window, cx);
-                this.save_api_key("remote".into(), cx);
-                this.close_key_form(cx);
-                this.tell("embed".into(), ProviderControl::Key, other_key.clone());
+                this.tell("remote".into(), ProviderControl::Key, refused.clone());
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, window, cx| {
-                assert_eq!(
-                    this.result("remote", ProviderControl::Test),
-                    Some(Ok("Test passed.".to_owned()))
-                );
-                assert_eq!(
-                    this.result("remote", ProviderControl::Key),
-                    Some(refused.clone())
-                );
-                // Reopening the form: the refusal goes; embed's line stays.
-                this.open_key_form("remote".into(), window, cx);
-                assert_eq!(this.result("remote", ProviderControl::Key), None);
-                assert_eq!(
-                    this.result("embed", ProviderControl::Key),
-                    Some(provider_outcome(Locale::EnUs, &other_key))
-                );
-                // Refused again, then the provider is disabled.
-                this.save_api_key("remote".into(), cx);
-                this.close_key_form(cx);
+            .update(cx, |this, _, cx| {
                 this.disable("remote".into(), cx);
                 // Until the disable succeeds, the test's line stays.
                 assert_eq!(
@@ -4584,7 +4466,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     this.result("remote", ProviderControl::Key),
-                    Some(refused.clone())
+                    Some(provider_outcome(Locale::EnUs, &refused))
                 );
             })
             .unwrap();
@@ -4620,7 +4502,7 @@ pub(crate) mod tests {
                     .to_owned()))
                 );
                 assert!(this.running("remote").is_empty());
-                assert_eq!(this.pending_consent(), None);
+                assert_eq!(this.consent_for, None);
                 this.disable("remote".into(), cx);
                 assert_eq!(this.running("remote"), [ProviderOp::Disable]);
                 // Another provider's commands are not held up by it.
@@ -4638,30 +4520,8 @@ pub(crate) mod tests {
         assert!(!log().contains("providers enable"), "{}", log());
         assert!(log().contains("providers disable remote"), "{}", log());
         window
-            .update(cx, |this, window, cx| {
-                assert!(this.running("remote").is_empty() && this.running(AGENT).is_empty());
-                this.open_key_form("remote".into(), window, cx);
-                type_key(this, "sk-synthetic", window, cx);
-                this.save_api_key("remote".into(), cx);
-                assert!(this.key_form.is_none(), "the draft is dropped");
-            })
-            .unwrap();
-        cx.run_until_parked();
-        assert!(log().contains("providers set-key remote"), "{}", log());
-        assert!(
-            !log().contains("sk-synthetic"),
-            "the key never reaches argv"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("stdin.bin")).unwrap(),
-            b"sk-synthetic"
-        );
-        window
             .update(cx, |this, _, cx| {
-                assert_eq!(
-                    this.result("remote", ProviderControl::Key),
-                    Some(Ok("API key stored.".to_owned()))
-                );
+                assert!(this.running("remote").is_empty() && this.running(AGENT).is_empty());
                 this.remove_api_key("remote".into(), cx);
             })
             .unwrap();
@@ -4670,63 +4530,27 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn api_key_draft_is_bound_to_its_provider(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = providers_state(cx, dir.path());
-        let window = providers_window(cx, &state, ProviderScope::All);
-        window
-            .update(cx, |this, window, cx| {
-                this.open_key_form("remote".into(), window, cx);
-                type_key(this, "sk-for-remote", window, cx);
-                // Reopening the same provider keeps the draft.
-                this.open_key_form("remote".into(), window, cx);
-                assert_eq!(
-                    key_draft(this, cx),
-                    Some(("remote".into(), "sk-for-remote".into()))
-                );
-                // Another provider's form starts empty.
-                this.open_key_form("other".into(), window, cx);
-                assert_eq!(key_draft(this, cx), Some(("other".into(), String::new())));
-                // Neither save may store the draft typed for `remote`.
-                this.save_api_key("other".into(), cx);
-                this.save_api_key("remote".into(), cx);
-                for id in ["other", "remote"] {
-                    assert_eq!(
-                        this.result(id, ProviderControl::Key),
-                        Some(Err(format!("Type the API key for {id} first.")))
-                    );
-                }
-                // Remove key drops the draft; the next form is empty.
-                this.open_key_form("remote".into(), window, cx);
-                type_key(this, "sk-for-remote", window, cx);
-                this.remove_api_key("remote".into(), cx);
-                assert_eq!(key_draft(this, cx), None);
-                this.open_key_form("remote".into(), window, cx);
-                assert_eq!(key_draft(this, cx), Some(("remote".into(), String::new())));
-            })
-            .unwrap();
-        cx.run_until_parked();
-        let log = args_log(dir.path());
-        assert!(!log.contains("set-key"), "{log}");
-        assert!(!dir.path().join("stdin.bin").exists());
-        assert!(log.contains("providers delete-key remote"), "{log}");
-    }
-
-    #[gpui::test]
-    fn reset_drafts_drops_the_key_and_the_consent_question(cx: &mut TestAppContext) {
+    fn another_form_and_reset_drafts_drop_the_key_and_the_consent_question(
+        cx: &mut TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let state = providers_state(cx, dir.path());
         let window = providers_window(cx, &state, ProviderScope::Llm);
         window
             .update(cx, |this, window, cx| {
-                this.open_key_form("remote".into(), window, cx);
-                type_key(this, "sk-left-behind", window, cx);
+                // A key typed for `remote` never reaches another provider's form.
+                this.type_api_key("remote", "sk-for-remote", window, cx);
+                let other =
+                    synthetic_provider_row("other", Some("llm"), true, ProviderLocation::Local);
+                this.open_http_form(&other, cx.focus_handle(), window, cx);
+                assert_eq!(this.open_drafts(), (Some("other"), None));
+                assert_eq!(this.http_form.as_ref().unwrap().key.read(cx).value(), "");
+                this.type_api_key("remote", "sk-left-behind", window, cx);
                 this.request_consent(AGENT.into(), cx);
                 this.reset_drafts(cx);
-                assert_eq!(this.key_form_provider(), None);
-                assert_eq!(this.pending_consent(), None);
+                assert_eq!(this.open_drafts(), (None, None));
                 // Neither the dropped draft nor the dropped question can act.
-                this.save_api_key("remote".into(), cx);
+                this.save_http_form(window, cx);
                 this.accept_consent(AGENT.into(), cx);
                 assert!(this.running("remote").is_empty() && this.running(AGENT).is_empty());
             })
@@ -5713,19 +5537,14 @@ pub(crate) mod tests {
             );
         });
 
-        // Update API key via `save_api_key` with unchanged base_url & model -> invalidates cache & fetches new list.
+        // Update the API key with unchanged base_url & model -> invalidates cache & fetches new list.
         write_models_file(
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "new-key-model"}]}),
         );
         view.update_in(&mut visual, |this, window, cx| {
-            this.open_key_form("http-b".into(), window, cx);
-            this.key_form
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |i, cx| i.set_value("sk-fresh-123", window, cx));
-            this.save_api_key("http-b".into(), cx);
+            this.type_api_key("http-b", "sk-fresh-123", window, cx);
+            this.save_http_form(window, cx);
         });
         visual.run_until_parked();
         view.read_with(cx, |this, cx| {
@@ -6053,13 +5872,8 @@ pub(crate) mod tests {
 
         let (settings_view, window) = providers_root(cx, state.clone());
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        let setup_view = visual.update(|window, cx| {
-            cx.new(|cx| {
-                let mut view = ProvidersView::new(state.clone(), ProviderScope::Llm, cx);
-                view.open_key_form("http-b".into(), window, cx);
-                view
-            })
-        });
+        let setup_view = visual
+            .update(|_, cx| cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx)));
         draw(&mut visual);
 
         // Settings caches 401 failure on initial load.
@@ -6073,15 +5887,9 @@ pub(crate) mod tests {
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "fresh-after-setup-key"}]}),
         );
-        visual.update(|window, cx| {
-            setup_view.update(cx, |view, cx| {
-                view.key_form
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .update(cx, |i, cx| i.set_value("sk-from-setup", window, cx));
-                view.save_api_key("http-b".into(), cx);
-            });
+        setup_view.update_in(&mut visual, |view, window, cx| {
+            view.type_api_key("http-b", "sk-from-setup", window, cx);
+            view.save_http_form(window, cx);
         });
         visual.run_until_parked();
         settings_view.read_with(cx, |this, cx| {
@@ -6453,18 +6261,12 @@ pub(crate) mod tests {
         });
         let initial_rev = state.read_with(cx, |s, _| s.model_list_revision("http-b"));
 
-        let setup_view = visual.update(|window, cx| {
-            cx.new(|cx| {
-                let mut view = ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup();
-                view.open_key_form("http-b".into(), window, cx);
-                view.key_form
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .update(cx, |i, cx| i.set_value("sk-after-close", window, cx));
-                view.save_api_key("http-b".into(), cx);
-                view
-            })
+        let setup_view = visual.update(|_, cx| {
+            cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup())
+        });
+        setup_view.update_in(&mut visual, |view, window, cx| {
+            view.type_api_key("http-b", "sk-after-close", window, cx);
+            view.save_http_form(window, cx);
         });
         assert!(state.read_with(cx, |s, _| s.is_provider_writing("http-b")));
 

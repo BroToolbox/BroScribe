@@ -514,7 +514,7 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
     }
 }
 
-/// The Words step's note when the active speech model ignores term hints:
+/// The word list's note when the active speech model ignores term hints:
 /// that model and the registry profiles whose speech model takes them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HotwordNote {
