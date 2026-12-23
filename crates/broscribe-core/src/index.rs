@@ -159,6 +159,7 @@ pub use crate::library::SkippedFile;
 pub struct PendingReviewState {
     pub rebuild: bool,
     pub meetings: BTreeSet<MeetingId>,
+    pub people: BTreeSet<PersonId>,
 }
 
 /// `.index/pending.json`: the meetings and people whose files changed
@@ -1304,6 +1305,7 @@ impl Index {
         Ok(PendingReviewState {
             rebuild: pending.rebuild,
             meetings: pending.meetings,
+            people: pending.people,
         })
     }
 

@@ -414,9 +414,10 @@ fn group_candidates(
 }
 
 /// Whether one of Review's groups, as the library is now, passes `check`. The
-/// `shown` meetings are read from their files, the rest of the queue from the
-/// index. Only the files say no: an index that is behind costs a read of the
-/// whole queue, never a wrong refusal.
+/// `shown` meetings are read from their files. The rest of the queue decides
+/// how they group: it comes from the index only when that is complete and no
+/// profile waits for repair. Whenever the index cannot confirm the group, the
+/// files of the whole queue decide.
 pub fn any_review_group<'a>(
     files: &mut ReviewFiles<'_>,
     index: &Index,
@@ -426,18 +427,19 @@ pub fn any_review_group<'a>(
     check: impl Fn(&IdentityGroup) -> bool,
 ) -> Result<bool> {
     let lib = files.lib;
-    let pending = Index::pending_review_state(lib.root())?;
-    if !pending.rebuild && index.review_evidence_ready()? {
+    let indexed = (|| {
+        let pending = Index::pending_review_state(lib.root())?;
+        if pending.rebuild || !pending.people.is_empty() || !index.review_evidence_ready()? {
+            return Ok(Vec::new());
+        }
         let mut from_files = pending.meetings;
         from_files.extend(shown.cloned());
         let (_, evidence) =
             super::indexed_review_entries(lib, index, 0.0, &from_files, files, &mut false)?;
-        if indexed_groups(evidence, model, thresholds)?
-            .iter()
-            .any(&check)
-        {
-            return Ok(true);
-        }
+        indexed_groups(evidence, model, thresholds)
+    })();
+    if indexed.is_ok_and(|groups| groups.iter().any(&check)) {
+        return Ok(true);
     }
     let entries = super::read_review_entries(lib, 0.0, files)?;
     let groups = identity_groups_using(lib, &entries, model, thresholds, files)?;
