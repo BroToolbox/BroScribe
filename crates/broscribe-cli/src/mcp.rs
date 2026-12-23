@@ -1883,8 +1883,8 @@ impl Server {
         reply(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = ops::IdentityCheckDecision {
-                    meeting_id: MeetingId::parse(&p.meeting_id)?,
-                    speaker_id: p.speaker_id.parse()?,
+                    meeting_id: meeting_id(&p.meeting_id)?,
+                    speaker_id: speaker_id(&p.speaker_id)?,
                     person_id: broscribe_core::PersonId::parse(&p.person_id)?,
                     revision: p.revision,
                 };
@@ -1964,12 +1964,8 @@ impl Server {
                         "give both meeting_id and speaker_id".into(),
                     ));
                 }
-                let mid = p.meeting_id.as_deref().map(MeetingId::parse).transpose()?;
-                let sid = p
-                    .speaker_id
-                    .as_deref()
-                    .map(|s| s.parse::<SpeakerId>())
-                    .transpose()?;
+                let mid = p.meeting_id.as_deref().map(meeting_id).transpose()?;
+                let sid = p.speaker_id.as_deref().map(speaker_id).transpose()?;
                 let model = &config.profile.speaker_embedding;
                 let (person_id, reopened) = lib.write(|tx| {
                     cancel.check()?;
@@ -2369,22 +2365,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<UndoLiveNameParams>,
     ) -> CallToolResult {
-        let mut result = self
-            .gated_write(&ctx, move |lib, _, cancel| {
-                let meeting = MeetingId::parse(&p.meeting_id)?;
-                let speaker = SpeakerId::parse(&p.speaker_id)?;
-                let undone = ops::with_index_checked(
-                    &lib,
-                    || cancel.check(),
-                    |tx, index| crate::cmd::undo_recording_name(tx, index, &meeting, speaker),
-                )?;
-                Ok(json!({"meeting_id": meeting, "speaker_id": speaker, "undone": undone}))
-            })
-            .await;
-        if let Ok(value) = &mut result {
-            value["agent_notified"] = self.kick_agent().await.into();
-        }
-        reply_value(result)
+        reply_value(self.undo_live_name(&ctx, p).await)
     }
 
     #[tool(
@@ -2687,15 +2668,8 @@ impl Server {
             .await?;
         let mut value = crate::to_value(&outcome)?;
         value["meeting_id"] = json!(id);
-        if let Some(target) = outcome.retention {
-            if let Some(code) = self
-                .refresh_vectors(vec![target.revision().clone()], search_config)
-                .await
-            {
-                value["vectors_error"] = code.into();
-            }
-            self.report_retention(target, &mut value).await?;
-        }
+        self.after_identity(outcome.retention, search_config, &mut value)
+            .await?;
         self.kick_agent().await;
         Ok(value)
     }
@@ -2755,15 +2729,8 @@ impl Server {
             .await?;
         let mut value = crate::to_value(&outcome)?;
         value["meeting_id"] = json!(id);
-        if let Some(target) = outcome.retention {
-            if let Some(code) = self
-                .refresh_vectors(vec![target.revision().clone()], search_config)
-                .await
-            {
-                value["vectors_error"] = code.into();
-            }
-            self.report_retention(target, &mut value).await?;
-        }
+        self.after_identity(outcome.retention, search_config, &mut value)
+            .await?;
         self.kick_agent().await;
         Ok(value)
     }
@@ -2942,6 +2909,51 @@ impl Server {
             Err(error) => value["retention_error"] = error.code().into(),
         }
         Ok(())
+    }
+
+    /// Search and retention for the transcript a committed identity change
+    /// published; failures are reported beside its result.
+    async fn after_identity(
+        &self,
+        target: Option<RetentionTarget>,
+        config: Arc<Config>,
+        value: &mut Value,
+    ) -> Result<()> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        if let Some(code) = self
+            .refresh_vectors(vec![target.revision().clone()], config)
+            .await
+        {
+            value["vectors_error"] = code.into();
+        }
+        self.report_retention(target, value).await
+    }
+
+    async fn undo_live_name(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        p: UndoLiveNameParams,
+    ) -> Result<Value> {
+        let meeting = meeting_id(&p.meeting_id)?;
+        let speaker = speaker_id(&p.speaker_id)?;
+        let id = meeting.clone();
+        let (undone, publication, search_config) = self
+            .gated_write(ctx, move |lib, config, cancel| {
+                let (undone, publication) = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| crate::cmd::undo_recording_name(tx, index, &id, speaker),
+                )?;
+                Ok((undone, publication, config))
+            })
+            .await?;
+        let mut value = json!({"meeting_id": meeting, "speaker_id": speaker, "undone": undone});
+        self.after_identity(publication.retention_target(), search_config, &mut value)
+            .await?;
+        value["agent_notified"] = self.kick_agent().await.into();
+        Ok(value)
     }
 
     async fn name(&self, ctx: &RequestContext<RoleServer>, p: NameSpeakerParams) -> Result<Value> {
