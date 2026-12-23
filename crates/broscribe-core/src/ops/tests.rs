@@ -4562,6 +4562,7 @@ mod grouping;
 mod live;
 mod person;
 mod review;
+mod saved_voices;
 mod templates;
 mod transcript;
 fn seed_search_approval(lib: &Library, id: &MeetingId, state: crate::queue::JobState) {

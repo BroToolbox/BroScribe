@@ -51,6 +51,7 @@ mod recording;
 mod review;
 mod review_history;
 mod review_voice_files;
+mod saved_voices;
 mod short_review;
 mod transcript_edits;
 
@@ -67,6 +68,8 @@ pub use identity_checks::{
     keep_identification, keep_sample_outlier, remove_voice_sample, remove_voice_sample_preview,
     reopen_identification, reopen_sample_outlier,
 };
+
+pub use saved_voices::{SavedVoice, SavedVoiceDoubt, SavedVoices, check_saved_voices};
 
 pub(crate) use attribution::generated_is_stale;
 pub use attribution::{

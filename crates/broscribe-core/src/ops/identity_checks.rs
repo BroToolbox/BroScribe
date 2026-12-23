@@ -27,6 +27,7 @@ use crate::{
 
 pub(crate) const KEPT_FILE: &str = "identity-checks.json";
 const SAMPLE_KEY_PREFIX: &str = "sample/";
+const SAVED_VOICE: &str = "saved-voice";
 const MIN_REFERENCE_RECORDINGS: usize = 3;
 const MIN_STRONG_CLOSER_RECORDINGS: usize = 2;
 const UNCALIBRATED_CLOSER_FLOOR: f32 = 0.55;
@@ -552,7 +553,7 @@ fn resolve_person_name(
     loaded
 }
 
-fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
+pub(super) fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
     let ids = crate::lifecycle::person_ids(lib)?;
     Ok(ids
         .into_iter()
@@ -566,6 +567,12 @@ fn key(meeting: &MeetingId, speaker: SpeakerId, model: &str) -> String {
 
 fn sample_key(sample_id: &str, model: &str) -> String {
     format!("{SAMPLE_KEY_PREFIX}{sample_id}/{model}")
+}
+
+/// How a kept doubt of [`super::check_saved_voices`] is saved.
+pub(super) fn saved_voice_entry(kept: &SampleOutlierDecision) -> (String, KeptValue) {
+    let key = sample_key(&kept.sample_id, SAVED_VOICE);
+    (key, KeptValue::Legacy(kept.revision.clone()))
 }
 
 /// Immutable meeting-side inputs to the confirmed-name comparison. The
@@ -2060,6 +2067,9 @@ pub fn keep_sample_outlier(
     let lib = tx.library().clone();
     super::check_profile_write(&lib, &decision.person_id)?;
     let model = &config.profile.speaker_embedding;
+    if super::saved_voices::keep(tx, decision, model)? {
+        return Ok(());
+    }
     let below = config.identity_checks.similarity_floor;
     let profile = load_profile(
         &lib,
@@ -2173,7 +2183,7 @@ pub fn reopen_identification(
                 let key_model = parse_sample_key(k)
                     .map(|(_, m)| m)
                     .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
-                key_model != Some(model)
+                key_model != Some(model) && key_model != Some(SAVED_VOICE)
             });
         }
         _ => {
@@ -2205,7 +2215,10 @@ pub fn reopen_sample_outlier(
     super::check_profile_write(&lib, person_id)?;
     let _ = lib.load_person(person_id)?;
     let mut kept = read_kept(&lib, person_id)?;
-    let removed = usize::from(kept.remove(&sample_key(sample_id, model)).is_some());
+    let before = kept.len();
+    kept.remove(&sample_key(sample_id, model));
+    kept.remove(&sample_key(sample_id, SAVED_VOICE));
+    let removed = usize::from(kept.len() != before);
     if removed == 0 {
         return Ok(0);
     }
