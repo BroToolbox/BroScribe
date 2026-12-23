@@ -48,7 +48,7 @@ EOF
 broscribe search --json --meeting m-1a2b3c
 ```
 
-A meeting's record (title, time, participants, speakers and their names) and its transcript, optionally one speaker or a time window:
+A meeting's record (title, time, participants, speakers and their names, and its AI summary in `enrichment.summary`; `enrichment.stale` is true when the transcript changed since) and its transcript, optionally one speaker or a time window. Read the summary first to learn what a meeting was about:
 
 ```sh
 broscribe show m-1a2b3c --json

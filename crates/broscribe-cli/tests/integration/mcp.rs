@@ -215,6 +215,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     assert_eq!(
         initial["enrichment"],
         json!({
+            "summary": "Speaker 1 discussed pricing with Speaker 2.",
             "provider": "fake",
             "instructions": null,
             "tags": ["decision"],
