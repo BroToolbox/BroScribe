@@ -13900,6 +13900,14 @@ mod tests {
                 && text_save_bounds.bottom() <= viewport.bottom(),
             "text editor Save button on bottom-clipped row {clipped_row} overflowed viewport: {text_save_bounds:?} vs {viewport:?}"
         );
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+                textarea.update(cx, |input, cx| input.set_value("Changed", window, cx));
+            })
+            .unwrap();
+        let primary = visual.update(kit::painted_primary_actions);
+        assert_eq!(primary, [format!("line-text-save-{clipped_row}")]);
 
         handle
             .update(&mut visual, |view, window, cx| {
@@ -13920,6 +13928,8 @@ mod tests {
                 && split_confirm_bounds.bottom() <= viewport.bottom(),
             "split editor Split button on bottom-clipped row {clipped_row} overflowed viewport: {split_confirm_bounds:?} vs {viewport:?}"
         );
+        let primary = visual.update(kit::painted_primary_actions);
+        assert_eq!(primary, [format!("split-confirm-{clipped_row}")]);
 
         // 5) Opening Text Edit or Split on the LAST fully visible row near the
         // bottom must keep the full expanded editor card (Save / Split buttons)
