@@ -789,8 +789,12 @@ impl Library {
     pub fn load_meeting_at(&self, dir: &Path) -> Result<Meeting> {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         MEETING_READS.set(MEETING_READS.get() + 1);
+        let path = dir.join(paths::MEETING_JSON);
         let mut meeting =
-            schema::migrate_meeting(fsutil::read_json(&dir.join(paths::MEETING_JSON))?)?;
+            schema::migrate_meeting(fsutil::read_json(&path)?).map_err(|error| match error {
+                Error::Schema(why) => Error::Schema(format!("{}: {why}", path.display())),
+                error => error,
+            })?;
         crate::ops::sanitize_overlay(&mut meeting);
         Ok(meeting)
     }
@@ -2632,8 +2636,9 @@ fn may_hold_meeting(dir: &Path, id: &MeetingId, meeting: Option<&Meeting>) -> bo
 }
 
 /// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
-/// to (never a link, which a save does not follow). Saves go by ID, so what a copy holds (a Finder "… copy", a restored
-/// backup) would replace the current meeting: a copy is skipped and logged.
+/// to (never a link, which a save does not follow). Saves go by ID, so what a
+/// copy holds (a Finder "… copy", a restored backup) would replace the
+/// current meeting: a copy is skipped and logged.
 pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
     let home =
         crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id) && !dir.is_symlink();
@@ -3521,6 +3526,7 @@ mod tests {
         let err = lib.load_meeting(&m.id).unwrap_err();
         assert_eq!(err.code(), "schema");
         assert!(err.to_string().contains("newer BroScribe"), "{err}");
+        assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
         let err = lib
             .write(|tx| tx.update_meeting(&m.id, |_| Ok(())))
             .unwrap_err();

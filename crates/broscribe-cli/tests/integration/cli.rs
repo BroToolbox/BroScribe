@@ -1508,23 +1508,36 @@ fn setup_voice_mic_and_from_meeting_and_passage() {
 
     let id = import_one(&f, "m.wav");
     // A misplaced voice file refuses an enrollment before the name is saved.
-    let person = f
-        .library()
-        .person_dir(&broscribe_core::PersonId::parse(&me).unwrap());
-    let voice = person.join("voiceprints.json");
-    let own = std::fs::read_to_string(&voice).unwrap();
-    std::fs::write(&voice, own.replacen(&me, "p-00000f", 1)).unwrap();
-    let profile = std::fs::read(person.join("person.md")).unwrap();
-    for source in [
-        &["--mic", "--seconds", "22"][..],
-        &["--from", &id, "--speaker", "S2"][..],
+    let folder = |id: &str| {
+        let id = broscribe_core::PersonId::parse(id).unwrap();
+        f.library().person_dir(&id)
+    };
+    let profile = || std::fs::read_to_string(folder(&me).join("person.md")).unwrap();
+    let before = profile();
+    let named = f.json(&["speakers", "name", &id, "S2", "Bo Example"]);
+    let bo = named["person_id"].as_str().unwrap();
+    let wav = f.wav("enroll.wav");
+    let voice = &["setup", "voice"][..];
+    for (owner, command, source) in [
+        (&*me, voice, &["--mic", "--seconds", "22"][..]),
+        (&me, voice, &["--from", &id, "--speaker", "S2"]),
+        // The speaker's previous name counts too.
+        (bo, voice, &["--from", &id, "--speaker", "S2"]),
+        (
+            &me,
+            &["setup"],
+            &["--enroll-me", wav.to_str().unwrap(), "--range", "0.5-4.5"],
+        ),
     ] {
-        let args = [&["setup", "voice", "--name", "Robin Renamed"][..], source].concat();
+        let file = folder(owner).join("voiceprints.json");
+        let own = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, own.replacen(owner, "p-00000f", 1)).unwrap();
+        let args = [command, &["--name", "Robin Renamed"], source].concat();
         let (_, refused) = json_fail(&f, &args);
         assert_eq!(refused["error"]["code"], "invalid_input", "{refused}");
-        assert_eq!(std::fs::read(person.join("person.md")).unwrap(), profile);
+        assert_eq!(profile(), before, "{args:?}");
+        std::fs::write(&file, own).unwrap();
     }
-    std::fs::write(&voice, own).unwrap();
     let v = f.json(&["setup", "voice", "--from", &id, "--speaker", "S2"]);
     assert_eq!(v["person_id"], me.as_str());
     let show = f.json(&["show", &id]);

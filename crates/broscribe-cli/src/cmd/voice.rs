@@ -1381,6 +1381,7 @@ fn voice_from_meeting(
     let data_dir = ctx.data_dir().to_path_buf();
     let check = || ctx.check_request_cancelled();
     let (me, outcome) = ops::with_index_checked(lib, check, |tx, index| {
+        ops::check_replaced_owners(tx.library(), &tx.load_meeting(&mid)?, sid)?;
         let (me, _) = upsert_me(tx, index, name, emails, true)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {

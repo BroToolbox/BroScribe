@@ -1006,7 +1006,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
-            |tx, index| upsert_me(tx, index, name, &a.emails, false),
+            |tx, index| upsert_me(tx, index, name, &a.emails, a.enroll_me.is_some()),
         )?;
         self_present = true;
         config = Config::update(&data_dir, |c| {

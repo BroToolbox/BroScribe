@@ -851,6 +851,14 @@ pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
     check_voiceprint_owners(lib, lines.chain(live).chain(auto))
 }
 
+/// Checks the voice files that naming `speaker` takes samples out of
+/// ([`name_speaker`]), for a caller that saves something else first.
+pub fn check_replaced_owners(lib: &Library, meeting: &Meeting, speaker: SpeakerId) -> Result<()> {
+    let group = review::shown_group(meeting, effective_speaker(meeting, speaker));
+    let speakers = group.iter().filter_map(|id| meeting.speaker(*id));
+    check_voiceprint_owners(lib, speakers.filter_map(Speaker::named_person))
+}
+
 fn check_voiceprint_owners<'a>(
     lib: &Library,
     people: impl IntoIterator<Item = &'a PersonId>,
