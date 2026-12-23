@@ -180,6 +180,15 @@ fn recording_commands_require_a_daemon() {
         vec!["record", "discard", "--session", "s-synthetic", "--yes"],
         vec!["record", "tag", "--session", "s-synthetic", "x"],
         vec!["record", "live"],
+        vec![
+            "record",
+            "live",
+            "--session",
+            "s-synthetic",
+            "--follow",
+            "--max-seconds",
+            "18446744073709551615",
+        ],
         vec!["record", "auto-stop", "--on"],
         vec![
             "record",
