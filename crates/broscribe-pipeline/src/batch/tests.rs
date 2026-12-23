@@ -768,7 +768,7 @@ fn people_forgotten_during_analysis_are_not_recreated_from_stale_work() {
     calibrated(&mut fx, None);
     let later = fx.wav(
         "later.wav",
-        &[(Some(0), 4.0), (Some(1), 4.0), (Some(2), 4.0)],
+        &[(Some(0), 4.0), (Some(1), 8.0), (Some(2), 4.0)],
     );
     let man = manifest(
         vec![ManifestPerson {
@@ -781,8 +781,8 @@ fn people_forgotten_during_analysis_are_not_recreated_from_stale_work() {
             2,
             vec![
                 hint(None, true, &[(0.0, 4.0)]),
-                hint(Some("Ana Example"), false, &[(4.0, 8.0)]),
-                hint(Some("Bea Example"), false, &[(8.0, 12.0)]),
+                hint(Some("Ana Example"), false, &[(4.0, 12.0)]),
+                hint(Some("Bea Example"), false, &[(12.0, 16.0)]),
             ],
         )],
     );
@@ -1676,10 +1676,18 @@ fn sources_entry(fx: &Fixture, track: Option<usize>) -> ManifestMeeting {
     e
 }
 
-/// Without its track, a hint of several files stays on the old voice model.
+/// Without its track, a hint of several files stays on the old voice model
+/// and cannot be checked. The library keeps an encoded copy here, whose
+/// digest is not the one the hints were saved with.
 #[test]
-fn hints_of_several_files_name_their_track() {
-    let fx = Fixture::new();
+fn hints_of_several_files_name_their_track_and_can_be_checked() {
+    use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
+    let mut fx = Fixture::new();
+    fx.chain.0.push(Box::new(FakeEncodedDecoder));
+    let copy = BatchOptions {
+        handling: Some(Handling::Copy),
+        encoder: std::sync::Arc::new(FakeEncoder::default()),
+    };
     let mut e = sources_entry(&fx, None);
     for (source, name) in e.sources.iter_mut().zip(["Ana Example", "Bea Example"]) {
         source.person_hint = Some(crate::manifest::SourcePersonHint {
@@ -1689,7 +1697,7 @@ fn hints_of_several_files_name_their_track() {
         });
     }
     let m = manifest(Vec::new(), vec![e]);
-    import_manifest(&fx.env(), &mut models(), &m, &BatchOptions::default()).unwrap();
+    import_manifest(&fx.env(), &mut models(), &m, &copy).unwrap();
     let mut tracks = BTreeSet::new();
     for person in fx.lib.list_people().unwrap() {
         for print in fx.lib.load_voiceprints(&person.id).unwrap().embeddings {
@@ -1699,28 +1707,57 @@ fn hints_of_several_files_name_their_track() {
     let expected = [("Ana Example", "t0"), ("Bea Example", "t1")];
     let expected = expected.map(|(name, track)| (name.into(), Some(track.into())));
     assert_eq!(tracks, expected.into());
+
+    let check = || ops::check_saved_voices(&fx.lib, None, MODEL).unwrap();
+    assert_eq!((check().checked, check().samples), (4, vec![]));
+    let dir = fx.lib.list_meeting_dirs().unwrap().remove(0);
+    let meeting = fx.lib.load_meeting_at(&dir).unwrap();
+    let ana = meeting.speakers.iter().find(|s| s.track == "t0").unwrap();
+    ops::with_index(&fx.lib, |tx, index| {
+        ops::name_speaker(tx, index, &meeting.id, ana.id, "Cai Example", vec![], MODEL)
+    })
+    .unwrap();
+    let doubts: Vec<_> = check()
+        .samples
+        .into_iter()
+        .map(|s| (s.person_name, s.doubt))
+        .collect();
+    let hers = ("Ana Example".to_owned(), ops::SavedVoiceDoubt::OtherVoice);
+    assert_eq!(doubts, [hers.clone(), hers]);
 }
 
-/// Transcript turns join two stretches of speech over whatever is between them.
+/// Hints of a saved meeting learn what naming would: no voice between two
+/// stretches of speech, no music on hold. Bea has speech but no line.
 #[test]
 fn hints_of_a_saved_meeting_use_its_saved_speech() {
     let fx = Fixture::new();
-    let file = fx.wav("call.wav", &[(Some(1), 6.0), (Some(2), 4.0)]);
+    let voices = [(Some(1), 6.0), (Some(2), 4.0), (Some(3), 4.0)];
+    let file = fx.wav("call.wav", &voices);
     let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
     let mut meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
-    meeting.speakers[0].clean_speech = vec![[0.0, 2.0], [4.0, 6.0]];
+    meeting.segments.truncate(1);
+    (meeting.segments[0].start, meeting.segments[0].end) = (0.0, 6.0);
+    meeting.segments[0].speaker = Some(sid(1));
+    meeting.speakers[0].clean_speech = vec![[0.0, 2.0], [4.0, 6.0], [10.0, 14.0]];
+    meeting.speakers[1].clean_speech = vec![[5.0, 10.0]];
+    meeting.speakers[2].clean_speech.clear();
     fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-    let hints = [("Ana Example", (0.0, 6.0)), ("Bea Example", (6.0, 10.0))];
-    let hints = hints.map(|(name, range)| hint(Some(name), false, &[range]));
-    let mut e = entry(0, &file, 1, hints.into());
+    let hints = vec![
+        hint(Some("Ana Example"), false, &[(0.0, 6.0), (10.0, 14.0)]),
+        hint(Some("Bea Example"), false, &[(6.0, 10.0)]),
+    ];
+    let mut e = entry(0, &file, 1, hints);
     e.source_id = None;
     let m = manifest(Vec::new(), vec![e]);
     let s = import_manifest(&fx.env(), &mut models(), &m, &BatchOptions::default()).unwrap();
     assert_eq!(s.existing, 1, "{:?}", s.failed);
-    let prints = hint_prints(&fx.lib).into_iter();
-    let ana = prints.filter(|(name, ..)| name == "Ana Example");
-    let ranges: Vec<_> = ana.map(|(_, _, start, end, _)| (start, end)).collect();
-    assert_eq!(ranges, [(0, 2000), (4000, 6000)]);
+    let ranges = |name: &str| -> Vec<_> {
+        let prints = hint_prints(&fx.lib).into_iter();
+        let of = prints.filter(|(person, ..)| person == name);
+        of.map(|(_, _, start, end, _)| (start, end)).collect()
+    };
+    assert_eq!(ranges("Ana Example"), [(0, 2000), (4000, 6000)]);
+    assert_eq!(ranges("Bea Example"), [(6000, 8000), (8000, 10000)]);
 }
 
 #[test]

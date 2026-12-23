@@ -55,7 +55,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::analyze::{AnalyzeOptions, TRACK_ID, Turn, analyze_with_languages, segment_runs};
+use crate::analyze::{AnalyzeOptions, TRACK_ID, Turn, analyze_with_languages};
 use crate::audio::{CheckedFiles, decode_16k};
 use crate::finish::{
     CachedPeopleSamples, file_mtime, finish_meeting_with_cache, meeting_json_version,
@@ -1645,23 +1645,24 @@ impl Run<'_, '_> {
         let path = &entry.audio_path;
         self.env
             .say(format_args!("  already in the library as {}", existing.id));
-        // As in the first import, a hint covers any speech the analysis heard.
-        // Tracks without saved speech have only their transcript turns.
-        let saved = existing.speakers.iter().flat_map(|s| {
-            let turn = |&[start, end]: &[f64; 2]| (s.track.as_str(), start, end, s.id);
-            s.clean_speech.iter().map(turn)
-        });
-        let analysed: BTreeSet<_> = saved.clone().map(|(track, ..)| track).collect();
-        let mut turns = segment_runs(existing);
-        turns.retain(|t| {
-            let speaker = existing.speaker(t.speaker);
-            speaker.is_none_or(|s| !analysed.contains(s.track.as_str()))
-        });
-        turns.extend(saved.map(|(_, start, end, speaker)| Turn {
-            start,
-            end,
-            speaker,
-        }));
+        // What naming would learn from, or for a speaker without any line,
+        // their speech outside every line.
+        let mut turns = Vec::new();
+        for s in &existing.speakers {
+            let lines = existing.segments.iter().filter(|l| l.track == s.track);
+            let speech = if lines.clone().any(|l| l.speaker == Some(s.id)) {
+                ops::learnable_speech(existing, s.id)
+            } else {
+                let clean: Vec<_> = s.clean_speech.iter().map(|&[a, b]| (a, b)).collect();
+                let lines: Vec<_> = lines.map(|l| (l.start, l.end)).collect();
+                crate::ranges::subtract(&clean, &lines)
+            };
+            turns.extend(speech.into_iter().map(|(start, end)| Turn {
+                start,
+                end,
+                speaker: s.id,
+            }));
+        }
         let (people, speakers, created_at) = if entry.sources.is_empty() {
             let decoded = decode_16k(env.decoders, path)?;
             let groups = group_hints(&entry.hints, &self.people);

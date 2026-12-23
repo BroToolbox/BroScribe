@@ -832,7 +832,7 @@ pub(crate) fn clusters(turns: &[Turn]) -> Vec<Speaker> {
 /// speaker on each track (time-ordered; unassigned or overlapping segments and
 /// silences that [`broscribe_core::ops::continues_turn`] refuses break that
 /// track's run). Used where diarization must not run again (ASR-only
-/// reprocessing, the embedding-only pass). Voices learn from
+/// reprocessing). Voices learn from
 /// [`broscribe_core::ops::learnable_speech`] instead.
 pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
