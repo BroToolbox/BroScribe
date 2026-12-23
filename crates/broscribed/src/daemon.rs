@@ -211,6 +211,9 @@ pub(crate) struct Active {
     pub roster_mark: Option<broscribe_core::ledger::Mark>,
     pub captions_mark: Option<broscribe_core::ledger::Mark>,
     pub calendar_mark: Option<broscribe_core::ledger::Mark>,
+    /// Calendar reads started for this recording, and the newest one applied.
+    pub calendar_reads: u64,
+    pub calendar_applied: u64,
     live_queue: Arc<LiveQueue>,
     live_stop: Arc<Shutdown>,
     /// Live speaker preview of this session (plan D).
@@ -5046,6 +5049,8 @@ fn start_recording(
         roster_mark: None,
         captions_mark: None,
         calendar_mark: None,
+        calendar_reads: 0,
+        calendar_applied: 0,
         live_queue,
         live_stop,
         live_preview,
@@ -8407,8 +8412,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// A slow read ends after a newer one, of the next recording or its own.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_calendar_read_of_a_stopped_recording_never_updates_the_next() {
+    async fn a_late_calendar_read_never_replaces_a_newer_one() {
+        for next_recording in [true, false] {
+            late_calendar_read(next_recording).await;
+        }
+    }
+
+    async fn late_calendar_read(next_recording: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         let event = |invitee: &str| -> broscribe_integrations::CalendarEvent {
@@ -8431,16 +8443,21 @@ pub(crate) mod tests {
         ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let first = start(&d).await;
-        // While the first recording's read is under way it stops, the calendar
-        // changes and the next recording starts with its own read.
+        // While the read is under way the calendar changes and is read again.
         let (daemon, changed, next) = (d.clone(), calendar.clone(), event("Bruno Example"));
         let runtime = tokio::runtime::Handle::current();
         *lock(&calendar.1) = Some(Box::new(move || {
             runtime.block_on(async {
-                let stopped = daemon.handle(stop_active(&daemon)).await;
-                stopped.outcome.unwrap();
+                if next_recording {
+                    let stopped = daemon.handle(stop_active(&daemon)).await;
+                    stopped.outcome.unwrap();
+                }
                 *lock(&changed.0) = vec![next];
-                start(&daemon).await;
+                if next_recording {
+                    start(&daemon).await;
+                } else {
+                    crate::integrations::snapshot_calendar(&daemon.shared).unwrap();
+                }
             });
         }));
         let s = Arc::clone(&d.shared);
@@ -8448,11 +8465,11 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let second = d.state().recording.unwrap();
-        assert_ne!(second.session_id, first);
-        let invitees: Vec<_> = second.expected_roster.iter().map(|m| &m.name).collect();
+        let current = d.state().recording.unwrap();
+        assert_eq!(current.session_id != first, next_recording);
+        let invitees: Vec<_> = current.expected_roster.iter().map(|m| &m.name).collect();
         assert_eq!(invitees, ["Bruno Example"]);
-        let journal = d.shared.cfg.journal_root().join(&second.session_id);
+        let journal = d.shared.cfg.journal_root().join(&current.session_id);
         let saved = std::fs::read_to_string(journal.join("calendar.json")).unwrap();
         assert!(saved.contains("Bruno") && !saved.contains("Ana"), "{saved}");
         d.finish().await;

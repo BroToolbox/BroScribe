@@ -883,12 +883,12 @@ pub(crate) async fn run(shared: Arc<Shared>) {
 
 /// Snapshot cached, signed-in accounts into the durable session. No network;
 /// worker jobs consume this private copy even after a helper restart. A read that
-/// outlives its recording is dropped: the next one starts its own. Blocking.
+/// outlives its recording, or ends after a newer one, is dropped. Blocking.
 pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
-    let Some(session_id) = lock(&shared.session)
-        .as_ref()
-        .map(|a| a.handle.session_id().to_owned())
-    else {
+    let Some((session_id, read)) = lock(&shared.session).as_mut().map(|a| {
+        a.calendar_reads += 1;
+        (a.handle.session_id().to_owned(), a.calendar_reads)
+    }) else {
         return Ok(());
     };
     // Asked before taking the session lock: a slow permission check never holds capture.
@@ -908,10 +908,11 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
     let mut session = lock(&shared.session);
     let Some(active) = session
         .as_mut()
-        .filter(|a| a.handle.session_id() == session_id)
+        .filter(|a| a.handle.session_id() == session_id && a.calendar_applied < read)
     else {
         return Ok(());
     };
+    active.calendar_applied = read;
     let now = chrono::Utc::now();
     let write_result = write_session_calendar(
         &shared.cfg.data_dir,
