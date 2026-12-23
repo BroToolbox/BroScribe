@@ -13,7 +13,6 @@
 //! |------------------------------------|-------------------------------------|
 //! | `"$*"`                             | `$all`                              |
 //! | `"$4"`, `"$4 $5"`                  | `(fx_arg 4)`, `(fx_words 4,5)`      |
-//! | `printf '%s\n' "$*" >> log`        | `fx_log_args <log>`                 |
 //! | `printf '%s' text` / `echo text`   | `fx_print <s>` / `fx_echo <s>`      |
 //! | `printf '\377\376'`                | `fx_bytes 255,254`                  |
 //! | the same `>&2`                     | `fx_eprint`, `fx_eecho`, `fx_ebytes`|
@@ -158,7 +157,7 @@ pub(crate) fn native_cli_path(stem: &Path) -> PathBuf {
 
 /// Writes a synthetic CLI at [`native_cli_path`]`(stem)` and returns that
 /// path. `sh` is everything after `#!/bin/sh\n` of the Unix script (written
-/// verbatim, mode 0700); `ps` is the one-line PowerShell body of the
+/// verbatim); `ps` is the one-line PowerShell body of the
 /// Windows fixture, which ends with exit code 0 unless it exits itself.
 pub(crate) fn write_cli(stem: &Path, sh: &str, ps: &str) -> PathBuf {
     let path = native_cli_path(stem);
@@ -167,10 +166,8 @@ pub(crate) fn write_cli(stem: &Path, sh: &str, ps: &str) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let _ = ps;
-        std::fs::write(&path, format!("#!/bin/sh\n{sh}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&path, format!("#!/bin/sh\n{sh}"));
     }
     #[cfg(windows)]
     {
@@ -207,7 +204,6 @@ const PS_PRELUDE: &str = concat!(
     "function fx_save_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Create)};",
     "function fx_append_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Append)};",
     "function fx_append([string]$p,[string]$t){[IO.File]::AppendAllText($p,$t,$fx_utf8)};",
-    "function fx_log_args([string]$p){fx_append $p ($all+[char]10)};",
     "function fx_touch([string]$p){fx_append $p ''};",
     "function fx_exists([string]$p){[IO.File]::Exists($p)};",
 );

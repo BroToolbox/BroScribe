@@ -1,6 +1,7 @@
 //! The live-speakers worker's loop body, independent of processes and pipes.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use broscribe_capture::journal::{self, SessionState};
@@ -15,7 +16,7 @@ use super::tracker::{
     Evidence, EvidenceSource, SessionPool, SpeakerModels, VoiceTracker, session_sample,
 };
 use super::{capture_track, seconds};
-use broscribe_capture::anchors::placements;
+use broscribe_capture::anchors::{Placement, placements};
 
 struct TrackState {
     tail: TrackTail,
@@ -31,7 +32,9 @@ struct TrackState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Step {
     pub windows: usize,
-    /// Closed audio not analysed yet, all tracks (seconds).
+    /// Closed audio read and not analysed yet, on the track with most of it
+    /// (seconds): each track needs a hop of its own to advance. An unreadable
+    /// chunk was reported as a gap and is no work left to do.
     pub pending_s: f64,
     /// The session stopped and everything durable was analysed, or its
     /// journal is gone: the worker should exit.
@@ -48,10 +51,17 @@ pub struct Driver {
     tracks: [TrackState; 2],
     pool: SessionPool,
     fingerprint: Option<String>,
-    /// Cached `(session.json + session.wal stamp, manifest)` to skip re-parsing
-    /// unchanged manifests on every 500 ms poll tick while still seeing
-    /// WAL-only chunk turnovers immediately.
-    manifest_cache: Option<(journal::ManifestVersion, journal::SessionManifest)>,
+    /// The journal at a `session.json` + `session.wal` stamp, so a 500 ms
+    /// poll that finds nothing new neither parses, copies nor places the
+    /// whole recording again, while WAL-only chunk turnovers still show at
+    /// once.
+    manifest_cache: Option<(journal::ManifestVersion, Arc<Placed>)>,
+}
+
+/// A journal manifest and where its closed chunks lie, by [`Track::index`].
+struct Placed {
+    manifest: journal::SessionManifest,
+    placements: [Vec<Placement>; 2],
 }
 
 impl Driver {
@@ -209,15 +219,18 @@ impl Driver {
                 ..Step::default()
             });
         }
-        let manifest =
+        let placed =
             if let (journal::ManifestStamp::Version(cur_stamp), Some((cached_stamp, cached))) =
                 (&before, self.manifest_cache.as_ref())
                 && cached_stamp == cur_stamp
             {
-                cached.clone()
+                Arc::clone(cached)
             } else {
                 let loaded = match journal::load_manifest(&self.journal_dir) {
-                    Ok(m) => m,
+                    Ok(manifest) => Arc::new(Placed {
+                        placements: Track::ALL.map(|t| placements(&manifest, capture_track(t))),
+                        manifest,
+                    }),
                     // Published or discarded: nothing left to preview.
                     Err(Error::NotFound(_)) => {
                         self.manifest_cache = None;
@@ -242,19 +255,19 @@ impl Driver {
                     (journal::ManifestStamp::Version(b), journal::ManifestStamp::Version(a))
                         if b == a =>
                     {
-                        Some((a, loaded.clone()))
+                        Some((a, Arc::clone(&loaded)))
                     }
                     _ => None,
                 };
                 loaded
             };
-        let stopped = manifest.state == SessionState::Stopped;
+        let stopped = placed.manifest.state == SessionState::Stopped;
         let window = LiveIdentitySettings::samples(self.settings.window_s);
         let hop = LiveIdentitySettings::samples(self.settings.hop_s);
         let mut step = Step::default();
         let mut all_done = true;
         for track in Track::ALL {
-            let all = placements(&manifest, capture_track(track));
+            let all = &placed.placements[track.index()];
             let closed_end = all.last().map(|p| p.end());
             let state = &mut self.tracks[track.index()];
             if state.analysed_to.is_none() {
@@ -275,13 +288,26 @@ impl Driver {
                 state.analysed_to = Some(end - hop);
                 state.behind = true;
             }
-            let polled = state.tail.poll(&self.journal_dir, &all, skip_before)?;
-            if polled.missing > 0 {
+            let chunks = &placed.manifest.track(capture_track(track)).chunks;
+            let polled = state
+                .tail
+                .poll(&self.journal_dir, chunks, all, skip_before)?;
+            if !polled.missing.is_empty() {
                 emit(SpeakersEvent::Warning {
-                    message: format!("{} closed journal chunk(s) were unreadable", polled.missing),
+                    message: format!(
+                        "{} closed journal chunk(s) were unreadable",
+                        polled.missing.len()
+                    ),
                 })?;
             }
-            let caught_up = state.tail.caught_up(&all);
+            for (from_sample, to_sample) in polled.missing {
+                emit(SpeakersEvent::Gap {
+                    track,
+                    from_sample,
+                    to_sample,
+                })?;
+            }
+            let caught_up = state.tail.caught_up(all);
             loop {
                 let state = &mut self.tracks[track.index()];
                 let done = state.analysed_to.unwrap_or(state.tail.start());
@@ -355,9 +381,8 @@ impl Driver {
             }
             let state = &self.tracks[track.index()];
             let analysed = state.analysed_to.unwrap_or(0);
-            if let Some(end) = closed_end {
-                step.pending_s += seconds(end.saturating_sub(analysed));
-            }
+            let left = seconds(state.tail.end().saturating_sub(analysed));
+            step.pending_s = step.pending_s.max(left);
             if !(caught_up && state.tail.end() <= analysed.max(state.tail.start())) {
                 all_done = false;
             }

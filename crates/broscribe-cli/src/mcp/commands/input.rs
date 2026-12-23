@@ -232,10 +232,10 @@ pub(super) struct EnrollVoiceInput {
     pub(super) seconds: Option<f64>,
     /// Input device ID.
     pub(super) device: Option<String>,
-    /// Keep local audio copy of reading.
+    /// Keep local audio copy of a microphone reading.
     #[serde(default)]
     pub(super) keep_reading: bool,
-    /// Setup voice session fence.
+    /// Setup voice session fence (microphone only).
     pub(super) session_id: Option<String>,
     /// BCP 47 language tag.
     pub(super) language: Option<String>,
@@ -274,7 +274,8 @@ impl EnrollVoiceInput {
         if meeting == mic
             || meeting != self.speaker_id.is_some()
             || (!mic && self.seconds.is_some())
-            || (meeting && self.device.is_some())
+            || (meeting
+                && (self.device.is_some() || self.session_id.is_some() || self.keep_reading))
             || self.seconds.is_some_and(|s| !(1.0..=45.0).contains(&s))
         {
             return Err(Error::InvalidInput(

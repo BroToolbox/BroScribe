@@ -16,7 +16,7 @@ use broscribe_core::{Library, MeetingId, SpeakerId};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
-    FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
+    FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -42,7 +42,11 @@ fn deps(data_dir: &Path) -> Deps {
             broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
         )]),
         process: Box::new(FakeProcessProbe::new(1)),
-        mic: Box::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
+        // Two seconds of sound: `setup mic-test` waits for all it asked for.
+        mic: Box::new(FakeMicCapture {
+            chunks: 20,
+            ..FakeMicCapture::new(16_000)
+        }),
         secrets: std::sync::Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
         browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
@@ -2013,6 +2017,14 @@ where
     F: FnOnce(Client, std::path::PathBuf, MeetingId) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
+    with_parity_deps(deps, test);
+}
+
+fn with_parity_deps<F, Fut>(deps: fn(&Path) -> Deps, test: F)
+where
+    F: FnOnce(Client, std::path::PathBuf, MeetingId) -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let data = root.join("data");
@@ -2072,6 +2084,26 @@ fn mcp_naming_warns_about_a_replaced_recording_without_its_path() {
     });
 }
 
+/// A running desktop app of the data folder `data` that answers every request.
+fn running_app(data: &Path) -> Box<dyn broscribe_platform::HandoffListener> {
+    use broscribe_platform::shell::{HandoffRequest, handoff_channel, next_handoff_blocking};
+    let (send, mut requests) = handoff_channel();
+    let listener = broscribe_platform_native::NativePlatform::instance_channel(data)
+        .listen(send)
+        .unwrap();
+    std::thread::spawn(move || {
+        while let Some(handoff) = next_handoff_blocking(&mut requests) {
+            let reply = match handoff.request {
+                HandoffRequest::NotificationStatus => "not_determined",
+                HandoffRequest::AccessibilityStatus => "denied",
+                _ => "done",
+            };
+            handoff.reply(reply);
+        }
+    });
+    listener
+}
+
 async fn same_cli(
     client: &Client,
     root: &Path,
@@ -2079,7 +2111,17 @@ async fn same_cli(
     input: Value,
     command: &[&str],
 ) -> Value {
-    let expected = cli_on(&deps(root), None, command).1;
+    same_cli_on(client, &deps(root), tool, input, command).await
+}
+
+async fn same_cli_on(
+    client: &Client,
+    deps: &Deps,
+    tool: &str,
+    input: Value,
+    command: &[&str],
+) -> Value {
+    let expected = cli_on(deps, None, command).1;
     assert!(!expected.is_null(), "{command:?}");
     let reply = call(client, tool, input).await;
     let answer = reply
@@ -2092,6 +2134,71 @@ async fn same_cli(
     );
     assert_eq!(answer, expected, "{tool} / {command:?}");
     answer
+}
+
+fn permission_commands() -> [(&'static str, Value, &'static [&'static str], Value); 2] {
+    [
+        (
+            "get_app_permissions",
+            json!({}),
+            &["app", "permissions"],
+            json!({"notifications":"not_determined","accessibility":"denied"}),
+        ),
+        (
+            "request_app_permission",
+            json!({"permission":"accessibility"}),
+            &["app", "permissions", "--request", "accessibility"],
+            json!({"requested":"accessibility"}),
+        ),
+    ]
+}
+
+#[test]
+fn mcp_permission_commands_give_the_running_apps_answers_like_the_cli() {
+    with_parity_client(|client, root, _| async move {
+        let _app = running_app(&root.join("data"));
+        for (tool, input, command, wanted) in permission_commands() {
+            let answer = same_cli(&client, &root, tool, input, command).await;
+            assert_eq!(answer, wanted, "{tool}");
+        }
+        client.cancel().await.unwrap();
+    });
+}
+
+/// Nothing claims that a permission was read or requested.
+#[test]
+fn mcp_permission_commands_fail_like_the_cli_when_no_app_is_running() {
+    fn impatient(root: &Path) -> Deps {
+        let mut deps = deps(root);
+        deps.agents.handoff_timeout = std::time::Duration::from_secs(1);
+        deps
+    }
+    with_parity_deps(impatient, |client, root, _| async move {
+        for (tool, input, command, _) in permission_commands() {
+            let answer = same_cli_on(&client, &impatient(&root), tool, input, command).await;
+            assert_eq!(answer["error"]["code"], "io", "{tool}: {answer}");
+        }
+        client.cancel().await.unwrap();
+    });
+}
+
+/// One second of sound for the two asked: the check ends at its deadline and
+/// reports what it heard.
+#[test]
+fn mcp_microphone_check_reports_too_little_sound_like_the_cli() {
+    fn short(root: &Path) -> Deps {
+        let mut deps = deps(root);
+        deps.mic = Box::new(FakeMicCapture::new(16_000));
+        deps
+    }
+    with_parity_deps(short, |client, root, _| async move {
+        // Side by side: each waits four seconds.
+        let cli = std::thread::spawn(move || cli_on(&short(&root), None, &["setup", "mic-test"]));
+        let answer = ok(&client, "check_microphone", json!({})).await;
+        assert_eq!(answer["status"], "good_level", "{answer}");
+        assert_eq!(cli.join().unwrap(), (0, answer));
+        client.cancel().await.unwrap();
+    });
 }
 
 #[test]
@@ -2335,7 +2442,6 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
                 empty(),
                 &["maintenance", "status"],
             ),
-            ("get_app_permissions", empty(), &["app", "permissions"]),
             ("get_detection_status", empty(), &["detect", "status"]),
             (
                 "list_upcoming_calendar_events",
@@ -2930,11 +3036,6 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 vec!["setup", "recording-access"],
             ),
             (
-                "request_app_permission",
-                json!({"permission":"accessibility"}),
-                vec!["app", "permissions", "--request", "accessibility"],
-            ),
-            (
                 "check_recording_file",
                 json!({"meeting_id":id}),
                 vec!["meeting", "check-recording", id],
@@ -3369,6 +3470,21 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
         .await;
         assert_eq!(plan["confirmed"], false);
         assert_eq!(plan["plan"]["source"]["kind"], "meeting");
+        // A meeting has no reading to keep and no setup session to check.
+        for only_reading in [json!({"session_id":"s-old"}), json!({"keep_reading":true})] {
+            for confirm in [false, true] {
+                let mut args = json!({"meeting_id":id,"speaker_id":"S1","confirm":confirm});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(only_reading.as_object().unwrap().clone());
+                let refused = call(&client, "enroll_voice", args).await;
+                assert_eq!(
+                    refused.structured_content.unwrap()["error"]["code"],
+                    "invalid_input",
+                    "{only_reading} {confirm}"
+                );
+            }
+        }
 
         let switched = root.join("next-library");
         Library::open(&switched).unwrap();
@@ -4067,38 +4183,25 @@ fn mcp_meeting_and_transcript_search_filters_share_indexed_row_details() {
     });
 }
 
-// Build a genuine layout-9 database from the synthetic library. Python's
-// SQLite module keeps fixture creation independent of CLI crate dependencies.
-#[cfg(unix)]
-fn make_legacy_review_index(library: &Path) {
-    let output = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import sqlite3
-import sys
+/// Edits the library's search index as an older version left it.
+pub(crate) fn downgrade_index(library: &Path, sql: &str) {
+    let db = rusqlite::Connection::open(Index::path(library)).unwrap();
+    db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    db.execute_batch(sql).unwrap();
+}
 
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute('PRAGMA journal_mode = DELETE').fetchall()
-    db.executescript('''
-        DROP INDEX IF EXISTS speakers_dismissed;
-        ALTER TABLE speakers DROP COLUMN review_evidence;
-        ALTER TABLE speakers DROP COLUMN check_evidence;
-        ALTER TABLE meetings DROP COLUMN has_live_review;
-        ALTER TABLE meetings DROP COLUMN has_live_naming;
-        ALTER TABLE meetings DROP COLUMN review_audio;
-        ALTER TABLE meetings DROP COLUMN provisional_session_id;
-        UPDATE meta SET value = '9' WHERE key = 'schema_version';
-    ''')
-"#,
-        )
-        .arg(Index::path(library))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+/// Turns the synthetic library's index into a genuine layout-9 database.
+fn make_legacy_review_index(library: &Path) {
+    downgrade_index(
+        library,
+        "DROP INDEX IF EXISTS speakers_dismissed;
+         ALTER TABLE speakers DROP COLUMN review_evidence;
+         ALTER TABLE speakers DROP COLUMN check_evidence;
+         ALTER TABLE meetings DROP COLUMN has_live_review;
+         ALTER TABLE meetings DROP COLUMN has_live_naming;
+         ALTER TABLE meetings DROP COLUMN review_audio;
+         ALTER TABLE meetings DROP COLUMN provisional_session_id;
+         UPDATE meta SET value = '9' WHERE key = 'schema_version';",
     );
     assert!(Index::review_upgrade_pending(library).unwrap());
 }
@@ -4184,7 +4287,6 @@ fn read_only_layout_9_supports_cli_and_mcp_search_and_review() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn incomplete_writable_backfill_preserves_cli_and_mcp_keyword_hits() {
     with_parity_client(|client, root, id| async move {
@@ -4224,7 +4326,6 @@ fn incomplete_writable_backfill_preserves_cli_and_mcp_keyword_hits() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn mcp_speaker_and_people_review_each_backfill_writable_legacy_indexes() {
     with_parity_client(|client, root, _| async move {

@@ -2289,12 +2289,19 @@ pub fn read_chunk_into(
             path.display()
         )));
     }
+    // A replaced file may have any size: read no more than the chunk lists
+    // (one byte past its mark, so a longer file still fails the mark).
+    let limit = match &chunk.mark {
+        Some(Mark::File { len, .. } | Mark::FullFile { len, .. }) => len.saturating_add(1),
+        _ => chunk.frames.map_or(u64::MAX, |n| n.saturating_mul(4)),
+    };
     bytes.clear();
-    let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+    let file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
     if let Ok(meta) = file.metadata() {
-        bytes.reserve(meta.len() as usize);
+        bytes.reserve(meta.len().min(limit) as usize);
     }
-    file.read_to_end(bytes)
+    file.take(limit)
+        .read_to_end(bytes)
         .map_err(|e| Error::io_at(&path, e))?;
     if let Some(mark) = &chunk.mark
         && !mark.matches_bytes(bytes)
@@ -2339,11 +2346,16 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&0.75f32.to_le_bytes());
         fs::write(&path, &bytes).unwrap();
         assert!(read_chunk(&dir, Track::Mic, &chunk).is_err());
+        // A far larger (sparse) replacement is refused, or cut to the listed
+        // frames in an older journal without marks, before it fills memory.
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1 << 28).unwrap();
+        let (mut read, mut samples) = (Vec::new(), Vec::new());
+        assert!(read_chunk_into(&dir, Track::Mic, &chunk, &mut read, &mut samples).is_err());
         chunk.mark = None;
-        assert_eq!(
-            read_chunk(&dir, Track::Mic, &chunk).unwrap()[offset / 4],
-            0.75
-        );
+        read_chunk_into(&dir, Track::Mic, &chunk, &mut read, &mut samples).unwrap();
+        assert_eq!((samples.len(), samples[offset / 4]), (600_000, 0.75));
+        assert!(read.capacity() <= 2 * bytes.len(), "{}", read.capacity());
     }
 
     fn writer(root: &Path) -> JournalWriter {
