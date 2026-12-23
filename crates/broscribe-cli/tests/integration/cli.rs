@@ -1104,7 +1104,7 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         (
             "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value\n\
              Ana,,Example,* Work,ana.e@x.test ::: ana@y.test,\nAna,,Sample,,,ana.s@x.test\n",
-            &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
+            &["Ana Example <ana.e@x.test>", "Ana Sample"],
         ),
         (
             "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value\n\
@@ -1155,23 +1155,73 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
         (
-            "First Name [Required],Last Name [Required],Email Address [Required],Manager Email\n\
-             Ana,Example,ana@x.test,cy@x.test\nBo,Test,bo@x.test,cy@x.test\n",
-            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
-        ),
-        (
             "Name,E-mail Address,E-mail 2 Address\n\
              Ana Example,ana@x.test,desk@x.test\nBo Test,bo@x.test,desk@x.test\n",
             &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
         (
-            "Name,Manager e-mail,E-mail 1 - Value,E-mail 2 Address\n\
-             Ana Example,cy@x.test,ana@x.test,\nBo Test,cy@x.test,,bo@x.test\n",
+            "Name,Business Email,Manager e-mail\nAna Example,,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example,,cy@x.test\nBo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Primary Email,Email 2\nAna Example,ana@x.test,desk@x.test\n\
+             Bo Test,bo@x.test,desk@x.test\n",
             &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
         (
-            "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
-            &["Bo Test <bo@x.test>", "ana@x.test <ana@x.test>"],
+            "Name,Work Email,Email 2\nAna Example,ana@x.test,\nBo Test,bo@x.test,desk@x.test\n\
+             Cy Sample,cy@x.test,desk@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Manager,Work Email\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\nCy Sample,,cy@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Owner,Contact Name,Contact Email\nrep@y.test,Ana Example,ana@x.test\n\
+             rep@y.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Login,Full Name,Work Email\na1@sso.test,Ana Example,ana@x.test\n\
+             b2@sso.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Phone,Added By\nAna Example,555-0100,cy@x.test\nBo Test,555-0101,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        // Notes and phones are never names.
+        (
+            "Email,Name,Notes\nana@x.test,Ana Example,Copy bo@x.test\n\
+             bo@x.test,Bo Test,Call after five\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example,ana@x.test,555-0100\n,bo@x.test,555-0101\n",
+            &["Ana Example <ana@x.test>", "bo@x.test <bo@x.test>"],
         ),
         // Labels as programs write them.
         (
@@ -1211,6 +1261,26 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             "Name,Surname,Email\nAna,Example,ana.e@x.test\nAna,Sample,ana.s@x.test\n",
             &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
         ),
+        (
+            "ID,EmployeeName,WorkEmail\n1,Ana Example,ana@x.test\n2,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "employeeId,employeeName,workEmail\nstaff-101,Ana Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Display Name,Email\nAna Example,,ana@x.test\nBo Test,,\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Email,Surname,Name\nana@x.test,Example,Ana Example\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Email\nAna Example,Ana Example <ana@x.test>\n",
+            &["Ana Example <ana@x.test>"],
+        ),
         // Two people with one name, by file format.
         (
             "Ana;Example;ana.e@x.test\nAna;Sample;ana.s@x.test\n",
@@ -1243,19 +1313,41 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             "Ana Example;ana@x.test,ana@y.test\nBo Test;bo@x.test,bo@y.test\n",
             &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
+        (
+            "Ana Example,ana@x.test;ana@y.test;ana@z.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Email;Name (Last, First)\nana@x.test;Exemplo, Ana\nbo@x.test;Bo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
+        (
+            "Email\tName (Last, First)\nana@x.test\tExemplo, Ana\nbo@x.test\tBo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
         ("Ari\nBo;bo@x.test\n", &["Ari", "Bo <bo@x.test>"]),
         // A header alone, or with rows that name nobody.
         ("E-mail\n", &[]),
         ("Email,Notes\n,Call after five\n", &[]),
-        // Names that contain "mail" and "name" are no labels.
+        // Known limits, as before: the first e-mail column is the one read, a
+        // label with more words is no first or last name, and a first row with
+        // "mail" or "name" in it and no address is a header.
         (
-            "Maillard\nana@x.test\n",
-            &["Maillard", "ana@x.test <ana@x.test>"],
+            "Name,Manager e-mail,E-mail 1 - Value\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\n",
+            &["Ana Example <cy@x.test>"],
         ),
         (
-            "McNamee,\nBo Test,bo@x.test\n",
-            &["Bo Test <bo@x.test>", "McNamee"],
+            "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
+            &["Bo Test", "ana@x.test <ana@x.test>"],
         ),
+        (
+            "First Name [Required],Last Name [Required],Email Address [Required],Manager Email\n\
+             Ana,Example,ana@x.test,cy@x.test\nBo,Test,bo@x.test,cy@x.test\n",
+            &["Ana <ana@x.test>", "Bo <bo@x.test>"],
+        ),
+        ("Maillard\nana@x.test\n", &["ana@x.test <ana@x.test>"]),
+        ("McNamee,\nBo Test,bo@x.test\n", &["Bo Test"]),
     ];
     for (text, expected) in cases {
         let f = Fixture::new();

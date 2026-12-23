@@ -288,69 +288,24 @@ fn csv_fields(line: &str, separator: char) -> Vec<String> {
     fields
 }
 
-// The header labels of a contacts file in English, Portuguese and French,
-// folded to their letters. "Nome" or "Nom" alone holds the whole name; beside
-// "Sobrenome" or "Prénom" it holds one half.
-const FULL_NAME: &[&str] = &[
-    "fullname",
-    "displayname",
-    "contactname",
-    "nomecompleto",
-    "nomeesobrenome",
-    "nomedeexibicao",
-    "nomeparaexibicao",
-    "nomcomplet",
-    "nometprenom",
-    "nomdaffichage",
-    "nomaffiche",
-    "name",
-];
-const FIRST_NAME: &[&str] = &[
-    "firstname",
-    "givenname",
-    "primeironome",
-    "nomeproprio",
-    "nome",
-    "prenom",
-];
-const LAST_NAME: &[&str] = &[
-    "lastname",
-    "familyname",
-    "surname",
-    "sobrenome",
-    "apelido",
-    "nomdefamille",
-    "nom",
-];
-const EMAIL: &[&str] = &[
-    "email",
-    "emailvalue",
-    "emailaddress",
-    "mail",
-    "enderecodeemail",
-    "correioeletronico",
-    "courriel",
-    "courrierelectronique",
-    "adresseemail",
-    "adressemail",
-    "adresseelectronique",
-    "adressedemessagerie",
-];
-
-/// The address a cell starts with. What follows it is never read.
-fn cell_address(cell: &str) -> Option<&str> {
-    let first = cell.split(|c: char| c.is_whitespace() || ";,:".contains(c));
-    first.take(1).find(|part| names::is_email(part))
+/// The words of a cell; an e-mail address is one.
+fn words(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(|c: char| c.is_whitespace() || ";,:<>".contains(c))
+        .filter(|word| !word.is_empty())
 }
 
-/// The contacts of a CSV file, each with one address: a second one can be a
-/// manager's or a shared mailbox. It is the first in a known e-mail column,
-/// or in any cell when the file has no such column. A header is a first row
-/// without an address and with a known label or a word such as "name"; without
-/// one the name is the first cell that holds no address.
+/// The address a cell starts with.
+fn leading_address(cell: &str) -> Option<&str> {
+    words(cell).next().filter(|word| names::is_email(word))
+}
+
+/// CSV with a header naming a `name` and an `e-mail` column, or headerless
+/// `name,email` rows. One e-mail column serves the whole file and gives each
+/// row one address: any other can hold a manager's or a shared mailbox.
 fn parse_csv(text: &str) -> Vec<Contact> {
-    // One separator per file, the one that finds an address in the most rows,
-    // then leaves the fewest joined to other text. The comma wins a full tie.
+    // One separator per file, since the others can be part of a name: the one
+    // that leaves an address joined to other text in the fewest rows, then the
+    // one that splits the first row most, then the comma.
     let rows = [';', '\t', ',']
         .into_iter()
         .map(|separator| -> Vec<Vec<String>> {
@@ -360,13 +315,9 @@ fn parse_csv(text: &str) -> Vec<Contact> {
                 .collect()
         })
         .max_by_key(|rows| {
-            let addressed = |row: &&Vec<String>| row.iter().any(|c| cell_address(c).is_some());
-            let joined = |cell: &&String| cell.contains('@') && cell_address(cell).is_none();
-            (
-                rows.iter().filter(addressed).count(),
-                Reverse(rows.iter().flatten().filter(joined).count()),
-                rows.first().map_or(0, Vec::len),
-            )
+            let joined = |cell: &String| cell.contains('@') && !words(cell).all(names::is_email);
+            let joined_rows = rows.iter().filter(|row| row.iter().any(joined)).count();
+            (Reverse(joined_rows), rows.first().map_or(0, Vec::len))
         })
         .unwrap_or_default();
     let Some(first) = rows.first() else {
@@ -374,67 +325,91 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     };
     let labels: Vec<String> = first
         .iter()
-        .map(|cell| {
-            let label = cell.split(['(', '[']).next().unwrap_or_default();
-            let label = names::fold_search_text(label);
-            label.chars().filter(|c| c.is_alphabetic()).collect()
-        })
+        .map(|cell| fold(cell).chars().filter(|c| c.is_alphabetic()).collect())
         .collect();
-    let column = |known: &[&str]| {
-        known
-            .iter()
-            .find_map(|label| labels.iter().position(|l| l == label))
+    let labelled = |known: &[&str]| labels.iter().position(|l| known.contains(&l.as_str()));
+    let containing = |word: &str| labels.iter().position(|l| l.contains(word));
+    let is_mail = |label: &String| {
+        let words = ["mail", "courriel", "messagerie", "correio"];
+        words.iter().any(|word| label.contains(word))
     };
-    let [mut full, mut given, family, email] =
-        [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
-    // Whole words only: Maillard and McNamee are people.
-    let has_word = |cell: &str, words: &[&str]| {
-        names::fold_search_text(cell)
-            .split(|c: char| !c.is_alphabetic())
-            .any(|word| words.contains(&word))
-    };
-    let named = |cell: &String| has_word(cell, &["name", "nome", "nom"]);
-    let has_header = first.iter().all(|cell| cell_address(cell).is_none())
-        && ([full, given, family, email].iter().any(Option::is_some)
-            || first
-                .iter()
-                .any(|cell| named(cell) || has_word(cell, &["email", "mail"])));
-    if [full, given, family].iter().all(Option::is_none) {
-        full = first
+    let has_header = first.iter().all(|cell| leading_address(cell).is_none())
+        && (labels.iter().any(is_mail)
+            || containing("name").is_some()
+            || labelled(&["nome", "nom"]).is_some());
+    if !has_header {
+        return rows
             .iter()
-            .zip(&labels)
-            .position(|(cell, label)| named(cell) || label.contains("name"));
-    } else if family.is_some() && given.is_none() && full.is_some_and(|i| labels[i] == "name") {
-        given = full.take();
+            .map(|row| {
+                let name = row.first().filter(|cell| leading_address(cell).is_none());
+                // After a blank cell an address is no longer surely their own.
+                let address = row
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, cell)| *i == 0 || !cell.is_empty())
+                    .find_map(|(_, cell)| leading_address(cell));
+                Contact {
+                    name: name.cloned(),
+                    emails: address.map(str::to_owned).into_iter().collect(),
+                }
+            })
+            .collect();
     }
-    let any_cell = !has_header || email.is_none();
-    rows.iter()
-        .skip(usize::from(has_header))
+    let data = &rows[1..];
+    let address = |row: &Vec<String>, i: usize| {
+        let cell = row.get(i)?;
+        words(cell)
+            .find(|word| names::is_email(word))
+            .map(str::to_owned)
+    };
+    let used = |i: usize| data.iter().any(|row| address(row, i).is_some());
+    let email = (0..labels.len()).find(|&i| is_mail(&labels[i]) && used(i));
+    let mut full = &[
+        "name",
+        "fullname",
+        "displayname",
+        "nomecompleto",
+        "nomcomplet",
+    ][..];
+    let other = match labelled(full) {
+        Some(_) => None,
+        None => containing("name").or_else(|| containing("nom")),
+    };
+    let family = labelled(&[
+        "lastname",
+        "familyname",
+        "surname",
+        "sobrenome",
+        "apelido",
+        "nom",
+    ]);
+    let mut given = labelled(&["firstname", "givenname", "primeironome", "prénom", "nome"]);
+    // "Name" beside a last name alone is the first name.
+    if given.is_none() && family.is_some() {
+        given = labelled(&["name"]);
+        full = &full[1..];
+    }
+    data.iter()
         .map(|row| {
-            let cell =
-                |column: Option<usize>| column.and_then(|i| row.get(i)).map_or("", String::as_str);
-            let name = if !has_header {
-                row.iter()
-                    .find(|c| !c.is_empty() && cell_address(c).is_none())
-                    .cloned()
-            } else if cell(full).is_empty() {
-                Some(
-                    format!("{} {}", cell(given), cell(family))
-                        .trim()
-                        .to_owned(),
-                )
-            } else {
-                Some(cell(full).to_owned())
-            };
-            let is_email = |i: usize| labels.get(i).is_some_and(|l| EMAIL.contains(&l.as_str()));
-            let address = row
+            let cell = |i: Option<usize>| i.and_then(|i| row.get(i)).map_or("", String::as_str);
+            let mut fulls = labels
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| any_cell || is_email(*i))
-                .find_map(|(_, cell)| cell_address(cell));
+                .zip(row)
+                .filter(|(l, _)| full.contains(&l.as_str()));
+            let (given, family) = (cell(given), cell(family));
+            let name = if let Some((_, full)) = fulls.find(|(_, cell)| !cell.is_empty()) {
+                full.clone()
+            } else if given.is_empty() || family.is_empty() {
+                let mut cells = [cell(other), given, family].into_iter();
+                cells.find(|c| !c.is_empty()).unwrap_or_default().to_owned()
+            } else if given.ends_with(family) {
+                given.to_owned()
+            } else {
+                format!("{given} {family}")
+            };
             Contact {
-                name,
-                emails: address.map(str::to_owned).into_iter().collect(),
+                name: Some(name),
+                emails: email.and_then(|i| address(row, i)).into_iter().collect(),
             }
         })
         .collect()
