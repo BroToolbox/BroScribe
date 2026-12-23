@@ -1676,7 +1676,10 @@ mod tests {
             .meeting_id;
         for asr_only in [false, true] {
             let run = |fx: &Fixture| {
-                let options = ReprocessOptions { asr_only };
+                let options = ReprocessOptions {
+                    asr_only,
+                    language: None,
+                };
                 reprocess(&fx.env(), &mut models(), &id, options)
             };
             let before = fx.lib.load_meeting(&id).unwrap();
@@ -1755,7 +1758,10 @@ mod tests {
             })
             .unwrap();
         set.asr = Box::new(UntimedAsr);
-        let options = ReprocessOptions { asr_only: true };
+        let options = ReprocessOptions {
+            asr_only: true,
+            language: None,
+        };
         reprocess(&fx.env(), &mut set, &id, options).unwrap();
         let meeting = fx.lib.load_meeting(&id).unwrap();
         let text: Vec<_> = meeting.segments.iter().map(|s| s.text.as_str()).collect();
@@ -2851,8 +2857,9 @@ mod tests {
             .meeting_id;
         fx.wav("call.wav", &[(Some(2), 3.0)]);
         let idle = AtomicBool::new(false);
+        let opts = ReprocessOptions::default();
         let error =
-            run_reprocess_interactive(&fx.env(), &id, None, false, &MissingModels, &idle, None)
+            run_reprocess_interactive(&fx.env(), &id, None, opts, &MissingModels, &idle, None)
                 .unwrap_err();
         assert!(ops::is_recording_changed(&error), "{error}");
     }
