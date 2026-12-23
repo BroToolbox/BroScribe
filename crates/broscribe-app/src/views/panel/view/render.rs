@@ -4975,7 +4975,7 @@ impl Render for RecordingPanel {
         let rendered_revision = model.rows_revision();
         let rendered_library = self.library_link_revision(cx);
         let connected = daemon.connected;
-        let recording = model.recording.clone();
+        let recording = model.recording.as_ref();
         let theme = cx.theme();
         let active = recording.is_some();
         let compact = self.compact_layout();
@@ -5081,10 +5081,10 @@ impl Render for RecordingPanel {
             content = content
                 .when(!compact, |header| header.children(self.saving_stack(cx)))
                 .child(if compact {
-                    self.compact_active_visor(&recording, cx).into_any_element()
+                    self.compact_active_visor(recording, cx).into_any_element()
                 } else {
-                    self.recording_visor(&recording, cx)
-                        .child(self.capture_controls(&recording, cx))
+                    self.recording_visor(recording, cx)
+                        .child(self.capture_controls(recording, cx))
                         .into_any_element()
                 })
                 .children(self.status_for(Control::Session, &session, cx))
@@ -5107,16 +5107,16 @@ impl Render for RecordingPanel {
                                 .items_stretch()
                                 .gap(SPACE_2)
                                 .mx(SPACE_2)
-                                .child(kit::focus_target(self.active_title(&recording, cx)))
+                                .child(kit::focus_target(self.active_title(recording, cx)))
                                 .child(kit::focus_target(self.more_actions(
-                                    &recording,
+                                    recording,
                                     session_busy,
                                     cx,
                                 ))),
                         )
                         .child(div().mx(SPACE_2).child(daemon.meters().clone()))
                         .when(connected, |header| {
-                            header.children(self.track_problems(&recording, cx))
+                            header.children(self.track_problems(recording, cx))
                         })
                 });
             let upper = content
@@ -5212,7 +5212,7 @@ impl Render for RecordingPanel {
                     .children(self.status_for(Control::Language, &session, cx));
 
                 // People: attendance only; a voice is never learned here.
-                content = content.child(self.participant_section(&recording, cx));
+                content = content.child(self.participant_section(recording, cx));
 
                 content = content.child(crate::ui::subheading(
                     "panel-tags-heading",
@@ -5301,7 +5301,7 @@ impl Render for RecordingPanel {
                         "panel-auto-stop-heading",
                         i18n::t_in(locale, Key::PanelControlsAutoStop),
                     ))
-                    .child(self.auto_stop_section(&recording, stopping, cx))
+                    .child(self.auto_stop_section(recording, stopping, cx))
                     .child(
                         crate::ui::subheading(
                             "panel-capture-heading",
@@ -5310,7 +5310,7 @@ impl Render for RecordingPanel {
                         .debug_selector(|| "panel-capture-heading".into()),
                     )
                     .child(self.capture_exclusion_section(cx))
-                    .children(self.health_lines(&recording, false, cx))
+                    .children(self.health_lines(recording, false, cx))
                     .children(self.overlay_note.then(|| {
                         text_line(
                             "overlay-note",
@@ -5345,7 +5345,7 @@ impl Render for RecordingPanel {
                     })
                     .children(self.transcript_menu_layer(window));
                 footer = Some(
-                    self.recording_footer(&recording, connected, cx)
+                    self.recording_footer(recording, connected, cx)
                         .into_any_element(),
                 );
             }

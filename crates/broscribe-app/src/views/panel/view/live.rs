@@ -586,9 +586,9 @@ impl RecordingPanel {
     fn live_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let model = self.model(cx);
-        let recording = model.recording.clone();
+        let recording = model.recording.as_ref();
         let muted = cx.theme().muted_foreground;
-        let title = match &recording {
+        let title = match recording {
             Some(recording) => div()
                 .flex_basis(rems(16.))
                 .flex_grow(1.)
@@ -634,7 +634,7 @@ impl RecordingPanel {
                     .into_any_element()
             }
         };
-        let floating = recording.as_ref().map(|_| {
+        let floating = recording.map(|_| {
             div()
                 .flex()
                 .flex_wrap()
@@ -699,7 +699,6 @@ impl RecordingPanel {
             .children(floating)
             .children(
                 recording
-                    .as_ref()
                     .and_then(|recording| {
                         self.status_for(Control::Language, &recording.session_id, cx)
                     })
@@ -713,12 +712,12 @@ impl RecordingPanel {
         let daemon = self.daemon.read(cx);
         let connected = daemon.connected;
         let model = &daemon.panel;
-        if let Some(recording) = model.recording.clone() {
-            let session = recording.session_id.clone();
+        if let Some(recording) = &model.recording {
+            let session = &recording.session_id;
             return kit::stack()
                 .w_full()
                 .child(
-                    self.recording_visor(&recording, cx)
+                    self.recording_visor(recording, cx)
                         .when(connected, |visor| {
                             visor.child(div().flex_none().child(self.compact_meters.clone()))
                         })
@@ -730,14 +729,14 @@ impl RecordingPanel {
                                 .gap(SPACE_2)
                                 .ml_auto()
                                 .child(kit::focus_target(
-                                    self.bookmark_button(&session, connected, true, cx),
+                                    self.bookmark_button(session, connected, true, cx),
                                 ))
-                                .child(self.capture_controls(&recording, cx)),
+                                .child(self.capture_controls(recording, cx)),
                         ),
                 )
-                .children(self.status_for(Control::Session, &session, cx))
-                .children(self.status_for(Control::Discard, &session, cx))
-                .children(self.status_for(Control::Note, &session, cx))
+                .children(self.status_for(Control::Session, session, cx))
+                .children(self.status_for(Control::Discard, session, cx))
+                .children(self.status_for(Control::Note, session, cx))
                 .into_any_element();
         }
         if !connected {
@@ -1179,9 +1178,9 @@ impl RecordingPanel {
                     .into_any_element(),
             );
         }
-        if let Some(recording) = self.model(cx).recording.clone().filter(|_| connected) {
+        if let Some(recording) = self.model(cx).recording.as_ref().filter(|_| connected) {
             // What a track lost, with its explanation and recovery.
-            let problems = self.track_problems(&recording, cx);
+            let problems = self.track_problems(recording, cx);
             attention.splice(0..0, problems);
         }
         if !capturing {
@@ -1195,14 +1194,13 @@ impl RecordingPanel {
         let countdown = self
             .model(cx)
             .recording
-            .clone()
+            .as_ref()
             .filter(|_| connected)
-            .and_then(|recording| self.stop_countdown_bar(&recording, cx));
+            .and_then(|recording| self.stop_countdown_bar(recording, cx));
         let header = self.live_header(cx);
         let visor = self.live_visor(cx);
-        let body = match self.model(cx).recording.clone() {
-            Some(recording) => {
-                let session = recording.session_id.clone();
+        let body = match self.model(cx).active_session().map(str::to_owned) {
+            Some(session) => {
                 let rendered = (
                     self.model(cx).rows_revision(),
                     self.library_link_revision(cx),
