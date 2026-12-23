@@ -203,22 +203,53 @@ impl VectorCache {
             .execute("ATTACH DATABASE ?1 AS idx", [readonly_uri(index_path)])
             .map_err(db)?;
         let result = (|| {
-            // Check via the covering `vectors_text` index before acquiring a
-            // write transaction so no-op prunes avoid locking and fsyncing.
-            let has_stale: bool = self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM main.vectors
-                         WHERE NOT EXISTS (
-                             SELECT 1 FROM idx.windows w
-                             WHERE w.text_sha256 = main.vectors.text_sha256
-                         )
-                     )",
+            // Prefer an ordered covering-index `EXCEPT` merge between
+            // `main.vectors_text` and `idx.windows_text` so pruning avoids
+            // scanning the inline vector B-tree or probing `windows` per row.
+            let can_merge_diff = (|| -> rusqlite::Result<bool> {
+                let has_vec: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = 'vectors_text')",
                     [],
                     |r| r.get(0),
-                )
-                .map_err(db)?;
+                )?;
+                let has_win: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM idx.sqlite_master WHERE type = 'index' AND name = 'windows_text')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(has_vec && has_win)
+            })()
+            .map_err(db)?;
+
+            // Check before acquiring a write transaction so no-op prunes avoid
+            // locking and fsyncing.
+            let has_stale: bool = if can_merge_diff {
+                self.conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT text_sha256 FROM main.vectors INDEXED BY vectors_text
+                             EXCEPT
+                             SELECT text_sha256 FROM idx.windows INDEXED BY windows_text
+                         )",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(db)?
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM main.vectors
+                             WHERE NOT EXISTS (
+                                 SELECT 1 FROM idx.windows w
+                                 WHERE w.text_sha256 = main.vectors.text_sha256
+                             )
+                         )",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(db)?
+            };
             if !has_stale {
                 return Ok(0);
             }
@@ -226,15 +257,27 @@ impl VectorCache {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db)?;
-            let removed = t
-                .execute(
+            let removed = if can_merge_diff {
+                t.execute(
+                    "DELETE FROM main.vectors
+                     WHERE text_sha256 IN (
+                         SELECT text_sha256 FROM main.vectors INDEXED BY vectors_text
+                         EXCEPT
+                         SELECT text_sha256 FROM idx.windows INDEXED BY windows_text
+                     )",
+                    [],
+                )
+                .map_err(db)?
+            } else {
+                t.execute(
                     "DELETE FROM main.vectors
                      WHERE NOT EXISTS (
                          SELECT 1 FROM idx.windows w WHERE w.text_sha256 = main.vectors.text_sha256
                      )",
                     [],
                 )
-                .map_err(db)?;
+                .map_err(db)?
+            };
             if removed > 0 {
                 schema::bump_revision(&t)?;
             }

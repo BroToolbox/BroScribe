@@ -328,6 +328,7 @@ impl Run<'_> {
         let batch_start = std::time::Instant::now();
         let mut batch_visits = 0usize;
         let mut active_jobs: Option<broscribe_core::queue::ActiveJobSnapshot> = None;
+        let mut evidence_checked = false;
         loop {
             let first_source = input.source_meetings.first().cloned();
             let next_deferred = input
@@ -400,10 +401,21 @@ impl Run<'_> {
             self.visited += 1;
             batch_visits += 1;
 
-            // 4. Visit it.
+            // 4. Visit it. Under this exclusive write transaction, external
+            // writers cannot mutate voiceprints, so check `evidence` once per
+            // write batch rather than hashing every voiceprint file per visit.
             let loaded = match self.evidence.take() {
-                Some(e) => e,
-                None => Evidence::load(&lib, &input.model)?,
+                Some(mut e) => {
+                    if !evidence_checked {
+                        e.check(&lib)?;
+                        evidence_checked = true;
+                    }
+                    e
+                }
+                None => {
+                    evidence_checked = true;
+                    Evidence::load(&lib, &input.model)?
+                }
             };
             let evidence = self.evidence.insert(loaded);
             if self.meetings.is_none() {
@@ -437,6 +449,7 @@ impl Run<'_> {
                     config.readers.speaker_activity_mode(),
                     &mut kept_captions,
                     active_jobs.as_ref(),
+                    true,
                 )?,
             };
             let flush_now = match visit {

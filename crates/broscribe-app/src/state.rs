@@ -655,6 +655,10 @@ pub struct AppState {
     route: Route,
     route_visit: u64,
     search: MeetingSearch,
+    /// Set when a text search needs refreshing after library changes while
+    /// Meetings is not visible, so hidden text queries do not spawn cold
+    /// `broscribe search` subprocesses off-route.
+    search_refresh_pending: bool,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -665,6 +669,7 @@ pub struct AppState {
     jobs: JobsStatus,
     job_meeting_titles: HashMap<MeetingId, Option<String>>,
     dismissed_job_failures: HashMap<String, HashSet<String>>,
+    dismissed_failures_revision: u64,
     dismissed_failure_watermark: HashMap<String, u64>,
     model_display_names: ModelDisplayNames,
     worker: WorkerControl,
@@ -833,6 +838,7 @@ impl AppState {
             route: Route::Today,
             route_visit: 0,
             search: MeetingSearch::default(),
+            search_refresh_pending: false,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -842,6 +848,7 @@ impl AppState {
             jobs: JobsStatus::with_failure_seq(failure_seq),
             job_meeting_titles: HashMap::new(),
             dismissed_job_failures: Default::default(),
+            dismissed_failures_revision: 0,
             dismissed_failure_watermark: Default::default(),
             model_display_names: ModelDisplayNames::default(),
             worker: WorkerControl::new(init.cli.clone(), tx),
@@ -1254,6 +1261,10 @@ impl AppState {
             .is_some_and(|dismissed| !dismissed.is_empty())
     }
 
+    pub(crate) fn dismissed_failures_revision(&self) -> u64 {
+        self.dismissed_failures_revision
+    }
+
     pub(crate) fn dismiss_job_failure(
         &mut self,
         id: String,
@@ -1275,6 +1286,7 @@ impl AppState {
             *wm_entry = latest;
         }
         if inserted || wm_advanced {
+            self.dismissed_failures_revision = self.dismissed_failures_revision.wrapping_add(1);
             self.activity.update(cx, |feed, cx| {
                 feed.invalidate_in_flight();
                 cx.notify();
@@ -1447,6 +1459,8 @@ impl AppState {
                         true,
                     );
                     if self.dismissed_job_failures.remove(&job_id).is_some() {
+                        self.dismissed_failures_revision =
+                            self.dismissed_failures_revision.wrapping_add(1);
                         changed = true;
                     }
                     if self.dismissed_failure_watermark.remove(&job_id).is_some() {
@@ -1491,6 +1505,8 @@ impl AppState {
                             let before = dismissed.len();
                             dismissed.retain(|t| Some(t.as_str()) == new_attempt);
                             if dismissed.len() != before {
+                                self.dismissed_failures_revision =
+                                    self.dismissed_failures_revision.wrapping_add(1);
                                 changed = true;
                             }
                             if dismissed.is_empty() {
@@ -1536,6 +1552,8 @@ impl AppState {
                             let before = dismissed.len();
                             dismissed.retain(|t| t == sup_tok);
                             if dismissed.len() != before {
+                                self.dismissed_failures_revision =
+                                    self.dismissed_failures_revision.wrapping_add(1);
                                 changed = true;
                             }
                             if dismissed.is_empty() {
@@ -1585,6 +1603,8 @@ impl AppState {
                         true,
                     );
                     if self.dismissed_job_failures.remove(&job_id).is_some() {
+                        self.dismissed_failures_revision =
+                            self.dismissed_failures_revision.wrapping_add(1);
                         changed = true;
                     }
                     if self.dismissed_failure_watermark.remove(&job_id).is_some() {
@@ -2642,6 +2662,12 @@ impl AppState {
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
+            if self.search_refresh_pending
+                && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+            {
+                self.rerun_search(cx);
+                return;
+            }
             cx.notify();
         }
     }
@@ -2650,12 +2676,14 @@ impl AppState {
 
     /// Starts a bounded, cancellable read of the first search page.
     pub fn search_meetings(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
+        self.search_refresh_pending = false;
         let job = self.search.start(query);
         self.run_search(job, cx);
     }
 
     #[cfg(test)]
     pub(crate) fn hold_search_for_test(&mut self, cx: &mut Context<Self>) -> PageJob {
+        self.search_refresh_pending = false;
         let job = self.search.start(SearchQuery::default());
         cx.notify();
         job
@@ -2663,8 +2691,23 @@ impl AppState {
 
     /// Refreshes at least as many meetings as are already listed.
     pub fn rerun_search(&mut self, cx: &mut Context<Self>) {
+        self.search_refresh_pending = false;
         let job = self.search.refresh();
         self.run_search(job, cx);
+    }
+
+    /// Refreshes the Meetings search, deferring text searches while Meetings
+    /// is off-route so background library churn never spawns hidden CLI
+    /// `broscribe search` subprocesses.
+    fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.search.query().text.is_some()
+            && !matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+        {
+            self.search.cancel();
+            self.search_refresh_pending = true;
+        } else {
+            self.rerun_search(cx);
+        }
     }
 
     pub fn load_more_meetings(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2753,7 +2796,7 @@ impl AppState {
                         IndexUpgrade::Failed(ReviewFailure::index(&error))
                     }
                 };
-                state.rerun_search(cx);
+                state.rerun_search_if_visible(cx);
                 state.refresh_review_count(cx);
                 state.refresh_meetings_count(cx);
             });
@@ -2984,7 +3027,7 @@ impl AppState {
         }
         if changes.affects_meetings() {
             self.meetings_revision += 1;
-            self.rerun_search(cx);
+            self.rerun_search_if_visible(cx);
             self.refresh_meetings_count(cx);
         }
         if changes.affects_people() {
@@ -3009,7 +3052,7 @@ impl AppState {
         self.refresh_activity(cx);
         self.meetings_revision += 1;
         self.people_revision += 1;
-        self.rerun_search(cx);
+        self.rerun_search_if_visible(cx);
         self.refresh_review_count(cx);
         self.refresh_meetings_count(cx);
         self.process_jobs(cx);
@@ -4318,5 +4361,80 @@ license = "MIT"
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn hidden_text_search_defers_off_route_and_reruns_on_enter_meetings(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_cli = Arc::clone(&search_calls);
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            library.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let mut init = crate::test_support::app_init(
+            paths,
+            Config::default(),
+            library,
+            dir.path().join("broscribe"),
+        );
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            if req.full_joined().contains("search") {
+                calls_for_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({ "results": [], "next_cursor": null }))
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+
+        // Start a text search on Meetings.
+        state.update(cx, |s, cx| {
+            s.navigate(Route::Meetings, cx);
+            s.search_meetings(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+
+        // Navigate away to Today; library changes must defer the text search.
+        state.update(cx, |s, cx| {
+            s.navigate(Route::Today, cx);
+            s.library_changed(
+                &Changes {
+                    index: true,
+                    ..Changes::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            1,
+            "off-route text search must not spawn a cold search subprocess"
+        );
+        assert!(state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Returning to Meetings runs the deferred refresh once.
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+        assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
     }
 }

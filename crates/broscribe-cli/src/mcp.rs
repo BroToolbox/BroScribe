@@ -1399,7 +1399,7 @@ impl Server {
         reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
-                meeting_view(&meeting, &lib.people_lookup()?)
+                meeting_view(&meeting, &lib.people_lookup_for_meeting(&meeting)?)
             })
             .await,
         )
@@ -1421,7 +1421,7 @@ impl Server {
                 Ok(serde_json::json!(
                     broscribe_core::follow_up::FollowUp::from_meeting(
                         &meeting,
-                        &lib.people_lookup()?,
+                        &lib.people_lookup_for_meeting(&meeting)?,
                         now,
                     )?
                 ))
@@ -3722,6 +3722,177 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
     }))
 }
 
+/// Bounded cache of recently paginated transcripts in this MCP process,
+/// invalidated strictly by the on-disk [`broscribe_core::cleanup::FileVersion`]
+/// of `meeting.json` and every referenced `person.md` file.
+const TRANSCRIPT_CACHE_MAX: usize = 4;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TranscriptCacheKey {
+    meeting_path: PathBuf,
+    include_words: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersonFileState {
+    Missing,
+    Regular(broscribe_core::cleanup::FileVersion),
+}
+
+struct CachedTranscript {
+    key: TranscriptCacheKey,
+    meeting_version: broscribe_core::cleanup::FileVersion,
+    person_versions: Vec<(PathBuf, PersonFileState)>,
+    meeting: Arc<Meeting>,
+    people: Arc<PeopleLookup>,
+    segments_by_id: Arc<std::collections::HashMap<u32, usize>>,
+}
+
+static TRANSCRIPT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<CachedTranscript>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+fn file_version_if_regular(path: &Path) -> Option<broscribe_core::cleanup::FileVersion> {
+    if !broscribe_core::cleanup::regular_file(path).unwrap_or(false) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    broscribe_core::cleanup::FileVersion::from_file(&file).ok()
+}
+
+/// Returns `Some(Missing)` when `path` does not exist, `Some(Regular(v))`
+/// when it is a regular file, and `None` for symlinks, directories, or I/O
+/// errors (which must bypass caching rather than matching a missing sentinel).
+fn person_file_state(path: &Path) -> Option<PersonFileState> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let file = std::fs::File::open(path).ok()?;
+            Some(PersonFileState::Regular(
+                broscribe_core::cleanup::FileVersion::from_file(&file).ok()?,
+            ))
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(PersonFileState::Missing),
+        Err(_) => None,
+    }
+}
+
+type TranscriptInputs = (
+    Arc<Meeting>,
+    Arc<PeopleLookup>,
+    Arc<std::collections::HashMap<u32, usize>>,
+);
+
+fn load_transcript_inputs(
+    lib: &Library,
+    id: &MeetingId,
+    include_words: bool,
+    speaker_filter: bool,
+) -> Result<TranscriptInputs> {
+    if !speaker_filter {
+        let dir = lib.meeting_dir(id)?;
+        let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
+        if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
+            let key = TranscriptCacheKey {
+                meeting_path: meeting_path.clone(),
+                include_words,
+            };
+            {
+                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = cache.iter().position(|entry| {
+                    entry.key == key
+                        && entry.meeting_version == meeting_version
+                        && entry
+                            .person_versions
+                            .iter()
+                            .all(|(path, state)| person_file_state(path) == Some(*state))
+                }) {
+                    let hit = cache.remove(pos).expect("index valid");
+                    let out = (
+                        Arc::clone(&hit.meeting),
+                        Arc::clone(&hit.people),
+                        Arc::clone(&hit.segments_by_id),
+                    );
+                    cache.push_front(hit);
+                    return Ok(out);
+                }
+            }
+            let meeting = if include_words {
+                lib.load_meeting_at(&dir)?
+            } else {
+                lib.load_meeting_without_words_at(&dir)?
+            };
+            let referenced = Library::referenced_person_ids(&meeting);
+            let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
+                .iter()
+                .map(|pid| {
+                    let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
+                    person_file_state(&path).map(|state| (path, state))
+                })
+                .collect();
+            let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
+            let segments_by_id = Arc::new(if include_words {
+                let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
+                for (idx, seg) in meeting.segments.iter().enumerate() {
+                    map.entry(seg.id).or_insert(idx);
+                }
+                map
+            } else {
+                std::collections::HashMap::new()
+            });
+            let meeting = Arc::new(meeting);
+            // Re-verify `meeting.json` and every referenced `person.md` did not
+            // change during the read before caching.
+            if let Some(person_versions) = person_versions
+                && file_version_if_regular(&meeting_path) == Some(meeting_version)
+                && person_versions
+                    .iter()
+                    .all(|(path, state)| person_file_state(path) == Some(*state))
+            {
+                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.retain(|entry| entry.key != key);
+                if cache.len() >= TRANSCRIPT_CACHE_MAX {
+                    cache.pop_back();
+                }
+                cache.push_front(CachedTranscript {
+                    key,
+                    meeting_version,
+                    person_versions,
+                    meeting: Arc::clone(&meeting),
+                    people: Arc::clone(&people),
+                    segments_by_id: Arc::clone(&segments_by_id),
+                });
+            }
+            return Ok((meeting, people, segments_by_id));
+        }
+    }
+
+    let meeting = if include_words {
+        lib.load_meeting(id)?
+    } else {
+        lib.load_meeting_without_words(id)?
+    };
+    let people = if speaker_filter {
+        lib.people_lookup()?
+    } else {
+        lib.people_lookup_for_meeting(&meeting)?
+    };
+    let segments_by_id = if include_words {
+        let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
+        for (idx, seg) in meeting.segments.iter().enumerate() {
+            map.entry(seg.id).or_insert(idx);
+        }
+        map
+    } else {
+        std::collections::HashMap::new()
+    };
+    Ok((
+        Arc::new(meeting),
+        Arc::new(people),
+        Arc::new(segments_by_id),
+    ))
+}
+
 /// `get_transcript`: core's one transcript projection (order, shown
 /// speaker, label, attribution and filters, as the CLI `transcript` reads
 /// it), in MCP field names. When `offset` or `limit` is given, returns that
@@ -3729,35 +3900,29 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
 fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     let max_count = p.limit.map(|n| limit(Some(n))).transpose()?;
     let id = meeting_id(&p.meeting_id)?;
-    let meeting = if p.include_words {
-        lib.load_meeting(&id)?
-    } else {
-        lib.load_meeting_without_words(&id)?
-    };
-    let people = if p.speaker.is_some() {
-        lib.people_lookup()?
-    } else {
-        lib.people_lookup_for_meeting(&meeting)?
-    };
+    let from_s = p
+        .from
+        .as_deref()
+        .map(crate::args::parse_clock)
+        .transpose()?;
+    let to_s = p.to.as_deref().map(crate::args::parse_clock).transpose()?;
+    let (meeting, people, segments_by_id) =
+        load_transcript_inputs(lib, &id, p.include_words, p.speaker.is_some())?;
     let filter = TranscriptFilter {
         who: p
             .speaker
             .as_deref()
             .map(|s| transcript::resolve_who(lib, &meeting, &people, s))
             .transpose()?,
-        from_s: p
-            .from
-            .as_deref()
-            .map(crate::args::parse_clock)
-            .transpose()?,
-        to_s: p.to.as_deref().map(crate::args::parse_clock).transpose()?,
+        from_s,
+        to_s,
     };
+    let all = transcript::transcript(&meeting, &people, &filter);
     let view = p
         .translation
         .as_deref()
         .map(|lang| translation::View::new(&meeting, lang))
         .transpose()?;
-    let all = transcript::transcript(&meeting, &people, &filter);
     let total = all.len();
     let sliced = p.offset.is_some() || max_count.is_some();
     let start = p.offset.unwrap_or(0).min(total);
@@ -3765,16 +3930,6 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         Some(n) => start.saturating_add(n).min(total),
         None => total,
     };
-    let segments_by_id: std::collections::HashMap<u32, &broscribe_core::schema::Segment> =
-        if p.include_words {
-            let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
-            for seg in &meeting.segments {
-                map.entry(seg.id).or_insert(seg);
-            }
-            map
-        } else {
-            std::collections::HashMap::new()
-        };
     let utterances: Vec<Value> = all[start..end]
         .iter()
         .map(|s| {
@@ -3795,7 +3950,8 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 u["edited"] = json!(true);
             }
             if p.include_words
-                && let Some(raw) = segments_by_id.get(&s.segment_id).copied()
+                && let Some(&idx) = segments_by_id.get(&s.segment_id)
+                && let Some(raw) = meeting.segments.get(idx)
             {
                 crate::cmd::read::attach_word_fields(&mut u, s, raw);
             }
@@ -4092,7 +4248,7 @@ fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
         })?;
     let mut meeting = lib.load_meeting_without_words(&meeting_id(id)?)?;
     meeting.notes_body = None;
-    render::render_meeting_md(&meeting, &lib.people_lookup()?)
+    render::render_meeting_md(&meeting, &lib.people_lookup_for_meeting(&meeting)?)
 }
 
 #[cfg(test)]
@@ -5659,5 +5815,101 @@ mod tests {
         });
         assert!(cache.evict_if_idle().is_none());
         assert!(cache.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn get_transcript_cache_invalidates_on_meeting_and_person_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let lib_for_edits = Library::open_existing(&lib_dir).unwrap();
+        let person_id = {
+            let pid = lib.new_person_id();
+            let person = broscribe_core::schema::Person::new(pid.clone(), "Initial Cache Person");
+            lib.write(|tx| {
+                tx.save_person(&person)?;
+                let mut m = tx.load_meeting(&id)?;
+                m.speakers[0].person_id = Some(pid.clone());
+                m.speakers[0].assignment = broscribe_core::schema::Assignment::Confirmed;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+            pid
+        };
+
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+        serve_script(&deps, server, requests, move |mut c| async move {
+            // Prime the transcript cache with page 0.
+            c.call(
+                1,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 0, "limit": 1 }),
+            )
+            .await;
+            let p0 = c.ok(1).await;
+            assert_eq!(p0["utterances"].as_array().unwrap().len(), 1);
+            let orig_speaker = p0["utterances"][0]["speaker"].as_str().unwrap().to_string();
+
+            // Page 1 hits the cache and returns the next segment cleanly.
+            c.call(
+                2,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 1, "limit": 1 }),
+            )
+            .await;
+            let p1 = c.ok(2).await;
+            assert_eq!(p1["utterances"].as_array().unwrap().len(), 1);
+            assert_ne!(
+                p1["utterances"][0]["segment_id"],
+                p0["utterances"][0]["segment_id"]
+            );
+
+            // Renaming the referenced person invalidates the cached projection immediately.
+            lib_for_edits
+                .write(|tx| {
+                    let mut person = tx.library().load_person(&person_id)?;
+                    person.name = "Renamed Cache Person".into();
+                    tx.save_person(&person)
+                })
+                .unwrap();
+            c.call(
+                3,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 0, "limit": 1 }),
+            )
+            .await;
+            let after_rename = c.ok(3).await;
+            assert_ne!(
+                after_rename["utterances"][0]["speaker"].as_str().unwrap(),
+                orig_speaker
+            );
+            assert_eq!(
+                after_rename["utterances"][0]["speaker"],
+                "Renamed Cache Person"
+            );
+
+            // Editing meeting.json invalidates the cached projection immediately.
+            lib_for_edits
+                .write(|tx| {
+                    let mut m = tx.load_meeting(&id)?;
+                    m.segments[0].text = "Updated utterance text".into();
+                    tx.save_meeting(&m)
+                })
+                .unwrap();
+            c.call(
+                4,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 0, "limit": 1 }),
+            )
+            .await;
+            let after_edit = c.ok(4).await;
+            assert_eq!(
+                after_edit["utterances"][0]["text"],
+                "Updated utterance text"
+            );
+        });
     }
 }

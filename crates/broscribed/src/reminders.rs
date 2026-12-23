@@ -650,13 +650,10 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
         Err(broscribe_core::Error::NotFound(_)) => return Ok(0),
         Err(error) => return Err(error),
     };
-    let query = broscribe_core::index::ActionQuery {
-        owner: Some(me.id.clone()),
-        status: Some(broscribe_core::schema::ActionStatus::Open),
-        ..Default::default()
-    };
+    // Uses the composite `(status, due)` index to read only open actions due
+    // today rather than scanning every open action in the library.
     Ok(index
-        .list_actions(&query)?
+        .open_actions_due_on(today)?
         .iter()
         .filter(|item| {
             item.due == Some(today)

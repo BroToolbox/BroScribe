@@ -112,7 +112,7 @@ struct PickerSearch {
 }
 
 struct Options {
-    all: Vec<OptionItem>,
+    all: std::sync::Arc<[OptionItem]>,
     shown: Vec<OptionItem>,
     search: Rc<PickerSearch>,
     language_codes: bool,
@@ -124,13 +124,14 @@ struct Options {
 
 impl Options {
     fn new(
-        all: Vec<OptionItem>,
+        all: impl Into<std::sync::Arc<[OptionItem]>>,
         language_codes: bool,
         label: SharedString,
         locale: crate::i18n::Locale,
     ) -> Self {
+        let all = all.into();
         Self {
-            shown: all.clone(),
+            shown: all.to_vec(),
             search: Rc::default(),
             all,
             language_codes,
@@ -398,7 +399,7 @@ type Choose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 struct PickerState {
     select: Entity<SelectState<Options>>,
     search: Rc<PickerSearch>,
-    options: Vec<OptionItem>,
+    options: std::sync::Arc<[OptionItem]>,
     excluded: Vec<String>,
     selected: String,
     label: SharedString,
@@ -413,7 +414,7 @@ struct PickerState {
 pub(crate) struct Picker {
     id: ElementId,
     label: SharedString,
-    options: Vec<OptionItem>,
+    options: std::sync::Arc<[OptionItem]>,
     selected: String,
     disabled: bool,
     searchable: bool,
@@ -436,8 +437,26 @@ impl Picker {
         cx: &Context<V>,
         choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
+        Self::shared(
+            id,
+            label,
+            std::sync::Arc::from(options),
+            selected,
+            cx,
+            choose,
+        )
+    }
+
+    pub(crate) fn shared<V: 'static>(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        options: std::sync::Arc<[OptionItem]>,
+        selected: impl Into<String>,
+        cx: &Context<V>,
+        choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
         let weak = cx.weak_entity();
-        Self::with_handler(
+        Self::with_shared_handler(
             id,
             label,
             options,
@@ -452,6 +471,16 @@ impl Picker {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         options: Vec<OptionItem>,
+        selected: impl Into<String>,
+        choose: Choose,
+    ) -> Self {
+        Self::with_shared_handler(id, label, std::sync::Arc::from(options), selected, choose)
+    }
+
+    pub(crate) fn with_shared_handler(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        options: std::sync::Arc<[OptionItem]>,
         selected: impl Into<String>,
         choose: Choose,
     ) -> Self {
@@ -617,7 +646,8 @@ impl RenderOnce for Picker {
         });
         let current = state.read(cx);
         *current.choose.borrow_mut() = self.choose;
-        let items_changed = current.options != self.options
+        let items_changed = (!std::sync::Arc::ptr_eq(&current.options, &self.options)
+            && current.options != self.options)
             || current.excluded != self.excluded
             || current.label != self.label
             || current.locale != locale;

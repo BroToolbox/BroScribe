@@ -10,12 +10,14 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 18;
+pub const INDEX_SCHEMA_VERSION: u32 = 19;
+pub(super) const INDEX_V19_VERSION: u32 = 19;
 pub(super) const INDEX_V18_VERSION: u32 = 18;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
 pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
+pub(super) const MANUAL_ACTIONS_DIGEST: &str = "manual_actions_digest";
 pub(super) const PRECISE_START_VERSION: u32 = 12;
 /// The first layout with Review placement evidence that accounts for visible conflicts.
 pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;
@@ -63,6 +65,10 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 ///   `speakers_assignment_talk(assignment, talk_s DESC, person_id)` and
 ///   replaces `windows_meeting` with `(meeting_id, person_id)`; no backfill
 ///   or rebuild is needed.
+/// - 18 → 19 adds `meeting_fts_rowids` for O(1) per-meeting FTS deletion,
+///   replaces `actions_status` with `actions_status_due(status, due)`, and
+///   adds `manual_actions_status_due(status, due)`; populated in place with
+///   no rebuild needed.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -257,6 +263,12 @@ CREATE TABLE person_meetings(
     relation TEXT NOT NULL,
     PRIMARY KEY(person_id, meeting_id, relation)
 ) WITHOUT ROWID;
+CREATE TABLE meeting_fts_rowids(
+    kind TEXT NOT NULL,
+    meeting_id TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL,
+    PRIMARY KEY(kind, meeting_id, fts_rowid)
+) WITHOUT ROWID;
 ";
 
 /// Plain tables emptied by a rebuild (the FTS tables are reset separately).
@@ -277,6 +289,7 @@ const DATA_TABLES: &[&str] = &[
     "actions",
     "template_results",
     "person_meetings",
+    "meeting_fts_rowids",
 ];
 
 /// Non-PK secondary indexes on meeting-derived tables. Created in [`create`],
@@ -311,7 +324,7 @@ const MEETING_INDEXES: &[(&str, &str)] = &[
     ("enrichments_provider_model", "enrichments(provider, model)"),
     ("topics_topic", "topics(topic_fold)"),
     ("keywords_keyword", "keywords(keyword_fold)"),
-    ("actions_status", "actions(status)"),
+    ("actions_status_due", "actions(status, due)"),
     ("person_meetings_meeting", "person_meetings(meeting_id)"),
 ];
 
@@ -322,6 +335,7 @@ const MANUAL_ACTION_INDEXES: &[(&str, &str)] = &[
         "manual_actions_status_created",
         "manual_actions(status, created_key DESC)",
     ),
+    ("manual_actions_status_due", "manual_actions(status, due)"),
     ("manual_actions_owner", "manual_actions(owner_person_id)"),
     ("manual_actions_meeting", "manual_actions(meeting_id)"),
 ];
@@ -641,6 +655,22 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              DROP INDEX IF EXISTS windows_meeting;",
         )?;
     }
+    if from < INDEX_V19_VERSION {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS actions_status;
+             CREATE TABLE IF NOT EXISTS meeting_fts_rowids(
+                 kind TEXT NOT NULL,
+                 meeting_id TEXT NOT NULL,
+                 fts_rowid INTEGER NOT NULL,
+                 PRIMARY KEY(kind, meeting_id, fts_rowid)
+             ) WITHOUT ROWID;
+             DELETE FROM meeting_fts_rowids;
+             INSERT OR IGNORE INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
+             SELECT 'meeting', meeting_id, rowid FROM meetings_fts;
+             INSERT OR IGNORE INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
+             SELECT 'enrichment', meeting_id, rowid FROM enrichment_fts;",
+        )?;
+    }
     create_indexes(conn, MEETING_INDEXES)?;
     create_indexes(conn, MANUAL_ACTION_INDEXES)?;
     conn.execute(
@@ -789,6 +819,8 @@ pub(super) fn clear(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM manual_actions_fts", [])
         .map_err(db)?;
     conn.execute("DELETE FROM manual_actions", []).map_err(db)?;
+    conn.execute("DELETE FROM meta WHERE key = ?1", [MANUAL_ACTIONS_DIGEST])
+        .map_err(db)?;
     for table in DATA_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])
             .map_err(db)?;

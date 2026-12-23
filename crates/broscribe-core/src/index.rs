@@ -97,6 +97,30 @@ pub const PENDING_REPAIR: &str = "pending.json";
 /// How long a connection waits for a SQLite lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) enum ManualActionDelta<'a> {
+    Create {
+        expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
+        after: &'a ManualAction,
+    },
+    Update {
+        expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
+        before_revision: &'a str,
+        text_changed: bool,
+        after: &'a ManualAction,
+    },
+    Delete {
+        expected_before_count: usize,
+        before_digest: &'a str,
+        after_digest: &'a str,
+        before_revision: &'a str,
+        id: &'a str,
+    },
+}
+
 /// A connection to the library's index.
 pub struct Index {
     conn: Connection,
@@ -577,6 +601,181 @@ impl Index {
             .map_err(db)?;
         write_manual_actions(&t, items)?;
         schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
+        schema::bump_revision(&t)?;
+        t.commit().map_err(db)
+    }
+
+    /// Applies a single-item manual-action delta incrementally when the index is
+    /// proven current (no prior pending repair or backfill, matching row count,
+    /// collection digest and target revision), falling back to a full replacement
+    /// otherwise.
+    pub(crate) fn apply_manual_action_delta(
+        &mut self,
+        can_apply_delta: bool,
+        delta: ManualActionDelta<'_>,
+        all_items: &[ManualAction],
+    ) -> Result<()> {
+        if !can_apply_delta {
+            return self.replace_manual_actions(all_items);
+        }
+        let t = self.write_tx()?;
+        let current_count: i64 = t
+            .query_row("SELECT count(*) FROM manual_actions", [], |r| r.get(0))
+            .map_err(db)?;
+        let stored_digest: Option<String> = t
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [schema::MANUAL_ACTIONS_DIGEST],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let (expected_before, before_digest, after_digest) = match delta {
+            ManualActionDelta::Create {
+                expected_before_count,
+                before_digest,
+                after_digest,
+                ..
+            }
+            | ManualActionDelta::Update {
+                expected_before_count,
+                before_digest,
+                after_digest,
+                ..
+            }
+            | ManualActionDelta::Delete {
+                expected_before_count,
+                before_digest,
+                after_digest,
+                ..
+            } => (
+                i64::try_from(expected_before_count).unwrap_or(-1),
+                before_digest,
+                after_digest,
+            ),
+        };
+        let digest_matches = stored_digest.as_deref() == Some(before_digest)
+            || (stored_digest.is_none() && expected_before == 0 && current_count == 0);
+        let mut incremental_ok = !schema::has_mark(&t, schema::MANUAL_ACTIONS_BACKFILL)?
+            && current_count == expected_before
+            && digest_matches;
+        if incremental_ok {
+            match delta {
+                ManualActionDelta::Create { after, .. } => {
+                    t.prepare_cached(
+                        "INSERT INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    )
+                    .map_err(db)?
+                    .execute(params![
+                        after.id,
+                        after.text,
+                        after.owner_person_id.as_ref().map(PersonId::as_str),
+                        after.due.map(|d| d.to_string()),
+                        after.meeting_id.as_ref().map(MeetingId::as_str),
+                        enum_str(&after.status)?,
+                        after.status_updated_at.map(|at| at.to_rfc3339()),
+                        after.created_at.to_rfc3339(),
+                        schema::start_key(&after.created_at),
+                        after.revision(),
+                    ])
+                    .map_err(db)?;
+                    t.prepare_cached(
+                        "INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)",
+                    )
+                    .map_err(db)?
+                    .execute([&after.id, &after.text])
+                    .map_err(db)?;
+                }
+                ManualActionDelta::Update {
+                    before_revision,
+                    text_changed,
+                    after,
+                    ..
+                } => {
+                    let stored_rev: Option<String> = t
+                        .query_row(
+                            "SELECT revision FROM manual_actions WHERE action_id = ?1",
+                            [&after.id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db)?;
+                    if stored_rev.as_deref() == Some(before_revision) {
+                        t.prepare_cached(
+                            "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        )
+                        .map_err(db)?
+                        .execute(params![
+                            after.id,
+                            after.text,
+                            after.owner_person_id.as_ref().map(PersonId::as_str),
+                            after.due.map(|d| d.to_string()),
+                            after.meeting_id.as_ref().map(MeetingId::as_str),
+                            enum_str(&after.status)?,
+                            after.status_updated_at.map(|at| at.to_rfc3339()),
+                            after.created_at.to_rfc3339(),
+                            schema::start_key(&after.created_at),
+                            after.revision(),
+                        ])
+                        .map_err(db)?;
+                        if text_changed {
+                            t.prepare_cached("DELETE FROM manual_actions_fts WHERE action_id = ?1")
+                                .map_err(db)?
+                                .execute([&after.id])
+                                .map_err(db)?;
+                            t.prepare_cached(
+                                "INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)",
+                            )
+                            .map_err(db)?
+                            .execute([&after.id, &after.text])
+                            .map_err(db)?;
+                        }
+                    } else {
+                        incremental_ok = false;
+                    }
+                }
+                ManualActionDelta::Delete {
+                    before_revision,
+                    id,
+                    ..
+                } => {
+                    let stored_rev: Option<String> = t
+                        .query_row(
+                            "SELECT revision FROM manual_actions WHERE action_id = ?1",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db)?;
+                    if stored_rev.as_deref() == Some(before_revision) {
+                        t.prepare_cached("DELETE FROM manual_actions WHERE action_id = ?1")
+                            .map_err(db)?
+                            .execute([id])
+                            .map_err(db)?;
+                        t.prepare_cached("DELETE FROM manual_actions_fts WHERE action_id = ?1")
+                            .map_err(db)?
+                            .execute([id])
+                            .map_err(db)?;
+                    } else {
+                        incremental_ok = false;
+                    }
+                }
+            }
+        }
+        if incremental_ok {
+            t.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![schema::MANUAL_ACTIONS_DIGEST, after_digest],
+            )
+            .map_err(db)?;
+        } else {
+            t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
+                .map_err(db)?;
+            write_manual_actions(&t, all_items)?;
+            schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
+        }
         schema::bump_revision(&t)?;
         t.commit().map_err(db)
     }
@@ -1270,6 +1469,32 @@ impl Index {
         self.upsert_meeting_at(tx, meeting, &meeting_dir(tx, meeting)?)
     }
 
+    /// Upserts multiple already-published meetings in one SQLite write
+    /// transaction and marks all of them synced only after commit.
+    pub(crate) fn upsert_meetings_batch(
+        &mut self,
+        tx: &WriteTx<'_>,
+        meetings: &[Meeting],
+    ) -> Result<()> {
+        if meetings.is_empty() {
+            return Ok(());
+        }
+        let dirs: Vec<String> = meetings
+            .iter()
+            .map(|m| Ok(rel_dir(tx.library(), &meeting_dir(tx, m)?)))
+            .collect::<Result<_>>()?;
+        let t = self.write_tx()?;
+        for (meeting, dir) in meetings.iter().zip(&dirs) {
+            write_meeting(&t, meeting, dir)?;
+        }
+        schema::bump_revision(&t)?;
+        t.commit().map_err(db)?;
+        for meeting in meetings {
+            tx.index_synced(&IndexItem::Meeting(meeting.id.clone()));
+        }
+        Ok(())
+    }
+
     /// Upserts `meeting`'s rows from `dir` and clears its pending-repair
     /// entry without repairing unrelated library folders.
     pub fn repair_meeting(tx: &WriteTx<'_>, meeting: &Meeting, dir: &Path) -> Result<()> {
@@ -1315,6 +1540,22 @@ impl Index {
     /// Replaces every person's rows and refreshes affected meetings in a single
     /// write transaction (avoids N separate SQLite commits during bulk imports).
     pub fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        self.upsert_people_inner(tx, people, false)
+    }
+
+    /// [`Self::upsert_people`] for records just persisted by
+    /// [`WriteTx::save_people_batch_returning`]: reuses their finalized
+    /// `hue` directly instead of re-reading every `person.md` from disk.
+    pub fn upsert_saved_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+        self.upsert_people_inner(tx, people, true)
+    }
+
+    fn upsert_people_inner(
+        &mut self,
+        tx: &WriteTx<'_>,
+        people: &[Person],
+        trust_present_hue: bool,
+    ) -> Result<()> {
         if people.is_empty() {
             return Ok(());
         }
@@ -1324,7 +1565,9 @@ impl Index {
             .iter()
             .map(|person| {
                 let mut person = person.clone();
-                if let Ok(stored) = tx.library().load_person(&person.id) {
+                if !(trust_present_hue && person.hue.is_some())
+                    && let Ok(stored) = tx.library().load_person(&person.id)
+                {
                     person.hue = Some(stored.hue());
                 }
                 person
@@ -1756,6 +1999,12 @@ fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()>
             .map_err(db)?;
         words.execute([&a.id, &a.text]).map_err(db)?;
     }
+    let digest = manual_actions::collection_digest(items);
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![schema::MANUAL_ACTIONS_DIGEST, digest],
+    )
+    .map_err(db)?;
     Ok(())
 }
 
@@ -2088,19 +2337,35 @@ fn delete_transcript_rows(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the meeting's `meetings_fts` rows via the indexed
+/// `meeting_fts_rowids` map rather than scanning the unindexed FTS table.
+fn delete_meeting_fts_rows(conn: &Connection, id: &str) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM meetings_fts WHERE rowid IN (
+             SELECT fts_rowid FROM meeting_fts_rowids
+             WHERE kind = 'meeting' AND meeting_id = ?1
+         )",
+    )
+    .map_err(db)?
+    .execute([id])
+    .map_err(db)?;
+    conn.prepare_cached(
+        "DELETE FROM meeting_fts_rowids WHERE kind = 'meeting' AND meeting_id = ?1",
+    )
+    .map_err(db)?
+    .execute([id])
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Deletes the meeting's rows other than its transcript's; `true` when it
 /// was indexed.
 fn delete_meeting_level_rows(conn: &Connection, id: &str) -> Result<bool> {
-    for table in [
-        "speakers",
-        "tags",
-        "participants",
-        "meetings_fts",
-        "person_meetings",
-    ] {
+    for table in ["speakers", "tags", "participants", "person_meetings"] {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
     }
+    delete_meeting_fts_rows(conn, id)?;
     enrichment::delete_rows(conn, id)?;
     let removed = conn
         .execute("DELETE FROM meetings WHERE id = ?1", [id])
@@ -2759,6 +3024,14 @@ fn write_meeting_rows(
                 fts_participants.join(" "),
             ])
             .map_err(db)?;
+            let rowid = conn.last_insert_rowid();
+            conn.prepare_cached(
+                "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
+                 VALUES ('meeting', ?1, ?2)",
+            )
+            .map_err(db)?
+            .execute(params![id, rowid])
+            .map_err(db)?;
         }
         WriteMode::Incremental => refresh_meeting_fts_inner(conn, id, false)?,
     }
@@ -2779,10 +3052,7 @@ fn refresh_meeting_fts(conn: &Connection, id: &str) -> Result<()> {
 
 fn refresh_meeting_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        conn.prepare_cached("DELETE FROM meetings_fts WHERE meeting_id = ?1")
-            .map_err(db)?
-            .execute([id])
-            .map_err(db)?;
+        delete_meeting_fts_rows(conn, id)?;
     }
     let title: Option<String> = match conn
         .prepare_cached("SELECT title FROM meetings WHERE id = ?1")
@@ -2831,6 +3101,14 @@ fn refresh_meeting_fts_inner(conn: &Connection, id: &str, delete_existing: bool)
         tags.join(" "),
         participants.join(" ")
     ])
+    .map_err(db)?;
+    let rowid = conn.last_insert_rowid();
+    conn.prepare_cached(
+        "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
+         VALUES ('meeting', ?1, ?2)",
+    )
+    .map_err(db)?
+    .execute(params![id, rowid])
     .map_err(db)?;
     Ok(())
 }
@@ -2891,18 +3169,30 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
         enrichment::refresh_fts(conn, &ids[0])?;
         return Ok(());
     }
-    // `meetings_fts.meeting_id` and `enrichment_fts.meeting_id` are UNINDEXED,
-    // so deleting N meetings one by one scans both FTS tables N times. Batch
-    // each delete once via `json_each` and re-insert without per-meeting deletes.
+    // Delete every affected meeting's FTS rows via the indexed
+    // `meeting_fts_rowids` lookup table so neither FTS table is ever scanned.
     let ids_json = serde_json::to_string(&ids)
         .map_err(|e| Error::Internal(format!("encoding affected meeting IDs: {e}")))?;
     conn.execute(
-        "DELETE FROM meetings_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM meetings_fts WHERE rowid IN (
+             SELECT fts_rowid FROM meeting_fts_rowids
+             WHERE kind = 'meeting' AND meeting_id IN (SELECT value FROM json_each(?1))
+         )",
         [&ids_json],
     )
     .map_err(db)?;
     conn.execute(
-        "DELETE FROM enrichment_fts WHERE meeting_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM enrichment_fts WHERE rowid IN (
+             SELECT fts_rowid FROM meeting_fts_rowids
+             WHERE kind = 'enrichment' AND meeting_id IN (SELECT value FROM json_each(?1))
+         )",
+        [&ids_json],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "DELETE FROM meeting_fts_rowids
+         WHERE kind IN ('meeting', 'enrichment')
+           AND meeting_id IN (SELECT value FROM json_each(?1))",
         [&ids_json],
     )
     .map_err(db)?;

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use broscribe_capture::anchors::{journal_point, placements};
+use broscribe_capture::anchors::{PlacementIndex, placements};
 use broscribe_capture::journal::{self, JournalWriter, SessionMeta};
 use broscribe_capture::timeline::{Timeline, TimelineOptions};
 use broscribe_core::{Error, Result};
@@ -266,12 +266,13 @@ pub fn replay(
             summary.span_live_vs_final_max_ms = summary.span_live_vs_final_max_ms.max(error);
         }
     }
+    let placed_index = PlacementIndex::from_placements(placed.clone());
     let live_end = placed.iter().map(|p| p.end()).max().unwrap_or(0);
     let mut at = 0.0;
     while sample(at) < live_end {
         let s = sample(at);
         at += opts.turn_s;
-        let Some(point) = journal_point(&placed, s) else {
+        let Some(point) = placed_index.journal_point(s) else {
             summary.turns_unanchored += 1;
             continue;
         };

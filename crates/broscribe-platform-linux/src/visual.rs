@@ -251,21 +251,37 @@ fn find_x11_window<C: Connection>(
     queries: &[VisualTileQuery],
 ) -> Option<(Window, AxRect)> {
     let root = conn.setup().roots.get(screen_num)?.root;
-    let clients = intern_atom(conn, b"_NET_CLIENT_LIST")?;
-    let pid_atom = intern_atom(conn, b"_NET_WM_PID")?;
-    let state_atom = intern_atom(conn, b"_NET_WM_STATE")?;
-    let hidden_atom = intern_atom(conn, b"_NET_WM_STATE_HIDDEN")?;
+    // Pipeline the four atom lookups into a single X11 round trip.
+    let clients_c = conn.intern_atom(false, b"_NET_CLIENT_LIST").ok()?;
+    let pid_c = conn.intern_atom(false, b"_NET_WM_PID").ok()?;
+    let state_c = conn.intern_atom(false, b"_NET_WM_STATE").ok()?;
+    let hidden_c = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN").ok()?;
+    let clients = clients_c.reply().ok()?.atom;
+    let pid_atom = pid_c.reply().ok()?.atom;
+    let state_atom = state_c.reply().ok()?.atom;
+    let hidden_atom = hidden_c.reply().ok()?.atom;
     let list = conn
         .get_property(false, root, clients, AtomEnum::WINDOW, 0, 65536)
         .ok()?
         .reply()
         .ok()?;
-    let mut candidates = Vec::new();
-    for win in list.value32().into_iter().flatten() {
-        let Some(owner) = conn
-            .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+    let win_ids: Vec<Window> = list.value32().into_iter().flatten().collect();
+    // Pipeline all `_NET_WM_PID` queries into one round trip, then pipeline
+    // attributes, state, geometry, and root-relative coordinates only for
+    // windows owned by `pid` (preserving original client-list order).
+    let pid_cookies: Vec<_> = win_ids
+        .into_iter()
+        .filter_map(|win| {
+            conn.get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .map(|cookie| (win, cookie))
+        })
+        .collect();
+    let mut matching_cookies = Vec::new();
+    for (win, pid_cookie) in pid_cookies {
+        let Some(owner) = pid_cookie
+            .reply()
             .ok()
-            .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().and_then(|mut v| v.next()))
         else {
             continue;
@@ -276,32 +292,35 @@ fn find_x11_window<C: Connection>(
         let Ok(attrs_cookie) = conn.get_window_attributes(win) else {
             continue;
         };
+        let state_cookie = conn
+            .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 64)
+            .ok();
+        let Ok(geom_cookie) = conn.get_geometry(win) else {
+            continue;
+        };
+        let Ok(pos_cookie) = conn.translate_coordinates(win, root, 0, 0) else {
+            continue;
+        };
+        matching_cookies.push((win, attrs_cookie, state_cookie, geom_cookie, pos_cookie));
+    }
+    let mut candidates = Vec::new();
+    for (win, attrs_cookie, state_cookie, geom_cookie, pos_cookie) in matching_cookies {
         let Ok(attrs) = attrs_cookie.reply() else {
             continue;
         };
         if attrs.map_state != MapState::VIEWABLE {
             continue;
         }
-        let is_hidden = conn
-            .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 64)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|r| {
-                r.value32()
-                    .into_iter()
-                    .flatten()
-                    .any(|atom| atom == hidden_atom)
-            });
+        let is_hidden = state_cookie.and_then(|c| c.reply().ok()).is_some_and(|r| {
+            r.value32()
+                .into_iter()
+                .flatten()
+                .any(|atom| atom == hidden_atom)
+        });
         if is_hidden {
             continue;
         }
-        let Ok(geom_cookie) = conn.get_geometry(win) else {
-            continue;
-        };
         let Ok(geom) = geom_cookie.reply() else {
-            continue;
-        };
-        let Ok(pos_cookie) = conn.translate_coordinates(win, root, 0, 0) else {
             continue;
         };
         let Ok(pos) = pos_cookie.reply() else {

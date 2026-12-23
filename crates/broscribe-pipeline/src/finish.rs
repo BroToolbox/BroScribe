@@ -2,17 +2,143 @@
 //! over-split clusters (once, on `analyzed → done`) and resolving identities.
 //! Everything here runs under the library lock and does no inference.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use broscribe_core::cleanup::FileVersion;
 use broscribe_core::config::Thresholds;
 use broscribe_core::identity::{self, MergeInput};
 use broscribe_core::index::Index;
+use broscribe_core::learning::evidence_fingerprint;
 use broscribe_core::ops;
 use broscribe_core::schema::{Assignment, Centroid, Meeting, ProcessingStatus, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 use chrono::{DateTime, FixedOffset};
 
 use crate::manifest::fold;
+
+pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
+    let path = dir.join(broscribe_core::paths::MEETING_JSON);
+    if !broscribe_core::cleanup::regular_file(&path).unwrap_or(false) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    FileVersion::from_file(&file).ok()
+}
+
+/// File-version-keyed lookup of existing meetings by `recording.sha256`,
+/// avoiding repeated full-library `meeting.json` parses during folder imports.
+#[derive(Default)]
+pub(crate) struct ShaLookupCache {
+    entries: HashMap<PathBuf, (FileVersion, Option<String>)>,
+    by_sha: HashMap<String, PathBuf>,
+    unreadable: Vec<(PathBuf, broscribe_core::Error)>,
+}
+
+impl ShaLookupCache {
+    fn refresh(&mut self, lib: &Library) -> Result<()> {
+        let dirs = lib.list_meeting_dirs()?;
+        let mut next_entries = HashMap::with_capacity(dirs.len());
+        self.by_sha.clear();
+        self.unreadable.clear();
+        for dir in dirs {
+            let ver = meeting_json_version(&dir);
+            if let Some(ver) = ver
+                && let Some((cached_ver, sha)) = self.entries.get(&dir)
+                && *cached_ver == ver
+            {
+                if let Some(sha) = sha {
+                    self.by_sha
+                        .entry(sha.clone())
+                        .or_insert_with(|| dir.clone());
+                }
+                next_entries.insert(dir, (ver, sha.clone()));
+                continue;
+            }
+            match lib.load_meeting_without_segments_at(&dir) {
+                Ok(m) => {
+                    let sha = m.recording.as_ref().map(|r| r.sha256.clone());
+                    if let Some(sha) = &sha {
+                        self.by_sha
+                            .entry(sha.clone())
+                            .or_insert_with(|| dir.clone());
+                    }
+                    if let Some(ver) = ver
+                        && meeting_json_version(&dir) == Some(ver)
+                    {
+                        next_entries.insert(dir, (ver, sha));
+                    }
+                }
+                Err(error) => {
+                    self.unreadable.push((dir, error));
+                }
+            }
+        }
+        self.entries = next_entries;
+        Ok(())
+    }
+
+    pub(crate) fn find_meeting_by_sha(
+        &mut self,
+        lib: &Library,
+        sha256: &str,
+        bytes: u64,
+    ) -> Result<Option<Meeting>> {
+        self.refresh(lib)?;
+        if let Some(dir) = self.by_sha.get(sha256) {
+            return Ok(Some(lib.load_meeting_at(dir)?));
+        }
+        let mut suspect = None;
+        for (dir, error) in &self.unreadable {
+            if suspect.is_none() {
+                let why = if holds_audio(dir, sha256, bytes)? {
+                    Some(Suspicion::Named)
+                } else {
+                    suspicion(dir, Sought::Recording(sha256))
+                };
+                if let Some(why) = why {
+                    suspect = Some((dir, error, why));
+                } else {
+                    tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+                }
+            } else {
+                tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+            }
+        }
+        match suspect {
+            Some((dir, error, why)) => Err(why.refusal(dir, error, "this meeting")),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Evidence-fingerprint- and reader-source-validated cache of loaded voiceprint
+/// samples across consecutive [`finish_meeting_with_cache`] calls in a batch.
+pub(crate) struct CachedPeopleSamples {
+    model: String,
+    cached: Option<(String, ops::TrackedPeopleSamples)>,
+}
+
+impl CachedPeopleSamples {
+    pub(crate) fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            cached: None,
+        }
+    }
+
+    fn get_or_reload(&mut self, lib: &Library) -> Result<&ops::PeopleSamples> {
+        let fp = evidence_fingerprint(lib)?;
+        let stale = self.cached.as_ref().is_none_or(|(expected, tracked)| {
+            expected != &fp || !tracked.reader_sources_current(lib)
+        });
+        if stale {
+            let loaded = ops::load_person_samples_tracked(lib, &self.model)?;
+            self.cached = Some((fp, loaded));
+        }
+        Ok(&self.cached.as_ref().expect("populated above").1.samples)
+    }
+}
 
 /// The meeting whose recording has this content hash. An unreadable
 /// `meeting.json` of another meeting never blocks the lookup once its files
@@ -437,6 +563,17 @@ pub(crate) fn finish_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Finished> {
+    finish_meeting_with_cache(tx, index, id, model, thresholds, None)
+}
+
+pub(crate) fn finish_meeting_with_cache(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &MeetingId,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    people_cache: Option<&mut CachedPeopleSamples>,
+) -> Result<Finished> {
     let lib = tx.library().clone();
     let mut meeting = lib.load_meeting(id)?;
     if meeting.processing.status == ProcessingStatus::Provisional {
@@ -446,10 +583,17 @@ pub(crate) fn finish_meeting(
     }
     let mut out = Finished::default();
     if meeting.import_kind.is_meeting() {
-        let people = ops::load_person_samples(&lib, model)?;
+        let fresh;
+        let people = match people_cache {
+            Some(cache) if cache.model == model => cache.get_or_reload(&lib)?,
+            _ => {
+                fresh = ops::load_person_samples(&lib, model)?;
+                &fresh
+            }
+        };
         let invitees = lib.invitees_for_suggestions();
         out.invitees = invitees;
-        out.changes = resolve_identities(&mut meeting, model, &people, thresholds, invitees)?;
+        out.changes = resolve_identities(&mut meeting, model, people, thresholds, invitees)?;
         if meeting.processing.status == ProcessingStatus::Analyzed {
             let shown = ops::effective_speakers(&meeting).count();
             let proven = ops::caption_proven(&lib, &meeting)?;
@@ -457,13 +601,8 @@ pub(crate) fn finish_meeting(
             out.merged = shown - ops::effective_speakers(&meeting).count();
             // A kept speaker never stays named as someone a member rejected.
             let roster = meeting.roster_person_ids(invitees);
-            let again = ops::resolve_rejected_kept(
-                &mut meeting,
-                model,
-                &people,
-                thresholds,
-                Some(&roster),
-            )?;
+            let again =
+                ops::resolve_rejected_kept(&mut meeting, model, people, thresholds, Some(&roster))?;
             ops::merge_changes(&mut out.changes, again);
         }
         let conflicted = ops::guard_automatic_names(&mut meeting);
@@ -1337,5 +1476,301 @@ pub(crate) mod unreadable_lookup_tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.id, meeting.id);
+    }
+
+    #[test]
+    fn cached_people_samples_invalidates_when_reader_evidence_source_meeting_changes() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength,
+            UtterancePerson, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
+            encode_vector, sha256_hex,
+        };
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Caption Speaker");
+        let mut source_meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let seg = Segment {
+            id: 1,
+            track: "system".into(),
+            start: 0.0,
+            end: 5.0,
+            text: "hello team".into(),
+            original_text: None,
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        };
+        source_meeting.segments.push(seg.clone());
+        let mut speaker = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        speaker.talk_s = 5.0;
+        speaker.assignment = Assignment::Auto;
+        speaker.auto_source = Some(AutoNameSource::Captions);
+        speaker.person_id = Some(person.id.clone());
+        source_meeting.speakers.push(speaker);
+        let vp = Voiceprint {
+            id: "vp-cap-1".into(),
+            model: "test-embed".into(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            strength: Strength::Weak,
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Captions,
+                meeting_id: Some(source_meeting.id.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 5.0,
+                ranges: vec![[0.0, 5.0]],
+                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_track: Some("system".into()),
+                speaker_namespace: source_meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            created_at: broscribe_core::schema::now(),
+        };
+        let mut vps = Voiceprints::empty(person.id.clone());
+        vps.embeddings.push(vp);
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            tx.create_meeting_dir(&source_meeting)?;
+            tx.save_meeting(&source_meeting)
+        })
+        .unwrap();
+
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            1,
+            "initial reader-derived voiceprint should be allowed"
+        );
+
+        // Correct the line in source_meeting to a different person WITHOUT
+        // touching people/*/voiceprints.json (evidence_fingerprint stays identical).
+        let other = Person::new(lib.new_person_id(), "Other Speaker");
+        source_meeting.utterance_people.push(UtterancePerson {
+            track: seg.track,
+            start: seg.start,
+            end: seg.end,
+            text_sha256: sha256_hex(seg.text.as_bytes()),
+            person_id: other.id.clone(),
+            at: broscribe_core::schema::now(),
+            live_decision: None,
+        });
+        // Keep `voiceprints.json` untouched; only save source_meeting.
+        lib.write(|tx| tx.save_meeting(&source_meeting)).unwrap();
+
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            0,
+            "cached samples must invalidate when the source meeting invalidates reader evidence"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reader_evidence_sample_loading_and_cache_hits_avoid_per_source_library_scans() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
+            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+        };
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Multi-Meeting Caption Speaker");
+        let mut vps = Voiceprints::empty(person.id.clone());
+        let mut meetings = Vec::new();
+        for i in 0..3usize {
+            let mut m = Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                Source::Import,
+                broscribe_core::schema::now(),
+            );
+            m.segments.push(Segment {
+                id: 1,
+                track: "system".into(),
+                start: 0.0,
+                end: 5.0,
+                text: format!("caption line {i}"),
+                original_text: None,
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            sp.talk_s = 5.0;
+            sp.assignment = Assignment::Auto;
+            sp.auto_source = Some(AutoNameSource::Captions);
+            sp.person_id = Some(person.id.clone());
+            m.speakers.push(sp);
+            vps.embeddings.push(Voiceprint {
+                id: format!("vp-cap-{i}"),
+                model: "test-embed".into(),
+                dim: 4,
+                vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+                strength: Strength::Weak,
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Captions,
+                    meeting_id: Some(m.id.clone()),
+                    sha256: None,
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: vec![[0.0, 5.0]],
+                    speaker_id: Some(SpeakerId::new(1).unwrap()),
+                    speaker_track: Some("system".into()),
+                    speaker_namespace: m.speaker_namespace.clone(),
+                    line: None,
+                },
+                device: None,
+                created_at: broscribe_core::schema::now(),
+            });
+            meetings.push(m);
+        }
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            for m in &meetings {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Untracked `load_person_samples`: exactly 1 folder scan across all 3 sources.
+        broscribe_core::library::reset_read_counters();
+        let plain = ops::load_person_samples(lib, "test-embed").unwrap();
+        assert_eq!(plain.all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "untracked load_person_samples must scan meeting folders at most once"
+        );
+
+        // Tracked cold load via `CachedPeopleSamples`: still exactly 1 folder scan.
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        broscribe_core::library::reset_read_counters();
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "cold CachedPeopleSamples load must scan meeting folders at most once"
+        );
+
+        // Tracked cache hit across all 3 reader sources: at most 1 folder scan and
+        // ZERO meeting.json parses.
+        broscribe_core::library::reset_read_counters();
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 1);
+        assert_eq!(
+            broscribe_core::library::scan_meeting_folders_count(),
+            1,
+            "cache hit across 3 reader sources must scan meeting folders at most once"
+        );
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "cache hit must validate reader sources via FileVersion with zero meeting.json parses"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_people_samples_disables_caching_for_dangling_symlink_source_meeting() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
+            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+        };
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Symlink Source Speaker");
+        let mut source_meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        source_meeting.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            start: 0.0,
+            end: 5.0,
+            text: "restored via symlink".into(),
+            original_text: None,
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        sp.talk_s = 5.0;
+        sp.assignment = Assignment::Auto;
+        sp.auto_source = Some(AutoNameSource::Captions);
+        sp.person_id = Some(person.id.clone());
+        source_meeting.speakers.push(sp);
+        let mut vps = Voiceprints::empty(person.id.clone());
+        vps.embeddings.push(Voiceprint {
+            id: "vp-cap-symlink".into(),
+            model: "test-embed".into(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            strength: Strength::Weak,
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Captions,
+                meeting_id: Some(source_meeting.id.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 5.0,
+                ranges: vec![[0.0, 5.0]],
+                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_track: Some("system".into()),
+                speaker_namespace: source_meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            created_at: broscribe_core::schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_voiceprints(&vps)?;
+            tx.create_meeting_dir(&source_meeting)?;
+            tx.save_meeting(&source_meeting)
+        })
+        .unwrap();
+
+        // Replace canonical `meeting.json` with a dangling symlink pointing to a
+        // target that does not exist yet.
+        let meeting_dir = lib.meeting_dir(&source_meeting.id).unwrap();
+        let canonical_json = meeting_dir.join("meeting.json");
+        let target_json = fixture._tmp.path().join("restored-target.json");
+        let saved_bytes = std::fs::read(&canonical_json).unwrap();
+        std::fs::remove_file(&canonical_json).unwrap();
+        symlink(&target_json, &canonical_json).unwrap();
+
+        let tracked = ops::load_person_samples_tracked(lib, "test-embed").unwrap();
+        assert!(
+            !tracked.cacheable,
+            "dangling symlink meeting.json candidate must disable reader-source caching"
+        );
+        assert_eq!(tracked.samples.all().len(), 0);
+
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        assert_eq!(cache.get_or_reload(lib).unwrap().all().len(), 0);
+
+        // Restoring the symlink target makes the source meeting readable again;
+        // the uncacheable snapshot must reload and allow the voiceprint.
+        std::fs::write(&target_json, saved_bytes).unwrap();
+        assert_eq!(
+            cache.get_or_reload(lib).unwrap().all().len(),
+            1,
+            "restoring a dangling meeting.json symlink target must be observed immediately"
+        );
     }
 }

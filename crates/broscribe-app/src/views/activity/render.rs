@@ -1,5 +1,7 @@
 //! D31 Activity page layout, SHL-F85 worker banner, accessible announcements and row actions.
 
+use std::rc::Rc;
+
 use broscribe_core::activity::{
     ActivityConfirmation, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
 };
@@ -9,7 +11,8 @@ use gpui::component::{ActiveTheme as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, Role, StatefulInteractiveElement as _, Styled, div, rems,
+    KeyDownEvent, ListState, ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled,
+    Window, div, point, rems,
 };
 
 use crate::i18n::{self, Key, Locale, PluralKey};
@@ -331,9 +334,92 @@ pub(crate) fn cleanup_dismiss_kind(item: &ActivityItem) -> CleanupDismissKind {
     }
 }
 
-pub(super) fn render_page(
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ActivityListKey {
+    Empty,
+    GroupHeader(ActivityGroup),
+    WorkerUnavailable,
+    Job(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JobRowState {
+    pub divided: bool,
+    pub command: Option<CommandStatus>,
+    pub has_folder: bool,
+    pub has_details: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ActivityListItem {
+    Empty,
+    GroupHeader {
+        group: ActivityGroup,
+        title: &'static str,
+        count: usize,
+        heading_a11y: String,
+    },
+    WorkerUnavailable(WorkerNotice),
+    Job {
+        row_ix: usize,
+        state: JobRowState,
+    },
+}
+
+fn scroll_list_on_key(list: &ListState, event: &KeyDownEvent, window: &mut Window) -> bool {
+    if event.keystroke.modifiers != gpui::Modifiers::default() {
+        return false;
+    }
+    let page = list.viewport_bounds().size.height;
+    let step = match event.keystroke.key.as_str() {
+        "pageup" => page,
+        "pagedown" => -page,
+        _ => return false,
+    };
+    let offset = list.scroll_px_offset_for_scrollbar();
+    let max_y = list.max_offset_for_scrollbar().y;
+    list.set_offset_from_scrollbar(point(
+        offset.x,
+        (offset.y + step).clamp(-max_y, Pixels::ZERO),
+    ));
+    window.refresh();
+    true
+}
+
+pub(super) fn render_list_item(
     view: &ActivityController,
-    rows: &[Row],
+    index: usize,
+    locale: Locale,
+    cx: &Context<ActivityController>,
+) -> AnyElement {
+    match view.list_items.get(index) {
+        Some(ActivityListItem::Empty) => render_empty_state(locale, cx).into_any_element(),
+        Some(ActivityListItem::GroupHeader {
+            group,
+            title,
+            count,
+            heading_a11y,
+        }) => group_band_header(*group, title, *count, heading_a11y.clone(), cx).into_any_element(),
+        Some(ActivityListItem::WorkerUnavailable(notice)) => div()
+            .id("activity-worker-unavailable")
+            .role(Role::ListItem)
+            .aria_label(worker_banner_text(notice, locale))
+            .px(kit::SPACE_6)
+            .py(kit::SPACE_3)
+            .child(render_worker_banner(view, notice, locale, cx))
+            .into_any_element(),
+        Some(ActivityListItem::Job { row_ix, state }) => view
+            .list_rows
+            .get(*row_ix)
+            .map(|row| kit::focus_target(job_row(view, row, *state, locale, cx)).into_any_element())
+            .unwrap_or_else(|| div().into_any_element()),
+        None => div().into_any_element(),
+    }
+}
+
+pub(super) fn render_page(
+    view: &mut ActivityController,
+    rows: &Rc<Vec<Row>>,
     cx: &Context<ActivityController>,
 ) -> AnyElement {
     let locale = i18n::locale(cx);
@@ -342,8 +428,63 @@ pub(super) fn render_page(
     let summary = ActivitySummary::from_items(rows.iter().map(|r| &r.item), worker);
     let counts = summary_text_in(summary, locale);
 
-    let body = build_page_body(view, rows, worker_notice, summary, counts, locale, cx);
-    let scroll = view.page_scroll.clone();
+    let restarting_notice = match worker_notice.as_ref() {
+        Some(notice @ WorkerNotice::Restarting { .. }) => Some(notice.clone()),
+        _ => None,
+    };
+    let unavailable_notice = match worker_notice.as_ref() {
+        Some(notice @ WorkerNotice::Unavailable { .. }) => Some(notice.clone()),
+        _ => None,
+    };
+    let has_jobs = !rows.is_empty() || unavailable_notice.is_some();
+
+    let (items, keys, tab_flags) = {
+        let feed = view.state.read(cx).activity().read(cx);
+        build_list_items(
+            rows,
+            feed,
+            restarting_notice.as_ref(),
+            unavailable_notice.as_ref(),
+            summary,
+            locale,
+        )
+    };
+    view.sync_list_state(rows, items, keys, locale);
+
+    let header = build_page_header(view, restarting_notice.as_ref(), counts, locale, cx);
+    let list_state = view.list_state.clone();
+    let list_state_for_key = list_state.clone();
+    let controller = cx.weak_entity();
+    let list_el = kit::virtual_list("activity-page", &list_state, move |index, _, cx| {
+        controller
+            .update(cx, |view, cx| {
+                render_list_item(view, index, i18n::locale(cx), cx)
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    })
+    .tab_items(move |index| tab_flags.get(index).copied().unwrap_or(false))
+    .size_full()
+    .pr(kit::LIST_SCROLLBAR_GUTTER);
+
+    let body = if has_jobs {
+        div()
+            .id("activity-jobs")
+            .role(Role::List)
+            .aria_label(i18n::t_in(locale, Key::ActivityListAria))
+            .debug_selector(|| "activity-page".into())
+    } else {
+        div()
+            .id("activity-empty-region")
+            .debug_selector(|| "activity-page".into())
+    }
+    .flex_1()
+    .min_h_0()
+    .min_w_0()
+    .w_full()
+    .relative()
+    .child(list_el)
+    .child(kit::vertical_scrollbar(&list_state));
+
     div()
         .size_full()
         .min_h_0()
@@ -351,33 +492,23 @@ pub(super) fn render_page(
         .flex_col()
         .track_focus(&view.page_focus)
         .on_key_down(move |event, window, cx| {
-            if kit::scroll_page_on_key(&scroll, event, window) {
+            if scroll_list_on_key(&list_state_for_key, event, window) {
                 cx.stop_propagation();
             }
         })
-        .child(
-            kit::scroll_y("activity-page")
-                .track_scroll(&view.page_scroll)
-                .debug_selector(|| "activity-page".into())
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .w_full()
-                .child(body),
-        )
+        .child(header)
+        .child(body)
         .into_any_element()
 }
 
-fn build_page_body(
+fn build_page_header(
     view: &ActivityController,
-    rows: &[Row],
-    worker_notice: Option<WorkerNotice>,
-    summary: ActivitySummary,
+    restarting_notice: Option<&WorkerNotice>,
     counts: String,
     locale: Locale,
     cx: &Context<ActivityController>,
 ) -> Div {
-    let mut container = div().w_full().min_w_0().flex().flex_col();
+    let mut container = div().w_full().min_w_0().flex().flex_col().flex_none();
 
     // Subtitle bar (MainWindow already renders the localized "Activity" H1 toolbar title).
     let has_counts = !counts.is_empty();
@@ -446,10 +577,6 @@ fn build_page_body(
     }
 
     // SHL-F85: `Restarting` renders above groups on Activity ONLY (static Attention, no spinner, uncounted).
-    let restarting_notice = match worker_notice.as_ref() {
-        Some(notice @ WorkerNotice::Restarting { .. }) => Some(notice),
-        _ => None,
-    };
     if let Some(notice) = restarting_notice {
         container = container.child(
             div()
@@ -460,83 +587,94 @@ fn build_page_body(
         );
     }
 
-    let unavailable_notice = match worker_notice.as_ref() {
-        Some(notice @ WorkerNotice::Unavailable { .. }) => Some(notice),
-        _ => None,
-    };
+    container
+}
+
+fn job_list_item(
+    row_ix: usize,
+    row: &Row,
+    divided: bool,
+    feed: &crate::jobs::activity::ActivityFeed,
+) -> ActivityListItem {
+    let item = &row.item;
+    ActivityListItem::Job {
+        row_ix,
+        state: JobRowState {
+            divided,
+            command: feed.command_status(item),
+            has_folder: model::reveal_folder_path(feed, item).is_some(),
+            has_details: feed.cleanup_details(&item.id).is_some()
+                || feed.job_failure_details(&item.id).is_some(),
+        },
+    }
+}
+
+fn build_list_items(
+    rows: &[Row],
+    feed: &crate::jobs::activity::ActivityFeed,
+    restarting_notice: Option<&WorkerNotice>,
+    unavailable_notice: Option<&WorkerNotice>,
+    summary: ActivitySummary,
+    locale: Locale,
+) -> (Vec<ActivityListItem>, Vec<ActivityListKey>, Vec<bool>) {
+    let mut items = Vec::new();
+    let mut keys = Vec::new();
+    let mut tab_flags = Vec::new();
 
     if rows.is_empty() && unavailable_notice.is_none() {
-        // Don't show "Nothing running right now" right underneath a worker restart notice.
         if restarting_notice.is_none() {
-            return container.child(render_empty_state(locale, cx));
+            items.push(ActivityListItem::Empty);
+            keys.push(ActivityListKey::Empty);
+            tab_flags.push(false);
         }
-        return container;
+        return (items, keys, tab_flags);
     }
 
-    // Partition rows into the 4 D31 priority groups.
-    let mut needs_you: Vec<&Row> = Vec::new();
-    let mut in_progress: Vec<&Row> = Vec::new();
-    let mut queued: Vec<&Row> = Vec::new();
-    let mut done_today: Vec<&Row> = Vec::new();
-    for row in rows {
+    // Partition row indices into the 4 D31 priority groups.
+    let mut needs_you: Vec<usize> = Vec::new();
+    let mut in_progress: Vec<usize> = Vec::new();
+    let mut queued: Vec<usize> = Vec::new();
+    let mut done_today: Vec<usize> = Vec::new();
+    for (ix, row) in rows.iter().enumerate() {
         match ActivityGroup::of(&row.item) {
-            ActivityGroup::NeedsYou => needs_you.push(row),
-            ActivityGroup::InProgress => in_progress.push(row),
-            ActivityGroup::Queued => queued.push(row),
-            ActivityGroup::DoneToday => done_today.push(row),
+            ActivityGroup::NeedsYou => needs_you.push(ix),
+            ActivityGroup::InProgress => in_progress.push(ix),
+            ActivityGroup::Queued => queued.push(ix),
+            ActivityGroup::DoneToday => done_today.push(ix),
         }
     }
 
-    let mut groups = div()
-        .id("activity-jobs")
-        .role(Role::List)
-        .aria_label(i18n::t_in(locale, Key::ActivityListAria))
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col();
+    let capacity = rows.len() + 5;
+    items.reserve(capacity);
+    keys.reserve(capacity);
+    tab_flags.reserve(capacity);
 
     if !needs_you.is_empty() || unavailable_notice.is_some() {
         let count = summary.needs_you_count;
         let title = i18n::t_in(locale, Key::ActivityGroupNeedsYou);
         let heading_a11y = group_heading_a11y(title, count, locale);
-        let mut group_el = div()
-            .id("activity-group-needs-you-section")
-            .role(Role::Group)
-            .aria_label(heading_a11y.clone())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(group_band_header(
-                ActivityGroup::NeedsYou,
-                title,
-                count,
-                heading_a11y,
-                cx,
-            ));
+        items.push(ActivityListItem::GroupHeader {
+            group: ActivityGroup::NeedsYou,
+            title,
+            count,
+            heading_a11y,
+        });
+        keys.push(ActivityListKey::GroupHeader(ActivityGroup::NeedsYou));
+        tab_flags.push(false);
+
         if let Some(notice) = unavailable_notice {
-            group_el = group_el.child(
-                div()
-                    .id("activity-worker-unavailable")
-                    .role(Role::ListItem)
-                    .aria_label(worker_banner_text(notice, locale))
-                    .px(kit::SPACE_6)
-                    .py(kit::SPACE_3)
-                    .child(render_worker_banner(view, notice, locale, cx)),
-            );
+            items.push(ActivityListItem::WorkerUnavailable(notice.clone()));
+            keys.push(ActivityListKey::WorkerUnavailable);
+            tab_flags.push(true);
         }
+
         let divided_first = unavailable_notice.is_some();
-        for (idx, row) in needs_you.iter().enumerate() {
-            group_el = group_el.child(kit::focus_target(job_row(
-                view,
-                row,
-                divided_first || idx != 0,
-                locale,
-                cx,
-            )));
+        for (idx, row_ix) in needs_you.into_iter().enumerate() {
+            let row = &rows[row_ix];
+            items.push(job_list_item(row_ix, row, divided_first || idx != 0, feed));
+            keys.push(ActivityListKey::Job(row.item.id.clone()));
+            tab_flags.push(true);
         }
-        groups = groups.child(group_el);
     }
 
     for (group, heading_key, group_rows) in [
@@ -555,26 +693,27 @@ fn build_page_body(
         if group_rows.is_empty() {
             continue;
         }
-        let id = model::group_band_id(group);
         let title = i18n::t_in(locale, heading_key);
         let count = group_rows.len();
         let heading_a11y = group_heading_a11y(title, count, locale);
-        let mut group_el = div()
-            .id(format!("{id}-section"))
-            .role(Role::Group)
-            .aria_label(heading_a11y.clone())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(group_band_header(group, title, count, heading_a11y, cx));
-        for (idx, row) in group_rows.iter().enumerate() {
-            group_el = group_el.child(kit::focus_target(job_row(view, row, idx != 0, locale, cx)));
+        items.push(ActivityListItem::GroupHeader {
+            group,
+            title,
+            count,
+            heading_a11y,
+        });
+        keys.push(ActivityListKey::GroupHeader(group));
+        tab_flags.push(false);
+
+        for (idx, row_ix) in group_rows.into_iter().enumerate() {
+            let row = &rows[row_ix];
+            items.push(job_list_item(row_ix, row, idx != 0, feed));
+            keys.push(ActivityListKey::Job(row.item.id.clone()));
+            tab_flags.push(true);
         }
-        groups = groups.child(group_el);
     }
 
-    container.child(groups)
+    (items, keys, tab_flags)
 }
 
 fn group_heading_a11y(title: &'static str, count: usize, locale: Locale) -> String {
@@ -826,15 +965,14 @@ fn queued_subtitle(row: &Row, locale: Locale) -> String {
 fn job_row(
     view: &ActivityController,
     row: &Row,
-    divided: bool,
+    state: JobRowState,
     locale: Locale,
     cx: &Context<ActivityController>,
 ) -> impl IntoElement {
     let item = &row.item;
     let failed = item.state == ActivityState::Failed;
     let title = item.label.clone();
-    let command = view.state.read(cx).activity().read(cx).command_status(item);
-    let request = match command {
+    let request = match state.command {
         Some(CommandStatus::Sending) => Some(i18n::t_in(locale, Key::ActivityRequestSending)),
         Some(CommandStatus::AwaitingRefresh) => {
             Some(i18n::t_in(locale, Key::ActivityRequestAwaiting))
@@ -842,7 +980,7 @@ fn job_row(
         None => None,
     };
     let row_id = item.id.clone();
-    let actions = buttons(view, row, command, locale, cx);
+    let actions = buttons(view, row, state, locale, cx);
     let badge = row_status_badge(item, locale);
     // D31: right-aligned timestamps appear on Needs you, Queued, and Done today
     // rows only (never on In progress rows, and never for sentinel default timestamps).
@@ -1004,7 +1142,7 @@ fn job_row(
         .flex()
         .items_start()
         .gap(kit::SPACE_3)
-        .when(divided, |el| {
+        .when(state.divided, |el| {
             el.border_t_1().border_color(cx.theme().border)
         })
         .child(
@@ -1016,21 +1154,21 @@ fn job_row(
         .child(details)
 }
 
-fn has_reveal_folder(view: &ActivityController, item: &ActivityItem, cx: &App) -> bool {
-    let feed = view.state.read(cx).activity().read(cx);
-    model::reveal_folder_path(feed, item).is_some()
-}
-
 fn buttons(
     view: &ActivityController,
     row: &Row,
-    command: Option<CommandStatus>,
+    state: JobRowState,
     locale: Locale,
     cx: &Context<ActivityController>,
 ) -> Vec<Button> {
+    let JobRowState {
+        command,
+        has_folder,
+        has_details,
+        ..
+    } = state;
     let item = &row.item;
     let older_notice = item.id == broscribe_core::ledger::older::ROW;
-    let has_folder = has_reveal_folder(view, item, cx);
     let in_needs_you = ActivityGroup::of(item) == ActivityGroup::NeedsYou;
     let mut actions = Vec::new();
 
@@ -1159,10 +1297,6 @@ fn buttons(
             cx,
         ));
     }
-    let has_details = {
-        let feed = view.state.read(cx).activity().read(cx);
-        feed.cleanup_details(&item.id).is_some() || feed.job_failure_details(&item.id).is_some()
-    };
     if has_details {
         let copied = view.copied_target.as_ref() == Some(&CopiedTarget::Row(item.id.clone()));
         actions.push(row_button(

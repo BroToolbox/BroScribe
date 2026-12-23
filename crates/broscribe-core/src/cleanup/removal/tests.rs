@@ -770,6 +770,149 @@ fn r62_resumed_discard_still_plans_its_bound_journal() {
     assert!(removal.lists(&dir));
 }
 
+#[test]
+fn capture_walk_verifies_authenticated_wal_and_wal_only_chunks_and_leaves_foreign_wal() {
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let dir = r61_journal(&root);
+    // Add segment 0 to manifest so WAL OpenChunk segment-ownership check passes.
+    let manifest_path = dir.join(crate::lifecycle::SESSION_MANIFEST);
+    let mut raw: serde_json::Value = crate::fsutil::read_json(&manifest_path).unwrap();
+    raw["mic"]["segments"] = serde_json::json!([{ "index": 0 }]);
+    let manifest_bytes = serde_json::to_vec(&raw).unwrap();
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let base_sha = crate::schema::sha256_hex(&manifest_bytes);
+
+    // Create a second chunk listed ONLY in session.wal (not in session.json).
+    let wal_chunk = dir.join("mic").join("000001.f32");
+    fs::write(&wal_chunk, [9u8; 16]).unwrap();
+    let wal_chunk_mark = crate::ledger::full_file_mark(&wal_chunk).unwrap();
+    let wal_chunk_fid = cleanup::file_identity(&fs::File::open(&wal_chunk).unwrap()).unwrap();
+
+    let header_json = serde_json::to_vec(&serde_json::json!({
+        "op": "header",
+        "session_id": "s-20261206-100000-abcd",
+        "base_sha256": base_sha,
+    }))
+    .unwrap();
+    let h0 = crate::lifecycle::wal_chain_hash(None, &header_json);
+    let open_json = serde_json::to_vec(&serde_json::json!({
+        "op": "open_chunk",
+        "track": "mic",
+        "entry": {
+            "seq": 1,
+            "segment": 0,
+            "host_start_ns": 1_000_000_000u64,
+            "frames": null,
+            "owned": true,
+            "file_id": wal_chunk_fid,
+            "mark": null,
+        }
+    }))
+    .unwrap();
+    let h1 = crate::lifecycle::wal_chain_hash(Some(&h0), &open_json);
+    let close_json = serde_json::to_vec(&serde_json::json!({
+        "op": "close_chunk",
+        "track": "mic",
+        "seq": 1,
+        "frames": 4,
+        "mark": wal_chunk_mark,
+        "checkpoint_mark": null,
+    }))
+    .unwrap();
+    let h2 = crate::lifecycle::wal_chain_hash(Some(&h1), &close_json);
+
+    let mut wal_bytes = Vec::new();
+    for (hash, json) in [(&h0, &header_json), (&h1, &open_json), (&h2, &close_json)] {
+        wal_bytes.extend_from_slice(hash.as_bytes());
+        wal_bytes.push(b' ');
+        wal_bytes.extend_from_slice(json);
+        wal_bytes.push(b'\n');
+    }
+    fs::write(dir.join(crate::lifecycle::SESSION_WAL), &wal_bytes).unwrap();
+
+    // CaptureWalk must verify BOTH session.wal and the WAL-only chunk 000001.f32,
+    // cleanly removing the entire journal folder with nothing left unlisted.
+    r61_remove_capture(&lib, &root, &dir);
+    assert!(
+        !dir.exists(),
+        "verified session.wal and WAL-only chunks must be cleanly removed"
+    );
+
+    // Conversely, a foreign/unauthenticated session.wal must be left unlisted.
+    let dir2 = r61_journal(&root);
+    let foreign_wal = dir2.join(crate::lifecycle::SESSION_WAL);
+    fs::write(&foreign_wal, b"not-a-valid-wal\n").unwrap();
+    let mut removal = Removal::new(Target::Session("s".into()), None, &dir2);
+    removal.capture_in(&root, &dir2);
+    assert!(
+        removal
+            .left()
+            .contains(&(foreign_wal.clone(), Left::Unlisted)),
+        "foreign session.wal must stay unlisted: {:?}",
+        removal.left()
+    );
+
+    // An authenticated WAL whose OpenChunk omits required `host_start_ns`
+    // (which capture replay rejects) must also be rejected atomically without
+    // authorizing removal of either session.wal or any WAL-listed chunk.
+    let dir3 = r61_journal(&root);
+    let m3_path = dir3.join(crate::lifecycle::SESSION_MANIFEST);
+    let mut m3_raw: serde_json::Value = crate::fsutil::read_json(&m3_path).unwrap();
+    m3_raw["mic"]["segments"] = serde_json::json!([{ "index": 0 }]);
+    let m3_bytes = serde_json::to_vec(&m3_raw).unwrap();
+    fs::write(&m3_path, &m3_bytes).unwrap();
+    let bad_chunk = dir3.join("mic").join("000001.f32");
+    fs::write(&bad_chunk, [5u8; 16]).unwrap();
+    let bad_fid = cleanup::file_identity(&fs::File::open(&bad_chunk).unwrap()).unwrap();
+    let h_bad0_json = serde_json::to_vec(&serde_json::json!({
+        "op": "header",
+        "session_id": "s-20261206-100000-abcd",
+        "base_sha256": crate::schema::sha256_hex(&m3_bytes),
+    }))
+    .unwrap();
+    let h_bad0 = crate::lifecycle::wal_chain_hash(None, &h_bad0_json);
+    let bad_open_json = serde_json::to_vec(&serde_json::json!({
+        "op": "open_chunk",
+        "track": "mic",
+        "entry": {
+            "seq": 1,
+            "segment": 0,
+            "frames": null,
+            "owned": true,
+            "file_id": bad_fid,
+            "mark": null,
+        }
+    }))
+    .unwrap();
+    let h_bad1 = crate::lifecycle::wal_chain_hash(Some(&h_bad0), &bad_open_json);
+    let mut bad_wal = Vec::new();
+    for (hash, json) in [(&h_bad0, &h_bad0_json), (&h_bad1, &bad_open_json)] {
+        bad_wal.extend_from_slice(hash.as_bytes());
+        bad_wal.push(b' ');
+        bad_wal.extend_from_slice(json);
+        bad_wal.push(b'\n');
+    }
+    let bad_wal_path = dir3.join(crate::lifecycle::SESSION_WAL);
+    fs::write(&bad_wal_path, &bad_wal).unwrap();
+    let mut removal3 = Removal::new(Target::Session("s".into()), None, &dir3);
+    removal3.capture_in(&root, &dir3);
+    assert!(
+        removal3
+            .left()
+            .contains(&(bad_wal_path.clone(), Left::Unlisted)),
+        "WAL with schema-invalid OpenChunk must stay unlisted: {:?}",
+        removal3.left()
+    );
+    assert!(
+        removal3
+            .left()
+            .contains(&(bad_chunk.clone(), Left::Unlisted)),
+        "chunk from rejected WAL must stay unlisted: {:?}",
+        removal3.left()
+    );
+}
+
 mod hook_proptests {
     use super::*;
 

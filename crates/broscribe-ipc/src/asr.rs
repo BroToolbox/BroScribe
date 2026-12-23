@@ -55,12 +55,22 @@ pub fn write_region(w: &mut impl Write, lang: Option<&str>, samples: &[f32]) -> 
     )?;
     let byte_len = samples.len() * 4;
     w.write_all(&(byte_len as u32).to_le_bytes())?;
-    let mut chunk_buf = [0u8; 4096];
-    for chunk in samples.chunks(chunk_buf.len() / 4) {
-        for (dst, &sample) in chunk_buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
-            *dst = sample.to_le_bytes();
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no padding, `u8` has alignment 1, and `samples` is
+        // initialized little-endian IEEE-754 PCM with `byte_len <= isize::MAX`.
+        let bytes = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), byte_len) };
+        w.write_all(bytes)?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut chunk_buf = [0u8; 4096];
+        for chunk in samples.chunks(chunk_buf.len() / 4) {
+            for (dst, &sample) in chunk_buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                *dst = sample.to_le_bytes();
+            }
+            w.write_all(&chunk_buf[..chunk.len() * 4])?;
         }
-        w.write_all(&chunk_buf[..chunk.len() * 4])?;
     }
     w.flush()
 }
@@ -74,17 +84,31 @@ pub fn read_region(r: &mut impl Read) -> io::Result<(Option<String>, Vec<f32>)> 
     if len == 0 || len > MAX_SAMPLES * 4 || !len.is_multiple_of(4) {
         return Err(invalid());
     }
-    let mut samples = Vec::with_capacity(len / 4);
-    let mut chunk_buf = [0u8; 4096];
-    let mut remaining = len;
-    while remaining > 0 {
-        let to_read = remaining.min(chunk_buf.len());
-        r.read_exact(&mut chunk_buf[..to_read])?;
-        for bytes in chunk_buf[..to_read].as_chunks::<4>().0 {
-            samples.push(f32::from_le_bytes(*bytes));
+    #[cfg(target_endian = "little")]
+    let samples = {
+        let mut samples = vec![0.0f32; len / 4];
+        // SAFETY: `samples` is initialized, exclusively borrowed, `u8` has
+        // alignment 1, and every 4-byte bit pattern is a valid `f32`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast::<u8>(), len) };
+        r.read_exact(bytes)?;
+        samples
+    };
+    #[cfg(not(target_endian = "little"))]
+    let samples = {
+        let mut samples = Vec::with_capacity(len / 4);
+        let mut chunk_buf = [0u8; 4096];
+        let mut remaining = len;
+        while remaining > 0 {
+            let to_read = remaining.min(chunk_buf.len());
+            r.read_exact(&mut chunk_buf[..to_read])?;
+            for bytes in chunk_buf[..to_read].as_chunks::<4>().0 {
+                samples.push(f32::from_le_bytes(*bytes));
+            }
+            remaining -= to_read;
         }
-        remaining -= to_read;
-    }
+        samples
+    };
     Ok(((!lang.is_empty()).then_some(lang), samples))
 }
 

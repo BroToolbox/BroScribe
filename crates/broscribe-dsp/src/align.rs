@@ -210,50 +210,57 @@ pub fn estimate_alignment(
         }
         None
     };
-    let workers = if spans.len() >= 4 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 12)
-            .min(spans.len())
-    } else {
-        1
-    };
-    let mut windows: Vec<WindowLag> = if workers <= 1 {
-        let mut correlator = Correlator::new();
-        spans
-            .into_iter()
-            .filter_map(|span| eval_span(&mut correlator, span))
-            .collect()
-    } else {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let next = AtomicUsize::new(0);
-        let next_ref = &next;
-        let spans_ref = &spans;
-        let slots: Vec<Mutex<Option<WindowLag>>> =
-            (0..spans.len()).map(|_| Mutex::new(None)).collect();
-        let slots_ref = &slots;
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(move || {
-                    let mut local = Correlator::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= spans_ref.len() {
-                            break;
+    let eval_batch = |batch: &[(usize, usize)]| -> Vec<WindowLag> {
+        let workers = if batch.len() >= 4 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 12)
+                .min(batch.len())
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut correlator = Correlator::new();
+            batch
+                .iter()
+                .filter_map(|&span| eval_span(&mut correlator, span))
+                .collect()
+        } else {
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let next = AtomicUsize::new(0);
+            let next_ref = &next;
+            let slots: Vec<Mutex<Option<WindowLag>>> =
+                (0..batch.len()).map(|_| Mutex::new(None)).collect();
+            let slots_ref = &slots;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut local = Correlator::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= batch.len() {
+                                break;
+                            }
+                            if let Some(w) = eval_span(&mut local, batch[idx]) {
+                                *slots_ref[idx].lock().expect("window lag slot") = Some(w);
+                            }
                         }
-                        if let Some(w) = eval_span(&mut local, spans_ref[idx]) {
-                            *slots_ref[idx].lock().expect("window lag slot") = Some(w);
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .filter_map(|m| m.into_inner().expect("window lag slot"))
-            .collect()
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().expect("window lag slot"))
+                .collect()
+        }
     };
+
+    // Evaluate every window across the track (parallelized across up to 12
+    // workers) so even a brief temporary route change confined to a single
+    // window is detected before AEC3 decides whether to disable adaptive delay
+    // tracking.
+    let mut windows: Vec<WindowLag> = eval_batch(&spans);
     if windows.is_empty() {
         return None;
     }
@@ -783,5 +790,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn alignment_detects_temporary_single_window_delay_excursion() {
+        // 20 windows (window_s = 2.0, hop_s = 2.0 => 40 s): a temporary route
+        // change confined solely to window 2 ([4s..6s]) must still be measured
+        // and reject a fixed-delay linear fit so AEC3 keeps adaptive tracking.
+        let len = 40 * RATE as usize;
+        let system = crate::synth::noise(len, -20.0, 51);
+        let delay1 = 400usize; // 25 ms
+        let mut mic = crate::synth::noise(len, -70.0, 52);
+        for (m, s) in mic[delay1..].iter_mut().zip(&system) {
+            *m += 0.45 * s;
+        }
+        let cfg = AlignConfig {
+            window_s: 2.0,
+            hop_s: 2.0,
+            ..AlignConfig::default()
+        };
+        let consistent = estimate_alignment(&mic, &system, RATE, &cfg).expect("consistent");
+        assert_eq!(consistent.windows.len(), 20);
+        assert!(consistent.is_consistent_linear_fit(40.0, 2.0));
+        assert!((consistent.offset_s - delay1 as f64 / f64::from(RATE)).abs() < 1e-4);
+
+        // Inject a temporary delay excursion (25 ms -> 180 ms -> 25 ms) confined
+        // strictly to window 2 ([4 s..6 s]).
+        let delay2 = 2_880usize; // 180 ms
+        let win2_start = 4 * RATE as usize;
+        let win2_end = 6 * RATE as usize;
+        let mut mic_excursion = crate::synth::noise(len, -70.0, 53);
+        for i in delay1..len {
+            let d = if (win2_start..win2_end).contains(&i) {
+                delay2
+            } else {
+                delay1
+            };
+            if i >= d {
+                mic_excursion[i] += 0.45 * system[i - d];
+            }
+        }
+        let excursion = estimate_alignment(&mic_excursion, &system, RATE, &cfg).expect("excursion");
+        assert_eq!(excursion.windows.len(), 20);
+        assert!(
+            !excursion.is_consistent_linear_fit(40.0, 2.0),
+            "temporary single-window delay excursion must keep adaptive AEC tracking"
+        );
     }
 }

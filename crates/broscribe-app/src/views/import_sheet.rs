@@ -1037,6 +1037,7 @@ pub struct ImportRuns {
     locale: Locale,
     runs: Vec<ImportRun>,
     next_id: u64,
+    revision: u64,
     draining: bool,
     dialog_request: Vec<PathBuf>,
     // Only while a prepared save is waiting. History and Activity never own
@@ -1146,6 +1147,7 @@ impl ImportRuns {
             cx.observe_global::<i18n::ActiveLocale>(|this, cx| {
                 this.locale = i18n::locale(cx);
                 if !this.runs.is_empty() {
+                    this.bump_revision();
                     cx.notify();
                 }
             })
@@ -1176,16 +1178,28 @@ impl ImportRuns {
         std::mem::take(&mut self.dialog_request)
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn progress(&self) -> Option<(usize, usize, &ImportRun)> {
-        let visible = self.summary_runs();
-        let active = visible
-            .clone()
-            .find(|run| run.status == ImportRunStatus::Running)?;
-        let finished = visible
-            .clone()
-            .filter(|run| run.status.is_finished())
-            .count();
-        Some((finished + 1, visible.count(), active))
+        let mut active = None;
+        let mut finished = 0usize;
+        let mut total = 0usize;
+        for run in self.summary_runs() {
+            total += 1;
+            if active.is_none() && run.status == ImportRunStatus::Running {
+                active = Some(run);
+            }
+            if run.status.is_finished() {
+                finished += 1;
+            }
+        }
+        Some((finished + 1, total, active?))
     }
 
     pub fn cancel_waiting(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
@@ -1195,6 +1209,7 @@ impl ImportRuns {
         if self.runs.len() != before {
             self.prepared
                 .retain(|id, _| self.runs.iter().any(|r| r.id == *id));
+            self.bump_revision();
             cx.notify();
         }
     }
@@ -1208,6 +1223,7 @@ impl ImportRuns {
                 !run.status.is_finished()
             }
         });
+        self.bump_revision();
         cx.notify();
     }
 
@@ -1216,6 +1232,7 @@ impl ImportRuns {
             .runs
             .iter()
             .position(|run| run.id == id && run.can_retry())?;
+        self.bump_revision();
         let run = &mut self.runs[index];
         if run.activity_state() == ActivityState::Failed {
             return Some(self.runs.remove(index).request);
@@ -1226,6 +1243,17 @@ impl ImportRuns {
 
     pub(crate) fn summary_runs(&self) -> impl Iterator<Item = &ImportRun> + Clone {
         self.runs.iter().filter(|run| !run.summary_dismissed)
+    }
+
+    /// O(log N) lookup of a non-dismissed run by its monotonic ID.
+    pub(crate) fn summary_run_by_id(&self, id: u64) -> Option<&ImportRun> {
+        self.run_by_id(id).filter(|run| !run.summary_dismissed)
+    }
+
+    /// O(log N) lookup of any retained run by its monotonic ID.
+    pub(crate) fn run_by_id(&self, id: u64) -> Option<&ImportRun> {
+        let idx = self.runs.binary_search_by_key(&id, |r| r.id).ok()?;
+        self.runs.get(idx)
     }
 
     #[cfg(test)]
@@ -1250,6 +1278,7 @@ impl ImportRuns {
             started_at: broscribe_core::schema::now(),
             finished_at: None,
         });
+        self.bump_revision();
         cx.notify();
     }
 
@@ -1262,14 +1291,17 @@ impl ImportRuns {
         run.status = ImportRunStatus::Running;
         run.started_at = broscribe_core::schema::now();
         let request = run.request.clone();
+        let id = run.id;
+        self.bump_revision();
         cx.notify();
-        Some((run.id, request))
+        Some((id, request))
     }
 
     fn finish(&mut self, id: u64, status: ImportRunStatus, cx: &mut Context<Self>) {
         if let Some(run) = self.runs.iter_mut().find(|r| r.id == id) {
             run.status = status;
             run.finished_at = Some(broscribe_core::schema::now());
+            self.bump_revision();
             // Even a failed import may have completed an interrupted Move.
             cx.emit(ImportFinished);
             cx.notify();
@@ -1281,6 +1313,7 @@ impl ImportRuns {
         let before = self.runs.len();
         self.runs.retain(|r| r.id != id || !r.status.is_finished());
         if self.runs.len() != before {
+            self.bump_revision();
             cx.notify();
         }
     }
@@ -1665,6 +1698,13 @@ pub struct ImportSheet {
     language_focus: Rc<RefCell<Option<FocusHandle>>>,
     body_scroll: gpui::ScrollHandle,
     text_scroll: gpui::ScrollHandle,
+    paths_list_state: gpui::ListState,
+    paths_list_keys: Vec<PathBuf>,
+    paths_list_stamp: Option<(u64, bool, bool, Locale)>,
+    submitted_list_state: gpui::ListState,
+    submitted_list_ids: Vec<u64>,
+    submitted_list_stamp: Option<(u64, Locale)>,
+    submitted_focus: FocusHandle,
     handling: Handling,
     preferred_languages: Vec<String>,
     participants: Entity<ComboboxState<ParticipantList>>,
@@ -1786,6 +1826,15 @@ impl ImportSheet {
             language_focus: Rc::default(),
             body_scroll: gpui::ScrollHandle::new(),
             text_scroll: gpui::ScrollHandle::new(),
+            paths_list_state: kit::list_state(gpui::ListAlignment::Top, gpui::px(200.))
+                .with_uniform_item_height(gpui::px(60.)),
+            paths_list_keys: Vec::new(),
+            paths_list_stamp: None,
+            submitted_list_state: kit::list_state(gpui::ListAlignment::Top, gpui::px(200.))
+                .with_uniform_item_height(gpui::px(28.)),
+            submitted_list_ids: Vec::new(),
+            submitted_list_stamp: None,
+            submitted_focus: cx.focus_handle(),
             handling: default_handling,
             preferred_languages,
             participants,
@@ -4022,5 +4071,84 @@ mod tests {
             );
             assert_eq!(items[3].1, "");
         });
+    }
+
+    #[gpui::test]
+    fn import_sheet_paths_list_tab_reveals_controls(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let path = dir.path().join(format!("synthetic-{i}.wav"));
+                std::fs::write(&path, []).unwrap();
+                path
+            })
+            .collect();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (_, visual) = crate::ui::kit::root_window(cx, 640., 480., |window, cx| {
+            cx.new(|cx| ImportSheet::new(state, paths, window, cx))
+        });
+        visual.run_until_parked();
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Import paths",
+            "import-paths-list",
+            &["Remove synthetic-0.wav", "Remove synthetic-11.wav"],
+        );
+    }
+
+    #[gpui::test]
+    fn import_sheet_submitted_list_scrolls_many_runs(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..16)
+            .map(|i| {
+                let path = dir.path().join(format!("submitted-{i}.wav"));
+                std::fs::write(&path, []).unwrap();
+                path
+            })
+            .collect();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let runs = cx.update(ImportRuns::global);
+        let first_id = runs.update(cx, |runs, cx| {
+            let mut first = None;
+            for path in &paths {
+                runs.add(
+                    ImportRequest {
+                        kind: ImportKind::Meeting,
+                        path: path.clone(),
+                        handling: Handling::Copy,
+                        language: None,
+                        title: None,
+                        date: None,
+                        participants: Vec::new(),
+                        manifest: false,
+                    },
+                    cx,
+                );
+                if first.is_none() {
+                    first = Some(runs.next_id);
+                }
+            }
+            first.unwrap()
+        });
+        let last_id = runs.read_with(cx, |runs, _| runs.next_id);
+        let (sheet, visual) = crate::ui::kit::root_window(cx, 640., 480., |window, cx| {
+            cx.new(|cx| ImportSheet::new(state, paths, window, cx))
+        });
+        sheet.update(visual, |sheet, cx| {
+            sheet.flow = Flow::Submitted(first_id..=last_id);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            crate::ui::kit::use_text_size(visual, size);
+            crate::ui::kit::assert_owned_region(
+                visual,
+                &format!("Submitted imports at {size:?}"),
+                "import-submitted-list",
+                "Items to import",
+                &["end"],
+                &["home"],
+            );
+        }
     }
 }

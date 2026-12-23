@@ -1,11 +1,13 @@
 //! Background-activity controller, page view, and accessible announcements leaf.
 
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, Styled as _, Subscription, Task, Window, div,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, Role, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 
 use crate::i18n;
@@ -114,7 +116,7 @@ impl ActivityPage {
 impl Render for ActivityPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.controller.update(cx, |controller, cx| {
-            let rows = model::rows(controller, cx);
+            let rows = controller.ensure_rows(cx);
             controller.sync_row_focus_handles(&rows, cx);
             render::render_page(controller, &rows, cx)
         })
@@ -269,6 +271,12 @@ impl Surface {
         self.page.update(cx, |page, cx| {
             let _ = page.render(window, cx);
         });
+        self.controller.update(cx, |controller, cx| {
+            let locale = i18n::locale(cx);
+            for ix in 0..controller.list_items.len() {
+                let _ = render::render_list_item(controller, ix, locale, cx);
+            }
+        });
     }
 }
 
@@ -281,6 +289,8 @@ pub(super) enum CopiedTarget {
     Row(String),
 }
 
+type RowsCacheKey = (u64, u64, u64, u64, i18n::Locale, model::JobEvents);
+
 struct ActivityController {
     state: Entity<AppState>,
     imports: Entity<ImportRuns>,
@@ -291,7 +301,14 @@ struct ActivityController {
     /// announcements changes (skips pure running-job percentage ticks).
     announcement_revision: u64,
     page_focus: FocusHandle,
-    page_scroll: gpui::ScrollHandle,
+    list_state: ListState,
+    cached_rows: Rc<Vec<model::Row>>,
+    cached_rows_key: Option<RowsCacheKey>,
+    list_items: Vec<render::ActivityListItem>,
+    list_item_keys: Vec<render::ActivityListKey>,
+    list_rows: Rc<Vec<model::Row>>,
+    list_locale: i18n::Locale,
+    list_copied_target: Option<CopiedTarget>,
     dismissal_focus: BTreeMap<String, FocusHandle>,
     discard_review_focus: BTreeMap<String, FocusHandle>,
     feedback: Option<ActionFeedback>,
@@ -355,7 +372,15 @@ impl ActivityController {
             model_names_revision,
             announcement_revision: 0,
             page_focus: cx.focus_handle(),
-            page_scroll: gpui::ScrollHandle::new(),
+            list_state: crate::ui::kit::list_state(ListAlignment::Top, px(260.))
+                .with_uniform_item_height(px(76.)),
+            cached_rows: Rc::new(Vec::new()),
+            cached_rows_key: None,
+            list_items: Vec::new(),
+            list_item_keys: Vec::new(),
+            list_rows: Rc::new(Vec::new()),
+            list_locale: i18n::locale(cx),
+            list_copied_target: None,
             dismissal_focus: BTreeMap::new(),
             discard_review_focus: BTreeMap::new(),
             feedback: None,
@@ -363,6 +388,150 @@ impl ActivityController {
             copied_target: None,
             copied_gen: 0,
             copied_reset: None,
+        }
+    }
+
+    fn ensure_rows(&mut self, cx: &App) -> Rc<Vec<model::Row>> {
+        let app = self.state.read(cx);
+        let key: RowsCacheKey = (
+            app.activity().read(cx).revision(),
+            self.imports.read(cx).revision(),
+            app.dismissed_failures_revision(),
+            self.model_names_revision,
+            i18n::locale(cx),
+            self.events.clone(),
+        );
+        if self.cached_rows_key.as_ref() != Some(&key) {
+            self.cached_rows = Rc::new(model::rows(self, cx));
+            self.cached_rows_key = Some(key);
+        }
+        Rc::clone(&self.cached_rows)
+    }
+
+    fn list_item_changed(
+        old_item: &render::ActivityListItem,
+        new_item: &render::ActivityListItem,
+        prev_rows: &[model::Row],
+        next_rows: &[model::Row],
+        copied_changed: bool,
+        prev_copied: Option<&CopiedTarget>,
+        next_copied: Option<&CopiedTarget>,
+    ) -> bool {
+        if old_item != new_item {
+            return true;
+        }
+        match new_item {
+            render::ActivityListItem::Job { row_ix, .. } => {
+                let row_diff = match old_item {
+                    render::ActivityListItem::Job { row_ix: old_ix, .. } => {
+                        prev_rows.get(*old_ix) != next_rows.get(*row_ix)
+                    }
+                    _ => true,
+                };
+                let copied_diff = copied_changed
+                    && next_rows.get(*row_ix).is_some_and(|r| {
+                        let target = CopiedTarget::Row(r.item.id.clone());
+                        prev_copied == Some(&target) || next_copied == Some(&target)
+                    });
+                row_diff || copied_diff
+            }
+            render::ActivityListItem::WorkerUnavailable(_) => {
+                copied_changed
+                    && (prev_copied == Some(&CopiedTarget::Worker)
+                        || next_copied == Some(&CopiedTarget::Worker))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn sync_list_state(
+        &mut self,
+        rows: &Rc<Vec<model::Row>>,
+        next_items: Vec<render::ActivityListItem>,
+        next_keys: Vec<render::ActivityListKey>,
+        locale: i18n::Locale,
+    ) {
+        let locale_changed = self.list_locale != locale;
+        let copied_changed = self.list_copied_target != self.copied_target;
+        let rows_changed = !Rc::ptr_eq(&self.list_rows, rows);
+        let same_keys = self.list_item_keys == next_keys;
+        if same_keys {
+            if locale_changed {
+                self.list_items = next_items;
+                self.list_rows = Rc::clone(rows);
+                self.list_locale = locale;
+                self.list_copied_target = self.copied_target.clone();
+                self.list_state.remeasure();
+            } else if rows_changed || copied_changed || self.list_items != next_items {
+                let prev_items = std::mem::replace(&mut self.list_items, next_items);
+                let prev_rows = std::mem::replace(&mut self.list_rows, Rc::clone(rows));
+                let prev_copied =
+                    std::mem::replace(&mut self.list_copied_target, self.copied_target.clone());
+                for (ix, (old_item, new_item)) in
+                    prev_items.iter().zip(self.list_items.iter()).enumerate()
+                {
+                    if Self::list_item_changed(
+                        old_item,
+                        new_item,
+                        &prev_rows,
+                        &self.list_rows,
+                        copied_changed,
+                        prev_copied.as_ref(),
+                        self.list_copied_target.as_ref(),
+                    ) {
+                        self.list_state.remeasure_items(ix..ix + 1);
+                    }
+                }
+            }
+            return;
+        }
+        // Structural splice by stable key so scrolling stays anchored when
+        // jobs enter or leave other groups.
+        let new_at: std::collections::HashMap<&render::ActivityListKey, usize> =
+            next_keys.iter().enumerate().map(|(j, k)| (k, j)).collect();
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        for (i, key) in self.list_item_keys.iter().enumerate() {
+            if let Some(&j) = new_at.get(key)
+                && kept.last().is_none_or(|&(_, last)| j > last)
+            {
+                kept.push((i, j));
+            }
+        }
+        let mut end = (self.list_item_keys.len(), next_keys.len());
+        for &(i, j) in kept.iter().rev() {
+            if (i + 1, j + 1) != end {
+                self.list_state.splice((i + 1)..end.0, end.1 - (j + 1));
+            }
+            end = (i, j);
+        }
+        if (0, 0) != end {
+            self.list_state.splice(0..end.0, end.1);
+        }
+        let prev_items = std::mem::replace(&mut self.list_items, next_items);
+        let prev_rows = std::mem::replace(&mut self.list_rows, Rc::clone(rows));
+        let prev_copied =
+            std::mem::replace(&mut self.list_copied_target, self.copied_target.clone());
+        self.list_item_keys = next_keys;
+        self.list_locale = locale;
+        if locale_changed {
+            self.list_state.remeasure();
+        } else {
+            for &(i, j) in &kept {
+                if let (Some(old_item), Some(new_item)) =
+                    (prev_items.get(i), self.list_items.get(j))
+                    && Self::list_item_changed(
+                        old_item,
+                        new_item,
+                        &prev_rows,
+                        &self.list_rows,
+                        copied_changed,
+                        prev_copied.as_ref(),
+                        self.list_copied_target.as_ref(),
+                    )
+                {
+                    self.list_state.remeasure_items(j..j + 1);
+                }
+            }
         }
     }
 

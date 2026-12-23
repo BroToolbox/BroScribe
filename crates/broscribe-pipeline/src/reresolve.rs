@@ -490,6 +490,7 @@ pub(crate) fn visit(
         activity_mode,
         kept_captions,
         None,
+        false,
     )
 }
 
@@ -504,6 +505,7 @@ pub(crate) fn visit_with_active_jobs(
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
     active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
+    evidence_checked: bool,
 ) -> Result<Visit> {
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
         Ok(found) => found,
@@ -523,7 +525,9 @@ pub(crate) fn visit_with_active_jobs(
         Err(Error::LibraryBusy(_)) => return Ok(Visit::Busy),
         Err(e) => return Err(e),
     }
-    evidence.check(lib)?;
+    if !evidence_checked {
+        evidence.check(lib)?;
+    }
     let invitees = lib.invitees_for_suggestions();
     let mut vp_cache = HashMap::new();
     match plan_meeting(
@@ -842,14 +846,11 @@ fn plan_meetings(
         }
         let mut kept = None;
         let has_captions = broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl"));
-        let mut probe_people;
-        let probe_caption_people = if has_captions {
-            probe_people = caption_people.clone();
-            Some(&mut probe_people)
-        } else {
-            None
-        };
-        let planned = match plan_meeting(
+        // Caption replay only appends newly created people to `caption_people`
+        // without mutating existing entries, so rollback via `truncate` avoids
+        // cloning the full people list on every probe meeting.
+        let saved_people_len = caption_people.len();
+        let probe_res = plan_meeting(
             lib,
             &dir,
             &people,
@@ -859,10 +860,12 @@ fn plan_meetings(
             invitees,
             live,
             activity_mode,
-            probe_caption_people,
+            has_captions.then_some(&mut caption_people),
             &mut kept,
             &mut vp_cache,
-        )? {
+        );
+        caption_people.truncate(saved_people_len);
+        let planned = match probe_res? {
             None => None,
             Some(_) => {
                 // Reload the complete meeting (including `words`) so

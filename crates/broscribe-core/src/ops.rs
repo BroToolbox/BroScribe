@@ -816,6 +816,82 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
     Ok(())
 }
 
+/// Observed on-disk candidate snapshot of a source meeting consulted while
+/// validating `Captions` / `UiActivity` voiceprints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderSourceSnapshot {
+    /// Every candidate folder matching the meeting ID and the `meeting.json`
+    /// file version observed there (`None` only when `meeting.json` is absent).
+    candidates: Vec<(PathBuf, Option<crate::cleanup::FileVersion>)>,
+}
+
+/// Returns `Some(None)` only when `path` is strictly `NotFound`,
+/// `Some(Some(version))` for a regular file whose `FileVersion` could be read,
+/// and `None` for symlinks (including dangling symlinks), directories, or
+/// inspection/open errors — ensuring ambiguous candidates never cache.
+fn regular_file_version(path: &Path) -> Option<Option<crate::cleanup::FileVersion>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let file = std::fs::File::open(path).ok()?;
+            let version = crate::cleanup::FileVersion::from_file(&file).ok()?;
+            Some(Some(version))
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn snapshot_candidate_dirs<'a>(
+    dirs: impl IntoIterator<Item = &'a Path>,
+) -> Option<ReaderSourceSnapshot> {
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        let ver = regular_file_version(&dir.join(paths::MEETING_JSON))?;
+        candidates.push((dir.to_path_buf(), ver));
+    }
+    Some(ReaderSourceSnapshot { candidates })
+}
+
+/// [`PeopleSamples`] paired with bracketed source-meeting stamps for any
+/// reader-derived (`Captions`/`UiActivity`) voiceprints so cross-batch caches
+/// invalidate whenever a referenced source meeting is edited, restored,
+/// duplicated, or removed even if `people/*/voiceprints.json` is unchanged.
+pub struct TrackedPeopleSamples {
+    pub samples: PeopleSamples,
+    pub reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)>,
+    pub cacheable: bool,
+}
+
+impl TrackedPeopleSamples {
+    /// Checks whether every recorded reader-evidence source meeting still has
+    /// the exact same candidate folders and `meeting.json` file versions,
+    /// using at most one directory scan total and zero `meeting.json` parses.
+    pub fn reader_sources_current(&self, lib: &Library) -> bool {
+        if !self.cacheable {
+            return false;
+        }
+        if self.reader_sources.is_empty() {
+            return true;
+        }
+        let Ok(lookup) = lib.meeting_lookup_tolerant() else {
+            return false;
+        };
+        if lookup.has_skipped_error() {
+            return false;
+        }
+        for (meeting_id, expected) in &self.reader_sources {
+            let Some(current) = snapshot_candidate_dirs(lookup.candidate_dirs(meeting_id)) else {
+                return false;
+            };
+            if current != *expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Every person's stored samples for embedding `model` (confirmed and weak);
 /// people without samples for that model are left out. A stored sample
 /// that is not a finite vector is skipped: it never ranks or names anyone
@@ -824,6 +900,22 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
 /// and skipped so one misplaced file cannot block identification for the rest
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
+    load_person_samples_inner(lib, model, false).map(|tracked| tracked.samples)
+}
+
+/// Like [`load_person_samples`], also returning bracketed source-meeting stamps
+/// for any `Captions`/`UiActivity` voiceprints checked during the load using
+/// the same single directory scan and at most one `meeting.json` parse per
+/// distinct source meeting.
+pub fn load_person_samples_tracked(lib: &Library, model: &str) -> Result<TrackedPeopleSamples> {
+    load_person_samples_inner(lib, model, true)
+}
+
+fn load_person_samples_inner(
+    lib: &Library,
+    model: &str,
+    track_sources: bool,
+) -> Result<TrackedPeopleSamples> {
     struct LoadedProfile {
         person_id: PersonId,
         vps: Voiceprints,
@@ -869,11 +961,50 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
     // dropped immediately before loading the next meeting, keeping RAM bounded.
     let mut allowed_reader: std::collections::HashSet<(usize, usize)> =
         std::collections::HashSet::new();
-    if !reader_checks.is_empty()
-        && let Ok(lookup) = lib.meeting_lookup_tolerant()
-    {
+    let mut reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)> = if track_sources {
+        Vec::with_capacity(reader_checks.len())
+    } else {
+        Vec::new()
+    };
+    let mut cacheable = track_sources;
+    if !reader_checks.is_empty() {
+        let lookup = lib.meeting_lookup_tolerant().ok();
+        if lookup.as_ref().is_none_or(|l| l.has_skipped_error()) {
+            cacheable = false;
+        }
         for (meeting_id, refs) in reader_checks {
-            let Ok(meeting) = lookup.load_without_words(&meeting_id) else {
+            let before = track_sources
+                .then(|| {
+                    lookup
+                        .as_ref()
+                        .and_then(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)))
+                })
+                .flatten();
+            let found = lookup.as_ref().map(|l| l.find_without_words(&meeting_id));
+            if track_sources {
+                let after = lookup
+                    .as_ref()
+                    .and_then(|l| snapshot_candidate_dirs(l.candidate_dirs(&meeting_id)));
+                match (before, after, &found) {
+                    (Some(b), Some(a), Some(Ok((dir, _))))
+                        if b == a
+                            && b.candidates
+                                .iter()
+                                .any(|(cand, ver)| cand == dir && ver.is_some()) =>
+                    {
+                        reader_sources.push((meeting_id.clone(), b));
+                    }
+                    (Some(b), Some(a), Some(Err(Error::NotFound(_))))
+                        if b == a && b.candidates.iter().all(|(_, ver)| ver.is_none()) =>
+                    {
+                        reader_sources.push((meeting_id.clone(), b));
+                    }
+                    _ => {
+                        cacheable = false;
+                    }
+                }
+            }
+            let Some(Ok((_, meeting))) = found else {
                 continue;
             };
             let evidence = UserSpeakerEvidence::of(&meeting);
@@ -943,7 +1074,11 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
             out.weak_meeting.push(weak_meeting);
         }
     }
-    Ok(out)
+    Ok(TrackedPeopleSamples {
+        samples: out,
+        reader_sources,
+        cacheable,
+    })
 }
 
 // ---- resolution helpers (shared with the pipeline) ----
@@ -4331,7 +4466,7 @@ pub(crate) fn indexed_meeting_naming_queue_tracked(
 }
 
 /// Placement of a meeting's unnamed voices in Review.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MeetingVoiceReview {
     pub needs_names: Vec<SpeakerId>,
     pub too_short: Vec<SpeakerId>,

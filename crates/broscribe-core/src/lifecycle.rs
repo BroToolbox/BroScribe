@@ -57,11 +57,88 @@ use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, learni
 pub const JOURNAL_DIR: &str = "journal";
 /// A session journal's manifest (the capture crate writes it).
 pub const SESSION_MANIFEST: &str = "session.json";
+/// Append-only chunk write-ahead log paired with [`SESSION_MANIFEST`] while recording.
+pub const SESSION_WAL: &str = "session.wal";
 /// Journal format version written and read by the capture crate.
 pub const SESSION_MANIFEST_VERSION: u32 = 1;
 
+/// Computes the chained SHA-256 hex digest authenticating one `session.wal` line.
+///
+/// The header line chains from the fixed `"header"` domain separator; each
+/// subsequent operation line chains from the previous line's 64-char hex digest.
+pub fn wal_chain_hash(prev_chain: Option<&str>, json_payload: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    match prev_chain {
+        Some(prev) => h.update(prev.as_bytes()),
+        None => h.update(b"header"),
+    }
+    h.update(b"\n");
+    h.update(json_payload);
+    crate::schema::hex(&h.finalize())
+}
+
+/// Splits a newline-free `session.wal` line formatted as `<64-hex> <json>`.
+pub fn split_wal_line(line: &[u8]) -> Option<(&str, &[u8])> {
+    if line.len() <= 65 || line[64] != b' ' {
+        return None;
+    }
+    if !line[..64]
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    // inspected: UTF-8 decode on an already ASCII-hex-validated byte slice, not I/O
+    let Ok(hex) = std::str::from_utf8(&line[..64]) else {
+        return None;
+    };
+    Some((hex, &line[65..]))
+}
+
+/// Verified prefix of a `session.wal` file.
+pub struct VerifiedWalPrefix<'a> {
+    pub header_json: &'a [u8],
+    pub entries: Vec<&'a [u8]>,
+    pub truncated: bool,
+}
+
+/// Verifies the header line and longest hash-chained valid entry prefix of
+/// `wal_bytes`. Stops cleanly at the first torn, zeroed, or hash-mismatched
+/// line instead of failing the entire WAL. Returns `None` if no valid
+/// authenticated header line is present.
+pub fn verify_wal_prefix(wal_bytes: &[u8]) -> Option<VerifiedWalPrefix<'_>> {
+    let last_nl = wal_bytes.iter().rposition(|&b| b == b'\n')?;
+    let mut truncated = last_nl + 1 < wal_bytes.len();
+    let mut lines = wal_bytes[..last_nl].split(|&b| b == b'\n');
+    let first = lines.next()?;
+    let (header_hex, header_json) = split_wal_line(first)?;
+    if wal_chain_hash(None, header_json) != header_hex {
+        return None;
+    }
+    let mut prev = header_hex;
+    let mut entries = Vec::new();
+    for line in lines {
+        let Some((hex, payload)) = split_wal_line(line) else {
+            truncated = true;
+            break;
+        };
+        if wal_chain_hash(Some(prev), payload) != hex {
+            truncated = true;
+            break;
+        }
+        entries.push(payload);
+        prev = hex;
+    }
+    Some(VerifiedWalPrefix {
+        header_json,
+        entries,
+        truncated,
+    })
+}
+
 /// Require a supported format before using any partial manifest for ownership.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "u32")]
 pub(crate) struct JournalVersion;
 

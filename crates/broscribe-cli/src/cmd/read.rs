@@ -402,48 +402,12 @@ fn library_transcript_hits(
         limit: None,
         ..query.clone()
     };
-    let filters = SearchQuery {
-        text: None,
-        limit: None,
-        ..query.clone()
-    };
-    let mut seen: std::collections::BTreeSet<_> =
+    let exclude: std::collections::HashSet<_> =
         metadata.iter().map(|m| m.meeting_id.clone()).collect();
     if let Some(note) = prepare_utterance_query(ctx, config, lib, &mut q, None)? {
         ctx.note(format!("note: {note}"));
     }
-    let mut request = page_request(Some(100), None, ctx.deps.clock.now())?.expect("page size set");
-    let mut rows = Vec::new();
-    loop {
-        let page = index.search_page(&q, &request)?;
-        let mut candidates = Vec::new();
-        let mut candidate_ids = Vec::new();
-        for hit in page.items {
-            if seen.insert(hit.meeting_id.clone()) {
-                candidate_ids.push(hit.meeting_id.clone());
-                candidates.push(hit);
-            }
-        }
-        if !candidate_ids.is_empty() {
-            let mut matched: std::collections::HashMap<_, _> = index
-                .search_meetings_by_ids(&filters, &candidate_ids)?
-                .into_iter()
-                .map(|m| (m.meeting_id.clone(), m))
-                .collect();
-            for hit in candidates {
-                if let Some(meeting) = matched.remove(&hit.meeting_id) {
-                    rows.push((meeting, hit));
-                    if rows.len() + metadata.len() == limit {
-                        return Ok(rows);
-                    }
-                }
-            }
-        }
-        let Some(cursor) = page.next_cursor else {
-            return Ok(rows);
-        };
-        request.after = Some(cursor);
-    }
+    index.search_best_meeting_hits(&q, &exclude, limit - metadata.len())
 }
 
 fn assignment_str(a: Assignment) -> &'static str {
@@ -469,7 +433,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(meeting)?;
     let (dir, m) = lib.find_meeting_without_words(&id)?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&m)?;
     let tags = m.effective_tags();
     let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
         .map(|(_, note)| note)
@@ -979,7 +943,7 @@ pub(crate) fn voice_matches(
         &model,
         limit,
     )?;
-    let names = lib.people_lookup()?;
+    let names = lib.people_lookup_for_ids(matches.iter().map(|v| &v.person_id))?;
     let matches = matches
         .into_iter()
         .map(|v| VoiceMatchRow {

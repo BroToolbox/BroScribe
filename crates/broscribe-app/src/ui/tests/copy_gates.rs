@@ -3645,7 +3645,12 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && method == "contains"
                 && path_last(&call.receiver).as_deref() == Some("note"))
             || (self.path == "views/generate.rs" && method == "live_id")
-            || ((speaker || transcript || self.path == "views/person_picker.rs")
+            || ((speaker
+                || transcript
+                || matches!(
+                    self.path,
+                    "views/person_picker.rs" | "views/import_sheet/render.rs"
+                ))
                 && method == "aria_keyshortcuts")
             || (speaker
                 && matches!(
@@ -4239,12 +4244,17 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                                 | "group_heading"
                         )
                     ),
+                    "views/activity/render.rs" | "views/import_sheet/render.rs" => {
+                        tail.as_deref() == Some("kit::virtual_list")
+                    }
                     "views/library/render.rs" => {
                         matches!(
                             tail.as_deref(),
                             Some(
                                 "kit::list_row"
                                     | "kit::empty_state"
+                                    | "kit::virtual_list"
+                                    | "Picker::shared"
                                     | "Popover::new"
                                     | "kit::layered"
                                     | "labelled_picker"

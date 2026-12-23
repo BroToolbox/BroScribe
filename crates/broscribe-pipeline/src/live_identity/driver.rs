@@ -48,9 +48,10 @@ pub struct Driver {
     tracks: [TrackState; 2],
     pool: SessionPool,
     fingerprint: Option<String>,
-    /// Cached `session.json` (stamp, manifest) to skip re-parsing unchanged
-    /// manifests on every 500 ms poll tick.
-    manifest_cache: Option<((std::time::SystemTime, u64), journal::SessionManifest)>,
+    /// Cached `(session.json + session.wal stamp, manifest)` to skip re-parsing
+    /// unchanged manifests on every 500 ms poll tick while still seeing
+    /// WAL-only chunk turnovers immediately.
+    manifest_cache: Option<(journal::ManifestVersion, journal::SessionManifest)>,
 }
 
 impl Driver {
@@ -200,52 +201,53 @@ impl Driver {
         busy: &dyn Fn(bool),
         emit: &mut dyn FnMut(SpeakersEvent) -> Result<()>,
     ) -> Result<Step> {
-        let manifest_path = self.journal_dir.join(journal::MANIFEST_FILE);
-        let stamp = match std::fs::metadata(&manifest_path) {
-            Ok(meta) => meta.modified().ok().and_then(|mtime| {
-                mtime
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .filter(|d| d.subsec_nanos() != 0)
-                    .map(|_| (mtime, meta.len()))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.manifest_cache = None;
-                return Ok(Step {
-                    finished: true,
-                    ..Step::default()
-                });
-            }
-            Err(_) => None,
-        };
-        let manifest = if let (Some(cur_stamp), Some((cached_stamp, cached))) =
-            (stamp, self.manifest_cache.as_ref())
-            && *cached_stamp == cur_stamp
-        {
-            cached.clone()
-        } else {
-            let loaded = match journal::load_manifest(&self.journal_dir) {
-                Ok(m) => m,
-                // Published or discarded: nothing left to preview.
-                Err(Error::NotFound(_)) => {
-                    self.manifest_cache = None;
-                    return Ok(Step {
-                        finished: true,
-                        ..Step::default()
-                    });
-                }
-                Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-                    self.manifest_cache = None;
-                    return Ok(Step {
-                        finished: true,
-                        ..Step::default()
-                    });
-                }
-                Err(e) => return Err(e),
+        let before = journal::manifest_stamp(&self.journal_dir);
+        if matches!(before, journal::ManifestStamp::Missing) {
+            self.manifest_cache = None;
+            return Ok(Step {
+                finished: true,
+                ..Step::default()
+            });
+        }
+        let manifest =
+            if let (journal::ManifestStamp::Version(cur_stamp), Some((cached_stamp, cached))) =
+                (&before, self.manifest_cache.as_ref())
+                && cached_stamp == cur_stamp
+            {
+                cached.clone()
+            } else {
+                let loaded = match journal::load_manifest(&self.journal_dir) {
+                    Ok(m) => m,
+                    // Published or discarded: nothing left to preview.
+                    Err(Error::NotFound(_)) => {
+                        self.manifest_cache = None;
+                        return Ok(Step {
+                            finished: true,
+                            ..Step::default()
+                        });
+                    }
+                    Err(Error::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        self.manifest_cache = None;
+                        return Ok(Step {
+                            finished: true,
+                            ..Step::default()
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
+                let after = journal::manifest_stamp(&self.journal_dir);
+                self.manifest_cache = match (before, after) {
+                    (journal::ManifestStamp::Version(b), journal::ManifestStamp::Version(a))
+                        if b == a =>
+                    {
+                        Some((a, loaded.clone()))
+                    }
+                    _ => None,
+                };
+                loaded
             };
-            self.manifest_cache = stamp.map(|s| (s, loaded.clone()));
-            loaded
-        };
         let stopped = manifest.state == SessionState::Stopped;
         let window = LiveIdentitySettings::samples(self.settings.window_s);
         let hop = LiveIdentitySettings::samples(self.settings.hop_s);

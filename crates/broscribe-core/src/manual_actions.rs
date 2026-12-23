@@ -219,6 +219,11 @@ pub fn load(lib: &Library) -> Result<Vec<ManualAction>> {
 }
 
 pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
+    let _ = save_marking(tx, items)?;
+    Ok(())
+}
+
+fn save_marking(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<bool> {
     let path = tx.root().join(paths::ACTIONS_JSON);
     let bytes = fsutil::json_bytes(
         &path,
@@ -227,28 +232,149 @@ pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
             items,
         },
     )?;
-    tx.index_changed(IndexItem::ManualActions)?;
+    let fresh_mark = tx.index_changed(IndexItem::ManualActions)?;
     let mut published = false;
     match fsutil::write_atomic_tracked_with_mode(&path, &bytes, Some(0o600), &mut published) {
         Err(_) if published => Err(ops::action_sync_uncertain()),
-        result => result,
+        Err(e) => Err(e),
+        Ok(()) => Ok(fresh_mark),
     }
 }
 
-pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
-    load(lib)?.iter().map(|item| item.resolved(lib)).collect()
+fn resolve_items(lib: &Library, items: &[ManualAction]) -> Result<Vec<ManualAction>> {
+    let mut owner_cache: std::collections::HashMap<PersonId, Option<PersonId>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut resolved = item.clone();
+        if let Some(id) = &item.owner_person_id {
+            if let Some(cached) = owner_cache.get(id) {
+                resolved.owner_person_id = cached.clone();
+            } else {
+                let target = ops::resolve_merged_person_id(lib, id)?;
+                owner_cache.insert(id.clone(), target.clone());
+                resolved.owner_person_id = target;
+            }
+        }
+        out.push(resolved);
+    }
+    Ok(out)
 }
 
-fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Result<()> {
-    // Resolve every owner before replacing the file. A bad redirect must
-    // never turn an apparently failed create into a duplicate on retry.
-    let rows = items
+pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
+    let items = load(lib)?;
+    resolve_items(lib, &items)
+}
+
+enum PublishDelta<'a> {
+    Create {
+        before_count: usize,
+    },
+    Update {
+        before_count: usize,
+        index: usize,
+        before_revision: &'a str,
+        text_changed: bool,
+    },
+    Delete {
+        before_count: usize,
+        before_revision: &'a str,
+        id: &'a str,
+    },
+}
+
+pub(crate) fn collection_digest(items: &[ManualAction]) -> String {
+    let entries: Vec<(&str, String)> = items
         .iter()
-        .map(|item| item.resolved(tx.library()))
-        .collect::<Result<Vec<_>>>()?;
-    save(tx, items)?;
+        .map(|a| (a.id.as_str(), a.revision()))
+        .collect();
+    collection_digest_entries(entries)
+}
+
+fn collection_digest_entries(mut entries: Vec<(&str, String)>) -> String {
+    use sha2::{Digest as _, Sha256};
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut h = Sha256::new();
+    for (id, rev) in entries {
+        h.update((id.len() as u64).to_le_bytes());
+        h.update(id.as_bytes());
+        h.update((rev.len() as u64).to_le_bytes());
+        h.update(rev.as_bytes());
+    }
+    schema::hex(&h.finalize())
+}
+
+fn publish_delta(
+    tx: &WriteTx<'_>,
+    index: &mut Index,
+    items: &[ManualAction],
+    kind: PublishDelta<'_>,
+) -> Result<()> {
+    // Resolve every owner before replacing the file (memoized per distinct
+    // owner ID). A bad redirect must never turn an apparently failed create
+    // into a duplicate on retry.
+    let rows = resolve_items(tx.library(), items)?;
+    let after_entries: Vec<(&str, String)> =
+        rows.iter().map(|a| (a.id.as_str(), a.revision())).collect();
+    let before_digest = match kind {
+        PublishDelta::Create { .. } => {
+            collection_digest_entries(after_entries[..after_entries.len() - 1].to_vec())
+        }
+        PublishDelta::Update {
+            index: pos,
+            before_revision,
+            ..
+        } => {
+            let mut entries = after_entries.clone();
+            entries[pos].1 = before_revision.to_owned();
+            collection_digest_entries(entries)
+        }
+        PublishDelta::Delete {
+            before_revision,
+            id,
+            ..
+        } => {
+            let mut entries = after_entries.clone();
+            entries.push((id, before_revision.to_owned()));
+            collection_digest_entries(entries)
+        }
+    };
+    let after_digest = collection_digest_entries(after_entries);
+    let fresh_mark = save_marking(tx, items)?;
+    let delta = match kind {
+        PublishDelta::Create { before_count } => crate::index::ManualActionDelta::Create {
+            expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
+            after: rows.last().expect("inserted action"),
+        },
+        PublishDelta::Update {
+            before_count,
+            index: pos,
+            before_revision,
+            text_changed,
+        } => crate::index::ManualActionDelta::Update {
+            expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
+            before_revision,
+            text_changed,
+            after: &rows[pos],
+        },
+        PublishDelta::Delete {
+            before_count,
+            before_revision,
+            id,
+        } => crate::index::ManualActionDelta::Delete {
+            expected_before_count: before_count,
+            before_digest: &before_digest,
+            after_digest: &after_digest,
+            before_revision,
+            id,
+        },
+    };
     index
-        .replace_manual_actions(&rows)
+        .apply_manual_action_delta(fresh_mark, delta, &rows)
         .map_err(ops::action_saved_index_pending)?;
     tx.index_synced(&IndexItem::ManualActions);
     Ok(())
@@ -289,8 +415,9 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
         updated_at: now,
         status_updated_at: None,
     };
+    let before_count = items.len();
     items.push(action.clone());
-    publish(tx, index, &items)?;
+    publish_delta(tx, index, &items, PublishDelta::Create { before_count })?;
     Ok(action)
 }
 
@@ -317,9 +444,11 @@ pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Re
     }
     let lib = tx.library();
     let mut items = load(lib)?;
+    let before_count = items.len();
     let i = position(&items, id)?;
+    let before_resolved = items[i].check(lib, spec.expected.as_deref())?;
+    let before_rev = before_resolved.revision();
     let item = &mut items[i];
-    item.check(lib, spec.expected.as_deref())?;
     check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
     let before = item.clone();
     if let Some(value) = spec.text {
@@ -335,8 +464,19 @@ pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Re
         item.meeting_id = spec.meeting_id;
     }
     if *item != before {
+        let text_changed = item.text != before.text;
         item.touch();
-        publish(tx, index, &items)?;
+        publish_delta(
+            tx,
+            index,
+            &items,
+            PublishDelta::Update {
+                before_count,
+                index: i,
+                before_revision: &before_rev,
+                text_changed,
+            },
+        )?;
     }
     items[i].resolved(lib)
 }
@@ -373,14 +513,26 @@ fn change_status(
 ) -> Result<ManualAction> {
     let lib = tx.library();
     let mut items = load(lib)?;
+    let before_count = items.len();
     let i = position(&items, id)?;
+    let before_resolved = items[i].check(lib, expected)?;
+    let before_rev = before_resolved.revision();
     let item = &mut items[i];
-    item.check(lib, expected)?;
     if item.status != status {
         item.status = status;
         item.touch();
         item.status_updated_at = updated;
-        publish(tx, index, &items)?;
+        publish_delta(
+            tx,
+            index,
+            &items,
+            PublishDelta::Update {
+                before_count,
+                index: i,
+                before_revision: &before_rev,
+                text_changed: false,
+            },
+        )?;
     }
     items[i].resolved(lib)
 }
@@ -392,10 +544,21 @@ pub fn delete(
     expected: &str,
 ) -> Result<ManualAction> {
     let mut items = load(tx.library())?;
+    let before_count = items.len();
     let i = position(&items, id)?;
     let removed = items[i].check(tx.library(), Some(expected))?;
+    let before_rev = removed.revision();
     items.remove(i);
-    publish(tx, index, &items)?;
+    publish_delta(
+        tx,
+        index,
+        &items,
+        PublishDelta::Delete {
+            before_count,
+            before_revision: &before_rev,
+            id,
+        },
+    )?;
     Ok(removed)
 }
 
@@ -555,6 +718,177 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "action_changed"
+        );
+    }
+
+    #[test]
+    fn incremental_manual_action_delta_handles_status_edit_delete_and_stale_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let a1 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Prepare quarterly budget".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let a2 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Send security notes".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+        // Status toggle updates status incrementally while keeping FTS intact.
+        let done = ops::with_index(&lib, |tx, index| {
+            set_status(tx, index, &a1.id, ActionStatus::Done, None)
+        })
+        .unwrap();
+        assert_eq!(done.status, ActionStatus::Done);
+        let found = Index::open_for_actions(&lib)
+            .unwrap()
+            .list_actions(&ActionQuery {
+                text: Some("quarterly".into()),
+                status: Some(ActionStatus::Done),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].action_id, a1.id);
+
+        // Text edit updates both row and FTS.
+        let edited = ops::with_index(&lib, |tx, index| {
+            edit(
+                tx,
+                index,
+                &a2.id,
+                Edit {
+                    text: Some("Publish deployment checklist".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let ro = Index::open_for_actions(&lib).unwrap();
+        assert!(
+            ro.list_actions(&ActionQuery {
+                text: Some("security".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            ro.list_actions(&ActionQuery {
+                text: Some("deployment".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+            1
+        );
+        drop(ro);
+
+        // Simulate stale SQLite row (wrong revision) so delta falls back to full sync.
+        rusqlite::Connection::open(Index::path(lib.root()))
+            .unwrap()
+            .execute(
+                "UPDATE manual_actions SET revision = 'stale' WHERE action_id = ?1",
+                [&a2.id],
+            )
+            .unwrap();
+        ops::with_index(&lib, |tx, index| {
+            delete(tx, index, &a2.id, &edited.revision())
+        })
+        .unwrap();
+        let remaining = Index::open_for_actions(&lib)
+            .unwrap()
+            .list_actions(&ActionQuery::default())
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].action_id, a1.id);
+    }
+
+    #[test]
+    fn restored_actions_backup_with_same_count_repairs_drifted_sibling_row_and_fts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let a1 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Audit storage budget".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let a2 = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Original zebra reminder".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        // Save a backup of actions.json with both actions (count = 2).
+        let actions_path = tmp.path().join(paths::ACTIONS_JSON);
+        let backup = std::fs::read(&actions_path).unwrap();
+
+        // Update sibling B so SQLite reflects the newer text ("Updated giraffe").
+        ops::with_index(&lib, |tx, index| {
+            edit(
+                tx,
+                index,
+                &a2.id,
+                Edit {
+                    text: Some("Updated giraffe reminder".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+        // Restore the backup on disk (same item count = 2, A unchanged, B reverted).
+        std::fs::write(&actions_path, backup).unwrap();
+
+        // Now update unchanged action A: collection digest mismatch must trigger
+        // full sync so sibling B and its FTS row are repaired instead of staying stale.
+        ops::with_index(&lib, |tx, index| {
+            set_status(tx, index, &a1.id, ActionStatus::Done, None)
+        })
+        .unwrap();
+
+        let ro = Index::open_for_actions(&lib).unwrap();
+        let zebra = ro
+            .list_actions(&ActionQuery {
+                text: Some("zebra".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(zebra.len(), 1);
+        assert_eq!(zebra[0].action_id, a2.id);
+        assert_eq!(zebra[0].text, "Original zebra reminder");
+        assert!(
+            ro.list_actions(&ActionQuery {
+                text: Some("giraffe".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
         );
     }
 }

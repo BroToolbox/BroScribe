@@ -23,7 +23,7 @@ use crate::ui::select::{OptionItem, Picker};
 
 gpui::actions!(meeting_header, [RemoveMeetingTag]);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HeaderJob {
     Waiting(usize),
     Running,

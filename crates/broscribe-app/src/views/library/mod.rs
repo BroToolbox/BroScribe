@@ -697,10 +697,12 @@ struct Shown {
 struct FilterChoices {
     apps: Vec<String>,
     app_names: BTreeMap<String, String>,
-    people: Vec<OptionItem>,
+    people: std::sync::Arc<[OptionItem]>,
     // Index into this snapshot only. A saved name such as "Me" stays literal.
     unnamed_self: Option<usize>,
     tags: Vec<(String, u32)>,
+    tag_options_locale: Option<Locale>,
+    tag_options: std::sync::Arc<[OptionItem]>,
 }
 
 impl FilterChoices {
@@ -720,38 +722,55 @@ impl FilterChoices {
         let unnamed_self = people
             .iter()
             .position(|p| p.is_self && p.name.trim().is_empty());
-        let people = people
+        let people: std::sync::Arc<[OptionItem]> = people
             .into_iter()
             .map(|person| {
                 OptionItem::new(person.id.to_string(), person.name)
                     .detail(person.emails.first().cloned())
                     .search_terms(person.aliases.into_iter().chain(person.emails))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
             apps: index.meeting_apps()?,
             app_names,
             people,
             unnamed_self,
             tags: index.meeting_tags()?,
+            tag_options_locale: None,
+            tag_options: std::sync::Arc::from([]),
         })
     }
 
-    fn relabel_self(&mut self, locale: Locale) {
-        if let Some(index) = self.unnamed_self {
-            self.people[index].label = i18n::t_in(locale, Key::PeopleListMe).into();
-        }
-    }
-
-    fn tag_options(&self, locale: Locale) -> Vec<OptionItem> {
-        self.tags
-            .iter()
+    fn build_tag_options(tags: &[(String, u32)], locale: Locale) -> std::sync::Arc<[OptionItem]> {
+        tags.iter()
             .map(|(tag, count)| {
                 let meetings =
                     i18n::plural_in(locale, PluralKey::LibraryListMeetingCount, (*count).into());
                 OptionItem::new(tag.clone(), format!("{tag}, {meetings}"))
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn relabel_self(&mut self, locale: Locale) {
+        if let Some(index) = self.unnamed_self {
+            let mut people = self.people.to_vec();
+            people[index].label = i18n::t_in(locale, Key::PeopleListMe).into();
+            self.people = std::sync::Arc::from(people);
+        }
+        if self.tag_options_locale != Some(locale) {
+            self.tag_options = Self::build_tag_options(&self.tags, locale);
+            self.tag_options_locale = Some(locale);
+        }
+    }
+
+    fn tag_options(&self, locale: Locale) -> std::sync::Arc<[OptionItem]> {
+        if self.tag_options_locale == Some(locale) {
+            std::sync::Arc::clone(&self.tag_options)
+        } else {
+            Self::build_tag_options(&self.tags, locale)
+        }
     }
 
     fn app_name(&self, id: &str) -> String {
@@ -817,6 +836,9 @@ pub struct LibraryView {
     runs: Entity<ImportRuns>,
     import_details: bool,
     import_focus: FocusHandle,
+    import_list_state: gpui::ListState,
+    import_list_ids: Vec<u64>,
+    import_list_stamp: Option<(u64, Locale)>,
     missing_models: Option<(usize, u64)>,
     models_check_pending: bool,
     waiting_dirty: bool,
@@ -1086,6 +1108,10 @@ impl LibraryView {
             runs,
             import_details: true,
             import_focus: cx.focus_handle(),
+            import_list_state: kit::list_state(gpui::ListAlignment::Top, px(160.))
+                .with_uniform_item_height(px(36.)),
+            import_list_ids: Vec::new(),
+            import_list_stamp: None,
             missing_models: None,
             models_check_pending: false,
             waiting_dirty: false,
@@ -3169,23 +3195,27 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 view.import_details = true;
-                let (imports, named) = spoken_log::while_building(|| view.import_rows(cx));
-                let imports = imports.expect("the imports box");
+                let imports = view.import_rows(cx).expect("the imports box");
                 assert_eq!(gpui::Element::a11y_role(&imports), Some(Role::Group));
-                let (line, role, text) = named
-                    .iter()
-                    .find(|(line, _, _)| line == &format!("library-import-{id}"))
-                    .unwrap();
-                assert_eq!(
-                    (line.as_str(), *role),
-                    (format!("library-import-{id}").as_str(), Role::Alert)
-                );
-                assert_eq!(
-                    text,
-                    "Couldn't import standup.m4a. BroScribe's command-line tool couldn't start."
-                );
             })
             .unwrap();
+        let named = cx
+            .update_window(window.into(), |_, window, cx| {
+                spoken_log::while_building(|| window.draw(cx).clear(cx)).1
+            })
+            .unwrap();
+        let (line, role, text) = named
+            .iter()
+            .find(|(line, _, _)| line == &format!("library-import-{id}"))
+            .unwrap();
+        assert_eq!(
+            (line.as_str(), *role),
+            (format!("library-import-{id}").as_str(), Role::Alert)
+        );
+        assert_eq!(
+            text,
+            "Couldn't import standup.m4a. BroScribe's command-line tool couldn't start."
+        );
     }
 
     /// WRT-04, WRT-08: a failed import is its own Failed line (an Alert) in
@@ -3298,24 +3328,26 @@ mod tests {
             window
                 .update(cx, |view, _, cx| {
                     view.import_details = true;
-                    let (imports, named) = spoken_log::while_building(|| view.import_rows(cx));
-                    assert_eq!(
-                        gpui::Element::a11y_role(&imports.expect("the imports box")),
-                        Some(Role::Group)
-                    );
-                    let own = format!("library-import-{id}");
-                    let (_, role, text) = named
-                        .iter()
-                        .find(|(node, ..)| *node == own)
-                        .expect("the import's own line");
-                    assert_eq!((*role, text.as_str()), (kind, line));
-                    for (_, _, text) in &named {
-                        for raw in ["/Users", "synthetic-private", CODE, "invalid input"] {
-                            assert!(!text.contains(raw), "{raw} rendered: {text}");
-                        }
-                    }
+                    let imports = view.import_rows(cx).expect("the imports box");
+                    assert_eq!(gpui::Element::a11y_role(&imports), Some(Role::Group));
                 })
                 .unwrap();
+            let named = cx
+                .update_window(window.into(), |_, window, cx| {
+                    spoken_log::while_building(|| window.draw(cx).clear(cx)).1
+                })
+                .unwrap();
+            let own = format!("library-import-{id}");
+            let (_, role, text) = named
+                .iter()
+                .find(|(node, ..)| *node == own)
+                .expect("the import's own line");
+            assert_eq!((*role, text.as_str()), (kind, line));
+            for (_, _, text) in &named {
+                for raw in ["/Users", "synthetic-private", CODE, "invalid input"] {
+                    assert!(!text.contains(raw), "{raw} rendered: {text}");
+                }
+            }
         }
     }
 

@@ -293,6 +293,8 @@ pub struct PanelModel {
     /// Live speaker turns of the active session, in time order; once any
     /// exist they replace the track-only transcript lines.
     pub turns: Vec<LiveTurn>,
+    /// O(1) index from `turn_id` to its position in `turns`.
+    turn_index: std::collections::HashMap<String, usize>,
     /// The turn IDs of `turns` in the order the agent first published
     /// them: its eviction order.
     arrivals: VecDeque<String>,
@@ -426,6 +428,7 @@ impl PanelModel {
                     self.lines.clear();
                     self.people.clear();
                     self.turns.clear();
+                    self.turn_index.clear();
                     self.arrivals.clear();
                     self.identity = LiveIdentityState::default();
                     self.warnings.clear();
@@ -887,6 +890,7 @@ impl PanelModel {
             .partition_point(|t| (t.start_s, t.track) <= (turn.start_s, turn.track));
         self.turns.insert(at, turn);
         self.evict_turns();
+        self.rebuild_turn_index();
         self.rows_revision += 1;
         self.dock_revision += 1;
         self.revision += 1;
@@ -899,7 +903,10 @@ impl PanelModel {
         if self.active_session() != Some(turn.session_id.as_str()) {
             return false;
         }
-        let Some(held) = self.turns.iter_mut().find(|t| t.turn_id == turn.turn_id) else {
+        let Some(&idx) = self.turn_index.get(&turn.turn_id) else {
+            return false;
+        };
+        let Some(held) = self.turns.get_mut(idx) else {
             return false;
         };
         if held.revision > turn.revision || *held == turn {
@@ -910,6 +917,14 @@ impl PanelModel {
         self.dock_revision += 1;
         self.revision += 1;
         true
+    }
+
+    fn rebuild_turn_index(&mut self) {
+        self.turn_index.clear();
+        self.turn_index.reserve(self.turns.len());
+        for (i, t) in self.turns.iter().enumerate() {
+            self.turn_index.insert(t.turn_id.clone(), i);
+        }
     }
 
     /// Drops the oldest published turns beyond the agent's bound.
@@ -986,6 +1001,7 @@ impl PanelModel {
         self.turns = turns;
         self.arrivals = arrivals;
         self.evict_turns();
+        self.rebuild_turn_index();
         if !self.snapshot_identity_event || snapshot.identity.epoch > self.identity.epoch {
             self.identity = snapshot.identity;
         }
@@ -996,7 +1012,8 @@ impl PanelModel {
     }
 
     pub fn turn(&self, turn_id: &str) -> Option<&LiveTurn> {
-        self.turns.iter().find(|t| t.turn_id == turn_id)
+        let &idx = self.turn_index.get(turn_id)?;
+        self.turns.get(idx)
     }
 
     /// Applies the answer to `record.auto_stop` for `session`: a newer

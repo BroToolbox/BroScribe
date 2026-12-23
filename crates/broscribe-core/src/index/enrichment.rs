@@ -139,10 +139,30 @@ pub struct DecisionItem {
     pub enrichment_stale: bool,
 }
 
+/// Deletes the meeting's `enrichment_fts` rows via the indexed
+/// `meeting_fts_rowids` map rather than scanning the unindexed FTS table.
+pub(super) fn delete_fts_rows(conn: &Connection, id: &str) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM enrichment_fts WHERE rowid IN (
+             SELECT fts_rowid FROM meeting_fts_rowids
+             WHERE kind = 'enrichment' AND meeting_id = ?1
+         )",
+    )
+    .map_err(db)?
+    .execute([id])
+    .map_err(db)?;
+    conn.prepare_cached(
+        "DELETE FROM meeting_fts_rowids WHERE kind = 'enrichment' AND meeting_id = ?1",
+    )
+    .map_err(db)?
+    .execute([id])
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Deletes the meeting's enrichment rows and FTS entries.
 pub(super) fn delete_rows(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM enrichment_fts WHERE meeting_id = ?1", [id])
-        .map_err(db)?;
+    delete_fts_rows(conn, id)?;
     for table in TABLES {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
@@ -373,10 +393,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
 
 pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        conn.prepare_cached("DELETE FROM enrichment_fts WHERE meeting_id = ?1")
-            .map_err(db)?
-            .execute([id])
-            .map_err(db)?;
+        delete_fts_rows(conn, id)?;
     }
     let summary: Option<String> = conn
         .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")
@@ -434,8 +451,16 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
                 "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(db)?;
+        let mut map_stmt = conn
+            .prepare_cached(
+                "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
+                 VALUES ('enrichment', ?1, ?2)",
+            )
+            .map_err(db)?;
         for (kind, item, text) in rows {
             stmt.execute(params![id, kind, item, text]).map_err(db)?;
+            let rowid = conn.last_insert_rowid();
+            map_stmt.execute(params![id, rowid]).map_err(db)?;
         }
     }
     Ok(())

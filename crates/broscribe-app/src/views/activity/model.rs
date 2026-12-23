@@ -34,7 +34,7 @@ use super::ActivityController;
 
 /// Priority-ordered Activity sections matching D31 (`Needs you`, `In progress`,
 /// `Queued`, `Done today`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ActivityGroup {
     NeedsYou,
     InProgress,
@@ -632,7 +632,7 @@ impl SemanticText {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Row {
     pub(super) item: ActivityItem,
     pub(super) cleanup_target_name: Option<String>,
@@ -2722,10 +2722,43 @@ pub(super) fn rows(view: &ActivityController, cx: &App) -> Vec<Row> {
 }
 
 pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
-    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
-    let events = JobEvents::of(state, include_daemon);
-    let items = visible_items(state, &events, cx);
-    ActivitySummary::from_items(&items, &state.jobs().worker)
+    let feed = state.activity().read(cx);
+    let include_daemon = feed.daemon_activity().is_some();
+    let worker = &state.jobs().worker;
+    let worker_unavailable = matches!(worker, WorkerState::Unavailable { .. });
+    let worker_starting = *worker == WorkerState::Running
+        && !state
+            .jobs()
+            .active
+            .iter()
+            .any(|j| j.source == JobSource::LocalWorker);
+    let mut seen_active = HashSet::new();
+    let active_jobs: Vec<(String, JobSource)> = state
+        .jobs()
+        .active
+        .iter()
+        .filter(|job| {
+            (include_daemon || job.source != JobSource::Daemon)
+                && seen_active.insert(job.job_id.as_str())
+        })
+        .map(|job| (job.job_id.clone(), job.source))
+        .collect();
+    let shown_failure = state
+        .shown_job_failure(include_daemon)
+        .map(|f| (f.job_id.clone(), f.failure_attempt.clone(), f.source));
+    let key = crate::jobs::activity::SummaryCacheKey {
+        feed_revision: feed.revision(),
+        worker_unavailable,
+        worker_starting,
+        active_jobs,
+        shown_failure,
+        dismissed_failures_revision: state.dismissed_failures_revision(),
+    };
+    feed.cached_summary(&key, || {
+        let events = JobEvents::of(state, include_daemon);
+        let items = visible_items(state, &events, cx);
+        ActivitySummary::from_items(&items, worker)
+    })
 }
 
 #[cfg(test)]
