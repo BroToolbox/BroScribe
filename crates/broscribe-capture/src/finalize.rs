@@ -118,12 +118,20 @@ pub fn encode(timeline: &Timeline, out: &Path, encoder: &dyn AudioEncoder) -> Re
             },
         ],
     )?;
-    if written.len() != 2 {
+    let frames = timeline.frames;
+    if written.len() != 2
+        || mic.frames != frames
+        || system.frames != frames
+        || written.iter().any(|t| t.frames != frames)
+    {
         let _ = std::fs::remove_file(out);
         return Err(Error::Internal(format!(
-            "{} wrote {} tracks instead of 2",
+            "{} did not encode the whole recording: read {} mic and {} system frames, \
+             wrote {:?}, expected 2 tracks of {frames}",
             encoder.name(),
-            written.len()
+            mic.frames,
+            system.frames,
+            written.iter().map(|t| t.frames).collect::<Vec<_>>(),
         )));
     }
     Ok(EncodeReport {
@@ -165,9 +173,13 @@ impl PcmSink for MeasureSink {
     }
 }
 
-/// Allows AAC priming and trailing packet padding in decoded output.
-pub fn encoded_frame_tolerance(frames: u64) -> u64 {
-    (frames / 500).max(4096)
+/// Whether a decoded track is as long as the `encoded` one. The slack never
+/// grows with the recording: a decoder may drop up to 0.1 s (counted at 16 kHz
+/// or more: AVFoundation can drop just over one AAC packet, 1,037 frames seen)
+/// and may keep the codec's priming and last-packet padding.
+pub fn decoded_length_ok(decoded: u64, encoded: u64, sample_rate: u32) -> bool {
+    let dropped = u64::from(sample_rate.max(16_000) / 10);
+    encoded.saturating_sub(decoded) <= dropped && decoded.saturating_sub(encoded) <= 4096
 }
 
 fn verify_one_track(
@@ -199,8 +211,7 @@ fn verify_one_track(
             report.sample_rate
         ));
     }
-    let tolerance = encoded_frame_tolerance(expected.frames);
-    if sink.frames.abs_diff(expected.frames) > tolerance {
+    if !decoded_length_ok(sink.frames, expected.frames, rate) {
         return fail(format!(
             "decoded {} frames, encoded {}",
             sink.frames, expected.frames
@@ -352,6 +363,159 @@ mod tests {
         report.tracks.swap(0, 1);
         let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
         assert_eq!(verify(&decoders, &report).unwrap_err().code(), "decode");
+    }
+
+    /// Passes on at most `left` frames of a source.
+    struct Prefix<'a> {
+        source: &'a mut dyn PcmSource,
+        left: usize,
+    }
+
+    impl PcmSource for Prefix<'_> {
+        fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+            let n = out.len().min(self.left);
+            let n = self.source.read(&mut out[..n])?;
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    /// Stops after `read` frames of each track, and reports `lost` fewer
+    /// frames than it read.
+    struct ShortEncoder {
+        read: usize,
+        lost: u64,
+    }
+
+    impl AudioEncoder for ShortEncoder {
+        fn name(&self) -> &str {
+            "short"
+        }
+
+        fn extension(&self) -> &str {
+            "json"
+        }
+
+        fn encode(
+            &self,
+            out: &Path,
+            settings: &EncodeSettings,
+            tracks: &mut [EncoderTrack<'_>],
+        ) -> Result<Vec<EncodedTrack>> {
+            let mut sources: Vec<_> = tracks
+                .iter_mut()
+                .map(|t| Prefix {
+                    source: &mut *t.source,
+                    left: self.read,
+                })
+                .collect();
+            let mut tracks: Vec<_> = sources
+                .iter_mut()
+                .map(|source| EncoderTrack { title: "t", source })
+                .collect();
+            let mut written = FakeEncoder::default().encode(out, settings, &mut tracks)?;
+            for track in &mut written {
+                track.frames -= self.lost;
+            }
+            Ok(written)
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_stops_early_is_refused_and_the_journal_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = stopped_journal(root.path());
+        let out = root.path().join("audio.json");
+        let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let options = TimelineOptions::default();
+        // Consistent about the prefix it read, then reading all but writing less.
+        for (read, lost) in [(2000, 0), (2500, 1)] {
+            let encoder = ShortEncoder { read, lost };
+            finalize(&dir, &out, &encoder, &decoders, &options).unwrap_err();
+            assert!(!out.exists(), "the short file is removed");
+        }
+        // The same journal still finalizes whole.
+        let report = finalize(&dir, &out, &FakeEncoder::default(), &decoders, &options).unwrap();
+        assert_eq!(report.verified[0].frames, 2500);
+    }
+
+    /// Decodes two tracks of `frames` steady samples, without storing them.
+    struct Counted {
+        rate: u32,
+        frames: u64,
+    }
+
+    impl broscribe_platform::MediaDecoder for Counted {
+        fn name(&self) -> &str {
+            "counted"
+        }
+
+        fn probe(&self, _: &Path) -> Result<broscribe_platform::MediaInfo> {
+            Ok(broscribe_platform::MediaInfo {
+                sample_rate: self.rate,
+                audio_tracks: 2,
+                ..Default::default()
+            })
+        }
+
+        fn decode(
+            &self,
+            path: &Path,
+            sink: &mut dyn PcmSink,
+        ) -> Result<broscribe_platform::MediaInfo> {
+            self.decode_track(path, 0, sink)
+        }
+
+        fn decode_track(
+            &self,
+            path: &Path,
+            _: usize,
+            sink: &mut dyn PcmSink,
+        ) -> Result<broscribe_platform::MediaInfo> {
+            sink.format(self.rate)?;
+            let chunk = [0.25f32; 4096];
+            let mut left = self.frames;
+            while left > 0 {
+                let n = left.min(chunk.len() as u64);
+                sink.samples(&chunk[..n as usize])?;
+                left -= n;
+            }
+            self.probe(path)
+        }
+    }
+
+    #[test]
+    fn a_long_recording_allows_codec_padding_but_not_lost_seconds() {
+        // Two hours; the low rate only keeps the test fast.
+        let rate = 2_000;
+        let frames = 2 * 3600 * u64::from(rate);
+        let report = EncodeReport {
+            path: PathBuf::from("synthetic.m4a"),
+            sample_rate: rate,
+            frames,
+            tracks: Track::ALL
+                .map(|track| TrackLevel {
+                    track,
+                    frames,
+                    rms: 0.25,
+                })
+                .into(),
+        };
+        let check = |frames| {
+            verify(
+                &DecoderChain::new(vec![Box::new(Counted { rate, frames })]),
+                &report,
+            )
+        };
+        // Trimmed exactly, trimmed by a packet too many, and with AAC priming
+        // plus last-packet padding kept.
+        check(frames).unwrap();
+        check(frames - 1037).unwrap();
+        check(frames + 2112 + 1023).unwrap();
+        // Five seconds missing, or five seconds of something else.
+        let seconds = 5 * u64::from(rate);
+        assert_eq!(check(frames - seconds).unwrap_err().code(), "decode");
+        assert_eq!(check(frames + seconds).unwrap_err().code(), "decode");
     }
 
     #[test]

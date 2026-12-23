@@ -891,21 +891,28 @@ fn verify_encoded_tracks(
     }
     for (i, &expected) in expected_energies.iter().enumerate() {
         let mut decoded = Level::default();
-        decoders.decode_track(out, i, &mut decoded)?;
-        if decoded.rate != TARGET_RATE
-            || frames.saturating_sub(decoded.frames) > TARGET_RATE as usize / 10
-            || decoded.frames.saturating_sub(frames) as u64
-                > broscribe_capture::finalize::encoded_frame_tolerance(frames as u64)
+        let info = decoders.decode_track(out, i, &mut decoded)?;
+        if info.audio_tracks as usize != encoded.len()
+            || decoded.rate != TARGET_RATE
+            || !broscribe_capture::finalize::decoded_length_ok(
+                decoded.frames as u64,
+                frames as u64,
+                TARGET_RATE,
+            )
         {
             return Err(Error::Decode(format!(
-                "encoded track {i} failed rate/length verification"
+                "encoded track {i} failed track count/rate/length verification"
             )));
         }
         let actual = decoded.energy / decoded.frames.max(1) as f64;
-        if (expected > 1e-9
-            && (actual <= 1e-12 || (10.0 * (actual / expected).log10()).abs() > 3.0))
-            || (expected <= 1e-12 && actual > 1e-6)
-        {
+        // Too quiet for a ratio: only "still quiet" is checked. A NaN or
+        // infinite energy passes neither branch.
+        let level_ok = if expected > 1e-9 {
+            (10.0 * (actual / expected).log10()).abs() <= 3.0
+        } else {
+            actual <= 1e-6
+        };
+        if !expected.is_finite() || !level_ok {
             return Err(Error::Decode(format!(
                 "encoded track {i} failed level verification"
             )));
@@ -1705,6 +1712,47 @@ mod routing_tests {
                 "invalid later track {bad_index} must fail preflight before decoding earlier tracks"
             );
         }
+    }
+
+    #[test]
+    fn encoded_track_verification_rejects_extra_tracks_and_invalid_levels() {
+        use broscribe_platform::{
+            EncodedTrack, MediaDecoder, encoder::FakeEncodedDecoder, fakes::FakeDecoder,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("audio.json");
+        let frames = 16_000;
+        // Verifies what `decoder` reads as one track of `expected` energy.
+        let verify = |decoder: Box<dyn MediaDecoder>, expected: f64| {
+            let encoded = [EncodedTrack {
+                title: "t0".into(),
+                frames: frames as u64,
+            }];
+            let chain = DecoderChain::new(vec![decoder]);
+            verify_encoded_tracks(&chain, &out, &encoded, frames, &[expected])
+        };
+        let track = |samples| Box::new(FakeDecoder::new("t", TARGET_RATE, samples));
+
+        verify(track(vec![0.1; frames]), 0.01).unwrap();
+        verify(track(vec![0.0; frames]), 0.0).unwrap();
+        verify(track(vec![1e-5; frames]), 1e-10).unwrap();
+
+        // A loud substitute for a very quiet track.
+        verify(track(vec![0.5; frames]), 1e-10).unwrap_err();
+        // One invalid sample, decoded or in the source.
+        let mut invalid = vec![0.1; frames];
+        invalid[7] = f32::NAN;
+        verify(track(invalid), 0.01).unwrap_err();
+        verify(track(vec![0.0; frames]), f64::NAN).unwrap_err();
+        // A second track nobody asked for.
+        let samples = vec![0.1f32; frames];
+        let doc = serde_json::json!({
+            "sample_rate": TARGET_RATE,
+            "tracks": [{ "samples": samples }, { "samples": samples }],
+        });
+        std::fs::write(&out, doc.to_string()).unwrap();
+        verify(Box::new(FakeEncodedDecoder), 0.01).unwrap_err();
     }
 
     #[test]
