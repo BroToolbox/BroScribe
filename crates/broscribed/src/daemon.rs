@@ -2669,11 +2669,11 @@ pub(crate) fn evaluate_auto_stop(s: &Shared) -> Option<crate::autostop::StopDeci
 /// A failed detector poll: the running recording's evidence, timers and
 /// grace are cleared, and no call is linkable until a poll succeeds.
 pub(crate) fn auto_stop_poll_failed(s: &Shared) {
-    lock(&s.auto_stop_candidates).clear();
+    let had_candidates = !std::mem::take(&mut *lock(&s.auto_stop_candidates)).is_empty();
     let changed = lock(&s.session).as_mut().is_some_and(|active| {
         let before = active.auto_stop.status(&[]);
         active.auto_stop.poll_failed();
-        before != active.auto_stop.status(&[])
+        had_candidates || before != active.auto_stop.status(&[])
     });
     if changed {
         s.publish_state();
@@ -11020,6 +11020,44 @@ pub(crate) mod tests {
         calls.on_mic(&[]);
         calls.on_screen(&[]);
         assert!(calls.ticks_until_stopped(&d, 100).await.is_none());
+        d.finish().await;
+    }
+
+    /// Connected panels build their link buttons from the published state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_stop_publishes_every_change_of_the_linkable_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        start(&d).await;
+        calls.tick(&d).await;
+        // The linkable apps of each state published since the last call.
+        let published = || {
+            let mut out = Vec::new();
+            while let Some(event) = sub.try_next() {
+                if let Event::State(state) = event {
+                    let status = state.recording.unwrap().auto_stop.unwrap();
+                    out.push(status.candidates.into_iter().map(|c| c.app_id).collect());
+                }
+            }
+            out
+        };
+        let _: Vec<Vec<String>> = published();
+        calls.on_mic(&["zoom"]);
+        calls.on_screen(&["zoom"]);
+        calls.tick(&d).await;
+        assert_eq!(published(), [["zoom"]]);
+        calls.tick(&d).await;
+        assert!(published().is_empty(), "nothing changed");
+        calls.on_mic(&[]);
+        calls.tick(&d).await;
+        assert_eq!(published(), [Vec::<String>::new()]);
+        calls.on_mic(&["zoom"]);
+        calls.tick(&d).await;
+        assert_eq!(published(), [["zoom"]]);
+        auto_stop_poll_failed(&d.shared);
+        assert_eq!(published(), [Vec::<String>::new()]);
         d.finish().await;
     }
 

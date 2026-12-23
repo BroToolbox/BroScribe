@@ -16,7 +16,8 @@
 //!   microphone. Active, unknown, stale or expired observations cancel it.
 //! - **Microphone-release fallback** (`MicReleased…`): the detector's rule —
 //!   mic released for the debounce and the rule no longer matching, or
-//!   released for the whole end confirmation. Re-acquiring the mic cancels it.
+//!   released for the whole end confirmation. Re-acquiring the mic, or a
+//!   detector that can no longer tell (rule removed), cancels it.
 //! - **Veto**: a fresh active-call observation clears the release timer and
 //!   any pending decision; fallback counting starts afresh once it expires.
 //!
@@ -260,6 +261,8 @@ impl AutoStop {
     /// A reader observation of `generation`, received at `received` (the
     /// detector's clock). The caller already refused another generation.
     pub fn accept(&mut self, observation: CallObservation, received: ClockReading) -> Accepted {
+        // Before this receipt can renew one that already ran out.
+        self.expire_reader(received.mono);
         let increasing = self
             .last_sequence
             .is_none_or(|last| observation.sequence > last);
@@ -326,15 +329,12 @@ impl AutoStop {
             return None;
         }
         let now = at.mono;
-        if let Some((state, received)) = self.reader
-            && now.saturating_duration_since(received) > EVIDENCE_TTL
-        {
-            self.reader = None;
-            if state == ReaderState::Ended {
-                self.clear_explicit_end();
-            }
-        }
+        self.expire_reader(now);
         let mic_held = sighting.is_some_and(|s| s.mic_held);
+        let released = sighting.filter(|s| !s.mic_held);
+        if released.is_none() {
+            self.clear_mic_release();
+        }
         match self.reader.map(|(state, _)| state) {
             Some(ReaderState::Active) => self.veto(),
             Some(ReaderState::Ended) => {
@@ -345,7 +345,11 @@ impl AutoStop {
                     self.open_grace(AutoStopReason::CallEnded, now);
                 }
             }
-            None => self.fallback(now, sighting, timing),
+            None => {
+                if let Some(sighting) = released {
+                    self.fallback(now, sighting, timing);
+                }
+            }
         }
         let pending = self.pending.as_mut()?;
         let elapsed = now.saturating_duration_since(pending.since);
@@ -368,22 +372,8 @@ impl AutoStop {
                 .is_some_and(|p| p.due && p.reason == decision.reason)
     }
 
-    fn fallback(&mut self, now: Instant, sighting: Option<&Sighting>, timing: Timing) {
-        let Some(sighting) = sighting else {
-            // Nothing observed of the app: no evidence either way.
-            return;
-        };
-        if sighting.mic_held {
-            self.release_since = None;
-            if self
-                .pending
-                .is_some_and(|p| p.reason != AutoStopReason::CallEnded)
-            {
-                self.pending = None;
-                self.evidence += 1;
-            }
-            return;
-        }
+    /// The app was seen without the microphone and no reader evidence is valid.
+    fn fallback(&mut self, now: Instant, sighting: &Sighting, timing: Timing) {
         let since = *self.release_since.get_or_insert(now);
         let released = now.saturating_duration_since(since);
         if self.pending.is_some() || released < timing.mic_release_debounce {
@@ -414,6 +404,31 @@ impl AutoStop {
         self.pending = None;
         self.release_since = None;
         self.ended_since = None;
+    }
+
+    /// The microphone is held, or nothing was observed of the app: no release
+    /// counted so far stands. Reader evidence is left alone.
+    fn clear_mic_release(&mut self) {
+        self.release_since = None;
+        if self
+            .pending
+            .is_some_and(|p| p.reason != AutoStopReason::CallEnded)
+        {
+            self.pending = None;
+            self.evidence += 1;
+        }
+    }
+
+    /// Drops reader evidence older than [`EVIDENCE_TTL`] at `now`.
+    fn expire_reader(&mut self, now: Instant) {
+        if let Some((state, received)) = self.reader
+            && now.saturating_duration_since(received) > EVIDENCE_TTL
+        {
+            self.reader = None;
+            if state == ReaderState::Ended {
+                self.clear_explicit_end();
+            }
+        }
     }
 
     /// An unusable observation clears explicit-end evidence, never a newer
@@ -679,6 +694,61 @@ mod tests {
             assert!(run.pending().is_none(), "{spoil}");
             assert!(run.ticks(40, true, true).is_none(), "{spoil}");
         }
+    }
+
+    /// The gap ends between two polls, so only the next receipt can show it.
+    #[test]
+    fn an_expired_end_is_not_renewed_by_the_next_one() {
+        for (gap_ms, kept) in [(5_000, true), (5_500, false)] {
+            let mut run = Run::new();
+            run.observe(CallState::Active);
+            for _ in 0..22 {
+                run.observe(CallState::Ended);
+                run.tick(true, true);
+            }
+            run.observe(CallState::Ended);
+            run.ticks(4, true, true);
+            assert!(run.pending().is_some(), "{gap_ms}");
+            let rest = Duration::from_millis(gap_ms) - S * 4;
+            run.mono += rest;
+            run.wall += rest;
+            assert_eq!(run.observe(CallState::Ended), Accepted::Evidence);
+            assert_eq!(run.pending().is_some(), kept, "{gap_ms}");
+        }
+    }
+
+    #[test]
+    fn a_removed_rule_cancels_the_microphone_countdown_but_not_the_reader() {
+        // The detector no longer knows the app.
+        let unknown = |run: &mut Run| {
+            run.mono += S;
+            run.wall += S;
+            run.auto.poll(run.at(), None, Timing::default(), false)
+        };
+        // In the debounce, in the grace, and in a grace during which the
+        // reader's own end evidence arrived.
+        for (released, ended) in [(15, false), (25, false), (25, true)] {
+            let mut run = Run::new();
+            run.observe(CallState::Active);
+            run.ticks(6, true, true);
+            assert!(run.ticks(released, false, false).is_none());
+            if ended {
+                run.observe(CallState::Ended);
+            }
+            assert!(unknown(&mut run).is_none());
+            assert!(run.pending().is_none(), "{released} {ended}");
+            assert_eq!(run.auto.status(&[]).reader_available, ended);
+            // The rule is back: debounce and grace count from here.
+            assert!(run.ticks(30, false, false).is_none(), "{released} {ended}");
+        }
+        // The reader's own countdown runs on without the detector.
+        let mut run = Run::new();
+        run.observe(CallState::Active);
+        let decided = (0..40).find_map(|_| {
+            run.observe(CallState::Ended);
+            unknown(&mut run)
+        });
+        assert_eq!(decided.unwrap().0, AutoStopReason::CallEnded);
     }
 
     #[test]
