@@ -2394,7 +2394,18 @@ impl AppState {
     pub(crate) fn discard_notes_draft(&mut self, id: &MeetingId) {
         if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
             place.notes_draft = None;
-            place.line_drafts.clear();
+        }
+    }
+
+    /// Follows a discard in the meeting's view. A view whose first load
+    /// failed stores no place when it goes away.
+    pub(crate) fn set_line_drafts(
+        &mut self,
+        id: &MeetingId,
+        drafts: Vec<crate::views::meeting::LineDraft>,
+    ) {
+        if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
+            place.line_drafts = drafts;
         }
     }
 

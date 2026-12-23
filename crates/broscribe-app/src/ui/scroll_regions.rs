@@ -86,6 +86,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/meeting/mod.rs", "new", "meeting-recording-retention-panel", Tab("recording_keep_menu_and_popover_round_trip_with_undo_and_retention")),
     ("views/meeting/mod.rs", "new", "more-recording-retention-panel", Tab("recording_keep_menu_and_popover_round_trip_with_undo_and_retention")),
     ("views/meeting/saved_transcript.rs", "line_naming_panel", "line-naming-content", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
+    ("views/meeting/saved_transcript.rs", "line_draft_rows", "line-drafts", Tab("many_kept_lines_leave_the_transcript_its_room")),
     ("views/meeting/saved_transcript.rs", "transcript", "transcript-rows", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/speakers.rs", "toggle_speaker_details", "speaker-details-popover", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/templates.rs", "render", "templates-content", Tab("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport")),

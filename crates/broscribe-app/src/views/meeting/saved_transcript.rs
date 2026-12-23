@@ -65,12 +65,10 @@ pub(crate) struct LineDraft {
 }
 
 impl LineDraft {
-    /// Whether a line made of its segments already says this.
+    /// Whether the line made of exactly its segments already says this.
     pub(super) fn saved_in(&self, data: &MeetingData) -> bool {
         data.lines.iter().any(|line| {
-            line.segment_ids
-                .iter()
-                .any(|id| self.segment_ids.contains(id))
+            line.segment_ids == self.segment_ids
                 && line
                     .text
                     .split_whitespace()
@@ -720,11 +718,15 @@ impl MeetingView {
     }
 
     /// Kept line text, with a way back to its line while that is unchanged.
-    pub(super) fn line_draft_rows(&self, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+    pub(super) fn line_draft_rows(&self, cx: &Context<Self>) -> Option<kit::ScrollArea> {
+        if self.line_drafts.is_empty() {
+            return None;
+        }
         let data = self.data.as_ref();
         let can_edit = !self.translation.active()
             && data.is_some_and(|data| data.meeting.processing.status == ProcessingStatus::Done);
-        self.line_drafts
+        let rows = self
+            .line_drafts
             .iter()
             .enumerate()
             .map(|(n, draft)| {
@@ -738,6 +740,7 @@ impl MeetingView {
                 let time = format_clock(draft.start);
                 let message = i18n::fmt(message, &[("time", &time)], cx);
                 let copied = draft.text.clone();
+                let edited = draft.clone();
                 let discarded = draft.clone();
                 div()
                     .id(("line-draft-row", n))
@@ -755,8 +758,7 @@ impl MeetingView {
                         message,
                         cx,
                     ))
-                    .when_some(line, |row, ix| {
-                        let segment = draft.segment_ids[0];
+                    .when(line.is_some(), |row| {
                         row.child(
                             button(
                                 ("line-draft-edit", n),
@@ -764,6 +766,16 @@ impl MeetingView {
                                 can_edit,
                                 cx,
                                 move |this, window, cx| {
+                                    let Some(ix) = this.data.as_ref().and_then(|data| {
+                                        unchanged_line(
+                                            data,
+                                            &edited.segment_ids,
+                                            &edited.fingerprints,
+                                        )
+                                    }) else {
+                                        return;
+                                    };
+                                    let segment = edited.segment_ids[0];
                                     this.reveal_transcript_segment(segment, false, window, cx);
                                     this.open_transcript_text_edit(ix, window, cx);
                                 },
@@ -795,6 +807,10 @@ impl MeetingView {
                             cx,
                             move |this, window, cx| {
                                 this.line_drafts.retain(|draft| *draft != discarded);
+                                let left = this.line_drafts.clone();
+                                this.state.update(cx, |state, _| {
+                                    state.set_line_drafts(&this.meeting_id, left)
+                                });
                                 this.detail_focus().clone().focus(window, cx);
                                 cx.notify();
                             },
@@ -803,7 +819,15 @@ impl MeetingView {
                         .small(),
                     )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // Many kept lines must leave the transcript its room.
+        Some(
+            kit::scroll_y("line-drafts")
+                .max_h(rems(6.))
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
     }
 
     pub(super) fn cancel_transcript_text_edit(
@@ -852,6 +876,7 @@ impl MeetingView {
         let model = self.model_and_thresholds(cx).0;
         let target = EditTarget::Line(segment_ids.clone());
         let history_target = target.clone();
+        let saved = (segment_ids.clone(), draft.clone());
         self.run_write_then(
             target,
             Key::MeetingLineWaitEdit,
@@ -902,6 +927,10 @@ impl MeetingView {
                     {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
+                    // The editor may have closed while this was being saved.
+                    view.line_drafts.retain(|kept| {
+                        (&kept.segment_ids, kept.text.trim()) != (&saved.0, saved.1.as_str())
+                    });
                     view.remember_identity(
                         history_target,
                         MeetingEditKind::EditTranscript,

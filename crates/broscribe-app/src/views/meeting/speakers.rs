@@ -1646,8 +1646,8 @@ impl MeetingView {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        click_meeting_control, meeting_control_bounds, open_edited, speakers_tab, spoken_nodes,
-        with_recording,
+        click_meeting_control, meeting_control_bounds, menu_item, open_edited, speakers_tab,
+        spoken_nodes, with_recording,
     };
     use super::*;
     use crate::ui::{a11y_tree::draw_and_read, spoken_log::node};
@@ -2450,17 +2450,6 @@ mod tests {
             menu_items.iter().any(|item| item == "Not this person"),
             "confirmed speaker menu must contain 'Not this person', got {menu_items:?}"
         );
-    }
-
-    fn menu_item(visual: &mut VisualTestContext, label: &str) -> gpui::Bounds<Pixels> {
-        visual.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(Role::MenuItem) && node.label() == Some(label))
-                .unwrap_or_else(|| panic!("no command {label:?}"))
-                .bounds()
-        })
     }
 
     #[gpui::test]

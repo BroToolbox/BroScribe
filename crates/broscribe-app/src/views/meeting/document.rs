@@ -146,7 +146,10 @@ pub(crate) fn confirm_pending_notes(id: MeetingId, window: &mut Window, cx: &mut
                 view.discard_line_text(window, cx);
                 cx.notify();
             });
-            let _ = state.update(cx, |state, _| state.discard_notes_draft(&id));
+            let _ = state.update(cx, |state, _| {
+                state.discard_notes_draft(&id);
+                state.set_line_drafts(&id, Vec::new());
+            });
             cx.defer(|cx| cx.dispatch_action(&crate::menu::QuitApp));
             true
         },
@@ -266,7 +269,7 @@ impl MeetingView {
             options.iter().map(|(tab, key)| {
                 let name = i18n::t(*key, cx);
                 if (*tab == MeetingTab::Notes && self.notes.dirty(cx))
-                    || (*tab == MeetingTab::Transcript && !self.line_drafts.is_empty())
+                    || (*tab == MeetingTab::Transcript && self.line_text_unsaved(cx))
                 {
                     (
                         format!("{name} •").into(),
@@ -673,5 +676,39 @@ mod tests {
         visual.run_until_parked();
         kit::dialog_gate::click(visual, "notes-quit-discard", gpui::Role::Button);
         assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+    }
+
+    #[gpui::test]
+    fn line_text_discarded_on_a_failed_load_stays_discarded(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        let id = meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Synthetic correction", window, cx)
+            });
+            view.meeting_id.clone()
+        });
+        drop(meeting);
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let path = lib.meeting_dir(&id).unwrap().join("meeting.json");
+        let go = |visual: &mut gpui::VisualTestContext, route: Route| {
+            app.update(visual, |state, cx| state.navigate(route, cx));
+            visual.run_until_parked();
+        };
+        go(visual, Route::Today);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        go(visual, Route::meeting(id.clone()));
+        kit::dialog_gate::click(visual, "line-draft-discard-0", gpui::Role::Button);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+        go(visual, Route::Today);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+
+        std::fs::write(&path, saved).unwrap();
+        go(visual, Route::meeting(id));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(!tree.all("transcript").is_empty());
+        assert!(tree.all("line-draft-row-0").is_empty());
     }
 }
