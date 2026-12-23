@@ -782,11 +782,7 @@ pub fn merge_people(
         // before publishing so saving M meetings does 1 journal write instead
         // of M quadratic rewrites, then commit all index updates in one SQLite
         // transaction.
-        let index_items: Vec<_> = meetings
-            .iter()
-            .map(|m| crate::index::IndexItem::Meeting(m.id.clone()))
-            .collect();
-        tx.index_changed_batch(&index_items)?;
+        tx.mark_meetings(meetings.iter().map(|m| &m.id).chain(&refresh))?;
         let mut saved_meetings = Vec::with_capacity(meetings.len());
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);

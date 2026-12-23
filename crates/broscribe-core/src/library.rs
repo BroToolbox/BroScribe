@@ -2120,6 +2120,20 @@ impl WriteTx<'_> {
         self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, kept, &mut false)
     }
 
+    /// Lists `meetings` for repair in one write. Call it before the first
+    /// change that leaves their files out of date.
+    pub fn mark_meetings<'a>(
+        &self,
+        meetings: impl IntoIterator<Item = &'a MeetingId>,
+    ) -> Result<()> {
+        let items: Vec<_> = meetings
+            .into_iter()
+            .cloned()
+            .map(IndexItem::Meeting)
+            .collect();
+        self.index_changed_batch(&items).map(drop)
+    }
+
     /// Writes `meeting.md` and the template files again from the saved
     /// record, which stays as it is. The meeting must be listed for repair
     /// ([`Self::mark_meetings`]) until its index update.

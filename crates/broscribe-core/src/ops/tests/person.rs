@@ -1095,6 +1095,133 @@ fn three_meetings() -> (TempDir, Library) {
     )
 }
 
+#[test]
+fn a_rename_stopped_between_two_steps_is_finished_by_the_next_repair() {
+    rename_stopped_then("repair");
+}
+
+#[test]
+fn a_rename_stopped_between_two_steps_is_finished_by_a_rebuild() {
+    rename_stopped_then("rebuild");
+}
+
+#[test]
+fn a_rename_stopped_between_two_steps_is_finished_by_a_repair_of_one_meeting() {
+    rename_stopped_then("one meeting");
+}
+
+fn rename_stopped_then(finish: &str) {
+    // A rename leaves `meeting.json` alone, so that stop is right before the
+    // first `meeting.md`.
+    for step in ["person.md", "meeting.json", "meeting.md"] {
+        for undoing in [false, true] {
+            let case = format!("{step}, {finish}, undo {undoing}");
+            let (_tmp, lib) = three_meetings();
+            let spec = PersonEditSpec {
+                name: Some("Ana Silva".into()),
+                ..PersonEditSpec::default()
+            };
+            let (old, new) = if undoing {
+                ("Ana Silva", "Ana Example")
+            } else {
+                ("Ana Example", "Ana Silva")
+            };
+            let undo_id = undoing.then(|| edit(&lib, &spec).unwrap().undo_id.unwrap());
+
+            stop_after(step);
+            match &undo_id {
+                Some(id) => undo(&lib, id).unwrap_err(),
+                None => edit(&lib, &spec).unwrap_err(),
+            };
+            assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, new, "{case}");
+            let left = showing(&lib, old);
+            assert!(left.len() >= 2, "{case}: {left:?}");
+            assert!(listed(&lib).is_superset(&left), "{case}");
+
+            // Another writer gets in before the repair.
+            with_index(&lib, |tx, index| {
+                tag(tx, index, &mid(MB), &["later".into()], &[])
+            })
+            .unwrap();
+            let left = showing(&lib, old);
+            assert!(!left.contains(&mid(MB)), "{case}");
+            assert!(listed(&lib).is_superset(&left), "{case}");
+
+            if finish == "one meeting" {
+                lib.write(|tx| {
+                    let meeting = tx.load_meeting(&mid(MC))?;
+                    let dir = tx.meeting_dir(&mid(MC))?;
+                    Index::repair_meeting(tx, &meeting, &dir)
+                })
+                .unwrap();
+                assert!(!listed(&lib).contains(&mid(MC)), "{case}");
+                assert!(!showing(&lib, old).contains(&mid(MC)), "{case}");
+                assert!(listed(&lib).is_superset(&showing(&lib, old)), "{case}");
+                continue;
+            }
+            lib.write(|tx| match finish {
+                "repair" => Index::repair_pending(tx).map(drop),
+                _ => Index::rebuild(tx).map(drop),
+            })
+            .unwrap();
+            assert_eq!(showing(&lib, old), BTreeSet::new(), "{case}");
+            assert_eq!(showing(&lib, new).len(), 3, "{case}");
+            assert!(Index::health(lib.root()).unwrap().is_current(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_repair_keeps_a_meeting_listed_until_its_files_can_be_written() {
+    let (_tmp, lib) = three_meetings();
+    let spec = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    stop_after("person.md");
+    edit(&lib, &spec).unwrap_err();
+    let file = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_MD);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    for rebuild in [false, true, false] {
+        lib.write(|tx| {
+            if rebuild {
+                return Index::rebuild(tx).map(drop);
+            }
+            let report = Index::repair_pending(tx)?;
+            let skipped: Vec<_> = report.skipped.iter().map(|s| &s.path).collect();
+            assert_eq!(skipped, [&file]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(listed(&lib), BTreeSet::from([mid(MB)]));
+    }
+    fs::remove_dir(&file).unwrap();
+    lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+    assert!(Index::health(lib.root()).unwrap().is_current());
+    assert_eq!(showing(&lib, "Ana Silva").len(), 3);
+}
+
+#[test]
+fn a_rename_leaves_the_meeting_records_alone() {
+    let (_tmp, lib) = three_meetings();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let records = [MA, MB, MC].map(|id| lib.meeting_dir(&mid(id)).unwrap().join("meeting.json"));
+    for record in &records {
+        let file = fs::OpenOptions::new().write(true).open(record).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let spec = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    assert_eq!(edit(&lib, &spec).unwrap().meetings_rerendered, 3);
+    assert_eq!(showing(&lib, "Ana Silva").len(), 3);
+    for record in &records {
+        assert_eq!(fs::metadata(record).unwrap().modified().unwrap(), old);
+    }
+}
+
 fn index_db(lib: &Library) -> rusqlite::Connection {
     rusqlite::Connection::open(Index::path(lib.root())).unwrap()
 }
@@ -1157,6 +1284,62 @@ fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
                 assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
             }
         }
+    }
+}
+
+#[test]
+fn a_forget_indexes_its_meetings_in_one_commit() {
+    let commits = |meetings: Vec<Meeting>| {
+        let ana = Person::new(pid(ANA), "Ana Example");
+        let (_tmp, lib) = setup(vec![(ana, vec![basis(0)])], meetings);
+        let revision = || -> i64 {
+            index_db(&lib)
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let before = revision();
+        with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+        revision() - before
+    };
+    assert_eq!(
+        commits(vec![ana_named(MA, 1)]),
+        commits(vec![ana_named(MA, 1), ana_named(MB, 2), ana_named(MC, 3)])
+    );
+}
+
+fn merged(lib: &Library) -> crate::ops::ReviewEdit {
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(lib, &pair, MODEL).unwrap().revision,
+    };
+    with_index(lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap()
+}
+
+#[test]
+fn an_undo_lists_every_meeting_before_its_first_change() {
+    for step in ["person.md", "meeting.json", "meeting.md"] {
+        let (_tmp, lib) = three_meetings();
+        let mut edit = merged(&lib);
+        assert_eq!(showing(&lib, "Bia Example").len(), 3);
+        stop_after(step);
+        edit.replay(&lib, false).unwrap_err();
+        assert_eq!(listed(&lib).len(), 3, "{step}");
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(showing(&lib, "Ana Example").len(), 3, "{step}");
+        assert!(Index::health(lib.root()).unwrap().is_current(), "{step}");
     }
 }
 

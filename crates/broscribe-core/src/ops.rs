@@ -5400,6 +5400,9 @@ fn forget(
     })
 }
 
+/// Meetings a forget indexes in one commit.
+const INDEX_GROUP: usize = 20;
+
 /// The record change of a forget, after its files are gone: the identity
 /// recheck and hint scrub, every meeting rewritten without the
 /// person, and (`anonymise`) the person's sidecars and exclusions.
@@ -5438,6 +5441,9 @@ fn forget_records(
         left_in_place: Vec::new(),
     };
     let mut kept_templates = Vec::new();
+    // Saved but not indexed yet. The removal listed every meeting for repair,
+    // and each stays listed until the commit that indexes it.
+    let mut saved: Vec<Meeting> = Vec::new();
     for mut meeting in meetings {
         let before = meeting.clone();
         // A refresh or Undo can predate the name itself. Invalidate those
@@ -5527,10 +5533,15 @@ fn forget_records(
         if meeting != before {
             meeting.updated_at = schema::now();
             tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
-            index.upsert_meeting(tx, &meeting)?;
-            out.meetings_changed.push(meeting.id);
+            out.meetings_changed.push(meeting.id.clone());
+            saved.push(meeting);
+            if saved.len() == INDEX_GROUP {
+                index.upsert_meetings_batch(tx, &saved)?;
+                saved.clear();
+            }
         }
     }
+    index.upsert_meetings_batch(tx, &saved)?;
     crate::library::publish_kept_templates(&lib, &kept_templates);
 
     if anonymise {
