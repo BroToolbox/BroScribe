@@ -94,7 +94,8 @@ jobs:
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
       - name: Shipping-script unit tests (offline fixtures)
-        run: python3 -m unittest discover -s scripts/tests
+        # One process per test file, the largest files first.
+        run: cd scripts/tests && ls -S test_*.py | xargs -n 1 -P 4 python3 -m unittest
 
       - name: Localized release notes
         env:
