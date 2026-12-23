@@ -2263,6 +2263,8 @@ fn read_preset_returns_only_live_dictation_metadata() {
         Config::update(&data, |config| {
             config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Read));
             config.dictation.toggle_enabled = false;
+            config.dictation.keep_audio =
+                broscribe_core::dictation_config::DictationAudioRetention::Days3;
             config.dictation.ai_prompt = Some("private prompt".into());
             Ok(())
         })
@@ -2295,8 +2297,6 @@ fn read_preset_returns_only_live_dictation_metadata() {
                     outcome: broscribe_core::dictation::DictationDeliveryRecord::Pasted,
                 },
                 Some(b"private wav bytes"),
-                10,
-                broscribe_core::dictation_config::DictationAudioRetention::Days3,
                 now,
             )
             .unwrap();

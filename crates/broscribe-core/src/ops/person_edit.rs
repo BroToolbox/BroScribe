@@ -377,7 +377,7 @@ pub fn edit_person(
     history.entries.drain(..excess);
     write_history(&lib, id, &history)?;
 
-    let meetings_rerendered = save(tx, index, &next, &notes, &refresh)?;
+    let meetings_rerendered = save(tx, index, &next, &notes, &refresh, &mut false)?;
     Ok(PersonEditOutcome {
         person: next,
         revision: after,
@@ -432,16 +432,27 @@ pub fn undo_person_edit(
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
     let refresh = meetings_to_refresh(tx, [(&state.person, &next)])?;
 
+    let mut meetings_rerendered = 0;
+    if !fields.is_empty() {
+        next.hue = Some(state.person.hue());
+        let mut published = false;
+        match save(tx, index, &next, &notes, &refresh, &mut published) {
+            Ok(count) => meetings_rerendered = count,
+            // The profile is back, and what did not follow is listed for repair.
+            Err(e) if published => {
+                tracing::warn!(code = e.code(), "an Undo left files to the index repair");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let revision = PersonRevision::of(&next, &notes)?;
+    // Used up only now, so an Undo that could not be saved can be tried again.
     history.entries.remove(pos);
     history.prune(now);
-    write_history(&lib, id, &history)?;
-    let meetings_rerendered = if fields.is_empty() {
-        0
-    } else {
-        next.hue = Some(state.person.hue());
-        save(tx, index, &next, &notes, &refresh)?
-    };
-    let revision = PersonRevision::of(&next, &notes)?;
+    if let Err(e) = write_history(&lib, id, &history) {
+        // The entry left behind is refused while the fields differ from it.
+        tracing::warn!(code = e.code(), "could not remove a used Undo entry");
+    }
     Ok(PersonEditOutcome {
         person: next,
         revision,
@@ -452,9 +463,9 @@ pub fn undo_person_edit(
     })
 }
 
-/// The meetings whose `meeting.md` reads differently after `changes` (each
-/// person before and after): it prints a person's name and first e-mail,
-/// never their aliases or other e-mails. Call it before the first write: it
+/// The meetings whose `meeting.md` or review notes read differently after
+/// `changes` (each person before and after): they show a person's name and
+/// first e-mail, never their aliases or other e-mails. Call it before the first write: it
 /// refuses while one of them has conflicting folders. A meeting that cannot
 /// be read is skipped, so it never keeps a person from being edited.
 pub fn meetings_to_refresh<'a>(
@@ -473,7 +484,10 @@ pub fn meetings_to_refresh<'a>(
     for home in tx.library().pick_meeting_homes(|meeting| {
         people
             .iter()
-            .any(|id| meeting_references_person(&meeting, id))
+            .any(|id| {
+                meeting_references_person(&meeting, id)
+                    || crate::live_identity::review_note_names(&meeting, id)
+            })
             .then_some(meeting.id)
     })? {
         match home {
@@ -524,9 +538,10 @@ fn save(
     person: &Person,
     notes: &str,
     refresh: &[MeetingId],
+    published: &mut bool,
 ) -> Result<usize> {
     tx.mark_meetings(refresh)?;
-    tx.save_person_with_notes(person, notes)?;
+    tx.save_person_tracked(person, notes, published)?;
     index.upsert_person(tx, person)?;
     rerender_meetings(tx, index, refresh)?;
     Ok(refresh.len())
@@ -617,11 +632,14 @@ fn check_emails_free(
     before: &Person,
     emails: &[String],
 ) -> Result<()> {
-    for e in emails {
-        if before.emails.iter().any(|b| fold(b) == fold(e)) {
-            continue;
-        }
-        if let Some(other) = lib.find_person_by_email(e)?
+    let has = |person: &Person, e: &str| person.emails.iter().any(|x| fold(x) == fold(e));
+    let added: Vec<_> = emails.iter().filter(|e| !has(before, e)).collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let people = lib.list_people()?;
+    for e in added {
+        if let Some(other) = people.iter().find(|p| has(p, e))
             && other.id != *id
         {
             return Err(Error::InvalidInput(format!(

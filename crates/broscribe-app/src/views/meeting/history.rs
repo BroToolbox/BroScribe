@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Scope {
     Title,
+    Start,
     Tags,
     Action(String),
     Line {
@@ -24,6 +25,7 @@ pub(super) enum Scope {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Value {
     Title(MeetingTitle),
+    Start(ops::MeetingStart),
     Tags(Vec<String>, Vec<String>),
     Action(Box<Action>),
     Line(Vec<UtterancePerson>),
@@ -71,6 +73,22 @@ pub(super) struct FieldEdit {
     restore: Value,
 }
 
+/// What to say about a saved date: `saved` or that the recording is kept, and
+/// then what the save left unfinished.
+pub(super) fn date_notice(outcome: &ops::StartOutcome, saved: Key) -> Notice {
+    Notice::Saved {
+        edit: SavedEdit::Date {
+            saved: if outcome.recording_kept {
+                Key::MeetingEditDateSavedKept
+            } else {
+                saved
+            },
+            suffix: saved_transcript::unfinished(&outcome.followup_warnings),
+        },
+        refresh_failed: false,
+    }
+}
+
 fn changed() -> Error {
     Error::Service {
         code: "meeting_edit_changed",
@@ -82,6 +100,7 @@ impl Scope {
     pub(super) fn read(&self, meeting: &Meeting) -> Result<Value> {
         Ok(match self {
             Self::Title => Value::Title(meeting.into()),
+            Self::Start => Value::Start(meeting.into()),
             Self::Tags => Value::Tags(meeting.tags.clone(), meeting.tags_removed.clone()),
             Self::Action(id) => Value::Action(Box::new(
                 meeting
@@ -175,12 +194,18 @@ impl FieldEdit {
         }
     }
 
-    fn apply(&self, lib: &Library, data_dir: &Path, id: &MeetingId) -> Result<Value> {
+    /// The value afterwards, and for a date what its write did.
+    fn apply(
+        &self,
+        lib: &Library,
+        data_dir: &Path,
+        id: &MeetingId,
+    ) -> Result<(Value, Option<ops::StartOutcome>)> {
         if let Value::Title(title) = &self.restore {
             return restore_meeting_title_checked(lib, &journal_root(data_dir), id, title, || {
                 self.check(lib, id)
             })
-            .map(Value::Title);
+            .map(|title| (Value::Title(title), None));
         }
         ops::with_index_checked(
             lib,
@@ -194,6 +219,10 @@ impl FieldEdit {
                         meeting.updated_at = broscribe_core::schema::now();
                         tx.save_meeting(&meeting)?;
                         index.upsert_meeting(tx, &meeting)?;
+                    }
+                    (Scope::Start, Value::Start(start)) => {
+                        let date = ops::set_meeting_start(tx, index, data_dir, id, start)?;
+                        return Ok((Value::Start(start.clone()), Some(date)));
                     }
                     (Scope::Action(action), Value::Action(previous)) => {
                         // Summary regeneration preserves user-edited statuses.
@@ -247,7 +276,7 @@ impl FieldEdit {
                     }
                     _ => return Err(changed()),
                 }
-                self.scope.load(lib, id)
+                Ok((self.scope.load(lib, id)?, None))
             },
         )
     }
@@ -422,9 +451,11 @@ impl MeetingView {
                 from.pop();
                 match result {
                     Ok((current, vector_err)) => {
-                        if let (Operation::Fields(edit), Some(current)) =
+                        let mut date = None;
+                        if let (Operation::Fields(edit), Some((current, outcome))) =
                             (&mut step.operation, current)
                         {
+                            date = outcome;
                             // Replaying a field write can assign a new timestamp.
                             for other in from.iter_mut().chain(to.iter_mut()) {
                                 if let Operation::Fields(other) = &mut other.operation
@@ -451,6 +482,8 @@ impl MeetingView {
                         let base = replay_status(redo);
                         if vector_err.is_some() || recheck {
                             view.finish_vector_refresh(vector_err, SavedEdit::Message(base), cx)
+                        } else if let Some(date) = date {
+                            date_notice(&date, base)
                         } else {
                             Notice::Done(base)
                         }
@@ -582,6 +615,60 @@ mod tests {
     use broscribe_core::schema::{ProcessingStatus, Source, TitleSource};
 
     #[test]
+    fn an_unfinished_save_is_added_to_what_happened_to_the_date() {
+        let outcome = ops::StartOutcome {
+            meeting_id: MeetingId::random(),
+            started_at: broscribe_core::schema::now(),
+            delete_after: None,
+            recording_kept: true,
+            followup_warnings: vec!["meeting_save_incomplete"],
+        };
+        let notice = date_notice(&outcome, Key::MeetingEditDateSaved);
+        assert!(notice.succeeded(), "it has its Undo");
+        let text = notice.text_in(Locale::EnUs, None, None, None);
+        for key in [Key::MeetingEditDateSavedKept, Key::MeetingVoiceIncomplete] {
+            assert!(text.contains(i18n::t_in(Locale::EnUs, key)), "{text}");
+        }
+    }
+
+    #[test]
+    fn undo_of_a_date_goes_back_to_what_the_write_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let at = |s| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let meeting = Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            at("2026-05-01T09:00:00Z"),
+        );
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        // Another program holds the library and changes the date first.
+        let theirs = at("2026-04-01T09:00:00Z");
+        let (locked, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ops::with_index(&lib, |tx, index| {
+                    locked.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    ops::set_meeting_start(tx, index, dir.path(), &meeting.id, &theirs.into())
+                })
+                .unwrap();
+            });
+            held.recv().unwrap();
+            let ours = at("2026-03-01T09:00:00Z");
+            let (_, edit) = edit_start(&lib, dir.path(), &meeting.id, ours).unwrap();
+            let edit = edit.unwrap();
+            edit.apply(&lib, dir.path(), &meeting.id).unwrap();
+        });
+        assert_eq!(lib.load_meeting(&meeting.id).unwrap().started_at, theirs);
+    }
+
+    #[test]
     fn rename_undo_and_redo_restore_exact_title_and_session_sidecar() {
         for (title, source, stamp) in [
             (None, None, None),
@@ -646,7 +733,8 @@ mod tests {
                 current: renamed.clone(),
                 restore: original.clone(),
             };
-            assert_eq!(undo.apply(&lib, dir.path(), &meeting.id).unwrap(), original);
+            let undone = undo.apply(&lib, dir.path(), &meeting.id).unwrap();
+            assert_eq!(undone.0, original);
             assert_eq!(scope.load(&lib, &meeting.id).unwrap(), original);
             let restored_sidecar = read_session_title(&journal).unwrap();
             assert_eq!(restored_sidecar.as_ref().map(|title| title.set_at), stamp);
@@ -659,7 +747,8 @@ mod tests {
                 current: original,
                 restore: renamed.clone(),
             };
-            assert_eq!(redo.apply(&lib, dir.path(), &meeting.id).unwrap(), renamed);
+            let redone = redo.apply(&lib, dir.path(), &meeting.id).unwrap();
+            assert_eq!(redone.0, renamed);
             assert_eq!(read_session_title(&journal).unwrap(), Some(renamed_sidecar));
         }
     }

@@ -847,7 +847,13 @@ impl AppState {
         })
         .detach();
         let imports = crate::views::import_sheet::ImportRuns::global(cx);
-        cx.observe(&imports, |state, imports, cx| {
+        let mut shown = imports.read(cx).revision();
+        cx.observe(&imports, move |state, imports, cx| {
+            let revision = imports.read(cx).revision();
+            // Opening the file dialog notifies too, but changes no row.
+            if std::mem::replace(&mut shown, revision) == revision {
+                return;
+            }
             let items = imports.read(cx).activity_items();
             state
                 .activity
@@ -2310,9 +2316,8 @@ impl AppState {
                 self.check_generations(cx);
                 cx.notify();
             }
-            ApplyOutcome::ProgressOnly => {
-                cx.notify();
-            }
+            // The percent shown is the stored one: look again.
+            ApplyOutcome::ProgressOnly => self.refresh_activity_queue_records(cx),
             ApplyOutcome::ReconcileOnly => {
                 self.refresh_activity(cx);
             }
@@ -3563,11 +3568,8 @@ impl AppState {
             cx.notify();
         } else if reconcile_only {
             self.refresh_activity(cx);
-            if progress_only {
-                cx.notify();
-            }
         } else if progress_only {
-            cx.notify();
+            self.refresh_activity_queue_records(cx);
         }
     }
 

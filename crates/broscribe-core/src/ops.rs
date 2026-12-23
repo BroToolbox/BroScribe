@@ -100,9 +100,9 @@ pub use live_speaker::{
     sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
-    ActionEdit, ActionOwnerExpectation, NOTES_BODY_MAX_BYTES, NOTES_CHANGED, dismiss_review_note,
-    edit_action, normalize_notes_body, notes_body_revision, review_note_revision,
-    set_meeting_notes,
+    ActionEdit, ActionOwnerExpectation, MeetingStart, NOTES_BODY_MAX_BYTES, NOTES_CHANGED,
+    StartOutcome, dismiss_review_note, edit_action, normalize_notes_body, notes_body_revision,
+    review_note_revision, set_meeting_notes, set_meeting_start,
 };
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
@@ -141,6 +141,7 @@ pub use review::{
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};
+pub use review_voice_files::voiceprint_summary;
 pub use short_review::{
     BulkDismiss, ShortReviewOutcome, ShortReviewPreview, ShortReviewTarget, dismiss_short_reviews,
     preview_short_reviews,
@@ -4951,7 +4952,7 @@ pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
 fn key_digest(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(fold(key).as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    schema::hex(&digest[..8])
 }
 
 /// Marks the list a forget leaves in the person ID's tombstone while hint
@@ -6160,6 +6161,29 @@ fn save_and_index(tx: &mut WriteTx<'_>, index: &mut Index, meeting: &mut Meeting
     meeting.updated_at = schema::now();
     tx.save_meeting(meeting)?;
     index.upsert_meeting(tx, meeting)
+}
+
+/// [`save_and_index`] for an edit with Undo. Once `meeting.json` holds the
+/// edit it counts, and what fails after that is returned as a warning.
+fn publish_and_index(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+) -> Result<Vec<&'static str>> {
+    meeting.updated_at = schema::now();
+    let mut followup_warnings = Vec::new();
+    if let Some(error) = tx.publish_meeting_edit(meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "edit published; meeting save incomplete"
+        );
+        followup_warnings.push("meeting_save_incomplete");
+    }
+    if let Err(error) = index.upsert_meeting(tx, meeting) {
+        tracing::warn!(code = error.code(), "edit saved; index refresh failed");
+        followup_warnings.push("index_refresh_failed");
+    }
+    Ok(followup_warnings)
 }
 
 /// Refuses `samples` that no longer come from `speaker` (a kept speaker) of

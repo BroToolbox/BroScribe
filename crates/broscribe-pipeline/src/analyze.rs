@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{Samples, TARGET_RATE, slice_s};
 use crate::ranges::{self, Range};
+use crate::{ProgressSink, Recognition};
 
 /// The single track of an imported file.
 pub const TRACK_ID: &str = "t0";
@@ -55,6 +56,8 @@ pub struct Analysis {
     /// Diarized turns, sorted by start.
     pub diar_segments: Vec<Turn>,
     pub duration_s: f64,
+    /// `processing.echo_report` of a mic + system pair.
+    pub echo_report: Option<serde_json::Value>,
 }
 
 /// One ASR region: its range, its words and the recognised text.
@@ -62,7 +65,7 @@ pub type AsrRegion = (Range, Vec<Word>, String);
 
 /// Analyzes one track. Inference only: call it outside the library lock.
 pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> Result<Analysis> {
-    analyze_with_languages(samples, models, opts, &[])
+    analyze_with_languages(samples, models, opts, &[], None)
 }
 
 fn run_asr_and_diarization(
@@ -71,10 +74,11 @@ fn run_asr_and_diarization(
     asr: &dyn Asr,
     diarizer: &mut (dyn broscribe_models::Diarizer + Send),
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> (Result<Vec<AsrRegion>>, Result<Vec<DiarSegment>>) {
     std::thread::scope(|s| {
         let diar_handle = s.spawn(move || diarizer.diarize(samples));
-        let asr_res = transcribe_regions(samples, vad, asr, languages);
+        let asr_res = transcribe_regions(samples, vad, asr, languages, progress);
         let diar_res = match diar_handle.join() {
             Ok(res) => res,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -92,6 +96,7 @@ pub fn analyze_with_languages(
     models: &mut ModelSet,
     opts: AnalyzeOptions,
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
     let (asr_regions, diar) = if opts.run_asr {
         run_asr_and_diarization(
@@ -100,6 +105,7 @@ pub fn analyze_with_languages(
             models.asr.as_ref(),
             models.diarizer.as_mut(),
             languages,
+            progress,
         )
     } else {
         (Ok(Vec::new()), models.diarizer.diarize(samples))
@@ -117,8 +123,15 @@ pub fn analyze_speech(
     samples: &[f32],
     models: &mut SpeechModels,
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
-    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
+    let regions = transcribe_regions(
+        samples,
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        languages,
+        progress,
+    )?;
     assemble(samples, regions, Vec::new(), None)
 }
 
@@ -136,6 +149,7 @@ pub fn analyze_ephemeral_models(
         models.asr.as_ref(),
         models.diarizer.as_mut(),
         languages,
+        None,
     );
     assemble(samples, regions?, label_turns(&diar?), None)
 }
@@ -156,6 +170,7 @@ pub(crate) fn assemble(
         speakers,
         diar_segments,
         duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+        echo_report: None,
     })
 }
 
@@ -166,8 +181,15 @@ pub fn transcribe_speech(
     samples: &[f32],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
-    transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)
+    transcribe_regions(
+        samples,
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        languages,
+        progress,
+    )
 }
 
 pub(crate) fn transcribe_regions(
@@ -175,6 +197,7 @@ pub(crate) fn transcribe_regions(
     vad: &mut dyn Vad,
     asr: &dyn Asr,
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
     let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
@@ -184,14 +207,22 @@ pub(crate) fn transcribe_regions(
             }
         }
     }
-    if pieces.is_empty() {
-        return Ok(Vec::new());
-    }
     let inputs: Vec<(&[f32], Option<&str>)> = pieces
         .iter()
         .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
         .collect();
-    let outputs = asr.transcribe_batch(&inputs)?;
+    let tell = |step| {
+        if let Some(progress) = progress {
+            progress.recognition(step);
+        }
+    };
+    tell(Recognition::Speech(
+        inputs.iter().map(|(samples, _)| samples.len()).sum(),
+    ));
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outputs = asr.transcribe_batch(&inputs, &mut |samples| tell(Recognition::Done(samples)))?;
     if outputs.len() != pieces.len() {
         return Err(Error::Inference(format!(
             "ASR batch returned {} result(s) for {} input piece(s)",
@@ -1172,7 +1203,7 @@ mod tests {
         let mut speech = FakeModelProvider::default()
             .load_speech(&Profile::default())
             .unwrap();
-        let audio = analyze_speech(&samples, &mut speech, &languages).unwrap();
+        let audio = analyze_speech(&samples, &mut speech, &languages, None).unwrap();
         assert!(audio.speakers.is_empty() && audio.diar_segments.is_empty());
         assert_eq!(audio.segments.len(), 2);
         assert_eq!(audio.segments[1].words[0].start, 3.0);
@@ -1357,6 +1388,7 @@ mod multitrack_turn_tests {
             fn transcribe_batch(
                 &self,
                 inputs: &[(&[f32], Option<&str>)],
+                _: &mut dyn FnMut(usize),
             ) -> Result<Vec<AsrOutput>> {
                 assert_eq!(inputs.len(), 2);
                 Ok(vec![AsrOutput {
@@ -1369,7 +1401,7 @@ mod multitrack_turn_tests {
         let pcm = vec![0.0f32; 4 * TARGET_RATE as usize];
         let mut vad = TwoSegmentVad;
         let asr = ShortBatchAsr;
-        let err = transcribe_regions(&pcm, &mut vad, &asr, &[]).unwrap_err();
+        let err = transcribe_regions(&pcm, &mut vad, &asr, &[], None).unwrap_err();
         assert_eq!(err.code(), "inference");
         assert!(err.to_string().contains("1 result(s) for 2 input piece(s)"));
     }

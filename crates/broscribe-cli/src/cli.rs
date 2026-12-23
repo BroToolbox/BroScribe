@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use broscribe_core::calendar::CalendarTarget;
 use broscribe_core::config::{MeetingDeleteActions, ReadingSize};
+use broscribe_core::dictation_config::DictationAudioRetention;
 use broscribe_core::index::MAX_PAGE_SIZE;
 use broscribe_core::queue::PruneCriteria;
 use clap::error::ErrorKind;
@@ -312,6 +313,16 @@ pub(crate) enum Command {
         title: Option<String>,
         #[arg(long)]
         stdin: bool,
+    },
+    /// Correct when an imported meeting started. Summaries and template
+    /// results become out of date. The Storage rule counts from the new date;
+    /// a recording it would delete at once is kept, until
+    /// `retention stop-keeping`.
+    Date {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// `YYYY-MM-DD`, `"YYYY-MM-DD HH:MM"` (local time) or RFC 3339.
+        date: String,
     },
     /// Delete a meeting permanently: transcript, generated results, owned
     /// recording files, voice samples learned from it and caches. People,
@@ -1623,6 +1634,8 @@ pub(crate) enum SearchModeArg {
 pub(crate) enum SearchInArg {
     /// What was said.
     Transcript,
+    /// Summaries (keyword only).
+    Summary,
     /// Template results (keyword only).
     Template,
 }
@@ -1653,6 +1666,11 @@ fn parse_delete_preference(value: &str) -> Result<MeetingDeleteActions, String> 
         "ask" => Ok(MeetingDeleteActions::Ask),
         _ => parse_delete_disposition(value).map_err(|_| "expected ask, keep or delete".into()),
     }
+}
+
+fn parse_dictation_audio(value: &str) -> Result<DictationAudioRetention, String> {
+    serde_json::from_value(value.into())
+        .map_err(|_| "expected never, days3, weeks2 or months3".into())
 }
 
 #[derive(Debug, Subcommand)]
@@ -1739,6 +1757,31 @@ pub(crate) enum SettingsCmd {
     Calendar {
         #[command(subcommand)]
         action: Option<CalendarSettingsCmd>,
+    },
+    /// Report or change how many dictations stay in Recents and how long
+    /// their audio is kept.
+    DictationRetention {
+        #[command(subcommand)]
+        action: Option<DictationRetentionCmd>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DictationRetentionCmd {
+    /// Report the dictation retention settings.
+    Show,
+    /// Change the given settings and apply them to the saved dictations now.
+    #[command(group(ArgGroup::new("change").required(true).multiple(true).args(["history_max", "keep_audio"])))]
+    Set {
+        /// Dictations to keep: 5, 10, 25, 50 or 100.
+        #[arg(long, value_name = "N")]
+        history_max: Option<u16>,
+        /// How long to keep the audio of a dictation.
+        #[arg(long, value_parser = parse_dictation_audio, value_name = "never|days3|weeks2|months3")]
+        keep_audio: Option<DictationAudioRetention>,
+        /// Save even if this removes saved dictations or audio now.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2164,8 +2207,8 @@ pub(crate) struct SearchArgs {
     /// text vectors are available and keyword otherwise (the default).
     #[arg(long, value_enum)]
     pub mode: Option<SearchModeArg>,
-    /// transcript (default) or template: template results, keyword only,
-    /// by words alone (no other filter).
+    /// transcript (default), summary or template. Summaries and template
+    /// results are searched by keyword and by words alone (no other filter).
     #[arg(long = "in", value_enum, default_value = "transcript")]
     pub scope: SearchInArg,
     /// Only utterances by this person (ID, name, alias or e-mail).
@@ -4634,7 +4677,7 @@ mod recording_args_tests {
             vec!["enrich", "m-0000a1", "--template", "bant", "--no-template"],
             vec!["templates", "new", "my-recap"],
             vec!["templates", "run", "m-0000a1", "bant", "--model", "m"],
-            vec!["search", "x", "--in", "summary"],
+            vec!["search", "x", "--in", "notes"],
             vec!["export", "m-0000a1", "--format", "pdf"],
         ] {
             let argv = ["broscribe"].into_iter().chain(bad.iter().copied());

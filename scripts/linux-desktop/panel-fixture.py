@@ -39,8 +39,8 @@ recording = {
     "started_at": datetime.now(timezone.utc).isoformat(),
     "elapsed_s": 0.0,
     "health": {"tracks": [
-        {"track": "mic", "state": "capturing", "dropped_frames": 0, "failures": 0},
-        {"track": "system", "state": "waiting", "dropped_frames": 0, "failures": 1},
+        {"track": "mic", "state": "capturing", "revision": 0, "dropped_frames": 0, "failures": 0},
+        {"track": "system", "state": "waiting", "revision": 0, "dropped_frames": 0, "failures": 1},
     ]},
 }
 preview = {"state": "off"}
@@ -49,8 +49,8 @@ if args.showcase:
     import showcase
 
     recording.update(showcase.RECORDING, status="paused", health={"tracks": [
-        {"track": "mic", "state": "capturing", "dropped_frames": 0, "failures": 0},
-        {"track": "system", "state": "capturing", "dropped_frames": 0, "failures": 0},
+        {"track": "mic", "state": "capturing", "revision": 0, "dropped_frames": 0, "failures": 0},
+        {"track": "system", "state": "capturing", "revision": 0, "dropped_frames": 0, "failures": 0},
     ]})
     preview = {"state": "ready", "model": "parakeet-tdt-0.6b-v3"}
     for start, track, person, text in showcase.LIVE_LINES:

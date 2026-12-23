@@ -17,13 +17,17 @@
 
 mod browser;
 mod detector;
+#[cfg(any(test, feature = "test-support"))]
+mod fake_clock;
 mod glob;
 pub mod machine;
 pub mod observe;
 pub mod rules;
 mod settings;
 
-pub use detector::{Clock, ClockReading, Detector, FakeClock, Observation, SystemClock};
+pub use detector::{Clock, ClockReading, Detector, Observation, SystemClock};
+#[cfg(any(test, feature = "test-support"))]
+pub use fake_clock::FakeClock;
 pub use glob::glob_match;
 pub use machine::{
     Answer, DetectEvent, DetectState, DetectionMachine, EndReason, OpenDetection, PolicyChoice,

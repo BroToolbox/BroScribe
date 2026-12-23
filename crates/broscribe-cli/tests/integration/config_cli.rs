@@ -971,11 +971,17 @@ fn parity_job_fraction_is_tied_to_a_standalone_worker_lease() {
         .write(|tx| broscribe_core::queue::request_vectors(tx, &mid.parse().unwrap(), None))
         .unwrap();
     let lease = queue
+        .clone()
+        .with_heartbeat(std::time::Duration::from_millis(5))
         .claim(&lib, &id, deps.process.as_ref())
         .unwrap()
         .unwrap();
-    queue
-        .report_progress(&id, deps.process.as_ref(), 0.42)
+    let (sender, stored) = std::sync::mpsc::channel();
+    let listener = std::sync::Arc::new(sender);
+    lease.report_to(&listener);
+    lease.advance(42);
+    stored
+        .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     let status = || {
         command(
@@ -1288,4 +1294,111 @@ fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() 
             .preferred_languages(),
         &["es", "en"]
     );
+}
+
+/// Saves synthetic dictations, each with kept audio, as the agent does.
+fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::DictationStore {
+    use broscribe_core::dictation::*;
+    let store = DictationStore::new(data);
+    Config::update(data, |config| {
+        config.dictation.keep_audio =
+            broscribe_core::dictation_config::DictationAudioRetention::Months3;
+        Ok(())
+    })
+    .unwrap();
+    let now = broscribe_cli::system_clock().now().fixed_offset();
+    for n in 0..count {
+        let entry = DictationEntry {
+            schema_version: DictationEntry::SCHEMA_VERSION,
+            id: DictationId::generate(),
+            created_at: now,
+            target_app: None,
+            text: format!("Synthetic dictation {n}."),
+            original_text: None,
+            source_language: None,
+            target_language: None,
+            ai_rewritten: false,
+            audio_file: None,
+            audio_expires_at: None,
+            outcome: DictationDeliveryRecord::Pasted,
+        };
+        store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
+    }
+    store
+}
+
+#[test]
+fn dictate_recents_list_reads_the_saved_file_without_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let list = ["dictate", "recents", "list"];
+    assert_eq!(command(&deps, &list).1, json!([]));
+    let data = dir.path().join("data");
+    let store = dictations(&data, 3);
+    let (code, listed, _) = command(&deps, &list);
+    assert_eq!(code, 0, "{listed}");
+    assert_eq!(listed, json!(store.list().unwrap()));
+    std::fs::write(data.join("dictation/recents.json"), "[{").unwrap();
+    let (code, damaged, _) = command(&deps, &list);
+    assert_ne!(code, 0);
+    assert_eq!(damaged["error"]["code"], "schema");
+}
+
+#[test]
+fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let data = dir.path().join("data");
+    let run = |args: &[&str]| {
+        let mut argv = vec!["settings", "dictation-retention"];
+        argv.extend(args);
+        command(&deps, &argv)
+    };
+    let defaults = json!({"history_max": 10, "keep_audio": "never"});
+    assert_eq!(run(&[]).1, defaults);
+    // Nothing is saved yet, so a change needs no confirmation.
+    let (code, set, _) = run(&["set", "--keep-audio", "months3"]);
+    assert_eq!((code, &set["changed"]), (0, &json!(true)), "{set}");
+    assert_ne!(run(&["set", "--history-max", "7", "--yes"]).0, 0);
+
+    let store = dictations(&data, 7);
+    let (code, asked, _) = run(&["set", "--history-max", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        asked,
+        json!({
+            "history_max": 10,
+            "keep_audio": "months3",
+            "changed": false,
+            "confirmation_required": true,
+            "removes": {"dictations": 2, "audio": 2},
+        })
+    );
+    assert_eq!(store.list().unwrap().len(), 7);
+    let (code, _, _) = run(&["set", "--history-max", "5", "--yes"]);
+    assert_eq!(code, 0);
+    let kept = store.list().unwrap();
+    assert_eq!(kept.len(), 5);
+
+    // Something other than a file under an audio name: it cannot be removed.
+    let audio = store.audio_path(&kept[0]).unwrap().unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+    let (_, asked, _) = run(&["set", "--keep-audio", "never"]);
+    assert_eq!(asked["confirmation_required"], true);
+    assert_eq!(asked["removes"], Value::Null);
+    let (code, failed, note) = run(&["set", "--keep-audio", "never", "--yes"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        failed,
+        json!({
+            "history_max": 5,
+            "keep_audio": "never",
+            "changed": true,
+            "confirmation_required": false,
+            "cleanup_error": "invalid_input",
+        })
+    );
+    assert!(note.contains("may still be on this computer"), "{note}");
+    assert!(!note.contains(kept[0].id.as_str()), "{note}");
 }

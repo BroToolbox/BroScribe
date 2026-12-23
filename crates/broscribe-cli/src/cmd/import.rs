@@ -71,12 +71,17 @@ fn parse_participant(s: &str) -> Result<ParticipantArg> {
 }
 
 /// The same participant: equal folded e-mails when both have one, else
-/// equal folded names, or the same known person (the user included).
+/// equal folded names, or the same known person (the user included). An
+/// address that did not lead to the known person of that name is a namesake's.
 fn same_participant(a: &Participant, b: &Participant) -> bool {
     let key = |v: Option<&str>| v.map(manifest::fold).filter(|s| !s.is_empty());
+    let same_name = key(a.name.as_deref()).is_some_and(|n| Some(n) == key(b.name.as_deref()));
+    let known = |p: &Participant| p.is_self || p.person_id.is_some();
     let same_key = match (key(a.email.as_deref()), key(b.email.as_deref())) {
         (Some(x), Some(y)) => x == y,
-        _ => key(a.name.as_deref()).is_some_and(|n| Some(n) == key(b.name.as_deref())),
+        (Some(_), None) => same_name && !known(b),
+        (None, Some(_)) => same_name && !known(a),
+        (None, None) => same_name,
     };
     same_key || (a.is_self && b.is_self) || (a.person_id.is_some() && a.person_id == b.person_id)
 }
@@ -952,6 +957,38 @@ mod tests {
                 (Some("Ana Example"), Some("ana@example.com")),
                 (Some("Bo Test"), Some("bo@example.com")),
             ]
+        );
+    }
+
+    #[test]
+    fn a_guests_address_never_goes_to_a_known_namesake() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let id = broscribe_core::PersonId::parse("p-000001").unwrap();
+        let mut sam = broscribe_core::schema::Person::new(id.clone(), "Sam Test");
+        sam.emails.push("a@example.com".into());
+        ops::with_index(&lib, |tx, _| tx.save_person(&sam)).unwrap();
+        let rows = |args: [&str; 2]| {
+            let args = args.map(String::from);
+            participants_from_args(Some(&lib), &Config::default(), &args, None)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.email, p.person_id))
+                .collect::<Vec<_>>()
+        };
+        let guest = (Some("b@example.com".to_owned()), None);
+        let known = (None, Some(id.clone()));
+        assert_eq!(
+            rows(["Sam Test", "Sam Test <b@example.com>"]),
+            [known.clone(), guest.clone()]
+        );
+        assert_eq!(
+            rows(["Sam Test <b@example.com>", "Sam Test"]),
+            [guest, known]
+        );
+        assert_eq!(
+            rows(["Sam Test", "Sam Test <a@example.com>"]),
+            [(Some("a@example.com".to_owned()), Some(id))]
         );
     }
 }

@@ -58,7 +58,7 @@ fn names_of(lib: &Library, records: &[LiveAttribution]) -> Result<BTreeMap<Perso
 /// the records ([`refresh_review_notes`], the one generator). Cleared
 /// records stay cleared; records whose person is gone (not in `names`)
 /// become forgotten.
-fn reconcile(
+pub(crate) fn reconcile(
     meeting: &mut Meeting,
     mut records: Vec<LiveAttribution>,
     names: &BTreeMap<PersonId, String>,

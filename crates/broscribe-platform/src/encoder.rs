@@ -2,11 +2,10 @@
 //! recorded source (`mic`, `system`), never mixed.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
-
-use crate::{Error, MediaDecoder, MediaInfo, PcmSink, Result};
+use crate::Result;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::fakes::{FakeEncodedDecoder, FakeEncoder};
 
 /// A pull source of mono f32 PCM.
 pub trait PcmSource: Send {
@@ -107,137 +106,10 @@ pub trait AudioEncoder: Send + Sync {
     ) -> Result<Vec<EncodedTrack>>;
 }
 
-/// Test encoder: writes the tracks losslessly as JSON; read them back with
-/// [`FakeEncodedDecoder`]. Every call is also recorded in `calls`.
-#[derive(Default)]
-pub struct FakeEncoder {
-    /// Titles of each `encode` call.
-    pub calls: Arc<Mutex<Vec<Vec<String>>>>,
-}
-
-impl AudioEncoder for FakeEncoder {
-    fn name(&self) -> &str {
-        "fake"
-    }
-
-    fn extension(&self) -> &str {
-        "json"
-    }
-
-    fn encode(
-        &self,
-        out: &Path,
-        settings: &EncodeSettings,
-        tracks: &mut [EncoderTrack<'_>],
-    ) -> Result<Vec<EncodedTrack>> {
-        if out.exists() {
-            return Err(Error::AlreadyExists(out.display().to_string()));
-        }
-        let mut encoded = Vec::new();
-        let mut json_tracks = Vec::new();
-        let mut buf = vec![0.0f32; 4096];
-        for track in tracks.iter_mut() {
-            let mut samples = Vec::new();
-            loop {
-                let n = track.source.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                samples.extend_from_slice(&buf[..n]);
-            }
-            encoded.push(EncodedTrack {
-                title: track.title.to_string(),
-                frames: samples.len() as u64,
-            });
-            json_tracks.push(json!({ "title": track.title, "samples": samples }));
-        }
-        let doc = json!({ "sample_rate": settings.sample_rate, "tracks": json_tracks });
-        std::fs::write(out, doc.to_string()).map_err(|e| Error::io_at(out, e))?;
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(encoded.iter().map(|t| t.title.clone()).collect());
-        Ok(encoded)
-    }
-}
-
-/// Reads files written by [`FakeEncoder`], one audio track per encoded track.
-#[derive(Default)]
-pub struct FakeEncodedDecoder;
-
-impl FakeEncodedDecoder {
-    fn load(path: &Path) -> Result<(u32, Vec<Vec<f32>>)> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
-        let doc: Value = serde_json::from_str(&text)
-            .map_err(|e| Error::Decode(format!("{}: {e}", path.display())))?;
-        let rate = doc["sample_rate"].as_u64().unwrap_or(0) as u32;
-        let tracks = doc["tracks"]
-            .as_array()
-            .map(|tracks| {
-                tracks
-                    .iter()
-                    .map(|t| {
-                        t["samples"]
-                            .as_array()
-                            .map(|s| s.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((rate, tracks))
-    }
-
-    fn info(rate: u32, tracks: &[Vec<f32>], index: usize) -> MediaInfo {
-        MediaInfo {
-            sample_rate: rate,
-            channels: 1,
-            duration_s: tracks
-                .get(index)
-                .map(|t| t.len() as f64 / f64::from(rate.max(1))),
-            created_at: None,
-            audio_tracks: tracks.len() as u32,
-            container: "json".into(),
-            tracks: (0..tracks.len())
-                .map(|index| crate::TrackInfo {
-                    index,
-                    channels: 1,
-                    sample_rate: rate,
-                    ..Default::default()
-                })
-                .collect(),
-        }
-    }
-}
-
-impl MediaDecoder for FakeEncodedDecoder {
-    fn name(&self) -> &str {
-        "fake-encoded"
-    }
-
-    fn probe(&self, path: &Path) -> Result<MediaInfo> {
-        let (rate, tracks) = Self::load(path)?;
-        Ok(Self::info(rate, &tracks, 0))
-    }
-
-    fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
-        self.decode_track(path, 0, sink)
-    }
-
-    fn decode_track(&self, path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
-        let (rate, tracks) = Self::load(path)?;
-        let track = tracks
-            .get(index)
-            .ok_or_else(|| Error::Decode(format!("{}: no audio track {index}", path.display())))?;
-        sink.format(rate)?;
-        sink.samples(track)?;
-        Ok(Self::info(rate, &tracks, index))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MediaDecoder as _;
     use crate::fakes::CollectSink;
 
     #[test]

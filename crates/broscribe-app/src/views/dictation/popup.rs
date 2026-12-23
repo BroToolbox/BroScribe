@@ -24,7 +24,9 @@ use gpui::{
     WindowKind, WindowOptions, div, px, rems, rgb, size, svg,
 };
 
-use crate::dictation::{DictationController, Done, Failure, LEVEL_STEPS, Phase, Session};
+use crate::dictation::{
+    DictationController, Done, Failure, LEVEL_STEPS, LiveInput, Phase, Session,
+};
 use crate::i18n::{self, Key, Locale};
 use crate::ui::brand::brand;
 use crate::ui::kit::{self, Button, Input};
@@ -296,7 +298,7 @@ pub struct DictationPopup {
     /// The keyboard's row among the pickable rows.
     selected: usize,
     list_scroll: ScrollHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 /// The rows of the list a person can pick, with their row index.
@@ -322,6 +324,10 @@ impl DictationPopup {
             InputState::new(window, cx).placeholder(i18n::t(Key::DictationPopupSearch, cx))
         });
         let watch = cx.observe_in(&controller, window, |this, _, window, cx| {
+            this.follow(window, cx);
+            cx.notify();
+        });
+        let live = cx.subscribe_in(&controller, window, |this, _, _: &LiveInput, window, cx| {
             this.follow(window, cx);
             cx.notify();
         });
@@ -352,7 +358,7 @@ impl DictationPopup {
             picker_focused: false,
             selected: 0,
             list_scroll: ScrollHandle::new(),
-            _subscriptions: [watch, typed, activation],
+            _subscriptions: [watch, live, typed, activation],
         }
     }
 
@@ -364,6 +370,12 @@ impl DictationPopup {
     #[cfg(test)]
     pub(crate) fn searching(&self) -> bool {
         self.list_open && self.picker_focused
+    }
+
+    /// Whether it is drawn as part of the camera notch.
+    #[cfg(test)]
+    pub(crate) fn in_notch(&self) -> bool {
+        self.notch
     }
 
     fn overlay(&self, cx: &App) -> Rc<dyn RecordingOverlay> {
@@ -393,13 +405,17 @@ impl DictationPopup {
                 window.resize(size(wanted.width, wanted.height + clearance.max(px(0.))));
             }
             self.applied_position = position;
-            if let Err(error) = overlay.reposition_dictation_popup(&*window, placement(position)) {
-                tracing::debug!(code = error.code(), "repositioning the dictation popup");
+            match overlay.reposition_dictation_popup(&*window, placement(position)) {
+                // It moved to the pointer's display, which may have no notch.
+                Ok(()) => {
+                    self.notch = position == DictationPopupPosition::Notch
+                        && overlay.notch_geometry_at_pointer().is_some();
+                }
+                Err(error) => {
+                    tracing::debug!(code = error.code(), "repositioning the dictation popup");
+                }
             }
         }
-        // The popup follows the pointer's display, which may have no notch.
-        self.notch = position == DictationPopupPosition::Notch
-            && overlay.notch_geometry_at_pointer().is_some();
         if open && !self.list_open {
             self.list_open = true;
             self.selected = 0;

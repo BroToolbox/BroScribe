@@ -236,10 +236,6 @@ impl WarningSlot {
     }
 }
 
-fn legacy_failure(health: &broscribe_ipc::TrackHealth) -> bool {
-    health.revision.is_none() && health.state != TrackState::Capturing
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackCaptureState {
     Capturing,
@@ -305,8 +301,6 @@ pub struct PanelModel {
     /// The latest capture warnings of the active session, one per track,
     /// disk and preview feed.
     warnings: BTreeMap<WarningSlot, CaptureWarning>,
-    /// Resume details that still need a fresh status read before they can be shown.
-    pending_legacy_resumes: BTreeMap<WarningSlot, CaptureWarning>,
     last_meter: Option<Instant>,
     pending_meters: Option<[i16; 2]>,
     elapsed_anchor: Option<Instant>,
@@ -399,26 +393,16 @@ impl PanelModel {
                         incoming.marks.clone_from(&previous.marks);
                     }
                     for old in &previous.health.tracks {
-                        match incoming
+                        if let Some(health) = incoming
                             .health
                             .tracks
                             .iter_mut()
                             .find(|h| h.track == old.track)
+                            && old.revision > health.revision
                         {
-                            Some(health)
-                                if old.revision > health.revision
-                                    || (legacy_failure(old)
-                                        && health.revision.is_none()
-                                        && health.state == TrackState::Capturing) =>
-                            {
-                                // Hold legacy failure evidence until a fenced
-                                // read confirms recovery, even across a resubscribe.
-                                let dropped_frames = health.dropped_frames.max(old.dropped_frames);
-                                health.clone_from(old);
-                                health.dropped_frames = dropped_frames;
-                            }
-                            None if legacy_failure(old) => incoming.health.tracks.push(old.clone()),
-                            _ => {}
+                            let dropped_frames = health.dropped_frames.max(old.dropped_frames);
+                            health.clone_from(old);
+                            health.dropped_frames = dropped_frames;
                         }
                     }
                 }
@@ -433,7 +417,6 @@ impl PanelModel {
                     self.arrivals.clear();
                     self.identity = LiveIdentityState::default();
                     self.warnings.clear();
-                    self.pending_legacy_resumes.clear();
                     self.snapshot_pending = None;
                     self.snapshot_wanted = state.recording.is_some();
                     self.last_meter = None;
@@ -483,13 +466,10 @@ impl PanelModel {
                 if let Some(recording) = &self.recording {
                     for health in &recording.health.tracks {
                         let slot = WarningSlot::Track(health.track);
-                        if health.revision.is_some() {
-                            self.pending_legacy_resumes.remove(&slot);
-                        }
                         if self
                             .warnings
                             .get(&slot)
-                            .is_some_and(|warning| health.revision > warning.track_revision())
+                            .is_some_and(|warning| Some(health.revision) > warning.track_revision())
                         {
                             self.warnings.remove(&slot);
                             changed = true;
@@ -539,7 +519,7 @@ impl PanelModel {
                         .recording
                         .as_ref()
                         .and_then(|r| r.health.tracks.iter().find(|h| h.track == track))
-                        .and_then(|h| h.revision)
+                        .map(|h| h.revision)
                         .max(
                             self.warnings
                                 .get(&slot)
@@ -548,13 +528,6 @@ impl PanelModel {
                     if revision < latest {
                         return false;
                     }
-                    if matches!(warning, CaptureWarning::TrackResumed { revision: None, .. })
-                        && self.legacy_track_failed(track)
-                    {
-                        self.pending_legacy_resumes.insert(slot, warning.clone());
-                        return false;
-                    }
-                    self.pending_legacy_resumes.remove(&slot);
                 }
                 self.warnings.insert(slot, warning.clone()).as_ref() != Some(warning)
             }
@@ -649,111 +622,6 @@ impl PanelModel {
         self.warnings.values()
     }
 
-    pub(crate) fn has_legacy_tracks(&self) -> bool {
-        self.recording.as_ref().is_some_and(|recording| {
-            recording
-                .health
-                .tracks
-                .iter()
-                .any(|health| health.revision.is_none())
-        }) || self.warnings.values().any(|warning| {
-            matches!(
-                warning,
-                CaptureWarning::TrackDown { revision: None, .. }
-                    | CaptureWarning::TrackResumed { revision: None, .. }
-            )
-        })
-    }
-
-    pub(crate) fn has_legacy_track_failure(&self) -> bool {
-        [Track::Mic, Track::System]
-            .into_iter()
-            .any(|track| self.legacy_track_failed(track))
-    }
-
-    fn legacy_track_failed(&self, track: Track) -> bool {
-        self.recording.as_ref().is_some_and(|recording| {
-            recording
-                .health
-                .tracks
-                .iter()
-                .any(|health| health.track == track && legacy_failure(health))
-        }) || matches!(
-            self.warnings.get(&WarningSlot::Track(track)),
-            Some(CaptureWarning::TrackDown { revision: None, .. })
-        )
-    }
-
-    pub(crate) fn legacy_recovery_hint(&self, state: &broscribe_ipc::DaemonState) -> bool {
-        state.recording.as_ref().is_some_and(|recording| {
-            self.active_session() == Some(&recording.session_id)
-                && recording.health.tracks.iter().any(|health| {
-                    health.revision.is_none()
-                        && health.state == TrackState::Capturing
-                        && self.legacy_track_failed(health.track)
-                })
-        })
-    }
-
-    /// The caller fenced this read against every newer piece of track evidence.
-    /// Only take legacy track health. The stream still owns other state.
-    pub(crate) fn reconcile_legacy_tracks(&mut self, state: broscribe_ipc::DaemonState) -> bool {
-        let Some(recording) = state.recording else {
-            return false;
-        };
-        if self.active_session() != Some(&recording.session_id) {
-            return false;
-        }
-        let mut changed = false;
-        for mut health in recording.health.tracks {
-            let slot = WarningSlot::Track(health.track);
-            if health.revision.is_some()
-                || self
-                    .warnings
-                    .get(&slot)
-                    .and_then(CaptureWarning::track_revision)
-                    .is_some()
-            {
-                continue;
-            }
-            let tracks = &mut self
-                .recording
-                .as_mut()
-                .expect("same recording")
-                .health
-                .tracks;
-            let track = health.track;
-            let recovered = health.state == TrackState::Capturing;
-            if let Some(current) = tracks.iter_mut().find(|current| current.track == track) {
-                if current.revision.is_some() {
-                    continue;
-                }
-                health.dropped_frames = health.dropped_frames.max(current.dropped_frames);
-                changed |= *current != health;
-                *current = health;
-            } else {
-                tracks.push(health);
-                changed = true;
-            }
-            if recovered {
-                if let Some(warning) = self.pending_legacy_resumes.remove(&slot) {
-                    self.warnings.insert(slot, warning);
-                    changed = true;
-                } else if matches!(
-                    self.warnings.get(&slot),
-                    Some(CaptureWarning::TrackDown { .. })
-                ) {
-                    self.warnings.remove(&slot);
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.revision += 1;
-        }
-        changed
-    }
-
     pub(crate) fn track_capture(
         &self,
         recording: &RecordingState,
@@ -770,7 +638,7 @@ impl PanelModel {
                 TrackCaptureState::Waiting
             }
             (false, _, Some(w @ CaptureWarning::TrackResumed { .. }))
-                if w.track_revision() > health.and_then(|h| h.revision) =>
+                if w.track_revision() > health.map(|h| h.revision) =>
             {
                 TrackCaptureState::Capturing
             }
@@ -1034,14 +902,10 @@ impl PanelModel {
         let Some(recording) = self.recording.as_mut().filter(|r| r.session_id == session) else {
             return false;
         };
-        if recording
-            .auto_stop
-            .as_ref()
-            .is_some_and(|held| held.generation > answer.generation)
-        {
+        if recording.auto_stop.generation > answer.generation {
             return false;
         }
-        recording.auto_stop = Some(answer);
+        recording.auto_stop = answer;
         self.revision += 1;
         true
     }
@@ -2077,12 +1941,13 @@ pub fn auto_stop_reason_in(
 }
 
 /// The auto-stop status line, honest about what it relies on.
-pub fn auto_stop_summary_in(locale: Locale, status: Option<&AutoStopStatus>) -> String {
-    let key = match status {
-        None => Key::PanelStopOutdated,
-        Some(status) if status.app.is_none() => Key::PanelStopUnlinked,
-        Some(status) if status.reader_available => Key::PanelStopBoth,
-        Some(_) => Key::PanelStopMic,
+pub fn auto_stop_summary_in(locale: Locale, status: &AutoStopStatus) -> String {
+    let key = if status.app.is_none() {
+        Key::PanelStopUnlinked
+    } else if status.reader_available {
+        Key::PanelStopBoth
+    } else {
+        Key::PanelStopMic
     };
     i18n::t_in(locale, key).into()
 }
@@ -2184,19 +2049,19 @@ pub fn discard_outcome(value: &Value) -> ControlStatus {
     }
 }
 
-/// Whether an observed roster member is one of the confirmed people (same
-/// email, or the same name under case/accent folding).
+/// Whether an observed roster member is one of the confirmed people: the same
+/// email when both have one, else the same name under case/accent folding.
 pub fn observed_confirmed(
     member: &broscribe_readers::RosterMember,
     confirmed: &BTreeMap<String, RosterPerson>,
 ) -> bool {
     let name = folded_name(&member.name);
-    confirmed.values().any(|person| {
-        member
-            .email
-            .as_deref()
-            .is_some_and(|email| person.emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
-            || (!name.is_empty() && folded_name(&person.name) == name)
+    let email = member.email.as_deref().filter(|e| !e.is_empty());
+    confirmed.values().any(|person| match email {
+        Some(email) if !person.emails.is_empty() => {
+            person.emails.iter().any(|e| e.eq_ignore_ascii_case(email))
+        }
+        _ => !name.is_empty() && folded_name(&person.name) == name,
     })
 }
 
@@ -3510,6 +3375,8 @@ mod tests {
             },
         );
         assert!(observed_confirmed(&by_name, &confirmed), "by folded name");
+        let namesake = member("Someone Else", Some("guest@example.com"));
+        assert!(!observed_confirmed(&namesake, &confirmed), "another email");
     }
 
     #[test]
@@ -3777,8 +3644,8 @@ mod tests {
     /// Both tracks capturing, nothing lost, disk not measured yet.
     fn healthy() -> Value {
         json!({ "tracks": [
-            { "track": "mic", "state": "capturing", "dropped_frames": 0, "failures": 0 },
-            { "track": "system", "state": "capturing", "dropped_frames": 0, "failures": 0 }
+            { "track": "mic", "state": "capturing", "revision": 0, "dropped_frames": 0, "failures": 0 },
+            { "track": "system", "state": "capturing", "revision": 0, "dropped_frames": 0, "failures": 0 }
         ] })
     }
 
@@ -7115,23 +6982,20 @@ mod tests {
         let Some(recording) = view.model(cx).recording.as_ref() else {
             return;
         };
-        if let Some(status) = &recording.auto_stop {
-            view.set_auto_stop(
-                &(recording.session_id.clone(), status.clone()),
-                enabled,
-                app_id,
-                window,
-                cx,
-            );
-        }
+        view.set_auto_stop(
+            &(recording.session_id.clone(), recording.auto_stop.clone()),
+            enabled,
+            app_id,
+            window,
+            cx,
+        );
     }
 
     fn recording_auto(session: &str, auto_stop: Value) -> Event {
         let Event::State(mut state) = recording(session) else {
             unreachable!()
         };
-        state.recording.as_mut().unwrap().auto_stop =
-            Some(serde_json::from_value(auto_stop).unwrap());
+        state.recording.as_mut().unwrap().auto_stop = serde_json::from_value(auto_stop).unwrap();
         Event::State(state)
     }
 
@@ -7150,7 +7014,7 @@ mod tests {
 
     fn auto_stop(h: &Harness, cx: &mut TestAppContext) -> Option<AutoStopStatus> {
         h.daemon.read_with(cx, |d, _| {
-            d.panel.recording.as_ref().and_then(|r| r.auto_stop.clone())
+            d.panel.recording.as_ref().map(|r| r.auto_stop.clone())
         })
     }
 
@@ -7315,9 +7179,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn unbound_recordings_link_only_by_choice_and_older_agents_offer_nothing(
-        cx: &mut TestAppContext,
-    ) {
+    fn unbound_recordings_link_only_by_choice(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
         h.event(
             cx,
@@ -7347,13 +7209,6 @@ mod tests {
             h.status(cx, Control::AutoStop),
             Some(ControlStatus::Done { text, .. }) if text.text_in(Locale::EnUs).contains("Synthetic Teams call ends")
         ));
-        // An agent whose state has no automatic stop: nothing to send.
-        h.event(cx, recording("s2"));
-        assert_eq!(auto_stop(&h, cx), None);
-        h.act(cx, |view, window, cx| {
-            set_current_auto_stop(view, true, None, window, cx)
-        });
-        assert_eq!(h.agent.calls().len(), 1);
     }
 
     #[gpui::test]
@@ -7433,7 +7288,10 @@ mod tests {
         assert!(tree.all("auto-stop-switch").is_empty());
         assert_eq!(
             tree.read(tree.find("auto-stop-summary")),
-            ("Status", "Automatic stop needs a newer BroScribe Agent.")
+            (
+                "Status",
+                "Not linked to a call. This recording stops only when you stop it."
+            )
         );
     }
 
@@ -10249,16 +10107,7 @@ mod tests {
             })),
             _ => Err(refusal("synthetic refusal (stale_turn)")),
         });
-        // This fixture represents a current agent. Track reconciliation
-        // for legacy agents has its own tests.
-        h.event(
-            cx,
-            recording_with("s1", |recording| {
-                for track in &mut recording.health.tracks {
-                    track.revision = Some(0);
-                }
-            }),
-        );
+        h.event(cx, recording("s1"));
         h.event(cx, Event::Lagged { dropped: 3 });
         assert_eq!(h.agent.snapshots(), ["s1", "s1"]);
         let shown = turns(&h, cx);
@@ -10440,7 +10289,7 @@ mod tests {
             &TrackHealth {
                 track: Track::Mic,
                 state: TrackState::Waiting,
-                revision: None,
+                revision: 0,
                 dropped_frames: 480,
                 failures: 2,
                 last_error: Some("synthetic device unplugged".into()),
@@ -11991,7 +11840,7 @@ mod tests {
             if let Event::State(state) = &mut ev
                 && let Some(rec) = state.recording.as_mut()
             {
-                rec.auto_stop = Some(AutoStopStatus {
+                rec.auto_stop = AutoStopStatus {
                     enabled: true,
                     app: Some(AutoStopApp {
                         app_id: "zoom".into(),
@@ -12004,7 +11853,7 @@ mod tests {
                         remaining_s: r,
                     }),
                     candidates: Vec::new(),
-                });
+                };
             }
             ev
         };
@@ -12325,9 +12174,7 @@ mod tests {
         let h = Harness::new(cx);
         let visual = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
         visual.simulate_resize(size(Pixels::from(450.), Pixels::from(900.)));
-        let earlier = recording_with("s1", |recording| {
-            recording.health.tracks[1].revision = Some(0);
-        });
+        let earlier = recording("s1");
         h.event(visual, earlier.clone());
         let tree = visual.update(a11y_tree::draw_and_read);
         assert_eq!(
@@ -12340,7 +12187,7 @@ mod tests {
                 track: Track::System,
                 error: "Synthetic disconnected device".into(),
                 retry_in_s: 2.,
-                revision: Some(1),
+                revision: 1,
             },
         };
         h.event(visual, track_down.clone());
@@ -12370,7 +12217,7 @@ mod tests {
         h.event(
             visual,
             recording_with("s1", |recording| {
-                recording.health.tracks[1].revision = Some(3);
+                recording.health.tracks[1].revision = 3;
             }),
         );
         // A late warning for the earlier failure must not undo the snapshot.
@@ -12380,7 +12227,7 @@ mod tests {
             visual,
             recording_with("s1", |recording| {
                 recording.health.tracks[1].state = TrackState::Restarting;
-                recording.health.tracks[1].revision = Some(2);
+                recording.health.tracks[1].revision = 2;
             }),
         );
         let tree = visual.update(a11y_tree::draw_and_read);
@@ -12392,7 +12239,7 @@ mod tests {
 
         let down = recording_with("s1", |recording| {
             recording.health.tracks[1].state = TrackState::Waiting;
-            recording.health.tracks[1].revision = Some(4);
+            recording.health.tracks[1].revision = 4;
         });
         h.event(visual, down.clone());
         // A current resumed event works even before its snapshot.
@@ -12403,7 +12250,7 @@ mod tests {
                 warning: CaptureWarning::TrackResumed {
                     track: Track::System,
                     gap_s: 2.,
-                    revision: Some(6),
+                    revision: 6,
                 },
             },
         );
@@ -12440,277 +12287,6 @@ mod tests {
             tree.read(tree.find("meter-others")),
             ("Meter", "Others: capture status unavailable")
         );
-    }
-
-    #[gpui::test]
-    fn r11_legacy_track_recovery_requires_a_fresh_same_session_read(cx: &mut TestAppContext) {
-        use crate::ui::a11y_tree;
-
-        let h = Harness::new(cx);
-        let earlier = recording("s1");
-        let Event::State(state) = &earlier else {
-            unreachable!()
-        };
-        let healthy = serde_json::to_value(state).unwrap();
-        let other = serde_json::to_value(match recording("s2") {
-            Event::State(state) => state,
-            _ => unreachable!(),
-        })
-        .unwrap();
-        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
-        let visor = |visual: &mut gpui::VisualTestContext| {
-            let tree = visual.update(a11y_tree::draw_and_read);
-            tree.read(tree.find("visor-context")).1.to_owned()
-        };
-        let failed = "Me is being recorded · Others has a problem";
-        let track_down = |error: &str| Event::CaptureWarning {
-            session_id: "s1".into(),
-            warning: CaptureWarning::TrackDown {
-                track: Track::System,
-                error: error.into(),
-                retry_in_s: 2.,
-                revision: None,
-            },
-        };
-        h.event(&mut visual, earlier.clone());
-        h.event(&mut visual, track_down("Synthetic disconnected device"));
-        assert_eq!(visor(&mut visual), failed);
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(other.clone()),
-            _ => Ok(json!({})),
-        });
-        h.event(&mut visual, earlier.clone());
-        assert_eq!(
-            visor(&mut visual),
-            failed,
-            "unsolicited or other-session state"
-        );
-        let mut stale = Some(healthy.clone());
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(stale.take().unwrap_or_else(|| json!({}))),
-            _ => Ok(json!({})),
-        });
-        h.daemon.update(&mut visual, |daemon, cx| {
-            daemon.received(earlier.clone(), cx);
-            daemon.received(track_down("Synthetic device failed again"), cx);
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            visor(&mut visual),
-            failed,
-            "a read issued before the latest warning"
-        );
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(healthy.clone()),
-            _ => Ok(json!({})),
-        });
-        h.event(&mut visual, Event::Lagged { dropped: 1 });
-        h.event(&mut visual, earlier);
-        assert_eq!(visor(&mut visual), "Me and Others are being recorded");
-        assert!(
-            h.agent
-                .calls()
-                .iter()
-                .any(|call| matches!(call, Call::Status))
-        );
-    }
-
-    #[gpui::test]
-    fn r14_legacy_resume_retries_one_failed_status_without_another_event(cx: &mut TestAppContext) {
-        use std::time::Duration;
-
-        let h = Harness::new(cx);
-        let earlier = recording("s1");
-        let Event::State(state) = &earlier else {
-            unreachable!()
-        };
-        let healthy = serde_json::to_value(state).unwrap();
-        h.event(cx, earlier);
-        h.event(
-            cx,
-            Event::CaptureWarning {
-                session_id: "s1".into(),
-                warning: CaptureWarning::TrackDown {
-                    track: Track::System,
-                    error: "Synthetic disconnected device".into(),
-                    retry_in_s: 2.,
-                    revision: None,
-                },
-            },
-        );
-        let mut first = true;
-        h.agent.answer(move |call| match call {
-            Call::Status if std::mem::take(&mut first) => {
-                Err(IpcError::new("unavailable", "synthetic status failure"))
-            }
-            Call::Status => Ok(healthy.clone()),
-            _ => Ok(json!({})),
-        });
-        h.event(
-            cx,
-            Event::CaptureWarning {
-                session_id: "s1".into(),
-                warning: CaptureWarning::TrackResumed {
-                    track: Track::System,
-                    gap_s: 7.,
-                    revision: None,
-                },
-            },
-        );
-        let reads = || {
-            h.agent
-                .calls()
-                .iter()
-                .filter(|call| matches!(call, Call::Status))
-                .count()
-        };
-        assert_eq!(reads(), 1);
-        cx.executor().advance_clock(Duration::from_secs(2));
-        cx.run_until_parked();
-        assert_eq!(reads(), 2);
-        h.daemon.read_with(cx, |daemon, _| {
-            let model = &daemon.panel;
-            let record = model.recording.as_ref().unwrap();
-            let capture = model.track_capture(record, Track::System);
-            assert!(capture.state == TrackCaptureState::Capturing);
-            assert!(capture.resumed.is_some());
-        });
-    }
-
-    #[gpui::test]
-    fn legacy_gap_is_shown_only_after_a_fresh_same_session_recovery(cx: &mut TestAppContext) {
-        let h = Harness::new(cx);
-        let earlier = recording("s1");
-        let Event::State(state) = &earlier else {
-            unreachable!()
-        };
-        let healthy = serde_json::to_value(state).unwrap();
-        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
-        h.event(&mut visual, earlier);
-        h.event(
-            &mut visual,
-            Event::CaptureWarning {
-                session_id: "s1".into(),
-                warning: CaptureWarning::TrackDown {
-                    track: Track::System,
-                    error: "Synthetic device failure".into(),
-                    retry_in_s: 2.,
-                    revision: None,
-                },
-            },
-        );
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(healthy.clone()),
-            _ => Ok(json!({})),
-        });
-        h.daemon.update(&mut visual, |daemon, cx| {
-            daemon.received(
-                Event::CaptureWarning {
-                    session_id: "s1".into(),
-                    warning: CaptureWarning::TrackResumed {
-                        track: Track::System,
-                        gap_s: 7.,
-                        revision: None,
-                    },
-                },
-                cx,
-            );
-            let model = &daemon.panel;
-            let capture = model.track_capture(model.recording.as_ref().unwrap(), Track::System);
-            assert!(capture.state == TrackCaptureState::Waiting);
-            assert!(capture.resumed.is_none());
-        });
-        visual.run_until_parked();
-        h.daemon.read_with(&visual, |daemon, _| {
-            let model = &daemon.panel;
-            let recording = model.recording.as_ref().unwrap();
-            let capture = model.track_capture(recording, Track::System);
-            assert!(capture.state == TrackCaptureState::Capturing);
-            assert_eq!(
-                capture
-                    .resumed
-                    .map(|warning| capture_warning_text_in(Locale::EnUs, warning))
-                    .as_deref(),
-                Some("System audio is back. The 7 s gap is kept as silence."),
-            );
-            assert!(model.track_capture(recording, Track::Mic).resumed.is_none());
-        });
-    }
-
-    #[gpui::test]
-    fn r12_stale_legacy_status_cannot_clear_a_post_lag_track_failure(cx: &mut TestAppContext) {
-        use crate::ui::a11y_tree;
-
-        let h = Harness::new(cx);
-        let healthy = recording("s1");
-        let retrying = recording_with("s1", |recording| {
-            let system = &mut recording.health.tracks[1];
-            system.state = TrackState::Waiting;
-            system.failures = 2;
-            system.dropped_frames = 480;
-        });
-        let status = |event: &Event| match event {
-            Event::State(state) => serde_json::to_value(state).unwrap(),
-            _ => unreachable!(),
-        };
-        let stale_reply = status(&healthy);
-        let retrying_reply = status(&retrying);
-        let mut first_reply = Some(stale_reply);
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(first_reply.take().unwrap_or_else(|| retrying_reply.clone())),
-            _ => Ok(json!({})),
-        });
-        h.event(cx, healthy.clone());
-        h.event(
-            cx,
-            Event::CaptureWarning {
-                session_id: "s1".into(),
-                warning: CaptureWarning::TrackDown {
-                    track: Track::System,
-                    error: "Synthetic disconnected device".into(),
-                    retry_in_s: 2.,
-                    revision: None,
-                },
-            },
-        );
-        h.daemon.update(cx, |daemon, cx| {
-            daemon.received(healthy.clone(), cx);
-            daemon.received(Event::Lagged { dropped: 2 }, cx);
-            daemon.received(retrying, cx);
-        });
-        cx.run_until_parked();
-
-        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
-        let visor = |visual: &mut gpui::VisualTestContext| {
-            let tree = visual.update(a11y_tree::draw_and_read);
-            tree.read(tree.find("visor-context")).1.to_owned()
-        };
-        assert_eq!(
-            visor(&mut visual),
-            "Me is being recorded · Others has a problem"
-        );
-        h.daemon.read_with(&visual, |daemon, _| {
-            let health = &daemon.panel.recording.as_ref().unwrap().health.tracks[1];
-            assert_eq!(health.failures, 2);
-            assert_eq!(health.dropped_frames, 480);
-        });
-        assert_eq!(
-            h.agent
-                .calls()
-                .iter()
-                .filter(|call| matches!(call, Call::Status))
-                .count(),
-            2,
-            "ordinarily one request in flight, then a fresh read after the snapshot"
-        );
-
-        let recovered = status(&healthy);
-        live_agent(&h, move |call| match call {
-            Call::Status => Ok(recovered.clone()),
-            _ => Ok(json!({})),
-        });
-        h.event(&mut visual, healthy);
-        assert_eq!(visor(&mut visual), "Me and Others are being recorded");
     }
 
     #[gpui::test]

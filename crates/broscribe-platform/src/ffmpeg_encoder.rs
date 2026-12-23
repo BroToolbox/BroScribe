@@ -180,16 +180,36 @@ impl AudioEncoder for FfmpegEncoder {
             .scratch_dir(out)
             .ok_or_else(|| Error::InvalidInput("missing AAC output name".into()))?;
         let work = work_dir(&scratch)?;
-        let mut parts = Vec::with_capacity(tracks.len());
+        let parts: Vec<PathBuf> = (0..tracks.len())
+            .map(|i| work.path().join(format!("track-{i}.m4a")))
+            .collect();
+        // Two at a time: a recording's two tracks run side by side, and an
+        // import with many participants does not start a process for each.
         let mut encoded = Vec::with_capacity(tracks.len());
-        for (i, track) in tracks.iter_mut().enumerate() {
-            let part = work.path().join(format!("track-{i}.m4a"));
-            let frames = self.encode_part(ffmpeg, &part, settings, track)?;
-            parts.push(part);
-            encoded.push(EncodedTrack {
-                title: track.title.to_string(),
-                frames,
-            });
+        for (pair, parts) in tracks.chunks_mut(2).zip(parts.chunks(2)) {
+            encoded.extend(std::thread::scope(|scope| {
+                let running: Vec<_> = pair
+                    .iter_mut()
+                    .zip(parts)
+                    .map(|(track, part)| {
+                        scope.spawn(move || {
+                            let frames = self.encode_part(ffmpeg, part, settings, track)?;
+                            Ok(EncodedTrack {
+                                title: track.title.to_string(),
+                                frames,
+                            })
+                        })
+                    })
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|track| {
+                        track
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?);
         }
         let titles: Vec<&str> = tracks.iter().map(|t| t.title).collect();
         let muxed = work.path().join("audio.m4a");
@@ -442,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_two_enabled_tracks_when_ffmpeg_is_installed() {
+    fn encodes_enabled_tracks_in_order_when_ffmpeg_is_installed() {
         let encoder = FfmpegEncoder::locate();
         let decoder = FfmpegDecoder::locate();
         if !encoder.is_available() || !decoder.is_available() {
@@ -458,6 +478,7 @@ mod tests {
         };
         let mut mic = SliceSource::new(tone(440.0));
         let mut system = SliceSource::new(vec![0.0; 8_000]);
+        let mut guest = SliceSource::new(vec![0.0; 4_000]);
         let written = encoder
             .encode(
                 &out,
@@ -471,11 +492,18 @@ mod tests {
                         title: "system",
                         source: &mut system,
                     },
+                    EncoderTrack {
+                        title: "guest",
+                        source: &mut guest,
+                    },
                 ],
             )
             .unwrap();
-        assert_eq!(written[0].frames, 16_000);
-        assert_eq!(written[1].frames, 8_000);
+        let written: Vec<_> = written.iter().map(|t| (&*t.title, t.frames)).collect();
+        assert_eq!(
+            written,
+            [("mic", 16_000), ("system", 8_000), ("guest", 4_000)]
+        );
         assert!(!dir.path().read_dir().unwrap().any(|e| {
             e.unwrap()
                 .file_name()
@@ -495,14 +523,14 @@ mod tests {
         }
 
         let info = decoder.probe(&out).unwrap();
-        assert_eq!(info.audio_tracks, 2);
+        assert_eq!(info.audio_tracks, 3);
         let mut sink = CollectSink::default();
         decoder.decode_track(&out, 0, &mut sink).unwrap();
         let peak = sink.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.3, "mic track peak {peak}");
         // Every final recording on Linux is read back this way: an intact
         // file must report nothing lost, or none could be saved.
-        for index in 0..2 {
+        for index in 0..3 {
             let mut sink = CollectSink::default();
             crate::symphonia_decoder::SymphoniaDecoder
                 .decode_track(&out, index, &mut sink)
@@ -524,6 +552,70 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// Five tracks run as two, two and one; the last one fails.
+    #[test]
+    #[cfg(unix)]
+    fn tracks_are_encoded_two_at_a_time_and_a_failure_leaves_nothing() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        #[derive(Default)]
+        struct Seen {
+            started: Vec<usize>,
+            running: usize,
+            most: usize,
+        }
+        struct Track<'a>(usize, &'a Mutex<Seen>);
+        impl crate::PcmSource for Track<'_> {
+            fn read(&mut self, _: &mut [f32]) -> Result<usize> {
+                {
+                    let mut seen = self.1.lock().unwrap();
+                    seen.started.push(self.0);
+                    seen.running += 1;
+                    seen.most = seen.most.max(seen.running);
+                }
+                if self.0 == 4 {
+                    return Err(Error::Internal("synthetic source failure".into()));
+                }
+                // Waits for the other one of its pair.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !self.1.lock().unwrap().started.contains(&(self.0 ^ 1)) {
+                    if Instant::now() > deadline {
+                        return Err(Error::Internal("the other track has not started".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.1.lock().unwrap().running -= 1;
+                Ok(0)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join("ffmpeg");
+        crate::fakes::write_script(&ffmpeg, "#!/bin/sh\nexec cat >/dev/null\n");
+        let seen = Mutex::new(Seen::default());
+        let mut sources: Vec<_> = (0..5).map(|n| Track(n, &seen)).collect();
+        let mut tracks: Vec<_> = sources
+            .iter_mut()
+            .map(|source| EncoderTrack {
+                title: "synthetic",
+                source,
+            })
+            .collect();
+        let error = FfmpegEncoder::with_binary(Some(ffmpeg))
+            .encode(
+                &dir.path().join("audio.m4a"),
+                &EncodeSettings::speech(16_000),
+                &mut tracks,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("synthetic source failure"));
+        let mut seen = seen.into_inner().unwrap();
+        assert_eq!(seen.most, 2);
+        seen.started[..2].sort_unstable();
+        seen.started[2..4].sort_unstable();
+        assert_eq!(seen.started, [0, 1, 2, 3, 4]);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1, "only ffmpeg");
     }
 
     #[test]

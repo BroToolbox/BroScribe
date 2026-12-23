@@ -95,9 +95,12 @@ broscribe templates result m-1a2b3c follow-up-email --json
 broscribe search --in template --query-stdin --json <<'EOF'
 {"query": "budget"}
 EOF
+broscribe search --in summary --query-stdin --json <<'EOF'
+{"query": "renewal risk"}
+EOF
 ```
 
-`stale: true` means the result predates changes to the transcript, its names or the meeting date. `search --in template` is keyword only and takes no filters besides `--limit`.
+`stale: true` means the result predates changes to the transcript, its names or the meeting date. `search --in summary` finds words of the meeting summaries, also when nobody said them. It and `--in template` are keyword only and take no filters besides `--limit`.
 
 One meeting as a single document (transcript, summary, decisions, action items as a table, template results), names filled in:
 

@@ -975,6 +975,7 @@ pub enum AudioSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeetingEditKind {
     Rename,
+    ChangeDate,
     AddTag,
     RemoveTag,
     MarkDone,
@@ -1002,6 +1003,7 @@ impl MeetingEditKind {
         use crate::i18n::Key;
         match self {
             Self::Rename => Key::MeetingEditRename,
+            Self::ChangeDate => Key::MeetingEditChangeDate,
             Self::AddTag => Key::MeetingEditAddTag,
             Self::RemoveTag => Key::MeetingEditRemoveTag,
             Self::MarkDone => Key::MeetingEditMarkDone,
@@ -2184,6 +2186,20 @@ fn edit_tags(
     })
 }
 
+/// Changes the date and captures the Undo values under the same writer lock.
+fn edit_start(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    start: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(ops::StartOutcome, Option<history::FieldEdit>)> {
+    ops::with_index(lib, |tx, index| {
+        history::Scope::Start.record(lib, id, || {
+            ops::set_meeting_start(tx, index, data_dir, id, &start.into())
+        })
+    })
+}
+
 /// Tags typed in a tag field, comma-separated, trimmed, empty ones dropped.
 /// Every entry is a literal tag to add (a typed `-x` adds `-x`); removing is
 /// the chip's own action. Shared by the meeting header and the recording
@@ -2391,6 +2407,10 @@ fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec
 #[derive(Clone, Debug, PartialEq)]
 enum SavedEdit {
     Message(Key),
+    Date {
+        saved: Key,
+        suffix: Option<Key>,
+    },
     Split {
         time: String,
         speaker: SpeakerId,
@@ -2629,6 +2649,9 @@ impl Notice {
                 };
                 let saved = match edit {
                     SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
+                    SavedEdit::Date { saved, suffix } => {
+                        with_suffix(i18n::t_in(locale, *saved).to_owned(), *suffix)
+                    }
                     SavedEdit::Replaced { count, suffix, .. } => with_suffix(
                         i18n::plural_in(locale, i18n::PluralKey::MeetingReplaceSaved, *count),
                         *suffix,
@@ -2765,6 +2788,7 @@ struct SpeakerFocusReturn {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum EditTarget {
     Title,
+    Date,
     Notes,
     Merge,
     Replace,
@@ -3097,6 +3121,7 @@ pub struct MeetingView {
     library_match: Option<(u32, Vec<String>)>,
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
+    pending_generated: Option<MeetingTab>,
     find_input: Entity<InputState>,
     find_open: bool,
     find_hits: Vec<usize>,
@@ -3141,6 +3166,9 @@ pub struct MeetingView {
     rename_form_focus: gpui::FocusHandle,
     rename_save_focus: gpui::FocusHandle,
     rename_opener: Option<gpui::FocusHandle>,
+    /// The open date field of an imported meeting.
+    date_edit: Option<(Entity<kit::DateField>, gpui::Subscription)>,
+    date_form_focus: gpui::FocusHandle,
     tag_focus: HashMap<String, gpui::FocusHandle>,
     overview: overview::Overview,
     speaker_focus: HashMap<(SpeakerId, SpeakerControl), gpui::FocusHandle>,
@@ -3251,6 +3279,10 @@ impl MeetingView {
                 if let Some((input, _)) = &this.rename {
                     update(input, Key::MeetingHeaderTitle);
                 }
+                if let Some((field, _)) = &this.date_edit {
+                    let name = i18n::t(Key::ImportDate, cx);
+                    field.update(cx, |field, cx| field.relabel(name, name, cx));
+                }
                 if let Some(edit) = &this.transcript_text_edit {
                     edit.textarea.update(cx, |input, cx| {
                         input.set_placeholder(i18n::t(Key::MeetingLineText, cx), window, cx);
@@ -3288,6 +3320,11 @@ impl MeetingView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
+            cx.observe_in(
+                &state.read(cx).activity().clone(),
+                window,
+                |this, _, window, cx| this.state_changed(window, cx),
+            ),
             cx.observe(
                 &state.read(cx).model_catalog().clone(),
                 |this, catalog, cx| {
@@ -3462,6 +3499,7 @@ impl MeetingView {
             library_match: None,
             pending_library_match: None,
             pending_library_command: None,
+            pending_generated: None,
             find_input,
             find_open: false,
             find_hits: Vec::new(),
@@ -3505,6 +3543,8 @@ impl MeetingView {
             rename_form_focus: cx.focus_handle(),
             rename_save_focus: cx.focus_handle(),
             rename_opener: None,
+            date_edit: None,
+            date_form_focus: cx.focus_handle(),
             tag_focus: HashMap::new(),
             overview: overview::Overview::default(),
             speaker_focus: HashMap::new(),
@@ -3791,7 +3831,11 @@ impl MeetingView {
         let step = if forward { 1 } else { tabs.len() - 1 };
         let section = tabs[(self.selected_tab() + step) % tabs.len()].0;
         self.set_tab(section, cx);
-        match section {
+        self.focus_tab(section, window, cx);
+    }
+
+    fn focus_tab(&mut self, tab: MeetingTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
             MeetingTab::Transcript => {
                 if let Some(row) = self.active_transcript_row() {
                     self.select_entry(row, window, cx);
@@ -4524,6 +4568,8 @@ impl MeetingView {
             }
         }
         self.data = Some(data);
+        // A job already running when the page opens: its end is a change too.
+        self.job_display = self.job_display(cx);
         for seg_ids in closed_editors {
             self.remeasure_transcript_line(&seg_ids);
         }
@@ -4551,6 +4597,9 @@ impl MeetingView {
         }
         if let Some(command) = self.pending_library_command.take() {
             self.open_library_command(command, window, cx);
+        }
+        if let Some(tab) = self.pending_generated.take() {
+            self.open_generated(tab, window, cx);
         }
         // A meeting can receive focus while it is still loading. Transfer
         // that focus when its transcript arrives if the user has stayed there.
@@ -4619,6 +4668,22 @@ impl MeetingView {
         } else {
             self.pending_library_match = Some(focus);
         }
+    }
+
+    /// Shows the summary (Overview) or the template results (Templates) that
+    /// a search found, once the meeting is read.
+    pub(crate) fn open_generated(
+        &mut self,
+        tab: MeetingTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.is_none() {
+            self.pending_generated = Some(tab);
+            return;
+        }
+        self.set_tab(tab, cx);
+        self.focus_tab(tab, window, cx);
     }
 
     fn reveal_library_match(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4694,12 +4759,14 @@ impl MeetingView {
         let mut completed_triggered = false;
         if completed != self.seen_jobs_completed {
             self.seen_jobs_completed = completed;
-            // A finished job may have been our playback cache.
+            // A finished job may have been our playback cache. While Activity
+            // still shows the meeting's job, its end below loads the page.
             completed_triggered = self.playback.cache_job.is_some()
-                || self.data.as_ref().is_some_and(|d| {
-                    d.processing_job.is_some()
-                        || d.meeting.processing.status != ProcessingStatus::Done
-                });
+                || self.job_display.processing.is_none()
+                    && self.data.as_ref().is_some_and(|d| {
+                        d.processing_job.is_some()
+                            || d.meeting.processing.status != ProcessingStatus::Done
+                    });
             reload |= completed_triggered;
         }
         if let Some(PlaybackCause::CacheJob(stored)) = failure
@@ -6737,6 +6804,15 @@ impl MeetingView {
             self.cancel_transcript_split_edit(window, cx);
         } else if self.rename.is_some() && self.rename_form_focus.contains_focused(window, cx) {
             self.cancel_rename(window, cx);
+        } else if let Some(field) = self.date_edit.as_ref().map(|(field, _)| field.clone())
+            && self.date_form_focus.contains_focused(window, cx)
+        {
+            // An open calendar closes first, back to its button.
+            if field.update(cx, |field, cx| field.close(window, cx)) {
+                field.focus_handle(cx).focus(window, cx);
+            } else {
+                self.close_date(window, cx);
+            }
         } else if self.tag_open && self.tag_input.read(cx).focus_handle(cx).is_focused(window) {
             self.close_tag(window, cx);
         } else if find_focused && self.transcript_menu.is_none() {
@@ -6805,6 +6881,91 @@ impl MeetingView {
                     MeetingCause::Command(e),
                 ),
                 Err(e) => Notice::failed(Key::MeetingFailureRename, &e),
+            },
+        );
+    }
+
+    /// "Change date…": a date and time field with the start shown now.
+    fn open_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.date_edit.is_none() {
+            let Some(shown) = self.shown_start() else {
+                return;
+            };
+            self.edit_status.remove(&EditTarget::Date);
+            let field = cx.new(|cx| {
+                let name = i18n::t(Key::ImportDate, cx);
+                let mut field = kit::DateField::date_time("meeting-date", name, name, window, cx);
+                field.set_date_time(Some(shown), window, cx);
+                field
+            });
+            let changed = cx.subscribe(&field, |_, _, _: &kit::DateFieldEvent, cx| cx.notify());
+            self.date_edit = Some((field, changed));
+        }
+        if let Some((field, _)) = &self.date_edit {
+            field.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restore = self.date_form_focus.contains_focused(window, cx);
+        self.date_edit = None;
+        if restore {
+            self.delete_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The start in local time, to the minute the field can show.
+    fn shown_start(&self) -> Option<chrono::NaiveDateTime> {
+        use chrono::Timelike as _;
+        let start = self.data.as_ref()?.meeting.started_at;
+        let local = start.with_timezone(&chrono::Local).naive_local();
+        local.with_second(0)?.with_nanosecond(0)
+    }
+
+    /// The date in the open field, when it can be saved. The date shown can
+    /// be saved as it is while it is only the file's: that confirms it.
+    fn date_draft(&self, cx: &App) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        use chrono::TimeZone as _;
+        let value = self.date_value(cx)?;
+        if Some(value) == self.shown_start() {
+            let meeting = &self.data.as_ref()?.meeting;
+            return (!meeting.started_at_known).then_some(meeting.started_at);
+        }
+        let start = chrono::Local.from_local_datetime(&value).earliest()?;
+        Some(start.fixed_offset())
+    }
+
+    /// The day and time in the open field, whether or not it can be saved.
+    fn date_value(&self, cx: &App) -> Option<chrono::NaiveDateTime> {
+        self.date_edit.as_ref()?.0.read(cx).date_time_value(cx)
+    }
+
+    fn submit_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.date_draft(cx) else {
+            return;
+        };
+        let sent = self.date_value(cx);
+        let id = self.meeting_id.clone();
+        let data_dir = self.state.read(cx).paths().data_dir.clone();
+        self.run_reversible_write(
+            EditTarget::Date,
+            history::Scope::Start,
+            MeetingEditKind::ChangeDate,
+            Key::MeetingWaitSave,
+            window,
+            cx,
+            move |lib, _| edit_start(lib, &data_dir, &id, start),
+            move |view, result, window, cx| match result {
+                Ok(outcome) => {
+                    // A date picked while this one was saved stays.
+                    if view.date_value(cx) == sent {
+                        view.close_date(window, cx);
+                    }
+                    history::date_notice(&outcome, Key::MeetingEditDateSaved)
+                }
+                Err(e) => Notice::failed(Key::MeetingFailureDate, &e),
             },
         );
     }
@@ -11485,6 +11646,116 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_imported_meetings_date_changes_in_place_and_undo_restores_it(cx: &mut TestAppContext) {
+        let (window, _app, lib, s, _dir) = open_edited(cx, |meeting, _| {
+            meeting.source = broscribe_core::schema::Source::Import;
+        });
+        let start = || {
+            let meeting = lib.load_meeting(&s.meeting).unwrap();
+            (meeting.started_at, ops::MeetingStart::from(&meeting))
+        };
+        let before = start();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
+        let chosen = day.and_hms_opt(9, 30, 0).unwrap();
+        let later = day.and_hms_opt(11, 0, 0).unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.open_date(window, cx);
+                let field = view.date_edit.as_ref().unwrap().0.clone();
+                field.update(cx, |field, cx| {
+                    field.set_date_time(Some(chosen), window, cx);
+                });
+                view.submit_date(window, cx);
+                // Picked while the first date is being saved.
+                field.update(cx, |field, cx| {
+                    field.set_date_time(Some(later), window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let local = |at: chrono::DateTime<chrono::FixedOffset>| {
+            at.with_timezone(&chrono::Local).naive_local()
+        };
+        assert_eq!(local(start().0), chosen);
+        window
+            .update(cx, |view, window, cx| {
+                assert_eq!(view.date_value(cx), Some(later), "the form keeps it");
+                view.submit_date(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(local(start().0), later);
+        for earlier in [Some(chosen), None] {
+            window
+                .update(cx, |view, window, cx| {
+                    assert!(view.date_edit.is_none());
+                    view.replay_edit(false, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if let Some(earlier) = earlier {
+                assert_eq!(local(start().0), earlier);
+            }
+        }
+        assert_eq!(start(), before);
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_calendar_then_the_date_form_and_returns_to_more(cx: &mut TestAppContext) {
+        let (_, app, _, _, _dir) = open_edited(cx, |meeting, _| {
+            meeting.source = broscribe_core::schema::Source::Import;
+        });
+        let (shell, window) = meeting_test_shell(cx, app, gpui::size(px(1400.), px(900.)));
+        let view = shell.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| {
+            let keys = crate::ui::keymap::key_bindings(cx);
+            cx.bind_keys(keys);
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+        });
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
+        let picked = day.and_hms_opt(9, 30, 0);
+        view.update_in(&mut visual, |view, window, cx| {
+            view.open_date(window, cx);
+            let field = view.date_edit.as_ref().unwrap().0.clone();
+            field.update(cx, |field, cx| field.set_date_time(picked, window, cx));
+        });
+        let press = |visual: &mut gpui::VisualTestContext, key| {
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            press_key(visual, key);
+            visual.run_until_parked();
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+        };
+        let calendar = |visual: &mut gpui::VisualTestContext| {
+            view.read_with(visual, |view, cx| {
+                let (field, _) = view.date_edit.as_ref().expect("the date form");
+                field.read(cx).is_open(cx)
+            })
+        };
+        // As it opens, inside the calendar, and back on the date button with
+        // the calendar still open, where the page gets the key first.
+        for place in ["", "Next month", "Date, "] {
+            press(&mut visual, "enter");
+            assert!(place.is_empty() || kit::tab_to(&mut visual, place));
+            assert!(calendar(&mut visual), "open, with focus on {place:?}");
+            press(&mut visual, "escape");
+            assert!(!calendar(&mut visual), "closed from {place:?}");
+            assert_eq!(view.read_with(&visual, |v, cx| v.date_value(cx)), picked);
+        }
+        visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let named = |name: &str| tree.nodes.iter().any(|node| node.name.starts_with(name));
+        assert!(named("Data, ") && !named("Date, "));
+        press(&mut visual, "escape");
+        visual.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.date_edit.is_none());
+            assert!(view.delete_focus.is_focused(window), "focus is on More");
+        });
+    }
+
+    #[gpui::test]
     fn rename_sends_the_title_on_stdin_and_keeps_the_draft_when_refused(cx: &mut TestAppContext) {
         let (window, _app, lib, s, dir) = open_edited(cx, |_, _| {});
         reply(
@@ -14775,6 +15046,7 @@ mod tests {
             menu(&mut visual),
             [
                 "Rename",
+                "Change date…",
                 "Copy transcript",
                 "Transcribe again…",
                 "When the recording is deleted",
@@ -14927,6 +15199,7 @@ mod tests {
         let reveal = NativePlatform::host_platform().reveal_object_label("recording");
         let commands = [
             "Rename",
+            "Change date…",
             "Copy transcript",
             "Copy summary",
             "Transcribe again…",
@@ -15094,6 +15367,127 @@ mod tests {
         );
     }
 
+    /// A job run by another process: only the queue knows its percent.
+    struct Elsewhere {
+        lease: broscribe_core::queue::LeaseHandle,
+        stored: std::sync::mpsc::Receiver<u8>,
+        _listener: broscribe_core::queue::StoredPercents,
+    }
+
+    impl Elsewhere {
+        fn run(lib: &Library, job: &broscribe_core::queue::JobId) -> Self {
+            let queue = Queue::open(lib.root())
+                .unwrap()
+                .with_heartbeat(Duration::from_millis(5));
+            let lease = queue
+                .claim(lib, job, &*NativePlatform::process_probe())
+                .unwrap()
+                .unwrap();
+            let (sender, stored) = std::sync::mpsc::channel();
+            let listener = std::sync::Arc::new(sender);
+            lease.report_to(&listener);
+            Self {
+                lease,
+                stored,
+                _listener: listener,
+            }
+        }
+
+        fn store(&self, percent: u8) {
+            self.lease.advance(percent);
+            let stored = self.stored.recv_timeout(Duration::from_secs(10));
+            assert_eq!(stored, Ok(percent));
+        }
+    }
+
+    #[gpui::test]
+    fn an_open_draft_shows_the_percent_of_its_final_pass(cx: &mut TestAppContext) {
+        let session = "s-20260109-120000-beef";
+        let (handle, app, lib, _, _dir) = open_edited(cx, |m, _| {
+            m.source = broscribe_core::schema::Source::Recording;
+            m.source_id = Some(format!("recording:{session}"));
+            m.processing.status = ProcessingStatus::Provisional;
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        // While the session still records, its own row is not the draft's job.
+        use crate::jobs::activity::{ActiveRecordingSnapshot, DaemonActivitySnapshot};
+        let feed = app.read_with(&visual, |app, _| app.activity().clone());
+        let recording = DaemonActivitySnapshot {
+            active: Some(ActiveRecordingSnapshot {
+                session_id: session.into(),
+                title: None,
+                paused: false,
+                started_at: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for snapshot in [recording, DaemonActivitySnapshot::default()] {
+            feed.update(&mut visual, |feed, cx| {
+                feed.authorize_daemon_for_tests(snapshot, cx);
+            });
+            handle
+                .update(&mut visual, |view, _, cx| {
+                    assert!(view.job_display(cx).processing.is_none());
+                })
+                .unwrap();
+        }
+        let job = lib
+            .write(|tx| {
+                Queue::open(lib.root())?.enqueue(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session, "journal_dir": "synthetic"}),
+                )
+            })
+            .unwrap();
+        let final_pass = Elsewhere::run(&lib, &job);
+        final_pass.store(42);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                let data = view.data.as_ref().unwrap();
+                assert_eq!(data.processing_job, Some(header::HeaderJob::Running));
+                assert!(view.transcribe_again_unavailable(data).is_some());
+            })
+            .unwrap();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for (id, expected) in [
+            (
+                "meeting-processing",
+                (
+                    "Status",
+                    "Draft transcript · the final transcript replaces it when it’s ready",
+                ),
+            ),
+            (
+                "meeting-processing-percent",
+                ("Label", "Transcribing · 42%"),
+            ),
+        ] {
+            assert_eq!(tree.read(tree.find(id)), expected);
+        }
+
+        // Opened while the pass runs, the page also notices that it failed.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.job_display = header::JobDisplay::default();
+                view.reload(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        final_pass.lease.fail_terminal(&lib, "synthetic").unwrap();
+        final_pass.lease.release(&lib).unwrap();
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.data.as_ref().unwrap().processing_job, None);
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn meeting_header_processing_and_load_states_offer_bound_recovery(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
@@ -15139,36 +15533,46 @@ mod tests {
             report(&mut visual, "meeting-processing").1,
             "Queued · 1 job ahead"
         );
-        app.update(&mut visual, |app, cx| {
-            app.daemon_progress(
-                &broscribe_ipc::JobProgress {
-                    job_id: job.as_str().into(),
-                    kind: broscribe_core::queue::REPROCESS_KIND.into(),
+        let elsewhere = Elsewhere::run(&lib, &job);
+        elsewhere.store(42);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        assert_eq!(
+            report(&mut visual, "meeting-processing"),
+            ("Status".to_owned(), "Transcribing".to_owned()),
+            "the announced status must not change with the percentage"
+        );
+        // Without a library watcher, each event makes the page look again. Its
+        // own percent, here of a replaced worker, is never shown.
+        for (stored, told) in [(50, 0.7), (61, 0.8)] {
+            elsewhere.store(stored);
+            let mut batch = crate::jobs::WorkerBatch::default();
+            batch.push(crate::jobs::WorkerMsg::Progress(
+                crate::jobs::ProgressEvent {
+                    event: crate::jobs::ProgressEventKind::Progress,
+                    job_id: Some(job.to_string()),
+                    kind: Some(broscribe_core::queue::REPROCESS_KIND.into()),
                     meeting_id: Some(fixture.meeting.clone()),
-                    phase: "progress".into(),
-                    fraction: Some(0.42),
+                    fraction: Some(told),
                     failure_attempt: None,
                     message: None,
                 },
-                cx,
-            )
-        });
-        assert_eq!(
-            report(&mut visual, "meeting-processing").1,
-            "Transcribing · 42%"
-        );
+            ));
+            app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
+            visual.run_until_parked();
+            assert_eq!(
+                report(&mut visual, "meeting-processing-percent").1,
+                format!("· {stored}%")
+            );
+        }
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
             visual.run_until_parked();
-            let percent = crate::ui::format::percent_in(locale, 42);
+            let percent = crate::ui::format::percent_in(locale, 61);
             assert_eq!(
-                report(&mut visual, "meeting-processing").1,
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingTranscribingPercent,
-                    &[("percent", &percent)]
-                )
+                report(&mut visual, "meeting-processing-percent"),
+                ("Label".to_owned(), format!("· {percent}"))
             );
         }
         assert_eq!(calls(dir.path()).len(), commands);

@@ -362,6 +362,176 @@ fn two_lines_confirm_once_and_one_line_stays_a_suggestion_even_with_a_voice_matc
     assert_eq!(queue.list(crate::queue::CONFIRM_KIND).unwrap().len(), 1);
 }
 
+/// What the recheck after a naming does to a meeting (`reresolve::plan_meeting`
+/// in the pipeline), without captions.
+fn recheck(lib: &Library) -> Meeting {
+    with_index(lib, |tx, index| {
+        let people = load_person_samples(lib, MODEL)?;
+        let mut m = tx.load_meeting(&mid(MA))?;
+        crate::live_identity::recheck_meeting(lib, &mut m)?;
+        resolve_meeting(&mut m, MODEL, &people, None, None)?;
+        let proven = caption_proven(lib, &m)?;
+        reconcile_auto_groups(&mut m, &proven);
+        guard_automatic_names(&mut m);
+        reconcile_live_speakers(lib, &mut m, &LiveConfig::default())?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)?;
+        Ok(m)
+    })
+    .unwrap()
+}
+
+/// The recheck that a naming starts derives names and lines from what was named
+/// while recording. That is no decision made since, so Undo at once still
+/// works, gives the sample back and leaves what the recheck derived.
+#[test]
+fn undo_returns_a_sample_after_the_recheck_updates_live_names() {
+    let (blair, dana) = (ANA, BIA);
+    for case in [
+        "a live line of the speaker loses its support",
+        "another voice gets its live name back",
+        "another voice gets its first live name",
+    ] {
+        for rename in [true, false] {
+            let case_name = format!("{case}, rename: {rename}");
+            let mut m = speaker_lines(&[]);
+            let mut other = Speaker::new(sid(2), "system");
+            other.talk_s = 6.0;
+            m.speakers.push(other);
+            for (id, speaker, start) in [
+                (0, 1, 1.0),
+                (1, 1, 4.0),
+                (2, 2, 11.0),
+                (3, 2, 14.0),
+                (4, 2, 17.0),
+            ] {
+                let mut line = seg(id, speaker, start, "Synthetic final line");
+                line.track = "system".into();
+                m.segments.push(line);
+            }
+            // Turns named while recording: who, and the lines they became.
+            let named: &[(&str, &[usize])] = match case {
+                "a live line of the speaker loses its support" => &[(blair, &[0, 1])],
+                "another voice gets its live name back" => &[(dana, &[2]), (dana, &[3])],
+                _ => &[(dana, &[2]), (dana, &[3]), (blair, &[4])],
+            };
+            for (i, (person, lines)) in named.iter().enumerate() {
+                let decision = i as u64 + 1;
+                let lines: Vec<_> = lines.iter().map(|&l| m.segments[l].clone()).collect();
+                let span = (lines[0].start, lines[lines.len() - 1].end);
+                let supported = lines.iter().map(|l| [l.start, l.end]).collect();
+                let applied = LiveOutcome::Applied;
+                m.live_attributions
+                    .push(record(decision, person, span, applied, supported));
+                for line in &lines {
+                    let fp = segment_fingerprint(line);
+                    m.utterance_people.push(schema::UtterancePerson {
+                        track: fp.track,
+                        start: fp.start,
+                        end: fp.end,
+                        text_sha256: fp.text_sha256,
+                        person_id: pid(person),
+                        at: schema::now(),
+                        live_decision: Some(decision),
+                    });
+                }
+            }
+            let people = [(blair, "Blair Example"), (dana, "Dana Example")]
+                .map(|(id, name)| (Person::new(pid(id), name), Vec::new()));
+            let (_tmp, lib) = setup(people.into(), vec![m]);
+            let load = || lib.load_meeting(&mid(MA)).unwrap();
+            match case {
+                "another voice gets its live name back" => {
+                    assert!(recheck(&lib).speakers[1].live_promotion.is_some());
+                    attribute(&lib, &[4], Some("Alex Example")).unwrap();
+                    attribute(&lib, &[4], None).unwrap();
+                }
+                "another voice gets its first live name" => {
+                    assert!(recheck(&lib).speakers[1].live_promotion.is_none());
+                    attribute(&lib, &[4], None).unwrap();
+                }
+                _ => {}
+            }
+            assert!(load().speakers[1].live_promotion.is_none(), "{case_name}");
+            let name = |person: &str| {
+                with_index(&lib, |tx, index| {
+                    record_review_edit(tx, index, MODEL, |tx, index| {
+                        name_speaker(tx, index, &mid(MA), sid(1), person, Vec::new(), MODEL)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap()
+            };
+            let prints = || lib.load_voiceprints(&pid(blair)).unwrap().embeddings;
+            name(blair);
+            attribute(&lib, &[0], Some("Alex Example")).unwrap();
+            let sample = prints();
+            assert_eq!(sample.len(), 1, "{case_name}");
+            let before = load();
+            let mut edit = if rename {
+                name("Casey Example")
+            } else {
+                recorded_removal(&lib, &pid(blair), &sample[0].id)
+            };
+            assert!(prints().is_empty(), "{case_name}");
+            let after = recheck(&lib);
+            if case == "a live line of the speaker loses its support" {
+                let count = before.utterance_people.len();
+                assert_eq!(after.utterance_people.len(), count - 1, "{case_name}");
+            } else {
+                assert!(after.speakers[1].live_promotion.is_some(), "{case_name}");
+            }
+            let undone = edit.replay(&lib, false).map_err(|e| e.code());
+            assert_eq!(undone, Ok(()), "{case_name}");
+            assert_eq!(prints(), sample, "{case_name}");
+            assert_eq!(load().speakers[1], after.speakers[1], "{case_name}");
+            assert_eq!(
+                load().utterance_people,
+                after.utterance_people,
+                "{case_name}"
+            );
+        }
+    }
+}
+
+/// Clearing one line settles the whole decision made while recording. Undo
+/// still notices when another of its lines is cleared later.
+#[test]
+fn undo_refuses_a_sample_after_a_line_named_while_recording_is_cleared() {
+    let blair = pid(ANA);
+    for (earlier, later) in [(&[1][..], &[2][..]), (&[], &[1, 2])] {
+        let case = format!("cleared before: {earlier:?}, after: {later:?}");
+        let mut m = speaker_lines(&[ANA, ANA, ANA]);
+        // One decision over lines 1 and 2, none over line 0.
+        let (start, end) = (m.segments[1].start, m.segments[2].end);
+        let supported = [1, 2].map(|i| [m.segments[i].start, m.segments[i].end]);
+        let applied = LiveOutcome::Applied;
+        m.live_attributions = vec![record(1, ANA, (start, end), applied, supported.into())];
+        m.utterance_people.remove(0);
+        for line in &mut m.utterance_people {
+            line.live_decision = Some(1);
+        }
+        let people = vec![(Person::new(blair.clone(), "Blair Example"), Vec::new())];
+        let (_tmp, lib) = setup(people, vec![m]);
+        with_index(&lib, |tx, index| {
+            name_speaker(tx, index, &mid(MA), sid(1), ANA, Vec::new(), MODEL)
+        })
+        .unwrap();
+        attribute(&lib, &[0], Some("Alex Example")).unwrap();
+        if !earlier.is_empty() {
+            attribute(&lib, earlier, None).unwrap();
+        }
+        let sample = lib.load_voiceprints(&blair).unwrap().embeddings;
+        assert_eq!(sample.len(), 1, "{case}");
+        let edit = recorded_removal(&lib, &blair, &sample[0].id);
+        let left = recheck(&lib).utterance_people.len();
+        assert_eq!(left, 1 + later.len(), "{case}");
+        attribute(&lib, later, None).unwrap();
+        check_sample_undo(&lib, &blair, edit, None, &case);
+    }
+}
+
 #[test]
 fn conflicting_live_or_saved_line_names_block_automatic_voice_naming() {
     let (_tmp, lib) = setup(live_people(), vec![]);
@@ -1011,6 +1181,85 @@ fn a_person_with_only_an_open_live_decision_shows_it_until_settled() {
 
     dismiss(&lib, 3, &m.live_review[0].review_key).unwrap();
     assert!(view(&lib).meetings.is_empty());
+}
+
+fn rename_bia(lib: &Library) -> crate::ops::PersonEditOutcome {
+    let spec = PersonEditSpec {
+        name: Some("Bia Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    with_index(lib, |tx, index| edit_person(tx, index, &pid(BIA), &spec)).unwrap()
+}
+
+#[test]
+fn a_rename_and_its_undo_reach_the_notes_about_recording_time_names() {
+    let (_tmp, lib, _fp) = jointly_supported();
+    // Two more notes, the first dismissed, with one from another source last.
+    let mut m = lib.load_meeting(&mid(MA)).unwrap();
+    for (decision, person) in [(4, BIA), (5, ANA)] {
+        let span = (decision as f64 * 10.0, decision as f64 * 10.0 + 1.0);
+        let turn = record(decision, person, span, LiveOutcome::Unmapped, vec![]);
+        m.live_attributions.push(turn);
+    }
+    let names = [(ANA, ANA_NAME), (BIA, BIA_NAME)].map(|(id, name)| (pid(id), name.to_owned()));
+    refresh_review_notes(&mut m, &BTreeMap::from(names));
+    m.review_notes.remove(1);
+    m.add_review_notes(ReviewSource::Enrichment, ["Check the date.".to_owned()]);
+    m.segments[0].words = vec![schema::Word {
+        text: "synthetic".into(),
+        start: 1.0,
+        end: 1.5,
+    }];
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let notes = || {
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert_eq!(saved.segments, m.segments, "with the word timings");
+        saved.review_notes
+    };
+    let before = notes();
+    assert!(before[0].text.contains(BIA_NAME) && before[1].text.contains(ANA_NAME));
+    let mut renamed = before.clone();
+    renamed[0].text = renamed[0].text.replace(BIA_NAME, "Bia Silva");
+
+    // Bia is named only by the open decisions.
+    let saved = rename_bia(&lib);
+    assert_eq!(saved.meetings_rerendered, 1);
+    assert_eq!(notes(), renamed);
+    let undo_id = saved.undo_id.unwrap();
+    with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &pid(BIA), &undo_id)
+    })
+    .unwrap();
+    assert_eq!(notes(), before);
+}
+
+#[test]
+fn a_note_about_the_same_lines_never_takes_another_persons_name() {
+    let mut m = meeting(MA, 10, Vec::new());
+    m.live_attributions = [(1, ANA), (2, BIA)]
+        .map(|(n, id)| record(n, id, (1.0, 2.0), LiveOutcome::Conflicting, vec![]))
+        .into();
+    let names = [(ANA, ANA_NAME), (BIA, BIA_NAME)].map(|(id, name)| (pid(id), name.to_owned()));
+    refresh_review_notes(&mut m, &BTreeMap::from(names));
+    m.review_notes.remove(0);
+    let bias_note = m.review_notes.clone();
+    // Bia was renamed, or that profile cannot be read.
+    let ana = Person::new(pid(ANA), ANA_NAME);
+    let renamed = Person::new(pid(BIA), "Bia Silva");
+    for people in [vec![ana.clone(), renamed], vec![ana]] {
+        let people = crate::render::PeopleLookup::new(people);
+        crate::live_identity::rename_in_review_notes(&mut m, &people);
+        assert_eq!(m.review_notes, bias_note);
+    }
+
+    // The old name that stays there goes when Bia is forgotten.
+    let (_tmp, lib) = setup(live_people(), vec![m]);
+    rename_bia(&lib);
+    let record = lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_JSON);
+    assert!(fs::read_to_string(&record).unwrap().contains(BIA_NAME));
+    with_index(&lib, |tx, index| forget_person(tx, index, BIA)).unwrap();
+    let left = fs::read_to_string(record).unwrap();
+    assert!(!left.contains(BIA_NAME) && !left.contains("Bia Silva"));
 }
 
 #[test]

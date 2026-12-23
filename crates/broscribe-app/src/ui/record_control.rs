@@ -219,7 +219,7 @@ impl Snapshot {
             automatic_save: panel
                 .recording
                 .as_ref()
-                .and_then(|r| Some(r.auto_stop.as_ref()?.pending.as_ref()?.remaining_s)),
+                .and_then(|r| Some(r.auto_stop.pending.as_ref()?.remaining_s)),
         }
     }
 
@@ -1930,7 +1930,7 @@ mod tests {
         assert_saving(cx, "Transcribing · 84%", "Transcribing");
         daemon.update(cx, |daemon, cx| {
             let mut active = recording("synthetic-c", "recording");
-            active.auto_stop = Some(broscribe_ipc::AutoStopStatus {
+            active.auto_stop = broscribe_ipc::AutoStopStatus {
                 enabled: true,
                 app: None,
                 generation: 1,
@@ -1940,7 +1940,7 @@ mod tests {
                     remaining_s: 5,
                 }),
                 candidates: vec![],
-            });
+            };
             daemon.panel.recording = Some(active);
             cx.notify();
         });
@@ -1952,8 +1952,6 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .auto_stop
-                .as_mut()
-                .unwrap()
                 .pending
                 .as_mut()
                 .unwrap()

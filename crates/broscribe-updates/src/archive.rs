@@ -98,7 +98,7 @@ pub(crate) fn extract(
         ArchiveFormat::TarGz => {
             // Tar streams its headers alongside the data. Complete the
             // checked header scan before publishing an extraction directory.
-            let layout = walk_tar(&file, artifact, limits, cancel, |_, _, _| Ok(()))?;
+            let layout = scan_tar(&file, artifact, limits, cancel)?;
             before_writing(layout.entries())?;
             let mut file = file;
             use std::io::Seek as _;
@@ -228,6 +228,23 @@ fn extract_zip(
         }
     }
     Ok(links)
+}
+
+/// Checks every header without writing. The data is read here because the tar
+/// iterator would skip a large file without looking at `cancel`.
+fn scan_tar<'a>(
+    file: impl Read,
+    artifact: &'a Artifact,
+    limits: &'a Limits,
+    cancel: &Cancel,
+) -> Result<Layout<'a>> {
+    let mut buf = vec![0u8; COPY_BUF_LEN];
+    walk_tar(file, artifact, limits, cancel, |entry, plan, _| {
+        if let Kind::File { .. } = plan.kind {
+            copy_exact(entry, &mut std::io::sink(), plan.size, cancel, &mut buf)?;
+        }
+        Ok(())
+    })
 }
 
 fn walk_tar<'a, R: Read>(
@@ -649,6 +666,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_cancel_stops_the_first_scan_inside_a_large_file() {
+        const SIZE: usize = 8 << 20;
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::none(),
+        ));
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o755);
+        header.set_size(SIZE as u64);
+        tar.append_data(&mut header, "BroScribe/tool", &vec![7u8; SIZE][..])
+            .unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let artifact = Artifact {
+            target: "aarch64-unknown-linux-gnu".into(),
+            app_id: "BroScribe".into(),
+            url: "https://example.org/fixture.tar.gz".into(),
+            size: archive.len() as u64,
+            sha256: "0".repeat(64),
+            archive: ArchiveFormat::TarGz,
+            root: "BroScribe".into(),
+            entries: 1,
+            installed_size: SIZE as u64,
+        };
+        /// Cancels once the scan is inside the file's data.
+        struct CancelOnRead<'a>(&'a [u8], usize, Cancel);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                if self.1 > SIZE / 4 {
+                    self.2.cancel();
+                }
+                Ok(n)
+            }
+        }
+        let cancel = Cancel::new();
+        let mut reader = CancelOnRead(&archive, 0, cancel.clone());
+        let error = scan_tar(&mut reader, &artifact, &Limits::default(), &cancel)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), codes::CANCELLED);
+        assert!(reader.1 < SIZE / 2, "read {} bytes", reader.1);
+    }
+
     #[test]
     fn tar_stream_rejects_unsafe_entries_and_unbounded_layouts() {
         let archive = |items: &[(&str, tar::EntryType, &[u8])], tail: &[u8]| {

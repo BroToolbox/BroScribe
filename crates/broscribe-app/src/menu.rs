@@ -750,11 +750,7 @@ impl StatusSources {
         let daemon = self.daemon.read(cx);
         let recording = daemon.panel.recording.as_ref();
         let recording_name = recording.and_then(|r| {
-            let app_name = r
-                .auto_stop
-                .as_ref()
-                .and_then(|state| state.app.as_ref())
-                .map(|app| app.app_name.as_str());
+            let app_name = r.auto_stop.app.as_ref().map(|app| app.app_name.as_str());
             [r.title.as_deref(), app_name.or(r.app.as_deref())]
                 .into_iter()
                 .flatten()
@@ -2075,12 +2071,11 @@ impl NativeMenuState {
         };
         if let Some(recording) = daemon.and_then(|daemon| daemon.panel.recording.as_ref())
             && let Some(target) = state.recording_target.clone()
-            && let Some(stop) = &recording.auto_stop
-            && stop.pending.is_some()
+            && recording.auto_stop.pending.is_some()
         {
             state.keep_recording = Some(KeepRecording {
                 target,
-                generation: stop.generation,
+                generation: recording.auto_stop.generation,
             });
         }
         if let Some(host) = app.notifications() {
@@ -3115,7 +3110,7 @@ pub fn install_app_menu(
                 if daemon.connected
                     && ActiveRecordingTarget::from_agent(daemon).as_ref() == Some(&action.target)
                     && let Some(recording) = daemon.panel.recording.as_ref()
-                    && let Some(stop) = &recording.auto_stop
+                    && let stop = &recording.auto_stop
                     && stop.generation == action.generation
                     && stop.pending.is_some()
                 {

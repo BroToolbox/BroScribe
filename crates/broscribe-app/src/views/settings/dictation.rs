@@ -3,6 +3,7 @@
 //! Recent and the speech model. Every change saves through `Config::update`.
 
 use broscribe_core::config::Config;
+use broscribe_core::dictation::DICTATION_AUDIO_LEFT;
 use broscribe_core::dictation_config::{
     DictationAfterAction, DictationAudioRetention, DictationConfig, DictationPopupMode,
     DictationPopupPosition, DictationSound, DictationTranslateMode, DictationUnloadPolicy,
@@ -11,7 +12,7 @@ use broscribe_platform::{HostPlatform, HotkeyModifiers};
 use gpui::{KeyDownEvent, rems};
 
 use crate::dictation::shortcuts::{self, RecordRefusal, Shortcut};
-use crate::dictation::{DictationController, Phase};
+use crate::dictation::{DictationController, Phase, RecentsFailure};
 use crate::i18n::{self, Key, Locale};
 use crate::ui::kit::ChoiceGroup;
 use crate::ui::select::{OptionItem, Picker};
@@ -195,6 +196,16 @@ const HISTORY_CHOICES: [u16; 5] = [5, 10, 25, 50, 100];
 /// rewriting need.
 fn ai_ready(config: &Config) -> bool {
     config.providers.values().any(|p| p.is_consented())
+}
+
+/// `what` failed for a reason told without the history's file names.
+fn recents_failure(what: Key, error: broscribe_core::Error) -> SettingNotice {
+    let cause = match error.code() {
+        "io" => setup::SetupCause::core(error),
+        "dictation_busy" => setup::SetupCause::Label(Key::FeedbackCauseBusy),
+        _ => setup::SetupCause::Label(Key::FeedbackCauseFile),
+    };
+    SettingNotice::Failure(what, cause)
 }
 
 impl SettingsView {
@@ -1304,10 +1315,26 @@ impl SettingsView {
         let config = self.state.read(cx).config().dictation.clone();
         let saving = self.saving.contains(RECENT);
         let vertical = self.use_vertical_fields(cx);
-        let count = self
-            .dictation_controller(cx)
-            .and_then(|ctl| ctl.read(cx).recents().map(<[_]>::len))
-            .unwrap_or(0);
+        let (count, failure) = self.dictation_controller(cx).map_or((None, None), |ctl| {
+            let ctl = ctl.read(cx);
+            (ctl.recents().map(<[_]>::len), ctl.recents_failure())
+        });
+        let damaged = failure == Some(RecentsFailure::Damaged);
+        // An unread history has no count to state.
+        let state: String = match (failure, count) {
+            (Some(RecentsFailure::Damaged), _) => {
+                i18n::t_in(locale, Key::DictationRecentDamaged).into()
+            }
+            (Some(RecentsFailure::Unavailable), _) => {
+                i18n::t_in(locale, Key::DictationRecentFailed).into()
+            }
+            (None, Some(n)) => i18n::fmt_in(
+                locale,
+                Key::SettingsDictationClearCount,
+                &[("n", &n.to_string())],
+            ),
+            (None, None) => i18n::t_in(locale, Key::CommonLoading).into(),
+        };
         let keep_label = i18n::t_in(locale, Key::SettingsDictationKeepTitle);
         let keep = Picker::new(
             "settings-dictation-keep",
@@ -1367,12 +1394,25 @@ impl SettingsView {
         )
         .searchable(false)
         .disabled(saving);
-        let clear = Button::new("settings-dictation-clear")
-            .label(i18n::t_in(locale, Key::SettingsDictationClearButton))
-            .outline()
-            .track_focus(&self.dictation.clear_focus)
-            .disabled(count == 0 || saving)
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_recents(window, cx)));
+        let clear = if failure == Some(RecentsFailure::Unavailable) {
+            Button::new("settings-dictation-read-again")
+                .label(i18n::t_in(locale, Key::CommonTryAgain))
+                .outline()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(controller) = this.dictation_controller(cx) {
+                        controller.update(cx, |ctl, cx| ctl.refresh_recents(cx));
+                    }
+                }))
+        } else {
+            Button::new("settings-dictation-clear")
+                .label(i18n::t_in(locale, Key::SettingsDictationClearButton))
+                .outline()
+                .track_focus(&self.dictation.clear_focus)
+                .disabled(saving || !(damaged || count.is_some_and(|n| n > 0)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_clear_recents(damaged, window, cx)
+                }))
+        };
         let card = settings_card(cx)
             .child(settings_card_row(false, cx).child(kit::field_row(
                 "settings-dictation-keep-title",
@@ -1396,24 +1436,14 @@ impl SettingsView {
                 move |_| div().w(rems(12.)).max_w_full().child(audio),
                 cx,
             )))
-            .child(
-                settings_card_row(true, cx).child(kit::field_row(
-                    "settings-dictation-clear-title",
-                    i18n::t_in(locale, Key::SettingsDictationClearTitle),
-                    Some((
-                        "settings-dictation-clear-count".into(),
-                        i18n::fmt_in(
-                            locale,
-                            Key::SettingsDictationClearCount,
-                            &[("n", &count.to_string())],
-                        )
-                        .into(),
-                    )),
-                    vertical,
-                    |_| clear,
-                    cx,
-                )),
-            );
+            .child(settings_card_row(true, cx).child(kit::field_row(
+                "settings-dictation-clear-title",
+                i18n::t_in(locale, Key::SettingsDictationClearTitle),
+                Some(("settings-dictation-clear-count".into(), state.into())),
+                vertical,
+                |_| clear,
+                cx,
+            )));
         settings_section(
             "settings-dictation-recent-heading",
             i18n::t_in(locale, Key::SettingsDictationRecentHeading),
@@ -1421,10 +1451,37 @@ impl SettingsView {
             card,
             cx,
         )
-        .children(self.setting_notice(RECENT, cx))
+        .children(match self.setting_notices.get(RECENT) {
+            Some(
+                notice @ SettingNotice::Failure(
+                    failed @ (Key::SettingsDictationRetentionFailed
+                    | Key::SettingsDictationClearAudioLeft),
+                    _,
+                ),
+            ) => {
+                let failed = *failed;
+                Some(
+                    kit::retry_line(
+                        "status-dictation-recent",
+                        notice.text_in(locale),
+                        cx,
+                        move |this, _, cx| {
+                            if this.begin_save(RECENT, cx) {
+                                this.clean_up_recents(failed, cx);
+                            }
+                        },
+                    )
+                    .into_any_element(),
+                )
+            }
+            _ => self
+                .setting_notice(RECENT, cx)
+                .map(IntoElement::into_any_element),
+        })
     }
 
-    /// Saves a history setting and applies a tighter one at once.
+    /// Saves a history setting and applies a tighter one at once, saying when
+    /// older dictations or their audio may have stayed.
     fn save_retention(
         &mut self,
         edit: impl FnOnce(&mut DictationConfig) + Send + 'static,
@@ -1443,19 +1500,47 @@ impl SettingsView {
         );
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if result.is_ok()
-                    && let Some(controller) = this.dictation_controller(cx)
-                {
-                    controller.update(cx, |ctl, cx| ctl.apply_retention_now(cx));
-                }
-                this.finish_save_cause(RECENT, result, cx);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.clean_up_recents(Key::SettingsDictationRetentionFailed, cx),
+                Err(cause) => this.finish_save_cause(RECENT, Err(cause), cx),
             });
         })
         .detach();
     }
 
-    fn confirm_clear_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ends a pending change of Recent by removing what the settings no longer
+    /// keep, or after a Clear only the audio it left; `failed` says what may
+    /// have stayed.
+    fn clean_up_recents(&mut self, failed: Key, cx: &mut Context<Self>) {
+        let Some(controller) = self.dictation_controller(cx) else {
+            return self.finish_save_cause(RECENT, Ok(()), cx);
+        };
+        let orphans_only = failed == Key::SettingsDictationClearAudioLeft;
+        let task = controller.update(cx, |ctl, cx| ctl.clean_up_recents(orphans_only, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save_cause(RECENT, Ok(()), cx);
+                match result {
+                    Ok(_) => {}
+                    // The Clear row says that the history is damaged and what
+                    // helps; trying again does not.
+                    Err(broscribe_core::Error::Schema(_)) => {
+                        this.report_setting(RECENT, SettingNotice::Failed(failed), cx)
+                    }
+                    Err(error) => this.report_setting(RECENT, recents_failure(failed, error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_clear_recents(
+        &mut self,
+        damaged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let opener = self.dictation.clear_focus.clone();
         let view = cx.weak_entity();
         kit::confirm_dialog(
@@ -1489,30 +1574,31 @@ impl SettingsView {
             },
             |_, _| true,
             move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.clear_recents(cx));
+                let _ = view.update(cx, |this, cx| this.clear_recents(damaged, cx));
                 true
             },
         );
     }
 
-    fn clear_recents(&mut self, cx: &mut Context<Self>) {
+    fn clear_recents(&mut self, damaged: bool, cx: &mut Context<Self>) {
         let Some(controller) = self.dictation_controller(cx) else {
             return;
         };
         if !self.begin_save(RECENT, cx) {
             return;
         }
-        let task = controller.update(cx, |ctl, cx| ctl.clear_recents(cx));
+        let task = controller.update(cx, |ctl, cx| ctl.clear_recents(damaged, cx));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.saving.remove(RECENT);
                 let notice = match result {
-                    Ok(_) => SettingNotice::Done(Key::SettingsDictationCleared),
-                    Err(error) => SettingNotice::Failure(
-                        Key::SettingsDictationClearFailed,
-                        setup::SetupCause::core(error),
-                    ),
+                    Ok(true) => SettingNotice::Done(Key::SettingsDictationCleared),
+                    Ok(false) => SettingNotice::Done(Key::SettingsDictationClearReadable),
+                    Err(error) if error.code() == DICTATION_AUDIO_LEFT => {
+                        recents_failure(Key::SettingsDictationClearAudioLeft, error)
+                    }
+                    Err(error) => recents_failure(Key::SettingsDictationClearFailed, error),
                 };
                 this.report_setting(RECENT, notice, cx);
             });

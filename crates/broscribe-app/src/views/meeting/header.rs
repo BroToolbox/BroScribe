@@ -1,5 +1,7 @@
 //! Meeting facts, header actions, processing feedback and playback transport.
 
+use broscribe_core::activity::{ActivityKind, ActivityState};
+use broscribe_core::lifecycle::recording_session;
 use broscribe_core::queue::{
     MANIFEST_KIND, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND,
     is_import_kind,
@@ -20,6 +22,7 @@ use crate::ui::format::{
 };
 use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::{OptionItem, Picker};
+use crate::views::activity::{is_active_recording, shown_items};
 
 gpui::actions!(meeting_header, [RemoveMeetingTag]);
 
@@ -42,8 +45,7 @@ pub(super) fn meeting_job(queue: &QueueSnapshot, meeting: &Meeting) -> Option<He
         transcribes(&job.kind)
             && (job.meeting_id().as_ref() == Some(&meeting.id)
                 || (job.kind == RECORD_FINAL_KIND
-                    && meeting.source == Source::Recording
-                    && meeting.source_id.as_deref() == Some(job.key.as_str())))
+                    && recording_session(meeting) == Some(job.key.as_str())))
     });
     // The current pass takes precedence over work still waiting to start.
     let mut waiting = None;
@@ -60,7 +62,7 @@ pub(super) fn meeting_job(queue: &QueueSnapshot, meeting: &Meeting) -> Option<He
 /// Only changes that affect this view's status wording can repaint it.
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct JobDisplay {
-    processing: Option<Option<u8>>,
+    pub(super) processing: Option<Option<u8>>,
     preparing_cache: bool,
 }
 
@@ -140,15 +142,30 @@ fn display_path(path: &Path) -> String {
 
 impl MeetingView {
     pub(super) fn job_display(&self, cx: &App) -> JobDisplay {
-        let jobs = &self.state.read(cx).jobs().active;
+        let state = self.state.read(cx);
+        let jobs = &state.jobs().active;
+        // The final pass of a draft names its session, not its meeting.
+        let session = self
+            .data
+            .as_ref()
+            .and_then(|data| recording_session(&data.meeting));
         JobDisplay {
-            processing: jobs
+            processing: shown_items(state, cx)
                 .iter()
-                .find(|job| {
-                    job.meeting_id.as_ref() == Some(&self.meeting_id)
-                        && job.kind.as_deref().is_some_and(transcribes)
+                .find(|item| {
+                    item.state == ActivityState::Running
+                        && matches!(
+                            item.kind,
+                            ActivityKind::Transcription | ActivityKind::Import
+                        )
+                        && !is_active_recording(item)
+                        && (item
+                            .meeting
+                            .as_ref()
+                            .is_some_and(|meeting| meeting.id == self.meeting_id)
+                            || (session.is_some() && item.session_id.as_deref() == session))
                 })
-                .map(|job| job.fraction.and_then(progress_value)),
+                .map(|item| item.progress.fraction.and_then(progress_value)),
             preparing_cache: self
                 .playback
                 .cache_job
@@ -251,13 +268,9 @@ impl MeetingView {
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::MeetingIdentifying).into(),
             ),
-            (_, _, Some(Some(pct))) => (
+            (_, _, Some(Some(_))) => (
                 StatusKind::Pending,
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingTranscribingPercent,
-                    &[("percent", &percent_in(locale, pct))],
-                ),
+                i18n::t_in(locale, Key::RecordSavingTranscribing).into(),
             ),
             (_, Some(HeaderJob::Running), _) | (_, _, Some(None)) => (
                 StatusKind::Pending,
@@ -294,6 +307,22 @@ impl MeetingView {
             (ProcessingStatus::Done, _, _) => return None,
         };
         let failed = kind == StatusKind::Failed;
+        // Beside the announced status, so a new percentage is not read out.
+        let percent = live
+            .flatten()
+            .filter(|_| phase != ProcessingStatus::Analyzed)
+            .map(|percent| {
+                let percent = percent_in(locale, percent);
+                if phase == ProcessingStatus::Provisional {
+                    i18n::fmt_in(
+                        locale,
+                        Key::RecordSavingTranscribingPercent,
+                        &[("percent", &percent)],
+                    )
+                } else {
+                    format!("· {percent}")
+                }
+            });
         let can_retry = matches!(data.audio, AudioSource::Available { .. });
         Some(
             div()
@@ -302,16 +331,28 @@ impl MeetingView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(kit::status_line(
-                    if failed {
-                        "processing-failed"
-                    } else {
-                        "meeting-processing"
-                    },
-                    kind,
-                    text,
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_1()
+                        .child(kit::status_line(
+                            if failed {
+                                "processing-failed"
+                            } else {
+                                "meeting-processing"
+                            },
+                            kind,
+                            text,
+                            cx,
+                        ))
+                        .when_some(percent, |row, percent| {
+                            row.child(
+                                text_line("meeting-processing-percent", Role::Label, percent)
+                                    .text_role(TextRole::Caption),
+                            )
+                        }),
+                )
                 .children(self.edit_line(
                     &EditTarget::Processing,
                     "meeting-transcription-write",
@@ -433,6 +474,7 @@ impl MeetingView {
         let delete_meeting_label =
             crate::i18n::t_menu_in(locale, crate::i18n::MenuKey::MenuMeetingDelete, false);
         let referenced = recording_actions::is_referenced(data);
+        let imported = data.meeting.source == Source::Import;
         let view = cx.weak_entity();
         Button::new("meeting-more")
             .label(i18n::t_in(locale, Key::MeetingMore))
@@ -465,6 +507,15 @@ impl MeetingView {
                         .icon(IconName::Pencil)
                         .shortcut_for(crate::menu::RenameMeeting),
                     )
+                    .when(imported, |menu| {
+                        menu.item(
+                            action(
+                                i18n::t_in(locale, Key::MeetingHeaderChangeDate),
+                                Self::open_date,
+                            )
+                            .icon(IconName::Calendar),
+                        )
+                    })
                     .item(
                         action(
                             i18n::t_menu_in(locale, MenuKey::MenuMeetingCopyTranscript, false),
@@ -583,6 +634,42 @@ impl MeetingView {
             },
         )
         .accessibility_label(i18n::t(Key::ActionsNewHere, cx))
+    }
+
+    fn date_form(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let (field, _) = self.date_edit.as_ref()?;
+        let can_save = self.busy.is_none() && self.date_draft(cx).is_some();
+        Some(
+            div()
+                .track_focus(&self.date_form_focus)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().min_w(rems(13.75)).child(field.clone()))
+                .child(
+                    button(
+                        "date-save",
+                        i18n::t(Key::ActionsSave, cx),
+                        can_save,
+                        cx,
+                        Self::submit_date,
+                    )
+                    .map(|button| kit::primary(button, !can_save, cx))
+                    .small(),
+                )
+                .child(
+                    button(
+                        "date-cancel",
+                        i18n::t(Key::CommonCancel, cx),
+                        true,
+                        cx,
+                        Self::close_date,
+                    )
+                    .outline()
+                    .small(),
+                ),
+        )
     }
 
     pub(super) fn header(
@@ -745,6 +832,8 @@ impl MeetingView {
                     )),
             )
             .children(self.edit_line(&EditTarget::Title, "meeting-title-status", cx))
+            .children(self.date_form(cx))
+            .children(self.edit_line(&EditTarget::Date, "meeting-date-status", cx))
             .when_some(self.export_result.as_ref(), |header, path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
                 let path = path.clone();

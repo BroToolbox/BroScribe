@@ -18,7 +18,6 @@ windows-core = "=0.62.2"
 wasapi = "=0.27.0"
 cpal = "=0.18.2"
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
-notify = "=8.2.2"
 broscribe-ipc.workspace = true
 
 [dev-dependencies]

@@ -12,7 +12,11 @@ fn builtin_keys(template: &Template) -> Option<(Key, Key)> {
     if !template.builtin || template.overridden {
         return None;
     }
-    Some(match template.id.as_str() {
+    shipped_keys(&template.id)
+}
+
+fn shipped_keys(id: &str) -> Option<(Key, Key)> {
+    Some(match id {
         "meeting-notes" => (
             Key::TemplatesBuiltinNotes,
             Key::TemplatesBuiltinNotesDescription,
@@ -55,6 +59,14 @@ pub(crate) fn display_name_in(locale: Locale, template: &Template) -> &str {
     builtin_name_key(template).map_or(&template.name, |key| i18n::t_in(locale, key))
 }
 
+/// The name of a saved result, localized while it is the shipped one.
+pub(crate) fn result_name_in<'a>(locale: Locale, id: &str, name: &'a str) -> &'a str {
+    match shipped_keys(id) {
+        Some((key, _)) if templates::builtin_name(id) == Some(name) => i18n::t_in(locale, key),
+        _ => name,
+    }
+}
+
 pub(crate) fn display_description_in(locale: Locale, template: &Template) -> &str {
     builtin_keys(template).map_or(&template.description, |(_, key)| i18n::t_in(locale, key))
 }
@@ -70,6 +82,22 @@ pub(super) fn list_failure_in(locale: Locale, error: &broscribe_core::Error) -> 
         &core_user_text_in(locale, error),
         "",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_result_has_a_translated_name_while_it_keeps_the_shipped_one() {
+        for (id, name, shown) in [
+            ("meeting-notes", "Meeting notes", "Notas da reunião"),
+            ("meeting-notes", "Our notes", "Our notes"),
+            ("our-notes", "Meeting notes", "Meeting notes"),
+        ] {
+            assert_eq!(result_name_in(Locale::PtBr, id, name), shown);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,8 @@ pub mod ipc;
 mod process_tree;
 mod trust;
 pub mod uninstall;
+#[cfg(not(target_os = "macos"))]
+mod watcher;
 
 use broscribe_platform::{
     AppPaths, AppUiReader, AudioPlayer, BrowserLauncher, CalendarAuthority, DecoderChain,
@@ -301,7 +303,7 @@ impl NativePlatform {
         Box::new(imp::audio_player())
     }
     pub fn library_watcher() -> Box<dyn LibraryWatcher> {
-        Box::new(imp::WinLibraryWatcher)
+        Box::new(watcher::NotifyLibraryWatcher)
     }
     pub fn system_info() -> Box<dyn SystemInfo> {
         Box::new(imp::WinSystemInfo)
@@ -421,7 +423,7 @@ impl NativePlatform {
         Box::new(broscribe_platform::ffmpeg_player::FfplayPlayer::locate())
     }
     pub fn library_watcher() -> Box<dyn LibraryWatcher> {
-        Box::new(imp::LinuxLibraryWatcher)
+        Box::new(watcher::NotifyLibraryWatcher)
     }
     pub fn system_info() -> Box<dyn SystemInfo> {
         Box::new(imp::LinuxSystemInfo)

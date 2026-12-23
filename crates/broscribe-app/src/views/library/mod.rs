@@ -3347,7 +3347,7 @@ mod tests {
              {PRIVATE}, in a folder the library manages; move it out of there before importing it"
         );
         let partial = serde_json::json!({
-            "imported": [{}],
+            "imported": [{"meeting_id": "m-7f3a2c"}],
             "failed": [{
                 "path": format!("{PRIVATE}/inbox/b.wav"),
                 "code": CODE,

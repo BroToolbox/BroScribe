@@ -5,7 +5,7 @@ mod default_nodes;
 mod dictation_policy;
 
 #[cfg(target_os = "linux")]
-mod about;
+pub mod about;
 #[cfg(target_os = "linux")]
 mod accessibility;
 #[cfg(target_os = "linux")]
@@ -34,12 +34,9 @@ pub mod uninstall;
 mod update;
 #[cfg(target_os = "linux")]
 mod visual;
-#[cfg(target_os = "linux")]
-mod watcher;
 
 #[cfg(target_os = "linux")]
 pub use {
-    about::LinuxAboutReader,
     accessibility::LinuxAppUiReader,
     capture::{LinuxDeviceInfo, LinuxMicCapture, LinuxMicUsageMonitor, LinuxSystemAudioCapture},
     desktop::LinuxWindowInspector,
@@ -56,7 +53,6 @@ pub use {
     status::LinuxStatusItem,
     update::LinuxUpdatePlatform,
     visual::LinuxVisualTileReader,
-    watcher::LinuxLibraryWatcher,
 };
 
 /// Linux keeps a decorated floating window and accounts for the main window
@@ -142,15 +138,12 @@ fn platform_error(context: &str, error: impl std::fmt::Display) -> broscribe_pla
 #[cfg(all(test, target_os = "linux"))]
 mod contract_tests {
     use crate::{
-        LinuxBrowserLauncher, LinuxLibraryWatcher, LinuxPaths, LinuxProcessProbe,
-        LinuxResourceUsage, LinuxSystemInfo, decoder_chain,
+        LinuxBrowserLauncher, LinuxPaths, LinuxProcessProbe, LinuxResourceUsage, LinuxSystemInfo,
+        decoder_chain,
     };
     use broscribe_platform::{
-        AppPaths, BrowserLauncher, LibraryWatcher, PcmSink, ProcessProbe, ResourceUsage, Result,
-        SystemInfo,
+        AppPaths, BrowserLauncher, PcmSink, ProcessProbe, ResourceUsage, Result, SystemInfo,
     };
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn process_probe_recognizes_this_process_and_refuses_pid_zero() {
@@ -189,27 +182,6 @@ mod contract_tests {
         let usage = LinuxResourceUsage.self_usage().unwrap();
         assert!(usage.peak_rss_bytes > 0);
         assert!(usage.user_cpu_s >= 0.0 && usage.system_cpu_s >= 0.0);
-    }
-
-    #[test]
-    fn watcher_reports_a_synthetic_library_database_write() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path();
-        std::fs::create_dir(root.join(".index")).unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let watch = LinuxLibraryWatcher
-            .watch(
-                root,
-                Box::new(move |paths| {
-                    sender.send(paths).unwrap();
-                }),
-            )
-            .unwrap();
-        let database = root.join(".index/broscribe.sqlite");
-        std::fs::write(&database, b"synthetic change event, not a database").unwrap();
-        let changes = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(changes.contains(&database));
-        watch.stop();
     }
 
     #[derive(Default)]

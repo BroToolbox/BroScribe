@@ -554,20 +554,6 @@ pub fn parse_windows_mui_languages(buf: &[u16]) -> Vec<String> {
         .collect()
 }
 
-/// Test double for [`ResourceUsage`]: returns a fixed value, or an error
-/// when `usage` is `None` (platform cannot measure).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FakeResourceUsage {
-    pub usage: Option<ProcessUsage>,
-}
-
-impl ResourceUsage for FakeResourceUsage {
-    fn self_usage(&self) -> Result<ProcessUsage> {
-        self.usage
-            .ok_or_else(|| Error::Unsupported("resource usage is not measured here".into()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

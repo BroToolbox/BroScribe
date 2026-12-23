@@ -1,7 +1,7 @@
 //! Lossless two-track recording jobs. Inference and encoding run outside the
 //! library lock; only a verified, committed final recording releases its journal.
 use crate::{
-    Env,
+    Env, Recognition,
     analyze::{self, Analysis, AnalyzeOptions},
     audio::{TARGET_RATE, file_sha256},
     multitrack,
@@ -124,6 +124,11 @@ pub fn analyze_tracks(
     )
 }
 
+/// `processing.echo_report` as `meeting.json` stores it.
+pub(crate) fn echo_report_json(echo: &EchoReport) -> Result<serde_json::Value> {
+    serde_json::to_value(echo).map_err(|e| Error::Internal(format!("serialize echo report: {e}")))
+}
+
 /// [`analyze_tracks`] with Me evidence the caller snapshot before the
 /// analysis, so its publication can check it ([`MeEvidence::still_current`]).
 #[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
@@ -146,6 +151,7 @@ pub(crate) fn analyze_tracks_with(
         )));
     }
     let effective_handling = handling.unwrap_or_else(|| EchoHandling::for_setup(setup));
+    let options = AnalyzeOptions::default();
     let (echo_report, mic, mut mic_analysis, system_analysis) = if setup.is_room() || rate == 0 {
         let broscribe_dsp::EchoResult {
             mic: echo_mic,
@@ -164,9 +170,9 @@ pub(crate) fn analyze_tracks_with(
         let mic = resample_to_target(echo_mic, rate);
         let system = resample_borrowed_to_target(system, rate);
         let mic_analysis =
-            analyze::analyze_with_languages(&mic, models, AnalyzeOptions::default(), languages)?;
+            analyze::analyze_with_languages(&mic, models, options, languages, env.progress)?;
         let system_analysis =
-            analyze::analyze_with_languages(&system, models, AnalyzeOptions::default(), languages)?;
+            analyze::analyze_with_languages(&system, models, options, languages, env.progress)?;
         (echo_report, mic, mic_analysis, system_analysis)
     } else {
         // Non-room recording: the mic holds one voice (no diarization), while
@@ -198,12 +204,14 @@ pub(crate) fn analyze_tracks_with(
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
+                    env.progress,
                 )?;
                 let system_regions = analyze::transcribe_regions(
                     system_ref,
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
+                    env.progress,
                 )?;
                 Ok((echo_report, mic_16k, mic_analysis, system_regions))
             })();
@@ -1233,6 +1241,7 @@ fn publish_pass(
     let model = models.embedder.model_id().to_owned();
     let me = MeEvidence::load(env.lib, &model, &[])?;
     let [mic, system] = analysis_timeline.read_both_tracks()?;
+    env.recognition(Recognition::Tracks(2));
     let setup = crate::setup_final::resolve_final_setup(
         &manifest.meta,
         &system,
@@ -1455,10 +1464,7 @@ fn publish_pass(
     } else {
         ProcessingStatus::Done
     };
-    meeting.processing.echo_report = Some(
-        serde_json::to_value(echo)
-            .map_err(|e| Error::Internal(format!("serialize echo report: {e}")))?,
-    );
+    meeting.processing.echo_report = Some(echo_report_json(&echo)?);
     if !provisional {
         meeting.recording.clone_from(recording);
     }

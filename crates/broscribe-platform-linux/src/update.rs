@@ -18,9 +18,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use broscribe_platform::about::install_folder;
 use broscribe_platform::update::{
-    BUILD_INFO_FILE, Installation, PayloadIdentity, Replacement, SignerIdentity, SigningFacility,
-    UpdatePlatform, VerifyRequest, installed_executable, read_build_info, target_matches_host,
+    Installation, PayloadIdentity, Replacement, SignerIdentity, SigningFacility, UpdatePlatform,
+    VerifyRequest, inspect_folder, installed_executable, sync_parents, target_matches_host,
 };
 use broscribe_platform::{Error, Result};
 
@@ -236,20 +237,6 @@ fn check_tree(root: &Path, uid: u32, machine: u16) -> Result<usize> {
     Ok(images)
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
-    let file = std::fs::File::open(dir).map_err(|e| Error::io_at(dir, e))?;
-    file.sync_all().map_err(|e| Error::io_at(dir, e))
-}
-
-fn sync_parents(a: &Path, b: &Path) -> Result<()> {
-    for path in [a, b] {
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
-        }
-    }
-    Ok(())
-}
-
 fn renameat2(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     let from_c = CString::new(from.as_os_str().as_bytes())?;
     let to_c = CString::new(to.as_os_str().as_bytes())?;
@@ -301,19 +288,10 @@ fn flag_unsupported(error: &std::io::Error) -> bool {
     )
 }
 
-fn installation_root(executable: &Path) -> Option<PathBuf> {
-    let folder = executable.parent()?;
-    [Some(folder), folder.parent()]
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.join(BUILD_INFO_FILE).is_file())
-        .map(Path::to_path_buf)
-}
-
 impl UpdatePlatform for LinuxUpdatePlatform {
     fn installation(&self) -> Result<Installation> {
         let executable = installed_executable(self.executable.as_deref())?;
-        let root = installation_root(&executable).ok_or_else(|| {
+        let root = install_folder(&executable).ok_or_else(|| {
             Error::NotConfigured(
                 "this is not an installed release build (no build information)".into(),
             )
@@ -356,22 +334,7 @@ impl UpdatePlatform for LinuxUpdatePlatform {
     }
 
     fn inspect(&self, root: &Path) -> Result<PayloadIdentity> {
-        match std::fs::symlink_metadata(root) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(Error::InvalidInput(format!(
-                    "{} is not a folder",
-                    root.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NotFound(root.display().to_string()));
-            }
-            Err(e) => return Err(Error::io_at(root, e)),
-        }
-        let mut identity = read_build_info(&root.join(BUILD_INFO_FILE), String::new())?;
-        identity.app_id = identity.product.clone();
-        Ok(identity)
+        inspect_folder(root)
     }
 
     fn verify(&self, root: &Path, request: &VerifyRequest<'_>) -> Result<SignerIdentity> {
@@ -427,10 +390,6 @@ impl UpdatePlatform for LinuxUpdatePlatform {
         })
     }
 
-    fn sync_dir(&self, dir: &Path) -> Result<()> {
-        sync_dir(dir)
-    }
-
     fn set_executable(&self, file: &Path, executable: bool) -> Result<()> {
         let mode = if executable { 0o755 } else { 0o644 };
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
@@ -445,6 +404,7 @@ impl UpdatePlatform for LinuxUpdatePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_platform::update::BUILD_INFO_FILE;
 
     #[test]
     fn links_must_stay_inside_the_payload() {

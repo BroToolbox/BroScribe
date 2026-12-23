@@ -7822,6 +7822,7 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
         std::fs::write(dir.join(name), b"cached").unwrap();
         store
             .mark_verified(&VerifiedMarker {
+                params: Default::default(),
                 id: id.into(),
                 sources: Vec::new(),
                 files: vec![InstalledFile {
@@ -7952,6 +7953,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
         std::fs::write(dir.join(name), b"cached").unwrap();
         store
             .mark_verified(&broscribe_models::VerifiedMarker {
+                params: Default::default(),
                 id: id.into(),
                 sources: Vec::new(),
                 files: vec![broscribe_models::store::InstalledFile {
@@ -8041,6 +8043,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
     }
     store
         .mark_verified(&broscribe_models::VerifiedMarker {
+            params: Default::default(),
             id: unused.into(),
             sources: entry
                 .files
@@ -8257,6 +8260,7 @@ fn orphaned_model_removal_deletes_verified_files_and_refuses_unrecognised_dirs()
     std::fs::write(orphan_dir.join("my-notes.txt"), b"keep me").unwrap();
     store
         .mark_verified(&broscribe_models::VerifiedMarker {
+            params: Default::default(),
             id: "whisper-base".into(),
             sources: Vec::new(),
             files: vec![broscribe_models::store::InstalledFile {
@@ -8282,6 +8286,7 @@ fn orphaned_model_removal_deletes_verified_files_and_refuses_unrecognised_dirs()
     std::fs::create_dir_all(&replacement_dir).unwrap();
     std::fs::write(replacement_dir.join("weights.bin"), b"1234").unwrap();
     let rep_marker = broscribe_models::VerifiedMarker {
+        params: Default::default(),
         id: "interrupted-orphan".into(),
         sources: Vec::new(),
         files: vec![broscribe_models::store::InstalledFile {
@@ -8355,6 +8360,7 @@ fn retired_model_migrations_report_in_text_respect_user_registry_and_reembed_on_
     std::fs::write(base_dir.join("ggml-base.bin"), b"weights").unwrap();
     store
         .mark_verified(&broscribe_models::VerifiedMarker {
+            params: Default::default(),
             id: "whisper-base".into(),
             sources: Vec::new(),
             files: vec![broscribe_models::store::InstalledFile {
@@ -14144,6 +14150,7 @@ fn models_use_text_embedding_off_and_retired_potion_migration_work() {
     std::fs::write(old_dir.join("model.safetensors"), b"legacy weights").unwrap();
     store
         .mark_verified(&broscribe_models::VerifiedMarker {
+            params: Default::default(),
             id: "potion-multilingual-128m".into(),
             sources: Vec::new(),
             files: vec![broscribe_models::store::InstalledFile {

@@ -748,7 +748,16 @@ impl MainWindow {
                         agent.update(cx, |agent, cx| agent.refresh_service(cx));
                     }
                     if let Some(controller) = state.read(cx).dictation().cloned() {
-                        controller.update(cx, |ctl, cx| ctl.refresh_permissions(cx));
+                        let on_dictation = state.read(cx).route() == &Route::Dictation
+                            || this.settings.as_ref().is_some_and(|settings| {
+                                settings.read(cx).current_page() == SettingsPage::Dictation
+                            });
+                        controller.update(cx, |ctl, cx| {
+                            ctl.refresh_permissions(cx);
+                            if on_dictation {
+                                ctl.refresh_recents(cx);
+                            }
+                        });
                     }
                     state.update(cx, |state, cx| state.window_activated(cx));
                     crate::views::update::UpdateView::shared(&state, cx)
@@ -5971,6 +5980,59 @@ mod tests {
         );
     }
 
+    /// The terminal or the agent may have removed dictations meanwhile.
+    #[gpui::test]
+    fn coming_back_to_dictation_reads_its_history_again(cx: &mut TestAppContext) {
+        use crate::test_support::{FakeOverlay, attach_dictation, dictation_state, save_recent};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dictation_state(cx, dir.path(), |_| {});
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(gpui::init);
+        let window = cx.add_window(|window, cx| MainWindow::new(state.clone(), deps, window, cx));
+        for (route, settings) in [
+            (Route::Dictation, None),
+            // Settings covers the tab, which is there again when it closes.
+            (Route::Dictation, Some(SettingsPage::General)),
+            (Route::Today, Some(SettingsPage::Dictation)),
+        ] {
+            state.update(cx, |s, cx| s.navigate(route.clone(), cx));
+            cx.run_until_parked();
+            if settings.is_some() {
+                window
+                    .update(cx, |this, window, cx| {
+                        this.open_settings_with_follow_up(
+                            settings,
+                            false,
+                            crate::views::settings::SettingsPageFollowUp::None,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            let mut other = gpui::VisualTestContext::from_window(window.into(), cx);
+            other.deactivate_window();
+            save_recent(&data, "Synthetic words.", None, None);
+            let shown = |cx: &mut TestAppContext| {
+                fakes
+                    .controller
+                    .read_with(cx, |ctl, _| ctl.recents().map(<[_]>::len))
+            };
+            let before = shown(cx).unwrap();
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(shown(cx), Some(before + 1), "{route:?}, {settings:?}");
+        }
+    }
+
     #[gpui::test]
     fn footer_names_jobs_by_what_they_do(cx: &mut TestAppContext) {
         use crate::generation::{GenerationTarget, WatchedJob};
@@ -8541,7 +8603,7 @@ mod tests {
         daemon.update(visual, |daemon, cx| {
             let recording = daemon.panel.recording.as_mut().unwrap();
             recording.status = broscribe_ipc::RecordingStatus::Recording;
-            recording.auto_stop = Some(broscribe_ipc::AutoStopStatus {
+            recording.auto_stop = broscribe_ipc::AutoStopStatus {
                 enabled: true,
                 app: None,
                 generation: 1,
@@ -8551,7 +8613,7 @@ mod tests {
                     remaining_s: 5,
                 }),
                 candidates: vec![],
-            });
+            };
             cx.notify();
         });
         let standard = visual.update(|window, _| window.rem_size());
@@ -10731,7 +10793,8 @@ mod tests {
                 assert!(
                     tree.subtree(row)
                         .into_iter()
-                        .any(|i| { tree.read(i) == ("Label", "42% complete") })
+                        .any(|i| { tree.read(i) == ("Label", "In progress") }),
+                    "an event's own percent is not shown"
                 );
             }
             assert!(
@@ -12822,8 +12885,9 @@ mod tests {
         progress(visual, "In progress");
         publish(visual, None, Some("Chunk 3 of 9"), None);
         progress(visual, "Chunk 3 of 9");
+        // The queue has no percent for it, and the event's own is not shown.
         publish(visual, Some(id), None, Some(0.42));
-        progress(visual, "42% complete");
+        progress(visual, "In progress");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -15101,7 +15165,7 @@ mod tests {
                 (
                     "job-progress-words".to_owned(),
                     Role::Label,
-                    "Reading the transcript · 70% complete".to_owned()
+                    "Reading the transcript".to_owned()
                 ),
             ]
         );
@@ -15545,8 +15609,10 @@ mod tests {
                 "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
                 // A confirmation's affirmative action and an empty state's action.
                 "ui/kit.rs" => 2,
-                // Export confirms the modal, and Save confirms the title editor.
-                "views/export.rs" | "views/meeting/header.rs" => 1,
+                // Export confirms the modal.
+                "views/export.rs" => 1,
+                // Save in the title editor and Save in the date editor.
+                "views/meeting/header.rs" => 2,
                 // The selected speaker has one primary decision.
                 "views/meeting/speakers.rs" => 1,
                 // Start identifying, Accept, focused confirmation and batch Link

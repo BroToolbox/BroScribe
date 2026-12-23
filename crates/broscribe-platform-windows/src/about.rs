@@ -64,23 +64,20 @@ fn translated(arch: &str, native: u16) -> Option<bool> {
 /// The build information of `executable`'s installation folder, without
 /// anything else the native reader establishes (no Authenticode check, no
 /// volume or emulation queries).
-fn build_info(executable: &Path) -> BuildInfoState {
+pub fn build_info(executable: &Path) -> BuildInfoState {
     build_info_state(install_folder(executable).as_deref())
 }
 
 #[cfg(target_os = "windows")]
-pub use native::WinAboutReader;
+pub use native::inspect;
 
 #[cfg(target_os = "windows")]
 mod native {
-    use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
-    use broscribe_platform::Result;
     use broscribe_platform::about::{
-        AboutFacts, BuildInfoState, InspectedInstallation, LocationNote, Packaging,
-        PlatformAboutReader, SealState, SignatureFacts, SignatureKind, canonical_temp_dir,
-        collect_about, install_folder, is_temporary, running_executable,
+        InspectedInstallation, LocationNote, Packaging, SealState, SignatureFacts, SignatureKind,
+        canonical_temp_dir, install_folder, is_temporary,
     };
     use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
     use windows::Win32::Security::Cryptography::{
@@ -99,19 +96,13 @@ mod native {
     use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
     use windows::core::PCWSTR;
 
-    use super::{Verdict, build_info, translated, verdict};
+    use super::{Verdict, translated, verdict};
+    use crate::{hex, wide};
 
     /// `GetDriveTypeW`: a remote (network) drive.
     const DRIVE_REMOTE: u32 = 4;
     /// `GetVolumeInformationW` file-system flag of a read-only volume.
     const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
 
     /// The WinVerifyTrust result for `path` and, when it verified, the
     /// SHA-256 fingerprint of the leaf signing certificate.
@@ -182,7 +173,7 @@ mod native {
             )
         }
         .ok()?;
-        (length == 32).then(|| digest.iter().map(|b| format!("{b:02x}")).collect())
+        (length == 32).then(|| hex(&digest))
     }
 
     fn signature(executable: &Path) -> SignatureFacts {
@@ -250,7 +241,7 @@ mod native {
         notes
     }
 
-    fn inspect(executable: &Path) -> InspectedInstallation {
+    pub fn inspect(executable: &Path) -> InspectedInstallation {
         let folder = install_folder(executable);
         let location = folder.as_deref().or_else(|| executable.parent());
         InspectedInstallation {
@@ -267,37 +258,11 @@ mod native {
         }
     }
 
-    /// About facts of the running build on Windows.
-    #[derive(Clone, Debug)]
-    pub struct WinAboutReader {
-        app_version: String,
-    }
-
-    impl WinAboutReader {
-        /// `app_version` is the calling executable's `CARGO_PKG_VERSION`.
-        pub fn new(app_version: impl Into<String>) -> Self {
-            Self {
-                app_version: app_version.into(),
-            }
-        }
-    }
-
-    impl PlatformAboutReader for WinAboutReader {
-        fn read(&self) -> Result<AboutFacts> {
-            Ok(collect_about(
-                &self.app_version,
-                inspect(&running_executable()?),
-            ))
-        }
-
-        fn read_build(&self) -> Result<BuildInfoState> {
-            Ok(build_info(&running_executable()?))
-        }
-    }
-
     #[cfg(test)]
     mod tests {
+        use super::super::build_info;
         use super::*;
+        use broscribe_platform::about::collect_about;
 
         #[test]
         fn an_unsigned_synthetic_executable_is_unsigned_or_unknown_never_trusted() {

@@ -968,9 +968,10 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
     let rows = summaries
         .into_iter()
         .map(|summary| {
-            let (voice_samples, enrolled) = match lib.voiceprint_summary(&summary.id) {
-                Ok((owner, count, has_enrollment)) if owner == summary.id => {
-                    (count, summary.is_self && has_enrollment)
+            let voices = ops::voiceprint_summary(lib, &summary.id);
+            let (voice_samples, enrolled) = match voices.as_deref() {
+                Ok((owner, count, has_enrollment)) if *owner == summary.id => {
+                    (*count, summary.is_self && *has_enrollment)
                 }
                 Ok((owner, ..)) => {
                     tracing::warn!(
@@ -1861,7 +1862,8 @@ struct PersonUndo {
     expiry: Task<()>,
 }
 
-/// Undo of a removed voice sample or reopened kept identification.
+/// Undo of a removed voice sample, a reopened kept identification or the
+/// user's own voice named from a meeting.
 pub(super) enum IdentityUndo {
     Ready {
         person: PersonId,
@@ -2044,7 +2046,6 @@ pub struct PeopleView {
     own_voice: Option<own_voice::VoiceFromMeeting>,
     own_voice_focus: FocusHandle,
     own_voice_serial: u64,
-    own_voice_undo: Option<own_voice::VoiceUndo>,
     show_kept_checks: bool,
     identity_action_busy: bool,
     identity_undo: Option<IdentityUndo>,
@@ -2390,7 +2391,6 @@ impl PeopleView {
                     if this.own_voice.is_some() && this.cancel_own_voice(cx) {
                         window.close_dialog(cx);
                     }
-                    this.own_voice_undo = None;
                     this.identity_undo = None;
                     this.action_outcome = None;
                     if this.undo.take().is_some()
@@ -2472,7 +2472,6 @@ impl PeopleView {
             own_voice: None,
             own_voice_focus: cx.focus_handle(),
             own_voice_serial: 0,
-            own_voice_undo: None,
             show_kept_checks: false,
             identity_action_busy: false,
             identity_undo: None,
@@ -3508,7 +3507,6 @@ impl PeopleView {
         if let Some(undo) = self.undo.take() {
             undo.expiry.detach();
         }
-        self.own_voice_undo = None;
         self.identity_undo = None;
         self.action_outcome = None;
     }
@@ -5089,6 +5087,60 @@ mod tests {
             spec.fields().into_iter().collect::<Vec<_>>(),
             [PersonField::Role]
         );
+        // A stored name stays while its words are in the field, whatever is
+        // around them, also when they are part of a longer name.
+        let stored = ["Ana", "Lima, Ana", "Ana B"];
+        for (stored, typed, add, remove) in [
+            (
+                &stored[..],
+                "Ana, Lima, Ana, Ana B, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (&stored, "lima, ana, Ivy, Ana", vec!["Ivy"], vec!["Ana B"]),
+            (
+                &stored,
+                "Ana B, Lima",
+                vec!["Lima"],
+                vec!["Ana", "Lima, Ana"],
+            ),
+            (&stored, "Ana, Lima, Ana", vec![], vec!["Ana B"]),
+            (&stored, "Ana, Ana B", vec![], vec!["Lima, Ana"]),
+            (&stored, "Lima, Ana, Ana B", vec![], vec![]),
+            (
+                &stored,
+                "Ana, Lima, Ana, Ana B, Ivy, ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (
+                &["Lima, Ana", "Lima", "Ana"],
+                "Lima, Ana, Lima, Ana, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (
+                &["Lee, May", "Ann", "May, Ann", "Lee"],
+                "Lee, May, Lee, May, Ann, May, Ann, Lee",
+                vec![],
+                vec![],
+            ),
+            (
+                &["May", "Li, Kim", "May, Li"],
+                "May, Li, Kim, May, Li, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+        ] {
+            p.aliases = stored.iter().map(|name| name.to_string()).collect();
+            let form = PersonForm {
+                aliases: typed.into(),
+                ..only_role.clone()
+            };
+            let spec = edit_spec(&state_of(&p, "same"), &form).unwrap();
+            assert_eq!(spec.add_aliases, add, "{typed}");
+            assert_eq!(spec.remove_aliases, remove, "{typed}");
+        }
         let empty = PersonForm::default();
         assert!(edit_spec(&baseline, &empty).is_err());
     }

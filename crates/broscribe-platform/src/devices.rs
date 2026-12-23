@@ -1,8 +1,8 @@
 //! Audio device facts for setup detection (design §5) and the audio check.
 
-use std::sync::Mutex;
-
 use crate::Result;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::fakes::FakeDeviceInfo;
 
 /// How a device is connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -197,78 +197,6 @@ pub fn collect_devices<D, T, E>(
     match first_error {
         Some(error) if devices.is_empty() => Err(error),
         _ => Ok(devices),
-    }
-}
-
-/// Test double: returns whatever `devices` holds.
-#[derive(Default)]
-pub struct FakeDeviceInfo {
-    pub devices: Mutex<Vec<DeviceDetails>>,
-    pub permissions: Mutex<std::collections::BTreeMap<String, String>>,
-}
-
-impl FakeDeviceInfo {
-    pub fn new(devices: Vec<DeviceDetails>) -> Self {
-        Self {
-            devices: Mutex::new(devices),
-            permissions: Mutex::new(std::collections::BTreeMap::new()),
-        }
-    }
-
-    /// Replaces the device list (e.g. to simulate plugging in headphones).
-    pub fn set(&self, devices: Vec<DeviceDetails>) {
-        *self.devices.lock().unwrap_or_else(|e| e.into_inner()) = devices;
-    }
-
-    /// A device with the given role flags and otherwise plain values.
-    pub fn device(
-        id: &str,
-        transport: DeviceTransport,
-        input: bool,
-        output: bool,
-    ) -> DeviceDetails {
-        DeviceDetails {
-            id: id.into(),
-            name: id.into(),
-            manufacturer: String::new(),
-            transport,
-            output_data_source: None,
-            input_data_source: None,
-            nominal_rate: 48_000,
-            available_rates: vec![48_000],
-            input_channels: u32::from(input),
-            output_channels: if output { 2 } else { 0 },
-            is_default_input: input,
-            is_default_output: output,
-        }
-    }
-}
-
-impl DeviceInfo for FakeDeviceInfo {
-    fn devices(&self) -> Result<Vec<DeviceDetails>> {
-        Ok(self
-            .devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone())
-    }
-
-    fn permission_status(&self, permission: &str) -> Result<String> {
-        Ok(self
-            .permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(permission)
-            .cloned()
-            .unwrap_or_else(|| "not_determined".into()))
-    }
-
-    fn request_permission(&self, permission: &str) -> Result<String> {
-        self.permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(permission.into(), "granted".into());
-        Ok("granted".into())
     }
 }
 

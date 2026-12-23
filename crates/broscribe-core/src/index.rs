@@ -65,7 +65,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 
 pub use enrichment::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, TemplateHit,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, GeneratedHit, GeneratedKind,
 };
 pub use page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, INVALID_CURSOR, IndexRevision, MAX_CURSOR_LEN,
@@ -517,7 +517,7 @@ impl Index {
     /// upgraded in place first; when the database cannot be written it is
     /// read as it is, and the queries that need a newer layout return
     /// nothing (e.g. [`Index::resolved_models`] below 5, template results
-    /// and [`Index::search_templates`] below 6) or less (unnamed speakers
+    /// and [`Index::search_generated`] below 6) or less (unnamed speakers
     /// show as `Voice N` below 7).
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
         Self::open_read(lib_root, true)
@@ -1139,16 +1139,17 @@ impl Index {
         // ledgers. A read must neither do that work nor index a half-published transcript merge.
         let _guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO)?;
         check()?;
-        if Library::transcript_merge_pending(lib.root())?
-            || !Self::health(lib.root())?.backfill.people_crm
-        {
+        let health = Self::health(lib.root())?;
+        if Library::transcript_merge_pending(lib.root())? || !health.backfill.people_crm {
             return Ok(());
         }
         let mut index = Self::open(lib.root())?;
+        // A listed profile may have a name that search doesn't know yet. Only
+        // the repair updates both.
         backfill_people_crm_rows(
             lib,
             &mut index,
-            &BTreeSet::new(),
+            &health.people,
             &mut RepairReport::default(),
         )
     }

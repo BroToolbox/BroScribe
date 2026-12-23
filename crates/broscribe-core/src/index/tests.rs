@@ -2477,6 +2477,28 @@ fn version_13_index_upgrades_to_14_and_backfills_without_full_rebuild_even_after
 }
 
 #[test]
+fn reading_people_leaves_an_interrupted_rename_to_the_repair() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let mut bruno = lib.load_person(&pid(BRUNO)).unwrap();
+    bruno.name = "Zeferino Vale".into();
+    lib.write(|tx| tx.save_person(&bruno)).unwrap();
+
+    let (_, incomplete) = Index::read_people(&lib, || Ok(())).unwrap();
+    assert!(incomplete);
+    lib.write(Index::repair_pending).unwrap();
+    let found = |name: &str| {
+        let hits = reader(&lib).search_meetings(&text(name)).unwrap();
+        meeting_keys(&hits).len()
+    };
+    let repaired = (found("Bruno"), found("Zeferino"));
+    assert!(repaired.1 > 0);
+    rebuild(&lib);
+    assert_eq!(repaired, (found("Bruno"), found("Zeferino")));
+}
+
+#[test]
 fn future_schema_version_ignores_review_upgrade_marker() {
     let (_tmp, lib) = setup();
     rebuild(&lib);

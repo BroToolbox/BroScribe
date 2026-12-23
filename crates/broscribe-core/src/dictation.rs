@@ -1,5 +1,6 @@
 //! Profile-local dictation history. The OS lock in this store is a leaf:
-//! code holding it never acquires a library or config lock.
+//! code holding it never acquires a library or config lock. It does read the
+//! config, which takes no lock, so a retention policy is never an old one.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -15,13 +16,16 @@ use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::cleanup::StoreRoot;
-use crate::dictation_config::{DictationAudioRetention, validate_history_max};
+use crate::config::{Config, ConfigLock};
+use crate::dictation_config::{DictationAudioRetention, DictationConfig};
 use crate::{Error, Result, fsutil};
 
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const DICTATION_BUSY: &str = "dictation_busy";
+/// The history was emptied, but some of its audio could not be deleted.
+pub const DICTATION_AUDIO_LEFT: &str = "dictation_audio_left";
 const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const LOCK_POLL: StdDuration = StdDuration::from_millis(15);
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -145,6 +149,36 @@ impl DictationEntry {
     }
 }
 
+/// What a retention policy removes: the one plan that is announced and applied.
+struct RetentionPlan {
+    entries: Vec<DictationEntry>,
+    /// Whether `entries` differs from the saved list.
+    changed: bool,
+    dropped: usize,
+    files: Vec<PathBuf>,
+}
+
+impl RetentionPlan {
+    fn removes(&self) -> (usize, usize) {
+        let audio = |path: &&PathBuf| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(is_audio_name)
+        };
+        (self.dropped, self.files.iter().filter(audio).count())
+    }
+}
+
+/// What [`DictationStore::set_retention`] did.
+#[derive(Debug)]
+pub enum RetentionChange {
+    /// Nothing was written: the change would remove this many dictations and
+    /// audio files, or `None` when that cannot be told.
+    Unconfirmed(DictationConfig, Option<(usize, usize)>),
+    /// The settings now in effect, whether they changed, and their cleanup.
+    Saved(DictationConfig, bool, Result<usize>),
+}
+
 #[derive(Clone, Debug)]
 pub struct DictationStore {
     root: PathBuf,
@@ -171,19 +205,7 @@ impl DictationStore {
         let Some(file) = open_regular(&path, OpenOptions::new().read(true))? else {
             return Ok(Vec::new());
         };
-        let entries: Vec<DictationEntry> = serde_json::from_reader(io::BufReader::new(file))
-            .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
-        let mut ids = HashSet::new();
-        for entry in &entries {
-            entry.validate().map_err(|error| match error {
-                Error::Schema(_) => error,
-                other => Error::Schema(format!("{}: {other}", path.display())),
-            })?;
-            if !ids.insert(&entry.id) {
-                return Err(Error::Schema("Duplicate dictation ID in Recents".into()));
-            }
-        }
-        Ok(entries)
+        read_entries(io::BufReader::new(file), &path)
     }
 
     pub fn get(&self, id: &DictationId) -> Result<Option<DictationEntry>> {
@@ -221,21 +243,24 @@ impl DictationStore {
         Ok((lock, entry, entries))
     }
 
+    /// Saves a dictation under the saved policy. When that cannot be read, the
+    /// text is saved without audio and nothing older is removed.
     pub fn append(
         &self,
         entry: DictationEntry,
         wav_bytes: Option<&[u8]>,
-        history_max: u16,
-        keep_audio: DictationAudioRetention,
         now: DateTime<FixedOffset>,
     ) -> Result<DictationEntry> {
-        validate_history_max(history_max)?;
         let (_lock, mut entry, mut entries) = self.begin_append(entry)?;
-        self.apply_retention(&mut entries, now, history_max, keep_audio, true)?;
+        let Ok(policy) = self.policy() else {
+            self.save(&entries)?;
+            return Ok(entry);
+        };
+        self.apply_retention(&mut entries, now, &policy, true)?;
 
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
             && let Some(wav) = wav_bytes
-            && let Some(expiry) = retention_expiry(entry.created_at.min(now), keep_audio)?
+            && let Some(expiry) = retention_expiry(entry.created_at.min(now), policy.keep_audio)?
             && expiry > now
         {
             let name = entry.id.audio_name();
@@ -261,14 +286,6 @@ impl DictationStore {
         {
             tracing::warn!(%error, "dictation audio cleanup left an orphan after commit");
         }
-        Ok(entry)
-    }
-
-    /// Saves text without pruning existing entries or deleting retained audio when
-    /// current retention settings could not be loaded.
-    pub fn append_without_retention(&self, entry: DictationEntry) -> Result<DictationEntry> {
-        let (_lock, entry, entries) = self.begin_append(entry)?;
-        self.save(&entries)?;
         Ok(entry)
     }
 
@@ -325,74 +342,150 @@ impl DictationStore {
             Err(Error::Schema(_)) => (0, true),
             Err(error) => return Err(error),
         };
-        let cleanup = self.sweep_files(&[])?;
-        if must_reset {
-            self.save(&[])?;
-        }
-        self.delete_files(cleanup)?;
+        self.empty(must_reset)?;
         Ok(count)
+    }
+
+    /// Clears a history that is damaged or from a newer version. `false` when
+    /// it can be read after all: then nothing is removed.
+    pub fn clear_damaged(&self) -> Result<bool> {
+        if !self.root_exists()? {
+            return Ok(false);
+        }
+        let _lock = self.lock()?;
+        match self.list() {
+            Ok(_) => Ok(false),
+            Err(Error::Schema(_)) => self.empty(true).map(|()| true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publishes an empty list, then deletes the audio nothing names any more.
+    fn empty(&self, reset: bool) -> Result<()> {
+        let audio = self.sweep_files(&[])?;
+        // A write can fail after the empty list is in place: then go on.
+        if reset
+            && let Err(error) = self.save(&[])
+            && !self.list().is_ok_and(|entries| entries.is_empty())
+        {
+            return Err(error);
+        }
+        self.delete_files(audio).map(drop).map_err(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "kept dictation audio could not be deleted"
+            );
+            Error::Service {
+                code: DICTATION_AUDIO_LEFT,
+                message:
+                    "The dictation history is empty, but some of its audio could not be deleted"
+                        .into(),
+            }
+        })
+    }
+
+    /// Deletes audio that no saved dictation names; no dictation is removed.
+    pub fn sweep_orphans(&self) -> Result<usize> {
+        if !self.root_exists()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        self.delete_files(self.sweep_files(&self.list()?)?)
     }
 
     /// Apply the current policy and return the number of audio and temporary files removed.
     /// The profile owner must have no in-flight scratch WAV when running this.
-    pub fn sweep(
-        &self,
-        now: DateTime<FixedOffset>,
-        history_max: u16,
-        keep_audio: DictationAudioRetention,
-    ) -> Result<usize> {
-        validate_history_max(history_max)?;
+    pub fn sweep(&self, now: DateTime<FixedOffset>) -> Result<usize> {
         if !self.root_exists()? {
             return Ok(0);
         }
         let _lock = self.lock()?;
         let removed_scratch = self.delete_files(self.scratch_files()?)?;
-        Ok(removed_scratch + self.retain_locked(now, history_max, keep_audio)?)
+        Ok(removed_scratch + self.retain_locked(now)?)
     }
 
     /// Applies the Recents limit and audio retention to committed entries
     /// only, under the store lock. Unlike [`Self::sweep`] it never touches
     /// `.scratch-*.wav` files, so any process may run it while the profile
     /// owner is capturing; returns the number of files removed.
-    pub fn prune_retained(
-        &self,
-        now: DateTime<FixedOffset>,
-        history_max: u16,
-        keep_audio: DictationAudioRetention,
-    ) -> Result<usize> {
-        validate_history_max(history_max)?;
+    pub fn prune_retained(&self, now: DateTime<FixedOffset>) -> Result<usize> {
         if !self.root_exists()? {
             return Ok(0);
         }
         let _lock = self.lock()?;
-        self.retain_locked(now, history_max, keep_audio)
+        self.retain_locked(now)
+    }
+
+    /// Changes the retention settings and applies them at once. Both locks are
+    /// held from reading the settings and the history to the end of the
+    /// cleanup, so without `confirmed` nothing is removed, and what is
+    /// announced is what a confirmed change would remove then.
+    pub fn set_retention(
+        &self,
+        now: DateTime<FixedOffset>,
+        confirmed: bool,
+        edit: impl FnOnce(&mut DictationConfig) -> Result<()>,
+    ) -> Result<RetentionChange> {
+        let _config_lock = ConfigLock::acquire(self.data_dir())?;
+        let _lock = self.lock()?;
+        let saved = Config::load(self.data_dir())?;
+        let mut config = saved.clone();
+        edit(&mut config.dictation)?;
+        config.dictation.validate()?;
+        let plan = self.plan(now, &config.dictation);
+        let removes = plan.as_ref().ok().map(RetentionPlan::removes);
+        if !confirmed && removes != Some((0, 0)) {
+            return Ok(RetentionChange::Unconfirmed(saved.dictation, removes));
+        }
+        let changed = config != saved;
+        if changed {
+            config.write_locked(self.data_dir())?;
+        }
+        let cleanup = self.apply(plan, config.dictation.keep_audio);
+        Ok(RetentionChange::Saved(config.dictation, changed, cleanup))
+    }
+
+    /// The saved policy. Callers hold the store lock, so an older policy never
+    /// runs after a newer one.
+    fn policy(&self) -> Result<DictationConfig> {
+        Ok(Config::load(self.data_dir())?.dictation)
     }
 
     /// The retention pass shared by [`Self::sweep`] and
     /// [`Self::prune_retained`]; the caller holds the store lock.
-    fn retain_locked(
+    fn retain_locked(&self, now: DateTime<FixedOffset>) -> Result<usize> {
+        let policy = self.policy()?;
+        self.apply(self.plan(now, &policy), policy.keep_audio)
+    }
+
+    fn plan(&self, now: DateTime<FixedOffset>, policy: &DictationConfig) -> Result<RetentionPlan> {
+        let mut entries = self.list()?;
+        let saved = entries.len();
+        let changed = self.apply_retention(&mut entries, now, policy, false)?;
+        Ok(RetentionPlan {
+            dropped: saved - entries.len(),
+            files: self.sweep_files(&entries)?,
+            entries,
+            changed,
+        })
+    }
+
+    fn apply(
         &self,
-        now: DateTime<FixedOffset>,
-        history_max: u16,
+        plan: Result<RetentionPlan>,
         keep_audio: DictationAudioRetention,
     ) -> Result<usize> {
-        let mut entries = match self.list() {
-            Ok(entries) => entries,
-            Err(error @ Error::Schema(_)) => {
-                if keep_audio == DictationAudioRetention::Never {
-                    let cleanup = self.sweep_files(&[])?;
-                    self.delete_files(cleanup)?;
-                }
+        let plan = match plan {
+            Err(error @ Error::Schema(_)) if keep_audio == DictationAudioRetention::Never => {
+                self.delete_files(self.sweep_files(&[])?)?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            plan => plan?,
         };
-        let changed = self.apply_retention(&mut entries, now, history_max, keep_audio, false)?;
-        let cleanup = self.sweep_files(&entries)?;
-        if changed {
-            self.save(&entries)?;
+        if plan.changed {
+            self.save(&plan.entries)?;
         }
-        self.delete_files(cleanup)
+        self.delete_files(plan.files)
     }
 
     /// Removes scratch WAVs when the profile owner has no in-flight audio request.
@@ -419,15 +512,14 @@ impl DictationStore {
         &self,
         entries: &mut Vec<DictationEntry>,
         now: DateTime<FixedOffset>,
-        history_max: u16,
-        keep_audio: DictationAudioRetention,
+        policy: &DictationConfig,
         allow_audio_unavailable: bool,
     ) -> Result<bool> {
-        let mut changed = entries.len() > usize::from(history_max);
-        entries.truncate(history_max.into());
+        let mut changed = entries.len() > usize::from(policy.history_max);
+        entries.truncate(policy.history_max.into());
         for entry in entries {
             let (expiry, has_audio) = if entry.audio_file.is_some() {
-                let policy_expiry = retention_expiry(entry.created_at.min(now), keep_audio)?;
+                let policy_expiry = retention_expiry(entry.created_at.min(now), policy.keep_audio)?;
                 let expiry = policy_expiry
                     .zip(entry.audio_expires_at)
                     .map(|(policy, saved)| policy.min(saved))
@@ -471,8 +563,12 @@ impl DictationStore {
         Ok(changed)
     }
 
+    fn data_dir(&self) -> &Path {
+        self.root.parent().expect("dictation root has a parent")
+    }
+
     fn root_exists(&self) -> Result<bool> {
-        let data = self.root.parent().expect("dictation root has a parent");
+        let data = self.data_dir();
         let data = if data.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -562,14 +658,11 @@ impl DictationStore {
             .iter()
             .filter_map(|e| e.audio_file.as_deref())
             .collect();
-        let is_audio = |name: &str| {
-            name.strip_suffix(".wav")
-                .is_some_and(|id| DictationId::parse(id).is_ok())
-        };
         let mut cleanup = self.audio_files(|name| {
             name.to_str().is_some_and(|name| {
-                (is_audio(name) && !kept.contains(name))
-                    || fsutil::atomic_temp_target(name).is_some_and(|(target, _)| is_audio(target))
+                (is_audio_name(name) && !kept.contains(name))
+                    || fsutil::atomic_temp_target(name)
+                        .is_some_and(|(target, _)| is_audio_name(target))
             })
         })?;
         cleanup.extend(self.recents_temps()?);
@@ -594,6 +687,33 @@ impl DictationStore {
         }
         Ok(removed)
     }
+}
+
+fn read_entries(reader: impl io::Read, path: &Path) -> Result<Vec<DictationEntry>> {
+    let entries: Vec<DictationEntry> = serde_json::from_reader(reader).map_err(|error| {
+        if error.is_io() {
+            // A failed read says nothing about the file: it is not damaged.
+            Error::io_at(path, error.into())
+        } else {
+            Error::Schema(format!("{}: {error}", path.display()))
+        }
+    })?;
+    let mut ids = HashSet::new();
+    for entry in &entries {
+        entry.validate().map_err(|error| match error {
+            Error::Schema(_) => error,
+            other => Error::Schema(format!("{}: {other}", path.display())),
+        })?;
+        if !ids.insert(&entry.id) {
+            return Err(Error::Schema("Duplicate dictation ID in Recents".into()));
+        }
+    }
+    Ok(entries)
+}
+
+fn is_audio_name(name: &str) -> bool {
+    name.strip_suffix(".wav")
+        .is_some_and(|id| DictationId::parse(id).is_ok())
 }
 
 fn retention_expiry(
@@ -635,23 +755,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             check_path(path, fs::Metadata::is_dir)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-                let dir = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)
-                    .map_err(|e| Error::io_at(path, e))?;
-                let meta = dir.metadata().map_err(|e| Error::io_at(path, e))?;
-                if !meta.is_dir() {
-                    return Err(Error::InvalidInput(format!(
-                        "Unexpected file type at {}",
-                        path.display()
-                    )));
-                }
-                dir.set_permissions(fs::Permissions::from_mode(0o700))
-                    .map_err(|e| Error::io_at(path, e))?;
-            }
+            fsutil::make_private_dir(path).map_err(|e| Error::io_at(path, e))?;
             Ok(())
         }
         Err(error) => Err(Error::io_at(path, error)),
@@ -883,6 +987,17 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-12-01T12:00:00+01:00").unwrap()
     }
 
+    /// Saves the policy, as Settings does.
+    fn policy(store: &DictationStore, max: u16, keep: DictationAudioRetention) -> &DictationStore {
+        Config::update(store.data_dir(), |config| {
+            config.dictation.history_max = max;
+            config.dictation.keep_audio = keep;
+            Ok(())
+        })
+        .unwrap();
+        store
+    }
+
     fn entry(created_at: DateTime<FixedOffset>) -> DictationEntry {
         DictationEntry {
             schema_version: DictationEntry::SCHEMA_VERSION,
@@ -907,7 +1022,7 @@ mod tests {
         let mut e = entry(now());
         e.outcome = DictationDeliveryRecord::SavedOnly { reason: None };
         let id = e.id.clone();
-        store.append_without_retention(e).unwrap();
+        store.append(e, None, now()).unwrap();
         store
             .record_delivery(&id, DictationDeliveryRecord::Pasted)
             .unwrap();
@@ -930,8 +1045,8 @@ mod tests {
         assert_eq!(store.recents_count().unwrap(), 0);
         assert_eq!(store.clear().unwrap(), 0);
         assert_eq!(
-            store
-                .sweep(now(), 10, DictationAudioRetention::Never)
+            policy(&store, 10, DictationAudioRetention::Never)
+                .sweep(now())
                 .unwrap(),
             0
         );
@@ -966,14 +1081,8 @@ mod tests {
         for minute in 0..6 {
             let created = now + Duration::minutes(minute);
             saved.push(
-                store
-                    .append(
-                        entry(created),
-                        Some(b"synthetic audio"),
-                        5,
-                        DictationAudioRetention::Weeks2,
-                        created,
-                    )
+                policy(&store, 5, DictationAudioRetention::Weeks2)
+                    .append(entry(created), Some(b"synthetic audio"), created)
                     .unwrap(),
             );
         }
@@ -988,8 +1097,8 @@ mod tests {
 
         let three_days = now + Duration::days(3);
         assert_eq!(
-            store
-                .sweep(three_days, 5, DictationAudioRetention::Days3)
+            policy(&store, 5, DictationAudioRetention::Days3)
+                .sweep(three_days)
                 .unwrap(),
             0
         );
@@ -999,12 +1108,8 @@ mod tests {
             Some(three_days + Duration::minutes(5))
         );
         assert_eq!(
-            store
-                .sweep(
-                    three_days + Duration::minutes(5),
-                    5,
-                    DictationAudioRetention::Weeks2
-                )
+            policy(&store, 5, DictationAudioRetention::Weeks2)
+                .sweep(three_days + Duration::minutes(5))
                 .unwrap(),
             5
         );
@@ -1017,14 +1122,8 @@ mod tests {
         let store = DictationStore::new(dir.path());
         let today = now();
         let future = today + Duration::days(30);
-        let saved = store
-            .append(
-                entry(future),
-                Some(b"synthetic audio"),
-                5,
-                DictationAudioRetention::Weeks2,
-                today,
-            )
+        let saved = policy(&store, 5, DictationAudioRetention::Weeks2)
+            .append(entry(future), Some(b"synthetic audio"), today)
             .unwrap();
         assert_eq!(saved.created_at, future);
         assert_eq!(saved.audio_expires_at, Some(today + Duration::days(14)));
@@ -1032,16 +1131,16 @@ mod tests {
         // A clock correction also bounds existing files, without moving that
         // deadline forward on later sweeps or changing the displayed date.
         let corrected = today - Duration::days(1);
-        store
-            .prune_retained(corrected, 5, DictationAudioRetention::Days3)
+        policy(&store, 5, DictationAudioRetention::Days3)
+            .prune_retained(corrected)
             .unwrap();
         let deadline = corrected + Duration::days(3);
         assert_eq!(
             store.get(&saved.id).unwrap().unwrap().audio_expires_at,
             Some(deadline)
         );
-        store
-            .sweep(deadline, 5, DictationAudioRetention::Weeks2)
+        policy(&store, 5, DictationAudioRetention::Weeks2)
+            .sweep(deadline)
             .unwrap();
         let expired = store.get(&saved.id).unwrap().unwrap();
         assert!(expired.audio_file.is_none());
@@ -1057,14 +1156,8 @@ mod tests {
         for minutes in 0..7 {
             let at = now() + Duration::minutes(minutes);
             saved.push(
-                store
-                    .append(
-                        entry(at),
-                        Some(b"RIFF synthetic"),
-                        10,
-                        DictationAudioRetention::Days3,
-                        at,
-                    )
+                policy(&store, 10, DictationAudioRetention::Days3)
+                    .append(entry(at), Some(b"RIFF synthetic"), at)
                     .unwrap(),
             );
         }
@@ -1072,8 +1165,8 @@ mod tests {
         fs::write(&scratch, b"in-flight capture").unwrap();
         let later = now() + Duration::days(4);
         // Five entries kept; all kept audio has expired.
-        let removed = store
-            .prune_retained(later, 5, DictationAudioRetention::Days3)
+        let removed = policy(&store, 5, DictationAudioRetention::Days3)
+            .prune_retained(later)
             .unwrap();
         assert_eq!(removed, 7);
         let kept = store.list().unwrap();
@@ -1086,12 +1179,167 @@ mod tests {
             b"in-flight capture",
             "and is left untouched"
         );
-        assert!(
+    }
+
+    /// A store with `count` saved dictations, each with kept audio.
+    fn with_audio(dir: &Path, count: usize) -> (DictationStore, Vec<DictationEntry>) {
+        let store = DictationStore::new(dir);
+        policy(&store, 10, DictationAudioRetention::Months3);
+        for _ in 0..count {
             store
-                .prune_retained(later, 2, DictationAudioRetention::Never)
-                .is_err(),
-            "the Recents limit is validated"
-        );
+                .append(entry(now()), Some(b"RIFF synthetic"), now())
+                .unwrap();
+        }
+        let entries = store.list().unwrap();
+        (store, entries)
+    }
+
+    /// `set_retention` without confirmation, as the terminal asks first.
+    fn ask(store: &DictationStore, max: u16, keep: DictationAudioRetention) -> RetentionChange {
+        store
+            .set_retention(now(), false, |config| {
+                config.history_max = max;
+                config.keep_audio = keep;
+                Ok(())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_retention_change_counts_the_history_it_would_cut_not_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, five) = with_audio(dir.path(), 5);
+        let guard = store.lock().unwrap();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| ask(&store, 5, DictationAudioRetention::Months3));
+            // The change holds the settings and waits for the history.
+            let lock = dir.path().join(crate::config::CONFIG_LOCK_FILE);
+            let held = || File::open(&lock).unwrap().try_lock().is_err();
+            while !held() {
+                std::thread::sleep(LOCK_POLL);
+            }
+            let mut six = five.clone();
+            six.insert(0, entry(now()));
+            store.save(&six).unwrap();
+            drop(guard);
+            assert!(matches!(
+                change.join().unwrap(),
+                RetentionChange::Unconfirmed(_, Some((1, 1)))
+            ));
+        });
+        assert_eq!(store.list().unwrap().len(), 6);
+        assert_eq!(store.policy().unwrap().history_max, 10);
+    }
+
+    #[test]
+    fn a_dictation_saved_after_audio_was_turned_off_keeps_no_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = with_audio(dir.path(), 0);
+        let guard = store.lock().unwrap();
+        std::thread::scope(|scope| {
+            let saved = scope.spawn(|| store.append(entry(now()), Some(b"RIFF synthetic"), now()));
+            std::thread::sleep(LOCK_POLL * 4);
+            policy(&store, 10, DictationAudioRetention::Never);
+            drop(guard);
+            assert_eq!(saved.join().unwrap().unwrap().audio_file, None);
+        });
+    }
+
+    #[test]
+    fn a_retention_change_counts_the_audio_files_it_would_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 2);
+        let keep = DictationAudioRetention::Months3;
+        // Already gone: a dictation still names it, but nothing is deleted.
+        let path = |entry| store.audio_path(entry).unwrap().unwrap();
+        fs::remove_file(path(&entries[0])).unwrap();
+        // The sweep deletes audio no dictation names.
+        let orphan = path(&entries[1]).with_file_name(DictationId::generate().audio_name());
+        fs::write(&orphan, b"RIFF synthetic").unwrap();
+        let removes = |change| match change {
+            RetentionChange::Unconfirmed(_, removes) => removes,
+            saved => panic!("{saved:?}"),
+        };
+        assert_eq!(removes(ask(&store, 25, keep)), Some((0, 1)));
+        assert!(orphan.exists());
+        let never = DictationAudioRetention::Never;
+        assert_eq!(removes(ask(&store, 25, never)), Some((0, 2)));
+        // Something else under an audio name cannot be deleted: not known.
+        fs::remove_file(&orphan).unwrap();
+        fs::create_dir(&orphan).unwrap();
+        assert_eq!(removes(ask(&store, 25, keep)), None);
+        assert_eq!(store.policy().unwrap().history_max, 10);
+    }
+
+    #[test]
+    fn a_read_that_fails_halfway_is_not_a_damaged_history() {
+        struct Fails(&'static [u8]);
+        impl io::Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(buf) {
+                    Ok(0) => Err(ErrorKind::TimedOut.into()),
+                    read => read,
+                }
+            }
+        }
+        let path = Path::new(RECENTS);
+        let read = |reader: &mut dyn io::Read| read_entries(reader, path).unwrap_err();
+        assert!(matches!(read(&mut Fails(b"[{\"text\":")), Error::Io { .. }));
+        assert!(matches!(read(&mut &b"[{\"text\":"[..]), Error::Schema(_)));
+    }
+
+    #[test]
+    fn clearing_a_damaged_history_keeps_one_that_can_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 1);
+        assert!(!store.clear_damaged().unwrap());
+        assert_eq!(store.list().unwrap(), entries);
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        fs::write(store.root.join(RECENTS), b"[{").unwrap();
+        assert!(store.clear_damaged().unwrap());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!audio.exists());
+    }
+
+    #[test]
+    fn a_clear_whose_empty_list_is_in_place_goes_on_to_delete_the_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 1);
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        fsutil::fail_next_dir_sync_for(Some(RECENTS));
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(store.list().unwrap().is_empty());
+        assert!(!audio.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clear_that_leaves_audio_says_so_and_a_cleanup_finishes_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 6);
+        let saved = fs::read(store.root.join(RECENTS)).unwrap();
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        let orphan = audio.with_file_name(DictationId::generate().audio_name());
+        fs::write(&orphan, b"RIFF synthetic").unwrap();
+        let folder = |mode| {
+            let permissions = fs::Permissions::from_mode(mode);
+            fs::set_permissions(audio.parent().unwrap(), permissions).unwrap();
+        };
+        folder(0o500);
+        assert_eq!(store.clear().unwrap_err().code(), DICTATION_AUDIO_LEFT);
+        assert!(store.list().unwrap().is_empty());
+        folder(0o700);
+        // Six dictations are back, over a limit that is now five.
+        fs::write(store.root.join(RECENTS), saved).unwrap();
+        policy(&store, 5, DictationAudioRetention::Months3);
+        assert!(orphan.exists());
+        assert_eq!(store.sweep_orphans().unwrap(), 1);
+        assert!(!orphan.exists());
+        assert_eq!(store.list().unwrap(), entries);
+        for entry in &entries {
+            assert!(store.audio_path(entry).unwrap().is_some());
+        }
     }
 
     #[test]
@@ -1107,8 +1355,8 @@ mod tests {
         assert!(!scratch.exists());
         fs::write(&scratch, b"synthetic").unwrap();
         assert_eq!(
-            store
-                .sweep(now(), 10, DictationAudioRetention::Never)
+            policy(&store, 10, DictationAudioRetention::Never)
+                .sweep(now())
                 .unwrap(),
             1
         );
@@ -1124,14 +1372,8 @@ mod tests {
         let mut saved = Vec::new();
         for _ in 0..6 {
             saved.push(
-                store
-                    .append(
-                        entry(now),
-                        Some(b"synthetic audio"),
-                        10,
-                        DictationAudioRetention::Days3,
-                        now,
-                    )
+                policy(&store, 10, DictationAudioRetention::Days3)
+                    .append(entry(now), Some(b"synthetic audio"), now)
                     .unwrap(),
             );
         }
@@ -1148,7 +1390,9 @@ mod tests {
         fs::write(&audio_temp, b"test").unwrap();
         fs::write(&recents_temp, b"test").unwrap();
         assert_eq!(
-            store.sweep(now, 5, DictationAudioRetention::Never).unwrap(),
+            policy(&store, 5, DictationAudioRetention::Never)
+                .sweep(now)
+                .unwrap(),
             9
         );
         assert!(store.get(&saved[0].id).unwrap().is_none());
@@ -1163,24 +1407,12 @@ mod tests {
             assert!(!path.exists());
         }
 
-        let no_audio = store
-            .append(
-                entry(now),
-                Some(b"synthetic audio"),
-                10,
-                DictationAudioRetention::Never,
-                now,
-            )
+        let no_audio = policy(&store, 10, DictationAudioRetention::Never)
+            .append(entry(now), Some(b"synthetic audio"), now)
             .unwrap();
         assert!(no_audio.audio_file.is_none());
-        let kept = store
-            .append(
-                entry(now),
-                Some(b"synthetic audio"),
-                10,
-                DictationAudioRetention::Days3,
-                now,
-            )
+        let kept = policy(&store, 10, DictationAudioRetention::Days3)
+            .append(entry(now), Some(b"synthetic audio"), now)
             .unwrap();
         let audio = store.audio_path(&kept).unwrap().unwrap();
         assert!(store.remove(&kept.id).unwrap());
@@ -1217,14 +1449,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let store = DictationStore::new(dir.path());
-            let saved = store
-                .append(
-                    entry(now()),
-                    Some(b"synthetic audio"),
-                    10,
-                    DictationAudioRetention::Days3,
-                    now(),
-                )
+            let saved = policy(&store, 10, DictationAudioRetention::Days3).append(entry(now()), Some(b"synthetic audio"), now())
                 .unwrap();
             let audio = store.audio_path(&saved).unwrap().unwrap();
             let recents = store.root.join(RECENTS);
@@ -1233,13 +1458,7 @@ mod tests {
             assert!(matches!(store.list(), Err(Error::Schema(_))), "{name}");
             assert!(
                 matches!(
-                    store.append(
-                        entry(now()),
-                        None,
-                        10,
-                        DictationAudioRetention::Never,
-                        now()
-                    ),
+                    policy(&store, 10, DictationAudioRetention::Never).append(entry(now()), None, now()),
                     Err(Error::Schema(_))
                 ),
                 "{name}"
@@ -1248,7 +1467,7 @@ mod tests {
 
             assert!(
                 matches!(
-                    store.sweep(now(), 10, DictationAudioRetention::Never),
+                    policy(&store, 10, DictationAudioRetention::Never).sweep(now()),
                     Err(Error::Schema(_))
                 ),
                 "{name}"
@@ -1281,27 +1500,15 @@ mod tests {
         for minute in 1..=5 {
             let created = base + Duration::minutes(minute);
             future_entries.push(
-                store
-                    .append(
-                        entry(created),
-                        Some(b"synthetic audio"),
-                        5,
-                        DictationAudioRetention::Days3,
-                        created,
-                    )
+                policy(&store, 5, DictationAudioRetention::Days3)
+                    .append(entry(created), Some(b"synthetic audio"), created)
                     .unwrap(),
             );
         }
 
         let older = base - Duration::minutes(10);
-        let rolled_back = store
-            .append(
-                entry(older),
-                Some(b"rollback audio"),
-                5,
-                DictationAudioRetention::Days3,
-                older,
-            )
+        let rolled_back = policy(&store, 5, DictationAudioRetention::Days3)
+            .append(entry(older), Some(b"rollback audio"), older)
             .unwrap();
         let entries = store.list().unwrap();
         assert_eq!(entries.len(), 5);
@@ -1312,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn append_without_retention_preserves_existing_entries_and_audio() {
+    fn append_with_unreadable_settings_keeps_the_text_and_every_older_entry() {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         let base = now();
@@ -1320,14 +1527,8 @@ mod tests {
         for minute in 0..5 {
             let ts = base + Duration::minutes(minute);
             prior.push(
-                store
-                    .append(
-                        entry(ts),
-                        Some(b"retained audio"),
-                        5,
-                        DictationAudioRetention::Days3,
-                        ts,
-                    )
+                policy(&store, 5, DictationAudioRetention::Days3)
+                    .append(entry(ts), Some(b"retained audio"), ts)
                     .unwrap(),
             );
         }
@@ -1340,7 +1541,10 @@ mod tests {
         sixth.audio_file = Some(sixth_id.audio_name());
         sixth.audio_expires_at = Some(base + Duration::days(3));
 
-        let saved = store.append_without_retention(sixth).unwrap();
+        fs::write(Config::path(dir.path()), "[").unwrap();
+        let saved = store
+            .append(sixth, Some(b"synthetic audio"), now())
+            .unwrap();
         assert!(saved.audio_file.is_none());
         assert!(saved.audio_expires_at.is_none());
         let entries = store.list().unwrap();
@@ -1375,8 +1579,8 @@ mod tests {
         let mut bad = entry(now());
         bad.original_text = Some("é".repeat(MAX_TEXT_BYTES / 2 + 1));
         assert!(
-            store
-                .append(bad.clone(), None, 10, DictationAudioRetention::Never, now())
+            policy(&store, 10, DictationAudioRetention::Never)
+                .append(bad.clone(), None, now())
                 .is_err()
         );
         bad.original_text = None;
@@ -1387,8 +1591,8 @@ mod tests {
             bad.audio_file = Some(name);
             assert!(store.audio_path(&bad).is_err());
             assert!(
-                store
-                    .append(bad.clone(), None, 10, DictationAudioRetention::Never, now())
+                policy(&store, 10, DictationAudioRetention::Never)
+                    .append(bad.clone(), None, now())
                     .is_err()
             );
         }
@@ -1407,8 +1611,8 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    store
-                        .append(entry(now), None, 10, DictationAudioRetention::Never, now)
+                    policy(&store, 10, DictationAudioRetention::Never)
+                        .append(entry(now), None, now)
                         .unwrap()
                 });
             }
@@ -1416,14 +1620,8 @@ mod tests {
         let saved = store.list().unwrap();
         assert_eq!(saved.len(), 8);
         assert!(
-            store
-                .append(
-                    saved[0].clone(),
-                    None,
-                    10,
-                    DictationAudioRetention::Never,
-                    now
-                )
+            policy(&store, 10, DictationAudioRetention::Never)
+                .append(saved[0].clone(), None, now)
                 .is_err()
         );
         assert_eq!(store.list().unwrap(), saved);
@@ -1438,11 +1636,9 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         let save = || {
-            store.append(
+            policy(&store, 10, DictationAudioRetention::Days3).append(
                 entry(now()),
                 Some(b"synthetic audio"),
-                10,
-                DictationAudioRetention::Days3,
                 now(),
             )
         };
@@ -1490,14 +1686,8 @@ mod tests {
         let symlinked_data = linked_root_dir.path().join("data-link");
         symlink(outside.path(), &symlinked_data).unwrap();
         let linked_store = DictationStore::new(&symlinked_data);
-        let linked_entry = linked_store
-            .append(
-                entry(now()),
-                Some(b"linked"),
-                10,
-                DictationAudioRetention::Days3,
-                now(),
-            )
+        let linked_entry = policy(&linked_store, 10, DictationAudioRetention::Days3)
+            .append(entry(now()), Some(b"linked"), now())
             .unwrap();
         assert_eq!(linked_store.list().unwrap(), vec![linked_entry.clone()]);
         assert!(linked_store.remove(&linked_entry.id).unwrap());
@@ -1512,14 +1702,8 @@ mod tests {
         let audio_dir = permissive_store.root.join(AUDIO);
         fs::create_dir(&audio_dir).unwrap();
         fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        permissive_store
-            .append(
-                entry(now()),
-                Some(b"tightened"),
-                10,
-                DictationAudioRetention::Days3,
-                now(),
-            )
+        policy(&permissive_store, 10, DictationAudioRetention::Days3)
+            .append(entry(now()), Some(b"tightened"), now())
             .unwrap();
         for (path, mode) in [
             (permissive_store.root.as_path(), 0o700),
@@ -1537,27 +1721,15 @@ mod tests {
     fn append_saves_text_when_existing_audio_dir_is_unavailable_and_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
-        let first = store
-            .append(
-                entry(now()),
-                Some(b"retained wav"),
-                10,
-                DictationAudioRetention::Days3,
-                now(),
-            )
+        let first = policy(&store, 10, DictationAudioRetention::Days3)
+            .append(entry(now()), Some(b"retained wav"), now())
             .unwrap();
         let audio_dir = store.root.join(AUDIO);
         fs::remove_dir_all(&audio_dir).unwrap();
         fs::write(&audio_dir, b"occupied").unwrap();
 
-        let second = store
-            .append(
-                entry(now()),
-                Some(b"second wav"),
-                10,
-                DictationAudioRetention::Days3,
-                now(),
-            )
+        let second = policy(&store, 10, DictationAudioRetention::Days3)
+            .append(entry(now()), Some(b"second wav"), now())
             .unwrap();
         assert!(second.audio_file.is_none());
         let list = store.list().unwrap();
@@ -1572,14 +1744,8 @@ mod tests {
             fs::remove_file(&audio_dir).unwrap();
             fs::create_dir(&audio_dir).unwrap();
             fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o000)).unwrap();
-            let third = store
-                .append(
-                    entry(now()),
-                    None,
-                    10,
-                    DictationAudioRetention::Days3,
-                    now(),
-                )
+            let third = policy(&store, 10, DictationAudioRetention::Days3)
+                .append(entry(now()), None, now())
                 .unwrap();
             fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(store.list().unwrap().len(), 3);
@@ -1589,14 +1755,8 @@ mod tests {
             fs::remove_dir_all(&audio_dir).unwrap();
             std::os::unix::fs::symlink(outside.path(), &audio_dir).unwrap();
             assert!(
-                store
-                    .append(
-                        entry(now()),
-                        None,
-                        10,
-                        DictationAudioRetention::Days3,
-                        now(),
-                    )
+                policy(&store, 10, DictationAudioRetention::Days3)
+                    .append(entry(now()), None, now())
                     .is_err()
             );
         }

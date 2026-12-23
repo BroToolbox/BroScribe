@@ -67,11 +67,13 @@ use broscribe_models::{Asr, ModelProvider, Vad};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
+use crate::Recognition;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
 use crate::audio::{CheckedFiles, TrackSource, decode_meeting_track, meeting_tracks};
 use crate::enrich::remap_speakers;
 use crate::finish::finish_meeting;
 use crate::import::ImportModels;
+use crate::recognition::JobProgress;
 use crate::record::{ME_EVIDENCE_PASSES, me_evidence_changed};
 use crate::{multitrack, ranges};
 
@@ -352,13 +354,10 @@ fn run_input(
     } else {
         config.profile = profile_named(&config.profile, input.profile.as_deref())?;
     }
+    let progress = JobProgress::new(env, lease);
     let env = Env {
-        lib: env.lib,
         config: &config,
-        decoders: env.decoders,
-        probe: env.probe,
-        progress: env.progress,
-        execution: env.execution,
+        ..progress.env(env)
     };
     // A replaced file is refused before any model is loaded.
     let mut checked = CheckedFiles::default();
@@ -601,6 +600,7 @@ fn transcribe_tracks(
     checked: &mut CheckedFiles,
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
     let mut tracks = Vec::with_capacity(sources.len());
+    env.recognition(Recognition::Tracks(sources.len()));
     for source in sources {
         let samples = decode_meeting_track(env.lib, env.decoders, meeting, source, checked)?;
         // As in the full analysis: speech from before the meeting is never
@@ -617,7 +617,7 @@ fn transcribe_tracks(
                 to_s: l.to_s - offset,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages)?;
+        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages, env.progress)?;
         for (range, words, _) in &mut regions {
             range.0 += offset;
             range.1 += offset;
@@ -1245,6 +1245,9 @@ fn fresh_meeting(
     cur.segments = analysis.segments.clone();
     cur.duration_s = analysis.duration_s;
     cur.models = models_used.clone();
+    if analysis.echo_report.is_some() {
+        cur.processing.echo_report.clone_from(&analysis.echo_report);
+    }
     cur.speaker_groups.clear();
     cur.not_same.clear();
     // Grouping notes describe the previous analysis' groups.
@@ -2639,6 +2642,10 @@ mod tests {
         let out = reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
         assert_eq!(out.mapping.len(), 2);
         let m = fx.lib.load_meeting(&id).unwrap();
+        // This pass's own measurements, with the handling asked for before.
+        let echo: broscribe_dsp::EchoReport =
+            serde_json::from_value(m.processing.echo_report.clone().unwrap()).unwrap();
+        assert_eq!(echo.requested, broscribe_dsp::EchoHandling::None);
         assert!(m.translations.is_empty());
         let first_id = out
             .mapping

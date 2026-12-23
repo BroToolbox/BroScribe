@@ -615,11 +615,19 @@ impl Asr for SherpaAsr {
         })
     }
 
-    fn transcribe_batch(&self, items: &[(&[f32], Option<&str>)]) -> Result<Vec<AsrOutput>> {
+    fn transcribe_batch(
+        &self,
+        items: &[(&[f32], Option<&str>)],
+        done: &mut dyn FnMut(usize),
+    ) -> Result<Vec<AsrOutput>> {
         if self.batch_size <= 1 || items.len() <= 1 {
             return items
                 .iter()
-                .map(|&(samples, _)| self.transcribe(samples))
+                .map(|&(samples, _)| {
+                    let output = self.transcribe(samples)?;
+                    done(samples.len());
+                    Ok(output)
+                })
                 .collect();
         }
         let mut outputs: Vec<Option<AsrOutput>> = vec![None; items.len()];
@@ -659,6 +667,7 @@ impl Asr for SherpaAsr {
                     )?,
                 });
             }
+            done(chunk.iter().map(|&idx| items[idx].0.len()).sum());
         }
         Ok(outputs.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
@@ -1285,7 +1294,7 @@ mod tests {
                 (&clip[q..3 * q], None),
                 (&clip[q..], Some("en")),
             ];
-            let batched = asr.transcribe_batch(&slices).unwrap();
+            let batched = asr.transcribe_batch(&slices, &mut |_| {}).unwrap();
             assert_eq!(batched.len(), slices.len());
             for (idx, (batch_out, &(audio, lang))) in batched.iter().zip(&slices).enumerate() {
                 let single_out = asr.transcribe_with(audio, lang).unwrap();

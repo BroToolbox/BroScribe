@@ -357,7 +357,6 @@ impl DateField {
 
     /// Set the day and time of a field with a time (no event), as the
     /// person would pick them.
-    #[cfg(test)]
     pub(crate) fn set_date_time(
         &mut self,
         value: Option<NaiveDateTime>,

@@ -476,7 +476,7 @@ fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
     let notified = std::rc::Rc::new(std::cell::Cell::new(0));
     let _watch = cx.update(|cx| {
         let notified = notified.clone();
-        cx.observe(&fakes.controller, move |_, _| {
+        cx.subscribe(&fakes.controller, move |_, _: &LiveInput, _| {
             notified.set(notified.get() + 1)
         })
     });
@@ -521,7 +521,7 @@ fn recent_reads_and_removes_the_profile_files(cx: &mut TestAppContext) {
     assert_eq!(store.list().unwrap(), vec![first]);
     fakes
         .controller
-        .update(cx, |ctl, cx| ctl.clear_recents(cx))
+        .update(cx, |ctl, cx| ctl.clear_recents(false, cx))
         .detach();
     cx.run_until_parked();
     assert!(store.list().unwrap().is_empty());

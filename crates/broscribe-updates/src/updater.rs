@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{digest_of, hex_digest, release_version};
+use crate::manifest::{digest_of, release_version};
 use crate::state::{
     ExclusiveLock, FEED_CACHE_SCHEMA, FeedCache, InventoryWarning, JOURNAL_SCHEMA, Journal, Phase,
     StageClaim, StateDir, check_cleanup_slots, cleanup_release_slots, lock_exclusive, remove_stage,
@@ -784,7 +784,7 @@ impl<'a> Updater<'a> {
                 codes::HASH_MISMATCH,
                 format!(
                     "the download's SHA-256 is {}, not the signed {}",
-                    hex_digest(&digest[..]),
+                    crate::settings::hex(&digest[..]),
                     artifact.sha256
                 ),
             ));

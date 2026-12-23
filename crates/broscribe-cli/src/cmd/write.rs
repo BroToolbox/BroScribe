@@ -319,7 +319,8 @@ pub(super) fn attribute(
             .find(|a| a.segment_id == *first && a.line)?
             .person_id
     });
-    let name = person_id.as_ref().and_then(|p| {
+    // The JSON replies here and in `speakers reject` name nobody.
+    let name = person_id.as_ref().filter(|_| !ctx.json).and_then(|p| {
         let people = lib.people_lookup_for_ids([p]).ok()?;
         people.display_name(p).map(str::to_owned)
     });
@@ -793,7 +794,12 @@ fn transcript_followups(
     if !super::after_identity(ctx, lib, config, std::slice::from_ref(publication)) {
         warnings.push("search_refresh_failed");
     }
-    for warning in warnings.iter() {
+    note_followups(ctx, &format!("Transcript {action}"), warnings);
+}
+
+/// Says that `edit` was saved, once for each follow-up that failed.
+pub(super) fn note_followups(ctx: &mut Ctx<'_>, edit: &str, warnings: &[&'static str]) {
+    for warning in warnings {
         let detail = match *warning {
             "voice_refresh_pending" => {
                 "Voice confirmation will retry during recording maintenance."
@@ -804,7 +810,7 @@ fn transcript_followups(
             }
             _ => "The library index could not be refreshed.",
         };
-        ctx.note(format!("Transcript {action} saved. {detail}"));
+        ctx.note(format!("{edit} saved. {detail}"));
     }
 }
 
@@ -1603,9 +1609,8 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let _ = super::kick_agent(ctx);
-            let people = lib.people_lookup_for_ids(
-                std::iter::once(&outcome.rejected).chain(&outcome.after.person_id),
-            )?;
+            let shown = std::iter::once(&outcome.rejected).chain(&outcome.after.person_id);
+            let people = lib.people_lookup_for_ids(shown.filter(|_| !ctx.json))?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             ctx.emit(value, |out| {

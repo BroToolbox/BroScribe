@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_core::dictation::{DictationDeliveryRecord, DictationEntry, DictationId};
+use broscribe_core::dictation::{
+    DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
+};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
-    DictationEvent, DictationRecentsPage, DictationStart, DictationStarted, DictationState,
-    DictationStatus, DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT,
-    TRANSFORMS_TIMEOUT, WORKER_TIMEOUT,
+    DictationEvent, DictationStart, DictationStarted, DictationState, DictationStatus,
+    DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT, TRANSFORMS_TIMEOUT,
+    WORKER_TIMEOUT,
 };
 use broscribe_platform_native::ipc::{CallError, CancelToken, Client, Endpoint};
 use serde_json::Value;
@@ -22,14 +24,13 @@ use crate::cli::{DictateCmd, DictateRecentsCmd};
 use super::daemon::{call_error, connect};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
-    let mut client = connect(ctx.data_dir(), Duration::from_secs(5))?.ok_or_else(unavailable)?;
     let call = match action {
         DictateCmd::Start {
             ai,
             translate,
             duration,
         } => {
-            let entry = start(ctx, &mut client, ai, translate, duration)?;
+            let entry = start(ctx, &mut open(ctx)?, ai, translate, duration)?;
             if let DictationDeliveryRecord::SavedOnly {
                 reason: Some(reason),
             } = &entry.outcome
@@ -47,20 +48,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         DictateCmd::Recents {
             action: DictateRecentsCmd::List,
         } => {
-            let mut entries = Vec::new();
-            let mut before = None;
-            loop {
-                let page: DictationRecentsPage = from_value(
-                    client
-                        .call(Call::DictationRecentsList { before })
-                        .map_err(call_error)?,
-                )?;
-                entries.extend(page.entries);
-                before = page.next_before;
-                if before.is_none() {
-                    break;
-                }
-            }
+            // From the profile's files, as the app: it works without the agent.
+            let entries = DictationStore::new(ctx.data_dir()).list()?;
             let reply =
                 serde_json::to_value(&entries).map_err(|e| Error::Internal(e.to_string()))?;
             return ctx.emit(reply, |out| {
@@ -79,6 +68,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             action: DictateRecentsCmd::Clear,
         } => Call::DictationRecentsClear,
     };
+    let mut client = open(ctx)?;
     let status_call = matches!(call, Call::DictationStatus);
     let mcp_status = ctx.request_library.is_some() && status_call;
     let unload = matches!(call, Call::DictationUnload);
@@ -103,9 +93,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 "ai_enabled": config.dictation.ai_enabled,
             })
         });
-        let recents_count = broscribe_core::dictation::DictationStore::new(ctx.data_dir())
-            .recents_count()
-            .ok();
+        let recents_count = DictationStore::new(ctx.data_dir()).recents_count().ok();
         let payload = if mcp_status {
             // Allow only typed metadata. Diagnostics and future IPC fields may contain private text.
             serde_json::json!({
@@ -142,6 +130,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         Some(message) => writeln!(out, "{message}"),
         None => super::write_value(out, &response, 0),
     })
+}
+
+fn open(ctx: &Ctx<'_>) -> Result<Client> {
+    connect(ctx.data_dir(), Duration::from_secs(5))?.ok_or_else(unavailable)
 }
 
 pub(super) fn unload_for_model_change(data_dir: &std::path::Path) -> Result<()> {

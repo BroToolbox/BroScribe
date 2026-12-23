@@ -2265,7 +2265,7 @@ impl Config {
 
     /// Writes `self` as the next revision; the caller holds the config lock
     /// and has checked the file's revision.
-    fn write_locked(&mut self, data_dir: &Path) -> Result<()> {
+    pub(crate) fn write_locked(&mut self, data_dir: &Path) -> Result<()> {
         let path = Self::path(data_dir);
         let mut next = self.clone();
         next.strip_named_naming_values();
@@ -2463,14 +2463,14 @@ impl Config {
 /// The data directory's config write lock: an OS lock on its own open
 /// handle of `<data_dir>/config.lock`, so writers in this process and in
 /// others exclude one another. Released on drop.
-struct ConfigLock {
+pub(crate) struct ConfigLock {
     file: File,
 }
 
 impl ConfigLock {
     /// Creates `data_dir` if needed and takes the lock, polling for up to
     /// [`CONFIG_LOCK_WAIT`], else `config_busy`.
-    fn acquire(data_dir: &Path) -> Result<Self> {
+    pub(crate) fn acquire(data_dir: &Path) -> Result<Self> {
         const POLL: Duration = Duration::from_millis(20);
         std::fs::create_dir_all(data_dir).map_err(|e| Error::io_at(data_dir, e))?;
         let path = data_dir.join(CONFIG_LOCK_FILE);

@@ -19,7 +19,8 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use broscribe_platform::visual::{
-    CaptureAbort, LINUX_OCR_MODEL_ID, VisualCache, accept_ocr_candidate, select_unambiguous_window,
+    CaptureAbort, LINUX_OCR_MODEL_ID, PixelRect, VisualCache, accept_ocr_candidate, crop_rows,
+    detect_speaking_badge, select_unambiguous_window,
 };
 use broscribe_platform::{
     AxRect, Result, VisualInspectOutcome, VisualTileQuery, VisualTileReader, VisualTileResult,
@@ -123,40 +124,36 @@ impl VisualTileReader for LinuxVisualTileReader {
 
 /// Resolves the detection and recognition `.onnx` files listed in `.verified`
 /// (ensuring the marker matches `LINUX_OCR_MODEL_ID` and contains valid
-/// relative file paths so registry overrides work without hardcoding filenames).
+/// relative file paths). The marker names them by the registry's `detection`
+/// and `recognition` parameters. One it does not name, as in an older install,
+/// is found by its file name. Both are never the same file.
 fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = std::fs::read_to_string(marker_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if value.get("id").and_then(serde_json::Value::as_str) != Some(LINUX_OCR_MODEL_ID) {
         return None;
     }
-    let files = value.get("files")?.as_array()?;
-    let mut det: Option<PathBuf> = None;
-    let mut rec: Option<PathBuf> = None;
-    for entry in files {
-        let Some(rel) = entry.get("path").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if rel.is_empty()
-            || rel.starts_with('/')
-            || rel.contains("..")
-            || rel.contains('\\')
-            || !rel.ends_with(".onnx")
-        {
-            continue;
-        }
-        let lower = rel.to_ascii_lowercase();
-        let full = dir.join(rel);
-        if !full.is_file() {
-            continue;
-        }
-        if lower.contains("det") && det.is_none() {
-            det = Some(full);
-        } else if lower.contains("rec") && rec.is_none() {
-            rec = Some(full);
-        }
-    }
-    Some((det?, rec?))
+    let files: Vec<&str> = value
+        .get("files")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry.get("path")?.as_str())
+        .filter(|rel| {
+            !(rel.starts_with('/') || rel.contains("..") || rel.contains('\\'))
+                && rel.ends_with(".onnx")
+                && dir.join(rel).is_file()
+        })
+        .collect();
+    let named = |role: &str| value["params"][role].as_str();
+    let guess = |part: &str, other: Option<&str>| {
+        let mut files = files.iter().copied();
+        files.find(|rel| Some(*rel) != other && rel.to_ascii_lowercase().contains(part))
+    };
+    let rec = named("recognition");
+    let det = named("detection").or_else(|| guess("det", rec))?;
+    let rec = rec.or_else(|| guess("rec", Some(det)))?;
+    (det != rec && files.contains(&det) && files.contains(&rec))
+        .then(|| (dir.join(det), dir.join(rec)))
 }
 
 fn load_ocr_engine(det_path: &Path, rec_path: &Path) -> Option<OcrEngine> {
@@ -210,18 +207,18 @@ fn capture_and_inspect(
     }
     let (window, window_frame) =
         find_x11_window(&conn, screen_num, pid, queries).ok_or(CaptureAbort::Failed)?;
-    let (rgba, img_w, img_h) =
+    let image =
         capture_x11_window(&conn, screen_num, window, window_frame).ok_or(CaptureAbort::Failed)?;
-    cache.inspect_rgba_frame(
+    cache.inspect_frame(
         pid,
         queries,
         now,
         epoch,
         window_frame,
-        &rgba,
-        img_w,
-        img_h,
-        |crop_rgba, cw, ch| reader.recognize_name(crop_rgba, cw, ch),
+        (image.width, image.height),
+        |rect| image.crop_rgba(rect),
+        |(rgba, w, h)| detect_speaking_badge(rgba, *w, *h),
+        |(rgba, w, h)| reader.recognize_name(rgba, *w, *h),
     )
 }
 
@@ -374,7 +371,7 @@ fn capture_x11_window<C: Connection>(
     screen_num: usize,
     window: Window,
     window_frame: AxRect,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> Option<X11Image> {
     let w_round = window_frame.width.round();
     let h_round = window_frame.height.round();
     if w_round <= 0.0
@@ -393,62 +390,66 @@ fn capture_x11_window<C: Connection>(
         .ok()?
         .reply()
         .ok()?;
-    let (r_mask, g_mask, b_mask) = visual_masks(conn, screen_num, reply.visual).unwrap_or((
+    let masks = visual_masks(conn, screen_num, reply.visual).unwrap_or((
         0x00FF_0000,
         0x0000_FF00,
         0x0000_00FF,
     ));
     let msb_first = conn.setup().image_byte_order == ImageOrder::MSB_FIRST;
-    decode_x11_pixmap(
-        &reply.data,
-        usize::from(w),
-        usize::from(h),
-        (r_mask, g_mask, b_mask),
-        msb_first,
-    )
+    X11Image::new(reply.data, usize::from(w), usize::from(h), masks, msb_first)
 }
 
-/// Decodes a 32-bpp X11 `Z_PIXMAP` buffer (honouring row stride and server
-/// byte order) into tightly packed RGBA8 pixels.
-fn decode_x11_pixmap(
-    data: &[u8],
-    w: usize,
-    h: usize,
-    (r_mask, g_mask, b_mask): (u32, u32, u32),
+/// One captured window: a 32-bpp X11 `Z_PIXMAP` as the server sent it, with
+/// its row stride and byte order.
+struct X11Image {
+    data: Vec<u8>,
+    stride: usize,
+    width: usize,
+    height: usize,
+    masks: (u32, u32, u32),
     msb_first: bool,
-) -> Option<(Vec<u8>, usize, usize)> {
-    if w == 0 || h == 0 || !data.len().is_multiple_of(h) {
-        return None;
-    }
-    let row_stride = data.len() / h;
-    let row_bytes = w.checked_mul(4)?;
-    // Support standard 32-bpp X11 Z_PIXMAP buffers (with optional row padding);
-    // reject non-32-bpp formats cleanly rather than shearing scanlines.
-    if row_stride < row_bytes {
-        return None;
-    }
-    let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
-    for row in 0..h {
-        let src_row = &data[row * row_stride..row * row_stride + row_bytes];
-        let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
-        for (src, dst) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let px = if msb_first {
-                u32::from_be_bytes(*src)
-            } else {
-                u32::from_le_bytes(*src)
-            };
-            dst[0] = extract_channel(px, r_mask);
-            dst[1] = extract_channel(px, g_mask);
-            dst[2] = extract_channel(px, b_mask);
-            dst[3] = 255;
+}
+
+impl X11Image {
+    /// Refuses any other pixel size rather than shearing scanlines.
+    fn new(
+        data: Vec<u8>,
+        width: usize,
+        height: usize,
+        masks: (u32, u32, u32),
+        msb_first: bool,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || !data.len().is_multiple_of(height) {
+            return None;
         }
+        let stride = data.len() / height;
+        (stride >= width.checked_mul(4)?).then_some(Self {
+            data,
+            stride,
+            width,
+            height,
+            masks,
+            msb_first,
+        })
     }
-    Some((rgba, w, h))
+
+    fn crop_rgba(&self, rect: PixelRect) -> Option<(Vec<u8>, usize, usize)> {
+        let mut pixels = crop_rows(&self.data, self.stride, rect)?;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let value = if self.msb_first {
+                u32::from_be_bytes(*px)
+            } else {
+                u32::from_le_bytes(*px)
+            };
+            *px = [
+                extract_channel(value, self.masks.0),
+                extract_channel(value, self.masks.1),
+                extract_channel(value, self.masks.2),
+                255,
+            ];
+        }
+        Some((pixels, rect.2, rect.3))
+    }
 }
 
 #[cfg(test)]
@@ -464,16 +465,30 @@ mod tests {
     }
 
     #[test]
-    fn decode_x11_pixmap_respects_stride_and_byte_order() {
+    fn x11_crops_respect_stride_masks_and_byte_order() {
         let masks = (0x00FF_0000, 0x0000_FF00, 0x0000_00FF);
-        // 2x1 little-endian BGRX with 4 extra trailing pad bytes on the row.
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&0x00AA_C8FDu32.to_le_bytes());
-        raw.extend_from_slice(&0x0011_2233u32.to_le_bytes());
-        raw.extend_from_slice(&[0u8; 4]);
-        let (rgba, w, h) = decode_x11_pixmap(&raw, 2, 1, masks, false).unwrap();
-        assert_eq!((w, h), (2, 1));
-        assert_eq!(&rgba[..8], &[0xAA, 0xC8, 0xFD, 255, 0x11, 0x22, 0x33, 255]);
+        // Two rows of 2 pixels, each with 4 trailing pad bytes; the crop is
+        // the right-hand column.
+        let rows = [[0u32, 0x00AA_C8FD, 0], [0, 0x0011_2233, 0]];
+        for msb_first in [false, true] {
+            let raw: Vec<u8> = rows
+                .iter()
+                .flatten()
+                .flat_map(|px| {
+                    if msb_first {
+                        px.to_be_bytes()
+                    } else {
+                        px.to_le_bytes()
+                    }
+                })
+                .collect();
+            let image = X11Image::new(raw, 2, 2, masks, msb_first).unwrap();
+            let (rgba, w, h) = image.crop_rgba((1, 0, 1, 2)).unwrap();
+            assert_eq!((w, h), (1, 2));
+            assert_eq!(rgba, [0xAA, 0xC8, 0xFD, 255, 0x11, 0x22, 0x33, 255]);
+        }
+        // 16 bits per pixel.
+        assert!(X11Image::new(vec![0; 8], 2, 2, masks, false).is_none());
     }
 
     #[test]
@@ -484,20 +499,61 @@ mod tests {
 
         let dir = tmp.path().join(LINUX_OCR_MODEL_ID);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("custom-det.onnx"), b"det").unwrap();
-        std::fs::write(dir.join("custom-rec.onnx"), b"rec").unwrap();
         // Empty marker fails closed.
         std::fs::write(dir.join(VERIFIED_MARKER), b"{}").unwrap();
         assert!(reader.verified_ocr_models().is_none());
 
-        // Valid marker with custom filenames resolves both paths.
-        std::fs::write(
-            dir.join(VERIFIED_MARKER),
-            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"},{"path":"custom-rec.onnx","bytes":3,"sha256":"00"}]}"#,
-        )
-        .unwrap();
-        let (_, det, rec) = reader.verified_ocr_models().unwrap();
-        assert!(det.ends_with("custom-det.onnx"));
-        assert!(rec.ends_with("custom-rec.onnx"));
+        for (det, rec, params, expected) in [
+            // An older marker without roles: by name, never one file twice.
+            ("custom-det.onnx", "custom-rec.onnx", "", true),
+            ("recording-det.onnx", "recording-rec.onnx", "", true),
+            // The registry's own names decide, whatever the files are called.
+            (
+                "custom-rec.onnx",
+                "custom-det.onnx",
+                r#","params":{"detection":"custom-rec.onnx","recognition":"custom-det.onnx"}"#,
+                true,
+            ),
+            // With one role named, only the other is found by name.
+            (
+                "recording-layout.onnx",
+                "text-rec.onnx",
+                r#","params":{"detection":"recording-layout.onnx"}"#,
+                true,
+            ),
+            (
+                "text-det.onnx",
+                "reader.onnx",
+                r#","params":{"recognition":"reader.onnx"}"#,
+                true,
+            ),
+            // One file for both roles, or one that is not verified.
+            (
+                "custom-det.onnx",
+                "custom-rec.onnx",
+                r#","params":{"detection":"custom-det.onnx","recognition":"custom-det.onnx"}"#,
+                false,
+            ),
+            (
+                "custom-det.onnx",
+                "custom-rec.onnx",
+                r#","params":{"detection":"custom-det.onnx","recognition":"other.onnx"}"#,
+                false,
+            ),
+        ] {
+            for file in [det, rec] {
+                std::fs::write(dir.join(file), b"synthetic").unwrap();
+            }
+            std::fs::write(
+                dir.join(VERIFIED_MARKER),
+                format!(
+                    r#"{{"id":"ocrs-latin","sources":[],"files":[{{"path":"{det}"}},{{"path":"{rec}"}}]{params}}}"#
+                ),
+            )
+            .unwrap();
+            let found = reader.verified_ocr_models().map(|(_, det, rec)| (det, rec));
+            let pair = (dir.join(det), dir.join(rec));
+            assert_eq!(found, expected.then_some(pair), "{det} {rec} {params}");
+        }
     }
 }

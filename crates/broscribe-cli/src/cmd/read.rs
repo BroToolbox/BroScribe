@@ -1,7 +1,7 @@
 //! Read commands: search, show, transcript, people. They take no lock and
 //! read the index through a short-lived read-only connection.
 
-use broscribe_core::index::{Index, MeetingHit, SearchHit, SearchMode, SearchQuery};
+use broscribe_core::index::{GeneratedKind, Index, MeetingHit, SearchHit, SearchMode, SearchQuery};
 use broscribe_core::render::{
     NameStyle, PeopleLookup, format_hms, speaker_label, speaker_label_as,
 };
@@ -19,8 +19,8 @@ use super::{meeting_id, speaker_id};
 use crate::args::parse_clock;
 use crate::cli::{MeetingsArgs, SearchArgs, SearchInArg, SearchModeArg, TranscriptArgs};
 use crate::query::{
-    SearchFilters, TranscriptPage, enrichment_view, page_request, page_value, provenance,
-    resolve_at, search_query, template_hits,
+    SearchFilters, TranscriptPage, enrichment_view, generated_hits, page_request, page_value,
+    provenance, resolve_at, search_query,
 };
 use crate::{Ctx, to_value};
 
@@ -47,8 +47,10 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         a.tag = input.tag.or(a.tag);
         a.topic = input.topic.or(a.topic);
     }
-    if a.scope == SearchInArg::Template {
-        return search_templates(ctx, &a);
+    match a.scope {
+        SearchInArg::Transcript => {}
+        SearchInArg::Summary => return search_generated(ctx, &a, GeneratedKind::Summary),
+        SearchInArg::Template => return search_generated(ctx, &a, GeneratedKind::Template),
     }
     let now = ctx.deps.clock.now();
     let page = page_request(a.page.page_size, a.page.cursor.as_deref(), now)?;
@@ -131,7 +133,7 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
                 "{}  {}  {}  {}",
                 h.meeting_id,
                 h.started_at.format("%Y-%m-%d %H:%M"),
-                NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
+                plain_title(h.meeting_title.as_deref()),
                 transcript::format_line(
                     h.start,
                     &h.display_speaker_name(),
@@ -173,6 +175,15 @@ fn prepare_utterance_query(
     Ok(note)
 }
 
+/// A meeting's title on one line; "(untitled)" for none or a blank one.
+fn plain_title(title: Option<&str>) -> String {
+    let title = NameStyle::Plain.apply(title.unwrap_or_default());
+    if title.is_empty() {
+        return "(untitled)".into();
+    }
+    title
+}
+
 /// The `next_cursor` of a page value ([`page_value`]); `None` on the last
 /// page and for unpaged reads.
 fn next_cursor(value: &Value) -> Option<String> {
@@ -187,15 +198,15 @@ fn write_next_page(out: &mut dyn std::io::Write, next: Option<&str>) -> std::io:
     }
 }
 
-/// `search --in template`: template results matching every word, keyword
-/// only (results are not embedded) and by words alone.
-fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
+/// `search --in summary|template`: those texts matching every word, keyword
+/// only (they are not embedded) and by words alone.
+fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kind: GeneratedKind) -> Result<()> {
     if matches!(
         a.mode,
         Some(SearchModeArg::Semantic | SearchModeArg::Hybrid)
     ) {
         return Err(Error::InvalidInput(
-            "search --in template is keyword only (template results have no vectors)".into(),
+            "search --in summary and --in template are keyword only (no vectors)".into(),
         ));
     }
     if a.person.is_some()
@@ -209,20 +220,19 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
         || a.until.is_some()
         || a.meeting.is_some()
         || a.page.page_size.is_some()
-        || a.typing.prefix
     {
         return Err(Error::InvalidInput(
-            "search --in template takes words and --limit only (no paging)".into(),
+            "search --in summary and --in template take words, --prefix and --limit only (no paging)".into(),
         ));
     }
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let hits = template_hits(&lib, a.query.as_deref(), a.limit)?;
+    let hits = generated_hits(&lib, kind, a.query.as_deref(), a.typing.prefix, a.limit)?;
     ctx.emit_try_lazy(
         || {
             Ok(json!({
                 "query": a.query,
-                "in": "template",
+                "in": kind,
                 "mode": SearchMode::Keyword,
                 "results": to_value(&hits)?,
             }))
@@ -232,11 +242,18 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
                 writeln!(out, "No results.")?;
             }
             for h in &hits {
-                writeln!(
+                write!(
                     out,
-                    "{}  {} ({}): {}",
-                    h.meeting_id, h.template_name, h.template_id, h.snippet
+                    "{}  {}  {}",
+                    h.meeting_id,
+                    h.started_at.format("%Y-%m-%d %H:%M"),
+                    plain_title(h.meeting_title.as_deref()),
                 )?;
+                if let (Some(name), Some(id)) = (&h.template_name, &h.template_id) {
+                    write!(out, "  {} ({id})", NameStyle::Plain.apply(name))?;
+                }
+                let stale = if h.stale { " (out of date)" } else { "" };
+                writeln!(out, "{stale}: {}", h.snippet)?;
             }
             Ok(())
         },
@@ -725,11 +742,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     } else {
         lib.load_meeting_without_words(&id)?
     };
-    let people = if a.speaker.is_some() {
-        lib.people_lookup()?
-    } else {
-        lib.people_lookup_for_meeting(&m)?
-    };
+    let people = lib.people_lookup_for_meeting(&m)?;
     let filter = TranscriptFilter {
         who: a
             .speaker

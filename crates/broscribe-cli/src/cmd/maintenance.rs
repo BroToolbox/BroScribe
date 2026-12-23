@@ -83,6 +83,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Speakers { .. }
         | Command::Tag { .. }
         | Command::Title { .. }
+        | Command::Date { .. }
         | Command::Delete { .. }
         | Command::Identity { .. }
         | Command::Models { .. }

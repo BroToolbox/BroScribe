@@ -83,6 +83,7 @@ pub(super) fn compute(
                 models,
                 AnalyzeOptions::default(),
                 &m.languages,
+                env.progress,
             )?
         }
         (ImportModels::Speech(models), ImportKind::OtherAudio) => {
@@ -90,7 +91,7 @@ pub(super) fn compute(
                 models.asr.set_hotwords(&m.hotwords)?;
             }
             m.models = speech_models_used(&env.config.profile);
-            analyze_speech(&decoded.samples, models, &m.languages)?
+            analyze_speech(&decoded.samples, models, &m.languages, env.progress)?
         }
         _ => {
             return Err(Error::InvalidInput(
@@ -150,7 +151,7 @@ pub fn transcribe_file_ephemeral(
             if models.asr.accepts_hotwords() {
                 models.asr.set_hotwords(&config.hotwords)?;
             }
-            analyze_speech(&decoded.samples, &mut models, &m.languages)?
+            analyze_speech(&decoded.samples, &mut models, &m.languages, None)?
         }
     };
     m.speakers = analysis.speakers;

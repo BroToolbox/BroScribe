@@ -7,7 +7,7 @@ use broscribe_core::{PersonId, SpeakerId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::ProcessUsage;
-use broscribe_platform::system::FakeResourceUsage;
+use broscribe_platform::fakes::FakeResourceUsage;
 
 fn turn(start: f64, end: f64, label: &str) -> LabelledTurn {
     LabelledTurn {

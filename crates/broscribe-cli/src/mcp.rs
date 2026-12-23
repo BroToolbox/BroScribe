@@ -1,7 +1,7 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
-//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `preview_follow_up`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_dictation_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `add_action_item`, `edit_action`, `delete_action_item`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `set_default_summary_template`, `configure_provider`, `set_provider_model`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
+//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `preview_follow_up`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `search_summaries`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_dictation_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
+//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `add_action_item`, `edit_action`, `delete_action_item`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `set_meeting_date`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `set_default_summary_template`, `configure_provider`, `set_provider_model`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
@@ -52,8 +52,8 @@ use std::sync::{Arc, Mutex};
 use broscribe_core::config::Config;
 use broscribe_core::export::ExportFormat;
 use broscribe_core::index::{
-    CURSOR_MISMATCH, CursorRequest, Index, MAX_PAGE_SIZE, MeetingHit, PageCursor, QueryVector,
-    SearchHit, SearchMode, SearchQuery,
+    CURSOR_MISMATCH, CursorRequest, GeneratedKind, Index, MAX_PAGE_SIZE, MeetingHit, PageCursor,
+    QueryVector, SearchHit, SearchMode, SearchQuery,
 };
 use broscribe_core::manual_actions::{self, ActionKey};
 use broscribe_core::ops::{self, ConfirmationSample};
@@ -1030,6 +1030,13 @@ struct TitleParams {
     title: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DateParams {
+    meeting_id: String,
+    /// Local date/time or RFC 3339.
+    date: String,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct LivePreviewParams {
     /// Session ID; omit for active recording.
@@ -1061,7 +1068,7 @@ struct TemplateResultParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct SearchTemplatesParams {
+struct SearchGeneratedParams {
     /// Words to match (all required, case/accent-insensitive).
     query: String,
     /// Max results, 1–500 (default 20).
@@ -1758,15 +1765,22 @@ impl Server {
     async fn search_templates(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SearchTemplatesParams>,
+        Parameters(p): Parameters<SearchGeneratedParams>,
     ) -> CallToolResult {
-        reply(
-            self.gated(&ctx, move |lib, _| {
-                let hits = query::template_hits(&lib, Some(&p.query), limit(p.limit)?)?;
-                Ok(json!({ "results": hits }))
-            })
-            .await,
-        )
+        self.search_generated(&ctx, GeneratedKind::Template, p)
+            .await
+    }
+
+    #[tool(
+        description = "Keyword search of meeting summaries (stale: out of date); get_meeting has the full text.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn search_summaries(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SearchGeneratedParams>,
+    ) -> CallToolResult {
+        self.search_generated(&ctx, GeneratedKind::Summary, p).await
     }
 
     #[tool(
@@ -2440,6 +2454,36 @@ impl Server {
     }
 
     #[tool(
+        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_meeting_date(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<DateParams>,
+    ) -> CallToolResult {
+        let data_dir = self.data_dir.clone();
+        reply(
+            self.gated_write(&ctx, move |lib, _, cancel| {
+                let id = meeting_id(&p.meeting_id)?;
+                let start = crate::args::parse_start(&p.date)?;
+                let out = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| ops::set_meeting_start(tx, index, &data_dir, &id, &start.into()),
+                )?;
+                crate::to_value(&out)
+            })
+            .await,
+        )
+    }
+
+    #[tool(
         description = "Set status. Omit meeting_id for manual IDs (ma-…).",
         annotations(
             read_only_hint = false,
@@ -2500,6 +2544,23 @@ impl Server {
             f(lib, config)
         })
         .await
+    }
+
+    /// Whole words only: an agent never leaves one unfinished.
+    async fn search_generated(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        kind: GeneratedKind,
+        p: SearchGeneratedParams,
+    ) -> CallToolResult {
+        reply(
+            self.gated(ctx, move |lib, _| {
+                let limit = limit(p.limit)?;
+                let hits = query::generated_hits(&lib, kind, Some(&p.query), false, limit)?;
+                Ok(json!({ "results": hits }))
+            })
+            .await,
+        )
     }
 
     /// [`Server::gated`] for a mutation: `f` also gets the request's
@@ -3837,84 +3898,81 @@ fn load_transcript_inputs(
     lib: &Library,
     id: &MeetingId,
     include_words: bool,
-    speaker_filter: bool,
 ) -> Result<TranscriptInputs> {
-    if !speaker_filter {
-        let dir = lib.meeting_dir(id)?;
-        let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
-        if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
-            let key = TranscriptCacheKey {
-                meeting_path: meeting_path.clone(),
-                include_words,
-            };
-            {
-                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = cache.iter().position(|entry| {
-                    entry.key == key
-                        && entry.meeting_version == meeting_version
-                        && entry
-                            .person_versions
-                            .iter()
-                            .all(|(path, state)| person_file_state(path) == Some(*state))
-                }) {
-                    let hit = cache.remove(pos).expect("index valid");
-                    let out = (
-                        Arc::clone(&hit.meeting),
-                        Arc::clone(&hit.people),
-                        Arc::clone(&hit.segments_by_id),
-                    );
-                    cache.push_front(hit);
-                    return Ok(out);
-                }
+    let dir = lib.meeting_dir(id)?;
+    let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
+    if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
+        let key = TranscriptCacheKey {
+            meeting_path: meeting_path.clone(),
+            include_words,
+        };
+        {
+            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.iter().position(|entry| {
+                entry.key == key
+                    && entry.meeting_version == meeting_version
+                    && entry
+                        .person_versions
+                        .iter()
+                        .all(|(path, state)| person_file_state(path) == Some(*state))
+            }) {
+                let hit = cache.remove(pos).expect("index valid");
+                let out = (
+                    Arc::clone(&hit.meeting),
+                    Arc::clone(&hit.people),
+                    Arc::clone(&hit.segments_by_id),
+                );
+                cache.push_front(hit);
+                return Ok(out);
             }
-            let meeting = if include_words {
-                lib.load_meeting_at(&dir)?
-            } else {
-                lib.load_meeting_without_words_at(&dir)?
-            };
-            let referenced = Library::referenced_person_ids(&meeting);
-            let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
-                .iter()
-                .map(|pid| {
-                    let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
-                    person_file_state(&path).map(|state| (path, state))
-                })
-                .collect();
-            let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
-            let segments_by_id = Arc::new(if include_words {
-                let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
-                for (idx, seg) in meeting.segments.iter().enumerate() {
-                    map.entry(seg.id).or_insert(idx);
-                }
-                map
-            } else {
-                std::collections::HashMap::new()
-            });
-            let meeting = Arc::new(meeting);
-            // Re-verify `meeting.json` and every referenced `person.md` did not
-            // change during the read before caching.
-            if let Some(person_versions) = person_versions
-                && file_version_if_regular(&meeting_path) == Some(meeting_version)
-                && person_versions
-                    .iter()
-                    .all(|(path, state)| person_file_state(path) == Some(*state))
-            {
-                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                cache.retain(|entry| entry.key != key);
-                if cache.len() >= TRANSCRIPT_CACHE_MAX {
-                    cache.pop_back();
-                }
-                cache.push_front(CachedTranscript {
-                    key,
-                    meeting_version,
-                    person_versions,
-                    meeting: Arc::clone(&meeting),
-                    people: Arc::clone(&people),
-                    segments_by_id: Arc::clone(&segments_by_id),
-                });
-            }
-            return Ok((meeting, people, segments_by_id));
         }
+        let meeting = if include_words {
+            lib.load_meeting_at(&dir)?
+        } else {
+            lib.load_meeting_without_words_at(&dir)?
+        };
+        let referenced = Library::referenced_person_ids(&meeting);
+        let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
+            .iter()
+            .map(|pid| {
+                let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
+                person_file_state(&path).map(|state| (path, state))
+            })
+            .collect();
+        let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
+        let segments_by_id = Arc::new(if include_words {
+            let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
+            for (idx, seg) in meeting.segments.iter().enumerate() {
+                map.entry(seg.id).or_insert(idx);
+            }
+            map
+        } else {
+            std::collections::HashMap::new()
+        });
+        let meeting = Arc::new(meeting);
+        // Re-verify `meeting.json` and every referenced `person.md` did not
+        // change during the read before caching.
+        if let Some(person_versions) = person_versions
+            && file_version_if_regular(&meeting_path) == Some(meeting_version)
+            && person_versions
+                .iter()
+                .all(|(path, state)| person_file_state(path) == Some(*state))
+        {
+            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|entry| entry.key != key);
+            if cache.len() >= TRANSCRIPT_CACHE_MAX {
+                cache.pop_back();
+            }
+            cache.push_front(CachedTranscript {
+                key,
+                meeting_version,
+                person_versions,
+                meeting: Arc::clone(&meeting),
+                people: Arc::clone(&people),
+                segments_by_id: Arc::clone(&segments_by_id),
+            });
+        }
+        return Ok((meeting, people, segments_by_id));
     }
 
     let meeting = if include_words {
@@ -3922,11 +3980,7 @@ fn load_transcript_inputs(
     } else {
         lib.load_meeting_without_words(id)?
     };
-    let people = if speaker_filter {
-        lib.people_lookup()?
-    } else {
-        lib.people_lookup_for_meeting(&meeting)?
-    };
+    let people = lib.people_lookup_for_meeting(&meeting)?;
     let segments_by_id = if include_words {
         let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
         for (idx, seg) in meeting.segments.iter().enumerate() {
@@ -3963,8 +4017,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         .map(crate::args::parse_clock)
         .transpose()?;
     let to_s = p.to.as_deref().map(crate::args::parse_clock).transpose()?;
-    let (meeting, people, segments_by_id) =
-        load_transcript_inputs(lib, &id, p.include_words, p.speaker.is_some())?;
+    let (meeting, people, segments_by_id) = load_transcript_inputs(lib, &id, p.include_words)?;
     let filter = TranscriptFilter {
         who: p
             .speaker
@@ -5513,13 +5566,14 @@ mod tests {
             // 93,412 B tools/list (94,040 B handshake) after adding get_preferred_languages, set_preferred_languages and complete_setup_step(languages);
             // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model;
             // 92,686 B tools/list (93,473 B handshake) after get_transcript's format and shorter descriptions.
+            // 94,298 B tools/list (95,085 B handshake) after search_summaries and set_meeting_date.
             assert!(
-                tools_bytes <= 94_500,
-                "tools/list grew to {tools_bytes} B (budget <= 94,500 B; baseline 120,665 B)"
+                tools_bytes <= 95_000,
+                "tools/list grew to {tools_bytes} B (budget <= 95,000 B; baseline 120,665 B)"
             );
             assert!(
-                handshake_bytes <= 95_000,
-                "handshake grew to {handshake_bytes} B (budget <= 95,000 B; baseline 125,064 B)"
+                handshake_bytes <= 95_500,
+                "handshake grew to {handshake_bytes} B (budget <= 95,500 B; baseline 125,064 B)"
             );
 
             fn assert_schema_compacted(obj: &serde_json::Map<String, Value>, tool: &str) {

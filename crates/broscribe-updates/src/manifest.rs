@@ -62,7 +62,7 @@ use chrono::{DateTime, Duration, Utc};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{Limits, TrustAnchors, check_https_url, hex, unhex, valid_channel};
+use crate::settings::{Limits, TrustAnchors, check_https_url, unhex, valid_channel};
 use crate::{KeyId, codes, fail};
 
 pub const ENVELOPE_FORMAT: &str = "broscribe-update-envelope";
@@ -456,10 +456,6 @@ pub(crate) fn digest_of(artifact: &Artifact) -> [u8; 32] {
         .expect("validated artifact digest")
 }
 
-pub(crate) fn hex_digest(digest: &[u8]) -> String {
-    hex(digest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::valid_locale_tag;
@@ -517,7 +513,7 @@ mod tests {
         let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let pub_bytes = pair.public_key().as_ref();
         let key_id = crate::KeyId::of(pub_bytes).to_string();
-        let anchors = crate::TrustAnchors::from_hex(&[super::hex(pub_bytes)]).unwrap();
+        let anchors = crate::TrustAnchors::from_hex(&[crate::settings::hex(pub_bytes)]).unwrap();
         let manifest = serde_json::json!({
             "format": super::MANIFEST_FORMAT,
             "schema": 1,
@@ -549,7 +545,7 @@ mod tests {
             "format": super::ENVELOPE_FORMAT,
             "schema": 1,
             "manifest": manifest,
-            "signatures": [{ "key_id": key_id, "ed25519": super::hex(sig.as_ref()) }]
+            "signatures": [{ "key_id": key_id, "ed25519": crate::settings::hex(sig.as_ref()) }]
         })
         .to_string();
         let now = DateTime::parse_from_rfc3339("2026-12-13T00:00:00Z")

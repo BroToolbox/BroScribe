@@ -53,9 +53,10 @@ broscribe-models = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
 broscribe-cli = { path = ".", features = ["test-support"] }
-broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-core = { workspace = true, features = ["test-no-fsync", "test-support"] }
 broscribe-models = { workspace = true, features = ["test-support"] }
 broscribe-platform = { workspace = true, features = ["test-support"] }
+broscribe-updates = { workspace = true, features = ["test-support"] }
 broscribed.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 rusqlite.workspace = true

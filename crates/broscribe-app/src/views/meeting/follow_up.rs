@@ -115,7 +115,7 @@ impl Preview {
                 .load_meeting_without_words(&id)
                 .map_err(|_| Key::MeetingFollowChanged)?;
             let people = library
-                .people_lookup()
+                .people_lookup_for_meeting(&meeting)
                 .map_err(|_| Key::MeetingFollowChanged)?;
             if !meeting.import_kind.is_meeting()
                 || Self::draft(&meeting, &people, locale, draft.invite.dtstamp) != draft

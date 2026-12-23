@@ -18,7 +18,9 @@ use gpui::{
 };
 
 use crate::dictation::shortcuts::{self, Shortcut};
-use crate::dictation::{DictationController, Notice, Origin, Phase, RecentIssue, TEST_TARGET};
+use crate::dictation::{
+    DictationController, Notice, Origin, Phase, RecentIssue, RecentsFailure, TEST_TARGET,
+};
 use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
 use crate::ui::kit::{self, ActionStyle, ActionVariant, Button, Face, StatusKind};
@@ -692,25 +694,28 @@ impl DictationView {
     fn recents(&self, cx: &mut Context<Self>) -> gpui::Div {
         let locale = i18n::locale(cx);
         let max = self.state.read(cx).config().dictation.history_max;
-        let (entries, failed, fresh, issue) = match self.controller(cx) {
+        let (entries, failure, fresh, issue) = match self.controller(cx) {
             Some(ctl) => {
                 let ctl = ctl.read(cx);
                 (
-                    ctl.recents()
-                        .map(<[DictationEntry]>::to_vec)
-                        .unwrap_or_default(),
-                    ctl.recents_failed(),
+                    ctl.recents().map(<[DictationEntry]>::to_vec),
+                    ctl.recents_failure(),
                     ctl.fresh().cloned(),
                     ctl.recent_issue(),
                 )
             }
-            None => (Vec::new(), false, None, None),
+            None => (None, None, None, None),
         };
-        let count = i18n::fmt_in(
-            locale,
-            Key::DictationRecentCount,
-            &[("n", &entries.len().to_string()), ("max", &max.to_string())],
-        );
+        // Unread is not empty: no count and no "nothing dictated yet".
+        let read = entries.is_some();
+        let entries = entries.unwrap_or_default();
+        let count = read.then(|| {
+            i18n::fmt_in(
+                locale,
+                Key::DictationRecentCount,
+                &[("n", &entries.len().to_string()), ("max", &max.to_string())],
+            )
+        });
         let header = div()
             .flex()
             .flex_wrap()
@@ -723,11 +728,11 @@ impl DictationView {
                 "dictation-recent-heading",
                 i18n::t_in(locale, Key::DictationRecentHeading),
             ))
-            .child(
+            .children(count.map(|count| {
                 text_line("dictation-recent-count", Role::Label, count)
                     .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
+                    .text_color(cx.theme().muted_foreground)
+            }))
             .child(div().flex_1())
             .child(kit::text_action(
                 "dictation-change-limit",
@@ -748,8 +753,26 @@ impl DictationView {
                 cx,
             )));
         }
-        if failed {
-            section = section.child(div().pt(kit::SPACE_2).child(kit::retry_line(
+        let line = match failure {
+            // Reading again cannot help; clearing it in Settings does.
+            Some(RecentsFailure::Damaged) => Some(
+                kit::stack()
+                    .items_start()
+                    .gap(kit::SPACE_2)
+                    .child(kit::status_line(
+                        "dictation-recent-failed",
+                        StatusKind::Failed,
+                        i18n::t_in(locale, Key::DictationRecentDamaged),
+                        cx,
+                    ))
+                    .child(kit::text_action(
+                        "dictation-recent-clear",
+                        i18n::t_in(locale, Key::DictationRecentOpenClear),
+                        cx,
+                        |this, _, cx| this.open_settings(cx),
+                    )),
+            ),
+            Some(RecentsFailure::Unavailable) => Some(kit::retry_line(
                 "dictation-recent-failed",
                 i18n::t_in(locale, Key::DictationRecentFailed),
                 cx,
@@ -758,20 +781,24 @@ impl DictationView {
                         controller.update(cx, |ctl, cx| ctl.refresh_recents(cx));
                     }
                 },
-            )));
-        }
+            )),
+            None => None,
+        };
+        section = section.children(line.map(|line| div().pt(kit::SPACE_2).child(line)));
         if entries.is_empty() {
-            return section.child(
-                text_line(
-                    "dictation-recent-empty",
-                    Role::Label,
-                    i18n::t_in(locale, Key::DictationRecentEmpty),
+            return section.when(read, |section| {
+                section.child(
+                    text_line(
+                        "dictation-recent-empty",
+                        Role::Label,
+                        i18n::t_in(locale, Key::DictationRecentEmpty),
+                    )
+                    .py(kit::SPACE_4)
+                    .whitespace_normal()
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
                 )
-                .py(kit::SPACE_4)
-                .whitespace_normal()
-                .text_role(TextRole::Caption)
-                .text_color(cx.theme().muted_foreground),
-            );
+            });
         }
         let rows: Vec<_> = entries
             .iter()

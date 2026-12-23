@@ -529,12 +529,12 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
             track: broscribe_ipc::Track::Mic,
             revision,
             ..
-        } => *revision,
+        } => Some(*revision),
         _ => None,
     });
     assert_eq!(recovery_revision, Some(5));
-    assert_eq!(recovered.tracks[0].revision, recovery_revision);
-    assert_eq!(recovered.tracks[1].revision, Some(0));
+    assert_eq!(Some(recovered.tracks[0].revision), recovery_revision);
+    assert_eq!(recovered.tracks[1].revision, 0);
     assert_eq!(
         warnings(&preview).iter().filter(|w| mic_down(w)).count(),
         2,

@@ -13,7 +13,8 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use broscribe_platform::visual::{
-    CaptureAbort, VisualCache, accept_ocr_candidate, select_unambiguous_window,
+    CaptureAbort, PixelRect, VisualCache, accept_ocr_candidate, crop_rows, detect_speaking_badge,
+    select_unambiguous_window,
 };
 use broscribe_platform::{
     AxRect, Result, VisualInspectOutcome, VisualTileQuery, VisualTileReader, VisualTileResult,
@@ -70,25 +71,30 @@ fn capture_and_inspect(
     epoch: u64,
 ) -> std::result::Result<Vec<VisualTileResult>, CaptureAbort> {
     let (hwnd, window_frame) = find_window(pid, queries).ok_or(CaptureAbort::Failed)?;
-    let (rgba, img_w, img_h) =
-        capture_window_rgba(hwnd, window_frame).ok_or(CaptureAbort::Failed)?;
+    let image = capture_window(hwnd, window_frame).ok_or(CaptureAbort::Failed)?;
     // Initialize COM once for WinRT OCR calls on this worker thread (if needed).
     let _com = crate::Com::new().ok();
     let mut engine: Option<Option<OcrEngine>> = None;
-    cache.inspect_rgba_frame(
+    cache.inspect_frame(
         pid,
         queries,
         now,
         epoch,
         window_frame,
-        &rgba,
-        img_w,
-        img_h,
-        |crop_rgba, cw, ch| {
+        (image.width, image.height),
+        |rect| image.crop_bgra(rect),
+        |(bgra, w, h)| {
+            let mut rgba = bgra.clone();
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            detect_speaking_badge(&rgba, *w, *h)
+        },
+        |(bgra, w, h)| {
             let eng =
                 engine.get_or_insert_with(|| OcrEngine::TryCreateFromUserProfileLanguages().ok());
             eng.as_ref()
-                .and_then(|e| recognize_name_winrt(e, crop_rgba, cw, ch))
+                .and_then(|e| recognize_name_winrt(e, bgra, *w, *h))
         },
     )
 }
@@ -152,14 +158,33 @@ fn find_window(pid: u32, queries: &[VisualTileQuery]) -> Option<(HWND, AxRect)> 
     select_unambiguous_window(state.windows, queries)
 }
 
-struct GdiCaptureGuard {
+/// One captured window: a top-down 32-bit BGRX image GDI owns.
+struct WindowImage {
     screen_dc: HDC,
     mem_dc: HDC,
     bitmap: HBITMAP,
     prev: HGDIOBJ,
+    bits: *const u8,
+    width: usize,
+    height: usize,
 }
 
-impl Drop for GdiCaptureGuard {
+impl WindowImage {
+    fn crop_bgra(&self, rect: PixelRect) -> Option<(Vec<u8>, usize, usize)> {
+        let stride = self.width * 4;
+        // SAFETY: `CreateDIBSection` allocated `width * height` 32-bit pixels
+        // at `bits`, which live as long as `bitmap`, owned by `self`.
+        let pixels = unsafe { std::slice::from_raw_parts(self.bits, stride * self.height) };
+        let mut bgra = crop_rows(pixels, stride, rect)?;
+        // GDI leaves the fourth byte undefined.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some((bgra, rect.2, rect.3))
+    }
+}
+
+impl Drop for WindowImage {
     fn drop(&mut self) {
         unsafe {
             if !self.prev.is_invalid() && !self.mem_dc.0.is_null() {
@@ -178,8 +203,8 @@ impl Drop for GdiCaptureGuard {
     }
 }
 
-/// Captures `hwnd` once into a tightly packed top-down RGBA8 buffer in memory.
-fn capture_window_rgba(hwnd: HWND, window_frame: AxRect) -> Option<(Vec<u8>, usize, usize)> {
+/// Captures `hwnd` once in memory.
+fn capture_window(hwnd: HWND, window_frame: AxRect) -> Option<WindowImage> {
     let width = window_frame.width.round() as i32;
     let height = window_frame.height.round() as i32;
     if width <= 0 || height <= 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
@@ -222,11 +247,14 @@ fn capture_window_rgba(hwnd: HWND, window_frame: AxRect) -> Option<(Vec<u8>, usi
             }
         };
     let prev = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
-    let _guard = GdiCaptureGuard {
+    let image = WindowImage {
         screen_dc,
         mem_dc,
         bitmap,
         prev,
+        bits: bits.cast(),
+        width: width as usize,
+        height: height as usize,
     };
     if prev.is_invalid() {
         return None;
@@ -238,56 +266,24 @@ fn capture_window_rgba(hwnd: HWND, window_frame: AxRect) -> Option<(Vec<u8>, usi
     }
     // Synchronize GDI drawing before reading DIB section memory directly.
     let _ = unsafe { GdiFlush() };
-
-    let w = width as usize;
-    let h = height as usize;
-    let pixel_count = w.checked_mul(h)?;
-    let byte_len = pixel_count.checked_mul(4)?;
-    // SAFETY: `CreateDIBSection` allocated `w * h * 4` bytes of 32-bit BGRA
-    // pixel storage valid while `bitmap` is alive (owned by `_guard`).
-    let bgra = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_len) };
-    let mut rgba = vec![0u8; byte_len];
-    for (src, dst) in bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
-    {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 255;
-    }
-    Some((rgba, w, h))
+    Some(image)
 }
 
-/// Runs local Windows WinRT `OcrEngine` on an in-memory RGBA8 nameplate crop
+/// Runs local Windows WinRT `OcrEngine` on an in-memory BGRA8 nameplate crop
 /// and returns the leftmost valid text line.
 fn recognize_name_winrt(
     engine: &OcrEngine,
-    rgba: &[u8],
+    bgra: &[u8],
     width: usize,
     height: usize,
 ) -> Option<String> {
     let expected = width.checked_mul(height)?.checked_mul(4)?;
-    if width < 4 || height < 4 || rgba.len() < expected {
+    if width < 4 || height < 4 || bgra.len() < expected {
         return None;
     }
     let w_i32 = i32::try_from(width).ok()?;
     let h_i32 = i32::try_from(height).ok()?;
-    let mut bgra = vec![0u8; expected];
-    for (src, dst) in rgba[..expected]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
-    {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = src[3];
-    }
-    let buffer = CryptographicBuffer::CreateFromByteArray(&bgra).ok()?;
+    let buffer = CryptographicBuffer::CreateFromByteArray(bgra).ok()?;
     let bitmap =
         SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w_i32, h_i32)
             .ok()?;

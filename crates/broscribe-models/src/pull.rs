@@ -368,6 +368,11 @@ fn prepare_install(
     clean_download(dir, ModelCleanup::CheckInstall)?;
     let marker = VerifiedMarker {
         id: entry.id.clone(),
+        params: entry
+            .params
+            .iter()
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+            .collect(),
         sources: entry
             .files
             .iter()
@@ -980,7 +985,7 @@ fn download(
             None => {
                 let w = file.take().expect("partial file opened");
                 finish(w, dest)?;
-                return Ok((written, crate::store::hex(&hasher.finalize())));
+                return Ok((written, broscribe_core::schema::hex(&hasher.finalize())));
             }
             Some(err) => {
                 if written > 0
@@ -1146,7 +1151,7 @@ mod tests {
     fn plain(name: &str, bytes: &[u8]) -> ModelFile {
         ModelFile {
             url: format!("https://models.invalid/files/{name}"),
-            sha256: crate::store::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            sha256: broscribe_core::schema::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
             bytes: bytes.len() as u64,
             archive: false,
             path_in_archive_root: None,
@@ -2027,7 +2032,9 @@ mod tests {
         let mut arch = plain("tiny-extra.tar.bz2", &archive);
         arch.archive = true;
         arch.path_in_archive_root = Some("tiny-root".into());
-        let e = entry("tiny", vec![plain("tiny.onnx", b"tiny model"), arch]);
+        let mut e = entry("tiny", vec![plain("tiny.onnx", b"tiny model"), arch]);
+        e.params.insert("detection".into(), "tiny.onnx".into());
+        e.params.insert("threads".into(), 2.into());
 
         let mut seen = Vec::new();
         let outcome = pull(
@@ -2054,6 +2061,8 @@ mod tests {
         let marker = store.read_marker("tiny").unwrap().unwrap();
         assert!(marker.matches(&e));
         assert_eq!(marker.files.len(), 3);
+        let params: Vec<_> = marker.params.into_iter().collect();
+        assert_eq!(params, [("detection".into(), "tiny.onnx".into())]);
         assert_eq!(store.doctor(&e, true).unwrap(), Health::Installed);
 
         assert_eq!(
@@ -3380,6 +3389,7 @@ mod tests {
         std::fs::write(sib1.join("jfk.wav"), &shared).unwrap();
         let ext_marker = outside.path().join("marker.json");
         let marker_json = serde_json::to_vec(&VerifiedMarker {
+            params: Default::default(),
             id: "sibling-symlink-marker".into(),
             sources: Vec::new(),
             files: vec![InstalledFile {
@@ -3405,6 +3415,7 @@ mod tests {
         std::fs::create_dir_all(&sib3).unwrap();
         symlink(outside.path(), sib3.join("nested")).unwrap();
         let sib3_marker = serde_json::to_vec(&VerifiedMarker {
+            params: Default::default(),
             id: "sibling-symlink-dir".into(),
             sources: Vec::new(),
             files: vec![InstalledFile {

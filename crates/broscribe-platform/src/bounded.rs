@@ -51,7 +51,7 @@ pub fn output_within(
     Ok(BoundedOutput { status, stdout })
 }
 
-fn capture(
+pub(crate) fn capture(
     command: &mut Command,
     timeout: Duration,
     limit: usize,

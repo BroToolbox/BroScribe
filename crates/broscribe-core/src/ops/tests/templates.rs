@@ -2,6 +2,7 @@
 //! writes: staleness, forgetting people, derived files.
 
 use super::*;
+use crate::index::GeneratedKind;
 use crate::queue::{TEMPLATE_KIND, template_job_key};
 use crate::schema::TemplateResult;
 
@@ -86,8 +87,17 @@ fn forgetting_a_person_scrubs_template_results_without_an_enrichment() {
     assert!(!file.contains(BIA_NAME), "{file}");
     assert!(file.contains("predates changes"), "{file}");
     let idx = Index::open_readonly(lib.root()).unwrap();
-    assert!(idx.search_templates("Bia", None).unwrap().is_empty());
-    assert_eq!(idx.search_templates("budget", None).unwrap().len(), 1);
+    assert!(
+        idx.search_generated(&[GeneratedKind::Template], "Bia", false, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        idx.search_generated(&[GeneratedKind::Template], "budget", false, None)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

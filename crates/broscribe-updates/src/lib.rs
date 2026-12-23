@@ -54,7 +54,9 @@ mod state;
 mod transport;
 mod updater;
 
-pub use admission::{FakeInstallAdmission, InstallLease};
+#[cfg(any(test, feature = "test-support"))]
+pub use admission::FakeInstallAdmission;
+pub use admission::InstallLease;
 pub use manifest::{
     ArchiveFormat, Artifact, ENVELOPE_FORMAT, LocalizedReleaseNotes, MANIFEST_FORMAT,
     ReleaseManifest, SIGNING_CONTEXT, verify_envelope, verify_release_envelope,
@@ -70,9 +72,11 @@ pub use state::{
     read_update_record, removal_inventory, removal_inventory_with_warnings, remove_owned_stage,
     tighten_update_directory,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use transport::FakeTransport;
 pub use transport::{
-    BodySink, Cancel, FakeTransport, FetchOutcome, FetchRequest, HttpsTransport, RangeRequest,
-    ResponseValidators, Transport,
+    BodySink, Cancel, FetchOutcome, FetchRequest, HttpsTransport, RangeRequest, ResponseValidators,
+    Transport,
 };
 pub use updater::{
     CheckOutcome, InstallOutcome, InterruptedReplacement, RecoveryOutcome, StagedUpdate,

@@ -2,8 +2,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use broscribe_core::config::{Config, Profile};
+use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, Result};
 use broscribe_models::fakes::{FakeModelProvider, ToneEmbedder, sine};
 use broscribe_models::{DiarSegment, Diarizer, ExecutionContext, ModelProvider, ModelSet};
@@ -201,5 +203,73 @@ pub fn assert_job_artifacts_listed(dir: &Path) {
                 .is_some(),
             "queue artifact missing from the cleanup inventory: {path:?}",
         );
+    }
+}
+
+/// Short heartbeats for the queues this thread opens while it lives. A release
+/// build has no such hook: its tests wait for real ones.
+pub struct FastHeartbeats;
+
+impl FastHeartbeats {
+    pub fn start() -> Self {
+        #[cfg(debug_assertions)]
+        broscribe_core::queue::TEST_HEARTBEAT.set(Duration::from_millis(20));
+        Self
+    }
+}
+
+impl Drop for FastHeartbeats {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        broscribe_core::queue::TEST_HEARTBEAT.set(Queue::DEFAULT_HEARTBEAT);
+    }
+}
+
+/// Recognises each piece only once the queue stores the percent scripted for
+/// it, so a test sees every percent the heartbeats store. Needs
+/// [`FastHeartbeats`].
+pub struct PacedAsr {
+    root: PathBuf,
+    script: std::sync::Mutex<std::collections::VecDeque<Option<f64>>>,
+}
+
+/// A [`PacedAsr`] for the running job of `lib`.
+pub fn paced(lib: &Library, script: &[Option<f64>]) -> Box<PacedAsr> {
+    Box::new(PacedAsr {
+        root: lib.root().to_owned(),
+        script: std::sync::Mutex::new(script.iter().copied().collect()),
+    })
+}
+
+impl broscribe_models::Asr for PacedAsr {
+    fn transcribe(&self, _: &[f32]) -> Result<broscribe_models::AsrOutput> {
+        let expected = self.script.lock().unwrap().pop_front();
+        let expected = expected.expect("more pieces than scripted");
+        // Give a wrong early number the time to show.
+        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let jobs = Queue::open(&self.root)?.jobs()?;
+            let running = jobs
+                .iter()
+                .find(|job| job.state == JobState::Running)
+                .unwrap();
+            if running.progress == expected {
+                return Ok(broscribe_models::AsrOutput {
+                    text: "synthetic".into(),
+                    ..Default::default()
+                });
+            }
+            assert!(
+                running.progress < expected && Instant::now() < deadline,
+                "stored {:?}, expected {expected:?}",
+                running.progress
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn accepts_hotwords(&self) -> bool {
+        false
     }
 }

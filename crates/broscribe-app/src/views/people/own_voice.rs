@@ -81,11 +81,6 @@ pub(super) struct VoiceFromMeeting {
     request: u64,
 }
 
-pub(super) enum VoiceUndo {
-    Ready(Box<ops::ReviewEdit>),
-    Replaying(u64),
-}
-
 impl PeopleView {
     pub(super) fn open_own_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.as_ref().filter(|d| d.person.is_self) else {
@@ -252,15 +247,22 @@ impl PeopleView {
             super::super::meeting::name_own_voice(
                 &lib, &id, speaker, &person, &model, &fence, &revision,
             )
+            .map(|(naming, edit)| (person, naming, edit))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 match result {
-                    Ok((naming, edit)) => {
+                    Ok((person, naming, edit)) => {
                         view.own_voice = None;
                         view.drop_undo_offers();
-                        view.own_voice_undo = edit.map(|edit| VoiceUndo::Ready(Box::new(edit)));
+                        view.identity_undo = edit.map(|edit| IdentityUndo::Ready {
+                            person,
+                            label: Key::PeopleListUndoVoice,
+                            undone_message: Key::PeopleSectionUndone,
+                            fail_prefix: Key::PeopleSectionUndoFailed,
+                            edit: Box::new(edit),
+                        });
                         view.message = Some(PeopleMessage::Identified(speaker, title));
                         view.message_kind = StatusKind::Done;
                         view.forget_recheck = Some(naming.learning.clone());
@@ -279,61 +281,6 @@ impl PeopleView {
                                 PeopleMessage::Failed(Key::PeopleSectionVoiceFailed, error),
                             ));
                         }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(super) fn undo_own_voice(&mut self, cx: &mut Context<Self>) {
-        let mut edit = match self.own_voice_undo.take() {
-            Some(VoiceUndo::Ready(edit)) => edit,
-            undo => {
-                self.own_voice_undo = undo;
-                return;
-            }
-        };
-        self.own_voice_serial += 1;
-        let request = self.own_voice_serial;
-        self.own_voice_undo = Some(VoiceUndo::Replaying(request));
-        let lib = self.state.read(cx).library().clone();
-        self.message = Some(Key::PeopleSectionUndoing.into());
-        self.message_kind = StatusKind::Pending;
-        let work = cx.background_executor().spawn(async move {
-            let result = edit.replay(&lib, false);
-            (edit, result)
-        });
-        cx.spawn(async move |view, cx| {
-            let (edit, result) = work.await;
-            let _ = view.update(cx, |view, cx| {
-                if result.is_ok() {
-                    view.state.update(cx, |state, cx| {
-                        state.kick_jobs(cx);
-                        state.refresh_review_count(cx);
-                    });
-                    view.reload(cx);
-                }
-                // Selection changes, leaving People, or a new identification
-                // can clear or replace this offer while the worker runs.
-                if !matches!(view.own_voice_undo, Some(VoiceUndo::Replaying(id)) if id == request) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        view.own_voice_undo = None;
-                        view.message = Some(Key::PeopleSectionUndone.into());
-                        view.message_kind = StatusKind::Done;
-                    }
-                    Err(error) => {
-                        // Replay can update the receipt before a partial write
-                        // fails. Retrying needs that exact receipt.
-                        view.own_voice_undo = Some(VoiceUndo::Ready(edit));
-                        view.message =
-                            Some(PeopleMessage::Failed(Key::PeopleSectionUndoFailed, error));
-                        view.message_kind = StatusKind::Failed;
                     }
                 }
                 cx.notify();
