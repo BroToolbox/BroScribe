@@ -498,10 +498,8 @@ impl Graph {
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
-                                    if info
-                                        .change_mask()
-                                        .contains(pw::node::NodeChangeMask::PARAMS)
-                                    {
+                                    let mask = info.change_mask();
+                                    if mask.contains(pw::node::NodeChangeMask::PARAMS) {
                                         writable.set(info.params().iter().any(|param| {
                                             param.id() == spa::param::ParamType::Props
                                                 && param
@@ -513,7 +511,6 @@ impl Graph {
                                         matches!(info.state(), pw::node::NodeState::Running);
                                     if let Some(node) = nodes.borrow_mut().get_mut(&id) {
                                         node.running = Some(running);
-                                        let mask = info.change_mask();
                                         take_properties(
                                             &mut node.properties,
                                             mask.contains(pw::node::NodeChangeMask::PROPS),
@@ -754,7 +751,7 @@ fn mic_users_from_graph(
     links: &HashMap<u32, (u32, u32)>,
     clients: &HashMap<u32, HashMap<String, String>>,
 ) -> Result<Vec<MicUser>> {
-    let mut users = HashMap::new();
+    let mut users = HashMap::<u32, [Option<&str>; 2]>::new();
     for (id, node) in nodes {
         if node.running == Some(false)
             || node.properties.get("media.class").map(String::as_str) != Some("Stream/Input/Audio")
@@ -799,16 +796,25 @@ fn mic_users_from_graph(
         let Some(pid) = pid else {
             continue;
         };
-        users.entry(pid).or_insert_with(|| MicUser {
-            pid,
-            bundle_id: process_property(node, clients, "application.id")
-                .or_else(|| process_property(node, clients, "application.process.binary"))
-                .map(str::to_owned),
-            responsible_pid: None,
-            responsible_bundle_id: None,
-        });
+        // One stream of a process can lack what another one tells: each name
+        // comes from any of them, whatever order the map gives them in.
+        let names = users.entry(pid).or_default();
+        for (name, key) in names
+            .iter_mut()
+            .zip(["application.id", "application.process.binary"])
+        {
+            let told = process_property(node, clients, key);
+            *name = name.iter().copied().chain(told).min();
+        }
     }
-    let mut users: Vec<_> = users.into_values().collect();
+    let mut users: Vec<_> = users
+        .into_iter()
+        .map(|(pid, [id, binary])| MicUser {
+            pid,
+            bundle_id: id.or(binary).map(str::to_owned),
+            ..Default::default()
+        })
+        .collect();
     users.sort_by_key(|u| u.pid);
     Ok(users)
 }
@@ -1480,6 +1486,40 @@ mod tests {
         let properties = &mut nodes.get_mut(&3).unwrap().properties;
         properties.insert("application.process.id".into(), own);
         assert_eq!(read(&nodes).unwrap(), []);
+    }
+
+    /// Two streams of a call, one of which loses its `application.id`: the
+    /// other still tells it, whichever of them the map gives first.
+    #[test]
+    fn a_process_keeps_the_identity_that_one_of_its_streams_tells() {
+        let stream = |properties: &[(&str, &str)]| Node {
+            properties: properties
+                .iter()
+                .map(|&(k, v)| (k.into(), v.into()))
+                .collect(),
+            running: Some(true),
+        };
+        let links = HashMap::from([(10, (1, 2)), (11, (1, 3))]);
+        for binary in ["", "launcher"] {
+            for lost in [2, 3] {
+                let mut call = stream(&[
+                    ("media.class", "Stream/Input/Audio"),
+                    ("application.process.id", "424242"),
+                    ("application.id", "zoom"),
+                ]);
+                if !binary.is_empty() {
+                    let key = "application.process.binary".into();
+                    call.properties.insert(key, binary.into());
+                }
+                let source = stream(&[("media.class", "Audio/Source")]);
+                let mut nodes = HashMap::from([(1, source), (2, call.clone()), (3, call)]);
+                let changed = nodes.get_mut(&lost).unwrap();
+                changed.properties.remove("application.id");
+                let users = mic_users_from_graph(&nodes, &links, &HashMap::new()).unwrap();
+                let names: Vec<_> = users.iter().map(|u| u.bundle_id.as_deref()).collect();
+                assert_eq!(names, [Some("zoom")], "stream {lost}, binary {binary:?}");
+            }
+        }
     }
 
     /// An app that drops its `application.id` is known by its binary, as in a

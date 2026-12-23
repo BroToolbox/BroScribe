@@ -391,9 +391,11 @@ fn place(
 }
 
 /// An object's text up to [`MAX_TEXT`] characters, and whether it has more.
+/// After `deadline` it fails as a late reply does.
 async fn read_text(
     connection: &zbus::Connection,
     proxy: &AccessibleProxy<'_>,
+    deadline: Instant,
 ) -> zbus::Result<(String, bool)> {
     let text = TextProxy::builder(connection)
         .destination(proxy.inner().destination().clone())?
@@ -402,6 +404,9 @@ async fn read_text(
         .build()
         .await?;
     let characters = text.character_count().await?;
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
     let whole = text
         .get_text(0, characters.clamp(0, MAX_TEXT as i32))
         .await?;
@@ -486,15 +491,17 @@ fn walk<'a>(
         let framed = hidden != Some(true)
             && !matches!(ax_role, "AXApplication" | "AXStaticText")
             && has(atspi::Interface::Component);
+        let documented = web && has(atspi::Interface::Document);
+        let [texted, window, documented, framed] =
+            [has_text && !web, window, documented, framed].map(|more| more && !budget.expired());
+        let deadline = budget.deadline;
         let (text, state, document, frame) = futures::join!(
-            OptionFuture::from((has_text && !web).then(|| read_text(connection, &proxy))),
+            OptionFuture::from(texted.then(|| read_text(connection, &proxy, deadline))),
             OptionFuture::from(window.then(|| proxy.get_state())),
-            OptionFuture::from(
-                (web && has(atspi::Interface::Document))
-                    .then(|| read_document_attributes(connection, &proxy))
-            ),
+            OptionFuture::from(documented.then(|| read_document_attributes(connection, &proxy))),
             OptionFuture::from(framed.then(|| read_frame(connection, &proxy))),
         );
+        let incomplete = &mut budget.incomplete;
         let text = text.and_then(|text| read_whole(text, incomplete));
         let iconified = state
             .and_then(|state| read(state, incomplete))
@@ -527,7 +534,8 @@ fn walk<'a>(
             return Ok(node);
         }
         if web && has_text && !budget.expired() {
-            node.value = read_whole(read_text(connection, &proxy).await, &mut budget.incomplete);
+            let text = read_text(connection, &proxy, deadline).await;
+            node.value = read_whole(text, &mut budget.incomplete);
         }
         let mut count = read(count, &mut budget.incomplete).unwrap_or(0).max(0);
         // The whole list in one call when it fits the budget. An app that does
@@ -576,6 +584,9 @@ fn walk<'a>(
                     continue;
                 }
             };
+            if budget.expired() {
+                break;
+            }
             let key = (
                 child.name_as_str().unwrap_or_default().to_owned(),
                 child.path_as_str().to_owned(),
@@ -1133,7 +1144,7 @@ mod tests {
         ]
     }
 
-    /// How [`fake_app`] answers `GetChildren`.
+    /// How [`fake_app`] answers, mostly `GetChildren`.
     #[derive(Clone, Copy, PartialEq)]
     enum Lists {
         Whole,
@@ -1142,6 +1153,8 @@ mod tests {
         /// The last person came after the first count.
         Grown,
         Not,
+        /// Not, and a child or the length of a text only after 300 ms.
+        Slow,
     }
 
     /// Walks `objects`, served by a synthetic app over a socket pair, and
@@ -1150,7 +1163,7 @@ mod tests {
         objects: Vec<Fake>,
         lists: Lists,
         policy: AxScopePolicy,
-        (nodes, seconds): (usize, u64),
+        (nodes, ms): (usize, u64),
     ) -> (AxTree, Vec<String>) {
         const GUID: &str = "0123456789abcdef0123456789abcdef";
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1184,6 +1197,10 @@ mod tests {
                 };
                 asked.borrow_mut().push(format!("{member} {index}"));
                 let children = object.children.iter().map(|&child| reference(child));
+                if lists == Lists::Slow && ["CharacterCount", "GetChildAtIndex"].contains(&&*member)
+                {
+                    async_io::Timer::after(Duration::from_millis(300)).await;
+                }
                 macro_rules! answer {
                     ($value:expr) => {{
                         let value = $value;
@@ -1218,7 +1235,7 @@ mod tests {
                     "GetState" => app.reply(&header, &atspi::StateSet::empty()).await,
                     "CharacterCount" => answer!(object.text.unwrap().len() as i32),
                     "GetText" => app.reply(&header, &object.text.unwrap()).await,
-                    "GetChildren" if lists != Lists::Not => {
+                    "GetChildren" if !matches!(lists, Lists::Not | Lists::Slow) => {
                         let skipped = usize::from(lists == Lists::Short);
                         let children: Vec<_> = children.skip(skipped).collect();
                         app.reply(&header, &children).await
@@ -1237,7 +1254,7 @@ mod tests {
             left: nodes,
             max_depth: 10,
             incomplete: AxIncomplete::default(),
-            deadline: Instant::now() + Duration::from_secs(seconds),
+            deadline: Instant::now() + Duration::from_millis(ms),
             visited: HashSet::new(),
         };
         let scope = AxScope::new(1, policy);
@@ -1265,7 +1282,7 @@ mod tests {
     fn children_come_in_one_call_and_one_by_one_from_an_app_that_lists_them_badly() {
         const PAGE: &str = "https://call.example/room";
         let read =
-            |lists, nodes| walk_fake(fake_call(PAGE), lists, Default::default(), (nodes, 10));
+            |lists, nodes| walk_fake(fake_call(PAGE), lists, Default::default(), (nodes, 10_000));
         let (whole, asked) = read(Lists::Whole, 100);
         assert_eq!(whole.incomplete, AxIncomplete::default());
         let people = &whole.root.children[0].children[0].children;
@@ -1291,27 +1308,34 @@ mod tests {
         assert_eq!(times(&asked, "GetRole"), 4);
     }
 
-    /// The time ran out on the fields of an element: neither its text nor its
-    /// children are requested any more.
+    /// Whatever the time runs out on, the app gets no further request, and the
+    /// snapshot does not pass for whole.
     #[test]
     fn nothing_more_is_requested_after_the_deadline() {
-        let mut objects = fake_call("https://call.example/room");
-        objects.swap(0, 6);
         let policy = AxScopePolicy {
             document_text: true,
             ..Default::default()
         };
-        let (tree, asked) = walk_fake(objects, Lists::Whole, policy, (100, 0));
-        assert!(tree.incomplete.time_budget);
-        assert_eq!(tree.root.title.as_deref(), Some("Notes"));
-        for more in [
-            "CharacterCount",
-            "GetText",
-            "GetChildren",
-            "GetChildAtIndex",
-        ] {
-            assert_eq!(times(&asked, more), 0, "{more}");
+        let read = |objects, lists, ms| {
+            let (tree, asked) = walk_fake(objects, lists, policy.clone(), (100, ms));
+            assert!(tree.truncated());
+            assert!(tree.root.title.is_some());
+            asked
+        };
+        let mut document = fake_call("https://call.example/room");
+        document.swap(0, 6);
+        let mut label = fake(Role::Static, "Ana", vec![]);
+        label.text = Some("synthetic line");
+        // On the first fields, which go out together.
+        for objects in [document, vec![label.clone()]] {
+            let asked = read(objects, Lists::Whole, 0);
+            assert_eq!(asked.len(), 5, "{asked:?}");
         }
+        // On the length of a text, and on looking up a child.
+        let asked = read(vec![label], Lists::Slow, 200);
+        assert_eq!(times(&asked, "GetText"), 0);
+        let asked = read(fake_call("https://call.example/room"), Lists::Slow, 200);
+        assert_eq!(times(&asked, "GetRole"), 1);
     }
 
     /// A rule may read a document's text, but only in its own origins: the
@@ -1322,7 +1346,7 @@ mod tests {
             origins: vec!["https://call.example".into()],
             document_text: true,
         };
-        let read = |url| walk_fake(fake_call(url), Lists::Whole, policy.clone(), (100, 10));
+        let read = |url| walk_fake(fake_call(url), Lists::Whole, policy.clone(), (100, 10_000));
         let (tree, _) = read("https://call.example/room");
         let page = &tree.root.children[0].children[1];
         assert_eq!(page.value.as_deref(), Some("synthetic page text"));

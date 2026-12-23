@@ -360,12 +360,14 @@ impl Walk<'_> {
         };
         let window = window.map(|token| {
             // Only a known, not-minimized state makes a window visible.
-            let minimized = unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
-            }
-            .ok()
-            .and_then(|pattern| unsafe { pattern.CurrentWindowVisualState() }.ok())
-            .map(|state| state == WindowVisualState_Minimized);
+            let minimized = (!self.expired())
+                .then(|| unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+                })
+                .and_then(Result::ok)
+                .filter(|_| !self.expired())
+                .and_then(|pattern| unsafe { pattern.CurrentWindowVisualState() }.ok())
+                .map(|state| state == WindowVisualState_Minimized);
             (token, minimized)
         });
         let Placed {
@@ -389,7 +391,9 @@ impl Walk<'_> {
                 element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             }
             .ok()
+            .filter(|_| !self.expired())
             .and_then(|pattern| unsafe { pattern.DocumentRange() }.ok())
+            .filter(|_| !self.expired())
             .map(|range| unsafe { range.GetText(MAX_TEXT as i32 + 1) });
             if let Some(document) = document {
                 node.value = text(document, &mut self.incomplete);
@@ -1046,37 +1050,44 @@ mod tests {
         conformance::check(&Uia::default());
     }
 
-    #[test]
-    fn a_failed_step_stays_marked_and_none_starts_after_the_deadline() {
+    /// Runs `read` with a walk that ends at `deadline`.
+    fn walk_until<T>(
+        deadline: Instant,
+        read: impl FnOnce(&IUIAutomation, &mut Walk<'_>) -> T,
+    ) -> T {
         let _com = crate::Com::new().unwrap();
         let automation = automation(OBSERVER_TIMEOUT).unwrap();
-        let walker = unsafe { automation.ControlViewWalker() }.unwrap();
-        let cache = element_fields(&automation).unwrap();
-        let scope = AxScope::new(PID, AxScopePolicy::default());
-        let new = |deadline| Walk {
-            walker: &walker,
-            cache: &cache,
-            scope: &scope,
+        let mut walk = Walk {
+            walker: &unsafe { automation.ControlViewWalker() }.unwrap(),
+            cache: &element_fields(&automation).unwrap(),
+            scope: &AxScope::new(PID, AxScopePolicy::default()),
             limits: AxLimits::default(),
             deadline,
             count: 1,
             incomplete: AxIncomplete::default(),
         };
-        let step = |deadline, first: windows::core::Error| {
-            let mut walk = new(deadline);
-            let calls = std::cell::Cell::new(0);
-            let call = |error| {
-                calls.set(calls.get() + 1);
-                Err(error)
-            };
-            let gone = || call(windows::core::Error::empty());
-            assert!(walk.next(|| call(first), gone).is_none());
-            let AxIncomplete {
-                read_failed,
-                time_budget,
-                ..
-            } = walk.incomplete;
-            (calls.get(), read_failed, time_budget)
+        read(&automation, &mut walk)
+    }
+
+    #[test]
+    fn a_failed_step_stays_marked_and_none_starts_after_the_deadline() {
+        let step = |deadline, first| {
+            walk_until(deadline, |_, walk| {
+                let first: windows::core::Error = first;
+                let calls = std::cell::Cell::new(0);
+                let call = |error| {
+                    calls.set(calls.get() + 1);
+                    Err(error)
+                };
+                let gone = || call(windows::core::Error::empty());
+                assert!(walk.next(|| call(first), gone).is_none());
+                let AxIncomplete {
+                    read_failed,
+                    time_budget,
+                    ..
+                } = walk.incomplete;
+                (calls.get(), read_failed, time_budget)
+            })
         };
         let later = Instant::now() + Duration::from_secs(60);
         // The ordinary end of a list.
@@ -1088,10 +1099,11 @@ mod tests {
         assert_eq!(step(later, E_FAIL.into()), (2, true, false));
         assert_eq!(step(Instant::now(), E_FAIL.into()), (0, false, true));
         // An element that came without its fields takes no place in the limit.
-        let bare = unsafe { automation.GetRootElement() }.unwrap();
-        let mut walk = new(later);
-        assert!(walk.node(&bare, 1, None, None).is_err());
-        assert_eq!(walk.count, 1);
+        walk_until(later, |automation, walk| {
+            let bare = unsafe { automation.GetRootElement() }.unwrap();
+            assert!(walk.node(&bare, 1, None, None).is_err());
+            assert_eq!(walk.count, 1);
+        });
     }
 
     /// Through the real UI Automation, on a window of this process with the
@@ -1127,9 +1139,8 @@ mod tests {
             create("BUTTON", "Leave call", WS_CHILD, Some(top), 10);
             create("EDIT", "synthetic message", WS_CHILD, Some(top), 50);
             // SAFETY: reads this thread's id.
-            ready
-                .send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
-                .unwrap();
+            let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            ready.send((thread, top.0 as usize)).unwrap();
             let mut message = MSG::default();
             // SAFETY: this thread's own windows and message.
             unsafe {
@@ -1139,8 +1150,15 @@ mod tests {
                 DestroyWindow(top).unwrap();
             }
         });
-        let thread = created.recv().unwrap();
+        let (thread, top) = created.recv().unwrap();
         let tree = WinAppUiReader.snapshot(std::process::id(), AxLimits::default());
+        // Again with no time left once the window is fetched.
+        let late = walk_until(Instant::now(), |automation, walk| {
+            let top = HWND(top as *mut _);
+            let top = unsafe { automation.ElementFromHandleBuildCache(top, walk.cache) }?;
+            let node = walk.node(&top, 1, None, Some("late".into()))?;
+            windows::core::Result::Ok((node, walk.incomplete.time_budget))
+        });
         // SAFETY: ends the loop above, which owns no other work.
         unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
         ui.join().unwrap();
@@ -1151,6 +1169,10 @@ mod tests {
         let window = tree.root.children.iter().find(titled).unwrap();
         assert_eq!(window.role, "AXWindow");
         assert!(window.frame.is_some());
+        assert!(!window.document.as_ref().unwrap().hidden());
+        // Its state was not asked for, and an unknown one is never visible.
+        let (late, cut) = late.unwrap();
+        assert!(cut && late.document.unwrap().hidden() && late.children.is_empty());
         let child = |role: &str| window.children.iter().find(|n| n.role == role).unwrap();
         assert_eq!(child("AXButton").title.as_deref(), Some("Leave call"));
         assert!(child("AXButton").classes.contains(&"Button".to_owned()));
