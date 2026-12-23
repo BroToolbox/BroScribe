@@ -27,7 +27,6 @@ fn every_worker_command_refuses_before_config_library_or_models() {
         vec!["live", "synthetic-session"],
         vec!["live-speakers", "synthetic-session"],
         vec!["retention"],
-        vec!["retention-publications", "{}"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_broscribe-worker"))
             .arg("--library")

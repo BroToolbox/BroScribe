@@ -22,6 +22,5 @@ pub mod server;
 mod setup;
 pub mod shutdown;
 pub mod worker_cmd;
-mod writes;
 pub use daemon::{ClientConnection, Daemon, DaemonConfig};
 pub use worker_cmd::WorkerCommand;

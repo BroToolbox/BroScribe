@@ -543,15 +543,6 @@ pub enum Call {
     /// client.
     #[serde(rename = "integrations.google_calendar_authority")]
     GoogleCalendarAuthority,
-    /// Retired raw job submission. Parsed for v8 compatibility and refused with `invalid_request`.
-    #[serde(rename = "queue.enqueue")]
-    QueueEnqueue {
-        kind: String,
-        key: String,
-        #[serde(default)]
-        input: Value,
-    },
-
     /// Install admission (signed updater): refused with
     /// `recording_active` while a recording is capturing, paused, in its
     /// stop grace or stopped and not saved yet, with `busy` during another
@@ -579,45 +570,6 @@ pub enum Call {
     #[serde(rename = "install.release")]
     InstallRelease { fence: u64 },
 
-    /// `tag <meeting> +a -b`.
-    #[serde(rename = "meeting.tag")]
-    MeetingTag {
-        meeting_id: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        add: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        remove: Vec<String>,
-    },
-    /// `speakers name`: centroid naming now, sample-based confirmation
-    /// queued; core also requests the library's speaker recheck
-    /// (`reidentify`), which the daemon's scheduler runs.
-    #[serde(rename = "speaker.name")]
-    SpeakerName {
-        meeting_id: String,
-        speaker_id: String,
-        person: String,
-    },
-    /// `speakers reject`.
-    #[serde(rename = "speaker.reject")]
-    SpeakerReject {
-        meeting_id: String,
-        speaker_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        person: Option<String>,
-    },
-    /// `people forget` / `people forget-voice`.
-    #[serde(rename = "person.forget")]
-    PersonForget {
-        person: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        voice_only: bool,
-    },
-    /// Runs retention now for these meetings (all when absent).
-    #[serde(rename = "retention.apply")]
-    RetentionApply {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        meetings: Option<Vec<String>>,
-    },
     /// The app forwards a notification action (Record / Ignore / Open).
     #[serde(rename = "notification.action")]
     NotificationAction {
@@ -688,16 +640,10 @@ impl Call {
             Call::SystemCalendarAuthority => "integrations.system_calendar_authority",
             Call::MicrosoftCalendarAuthority { .. } => "integrations.microsoft_calendar_authority",
             Call::GoogleCalendarAuthority => "integrations.google_calendar_authority",
-            Call::QueueEnqueue { .. } => "queue.enqueue",
             Call::InstallAcquire => "install.acquire",
             Call::LibrarySwitchAcquire => "library.switch_acquire",
             Call::InstallConfirm { .. } => "install.confirm",
             Call::InstallRelease { .. } => "install.release",
-            Call::MeetingTag { .. } => "meeting.tag",
-            Call::SpeakerName { .. } => "speaker.name",
-            Call::SpeakerReject { .. } => "speaker.reject",
-            Call::PersonForget { .. } => "person.forget",
-            Call::RetentionApply { .. } => "retention.apply",
             Call::NotificationAction { .. } => "notification.action",
         }
     }
@@ -1917,16 +1863,6 @@ mod tests {
             refusal: broscribe_readers::ReaderStartRefusal::Untrusted,
         });
         round_trip(Call::GoogleCalendarAuthority);
-        round_trip(Call::QueueEnqueue {
-            kind: "playback-cache".into(),
-            key: "k".into(),
-            input: json!({"meeting_id": "m-000001"}),
-        });
-        round_trip(Call::SpeakerName {
-            meeting_id: "m-000001".into(),
-            speaker_id: "S1".into(),
-            person: "Ana Example".into(),
-        });
         round_trip(Call::CaptureSample {
             session: "sample-1".into(),
             seconds: 2.0,
@@ -1982,8 +1918,22 @@ mod tests {
             assert_eq!(e.id, Some(RequestId::parse("x").unwrap()));
             assert_eq!(e.error.code, IpcError::UNSUPPORTED_VERSION);
         }
-        let e = Request::parse(r#"{"v":9,"id":"x","method":"format.disk"}"#).unwrap_err();
-        assert_eq!(e.error.code, IpcError::INVALID_REQUEST);
+        // The last six existed up to v0.6.0, which also speaks version 9; no client sent them.
+        for method in [
+            "format.disk",
+            "queue.enqueue",
+            "meeting.tag",
+            "speaker.name",
+            "speaker.reject",
+            "person.forget",
+            "retention.apply",
+        ] {
+            let line = format!(r#"{{"v":9,"id":"x","method":"{method}","params":{{}}}}"#);
+            let e = Request::parse(&line).unwrap_err();
+            assert_eq!(e.id, Some(RequestId::parse("x").unwrap()));
+            assert_eq!(e.error.code, IpcError::INVALID_REQUEST, "{method}");
+            assert!(e.error.message.contains("unknown variant"), "{method}");
+        }
         let e = Request::parse(r#"{"v":9,"id":"has space","method":"ping"}"#).unwrap_err();
         assert_eq!(e.id, None);
     }
