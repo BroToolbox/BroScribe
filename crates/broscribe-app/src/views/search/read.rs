@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliRunner, core_user_text_in};
+use crate::ui::format::voice_words_in;
 use crate::views::library::pages::{SearchCause, transcript_command};
 
 pub(super) const PAGE_SIZE: usize = 50;
@@ -198,6 +199,7 @@ pub(super) struct Read {
     pub listed_pages: usize,
     pub listed_moments: usize,
     pub keywords_only: bool,
+    pub locale: Locale,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -205,7 +207,7 @@ impl Read {
     pub fn run(mut self, lib: &Library, cli: &CliRunner) -> Result<Batch, ReadError> {
         self.check_cancelled()?;
         let index = match Index::open_readonly(lib.root()) {
-            Ok(index) => index,
+            Ok(index) => index.with_voice_words(voice_words_in(self.locale)),
             Err(error @ Error::NotFound(_)) => {
                 let database = self.check_index_health(lib)?;
                 if database == IndexDatabase::NotNeeded {
@@ -258,6 +260,7 @@ impl Read {
     /// [`Self::run`] reads them again and reports what fails.
     pub fn local(&self, lib: &Library) -> Option<Batch> {
         let index = Index::open_readonly(lib.root()).ok()?;
+        let index = index.with_voice_words(voice_words_in(self.locale));
         self.local_lists(&index, &self.search_query()).ok()
     }
 
@@ -407,6 +410,7 @@ mod tests {
                 listed_pages: 0,
                 listed_moments: 0,
                 keywords_only: false,
+                locale: Locale::EnUs,
                 cancel: Arc::new(AtomicBool::new(false)),
             }
             .run(&library, &cli)
@@ -484,6 +488,7 @@ mod tests {
             listed_pages,
             listed_moments: 0,
             keywords_only: false,
+            locale: Locale::EnUs,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let first = read(Cursors::default(), 0, true)
@@ -541,6 +546,7 @@ mod tests {
             listed_pages: 0,
             listed_moments: 0,
             keywords_only: false,
+            locale: Locale::EnUs,
             cancel: cancel.clone(),
         };
         let first = read(Cursors::default(), true, PAGE_SIZE)

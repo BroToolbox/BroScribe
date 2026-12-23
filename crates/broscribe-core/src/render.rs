@@ -73,6 +73,8 @@ pub fn speaker_label_as(
             || {
                 if matches!(style, NameStyle::Json | NameStyle::JsonMarkdown) {
                     machine_unnamed_speaker_label(Some(id), is_unnamed_microphone(meeting, id))
+                } else if style == NameStyle::Token {
+                    voice_token(&id.number().to_string(), is_unnamed_microphone(meeting, id))
                 } else {
                     unnamed_speaker_label(meeting, id)
                 }
@@ -114,6 +116,66 @@ pub fn display_speaker_label(label: &str, unnamed: Option<SpeakerId>, style: Nam
     }
 }
 
+/// Around a [`voice_token`]. Private use: a letter for the full-text index, but
+/// of no word anyone types.
+pub(crate) const VOICE_MARK: char = '\u{E000}';
+
+/// Voice `number` without a name as the index stores it: one word that belongs
+/// to no language. [`VoiceWords`] writes it for the reader.
+pub(crate) fn voice_token(number: &str, microphone: bool) -> String {
+    let kind = if microphone { "m" } else { "" };
+    format!("{VOICE_MARK}{kind}{number}{VOICE_MARK}")
+}
+
+/// How the reader's language writes a voice without a name; `{number}` stands
+/// for its number.
+#[derive(Clone, Debug)]
+pub struct VoiceWords {
+    pub voice: String,
+    pub microphone: String,
+}
+
+impl Default for VoiceWords {
+    fn default() -> Self {
+        Self {
+            voice: "Voice {number}".into(),
+            microphone: "Unknown (mic)".into(),
+        }
+    }
+}
+
+impl VoiceWords {
+    /// `text` with each [`voice_token`] in these words.
+    pub(crate) fn expand(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once(VOICE_MARK) {
+            out.push_str(before);
+            let voice = after.split_once(VOICE_MARK).and_then(|(token, tail)| {
+                let (words, number) = match token.strip_prefix('m') {
+                    Some(number) => (&self.microphone, number),
+                    None => (&self.voice, token),
+                };
+                number.parse::<u32>().ok()?;
+                Some((words.replace("{number}", number), tail))
+            });
+            rest = match voice {
+                Some((label, tail)) => {
+                    out.push_str(&label);
+                    tail
+                }
+                // The user's own text can hold the character.
+                None => {
+                    out.push(VOICE_MARK);
+                    after
+                }
+            };
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
 /// Label of shown speaker `id` when it has no named person: `Unknown (mic)`
 /// for the paired microphone track outside room setups (`hybrid_room`,
 /// `in_person`), else `Voice N`.
@@ -142,6 +204,8 @@ pub enum NameStyle {
     Raw,
     /// Raw names with the stable machine-format speaker fallbacks.
     Json,
+    /// Raw names, and a [`voice_token`] for a voice without one.
+    Token,
     /// Escape names in Markdown embedded in a JSON export.
     JsonMarkdown,
     /// One line: every [`crate::names::is_name_control`] character becomes
@@ -156,7 +220,7 @@ pub enum NameStyle {
 impl NameStyle {
     pub fn apply(self, name: &str) -> String {
         match self {
-            Self::Raw | Self::Json => name.to_owned(),
+            Self::Raw | Self::Json | Self::Token => name.to_owned(),
             Self::Plain => plain_name(name),
             Self::Markdown | Self::JsonMarkdown => markdown_name(&plain_name(name)),
         }

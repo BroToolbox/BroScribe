@@ -1,8 +1,9 @@
 //! Generated-content rows (plan M2 §2, §9.5, §10.2, §10.11; design §7.1):
-//! the meeting's summary, topics, decisions and actions, its
-//! template results (`template_results`, index version 6), plus
-//! `enrichment_fts` (`kind` = `summary`, `decision`, `action` or
-//! `template`).
+//! the meeting's summary, topics, decisions and actions, its template results
+//! (`template_results`, index version 6), plus `enrichment_fts` (`kind` =
+//! `summary`, `decision`, `action` or `template`). That table also holds the
+//! user's own words, literally: `note`, `bookmark` and the private
+//! `saved_note` (Saved Notes), so every query of it names the kinds it wants.
 //!
 //! The tables keep the prose as stored in `meeting.json` (with `{{S#}}`
 //! placeholders), except that line labels (`{{P#}}`, and `by_name` /
@@ -10,7 +11,9 @@
 //! `line_people` of the enrichment or template result the text belongs to
 //! (`Unknown` without an entry). The FTS rows and every value returned by
 //! the queries carry the prose with the placeholders replaced by current
-//! names ([`render::substitute_speakers`]). Names come from the index's own
+//! names ([`render::substitute_speakers`]). A voice without a name is a
+//! [`render::voice_token`] in the FTS rows; queries write it in the reader's
+//! language ([`Index::with_voice_words`]). Names come from the index's own
 //! `speakers` and `people` rows, so renaming or naming refreshes them
 //! without reading files.
 
@@ -30,7 +33,7 @@ use super::search::{
     typed_fts_query,
 };
 use super::{Index, action_status_str, db, enum_str, fold, projection_json, status_source_str};
-use crate::render::{self, PeopleLookup};
+use crate::render::{self, PeopleLookup, VoiceWords};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
 use crate::{Error, MeetingId, PersonId, Result, SpeakerId};
 
@@ -43,22 +46,38 @@ pub(super) const TABLES: &[&str] = &[
     "template_results",
 ];
 
-/// Which generated texts [`Index::search_generated`] looks through.
+/// Which texts around the transcript [`Index::search_generated`] looks
+/// through; each is a `kind` of `enrichment_fts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeneratedKind {
     Summary,
     Template,
+    /// A note taken while recording.
+    Note,
+    /// A bookmark's label.
+    Bookmark,
+    /// The private Saved Notes: only where the user asked for them by name.
+    SavedNote,
 }
 
-/// One summary or template result found by [`Index::search_generated`].
+/// One text found by [`Index::search_generated`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GeneratedHit {
     pub meeting_id: MeetingId,
     pub meeting_title: Option<String>,
     pub started_at: DateTime<FixedOffset>,
     pub kind: GeneratedKind,
-    /// The template's ID and name; `None` for a summary.
+    /// Tells apart the texts of one meeting, for a list that refreshes.
+    #[serde(skip)]
+    pub key: String,
+    /// Where in the recording a note or a bookmark is, and the line there:
+    /// the last one begun by then, else the first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<u32>,
+    /// The template's ID and name; `None` for the other kinds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,30 +180,74 @@ pub struct DecisionItem {
     pub enrichment_stale: bool,
 }
 
-/// Deletes the meeting's `enrichment_fts` rows via the indexed
+/// The `meeting_fts_rowids` kinds of a meeting's `enrichment_fts` rows:
+/// generated prose, written again when a name changes, and the user's words.
+const PROSE: &str = "enrichment";
+const NOTES: &str = "note";
+
+/// Deletes the meeting's `enrichment_fts` rows of one map `kind` via the indexed
 /// `meeting_fts_rowids` map rather than scanning the unindexed FTS table.
-pub(super) fn delete_fts_rows(conn: &Connection, id: &str) -> Result<()> {
-    conn.prepare_cached(
+fn delete_fts_rows(conn: &Connection, id: &str, kind: &str) -> Result<()> {
+    for sql in [
         "DELETE FROM enrichment_fts WHERE rowid IN (
-             SELECT fts_rowid FROM meeting_fts_rowids
-             WHERE kind = 'enrichment' AND meeting_id = ?1
+             SELECT fts_rowid FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1
          )",
-    )
-    .map_err(db)?
-    .execute([id])
-    .map_err(db)?;
-    conn.prepare_cached(
-        "DELETE FROM meeting_fts_rowids WHERE kind = 'enrichment' AND meeting_id = ?1",
-    )
-    .map_err(db)?
-    .execute([id])
-    .map_err(db)?;
+        "DELETE FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1",
+    ] {
+        conn.prepare_cached(sql)
+            .map_err(db)?
+            .execute([id, kind])
+            .map_err(db)?;
+    }
     Ok(())
+}
+
+/// Adds `rows` (kind, item ID and text) to the meeting's `enrichment_fts`.
+fn insert_fts_rows<T: AsRef<str>>(
+    conn: &Connection,
+    id: &str,
+    map_kind: &str,
+    rows: impl IntoIterator<Item = (&'static str, String, T)>,
+) -> Result<()> {
+    let mut insert = conn
+        .prepare_cached(
+            "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(db)?;
+    let mut map = conn
+        .prepare_cached(
+            "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid) VALUES (?1, ?2, ?3)",
+        )
+        .map_err(db)?;
+    for (kind, item, text) in rows {
+        if !text.as_ref().trim().is_empty() {
+            insert
+                .execute(params![id, kind, item, text.as_ref()])
+                .map_err(db)?;
+            map.execute(params![map_kind, id, conn.last_insert_rowid()])
+                .map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the user's own words of the meeting, summarized or not. The item ID
+/// is the place in the recording after a number that keeps two at one time apart.
+fn write_notes(conn: &Connection, m: &Meeting) -> Result<()> {
+    let notes = m.notes.iter().map(|n| ("note", n.at_s, &n.text));
+    let bookmarks = m.bookmarks.iter();
+    let bookmarks = bookmarks.filter_map(|b| Some(("bookmark", b.at_s, b.label.as_ref()?)));
+    let timed = notes.chain(bookmarks).enumerate();
+    let timed = timed.map(|(i, (kind, at_s, text))| (kind, format!("{i} {at_s}"), text));
+    let saved = m.notes_body.iter();
+    let saved = saved.map(|text| ("saved_note", String::new(), text));
+    insert_fts_rows(conn, m.id.as_str(), NOTES, timed.chain(saved))
 }
 
 /// Deletes the meeting's enrichment rows and FTS entries.
 pub(super) fn delete_rows(conn: &Connection, id: &str) -> Result<()> {
-    delete_fts_rows(conn, id)?;
+    delete_fts_rows(conn, id, PROSE)?;
+    delete_fts_rows(conn, id, NOTES)?;
     for table in TABLES {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
@@ -193,8 +256,8 @@ pub(super) fn delete_rows(conn: &Connection, id: &str) -> Result<()> {
 }
 
 /// Writes the meeting's enrichment and template-result rows (its `speakers`
-/// rows must already be written) and their FTS entries. Rows are deleted by
-/// the caller first. Only writers call this, and they hold the current
+/// rows must already be written), their FTS entries and those of its notes.
+/// Rows are deleted by the caller first. Only writers call this, and they hold the current
 /// layout. Reuses caller-computed `window_rev` and `attr_rev` to avoid
 /// recomputing windowing and SHA-256 per generated artifact.
 pub(super) fn write_rows(
@@ -204,6 +267,7 @@ pub(super) fn write_rows(
     attr_rev: Option<&str>,
 ) -> Result<()> {
     let id = m.id.as_str();
+    write_notes(conn, m)?;
     let computed_attr;
     let attr = match attr_rev {
         Some(a) => a,
@@ -394,14 +458,15 @@ fn token_people(text: &str, out: &mut BTreeSet<String>) {
 /// Rewrites the meeting's `enrichment_fts` rows from the stored prose with
 /// the speakers' current names (after naming or a person change): the
 /// enrichment's summary, decisions and actions, and every template result,
-/// with or without an enrichment. Writers only (current layout).
+/// with or without an enrichment. The user's notes are literal and stay as
+/// they are. Writers only (current layout).
 pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
     refresh_fts_inner(conn, id, true)
 }
 
 pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        delete_fts_rows(conn, id)?;
+        delete_fts_rows(conn, id, PROSE)?;
     }
     let summary: Option<String> = conn
         .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")
@@ -423,8 +488,8 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
     if summary.is_none() && templates.is_empty() {
         return Ok(());
     }
-    let mut rows: Vec<(&str, String, String)> = Vec::new();
-    if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
+    let mut rows: Vec<(&'static str, String, String)> = Vec::new();
+    if let Some(s) = summary {
         rows.push(("summary", String::new(), s));
     }
     for (kind, sql) in [
@@ -448,32 +513,14 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
         }
     }
     for (template, markdown) in templates {
-        if !markdown.trim().is_empty() {
-            rows.push(("template", template, markdown));
-        }
+        rows.push(("template", template, markdown));
     }
-    if !rows.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(db)?;
-        let mut map_stmt = conn
-            .prepare_cached(
-                "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
-                 VALUES ('enrichment', ?1, ?2)",
-            )
-            .map_err(db)?;
-        let texts = rows.iter().map(|(_, _, text)| text.as_str());
-        let names = Names::load(conn, &[id].into(), texts, true, render::NameStyle::Raw)?;
-        for (kind, item, text) in rows {
-            let text = names[id].substitute(&text);
-            stmt.execute(params![id, kind, item, text]).map_err(db)?;
-            let rowid = conn.last_insert_rowid();
-            map_stmt.execute(params![id, rowid]).map_err(db)?;
-        }
-    }
-    Ok(())
+    let texts = rows.iter().map(|(_, _, text)| text.as_str());
+    let names = Names::load(conn, &[id].into(), texts, render::NameStyle::Token, None)?;
+    let rows = rows
+        .into_iter()
+        .map(|(kind, item, text)| (kind, item, names[id].substitute(&text)));
+    insert_fts_rows(conn, id, PROSE, rows)
 }
 
 /// A meeting's speakers and the people they are named as or its generated
@@ -484,20 +531,21 @@ struct Names {
     /// Shared by the meetings loaded together.
     people: Rc<PeopleLookup>,
     style: render::NameStyle,
+    /// Written for each [`render::voice_token`]; `None` leaves them.
+    words: Option<VoiceWords>,
 }
 
 impl Names {
     /// The names of each meeting in `ids`, read together. `texts`: the rows'
     /// prose and stored names, whose person tokens (line references) are
-    /// resolved too. `labels`: the speakers' tracks and the meetings' setup,
-    /// so unnamed speakers show as `meeting.md` shows them, e.g.
-    /// `Unknown (mic)` (layout 7 and later only).
+    /// resolved too. `words`: for the voice tokens that `style` can write;
+    /// `None` leaves them, as the FTS rows store them.
     fn load<'t>(
         conn: &Connection,
         ids: &BTreeSet<&str>,
         texts: impl IntoIterator<Item = &'t str>,
-        labels: bool,
         style: render::NameStyle,
+        words: Option<&VoiceWords>,
     ) -> Result<HashMap<String, Self>> {
         let mut meetings = HashMap::with_capacity(ids.len());
         for &id in ids {
@@ -510,13 +558,12 @@ impl Names {
             token_people(text, &mut person_ids);
         }
         let ids = projection_json(ids)?;
-        let track = if labels { "track" } else { "''" };
         let mut stmt = conn
-            .prepare_cached(&format!(
-                "SELECT meeting_id, speaker_id, person_id, assignment, {track} FROM speakers
+            .prepare_cached(
+                "SELECT meeting_id, speaker_id, person_id, assignment, track FROM speakers
                  WHERE meeting_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY meeting_id, speaker_id"
-            ))
+                 ORDER BY meeting_id, speaker_id",
+            )
             .map_err(db)?;
         let mut rows = stmt.query([&ids]).map_err(db)?;
         while let Some(r) = rows.next().map_err(db)? {
@@ -537,18 +584,15 @@ impl Names {
                 m.speakers.push(s);
             }
         }
-        if labels {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, setup FROM meetings
-                     WHERE id IN (SELECT value FROM json_each(?1))",
-                )
-                .map_err(db)?;
-            let mut rows = stmt.query([&ids]).map_err(db)?;
-            while let Some(r) = rows.next().map_err(db)? {
-                if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
-                    m.setup = r.get(1).map_err(db)?;
-                }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, setup FROM meetings WHERE id IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(db)?;
+        let mut rows = stmt.query([&ids]).map_err(db)?;
+        while let Some(r) = rows.next().map_err(db)? {
+            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
+                m.setup = r.get(1).map_err(db)?;
             }
         }
         let mut stmt = conn
@@ -577,6 +621,7 @@ impl Names {
                     meeting,
                     people,
                     style,
+                    words: words.cloned(),
                 };
                 (id, names)
             })
@@ -585,13 +630,20 @@ impl Names {
 
     /// Stored prose has line labels as person tokens already: no label map.
     fn substitute(&self, text: &str) -> String {
-        render::substitute_speakers_as(
+        self.written(render::substitute_speakers_as(
             &self.meeting,
             &BTreeMap::new(),
             text,
             &self.people,
             self.style,
-        )
+        ))
+    }
+
+    fn written(&self, text: String) -> String {
+        match &self.words {
+            Some(words) => words.expand(&text),
+            None => text,
+        }
     }
 
     /// The person a speaker is named as (`confirmed` or `auto`), else the
@@ -607,12 +659,12 @@ impl Names {
     /// with its placeholders (a line person token) substituted.
     fn label(&self, speaker: Option<SpeakerId>, fallback: Option<String>) -> Option<String> {
         match speaker.filter(|s| self.meeting.speaker(*s).is_some()) {
-            Some(s) => Some(render::speaker_label_as(
+            Some(s) => Some(self.written(render::speaker_label_as(
                 &self.meeting,
                 Some(s),
                 &self.people,
                 self.style,
-            )),
+            ))),
             None => fallback
                 .filter(|n| !n.trim().is_empty())
                 .map(|n| self.substitute(&n)),
@@ -620,53 +672,61 @@ impl Names {
     }
 }
 
-/// A full-text query over generated prose, with numbered microphone aliases
-/// that need to be checked against the source row before they can match.
-struct LabelQuery {
-    fts: String,
-    microphones: Vec<(String, Option<SpeakerId>)>,
-}
+/// What a voice without a name is called in the app's languages. Prose can
+/// also spell it `Speaker N`.
+const VOICE_WORDS: &[&str] = &["voice", "speaker", "voz", "voix"];
+const UNKNOWN_WORDS: &[&str] = &["unknown", "desconhecido", "inconnu"];
+const MICROPHONE_WORDS: &[&str] = &["mic", "microfone", "micro"];
 
-/// Generated prose can spell an unnamed speaker `Voice N` or `Speaker N`.
-/// Use word boundaries to recognise either in copied prose while leaving
-/// SQLite to handle punctuation in the rest of the query.
-fn label_fts_query(text: &str, prefix: bool) -> Option<LabelQuery> {
+/// The full-text query for `text`. A voice without a name matches its
+/// [`render::voice_token`] in any language, and the same words in copied
+/// prose. Word boundaries find it; SQLite handles the rest of the punctuation.
+fn label_fts_query(text: &str, prefix: bool) -> Option<String> {
     let words: Vec<_> = super::search::search_word_spans(text).collect();
+    let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
     let mut clauses = Vec::new();
-    let mut microphones = Vec::new();
     let mut tail = 0;
-    for (i, pair) in words.windows(2).enumerate() {
-        let [(start, name), (number_start, number)] = [pair[0], pair[1]];
-        let voice = name.eq_ignore_ascii_case("voice");
-        if start < tail
-            || !(voice || name.eq_ignore_ascii_case("speaker"))
-            || !number.bytes().all(|byte| byte.is_ascii_digit())
-        {
+    for (i, &(start, name)) in words.iter().enumerate() {
+        let number = words
+            .get(i + 1)
+            .filter(|(_, n)| is(name, VOICE_WORDS) && n.bytes().all(|b| b.is_ascii_digit()));
+        if start < tail || (number.is_none() && !is(name, UNKNOWN_WORDS)) {
             continue;
         }
+        let (at, last) = *number.unwrap_or(&(start, name));
+        let end = at + last.len();
+        let microphone = words
+            .get(i + 1 + usize::from(number.is_some()))
+            .filter(|(at, word)| {
+                is(word, MICROPHONE_WORDS)
+                    && text[end..*at].trim() == "("
+                    && text[at + word.len()..].starts_with(')')
+            });
+        let (clause, end) = match (number, microphone) {
+            (Some((_, n)), Some((at, mic))) => {
+                let token = render::voice_token(n, true);
+                let clause = format!(r#"("{name} {n} {mic}" OR "{token}")"#);
+                (clause, at + mic.len() + 1)
+            }
+            (Some((_, n)), None) => {
+                let token = render::voice_token(n, false);
+                let clause =
+                    format!(r#"("{name} {n}" OR "Voice {n}" OR "Speaker {n}" OR "{token}")"#);
+                (clause, end)
+            }
+            (None, Some((at, mic))) => {
+                let any = format!("{}m", render::VOICE_MARK);
+                let clause = format!(r#"("{name} {mic}" OR "Unknown mic" OR "{any}"*)"#);
+                (clause, at + mic.len() + 1)
+            }
+            (None, None) => continue,
+        };
         clauses.extend(fts_terms(&text[tail..start], false));
-        let end = number_start + number.len();
-        if voice
-            && let Some(&(mic_start, mic)) = words.get(i + 2)
-            && mic.eq_ignore_ascii_case("mic")
-            && text[end..mic_start].trim() == "("
-            && text[mic_start + mic.len()..].starts_with(')')
-        {
-            let literal = format!(r#""Voice {number} mic""#);
-            let speaker = number.parse().ok().and_then(|n| SpeakerId::new(n).ok());
-            clauses.push(format!(r#"({literal} OR "Unknown mic")"#));
-            microphones.push((literal, speaker));
-            tail = mic_start + mic.len() + 1;
-        } else {
-            clauses.push(format!(r#"("Voice {number}" OR "Speaker {number}")"#));
-            tail = end;
-        }
+        clauses.push(clause);
+        tail = end;
     }
     clauses.extend(fts_terms(&text[tail..], prefix && open_word(text)));
-    (!clauses.is_empty()).then(|| LabelQuery {
-        fts: clauses.join(" AND "),
-        microphones,
-    })
+    (!clauses.is_empty()).then(|| clauses.join(" AND "))
 }
 
 /// A snippet of Markdown marked with U+0002 and U+0003, as one line of plain
@@ -723,16 +783,14 @@ impl Sql {
         }
     }
 
-    /// Restricts item alias `x` (table `table`, kind `kind`) to FTS matches of
-    /// `text`; `false` when the text has no searchable term (nothing matches).
+    /// Restricts item alias `x` (kind `kind`) to FTS matches of `text`; `false`
+    /// when the text has no searchable term (nothing matches).
     fn text_filter(
         &mut self,
         text: Option<&str>,
         prefix: bool,
-        table: &str,
         kind: &str,
         id_column: &str,
-        labels: bool,
     ) -> bool {
         let Some(text) = text else {
             return true;
@@ -740,59 +798,14 @@ impl Sql {
         let Some(q) = label_fts_query(text, prefix) else {
             return false;
         };
-        let n = self.bind(q.fts);
+        let n = self.bind(q);
         let k = self.bind(kind.to_owned());
-        if q.microphones.is_empty() {
-            self.push(&format!(
-                " AND (x.meeting_id, x.{id_column}) IN (
-                      SELECT f.meeting_id, f.item_id
-                      FROM enrichment_fts f
-                      WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k})"
-            ));
-        } else {
-            self.push(&format!(
-                " AND (x.meeting_id, x.{id_column}) IN (
-                      SELECT f.meeting_id, f.item_id
-                      FROM enrichment_fts f
-                      JOIN {table} src
-                        ON src.meeting_id = f.meeting_id AND src.{id_column} = f.item_id
-                      WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k}"
-            ));
-            self.microphone_filters(q.microphones, "src.text", labels);
-            self.push(")");
-        }
+        self.push(&format!(
+            " AND (x.meeting_id, x.{id_column}) IN (
+                  SELECT f.meeting_id, f.item_id FROM enrichment_fts f
+                  WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k})"
+        ));
         true
-    }
-
-    /// Older FTS rows collapse microphone numbers to `Unknown (mic)`. Check
-    /// the original placeholder in that item and the speaker's microphone
-    /// label before accepting the alias. An exact literal match needs no alias.
-    fn microphone_filters(
-        &mut self,
-        microphones: Vec<(String, Option<SpeakerId>)>,
-        source_text: &str,
-        labels: bool,
-    ) {
-        for (literal, speaker) in microphones {
-            let literal = self.bind(literal);
-            self.push(&format!(
-                " AND (f.rowid IN (SELECT rowid FROM enrichment_fts WHERE enrichment_fts MATCH ?{literal})"
-            ));
-            if let Some(speaker) = speaker.filter(|_| labels) {
-                let id = self.bind(speaker.to_string());
-                let reference = self.bind(format!("{{{{{speaker}}}}}"));
-                self.push(&format!(
-                    " OR (instr({source_text}, ?{reference}) > 0 AND EXISTS (
-                          SELECT 1 FROM speakers s
-                          LEFT JOIN people p ON p.id = s.person_id
-                            AND s.assignment IN ('confirmed', 'auto')
-                          WHERE s.meeting_id = f.meeting_id AND s.speaker_id = ?{id}
-                            AND s.label = 'Unknown (mic)'
-                            AND coalesce(trim(p.name) = '' AND NOT p.is_self, 1)))"
-                ));
-            }
-            self.push(")");
-        }
     }
 
     fn limit(&mut self, limit: Option<usize>) {
@@ -867,14 +880,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
                             WHERE o.alias_fold = x.owner_name_fold AND o.person_id <> ?{n})))))"
         ));
     }
-    if !sql.text_filter(
-        q.text.as_deref(),
-        q.prefix,
-        "actions",
-        "action",
-        "action_id",
-        version >= 7,
-    ) {
+    if !sql.text_filter(q.text.as_deref(), q.prefix, "action", "action_id") {
         return Ok(None);
     }
     if version >= super::schema::MANUAL_ACTIONS_VERSION && q.source != Some(ActionSource::Summary) {
@@ -965,11 +971,10 @@ impl Index {
         Ok(out.into_iter().map(|(k, (_, m))| (k, m)).collect())
     }
 
-    /// Summaries or template results (`kinds`) matching `text` (keyword
-    /// search over their Markdown with current names), best match first; at
-    /// most `limit`. `prefix`: the last word may still be being typed.
-    /// Empty below index layout 6 (a read-only open that could not migrate)
-    /// and for text without a searchable term.
+    /// The texts of `kinds` matching `text` (keyword search, generated prose
+    /// with current names), best match first; at most `limit`. `prefix`: the
+    /// last word may still be being typed. Empty for text without a
+    /// searchable term.
     pub fn search_generated(
         &self,
         kinds: &[GeneratedKind],
@@ -981,15 +986,16 @@ impl Index {
         Ok(rows.into_iter().map(|(hit, _)| hit).collect())
     }
 
-    /// Global Search's page of [`Index::search_generated`] over both kinds,
-    /// the last word still being typed.
+    /// Global Search's page of [`Index::search_generated`] over every kind,
+    /// the last word still being typed. It shows the user their Saved Notes.
     pub fn search_generated_page(
         &self,
         text: &str,
         page_size: usize,
         after: Option<&CatalogCursor>,
     ) -> Result<CatalogPage<GeneratedHit>> {
-        let kinds = [GeneratedKind::Summary, GeneratedKind::Template];
+        use GeneratedKind::*;
+        let kinds = [Summary, Template, Note, Bookmark, SavedNote];
         self.catalog_page(text, page_size, after, |_, after, take| {
             self.generated_rows(&kinds, text, true, after, Some(take as usize))
         })
@@ -1011,21 +1017,20 @@ impl Index {
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
                      SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
-                            f.meeting_id AS mid, f.item_id AS item,
-                            t.template_name AS name, coalesce(t.stale, e.stale) AS stale
+                            f.meeting_id AS mid, f.kind || ':' || f.item_id AS item,
+                            t.template_name AS name,
+                            CASE WHEN f.kind IN ('summary', 'template')
+                              THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
                      FROM enrichment_fts f
                      LEFT JOIN template_results t ON f.kind = 'template'
                        AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
                      LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
                      WHERE enrichment_fts MATCH ?1
                        AND f.kind IN (SELECT value FROM json_each(?2))
-                       AND coalesce(t.stale, e.stale) IS NOT NULL"
+                   ), page AS MATERIALIZED (SELECT * FROM hits WHERE stale IS NOT NULL"
                 .into(),
-            params: vec![Value::Text(q.fts), Value::Text(kinds)],
+            params: vec![Value::Text(q), Value::Text(kinds)],
         };
-        let source = "coalesce(t.markdown, e.summary)";
-        sql.microphone_filters(q.microphones, source, self.version >= 7);
-        sql.push("), page AS MATERIALIZED (SELECT * FROM hits");
         match after {
             None => {}
             Some(CatalogKey::Generated(score, meeting, item)) => {
@@ -1037,7 +1042,7 @@ impl Index {
                     ],
                     |v| sql.bind(v),
                 );
-                sql.push(&format!(" WHERE {condition}"));
+                sql.push(&format!(" AND {condition}"));
             }
             Some(_) => return Err(invalid_key()),
         }
@@ -1055,24 +1060,54 @@ impl Index {
         let mut rows = stmt
             .query(params_from_iter(sql.params.iter()))
             .map_err(db)?;
+        let mut line_at = self
+            .conn
+            .prepare_cached(
+                "SELECT segment_id FROM utterances WHERE meeting_id = ?1
+                 ORDER BY start_s > ?2, abs(start_s - ?2), segment_id LIMIT 1",
+            )
+            .map_err(db)?;
+        let words = self.voice_words.clone().unwrap_or_default();
         let mut hits = Vec::new();
         while let Some(r) = rows.next().map_err(db)? {
             let (meeting, item): (String, String) = (r.get(1).map_err(db)?, r.get(2).map_err(db)?);
-            let template_name: Option<String> = r.get(3).map_err(db)?;
+            let (kind, id) = item.split_once(':').unwrap_or_default();
+            let (kind, at_s): (_, Option<f64>) = match kind {
+                "summary" => (GeneratedKind::Summary, None),
+                "template" => (GeneratedKind::Template, None),
+                "saved_note" => (GeneratedKind::SavedNote, None),
+                _ => {
+                    let at_s = id.split_once(' ').and_then(|(_, at_s)| at_s.parse().ok());
+                    let note = kind == "note";
+                    let kind = if note {
+                        GeneratedKind::Note
+                    } else {
+                        GeneratedKind::Bookmark
+                    };
+                    (kind, at_s)
+                }
+            };
+            let segment_id = match at_s {
+                Some(at_s) => line_at
+                    .query_row(params![meeting, at_s], |r| r.get(0))
+                    .optional()
+                    .map_err(db)?,
+                None => None,
+            };
             let started_at: String = r.get(6).map_err(db)?;
             let snippet: String = r.get(7).map_err(db)?;
             let hit = GeneratedHit {
                 meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
                 meeting_title: r.get(5).map_err(db)?,
                 started_at: timestamp(&started_at)?,
-                kind: match template_name {
-                    Some(_) => GeneratedKind::Template,
-                    None => GeneratedKind::Summary,
-                },
-                template_id: template_name.is_some().then(|| item.clone()),
-                template_name,
+                kind,
+                key: item.clone(),
+                at_s,
+                segment_id,
+                template_id: (kind == GeneratedKind::Template).then(|| id.to_owned()),
+                template_name: r.get(3).map_err(db)?,
                 stale: r.get(4).map_err(db)?,
-                snippet: marked_snippet(&snippet),
+                snippet: words.expand(&marked_snippet(&snippet)),
             };
             let score = r.get(0).map_err(db)?;
             hits.push((hit, CatalogKey::Generated(score, meeting, item)));
@@ -1190,7 +1225,7 @@ impl Index {
                 let text = q
                     .text
                     .as_deref()
-                    .map(|t| label_fts_query(t, q.prefix).map_or_else(String::new, |q| q.fts));
+                    .map(|t| label_fts_query(t, q.prefix).unwrap_or_default());
                 fp.text("text", text.as_deref());
                 Ok(())
             },
@@ -1290,9 +1325,9 @@ impl Index {
         ids: BTreeSet<&str>,
         texts: impl Iterator<Item = Option<&'t str>>,
     ) -> Result<HashMap<String, Names>> {
-        let labels = self.version >= 7;
-        let style = self.enrichment_name_style;
-        Names::load(&self.conn, &ids, texts.flatten(), labels, style)
+        let words = self.voice_words.as_ref();
+        let style = words.map_or(render::NameStyle::Json, |_| render::NameStyle::Token);
+        Names::load(&self.conn, &ids, texts.flatten(), style, words)
     }
 
     /// The item of an [`action_sql`] row, names resolved through `names`
@@ -1368,14 +1403,7 @@ impl Index {
             ));
         }
         sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
-        if !sql.text_filter(
-            q.text.as_deref(),
-            q.prefix,
-            "decisions",
-            "decision",
-            "decision_id",
-            self.version >= 7,
-        ) {
+        if !sql.text_filter(q.text.as_deref(), q.prefix, "decision", "decision_id") {
             return Ok(Vec::new());
         }
         sql.push(" ORDER BY m.started_unix DESC, m.id, x.ord");

@@ -2188,6 +2188,7 @@ fn set_version(lib: &Library, version: u32) {
         .unwrap();
 }
 
+/// As 0.5.0 to 0.6.0 wrote it: no notes, and unnamed voices in English.
 fn downgrade_to_v13(lib: &Library) {
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
@@ -2199,6 +2200,9 @@ fn downgrade_to_v13(lib: &Library) {
              meeting_id TEXT NOT NULL, keyword TEXT NOT NULL, keyword_fold TEXT NOT NULL,
              UNIQUE(meeting_id, keyword_fold));
          CREATE INDEX IF NOT EXISTS keywords_keyword ON keywords(keyword_fold);
+         DELETE FROM enrichment_fts WHERE kind IN ('note', 'bookmark', 'saved_note');
+         DELETE FROM meeting_fts_rowids WHERE kind = 'note';
+         UPDATE enrichment_fts SET text = replace(text, char(57344) || '2' || char(57344), 'Voice 2');
          UPDATE meta SET value = '13' WHERE key = 'schema_version';",
     )
     .unwrap();
@@ -2429,7 +2433,7 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
         conn,
         lib_root: lib.root().to_owned(),
         review_config: crate::config::Config::default(),
-        enrichment_name_style: crate::render::NameStyle::Raw,
+        voice_words: Some(VoiceWords::default()),
         read_only: true,
         vectors: Cell::new(Some(false)),
         version,
@@ -3038,7 +3042,7 @@ fn upsert_people_skips_fts_on_metadata_edit_and_refreshes_name_and_self_changes(
 }
 
 #[test]
-fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
+fn numbered_mic_labels_find_their_voice_and_no_other() {
     let (_tmp, lib) = setup();
     let mut m_unnamed = lib.load_meeting(&mid(M1)).unwrap();
     // Leave S1 unnamed on mic so enrichment renders `Voice 1 (mic)`.

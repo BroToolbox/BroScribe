@@ -100,7 +100,7 @@ broscribe search --in summary --query-stdin --json <<'EOF'
 EOF
 ```
 
-`stale: true` means the result predates changes to the transcript, its names or the meeting date. `search --in summary` finds words of the meeting summaries, also when nobody said them. It and `--in template` are keyword only and take no filters besides `--limit`.
+`stale: true` means the result predates changes to the transcript, its names or the meeting date. `search --in summary` finds words of the meeting summaries, also when nobody said them. `--in note` finds recording notes and bookmarks, with the place (`at_s`) and the line there (`segment_id`). All of these are keyword only and take no filters besides `--limit`. `--in saved-note` finds the user's private Saved Notes: use it only when the user asks for them.
 
 One meeting as a single document (transcript, summary, decisions, action items as a table, template results), names filled in:
 

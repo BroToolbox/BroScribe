@@ -82,6 +82,7 @@ pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::manual_actions::{self, ManualAction};
+use crate::render::VoiceWords;
 use crate::schema::{
     ActionStatus, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Source,
     StatusSource,
@@ -126,7 +127,8 @@ pub struct Index {
     conn: Connection,
     lib_root: PathBuf,
     review_config: crate::config::Config,
-    enrichment_name_style: crate::render::NameStyle,
+    /// Words for voices without a name; `None`: the stable machine labels.
+    voice_words: Option<VoiceWords>,
     /// Opened by [`Index::open_readonly`]: writes are refused.
     read_only: bool,
     /// The vector cache is attached as schema `vec` (read-only); `None`
@@ -505,7 +507,7 @@ impl Index {
             conn,
             lib_root: lib_root.to_owned(),
             review_config: crate::config::Config::default(),
-            enrichment_name_style: crate::render::NameStyle::Raw,
+            voice_words: Some(VoiceWords::default()),
             read_only: false,
             vectors: Cell::new(Some(false)),
             version: INDEX_SCHEMA_VERSION,
@@ -517,7 +519,8 @@ impl Index {
     /// readable, is attached read-only for semantic search; without it
     /// keyword search works the same. An older migratable layout is upgraded
     /// in place first; when the database cannot be written it is read as it
-    /// is, without what a newer layout added.
+    /// is, without what a newer layout added (e.g. notes and bookmarks in
+    /// [`Index::search_generated`] below 20).
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
         Self::open_read(lib_root, true)
     }
@@ -558,7 +561,7 @@ impl Index {
             conn,
             lib_root: lib_root.to_owned(),
             review_config: crate::config::Config::default(),
-            enrichment_name_style: crate::render::NameStyle::Raw,
+            voice_words: Some(VoiceWords::default()),
             read_only: true,
             vectors: Cell::new(None),
             version,
@@ -796,8 +799,14 @@ impl Index {
     /// Use stable speaker labels when reading structured action and decision output.
     pub fn with_json_enrichment_labels(mut self, json: bool) -> Self {
         if json {
-            self.enrichment_name_style = crate::render::NameStyle::Json;
+            self.voice_words = None;
         }
+        self
+    }
+
+    /// Write voices without a name in the reader's language.
+    pub fn with_voice_words(mut self, words: VoiceWords) -> Self {
+        self.voice_words = Some(words);
         self
     }
 
@@ -1974,7 +1983,7 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
-                    meetings: if v < schema::REINDEX_VERSION {
+                    meetings: if v < schema::NOTES_VERSION {
                         conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
                             row.get(0)
                         })

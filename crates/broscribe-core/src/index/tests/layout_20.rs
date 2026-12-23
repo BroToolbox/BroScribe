@@ -1,6 +1,187 @@
-//! Layout 20: overlapping speech, and windows without their own index.
+//! Layout 20: the user's notes and bookmarks, voices without a name in any
+//! language, overlapping speech, windows without their own index, and the
+//! upgrade that indexes every meeting again in small steps.
 
 use super::*;
+use crate::render::VoiceWords;
+use crate::schema::{Bookmark, Note};
+use GeneratedKind::{Bookmark as Mark, Note as Timed, SavedNote, Summary};
+
+const ALL: &[GeneratedKind] = &[Summary, GeneratedKind::Template, Timed, Mark, SavedNote];
+
+fn found(idx: &Index, words: &str) -> Vec<(GeneratedKind, Option<f64>)> {
+    let hits = idx.search_generated(ALL, words, false, None).unwrap();
+    hits.iter().map(|hit| (hit.kind, hit.at_s)).collect()
+}
+
+/// Meeting 1 without a summary: two notes and two bookmarks at one time.
+fn with_notes() -> Meeting {
+    let mut m = meetings().remove(0);
+    let note = |at_s, text: &str| Note {
+        at_s,
+        text: text.into(),
+    };
+    m.notes = vec![
+        note(3.5, "Call the zebra supplier"),
+        note(3.5, "Zebra again"),
+    ];
+    let mark = |at_s, label: Option<&str>| Bookmark {
+        at_s,
+        label: label.map(Into::into),
+    };
+    m.bookmarks = vec![mark(3.5, Some("Zebra price")), mark(5.0, None)];
+    m.notes_body = Some("# Private\nThe zebra *budget* is a secret".into());
+    m
+}
+
+fn save(lib: &Library, m: &Meeting) {
+    let mut idx = Index::open(lib.root()).unwrap();
+    lib.write(|tx| {
+        tx.save_meeting(m)?;
+        idx.upsert_meeting(tx, m)
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_users_own_words_are_found_where_they_are_and_follow_every_edit() {
+    let (_tmp, lib) = setup();
+    let mut m = with_notes();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    let mut zebras = found(&idx, "zebra");
+    zebras.sort_by_key(|(kind, _)| *kind as u8);
+    let at = Some(3.5);
+    assert_eq!(
+        zebras,
+        [(Timed, at), (Timed, at), (Mark, at), (SavedNote, None)]
+    );
+    // The line said there: 1 starts at 4.0, 0 at 1.0.
+    let hits = idx.search_generated(&[Mark], "zebra", false, None).unwrap();
+    assert_eq!(hits[0].segment_id, Some(0));
+    // Pages of one hold each of them once.
+    let (mut pages, mut after) = (0, None);
+    loop {
+        let page = idx
+            .search_generated_page("zebr", 1, after.as_ref())
+            .unwrap();
+        pages += page.items.len();
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 4);
+    // Saved Notes only where they are asked for by name, and in no text that
+    // an embedding provider can get.
+    let shared = [Summary, GeneratedKind::Template, Timed, Mark];
+    assert!(
+        idx.search_generated(&shared, "secret", false, None)
+            .unwrap()
+            .is_empty()
+    );
+    let saved = idx
+        .search_generated(&[SavedNote], "secret", false, None)
+        .unwrap();
+    assert_eq!(saved[0].snippet, "Private The zebra budget is a **secret**");
+    assert!(
+        idx.pending_windows("none", None)
+            .unwrap()
+            .iter()
+            .all(|w| !w.text.contains("ebra"))
+    );
+    assert!(idx.search_meetings(&text("zebra")).unwrap().is_empty());
+    drop(idx);
+
+    // A new name writes the generated prose again and leaves these rows.
+    let mut writer = Index::open(lib.root()).unwrap();
+    let mut ana = people().remove(0);
+    ana.name = "Ana Renamed".into();
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        writer.upsert_person(tx, &ana)
+    })
+    .unwrap();
+    assert_eq!(found(&writer, "zebra").len(), 4);
+
+    // An edited bookmark, a cleared note and removed Saved Notes.
+    m.bookmarks[0].label = Some("Giraffe price".into());
+    m.notes.remove(0);
+    m.notes_body = None;
+    save(&lib, &m);
+    assert_eq!(found(&writer, "giraffe"), [(Mark, at)]);
+    assert_eq!(found(&writer, "zebra"), [(Timed, at)]);
+    lib.write(|tx| writer.remove_meeting(tx, &m.id)).unwrap();
+    assert!(found(&writer, "zebra").is_empty() && found(&writer, "giraffe").is_empty());
+}
+
+#[test]
+fn a_voice_without_a_name_is_found_and_written_in_the_readers_language() {
+    let (_tmp, lib) = setup();
+    let mut m = with_enrichment(
+        meetings().remove(0),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-10T12:00:00Z",
+    );
+    let mut mic = speaker(4, None, Assignment::None, 20.0, None);
+    mic.track = "mic".into();
+    m.speakers.push(mic);
+    m.enrichment.as_mut().unwrap().summary = "{{S2}} asked {{S4}} and {{S1}} \u{E000}".into();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let portuguese = VoiceWords {
+        voice: "Voz {number}".into(),
+        microphone: "Desconhecido (microfone)".into(),
+    };
+    let idx = reader(&lib).with_voice_words(portuguese);
+    for words in [
+        "Voz 2",
+        "voix 2",
+        "Voice 2",
+        "Speaker 2",
+        "Voz 4 (microfone)",
+        "Voice 4 (mic)",
+        "Voix 4 (micro)",
+        "Desconhecido (microfone)",
+        "Unknown (mic)",
+        "asked Voz 2",
+    ] {
+        assert_eq!(found(&idx, words), [(Summary, None)], "{words}");
+    }
+    for words in [
+        "Voz 1",
+        "Voz 3",
+        "Voz 4",
+        "Voz 2 (microfone)",
+        "voz",
+        "Desconhecido",
+    ] {
+        assert!(found(&idx, words).is_empty(), "{words}");
+    }
+    let snippet = |idx: &Index| {
+        let hits = idx
+            .search_generated(&[Summary], "Voz 2", false, None)
+            .unwrap();
+        hits[0].snippet.clone()
+    };
+    assert_eq!(
+        snippet(&idx),
+        "**Voz 2** asked Desconhecido (microfone) and Ana Example \u{E000}"
+    );
+    assert_eq!(
+        snippet(&reader(&lib)),
+        "**Voice 2** asked Unknown (mic) and Ana Example \u{E000}"
+    );
+    // Forgotten, Ana is a voice without a name again.
+    let mut writer = Index::open(lib.root()).unwrap();
+    lib.write(|tx| writer.remove_person(tx, &pid(ANA))).unwrap();
+    assert_eq!(found(&idx, "Voz 1"), [(Summary, None)]);
+    assert!(found(&idx, "Ana").is_empty());
+}
 
 #[test]
 fn uncorrected_overlapping_speech_is_no_persons_line() {
@@ -49,12 +230,7 @@ fn uncorrected_overlapping_speech_is_no_persons_line() {
         at: m.started_at,
         live_decision: None,
     });
-    let mut writer = Index::open(lib.root()).unwrap();
-    lib.write(|tx| {
-        tx.save_meeting(&m)?;
-        writer.upsert_meeting(tx, &m)
-    })
-    .unwrap();
+    save(&lib, &m);
     assert_eq!(
         keys(&idx.search(&person(CAIO)).unwrap()),
         [(M1.to_owned(), 0)]
@@ -121,4 +297,84 @@ fn windows_find_their_own_lines_without_an_index_on_them() {
         )
         .unwrap();
     assert_eq!(used, 0);
+}
+
+/// 0.6.0 to this layout: everything answers at once, and the meetings are
+/// indexed again in steps that let the library go in between.
+#[test]
+fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
+    let (_tmp, lib) = setup();
+    let first = with_enrichment(
+        with_notes(),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-10T12:00:00Z",
+    );
+    let mut second = meetings().remove(1);
+    second.bookmarks = vec![Bookmark {
+        at_s: 1.0,
+        label: Some("Zebra date".into()),
+    }];
+    let mut m = first.clone();
+    m.enrichment.as_mut().unwrap().summary = "{{S2}} spoke".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m)?;
+        tx.save_meeting(&second)
+    })
+    .unwrap();
+    rebuild(&lib);
+    let expected = snapshot(&reader(&lib));
+    downgrade_to_v13(&lib);
+
+    // Held by another writer: the old rows answer, nothing is refused.
+    lib.write(|_| {
+        assert!(
+            !Index::review_upgrade_pending(lib.root())?,
+            "Review stays open"
+        );
+        let idx = reader(&lib);
+        assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
+        assert_eq!(snapshot(&idx), expected);
+        assert_eq!(found(&idx, "Voice 2"), [(Summary, None)]);
+        assert!(found(&idx, "zebra").is_empty());
+        Ok(())
+    })
+    .unwrap();
+    let health = pending(&lib);
+    assert!(health.is_current() && health.needs_meeting_backfill());
+    assert_eq!(Index::repair_scope(&lib).unwrap().health.meetings.len(), 2);
+
+    // The first meeting cannot be read; the step after it goes on.
+    let path = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+    let step = || lib.write(|tx| Index::backfill_meetings(tx, 1)).unwrap();
+    assert_eq!(step(), 0);
+    assert_eq!(pending(&lib).meetings, BTreeSet::from([m.id.clone()]));
+    assert_eq!(
+        found(&reader(&lib), "Voice 2").len(),
+        1,
+        "it keeps its rows"
+    );
+    assert_eq!(Index::repair_scope(&lib).unwrap().health.meetings.len(), 2);
+    // Interrupted here, another process starts after the first.
+    assert_eq!(step(), 1);
+    assert_eq!(found(&reader(&lib), "zebra"), [(Mark, Some(1.0))]);
+    assert!(pending(&lib).needs_meeting_backfill());
+    assert_eq!(step(), 0);
+    assert!(!pending(&lib).needs_meeting_backfill());
+
+    fs::write(&path, bytes).unwrap();
+    lib.write(Index::repair_pending).unwrap();
+    assert!(!pending(&lib).needs_maintenance());
+    assert_eq!(found(&reader(&lib), "zebra").len(), 5);
+    assert_eq!(snapshot(&reader(&lib)), expected);
+
+    // The command line does it in one go.
+    downgrade_to_v13(&lib);
+    assert_eq!(lib.write(Index::repair_pending).unwrap().meetings, 2);
+    assert!(!pending(&lib).needs_maintenance());
+    assert_eq!(found(&reader(&lib), "zebra").len(), 5);
 }

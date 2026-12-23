@@ -49,8 +49,12 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
     }
     match a.scope {
         SearchInArg::Transcript => {}
-        SearchInArg::Summary => return search_generated(ctx, &a, GeneratedKind::Summary),
-        SearchInArg::Template => return search_generated(ctx, &a, GeneratedKind::Template),
+        SearchInArg::Summary => return search_generated(ctx, &a, &[GeneratedKind::Summary]),
+        SearchInArg::Template => return search_generated(ctx, &a, &[GeneratedKind::Template]),
+        SearchInArg::Note => {
+            return search_generated(ctx, &a, &[GeneratedKind::Note, GeneratedKind::Bookmark]);
+        }
+        SearchInArg::SavedNote => return search_generated(ctx, &a, &[GeneratedKind::SavedNote]),
     }
     let now = ctx.deps.clock.now();
     let page = page_request(a.page.page_size, a.page.cursor.as_deref(), now)?;
@@ -198,15 +202,15 @@ fn write_next_page(out: &mut dyn std::io::Write, next: Option<&str>) -> std::io:
     }
 }
 
-/// `search --in summary|template`: those texts matching every word, keyword
-/// only (they are not embedded) and by words alone.
-fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kind: GeneratedKind) -> Result<()> {
+/// `search --in` anything but the transcript: those texts matching every word,
+/// keyword only (they are not embedded) and by words alone.
+fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kinds: &[GeneratedKind]) -> Result<()> {
     if matches!(
         a.mode,
         Some(SearchModeArg::Semantic | SearchModeArg::Hybrid)
     ) {
         return Err(Error::InvalidInput(
-            "search --in summary and --in template are keyword only (no vectors)".into(),
+            "search --in finds words only, outside the transcript (no vectors)".into(),
         ));
     }
     if a.person.is_some()
@@ -222,23 +226,30 @@ fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kind: GeneratedKind) -> R
         || a.page.page_size.is_some()
     {
         return Err(Error::InvalidInput(
-            "search --in summary and --in template take words, --prefix and --limit only (no paging)".into(),
+            "search --in takes words, --prefix and --limit only, outside the transcript (no paging)".into(),
         ));
     }
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let hits = generated_hits(&lib, kind, a.query.as_deref(), a.typing.prefix, a.limit)?;
+    let (hits, partial) =
+        generated_hits(&lib, kinds, a.query.as_deref(), a.typing.prefix, a.limit)?;
     ctx.emit_try_lazy(
         || {
-            Ok(json!({
+            let mut value = json!({
                 "query": a.query,
-                "in": kind,
+                "in": kinds[0],
                 "mode": SearchMode::Keyword,
                 "results": to_value(&hits)?,
-            }))
+            });
+            if partial {
+                value["backfill_pending"] = json!(true);
+            }
+            Ok(value)
         },
         |out| {
-            if hits.is_empty() {
+            if partial {
+                writeln!(out, "The index needs updating. Results may be incomplete.")?;
+            } else if hits.is_empty() {
                 writeln!(out, "No results.")?;
             }
             for h in &hits {
@@ -251,6 +262,9 @@ fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kind: GeneratedKind) -> R
                 )?;
                 if let (Some(name), Some(id)) = (&h.template_name, &h.template_id) {
                     write!(out, "  {} ({id})", NameStyle::Plain.apply(name))?;
+                }
+                if let Some(at_s) = h.at_s {
+                    write!(out, "  {}", format_hms(at_s))?;
                 }
                 let stale = if h.stale { " (out of date)" } else { "" };
                 writeln!(out, "{stale}: {}", h.snippet)?;

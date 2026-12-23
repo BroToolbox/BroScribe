@@ -14,8 +14,8 @@ pub const INDEX_SCHEMA_VERSION: u32 = 20;
 pub(super) const INDEX_V19_VERSION: u32 = 19;
 pub(super) const INDEX_V18_VERSION: u32 = 18;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
-/// The first layout whose upgrade indexes every meeting again.
-pub(super) const REINDEX_VERSION: u32 = 20;
+/// The first layout with the user's notes and bookmarks in the full text.
+pub(super) const NOTES_VERSION: u32 = 20;
 /// Mark of an upgrade whose meetings wait to be indexed again from their
 /// files; its value is the last meeting done, in ID order.
 pub(super) const MEETINGS_BACKFILL: &str = "meetings_backfill";
@@ -56,8 +56,10 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 ///   replaces `actions_status` with `actions_status_due(status, due)`, and
 ///   adds `manual_actions_status_due(status, due)`; populated in place with
 ///   no rebuild needed.
-/// - 19 → 20 gives a line of uncorrected overlapping speech to nobody, and
-///   drops `keywords` and two unread indexes. The rows need the meeting files, so it marks
+/// - 19 → 20 adds the user's notes and bookmarks to `enrichment_fts`, stores
+///   unnamed voices there as [`crate::render::voice_token`], gives a line of
+///   uncorrected overlapping speech to nobody, and drops `keywords` and two
+///   unread indexes. The rows need the meeting files, so it marks
 ///   [`MEETINGS_BACKFILL`]; the old rows answer until then.
 pub(super) const OLDEST_MIGRATABLE: u32 = 9;
 
@@ -598,7 +600,7 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              SELECT 'enrichment', meeting_id, rowid FROM enrichment_fts;",
         )?;
     }
-    if from < REINDEX_VERSION {
+    if from < NOTES_VERSION {
         conn.execute_batch(
             "DROP INDEX IF EXISTS utterances_window;
              DROP INDEX IF EXISTS topics_topic;

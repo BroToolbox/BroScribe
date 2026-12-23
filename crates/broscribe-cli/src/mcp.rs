@@ -967,6 +967,26 @@ struct SearchGeneratedParams {
     limit: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SearchSummariesParams {
+    /// Words to match (all required, case/accent-insensitive).
+    query: String,
+    /// Max results, 1–500 (default 20).
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Default summary. saved_note is private: only if the user asks.
+    #[serde(default, rename = "in")]
+    scope: Option<SummaryScope>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SummaryScope {
+    Summary,
+    Note,
+    SavedNote,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ExportFormatParam {
@@ -1658,20 +1678,27 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<SearchGeneratedParams>,
     ) -> CallToolResult {
-        self.search_generated(&ctx, GeneratedKind::Template, p)
+        self.search_generated(&ctx, &[GeneratedKind::Template], p)
             .await
     }
 
     #[tool(
-        description = "Keyword search of meeting summaries (stale: out of date); get_meeting has the full text.",
+        description = "Keyword search of meeting summaries (stale: out of date), or of recording notes and bookmarks; get_meeting has the full text.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_summaries(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SearchGeneratedParams>,
+        Parameters(p): Parameters<SearchSummariesParams>,
     ) -> CallToolResult {
-        self.search_generated(&ctx, GeneratedKind::Summary, p).await
+        let kinds: &[_] = match p.scope {
+            None | Some(SummaryScope::Summary) => &[GeneratedKind::Summary],
+            Some(SummaryScope::Note) => &[GeneratedKind::Note, GeneratedKind::Bookmark],
+            Some(SummaryScope::SavedNote) => &[GeneratedKind::SavedNote],
+        };
+        let SearchSummariesParams { query, limit, .. } = p;
+        self.search_generated(&ctx, kinds, SearchGeneratedParams { query, limit })
+            .await
     }
 
     #[tool(
@@ -2441,14 +2468,19 @@ impl Server {
     async fn search_generated(
         &self,
         ctx: &RequestContext<RoleServer>,
-        kind: GeneratedKind,
+        kinds: &'static [GeneratedKind],
         p: SearchGeneratedParams,
     ) -> CallToolResult {
         reply(
             self.gated(ctx, move |lib, _| {
                 let limit = limit(p.limit)?;
-                let hits = query::generated_hits(&lib, kind, Some(&p.query), false, limit)?;
-                Ok(json!({ "results": hits }))
+                let (hits, partial) =
+                    query::generated_hits(&lib, kinds, Some(&p.query), false, limit)?;
+                let mut value = json!({ "results": hits });
+                if partial {
+                    value["backfill_pending"] = json!(true);
+                }
+                Ok(value)
             })
             .await,
         )
@@ -5378,7 +5410,8 @@ mod tests {
             // 93,412 B tools/list (94,040 B handshake) after adding get_preferred_languages, set_preferred_languages and complete_setup_step(languages);
             // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model;
             // 92,686 B tools/list (93,473 B handshake) after get_transcript's format and shorter descriptions.
-            // 94,298 B tools/list (95,085 B handshake) after search_summaries and set_meeting_date.
+            // 94,298 B tools/list (95,085 B handshake) after search_summaries and set_meeting_date;
+            // 94,488 B tools/list (95,275 B handshake) after search_summaries' `in`.
             assert!(
                 tools_bytes <= 95_000,
                 "tools/list grew to {tools_bytes} B (budget <= 95,000 B; baseline 120,665 B)"

@@ -14,7 +14,7 @@ use broscribe_cli::{AgentEnv, Deps, WallClock, run_isolated, run_with_input};
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
-    Action, ActionStatus, Centroid, Decision, Enrichment, Meeting, ProcessingStatus, Segment,
+    Action, ActionStatus, Centroid, Decision, Enrichment, Meeting, Note, ProcessingStatus, Segment,
     Source, Speaker, StatusSource, TemplateResult, Track, TrackRole, enrichment_item_id,
 };
 use broscribe_core::{Library, MeetingId, SpeakerId};
@@ -2029,6 +2029,60 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
         "{line}  Budget check (bant): **Budget** Voice 1 **holds** the **budget** for memo 0."
     );
     assert!(text.lines().any(|l| l == template), "{text}");
+}
+
+/// The user's own words: the same rows on both sides, with their place. Saved
+/// Notes only where they are asked for by name.
+#[test]
+fn notes_are_found_the_same_on_cli_and_mcp() {
+    let f = Fixture::new_small();
+    Library::open_existing(f.lib())
+        .unwrap()
+        .write(|tx| {
+            let mut m = tx.load_meeting(&f.ids[0])?;
+            m.notes.push(Note {
+                at_s: 1.5,
+                text: "Zebra supplier".into(),
+            });
+            m.notes_body = Some("A private zebra".into());
+            tx.save_meeting(&m)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+    let own = f.mcp(vec![
+        ("search_summaries", json!({ "query": "zebra" })),
+        (
+            "search_summaries",
+            json!({ "query": "zebra", "in": "note" }),
+        ),
+        (
+            "search_summaries",
+            json!({ "query": "zebra", "in": "saved_note" }),
+        ),
+        ("search_templates", json!({ "query": "zebra" })),
+        (
+            "search_utterances",
+            json!({ "query": "zebra", "mode": "keyword" }),
+        ),
+        ("search_meetings", json!({ "query": "zebra" })),
+    ]);
+    for other in [&own[0], &own[3], &own[4]] {
+        assert!(rows(other, "results").is_empty(), "{other}");
+    }
+    assert!(!own[5].to_string().contains("zebra"), "{}", own[5]);
+    for (scope, reply, words, at_s) in [
+        ("note", &own[1], "**Zebra** supplier", json!(1.5)),
+        ("saved-note", &own[2], "A private **zebra**", Value::Null),
+    ] {
+        let found = f.cli_ok(&["search", "zebra", "--in", scope]);
+        assert_eq!(found["results"], reply["results"], "{scope}");
+        let hits = rows(&found, "results");
+        assert_eq!(hits.len(), 1, "{found}");
+        assert_eq!(
+            (&hits[0]["snippet"], &hits[0]["at_s"]),
+            (&json!(words), &at_s)
+        );
+    }
 }
 
 #[test]

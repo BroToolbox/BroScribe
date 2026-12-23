@@ -143,8 +143,6 @@ fn renaming_a_person_named_only_by_a_template_result_refreshes_it() {
 fn a_summary_is_found_by_its_own_words_with_current_names_and_its_stale_mark() {
     let (_tmp, lib) = setup();
     let mut m = with_template(&lib);
-    // Three words nobody said; the notes are private.
-    m.notes_body = Some("A zebra in the private notes".into());
     m = with_enrichment(m, "fake", None, None, false, "2026-11-10T12:00:00Z");
     let enrichment = m.enrichment.as_mut().unwrap();
     enrichment.summary = "## Risks\n**Renewal** risk: {{S1}} agreed to delay the launch".into();
@@ -179,14 +177,6 @@ fn a_summary_is_found_by_its_own_words_with_current_names_and_its_stale_mark() {
         .iter()
         .filter(|hit| hit.kind == GeneratedKind::Template);
     assert_eq!((page.items.len(), templates.count()), (2, 1));
-    for words in ["zebra", "private notes"] {
-        assert!(
-            idx.search_generated_page(words, 9, None)
-                .unwrap()
-                .items
-                .is_empty()
-        );
-    }
     drop(idx);
 
     let mut ana = people().remove(0);

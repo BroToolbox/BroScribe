@@ -507,6 +507,9 @@ pub(crate) fn search_speaker_in(
     display: Option<&str>,
 ) -> String {
     use broscribe_core::render::{NameStyle, display_speaker_label, voice_label};
+    if raw == broscribe_core::transcript::OVERLAP_LABEL {
+        return i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned();
+    }
     let plain = NameStyle::Plain.apply(raw);
     if let (Some(id), Some(display)) = (id, display)
         && display != plain

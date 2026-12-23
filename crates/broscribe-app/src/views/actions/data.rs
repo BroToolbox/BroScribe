@@ -263,7 +263,7 @@ pub(super) fn read_in(
 ) -> Result<Results> {
     let today = Local::now().date_naive();
     let index = match Index::open_for_actions(lib) {
-        Ok(index) => index,
+        Ok(index) => index.with_voice_words(crate::ui::format::voice_words_in(locale)),
         Err(Error::NotFound(_)) => {
             let health = Index::health(lib.root())?;
             if health.database == IndexDatabase::NotNeeded && health.is_current() {

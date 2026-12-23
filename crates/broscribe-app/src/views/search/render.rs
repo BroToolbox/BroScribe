@@ -1,6 +1,6 @@
 //! The global result cards and the variable-height result list.
 
-use broscribe_core::index::{GeneratedHit, MeetingHit, MetadataMatch};
+use broscribe_core::index::{GeneratedHit, GeneratedKind, MeetingHit, MetadataMatch};
 use gpui::assets::IconName;
 use gpui::base::Selectable as _;
 use gpui::component::{
@@ -498,13 +498,8 @@ impl SearchView {
                                 .child(details),
                         )
                     }
-                    ResultKey::Generated(id, template) => {
-                        let hit = self
-                            .results
-                            .generated
-                            .iter()
-                            .find(|hit| hit.meeting_id == *id && hit.template_id == *template)
-                            .expect("projected summary or template result");
+                    ResultKey::Generated(id, item) => {
+                        let hit = self.results.generated(id, item);
                         self.generated(key, hit, selected, focused, cx)
                     }
                     ResultKey::Moment(id, segment) => self.moment(
@@ -687,21 +682,21 @@ impl SearchView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let locale = i18n::locale(cx);
-        let kind = match (&hit.template_id, &hit.template_name) {
-            (Some(id), Some(name)) => result_name_in(locale, id, name),
+        let kind = match (hit.kind, &hit.template_id, &hit.template_name) {
+            (_, Some(id), Some(name)) => result_name_in(locale, id, name),
+            (GeneratedKind::Note, ..) => i18n::t(Key::MeetingLineNote, cx),
+            (GeneratedKind::Bookmark, ..) => i18n::t(Key::MeetingLineBookmark, cx),
+            (GeneratedKind::SavedNote, ..) => i18n::t(Key::ExportSavedNotes, cx),
             _ => i18n::t(Key::MeetingAboutSummary, cx),
         };
         let meeting = title(&hit.meeting_title, cx);
         let stale = hit.stale.then(|| i18n::t(Key::TemplatesStale, cx));
         let mut spoken = vec![kind.to_owned(), meeting.to_owned()];
         spoken.push(spoken_local_date_in(locale, &hit.started_at));
+        spoken.extend(hit.at_s.map(|at_s| spoken_position_in(locale, at_s)));
         spoken.extend(stale.map(str::to_owned));
         spoken.push(plain_snippet(&hit.snippet));
-        let id = SharedString::from(format!(
-            "search-generated-{}-{}",
-            hit.meeting_id,
-            hit.template_id.as_deref().unwrap_or_default()
-        ));
+        let id = SharedString::from(format!("search-generated-{}-{}", hit.meeting_id, hit.key));
         self.action_row(id, key, spoken.join(", "), selected, focused, cx)
             .flex_col()
             .gap(kit::SPACE_1)
@@ -724,6 +719,12 @@ impl SearchView {
                             .text_color(kit::row_metadata_colour(selected, cx))
                             .child(local_date_in(locale, &hit.started_at)),
                     )
+                    .children(hit.at_s.map(|at_s| {
+                        div()
+                            .text_role(TextRole::Mono)
+                            .text_color(kit::row_metadata_colour(selected, cx))
+                            .child(format_clock(at_s))
+                    }))
                     .children(stale.map(|text| kit::badge(kit::BadgeTone::Attention, text, cx))),
             )
             .child(
