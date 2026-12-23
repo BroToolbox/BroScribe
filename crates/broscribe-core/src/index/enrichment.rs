@@ -14,7 +14,8 @@
 //! `speakers` and `people` rows, so renaming or naming refreshes them
 //! without reading files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use rusqlite::types::Value;
@@ -25,7 +26,9 @@ use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
 use super::search::{bad_row, parse_enum, timestamp};
-use super::{Index, action_status_str, db, enum_str, fold, fts_query, status_source_str};
+use super::{
+    Index, action_status_str, db, enum_str, fold, fts_query, projection_json, status_source_str,
+};
 use crate::render::{self, PeopleLookup};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
 use crate::{MeetingId, PersonId, Result, SpeakerId};
@@ -204,7 +207,7 @@ pub(super) fn write_rows(
                 id,
                 r.template_id,
                 r.template_name,
-                crate::ops::generated_is_stale_with(r, window_rev, attr),
+                crate::ops::generated_is_stale(r, || window_rev, || attr),
                 r.revision,
                 shown_speakers(m, &line_tokens(&r.line_people, &r.markdown)),
             ])
@@ -235,7 +238,7 @@ pub(super) fn write_rows(
             e.provider,
             e.model,
             e.created_at.to_rfc3339(),
-            crate::ops::generated_is_stale_with(e, window_rev, attr),
+            crate::ops::generated_is_stale(e, || window_rev, || attr),
             e.revision,
             summary,
             e.requested_model,
@@ -374,10 +377,10 @@ fn token_person(s: &str) -> Option<PersonId> {
 }
 
 /// Adds every person `text` names by token to `out`.
-fn token_people(text: &str, out: &mut Vec<String>) {
+fn token_people(text: &str, out: &mut BTreeSet<String>) {
     render::map_placeholders(text, |inner| {
-        if PersonId::parse(inner).is_ok() && !out.iter().any(|o| o == inner) {
-            out.push(inner.to_owned());
+        if PersonId::parse(inner).is_ok() {
+            out.insert(inner.to_owned());
         }
         None
     });
@@ -415,10 +418,9 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
     if summary.is_none() && templates.is_empty() {
         return Ok(());
     }
-    let names = Names::load(conn, id, true, true, render::NameStyle::Raw)?;
     let mut rows: Vec<(&str, String, String)> = Vec::new();
     if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
-        rows.push(("summary", String::new(), names.substitute(&s)));
+        rows.push(("summary", String::new(), s));
     }
     for (kind, sql) in [
         (
@@ -437,12 +439,12 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?;
         for (item, text) in items {
-            rows.push((kind, item, names.substitute(&text)));
+            rows.push((kind, item, text));
         }
     }
     for (template, markdown) in templates {
         if !markdown.trim().is_empty() {
-            rows.push(("template", template, names.substitute(&markdown)));
+            rows.push(("template", template, markdown));
         }
     }
     if !rows.is_empty() {
@@ -457,7 +459,10 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
                  VALUES ('enrichment', ?1, ?2)",
             )
             .map_err(db)?;
+        let texts = rows.iter().map(|(_, _, text)| text.as_str());
+        let names = Names::load(conn, &[id].into(), texts, true, render::NameStyle::Raw)?;
         for (kind, item, text) in rows {
+            let text = names[id].substitute(&text);
             stmt.execute(params![id, kind, item, text]).map_err(db)?;
             let rowid = conn.last_insert_rowid();
             map_stmt.execute(params![id, rowid]).map_err(db)?;
@@ -471,118 +476,106 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
 /// [`render::substitute_speakers`] and [`render::speaker_label`].
 struct Names {
     meeting: Meeting,
-    people: PeopleLookup,
+    /// Shared by the meetings loaded together.
+    people: Rc<PeopleLookup>,
     style: render::NameStyle,
 }
 
 impl Names {
-    /// `templates`: also the people template-result rows name (index layout
-    /// 6 and later only). `labels`: the speakers' tracks and the meeting's
-    /// setup, so unnamed speakers show as `meeting.md` shows them, e.g.
+    /// The names of each meeting in `ids`, read together. `texts`: the rows'
+    /// prose and stored names, whose person tokens (line references) are
+    /// resolved too. `labels`: the speakers' tracks and the meetings' setup,
+    /// so unnamed speakers show as `meeting.md` shows them, e.g.
     /// `Unknown (mic)` (layout 7 and later only).
-    fn load(
+    fn load<'t>(
         conn: &Connection,
-        id: &str,
-        templates: bool,
+        ids: &BTreeSet<&str>,
+        texts: impl IntoIterator<Item = &'t str>,
         labels: bool,
         style: render::NameStyle,
-    ) -> Result<Self> {
-        let meeting_id = MeetingId::parse(id).map_err(|e| bad_row("meeting ID", e))?;
-        let mut meeting = Meeting::new(meeting_id, Source::Import, crate::schema::now());
+    ) -> Result<HashMap<String, Self>> {
+        let mut meetings = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            let parsed = MeetingId::parse(id).map_err(|e| bad_row("meeting ID", e))?;
+            let meeting = Meeting::new(parsed, Source::Import, crate::schema::now());
+            meetings.insert(id.to_owned(), meeting);
+        }
+        let mut person_ids = BTreeSet::new();
+        for text in texts {
+            token_people(text, &mut person_ids);
+        }
+        let ids = projection_json(ids)?;
+        let track = if labels { "track" } else { "''" };
         let mut stmt = conn
-            .prepare_cached(if labels {
-                "SELECT speaker_id, person_id, assignment, track FROM speakers
-                 WHERE meeting_id = ?1"
-            } else {
-                "SELECT speaker_id, person_id, assignment, '' FROM speakers
-                 WHERE meeting_id = ?1"
-            })
+            .prepare_cached(&format!(
+                "SELECT meeting_id, speaker_id, person_id, assignment, {track} FROM speakers
+                 WHERE meeting_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY meeting_id, speaker_id"
+            ))
             .map_err(db)?;
-        let rows: Vec<(String, Option<String>, String, String)> = stmt
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?;
-        for (speaker, person, assignment, track) in rows {
+        let mut rows = stmt.query([&ids]).map_err(db)?;
+        while let Some(r) = rows.next().map_err(db)? {
+            let speaker: String = r.get(1).map_err(db)?;
+            let person: Option<String> = r.get(2).map_err(db)?;
+            let track: String = r.get(4).map_err(db)?;
             let mut s = Speaker::new(
                 SpeakerId::parse(&speaker).map_err(|e| bad_row("speaker ID", e))?,
                 &track,
             );
             s.person_id = person
-                .map(|p| PersonId::parse(&p).map_err(|e| bad_row("person ID", e)))
+                .as_deref()
+                .map(|p| PersonId::parse(p).map_err(|e| bad_row("person ID", e)))
                 .transpose()?;
-            s.assignment = parse_enum::<Assignment>(assignment)?;
-            meeting.speakers.push(s);
+            s.assignment = parse_enum::<Assignment>(r.get(3).map_err(db)?)?;
+            person_ids.extend(person);
+            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
+                m.speakers.push(s);
+            }
         }
         if labels {
-            meeting.setup = conn
-                .prepare_cached("SELECT setup FROM meetings WHERE id = ?1")
-                .map_err(db)?
-                .query_row([id], |r| r.get::<_, Option<String>>(0))
-                .optional()
-                .map_err(db)?
-                .flatten();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, setup FROM meetings
+                     WHERE id IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(db)?;
+            let mut rows = stmt.query([&ids]).map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
+                    m.setup = r.get(1).map_err(db)?;
+                }
+            }
         }
         let mut stmt = conn
             .prepare_cached(
-                "SELECT id, name, is_self FROM people WHERE id IN (
-                     SELECT person_id FROM speakers WHERE meeting_id = ?1)",
+                "SELECT id, name, is_self FROM people
+                 WHERE id IN (SELECT value FROM json_each(?1))",
             )
             .map_err(db)?;
-        let mut people: Vec<(String, String, bool)> = stmt
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?;
-        // People the generated rows name by token (line references).
-        let mut tokens = Vec::new();
-        let mut queries = vec![
-            "SELECT summary FROM enrichments WHERE meeting_id = ?1",
-            "SELECT text FROM decisions WHERE meeting_id = ?1
-             UNION ALL SELECT by_name FROM decisions WHERE meeting_id = ?1 AND by_name IS NOT NULL",
-            "SELECT text FROM actions WHERE meeting_id = ?1
-             UNION ALL SELECT owner_name FROM actions WHERE meeting_id = ?1 AND owner_name IS NOT NULL",
-        ];
-        if templates {
-            queries.push("SELECT markdown FROM template_results WHERE meeting_id = ?1");
-        }
-        for sql in queries {
-            let mut stmt = conn.prepare_cached(sql).map_err(db)?;
-            let texts: Vec<String> = stmt
-                .query_map([id], |r| r.get(0))
-                .map_err(db)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(db)?;
-            for t in &texts {
-                token_people(t, &mut tokens);
-            }
-        }
-        tokens.retain(|t| !people.iter().any(|(p, _, _)| p == t));
-        for t in tokens {
-            let row = conn
-                .query_row(
-                    "SELECT id, name, is_self FROM people WHERE id = ?1",
-                    [&t],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(db)?;
-            people.extend(row);
-        }
-        let mut list = Vec::with_capacity(people.len());
-        for (pid, name, is_self) in people {
+        let mut rows = stmt.query([projection_json(&person_ids)?]).map_err(db)?;
+        let mut people = Vec::with_capacity(person_ids.len());
+        while let Some(r) = rows.next().map_err(db)? {
+            let id: String = r.get(0).map_err(db)?;
             let mut p = Person::new(
-                PersonId::parse(&pid).map_err(|e| bad_row("person ID", e))?,
-                name,
+                PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?,
+                r.get::<_, String>(1).map_err(db)?,
             );
-            p.is_self = is_self;
-            list.push(p);
+            p.is_self = r.get(2).map_err(db)?;
+            people.push(p);
         }
-        Ok(Self {
-            meeting,
-            people: PeopleLookup::new(list),
-            style,
-        })
+        let people = Rc::new(PeopleLookup::new(people));
+        Ok(meetings
+            .into_iter()
+            .map(|(id, meeting)| {
+                let people = people.clone();
+                let names = Self {
+                    meeting,
+                    people,
+                    style,
+                };
+                (id, names)
+            })
+            .collect())
     }
 
     /// Stored prose has line labels as person tokens already: no label map.
@@ -870,6 +863,11 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
             let n = sql.bind(owner.as_str().to_owned());
             sql.push(&format!(" AND x.owner_person_id = ?{n}"));
         }
+        if let Some(meeting) = &q.meeting {
+            // Uses the index; the filter on `m.id` below still decides.
+            let n = sql.bind(meeting.as_str().to_owned());
+            sql.push(&format!(" AND x.meeting_id = ?{n}"));
+        }
         if let Some(text) = &q.text {
             let Some(words) = fts_query(text) else {
                 return Ok(None);
@@ -1003,9 +1001,9 @@ impl Index {
 
     fn action_items(&self, sql: &Sql) -> Result<Vec<ActionItem>> {
         let rows = self.action_rows(sql)?;
-        let mut names: Option<(String, Names)> = None;
+        let names = self.action_names(&rows)?;
         rows.into_iter()
-            .map(|row| self.action_item(&mut names, row))
+            .map(|row| Self::action_item(&names, row))
             .collect()
     }
 
@@ -1127,12 +1125,12 @@ impl Index {
                 sql.push(" ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id");
                 sql.limit(Some(take));
                 let rows = self.action_rows(&sql)?;
-                let mut names: Option<(String, Names)> = None;
+                let names = self.action_names(&rows)?;
                 rows.into_iter()
                     .map(|row| {
                         let started = row.14.clone();
                         let ord = row.15;
-                        let item = self.action_item(&mut names, row)?;
+                        let item = Self::action_item(&names, row)?;
                         let key = PageKey::Action {
                             started,
                             meeting: item.meeting_id.clone(),
@@ -1175,13 +1173,28 @@ impl Index {
         .map_err(db)
     }
 
-    /// The item of an [`action_sql`] row, names resolved through `names`
-    /// (the previous row's meeting's, reused while rows stay in it).
-    fn action_item(
+    /// The [`Names`] the summary actions in `rows` need; manual ones need none.
+    fn action_names(&self, rows: &[ActionRow]) -> Result<HashMap<String, Names>> {
+        let summary = || rows.iter().filter(|row| row.17.is_none());
+        self.names(
+            summary().map(|row| row.0.as_str()).collect(),
+            summary().flat_map(|row| [Some(row.4.as_str()), row.6.as_deref()]),
+        )
+    }
+
+    fn names<'t>(
         &self,
-        names: &mut Option<(String, Names)>,
-        row: ActionRow,
-    ) -> Result<ActionItem> {
+        ids: BTreeSet<&str>,
+        texts: impl Iterator<Item = Option<&'t str>>,
+    ) -> Result<HashMap<String, Names>> {
+        let labels = self.version >= 7;
+        let style = self.enrichment_name_style;
+        Names::load(&self.conn, &ids, texts.flatten(), labels, style)
+    }
+
+    /// The item of an [`action_sql`] row, names resolved through `names`
+    /// ([`Self::action_names`] of the same rows).
+    fn action_item(names: &HashMap<String, Names>, row: ActionRow) -> Result<ActionItem> {
         let (id, title, started, action_id, text, owner, owner_name, due, at_s) = (
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
         );
@@ -1193,7 +1206,7 @@ impl Index {
             let person = row.16.as_deref().map(PersonId::parse).transpose()?;
             (ActionSource::Manual, text, person, owner_name)
         } else {
-            let n = meeting_names(self, names, &id)?;
+            let n = &names[&id];
             (
                 ActionSource::Summary,
                 n.substitute(&text),
@@ -1282,16 +1295,37 @@ impl Index {
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?
         };
-        let mut names: Option<(String, Names)> = None;
-        let mut topics: Option<(String, Vec<String>)> = None;
+        let ids: BTreeSet<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT meeting_id, topic FROM topics
+                     WHERE meeting_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY meeting_id, rowid",
+                )
+                .map_err(db)?;
+            let mut found = stmt.query([projection_json(&ids)?]).map_err(db)?;
+            while let Some(r) = found.next().map_err(db)? {
+                let meeting = r.get(0).map_err(db)?;
+                let topic = r.get(1).map_err(db)?;
+                topics.entry(meeting).or_default().push(topic);
+            }
+        }
+        let names = self.names(
+            ids,
+            rows.iter()
+                .flat_map(|row| [Some(row.4.as_str()), row.6.as_deref()]),
+        )?;
         let mut out = Vec::with_capacity(rows.len());
         for (id, title, started, decision_id, text, by, by_name, at_s, stale) in rows {
-            let n = meeting_names(self, &mut names, &id)?;
+            let n = &names[&id];
             let by_speaker = by
                 .as_deref()
                 .map(|s| SpeakerId::parse(s).map_err(|e| bad_row("speaker ID", e)))
                 .transpose()?;
-            let item = DecisionItem {
+            out.push(DecisionItem {
                 meeting_id: MeetingId::parse(&id).map_err(|e| bad_row("meeting ID", e))?,
                 meeting_title: title,
                 started_at: timestamp(&started)?,
@@ -1301,46 +1335,10 @@ impl Index {
                 by_person_id: n.person(by_speaker, by_name.as_deref()),
                 by: n.label(by_speaker, by_name),
                 at_s,
-                topics: Vec::new(),
+                topics: topics.get(&id).cloned().unwrap_or_default(),
                 enrichment_stale: stale,
-            };
-            let t = match &topics {
-                Some((cached, t)) if *cached == id => t.clone(),
-                _ => {
-                    let mut stmt = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT topic FROM topics WHERE meeting_id = ?1 ORDER BY rowid",
-                        )
-                        .map_err(db)?;
-                    let t: Vec<String> = stmt
-                        .query_map([&id], |r| r.get(0))
-                        .map_err(db)?
-                        .collect::<rusqlite::Result<_>>()
-                        .map_err(db)?;
-                    topics = Some((id.clone(), t.clone()));
-                    t
-                }
-            };
-            out.push(DecisionItem { topics: t, ..item });
+            });
         }
         Ok(out)
     }
-}
-
-/// [`Names`] of meeting `id`, reusing the previous row's when it is the same
-/// meeting (rows are ordered by meeting).
-fn meeting_names<'a>(
-    index: &Index,
-    cache: &'a mut Option<(String, Names)>,
-    id: &str,
-) -> Result<&'a Names> {
-    if cache.as_ref().is_none_or(|(cached, _)| cached != id) {
-        let labels = index.version >= 7;
-        *cache = Some((
-            id.to_owned(),
-            Names::load(&index.conn, id, false, labels, index.enrichment_name_style)?,
-        ));
-    }
-    Ok(&cache.as_ref().expect("filled above").1)
 }

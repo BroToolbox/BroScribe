@@ -335,9 +335,13 @@ impl SearchView {
             .pt(kit::SPACE_4)
             .pb(kit::SPACE_2)
             .into_any_element(),
-            Row::MeetingGroup(label) => {
-                group_heading(label.id(), i18n::t_in(locale, *label), None, cx).into_any_element()
-            }
+            Row::MeetingGroup(label) => group_heading(
+                ("search-meeting-group", *label as usize),
+                i18n::t_in(locale, *label),
+                None,
+                cx,
+            )
+            .into_any_element(),
             Row::MomentGroup(index) => {
                 let group = &self.results.groups[*index];
                 group_heading(

@@ -15738,6 +15738,8 @@ mod tests {
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut brace = 0usize;
+        // `Iterator<Item = T>` in a signature is not an initializer.
+        let mut angle = 0usize;
         let mut saw_brace = false;
         let mut saw_top_eq = false;
         while j < bytes.len() {
@@ -15746,7 +15748,9 @@ mod tests {
                 b')' => paren = paren.saturating_sub(1),
                 b'[' => bracket += 1,
                 b']' => bracket = bracket.saturating_sub(1),
-                b'=' if paren == 0 && bracket == 0 && brace == 0 => {
+                b'<' => angle += 1,
+                b'>' if j > 0 && bytes[j - 1] != b'-' => angle = angle.saturating_sub(1),
+                b'=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
                     let prev = j.checked_sub(1).and_then(|k| bytes.get(k).copied());
                     let next = bytes.get(j + 1).copied();
                     if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
@@ -15759,8 +15763,10 @@ mod tests {
                     brace += 1;
                     saw_brace = true;
                 }
+                // The enclosing block ends here, after a test-only field without a `;`.
+                b'}' if paren == 0 && bracket == 0 && brace == 0 => return j,
                 b'}' if paren == 0 && bracket == 0 => {
-                    brace = brace.saturating_sub(1);
+                    brace -= 1;
                     if brace == 0 && saw_brace && !saw_top_eq {
                         return j + 1;
                     }
@@ -17926,8 +17932,14 @@ fn shown() -> String { failure_text(\"Couldn\u{2019}t\", &cause, \"\") }\n\
 mod tests {\n\
     fn t() { assert_eq!(format!(\"{e}\"), x); }\n\
 }\n\
+#[cfg(test)]\n\
+fn few() -> impl Iterator<Item = u8> { once(1) }\n\
+struct S {\n\
+    #[cfg(test)]\n\
+    fake: u8,\n\
+}\n\
 fn late() -> String { format!(\"{error}\") }\n";
-        assert_eq!(raw_errors_in(&shipping_text(source)), [(6, "{error}")]);
+        assert_eq!(raw_errors_in(&shipping_text(source)), [(12, "{error}")]);
     }
 
     #[gpui::test]
