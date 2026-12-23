@@ -107,7 +107,7 @@ pub fn run(
         cached_config: None,
     };
     loop {
-        match lib.write(|tx| state.step(tx, lease, data_dir))? {
+        match lib.write_batch_turn(|tx| state.step(tx, lease, data_dir))? {
             Step::Continue(None) => {}
             Step::Continue(Some(line)) => progress(&line),
             Step::Stop { message, continues } => {

@@ -23,8 +23,9 @@
 //! weak samples never feed back into the rest of the run.
 //!
 //! [`plan`] (the dry run) plans every meeting and writes nothing;
-//! [`re_resolve`] plans and publishes each meeting in its own short write,
-//! recording the changes first ([`RERESOLVE_IN_FLIGHT`]) so a publication a
+//! [`re_resolve`] plans and publishes each meeting it changes in a short
+//! write, which visits the unchanged ones before it, recording the changes
+//! first ([`RERESOLVE_IN_FLIGHT`]) so a publication a
 //! crash cut short is repaired by the next run even though the meeting then
 //! looks unchanged ([`repair_publication`]).
 
@@ -276,7 +277,9 @@ fn normalize_new_people<'a>(
 
 #[cfg(test)]
 thread_local! {
-    static EVIDENCE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs in every write of a sweep, once it has read the queue.
+    static ON_EVIDENCE_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The voice evidence of one model, held in memory between short writes.
@@ -304,7 +307,7 @@ impl Evidence {
     /// Returns whether it was reloaded.
     pub(crate) fn check(&mut self, lib: &Library) -> Result<bool> {
         #[cfg(test)]
-        EVIDENCE_CHECKS.set(EVIDENCE_CHECKS.get() + 1);
+        ON_EVIDENCE_CHECK.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
         if evidence_fingerprint(lib)? == self.expected {
             return Ok(false);
         }
@@ -481,7 +484,8 @@ pub(crate) const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
 /// (found through the pass's `meetings`), checks it is `done` and idle
 /// (ignoring [`IGNORED_BUSY`] jobs) and plans it ([`plan_meeting`]). The
 /// caller read `active_jobs` and checked `evidence` ([`Evidence::check`]) in
-/// this same write, which has changed nothing since.
+/// this same write, which has changed nothing since; before it publishes the
+/// plan it asks the queue again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
     tx: &WriteTx<'_>,
@@ -882,8 +886,8 @@ fn plan_meetings(
     Ok(out)
 }
 
-/// Re-resolves every `done` meeting in meeting ID order, each planned and
-/// published in its own short library write ([`visit`], [`publish`]): what
+/// Re-resolves every `done` meeting in meeting ID order, in short library
+/// writes that each change at most one ([`visit`], [`publish`]): what
 /// `identity re-resolve` (without `--dry-run`) and calibration run. Each
 /// publication's changes are recorded first ([`RERESOLVE_IN_FLIGHT`]); a
 /// publication an earlier run left unfinished is repaired before anything
@@ -1045,17 +1049,16 @@ fn re_resolve_remaining(
     let meetings = Meetings::list(lib)?;
     let mut targets = targets.into_iter().peekable();
     while targets.peek().is_some() {
-        lib.write(|tx| {
+        lib.write_batch_turn(|tx| {
             let lib = tx.library().clone();
-            // No one else writes during this write: one read of the queue and
-            // of the voice evidence serves its visits.
+            // One read of the queue and of the voice evidence serves the
+            // meetings that need no change; a job can still be claimed.
             let active_jobs = Queue::open(lib.root())?.active_jobs()?;
             evidence.check(&lib)?;
-            let mut started: Option<Instant> = None;
-            while started.is_none_or(|at| at.elapsed() < MAX_FAST_BATCH_TIME)
+            let started = Instant::now();
+            while started.elapsed() < MAX_FAST_BATCH_TIME
                 && let Some((id, approved)) = targets.next()
             {
-                started.get_or_insert_with(Instant::now);
                 let mut kept = None;
                 let visit = visit(
                     tx,
@@ -1091,50 +1094,65 @@ fn re_resolve_remaining(
                     Visit::Busy => out.push(MeetingPlan::busy(id)),
                     Visit::Unreadable(e) => return Err(e),
                     Visit::Planned(plan) => {
-                        let mut summary = plan.summary();
-                        // Recorded before any file is written (see
-                        // `repair_interrupted`).
-                        let checkpoint = in_flight_path(lib.root());
-                        if checkpoint
-                            .try_exists()
-                            .map_err(|e| Error::io_at(&checkpoint, e))?
-                        {
-                            // Another command may have crashed after admission.
-                            // Leave its durable checkpoint for the next recovery.
-                            return Err(Error::LibraryBusy(
-                                "an interrupted speaker recheck needs recovery".into(),
-                            ));
-                        }
-                        fsutil::write_json_atomic(
-                            &checkpoint,
-                            &InFlight {
-                                meeting_id: id.clone(),
-                                source: false,
-                                changes: plan.changes.clone(),
-                                search_confirmation: search_confirmation.map(str::to_owned),
-                                search_revision: Some(plan.window_revision()),
-                                publication: Some(plan.publication()?),
-                            },
-                        )?;
-                        let mut index = Index::open(tx.root())?;
-                        let created = approved.is_some().then(|| plan.captions.created.clone());
-                        publish(tx, &mut index, *plan, search_confirmation)?;
-                        if let Some(created) = created {
-                            bind_created_people(
-                                &mut bindings,
-                                &id,
-                                created.iter().map(|p| lib.load_person(&p.id)),
+                        // No job can be claimed from this check to the end of
+                        // the publication.
+                        let done = broscribe_core::cleanup::fenced(lib.root(), || {
+                            match Queue::open(lib.root())?
+                                .check_meeting_idle_except(plan.base(), IGNORED_BUSY)
+                            {
+                                Ok(()) => {}
+                                Err(Error::LibraryBusy(_)) => {
+                                    return Ok(MeetingPlan::busy(id.clone()));
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            let mut summary = plan.summary();
+                            // Recorded before any file is written (see
+                            // `repair_interrupted`).
+                            let checkpoint = in_flight_path(lib.root());
+                            if checkpoint
+                                .try_exists()
+                                .map_err(|e| Error::io_at(&checkpoint, e))?
+                            {
+                                // Another command may have crashed after admission.
+                                // Leave its durable checkpoint for the next recovery.
+                                return Err(Error::LibraryBusy(
+                                    "an interrupted speaker recheck needs recovery".into(),
+                                ));
+                            }
+                            fsutil::write_json_atomic(
+                                &checkpoint,
+                                &InFlight {
+                                    meeting_id: id.clone(),
+                                    source: false,
+                                    changes: plan.changes.clone(),
+                                    search_confirmation: search_confirmation.map(str::to_owned),
+                                    search_revision: Some(plan.window_revision()),
+                                    publication: Some(plan.publication()?),
+                                },
                             )?;
-                        }
-                        summary.search_publication =
-                            crate::vectors::indexed_publication(tx, &index, &id)?;
-                        summary.retention_publication = Some(match &summary.search_publication {
-                            Some(revision) => revision.clone(),
-                            None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
-                        });
-                        remove_in_flight(&checkpoint)?;
-                        evidence.own_write(&lib)?;
-                        out.push(summary);
+                            let mut index = Index::open(tx.root())?;
+                            let created = approved.is_some().then(|| plan.captions.created.clone());
+                            publish(tx, &mut index, *plan, search_confirmation)?;
+                            if let Some(created) = created {
+                                bind_created_people(
+                                    &mut bindings,
+                                    &id,
+                                    created.iter().map(|p| lib.load_person(&p.id)),
+                                )?;
+                            }
+                            summary.search_publication =
+                                crate::vectors::indexed_publication(tx, &index, &id)?;
+                            summary.retention_publication =
+                                Some(match &summary.search_publication {
+                                    Some(revision) => revision.clone(),
+                                    None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                                });
+                            remove_in_flight(&checkpoint)?;
+                            evidence.own_write(&lib)?;
+                            Ok(summary)
+                        })?;
+                        out.push(done);
                         // The queue and the evidence are no longer those read.
                         break;
                     }
@@ -1151,8 +1169,12 @@ fn re_resolve_remaining(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, mpsc};
 
     use broscribe_core::config::Thresholds;
     use broscribe_core::index::Index;
@@ -1177,15 +1199,88 @@ mod tests {
         }
     }
 
+    /// `n` meetings, and what each sweep's write does once it read the queue.
+    /// With `stale`, no sample supports their automatic name any more.
+    fn sweep(n: u32, stale: bool, on_write: impl FnMut() + 'static) -> Fixture {
+        let fx = Fixture::new();
+        crate::testutil::add_other_meetings(&fx.lib, n);
+        let ana = Person::new(fx.lib.new_person_id(), "Ana Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&ana)?;
+                for id in fx.lib.list_meeting_ids()?.into_iter().filter(|_| stale) {
+                    let mut meeting = tx.load_meeting(&id)?;
+                    meeting.speakers[0].assignment = Assignment::Auto;
+                    meeting.speakers[0].person_id = Some(ana.id.clone());
+                    tx.save_meeting(&meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        super::ON_EVIDENCE_CHECK.set(Some(Box::new(on_write)));
+        fx
+    }
+
     #[test]
     fn meetings_that_need_no_change_share_one_check_of_the_voice_evidence() {
-        let fx = Fixture::new();
-        crate::testutil::add_other_meetings(&fx.lib, 12);
-        let before = super::EVIDENCE_CHECKS.get();
+        let writes = Rc::new(Cell::new(0));
+        let count = writes.clone();
+        let fx = sweep(12, false, move || count.set(count.get() + 1));
         let plans = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
         assert!(plans.is_empty());
-        // One per write; a slow machine may need more than one write.
-        assert!(super::EVIDENCE_CHECKS.get() - before < 12);
+        // A slow machine may need more than one write.
+        assert!((1..12).contains(&writes.get()), "{}", writes.get());
+    }
+
+    #[test]
+    fn a_job_claimed_during_the_sweep_keeps_its_meeting() {
+        use broscribe_core::queue::Queue;
+        let fx = sweep(1, true, || ());
+        let id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let input = serde_json::json!({ "meeting_id": &id });
+        let job = fx
+            .lib
+            .write(|tx| queue.enqueue(tx, "reprocess", id.as_str(), input))
+            .unwrap();
+        // It failed and waits for its retry: no job works on the meeting.
+        let claim = move |lib: &broscribe_core::Library| {
+            let probe = broscribe_platform::fakes::FakeProcessProbe::new(std::process::id());
+            queue.claim(lib, &job, &probe).unwrap().unwrap()
+        };
+        let lease = claim(&fx.lib);
+        lease.fail(&fx.lib, "synthetic failure").unwrap();
+        lease.release(&fx.lib).unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let (lib, mut retry) = (fx.lib.clone(), None);
+        super::ON_EVIDENCE_CHECK.set(Some(Box::new(move || {
+            retry.get_or_insert_with(|| claim(&lib));
+        })));
+        let real = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert_eq!(ReresolveCounts::total(&real).skipped_busy, 1);
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn a_waiting_writer_gets_its_turn_between_two_writes() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (count, (lib_for, library)) = (writes.clone(), mpsc::channel());
+        let (turn_for, turn) = mpsc::channel();
+        let fx = sweep(3, true, move || {
+            if count.fetch_add(1, SeqCst) == 0 {
+                let (lib, seen): (broscribe_core::Library, _) =
+                    (library.recv().unwrap(), count.clone());
+                let root = lib.root().to_owned();
+                let writer = std::thread::spawn(move || lib.write(|_| Ok(seen.load(SeqCst))));
+                broscribe_platform::fakes::wait_for_queued_writer(&root);
+                turn_for.send(writer).unwrap();
+            }
+        });
+        lib_for.send(fx.lib.clone()).unwrap();
+        let changed = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert_eq!(changed.len(), 3);
+        assert_eq!(turn.recv().unwrap().join().unwrap().unwrap(), 1);
+        assert_eq!(writes.load(SeqCst), 3);
     }
 
     /// Every folder (`None`) and file (its bytes) under `root`.
