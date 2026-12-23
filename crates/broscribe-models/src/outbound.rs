@@ -69,6 +69,30 @@ pub fn llm_confirmation(
     Ok((preview.label, preview.token))
 }
 
+/// Fingerprint of who receives a recorded meeting's summary request, in
+/// order: each provider as the user saw it and the consent given to it. Not
+/// the model, which the user can change without sending to anyone else.
+pub fn recorded_recipients(config: &Config, registry: &ProviderRegistry) -> Result<String> {
+    let destinations = llm_destinations(config, registry, None)?;
+    let who: Vec<_> = (destinations.iter())
+        .map(|(e, grant, _)| (&e.name, &e.vendor, e.runtime, &e.binary, &e.endpoint, grant))
+        .collect();
+    ProviderConsent::fingerprint(&who)
+}
+
+/// Whether meetings from `source` may be sent without asking each time: the
+/// user switched that on and, for recorded ones, did so for exactly the
+/// providers that would receive them now. The one policy check, for queueing,
+/// starting and sending alike.
+pub fn auto_approved(config: &Config, registry: &ProviderRegistry, source: Source) -> bool {
+    match source {
+        Source::Import => config.auto_enriches(source),
+        Source::Recording => config.recorded_approval().is_some_and(|(_, approved)| {
+            recorded_recipients(config, registry).is_ok_and(|now| now == approved)
+        }),
+    }
+}
+
 /// What a job must carry to send anything: the token of
 /// [`llm_confirmation`] and, when the setting for recorded meetings queued
 /// it, the opt-in it was queued under ([`Config::recorded_opt_in`]).
@@ -81,8 +105,8 @@ pub fn job_confirmation(
     let (_, token) = llm_confirmation(config, registry, only)?;
     match auto {
         AutoApproval::Summary(Source::Recording) | AutoApproval::Template(Source::Recording, _) => {
-            config
-                .recorded_opt_in()
+            (config.recorded_opt_in())
+                .filter(|_| auto_approved(config, registry, Source::Recording))
                 .map(|opt_in| token + &opt_in)
                 .ok_or_else(|| denied("recorded meetings are not summarized automatically"))
         }
@@ -90,11 +114,14 @@ pub fn job_confirmation(
     }
 }
 
-pub fn llm_preview(
-    config: &Config,
-    registry: &ProviderRegistry,
+type LlmDestination<'a> = (&'a ProviderEntry, ProviderConsent, Option<&'a str>);
+
+/// The providers of [`llm_provider_ids`], each with its grant and model.
+fn llm_destinations<'a>(
+    config: &'a Config,
+    registry: &'a ProviderRegistry,
     only: Option<&str>,
-) -> Result<Preview<Vec<String>>> {
+) -> Result<Vec<LlmDestination<'a>>> {
     let mut destinations = Vec::new();
     for id in llm_provider_ids(config, registry, only)? {
         let entry = registry.require(&id)?;
@@ -115,8 +142,16 @@ pub fn llm_preview(
             "no LLM destination is configured with consent".into(),
         ));
     }
+    Ok(destinations)
+}
+
+pub fn llm_preview(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Preview<Vec<String>>> {
     Preview::from_resolved(
-        &destinations,
+        &llm_destinations(config, registry, only)?,
         |destinations| {
             destinations
                 .iter()
@@ -222,9 +257,10 @@ impl OutboundProvider {
         }
         let approved = match auto {
             AutoApproval::Manual => true,
-            AutoApproval::Summary(source) => current.auto_enriches(source),
+            AutoApproval::Summary(source) => auto_approved(&current, &registry, source),
             AutoApproval::Template(source, id) => {
-                current.auto_enriches(source) && current.templates.auto.iter().any(|a| a == id)
+                auto_approved(&current, &registry, source)
+                    && current.templates.auto.iter().any(|a| a == id)
             }
         };
         if !approved {
@@ -618,7 +654,8 @@ mod tests {
             } else {
                 AutoEnrich::Off
             };
-            config.set_auto_enrich_recorded(recorded);
+            let to = recorded_recipients(&config, &registry).unwrap();
+            config.approve_recorded(recorded.then_some(&to));
             config.save(dir.path()).unwrap();
             for (source, on) in [(Source::Import, imports), (Source::Recording, recorded)] {
                 let sends = |auto| provider.check(None, auto, None).is_ok();
@@ -627,6 +664,15 @@ mod tests {
                 assert!(!sends(AutoApproval::Template(source, "other")));
                 assert!(sends(AutoApproval::Manual));
             }
+        }
+        // On, but for someone else.
+        config.approve_recorded(Some(&"0".repeat(64)));
+        config.save(dir.path()).unwrap();
+        for auto in [
+            AutoApproval::Summary(Source::Recording),
+            AutoApproval::Template(Source::Recording, "bant"),
+        ] {
+            assert!(provider.check(None, auto, None).is_err());
         }
     }
 

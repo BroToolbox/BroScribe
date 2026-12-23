@@ -80,7 +80,9 @@ use broscribe_models::llm::{
 use broscribe_models::outbound::{
     AutoApproval, JobApproval, RequestScope, Selection, transcript_changed,
 };
-pub use broscribe_models::outbound::{job_confirmation, llm_confirmation, llm_provider_ids};
+pub use broscribe_models::outbound::{
+    auto_approved, job_confirmation, llm_confirmation, llm_provider_ids, recorded_recipients,
+};
 use broscribe_platform::SecretStore;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -380,7 +382,8 @@ pub enum QueuedRun<T> {
 
 /// Why the current configuration no longer allows an automatic run for a
 /// meeting from `source`, if it does not: the setting for that source must
-/// still be on and an LLM provider must still be enabled with consent.
+/// still be on, for these providers where it names them, and an LLM provider
+/// must still be enabled with consent.
 pub(crate) fn automatic_refusal(
     config: &Config,
     registry: &ProviderRegistry,
@@ -393,9 +396,11 @@ pub(crate) fn automatic_refusal(
         };
         return Some(format!("automatic enrichment is off ({setting})"));
     }
-    llm_provider_ids(config, registry, None)
-        .err()
-        .map(|_| "no LLM provider is enabled with consent for automatic runs".into())
+    if llm_provider_ids(config, registry, None).is_err() {
+        return Some("no LLM provider is enabled with consent for automatic runs".into());
+    }
+    (!auto_approved(config, registry, source))
+        .then(|| "automatic enrichment was turned on for other providers".into())
 }
 
 /// [`automatic_refusal`] for a job already queued with `confirmation`: one

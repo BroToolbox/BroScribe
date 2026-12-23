@@ -6070,8 +6070,9 @@ mod record_worker_tests {
         );
         fx.config.templates.auto = vec!["bant".into()];
         fx.config.auto_enrich = broscribe_core::config::AutoEnrich::Off;
-        fx.config.set_auto_enrich_recorded(true);
         fx.config.save(fx._tmp.path()).unwrap();
+        switch_recorded(fx._tmp.path(), &[true]);
+        fx.config = broscribe_core::config::Config::load(fx._tmp.path()).unwrap();
         let opts = WorkerOptions::new(
             fx._tmp.path().join("cache"),
             Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
@@ -6112,7 +6113,7 @@ mod record_worker_tests {
             let (mut fx, opts) = recorded_summaries(if recorded && !answers { dead } else { url });
             if !recorded {
                 fx.config.auto_enrich = broscribe_core::config::AutoEnrich::New;
-                fx.config.set_auto_enrich_recorded(false);
+                fx.config.approve_recorded(None);
                 fx.config.save(fx._tmp.path()).unwrap();
             }
             let saved =
@@ -6155,12 +6156,8 @@ mod record_worker_tests {
         let [_, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
         let dir = fx._tmp.path();
         let switch = |on| {
-            Config::update(dir, |config| {
-                config.set_auto_enrich_recorded(on);
-                Ok(())
-            })
-            .unwrap()
-            .0
+            switch_recorded(dir, &[on]);
+            Config::load(dir).unwrap()
         };
         let queue = Queue::open(fx.lib.root()).unwrap();
         let waiting = |kind| {
@@ -6211,11 +6208,14 @@ mod record_worker_tests {
         assert!(meeting.enrichment.is_some() && meeting.template_results.is_empty());
     }
 
-    /// Switches summaries of recorded meetings in the settings on disk.
+    /// Switches summaries of recorded meetings in the settings on disk, on
+    /// for the providers of now.
     fn switch_recorded(dir: &Path, states: &[bool]) {
+        let registry = broscribe_models::llm::ProviderRegistry::load(dir).unwrap();
         for on in states {
             broscribe_core::config::Config::update(dir, |config| {
-                config.set_auto_enrich_recorded(*on);
+                let to = crate::enrich::recorded_recipients(config, &registry)?;
+                config.approve_recorded(on.then_some(&to));
                 Ok(())
             })
             .unwrap();
@@ -6234,8 +6234,8 @@ mod record_worker_tests {
             let (url, calls) = crate::enrich::tests::serve_chat_counted(&summary_reply());
             let (mut fx, opts) = recorded_summaries(url);
             fx.config.templates.auto.clear();
-            fx.config.set_auto_enrich_recorded(at_save);
             fx.config.save(fx._tmp.path()).unwrap();
+            switch_recorded(fx._tmp.path(), &[at_save]);
             let [_, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
             let dir = fx._tmp.path().to_owned();
             let sent = usize::from(after.is_empty());

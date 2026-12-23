@@ -5,7 +5,7 @@ use broscribe_core::publication::PROVIDER_APPROVAL_CHANGED;
 use broscribe_core::schema::{Handling, Source};
 use broscribe_core::{Error, Result, learning};
 use broscribe_models::llm::ProviderRegistry;
-use broscribe_pipeline::enrich::llm_confirmation;
+use broscribe_pipeline::enrich::{llm_confirmation, recorded_recipients};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -276,10 +276,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             recorded,
             expect_providers,
         } => {
-            let destinations = |config: &Config| {
+            // Fails when nobody can say who receives them; the inner result
+            // is an error when that is nobody.
+            let resolve = |config: &Config| {
                 let registry = ProviderRegistry::load(ctx.data_dir())?;
-                llm_confirmation(config, &registry, None)
+                Ok::<_, Error>(llm_confirmation(config, &registry, None).and_then(
+                    |(names, token)| Ok((names, token, recorded_recipients(config, &registry)?)),
+                ))
             };
+            let mut approved = None;
             let config = if value.is_some() || recorded.is_some() {
                 Config::update(ctx.data_dir(), |config| {
                     ctx.check_request_cancelled()?;
@@ -289,19 +294,21 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                             OnOff::Off => AutoEnrich::Off,
                         };
                     }
-                    if let Some(recorded) = recorded {
-                        let on = matches!(recorded, OnOff::On);
-                        if on {
-                            // Saved only when it is known who receives them,
-                            // and for the ones the user was shown.
-                            let (_, found) = destinations(config)?;
-                            if expect_providers.is_some_and(|shown| shown != found) {
+                    match recorded {
+                        // Saved only when it is known who receives them, for
+                        // exactly those, and for the ones the user was shown.
+                        Some(OnOff::On) => {
+                            let found = resolve(config)??;
+                            if expect_providers.is_some_and(|shown| shown != found.1) {
                                 return Err(Error::ConsentRequired(
                                     PROVIDER_APPROVAL_CHANGED.into(),
                                 ));
                             }
+                            config.approve_recorded(Some(&found.2));
+                            approved = Some(found);
                         }
-                        config.set_auto_enrich_recorded(on);
+                        Some(OnOff::Off) => config.approve_recorded(None),
+                        None => {}
                     }
                     Ok(())
                 })?
@@ -310,10 +317,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 ctx.config()?
             };
             let imports = config.auto_enriches(Source::Import);
-            let recorded = config.auto_enriches(Source::Recording);
+            let found = approved.map_or_else(|| resolve(&config), |found| Ok(Ok(found)));
+            let unread = found.as_ref().err().map(Error::code);
+            let found = found.map(Result::ok);
+            // An approval for other providers is none; unread, it may be one.
+            let recorded = config.recorded_approval().is_some_and(|(_, to)| {
+                (found.as_ref()).map_or(true, |now| now.as_ref().is_some_and(|now| now.2 == to))
+            });
             // Empty while no provider can receive anything.
-            let (providers, confirmation) = destinations(&config)
-                .map(|(names, token)| (names, Some(token)))
+            let (providers, confirmation, recipients) = (found.ok().flatten())
+                .map(|(names, token, to)| (names, Some(token), Some(to)))
                 .unwrap_or_default();
             ctx.emit(
                 json!({
@@ -321,6 +334,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                     "recorded_meetings": recorded,
                     "providers": providers,
                     "provider_confirmation": confirmation,
+                    "recorded_recipients": recipients,
+                    "providers_error": unread,
                 }),
                 |out| {
                     let state = |on| if on { "on" } else { "off" };
@@ -340,6 +355,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                         (false, true) => "each recorded meeting",
                         (true, true) => "each single import and recorded meeting",
                     };
+                    if unread.is_some() {
+                        return writeln!(
+                            out,
+                            "Couldn't check which AI provider would receive them."
+                        );
+                    }
                     if providers.is_empty() {
                         return writeln!(out, "No AI provider is ready to receive them.");
                     }

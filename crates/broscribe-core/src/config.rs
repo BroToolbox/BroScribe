@@ -110,8 +110,10 @@ pub struct Config {
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
     /// Names the user's choice to have each recorded meeting summarized on
-    /// its own (design §8.4); absent: only on request. A separate key, so an
-    /// older version ignores it instead of refusing the file.
+    /// its own and who receives them (design §8.4), as
+    /// [`Self::recorded_approval`] reads it; absent: only on request. A
+    /// separate key, so an older version ignores it instead of refusing the
+    /// file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_enrich_recorded_opt_in: Option<String>,
     /// The built-in summary's saved instructions (`[enrichment]`).
@@ -2378,22 +2380,31 @@ impl Config {
         fitted
     }
 
-    /// Whether the user lets meetings from `source` be summarized without
-    /// asking each time. The one policy check, for queueing, starting and
-    /// sending alike.
+    /// Whether the user has meetings from `source` summarized without asking
+    /// each time. Not yet permission to send a recorded one: that approval
+    /// names its recipients, which `outbound::auto_approved` compares.
     pub fn auto_enriches(&self, source: Source) -> bool {
         match source {
             Source::Import => self.auto_enrich == AutoEnrich::New,
-            Source::Recording => self.auto_enrich_recorded_opt_in.is_some(),
+            Source::Recording => self.recorded_approval().is_some(),
         }
     }
 
-    /// Switches [`Self::auto_enrich_recorded_opt_in`]. On while already on
-    /// keeps it; off and on again is another one, whatever the clock says.
-    pub fn set_auto_enrich_recorded(&mut self, on: bool) {
-        if on != self.auto_enrich_recorded_opt_in.is_some() {
+    /// The approval for recorded meetings: its random ID and the fingerprint
+    /// of the providers it was given for. Any other value approves nothing.
+    pub fn recorded_approval(&self) -> Option<(&str, &str)> {
+        let (id, recipients) = (self.auto_enrich_recorded_opt_in.as_deref()?).split_once(' ')?;
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        (hex(id, 32) && hex(recipients, 64)).then_some((id, recipients))
+    }
+
+    /// Approves exactly `recipients` for recorded meetings, or nobody. The
+    /// same ones again keep the approval; off and on again is another one,
+    /// whatever the clock says.
+    pub fn approve_recorded(&mut self, recipients: Option<&str>) {
+        if recipients.is_none() || self.recorded_approval().map(|(_, r)| r) != recipients {
             self.auto_enrich_recorded_opt_in =
-                on.then(|| format!("{:032x}", rand::random::<u128>()));
+                recipients.map(|r| format!("{:032x} {r}", rand::random::<u128>()));
         }
     }
 
@@ -2402,9 +2413,7 @@ impl Config {
     /// also after they switch it on again. An older version compares the
     /// whole confirmation and refuses it.
     pub fn recorded_opt_in(&self) -> Option<String> {
-        self.auto_enrich_recorded_opt_in
-            .as_ref()
-            .map(|id| format!("@{id}"))
+        self.recorded_approval().map(|(id, _)| format!("@{id}"))
     }
 
     /// The settings of provider `id`, if any.
@@ -2879,26 +2888,53 @@ mod tests {
         assert!(c.provider("codex-cli").is_none());
     }
 
-    /// Off and on again is another opt-in; on while on, and any other edit,
-    /// keeps the one saved.
+    /// Off and on again is another opt-in, and so is one for other recipients;
+    /// on while on, and any other edit, keeps the one saved.
     #[test]
     fn each_switch_on_for_recorded_meetings_is_its_own_opt_in() {
         let dir = tempfile::tempdir().unwrap();
-        let switch = |on| {
+        let [a, b] = ["a", "b"].map(|who| who.repeat(64));
+        let switch = |to: Option<&str>| {
             Config::update(dir.path(), |c| {
-                c.set_auto_enrich_recorded(on);
+                c.approve_recorded(to);
                 c.auto_enrich = AutoEnrich::Off;
                 Ok(())
             })
             .unwrap();
-            Config::load(dir.path()).unwrap().recorded_opt_in()
+            let saved = Config::load(dir.path()).unwrap();
+            assert_eq!(saved.recorded_approval().map(|(_, to)| to), to);
+            saved.recorded_opt_in()
         };
-        let first = switch(true);
+        let first = switch(Some(&a));
         assert!(first.is_some());
-        assert_eq!(switch(true), first);
-        assert_eq!(switch(false), None);
-        let second = switch(true);
-        assert!(second.is_some() && second != first);
+        assert_eq!(switch(Some(&a)), first);
+        let other = switch(Some(&b));
+        assert!(other.is_some() && other != first);
+        assert_eq!(switch(None), None);
+        let second = switch(Some(&b));
+        assert!(second.is_some() && second != other);
+    }
+
+    /// Only what the switch writes is an approval: not a word someone put in
+    /// the file, nor an ID that names nobody.
+    #[test]
+    fn a_value_the_switch_did_not_write_approves_nothing() {
+        let (id, to) = ("0".repeat(32), "a".repeat(64));
+        for (value, on) in [
+            (format!("{id} {to}"), true),
+            (String::new(), false),
+            ("off".into(), false),
+            (id.clone(), false),
+            (format!("{id} "), false),
+            (format!("off {to}"), false),
+        ] {
+            let toml = format!("auto_enrich_recorded_opt_in = \"{value}\"");
+            let mut config: Config = toml::from_str(&toml).unwrap();
+            assert_eq!(config.auto_enriches(Source::Recording), on, "{value:?}");
+            assert_eq!(config.recorded_opt_in().is_some(), on, "{value:?}");
+            config.approve_recorded(None);
+            assert_eq!(config.auto_enrich_recorded_opt_in, None);
+        }
     }
 
     #[test]

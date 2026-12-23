@@ -739,6 +739,7 @@ fn settings_lane_configuration_round_trips_through_json() {
     let shown = command(&deps, &["settings", "automatic-summaries"]).1;
     let shown = shown["provider_confirmation"].as_str().unwrap();
     assert_eq!(expect(shown).1["recorded_meetings"], true);
+    let first = Config::load(&data).unwrap().recorded_opt_in();
     let (code, answer, saved) = recorded("on");
     assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(true)));
     assert_eq!(answer["automatic_summaries"], false);
@@ -748,8 +749,14 @@ fn settings_lane_configuration_round_trips_through_json() {
             .unwrap()
             .contains("127.0.0.1")
     );
-    assert!(saved.recorded_opt_in().is_some());
+    assert!(
+        first.is_some() && saved.recorded_opt_in() == first,
+        "on already"
+    );
+    // Unreadable, nobody knows who receives them: not that nobody does.
     std::fs::write(&registry, "not a registry").unwrap();
+    let unread = command(&deps, &["settings", "automatic-summaries"]).1;
+    assert!(answer["providers_error"].is_null() && unread["providers_error"].is_string());
     let (code, answer, saved) = recorded("off");
     assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(false)));
     assert!(saved.recorded_opt_in().is_none());

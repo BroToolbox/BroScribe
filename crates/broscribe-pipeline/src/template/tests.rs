@@ -698,7 +698,9 @@ fn automatic_template_jobs_recheck_the_policy_when_they_start() {
     let ran = run(&input).unwrap();
     assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");
     // The setting for recorded meetings never covers an import.
-    config.set_auto_enrich_recorded(true);
+    let registry = ProviderRegistry::load(&fx.input).unwrap();
+    let to = crate::enrich::recorded_recipients(&config, &registry).unwrap();
+    config.approve_recorded(Some(&to));
     config.save(&fx.input).unwrap();
     let ran = run(&input).unwrap();
     assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");

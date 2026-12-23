@@ -4921,7 +4921,6 @@
   "settings.providers.consent_missing": "Les conditions de ce fournisseur ne sont pas disponibles, il ne peut donc pas être activé ici.",
   "settings.providers.consent_sent_search": "Texte de la transcription pour créer l’index de recherche et requêtes que vous saisissez pour le consulter.",
   "settings.providers.consent_sent_summary": "Texte de la transcription pour les traductions, les résumés et les modèles. Pour les résumés et les modèles, BroScribe envoie aussi la date de la réunion, les notes horodatées, les signets, le texte du modèle choisi et les consignes utilisées, enregistrées ou propres à cette demande.",
-  "settings.providers.consent_sent_recorded": "Les résumés automatiques des réunions enregistrées sont activés. Chaque réunion enregistrée peut être envoyée à ce fournisseur dès sa sauvegarde, sans nouvelle demande.",
   "settings.providers.consent_kept": "L’audio et les données vocales restent sur cet ordinateur.",
   "settings.providers.remove_key_title": "Supprimer la clé API pour {provider}\u00a0?",
   "settings.providers.remove_key_confirm": "Supprimer la clé",

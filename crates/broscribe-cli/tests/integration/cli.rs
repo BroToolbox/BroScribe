@@ -8733,12 +8733,86 @@ fn recorded_meeting(f: &Fixture, base_url: String) -> String {
     id
 }
 
+/// On is for the providers of now, as the command does it.
 fn switch_recorded_summaries(data: &Path, on: bool) {
+    let registry = broscribe_models::llm::ProviderRegistry::load(data).unwrap();
     Config::update(data, |config| {
-        config.set_auto_enrich_recorded(on);
+        let to = broscribe_models::outbound::recorded_recipients(config, &registry)?;
+        config.approve_recorded(on.then_some(&to));
         Ok(())
     })
     .unwrap();
+}
+
+/// An approval names its recipients. A provider that is put in front, or that
+/// `models.toml` brings back, gets nothing, neither what waits nor what is
+/// saved next, until the user switches it on again; nor does anyone when the
+/// file holds a word the switch did not write.
+#[test]
+fn recorded_meetings_never_go_to_a_provider_the_user_did_not_approve() {
+    const ENTRY: &str = "[[provider]]\nid = \"local-http\"\nname = \"Second server\"\n\
+        vendor = \"a second test server\"\nruntime = \"openai-compatible-http\"\n\
+        endpoint = \"chat/completions\"\n";
+    for change in ["preferred", "restored", "off", ""] {
+        let [(first, a), (second, b)] = std::array::from_fn(|_| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let base = format!("http://{}/v1", server.local_addr().unwrap());
+            (server, base)
+        });
+        let f = Fixture::new();
+        let id = recorded_meeting(&f, a);
+        let registry = f.data_dir().join("models.toml");
+        Config::update(&f.data_dir(), |config| {
+            let mut provider = config.providers["openai-http"].clone();
+            provider.base_url = Some(b);
+            config.providers.insert("local-http".into(), provider);
+            if change == "preferred" {
+                config.profile.llm = vec!["openai-http".into()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        if change == "preferred" {
+            std::fs::write(&registry, ENTRY).unwrap();
+        }
+        let on = ["settings", "automatic-summaries", "--recorded", "on"];
+        let approved = f.json(&on);
+        assert_eq!(approved["recorded_meetings"], true, "{approved}");
+        assert!(!approved["providers"].to_string().contains("Second server"));
+        assert!(f.json(&["reprocess", &id])["enrichment"]["queued"].is_array());
+
+        match change {
+            // MCP `prefer_provider` runs this command.
+            "preferred" => drop(f.json(&["providers", "prefer", "local-http"])),
+            "restored" => std::fs::write(&registry, ENTRY).unwrap(),
+            word => drop(
+                Config::update(&f.data_dir(), |config| {
+                    config.auto_enrich_recorded_opt_in = Some(word.into());
+                    Ok(())
+                })
+                .unwrap(),
+            ),
+        }
+        f.json(&["queue", "work"]);
+        let answer = f.json(&["reprocess", &id]);
+        assert!(answer["enrichment"].is_null(), "{change:?}: {answer}");
+        f.json(&["queue", "work"]);
+        for server in [&first, &second] {
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{change:?}"
+            );
+        }
+        let now = f.json(&["settings", "automatic-summaries"]);
+        assert_eq!(now["recorded_meetings"], false, "{change:?}: {now}");
+        let named = now["providers"][0].as_str().unwrap();
+        let joined = matches!(change, "preferred" | "restored");
+        assert_eq!(named.starts_with("Second server"), joined, "{now}");
+        assert_eq!(f.json(&on)["recorded_meetings"], true);
+        assert!(f.json(&["reprocess", &id])["enrichment"]["queued"].is_array());
+    }
 }
 
 /// Reprocessing a recorded meeting follows the setting for recorded meetings,

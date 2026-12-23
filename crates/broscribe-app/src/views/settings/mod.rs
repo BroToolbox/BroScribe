@@ -4004,11 +4004,7 @@ impl SettingsView {
     /// providers again and saves only for the ones this page names.
     fn set_auto_enrich_recorded(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on {
-            self.apply_setting(
-                "summary-recorded",
-                |c| c.set_auto_enrich_recorded(false),
-                cx,
-            );
+            self.apply_setting("summary-recorded", |c| c.approve_recorded(None), cx);
             return;
         }
         let shown = match self.state.read(cx).known_summary_receivers() {
@@ -8103,7 +8099,6 @@ mod tests {
             }
         });
         let mut config = Config::default();
-        config.set_auto_enrich_recorded(on);
         for id in ids {
             config.providers.insert(
                 (*id).into(),
@@ -8114,6 +8109,11 @@ mod tests {
                     base_url: (*id == "openai-http").then(|| "http://127.0.0.1:9/v1".into()),
                 },
             );
+        }
+        if on {
+            let builtin = broscribe_models::llm::ProviderRegistry::builtin().unwrap();
+            let to = broscribe_models::outbound::recorded_recipients(&config, &builtin);
+            config.approve_recorded(Some(&to.unwrap_or_else(|_| "0".repeat(64))));
         }
         let (state, view, vcx) = settings_root_window_with(cx, dir, config, cli);
         vcx.update(|window, cx| {

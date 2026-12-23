@@ -5125,7 +5125,6 @@
   "settings.providers.consent_missing": "This provider's terms aren't available, so it can't be turned on here.",
   "settings.providers.consent_sent_search": "Transcript text to build the search index and the queries you enter to search it.",
   "settings.providers.consent_sent_summary": "Transcript text for translations, summaries and templates. Summaries and templates also include the meeting date, timestamped notes, bookmarks, the selected template text and any saved or one-time instructions that apply.",
-  "settings.providers.consent_sent_recorded": "Automatic summaries of recorded meetings are on. Each recorded meeting can go to this provider once it is saved, without asking again.",
   "settings.providers.consent_kept": "Audio and voice data stay on this computer.",
   "settings.providers.remove_key_title": "Remove the API key for {provider}?",
   "settings.providers.remove_key_confirm": "Remove key",
