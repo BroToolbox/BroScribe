@@ -25,6 +25,7 @@ use broscribe_platform::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pipewire as pw;
+use pw::client::ClientChangeMask;
 use pw::properties::properties;
 use pw::spa;
 
@@ -457,14 +458,15 @@ impl Graph {
                             let listener = client
                                 .add_listener_local()
                                 .info(move |info| {
-                                    if let Some(properties) = info.props() {
-                                        clients.borrow_mut().entry(id).or_default().extend(
-                                            properties
-                                                .iter()
-                                                .map(|(k, v)| (k.to_owned(), v.to_owned())),
-                                        );
-                                        changed.set(changed.get().wrapping_add(1));
-                                    }
+                                    // The crate's `change_mask()` panics on an unknown bit.
+                                    let mask = info.as_raw().change_mask;
+                                    let mask = ClientChangeMask::from_bits_retain(mask);
+                                    take_properties(
+                                        clients.borrow_mut().entry(id).or_default(),
+                                        mask.contains(ClientChangeMask::PROPS),
+                                        info.props(),
+                                    );
+                                    changed.set(changed.get().wrapping_add(1));
                                 })
                                 .register();
                             cb.borrow_mut().insert(
@@ -511,13 +513,12 @@ impl Graph {
                                         matches!(info.state(), pw::node::NodeState::Running);
                                     if let Some(node) = nodes.borrow_mut().get_mut(&id) {
                                         node.running = Some(running);
-                                        if let Some(props) = info.props() {
-                                            node.properties.extend(
-                                                props
-                                                    .iter()
-                                                    .map(|(k, v)| (k.to_owned(), v.to_owned())),
-                                            );
-                                        }
+                                        let mask = info.change_mask();
+                                        take_properties(
+                                            &mut node.properties,
+                                            mask.contains(pw::node::NodeChangeMask::PROPS),
+                                            info.props(),
+                                        );
                                         changed.set(changed.get().wrapping_add(1));
                                     }
                                 })
@@ -594,6 +595,21 @@ impl Graph {
         }
     }
 }
+/// Takes the properties an info event sent. An event that changes them sends
+/// all of them, so one it leaves out is gone; any other sends an empty list.
+fn take_properties(
+    kept: &mut HashMap<String, String>,
+    changed: bool,
+    sent: Option<&spa::utils::dict::DictRef>,
+) {
+    if changed {
+        *kept = sent
+            .into_iter()
+            .flat_map(|sent| sent.iter())
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+    }
+}
 fn process_property<'a>(
     node: &'a Node,
     clients: &'a HashMap<u32, HashMap<String, String>>,
@@ -603,6 +619,24 @@ fn process_property<'a>(
         let client_id = node.properties.get("client.id")?.parse::<u32>().ok()?;
         clients.get(&client_id)?.get(key).map(String::as_str)
     })
+}
+/// Keeps an error of the connection for [`outcome`], except the one race that
+/// concerns a single object: PipeWire answers a bind of an object that has just
+/// gone with these codes, and the graph hears of its removal. Any other error
+/// counts whatever its id: without its registry the graph would stay empty.
+fn note_error(error: &RefCell<Option<String>>, id: u32, code: i32, message: &str) {
+    let gone = matches!(-code, libc::ENOENT | libc::ESTALE);
+    if id == pw::core::PW_ID_CORE || !gone {
+        *error.borrow_mut() = Some(message.to_owned());
+    }
+}
+/// How a round trip ended, if it did: an error that came with the server's
+/// answer, or before it, wins.
+fn outcome(error: &RefCell<Option<String>>, answered: bool) -> Option<Result<()>> {
+    match error.borrow().as_ref() {
+        Some(error) => Some(Err(crate::platform_error("reading PipeWire graph", error))),
+        None => answered.then_some(Ok(())),
+    }
 }
 fn roundtrip(
     loop_: &pw::loop_::Loop,
@@ -624,12 +658,8 @@ fn roundtrip(
         .register();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        // First: the answer and the loss of the connection can come together.
-        if let Some(error) = error.borrow().as_ref() {
-            return Err(crate::platform_error("reading PipeWire graph", error));
-        }
-        if done.get() {
-            return Ok(());
+        if let Some(outcome) = outcome(error, done.get()) {
+            return outcome;
         }
         if Instant::now() >= deadline {
             return Err(crate::platform_error(
@@ -666,13 +696,7 @@ impl LiveGraph {
         let error_slot = error.clone();
         let errors = core
             .add_listener_local()
-            .error(move |id, _, _, message| {
-                // Any other id is one object that ended before it was bound:
-                // the graph hears of its removal, and the connection goes on.
-                if id == pw::core::PW_ID_CORE {
-                    *error_slot.borrow_mut() = Some(message.to_owned());
-                }
-            })
+            .error(move |id, _, code, message| note_error(&error_slot, id, code, message))
             .register();
         let registry = core
             .get_registry_rc()
@@ -757,6 +781,13 @@ fn mic_users_from_graph(
         if !microphone_link {
             continue;
         }
+        let pid = process_property(node, clients, "application.process.id")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|pid| *pid != 0);
+        // Before the state: our own recording is never the meeting app.
+        if pid == Some(std::process::id()) {
+            continue;
+        }
         if node.running.is_none() {
             return Err(crate::platform_error(
                 "reading PipeWire graph",
@@ -765,15 +796,9 @@ fn mic_users_from_graph(
         }
         // Anonymous capture nodes are not attributable; they must not hide
         // other apps that PipeWire can identify in the same snapshot.
-        let Some(pid) = process_property(node, clients, "application.process.id")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|pid| *pid != 0)
-        else {
+        let Some(pid) = pid else {
             continue;
         };
-        if pid == std::process::id() {
-            continue;
-        }
         users.entry(pid).or_insert_with(|| MicUser {
             pid,
             bundle_id: process_property(node, clients, "application.id")
@@ -1445,18 +1470,46 @@ mod tests {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].pid, 424242);
         assert_eq!(users[0].bundle_id.as_deref(), Some("zoom"));
-        // A stream that never told its state is unknown, not off the microphone.
+        // A stream that never told its state is unknown, not off the
+        // microphone, unless it is our own.
+        let read =
+            |nodes: &HashMap<u32, Node>| mic_users_from_graph(nodes, &links, &HashMap::new());
         nodes.get_mut(&3).unwrap().running = None;
-        assert!(mic_users_from_graph(&nodes, &links, &HashMap::new()).is_err());
+        assert!(read(&nodes).is_err());
+        let own = std::process::id().to_string();
+        let properties = &mut nodes.get_mut(&3).unwrap().properties;
+        properties.insert("application.process.id".into(), own);
+        assert_eq!(read(&nodes).unwrap(), []);
     }
 
-    /// Through the real library, with a server (a desktop) or without (CI):
-    /// memory never answers "nobody" when PipeWire did not.
+    /// An app that drops its `application.id` is known by its binary, as in a
+    /// graph read afresh; an event about its state alone keeps the rest.
     #[test]
-    fn a_poll_without_a_pipewire_answer_is_unknown() {
-        let monitor = LinuxMicUsageMonitor::default();
-        let known = monitor.mic_users().is_ok();
-        assert!(known || monitor.try_mic_users_nonblocking().is_none());
+    fn a_change_of_properties_drops_the_ones_it_leaves_out() {
+        let first = properties! {"application.id" => "x", "application.process.binary" => "zoom"};
+        let second = properties! {"application.process.binary" => "zoom"};
+        let mut kept = HashMap::new();
+        take_properties(&mut kept, true, Some(first.dict()));
+        assert_eq!(kept.len(), 2);
+        take_properties(&mut kept, true, Some(second.dict()));
+        let nothing = pw::properties::PropertiesBox::new();
+        take_properties(&mut kept, false, Some(nothing.dict()));
+        let left = ("application.process.binary".into(), "zoom".into());
+        assert_eq!(kept, HashMap::from([left]));
+    }
+
+    /// Without a registry the graph stays empty while the server goes on
+    /// answering: that is unknown, not "nobody".
+    #[test]
+    fn a_registry_error_wins_over_the_answer_that_follows_it() {
+        let error = RefCell::new(None);
+        assert!(outcome(&error, false).is_none());
+        // An object that ended before it was bound concerns itself only.
+        note_error(&error, 9, -libc::ENOENT, "no global 40");
+        note_error(&error, 9, -libc::ESTALE, "no global 40 any more");
+        assert!(outcome(&error, true).unwrap().is_ok());
+        note_error(&error, 2, -libc::ENOSPC, "can't create registry resource");
+        assert!(outcome(&error, true).unwrap().is_err());
     }
 
     fn playback(pid: Option<&str>, serial: &str) -> Node {
