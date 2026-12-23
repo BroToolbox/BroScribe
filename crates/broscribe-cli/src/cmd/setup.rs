@@ -163,10 +163,12 @@ fn interview(ctx: &mut Ctx<'_>, a: &mut SetupArgs, config: &Config, lib: &Librar
 /// naming its position, so no contact of it is seeded.
 fn parse_people_file(path: &Path) -> Result<Vec<Contact>> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
+    // The byte order mark of Excel's "CSV UTF-8".
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let contacts = if text.to_ascii_uppercase().contains("BEGIN:VCARD") {
-        parse_vcard(&text)
+        parse_vcard(text)
     } else {
-        parse_csv(&text)
+        parse_csv(text)
     };
     admit_contacts(contacts, "of the people file")
 }
@@ -285,59 +287,122 @@ fn csv_fields(line: &str, separator: char) -> Vec<String> {
     fields
 }
 
-/// CSV with a header naming a `name` and an `e-mail` column, or headerless
-/// rows, where the e-mail is the cell with an address and the name the first
-/// other one.
+// The header labels of a contacts file in English, Portuguese and French,
+// without case, accents and hyphens. "Nome" or "Nom" alone holds the whole
+// name; beside "Sobrenome" or "Prénom" it holds one half.
+const FULL_NAME: &[&str] = &[
+    "name",
+    "full name",
+    "display name",
+    "contact name",
+    "nome completo",
+    "nome de exibicao",
+    "nome para exibicao",
+    "nom complet",
+    "nom d'affichage",
+    "nom affiche",
+];
+const FIRST_NAME: &[&str] = &[
+    "first name",
+    "given name",
+    "primeiro nome",
+    "nome proprio",
+    "nome",
+    "prenom",
+];
+const LAST_NAME: &[&str] = &[
+    "last name",
+    "family name",
+    "surname",
+    "sobrenome",
+    "apelido",
+    "nom de famille",
+    "nom",
+];
+const EMAIL: &[&str] = &[
+    "email",
+    "email address",
+    "mail",
+    "endereco de email",
+    "correio eletronico",
+    "courriel",
+    "adresse email",
+    "adresse mail",
+    "adresse electronique",
+    "adresse de messagerie",
+];
+
+/// The addresses of a cell that holds nothing else (Google joins two of them
+/// with `:::`).
+fn cell_addresses(cell: &str) -> Vec<&str> {
+    let parts = cell.split([':', ';', ',']).map(str::trim);
+    let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    if parts.iter().all(|part| names::is_email(part)) {
+        parts
+    } else {
+        Vec::new()
+    }
+}
+
+/// The contacts of a CSV file, read by content: the addresses of a row are its
+/// cells holding addresses, whatever their label. A header (a first row
+/// without an address and with a known label) names the name columns; without
+/// one the name is the first cell that is no address.
 fn parse_csv(text: &str) -> Vec<Contact> {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let Some(first) = lines.first() else {
+    let has_address = |row: &Vec<String>| row.iter().any(|c| !cell_addresses(c).is_empty());
+    // One separator per file, the one that sets the most addresses apart: the
+    // others can be part of a name. The comma wins a full tie.
+    let rows = [';', '\t', ',']
+        .map(|separator| -> Vec<Vec<String>> {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| csv_fields(line, separator))
+                .collect()
+        })
+        .into_iter()
+        .max_by_key(|rows| {
+            let addressed = rows.iter().filter(|row| has_address(row)).count();
+            (addressed, rows.first().map_or(0, Vec::len))
+        })
+        .unwrap_or_default();
+    let Some(first) = rows.first() else {
         return Vec::new();
     };
-    // One separator per file: the other one can be part of a name.
-    let separator = if csv_fields(first, ';').len() > 1 {
-        ';'
-    } else {
-        ','
-    };
-    let mut rows: Vec<Vec<String>> = lines.iter().map(|l| csv_fields(l, separator)).collect();
-    let header: Vec<String> = rows[0].iter().map(|h| fold(h)).collect();
-    // "mail" is also in gmail.com and in names such as Maillard: a label's
-    // row has no address, and its column has one further down.
-    let email_col = header.iter().enumerate().position(|(i, h)| {
-        h.contains("mail")
-            && rows[1..]
-                .iter()
-                .any(|row| row.get(i).is_some_and(|cell| cell.contains('@')))
-    });
-    let name_col = header
+    let labels: Vec<String> = first
         .iter()
-        .position(|h| h == "name" || h == "full name" || h == "display name")
-        .or_else(|| header.iter().position(|h| h.contains("name")));
+        .map(|cell| names::fold_search_text(cell).replace('-', ""))
+        .collect();
+    let column = |known: &[&str]| {
+        known
+            .iter()
+            .find_map(|label| labels.iter().position(|l| l == label))
+    };
+    let [full, given, family, email] = [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
     let has_header =
-        !header.iter().any(|h| h.contains('@')) && (email_col.is_some() || name_col.is_some());
-    if has_header {
-        rows.remove(0);
-    }
-    let is_address = |cell: &String| cell.contains('@') && !cell.contains(char::is_whitespace);
+        !has_address(first) && [full, given, family, email].iter().any(Option::is_some);
     rows.iter()
-        .filter_map(|row| {
-            let (name, email) = if has_header {
-                (
-                    name_col.and_then(|i| row.get(i)),
-                    email_col
-                        .and_then(|i| row.get(i))
-                        .filter(|e| e.contains('@')),
+        .skip(usize::from(has_header))
+        .map(|row| {
+            let cell =
+                |column: Option<usize>| column.and_then(|i| row.get(i)).map_or("", String::as_str);
+            let name = if !has_header {
+                row.iter()
+                    .find(|c| !c.is_empty() && cell_addresses(c).is_empty())
+                    .cloned()
+            } else if cell(full).is_empty() {
+                Some(
+                    format!("{} {}", cell(given), cell(family))
+                        .trim()
+                        .to_owned(),
                 )
             } else {
-                (
-                    row.iter()
-                        .find(|cell| !cell.is_empty() && !is_address(cell)),
-                    row.iter().find(|cell| is_address(cell)),
-                )
+                Some(cell(full).to_owned())
             };
-            let name = name.filter(|n| !n.is_empty()).cloned();
-            let emails: Vec<String> = email.cloned().into_iter().collect();
-            (name.is_some() || !emails.is_empty()).then_some(Contact { name, emails })
+            let emails = row.iter().flat_map(|c| cell_addresses(c));
+            Contact {
+                name,
+                emails: emails.map(str::to_owned).collect(),
+            }
         })
         .collect()
 }
@@ -1204,46 +1269,6 @@ mod tests {
         let c = parse_csv("Ana Example,ana@example.com\n");
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].name.as_deref(), Some("Ana Example"));
-    }
-
-    #[test]
-    fn csv_without_header_keeps_the_first_contact_and_every_name() {
-        let shown = |text: &str| -> Vec<(Option<String>, Vec<String>)> {
-            parse_csv(text)
-                .into_iter()
-                .map(|c| (c.name, c.emails))
-                .collect()
-        };
-        for domain in ["gmail.com", "hotmail.com", "company.test"] {
-            let ana = format!("ana@{domain}");
-            let bo = ("Bo Test".to_owned(), "bo@example.com".to_owned());
-            assert_eq!(
-                shown(&format!("Ana Example,{ana}\nBo Test,bo@example.com\n")),
-                [
-                    (Some("Ana Example".into()), vec![ana.clone()]),
-                    (Some(bo.0), vec![bo.1.clone()]),
-                ],
-                "{domain}"
-            );
-            assert_eq!(
-                shown(&format!("{ana}\nbo@example.com\n")),
-                [(None, vec![ana]), (None, vec![bo.1])],
-                "{domain}"
-            );
-        }
-        // A name with "mail" in it is no label, and a semicolon file may
-        // hold unquoted commas.
-        assert_eq!(
-            shown("Maillard Example;\nExample, Ana;ana@gmail.com\n"),
-            [
-                (Some("Maillard Example".into()), vec![]),
-                (Some("Example, Ana".into()), vec!["ana@gmail.com".into()]),
-            ]
-        );
-        assert_eq!(
-            shown("Name;E-mail\nExample, Ana;ana@gmail.com\n"),
-            [(Some("Example, Ana".into()), vec!["ana@gmail.com".into()])]
-        );
     }
 
     #[test]

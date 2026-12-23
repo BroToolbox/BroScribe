@@ -1065,6 +1065,114 @@ fn setup_flags_create_me_and_doctor_reports() {
 }
 
 #[test]
+fn setup_people_file_saves_every_contact_under_their_own_name() {
+    // (file, the people saved: name, addresses)
+    type People<'a> = &'a [(&'a str, &'a [&'a str])];
+    let cases: &[(&str, People<'_>)] = &[
+        // No header, with and without names.
+        (
+            "Ana Example,ana@gmail.com\nBo Test,bo@example.com\n",
+            &[
+                ("Ana Example", &["ana@gmail.com"]),
+                ("Bo Test", &["bo@example.com"]),
+            ],
+        ),
+        (
+            "ana@hotmail.com\nbo@company.test\n",
+            &[
+                ("ana@hotmail.com", &["ana@hotmail.com"]),
+                ("bo@company.test", &["bo@company.test"]),
+            ],
+        ),
+        // Google: split names, a label column, two addresses in one cell.
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value\n\
+             Ana,,Example,* Work,ana.e@example.com ::: ana@example.org,\n\
+             Ana,,Sample,,,ana.s@example.com\n",
+            &[
+                ("Ana Example", &["ana.e@example.com", "ana@example.org"]),
+                ("Ana Sample", &["ana.s@example.com"]),
+            ],
+        ),
+        // Outlook in Portuguese and French.
+        (
+            "Título;Nome;Sobrenome;Endereço de e-mail\n\
+             Sra.;Ana;Exemplo;ana.e@example.com\n;Ana;Amostra;ana.a@example.com\n",
+            &[
+                ("Ana Amostra", &["ana.a@example.com"]),
+                ("Ana Exemplo", &["ana.e@example.com"]),
+            ],
+        ),
+        (
+            "Titre;Prénom;Nom;Adresse de messagerie\n\
+             Mme;Ana;Exemple;ana.e@example.com\n;;Modèle;modele@example.com\n",
+            &[
+                ("Ana Exemple", &["ana.e@example.com"]),
+                ("Modèle", &["modele@example.com"]),
+            ],
+        ),
+        // Excel "CSV UTF-8", without and with a header; a comma in a name.
+        (
+            "\u{feff}Ana Example;ana@gmail.com\r\n",
+            &[("Ana Example", &["ana@gmail.com"])],
+        ),
+        (
+            "\u{feff}Nome;E-mail\r\nExemplo, Ana;ana@gmail.com\r\n",
+            &[("Exemplo, Ana", &["ana@gmail.com"])],
+        ),
+        (
+            "\u{feff}BEGIN:VCARD\r\nFN:Ana Example\r\nEND:VCARD\r\n",
+            &[("Ana Example", &[])],
+        ),
+        // The separator is the file's, not the first row's.
+        (
+            "Ana Example,ana@work.test;ana@gmail.com\nBo Test,bo@example.com\n",
+            &[
+                ("Ana Example", &["ana@work.test", "ana@gmail.com"]),
+                ("Bo Test", &["bo@example.com"]),
+            ],
+        ),
+        (
+            "Ari\nBo;bo@example.com\n",
+            &[("Ari", &[]), ("Bo", &["bo@example.com"])],
+        ),
+        // A header alone, or with rows that name nobody.
+        ("E-mail\n", &[]),
+        ("Email,Notes\n,Call after five\n", &[]),
+        // Names that contain "mail" and "name" are no labels.
+        (
+            "Maillard\nana@gmail.com\n",
+            &[("Maillard", &[]), ("ana@gmail.com", &["ana@gmail.com"])],
+        ),
+        (
+            "McNamee,\nBo Test,bo@example.com\n",
+            &[("Bo Test", &["bo@example.com"]), ("McNamee", &[])],
+        ),
+    ];
+    for (text, expected) in cases {
+        let f = Fixture::new();
+        let file = f.tmp.path().join("people.csv");
+        std::fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        f.json(&["setup", "--non-interactive", "--people-file", file]);
+        let mut saved: Vec<(String, Vec<String>)> = f
+            .library()
+            .list_people()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.emails))
+            .collect();
+        saved.sort();
+        let mut expected: Vec<(String, Vec<String>)> = expected
+            .iter()
+            .map(|(name, emails)| ((*name).into(), emails.iter().map(|e| (*e).into()).collect()))
+            .collect();
+        expected.sort();
+        assert_eq!(saved, expected, "{text}");
+    }
+}
+
+#[test]
 fn setup_profile_switches_the_asr_and_keeps_the_embedder() {
     let f = Fixture::new();
     let active = |v: &Value| -> Vec<String> {
