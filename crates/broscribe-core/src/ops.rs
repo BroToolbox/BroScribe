@@ -121,13 +121,14 @@ pub(crate) use person_merge::{
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
 pub use recording::{
-    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
-    RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver, StopKeepingEffect, clip_of,
-    clip_of_sample, clip_of_sample_in_meeting, confirmations_hold_recording,
-    enqueue_playback_cache, is_readable_playback_cache_name, legacy_playback_cache_sha,
-    listed_jobs, locate_clip, locate_meeting_clip_at, open_ready_playback_cache,
-    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
-    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
+    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RECORDING_CHANGED,
+    RecordingKeepCheck, RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver,
+    StopKeepingEffect, clip_of, clip_of_sample, clip_of_sample_in_meeting,
+    confirmations_hold_recording, enqueue_playback_cache, is_readable_playback_cache_name,
+    is_recording_changed, legacy_playback_cache_sha, listed_jobs, locate_clip,
+    locate_meeting_clip_at, open_ready_playback_cache, playback_cache_candidate,
+    playback_cache_job_id, playback_cache_key, playback_cache_path, ready_playback_cache,
+    recording_available_for_keep, recording_changed, recording_in_use, recording_job_in_use,
     recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
     set_recording_keep_checked,
 };

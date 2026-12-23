@@ -14,6 +14,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, names, ops};
 use broscribe_models::{Health, ModelStore, PullOptions, PullOutcome, Registry, pull};
+use broscribe_pipeline::audio::{CheckedFiles, decode_16k, decode_meeting_track, meeting_tracks};
 use serde_json::{Value, json};
 
 use super::models::{profile_models, role_name};
@@ -553,17 +554,24 @@ fn enroll_me(
     emails: &[String],
 ) -> Result<Value> {
     let deps = ctx.deps;
-    let (audio, publication, sha) = match MeetingId::parse(source.trim()) {
+    let model = config.profile.speaker_embedding.clone();
+    let embedder = deps.models.load_embedder(&model)?;
+    let mut checked = CheckedFiles::default();
+    let (samples, offset_s, publication, sha) = match MeetingId::parse(source.trim()) {
         Ok(id) => {
             let m = lib.load_meeting(&id)?;
-            let (Some(path), Some(rec)) = (lib.meeting_audio_path(&m)?, m.recording.as_ref())
+            // The first track, as recorded: tracks are never mixed for a voice.
+            let (Some(track), Some(rec)) =
+                (meeting_tracks(&m).into_iter().next(), m.recording.as_ref())
             else {
                 return Err(Error::NotFound(format!(
                     "the recording of {id} is not available"
                 )));
             };
             let sha = rec.sha256.clone();
-            (path, Some(TranscriptRevision::capture(&m)?), sha)
+            let samples = decode_meeting_track(lib, &deps.decoder, &m, &track, &mut checked)?;
+            let revision = TranscriptRevision::capture(&m)?;
+            (samples, track.offset_s, Some(revision), sha)
         }
         Err(_) => {
             let path = PathBuf::from(source);
@@ -572,26 +580,24 @@ fn enroll_me(
                     "{source} is neither a meeting ID nor an audio file"
                 )));
             }
-            let sha = broscribe_pipeline::audio::file_sha256(&path)?.0;
-            (path, None, sha)
+            let (sha, bytes) = checked.hash(&path)?;
+            let samples = decode_16k(&deps.decoder, &path)?.samples;
+            checked.check(&path, &sha, bytes)?;
+            (samples, 0.0, None, sha)
         }
     };
     let meeting_id = publication
         .as_ref()
         .map(|revision| revision.meeting().clone());
-    let model = config.profile.speaker_embedding.clone();
-    let embedder = deps.models.load_embedder(&model)?;
     ctx.note(format!(
-        "Embedding {:.1}-{:.1} s of {}…",
-        range.0,
-        range.1,
-        audio.display()
+        "Embedding {:.1}-{:.1} s of {source}…",
+        range.0, range.1,
     ));
-    let samples = broscribe_pipeline::confirm::embed_file_ranges(
-        &deps.decoder,
+    let samples = broscribe_pipeline::confirm::embed_confirmation_turns(
+        &samples,
         embedder.as_ref(),
-        &audio,
         &[range],
+        offset_s,
     )?;
     if samples.is_empty() {
         return Err(Error::InvalidInput(format!(

@@ -2578,6 +2578,7 @@
   "feedback.cause.prepare": "La préparation a échoué.",
   "feedback.cause.provider_changed": "L’autorisation du fournisseur a changé. Vérifiez le fournisseur avant de réessayer.",
   "feedback.cause.reauth": "Reconnectez-vous à votre compte.",
+  "feedback.cause.recording_changed": "Le fichier de l’enregistrement a été remplacé. Remettez l’original en place ou importez le nouveau.",
   "feedback.cause.refusal": "BroScribe n’a pas pu traiter cette demande.",
   "feedback.cause.search_changed": "L’autorisation de recherche a changé. Vérifiez les réglages de recherche et réessayez.",
   "feedback.cause.settings": "Impossible de lire le fichier de réglages de BroScribe. Corrigez-le ou supprimez-le, puis réessayez.",

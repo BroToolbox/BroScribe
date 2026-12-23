@@ -23,7 +23,7 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::centroid_of;
-use crate::audio::{TrackSource, decode_16k, decode_meeting_track, meeting_tracks};
+use crate::audio::{CheckedFiles, TrackSource, decode_16k, decode_meeting_track, meeting_tracks};
 use crate::confirm::speaker_centroid_turns;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -42,6 +42,9 @@ pub struct ReembedReport {
     pub voiceprints_kept: usize,
     /// Meetings that needed work but whose recording is not available.
     pub meetings_without_audio: usize,
+    /// Meetings with a referenced file another recording was saved over: as
+    /// with a missing file, their old voices are kept.
+    pub recordings_replaced: usize,
 }
 
 /// Recomputes centroids and voiceprints with `embedder`'s model.
@@ -154,6 +157,7 @@ fn reembed_in(
         enrollments.clear();
         prints.retain(|meeting, _| ids.contains(meeting));
     }
+    let mut checked = CheckedFiles::default();
     for home in homes {
         let Some((dir, meeting)) = attempt(&mut failed, home) else {
             continue;
@@ -213,6 +217,7 @@ fn reembed_in(
         }
         // Decode one audio track at a time and release its PCM before moving
         // to the next, avoiding holding every track in RAM simultaneously.
+        let mut replaced = false;
         let mut centroids = Vec::new();
         let mut new_prints: BTreeMap<PersonId, Vec<(Voiceprint, Voiceprint)>> = BTreeMap::new();
         for source in &available_tracks {
@@ -224,7 +229,13 @@ fn reembed_in(
             if track_speakers.is_empty() && track_prints.is_empty() {
                 continue;
             }
-            let decoded = decode_meeting_track(lib, decoders, &meeting, source);
+            let decoded = decode_meeting_track(lib, decoders, &meeting, source, &mut checked);
+            if decoded.as_ref().is_err_and(ops::is_recording_changed) {
+                replaced = true;
+                report.speakers_kept += track_speakers.len();
+                report.voiceprints_kept += track_prints.len();
+                continue;
+            }
             let Some(samples) = attempt(&mut failed, decoded) else {
                 continue;
             };
@@ -360,6 +371,7 @@ fn reembed_in(
             Ok((recomputed > 0 || added > 0, recomputed, added))
         })?;
         report.meetings_updated += usize::from(changed);
+        report.recordings_replaced += usize::from(replaced);
         report.speakers_recomputed += recomputed;
         report.speakers_kept += centroids.len() - recomputed;
         report.voiceprints_added += added;
@@ -1035,10 +1047,10 @@ mod tests {
         let recording = both.recording.as_mut().unwrap();
         recording.sources = [mic_file, file]
             .map(|path| schema::RecordingSource {
+                sha256: crate::audio::file_sha256(&path).unwrap().0,
                 path,
                 track_index: 0,
                 offset_s: 0.0,
-                sha256: recording.sha256.clone(),
             })
             .into();
         let current = Some(both.speaker_namespace.as_str());
@@ -1149,6 +1161,50 @@ mod tests {
             "{:?}",
             new.ranges
         );
+    }
+
+    /// A file kept in place can hold another recording later: its speech is
+    /// never learned, or played, as this meeting's.
+    #[test]
+    fn a_replaced_reference_file_teaches_no_voice() {
+        let fx = crate::testutil::Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+        let options = ImportOptions {
+            handling: Some(schema::Handling::Reference),
+            ..Default::default()
+        };
+        let mut set = models();
+        let id = import_file(&fx.env(), &mut set, &file, &options)
+            .unwrap()
+            .meeting_id;
+        let speaker = SpeakerId::new(1).unwrap();
+        let sample =
+            || crate::confirmation_samples(&fx.lib, &fx.chain, set.embedder.as_ref(), &id, speaker);
+        let samples = sample().unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let person = ops::with_index(&fx.lib, |tx, index| {
+            ops::name_speaker(tx, index, &id, speaker, "Ana Example", samples, model)
+        })
+        .unwrap()
+        .person_id;
+        let saved = || {
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            (meeting, fx.lib.load_voiceprints(&person).unwrap())
+        };
+        let before = saved();
+        std::fs::copy(&other, &file).unwrap();
+        for refused in [
+            sample().map(drop),
+            crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(ops::is_recording_changed(&error), "{error}");
+        }
+        // Later voice-model switches end like one with a missing file.
+        let report = reembed(&fx.lib, &fx.chain, &ToneEmbedder::new("new", 8)).unwrap();
+        assert_eq!((report.recordings_replaced, report.speakers_kept), (1, 2));
+        assert_eq!(saved(), before);
     }
 
     #[test]
