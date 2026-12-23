@@ -1181,7 +1181,8 @@ fn write_review_entry(out: &mut dyn Write, entry: &ops::ReviewEntry) -> std::io:
 /// What naming `speaker` prepares outside the lock: the fence that refuses
 /// the write if the speakers were regrouped meanwhile, the kept speaker a
 /// merged member stands for, and samples of that one's clean turns. Without
-/// the voice model or audio there are none, and ops uses the centroid.
+/// the voice model or this meeting's audio there are none, and ops uses the
+/// centroid.
 pub(super) fn sample_speaker(
     ctx: &mut Ctx<'_>,
     lib: &Library,
@@ -1200,15 +1201,13 @@ pub(super) fn sample_speaker(
         )));
     }
     let kept = ops::effective_speaker(&current, speaker);
-    let samples = match ctx.deps.models.load_embedder(model) {
-        Ok(embedder) => broscribe_pipeline::confirmation_samples(
-            lib,
-            &ctx.deps.decoder,
-            embedder.as_ref(),
-            meeting,
-            kept,
-        )?,
-        Err(e @ Error::ModelMissing(_)) => {
+    let samples = ctx.deps.models.load_embedder(model).and_then(|embedder| {
+        let decoder = &ctx.deps.decoder;
+        broscribe_pipeline::confirmation_samples(lib, decoder, embedder.as_ref(), meeting, kept)
+    });
+    let samples = match samples {
+        Ok(samples) => samples,
+        Err(e) if matches!(e, Error::ModelMissing(_)) || ops::is_recording_changed(&e) => {
             ctx.note(format!("note: {e}; using the speaker's stored centroid"));
             Vec::new()
         }

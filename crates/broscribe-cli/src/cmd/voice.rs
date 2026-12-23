@@ -1937,7 +1937,7 @@ mod tests {
         assert!(!calls.is_empty());
         for (lang, terms) in calls {
             assert_eq!(lang.as_deref(), Some("pt-BR"));
-            assert_eq!(terms, ["Ana Synthetic", "TermOne"]);
+            assert_eq!(terms, ["TermOne", "Ana Synthetic"]);
         }
     }
 }

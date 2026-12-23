@@ -2581,6 +2581,7 @@
   "feedback.cause.prepare": "A preparação falhou.",
   "feedback.cause.provider_changed": "A autorização do provedor mudou. Revise o provedor antes de tentar novamente.",
   "feedback.cause.reauth": "Entre novamente na sua conta.",
+  "feedback.cause.recording_changed": "O arquivo da gravação foi substituído. Coloque o original de volta ou importe o novo.",
   "feedback.cause.refusal": "O BroScribe não conseguiu concluir a solicitação.",
   "feedback.cause.search_changed": "A autorização da busca mudou. Revise as configurações de busca e tente novamente.",
   "feedback.cause.settings": "Não foi possível ler o arquivo de configurações do BroScribe. Corrija ou remova o arquivo e tente novamente.",
