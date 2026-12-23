@@ -14355,6 +14355,14 @@ mod tests {
                 ));
             })
             .unwrap();
+        // It stays open when the window narrows.
+        visual.simulate_resize(gpui::size(px(800.), px(900.)));
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        window
+            .update(&mut visual, |view, _, _| {
+                assert!(view.stacked && view.shown_wide && view.naming.is_some());
+            })
+            .unwrap();
         visual.simulate_keystrokes("escape");
 
         app.update(&mut visual, |state, cx| {
@@ -16958,6 +16966,9 @@ mod lane_tests {
         });
         visual.run_until_parked();
         draw(visual);
+        visual.update(|window, cx| {
+            assert_eq!(meeting.read(cx).focused_transcript_row(window), Some(0));
+        });
 
         meeting.read_with(visual, |view, _| {
             assert!(view.transcript_text_edit.is_none());
@@ -17595,8 +17606,13 @@ mod lane_tests {
         meeting.update_in(visual, |view, window, cx| {
             assert_ne!(view.shown_fence(), Some(fence));
             view.submit_transcript_text_edit(window, cx);
+            view.open_picker(NamingTarget::Speaker(fixtures::sid(1)), None, window, cx);
         });
         visual.run_until_parked();
+        visual.update(|window, cx| {
+            let picker = meeting.read(cx).picker().unwrap().read(cx);
+            assert!(picker.search_focused(window, cx), "the save took the focus");
+        });
         assert_eq!(typed(visual), None);
         assert_eq!(
             lib.load_meeting(id).unwrap().segments[0].text,
@@ -17863,5 +17879,22 @@ mod lane_tests {
             assert_eq!(view.tab, MeetingTab::Transcript);
             assert_eq!(view.focused_transcript_row(window), Some(1));
         });
+
+        // An editor on another line leaves the focused line selected.
+        crate::ui::kit::resize(visual, 1440., 900.);
+        draw(visual);
+        fixture::type_in_line(&meeting, visual, 0, "Typed");
+        meeting.update_in(visual, |view, window, cx| {
+            view.select_transcript_row(1, window, cx)
+        });
+        draw(visual);
+        crate::ui::kit::resize(visual, 800., 900.);
+        draw(visual);
+        let row = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| meeting.read(cx).focused_transcript_row(window))
+        };
+        assert_eq!(row(visual), Some(1));
+        visual.simulate_keystrokes("down");
+        assert_eq!(row(visual), Some(2));
     }
 }

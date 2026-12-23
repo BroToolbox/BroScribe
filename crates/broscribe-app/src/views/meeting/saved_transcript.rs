@@ -388,19 +388,30 @@ impl MeetingView {
         let in_rail = self.rail_focus.contains_focused(window, cx);
         let editor = if let Some(edit) = &self.transcript_text_edit {
             let field = edit.textarea.read(cx).focus_handle(cx);
-            Some((edit.segment_ids[0], field))
+            let focused = edit.form_focus.contains_focused(window, cx);
+            Some((edit.segment_ids[0], field, focused))
         } else if let Some(edit) = &self.transcript_split_edit {
-            Some((edit.segment_ids[0], edit.form_focus.clone()))
+            let focused = edit.form_focus.contains_focused(window, cx);
+            Some((edit.segment_ids[0], edit.form_focus.clone(), focused))
         } else {
             let merge = self.pending_merge.as_ref();
-            merge.map(|(ids, _)| (ids[0], self.merge_focus.clone()))
+            let focused = self.merge_has_focus(window, cx);
+            merge.map(|(ids, _)| (ids[0], self.merge_focus.clone(), focused))
         };
         if in_rail && editor.is_none() {
             self.set_tab(MeetingTab::Speakers, cx);
-        } else if self.tab == MeetingTab::Speakers && self.shown_wide {
+        } else if self.tab == MeetingTab::Speakers
+            && self.shown_wide
+            // A name picker opened outside the rail stays open.
+            && (editor.is_some() || self.naming.is_none())
+        {
             self.set_tab(self.primary_tab, cx);
         }
-        if let Some((segment, field)) = editor {
+        // Revealing the editor also selects its line, which must not leave a
+        // focus that is elsewhere on the page.
+        if let Some((segment, field, focused)) = editor
+            && (in_rail || focused)
+        {
             self.reveal_transcript_segment(segment, false, window, cx);
             if in_rail {
                 field.focus(window, cx);
@@ -989,12 +1000,13 @@ impl MeetingView {
             },
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
-                    if view
+                    if let Some(edit) = view
                         .transcript_text_edit
                         .as_ref()
-                        .is_some_and(|e| e.generation == edit_generation)
+                        .filter(|e| e.generation == edit_generation)
                     {
-                        view.finish_transcript_text_edit(true, window, cx);
+                        let had_focus = edit.form_focus.contains_focused(window, cx);
+                        view.finish_transcript_text_edit(had_focus, window, cx);
                     }
                     view.remember_identity(
                         history_target,
@@ -1099,12 +1111,13 @@ impl MeetingView {
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
                     if let Some(gen_id) = closing_generation
-                        && view
+                        && let Some(edit) = view
                             .transcript_text_edit
                             .as_ref()
-                            .is_some_and(|e| e.generation == gen_id)
+                            .filter(|e| e.generation == gen_id)
                     {
-                        view.finish_transcript_text_edit(true, window, cx);
+                        let had_focus = edit.form_focus.contains_focused(window, cx);
+                        view.finish_transcript_text_edit(had_focus, window, cx);
                     }
                     view.remember_identity(
                         history_target,
