@@ -1,4 +1,4 @@
-use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, config::Config, ops};
+use broscribe_core::{Error, Library, PersonId, Result, config::Config, ops};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -252,11 +252,8 @@ pub(super) fn reopen(
             "give both --meeting and --speaker".into(),
         ));
     }
-    let mid = meeting_ref.as_deref().map(MeetingId::parse).transpose()?;
-    let sid = speaker_ref
-        .as_deref()
-        .map(|s| s.parse::<SpeakerId>())
-        .transpose()?;
+    let mid = meeting_ref.as_deref().map(super::meeting_id).transpose()?;
+    let sid = speaker_ref.as_deref().map(super::speaker_id).transpose()?;
     let model = &config.profile.speaker_embedding;
     let (person_id, reopened) = lib.write(|tx| {
         let person_id = find_person_id(tx.library(), &person_ref)?;
