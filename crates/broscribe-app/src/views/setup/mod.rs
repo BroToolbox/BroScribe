@@ -14,7 +14,8 @@
 //! cancel and close; folders of earlier processes removed by
 //! [`remove_orphan_capture_dirs`]), and pause app playback first. A capture
 //! keeps the device it was recorded on (the helper names the one it opened),
-//! which is what the enrollment records. Device opens and stops run off the
+//! which is what the enrollment records; a sample recorded on the default
+//! microphone stores no device. Device opens and stops run off the
 //! UI thread, and drawing the meter never locks the audio buffer. The meter
 //! redraws at most 10 times a second and only when what it shows changed
 //! (level, clipping or elapsed second), so elapsed time also advances in

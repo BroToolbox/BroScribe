@@ -358,6 +358,14 @@ mod tests {
                 "Laptop Audio Controller Speaker + Headphones",
                 Setup::SpeakersMic,
             ),
+            (
+                "Laptop Audio Controller Speaker + Headphones + Headset",
+                Setup::SpeakersMic,
+            ),
+            (
+                "Laptop Audio Controller Headset + Speaker",
+                Setup::SpeakersMic,
+            ),
             ("Speakers / Headphones (Laptop Audio)", Setup::SpeakersMic),
             ("Speakers and Headphones", Setup::SpeakersMic),
             ("Headphones / Speakers", Setup::SpeakersMic),
