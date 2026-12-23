@@ -573,7 +573,10 @@ pub fn check_speaker_fence_at(
     meeting_id: &MeetingId,
     fence: &SpeakerFence,
 ) -> Result<()> {
-    check_speaker_fence(&tx.library().load_meeting(meeting_id)?, fence)
+    check_speaker_fence(
+        &tx.library().load_meeting_without_segments(meeting_id)?,
+        fence,
+    )
 }
 
 /// The meeting, if grouping may change it now: processing done and no job

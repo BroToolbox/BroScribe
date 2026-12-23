@@ -77,7 +77,6 @@
   "generate.needs_provider": "Os resumos precisam de um provedor de IA",
   "generate.providers_off": "Os provedores de IA vêm desativados. Ative um para obter resumos, decisões e ações. Nada é enviado antes do início da geração.",
   "generate.questions": "Liste as questões em aberto",
-  "generate.ready": "{provider} pode gerar um resumo, as decisões e as ações a partir desta transcrição.",
   "generate.refresh_hint": "Obter a lista atual de modelos do provedor",
   "generate.regenerate": "Gerar novamente",
   "generate.regenerate_title": "Gerar novamente o resumo, as decisões e as ações",
@@ -2237,10 +2236,6 @@
   "meeting.identity.conflict": "Há nomes conflitantes para algumas vozes.",
   "meeting.identity.conflict_help": "Confira as vozes em Quem falou.",
   "meeting.identity.landmark": "Reunião: {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voz sem nome.",
-    "other": "{n} vozes sem nome."
-  },
   "meeting.line.already_original": "O texto original já estava visível.",
   "meeting.line.bookmark": "Marcador",
   "meeting.line.control_click": "Control + clique",
@@ -2388,7 +2383,6 @@
   "meeting.voice.name_at": "Atribuir nome à linha em {time}",
   "meeting.voice.name_for": "Atribuir nome… {voice}",
   "meeting.voice.name_for_line": "Nome para a linha em {time}",
-  "meeting.voice.name_line": "Atribuir nome a esta linha",
   "meeting.voice.new": "Nova voz ({voice})",
   "meeting.voice.no_audio": "Não há gravação para reproduzir.",
   "meeting.voice.no_recording": "Não é possível ouvir as amostras de voz. Esta reunião não tem gravação.",
@@ -3418,26 +3412,6 @@
   "nav.actions": "Ações",
   "nav.activity": "Atividade",
   "nav.activity_with_status": "Atividade, {status}",
-  "nav.activity.running": {
-    "one": "{n} em andamento",
-    "other": "{n} em andamento"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} aguardando",
-    "other": "{n} aguardando"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} precisa da sua confirmação",
-    "other": "{n} precisam da sua confirmação"
-  },
-  "nav.activity.failed": {
-    "one": "{n} falhou",
-    "other": "{n} falharam"
-  },
-  "nav.activity.attention": {
-    "one": "{n} precisa de atenção",
-    "other": "{n} precisam de atenção"
-  },
   "library.list.title": "Biblioteca",
   "library.list.controls_aria": "Filtros e ordenação das reuniões",
   "library.list.search": "Buscar nos filtros",
@@ -5275,7 +5249,6 @@
     "other": "Baixa semelhança da voz em {below} de {n} gravações de referência."
   },
   "people.section.closer": "Parece mais com a voz de {name} · semelhança {score}.",
-  "people.section.voice_number": "Voz {number}",
   "people.section.source_title": "{kind} · “{title}”",
   "people.section.find_directory": "Buscar no diretório…",
   "people.section.directory_title": "Buscar no diretório",
@@ -5506,7 +5479,6 @@
   "review.choose": "Escolha quem é {voice}",
   "review.dismiss_group": "Dispense as vozes selecionadas sem nomeá-las. Você pode restaurá-las em Dispensados.",
   "review.dismiss_help": "Dispense {voice} sem nomeá-la. Você pode restaurá-la em Dispensados.",
-  "review.more": "Mais",
   "review.more_for": "Mais opções para {speaker}",
   "review.more_actions": "Mais ações",
   "review.restore_help": "Restaurar {label} na fila de revisão",
@@ -5743,7 +5715,6 @@
   "review.redo_dismiss_error": "Não foi possível refazer a dispensa.",
   "review.undo_dismiss_error": "Não foi possível desfazer a dispensa.",
   "review.undid_live": "Nome atribuído durante a gravação desfeito.",
-  "review.short_failed": "Não foi possível dispensar as vozes curtas.",
   "review.occurrences": {
     "one": "{n} ocorrência",
     "other": "{n} ocorrências"

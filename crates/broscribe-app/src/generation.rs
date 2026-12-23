@@ -131,8 +131,8 @@ fn input_text(input: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 /// Reads `job` and, once it is finished, the meeting's result for `target`.
-/// Reads `job.json` and `meeting.json` (without deserializing word timings):
-/// background executor only.
+/// Reads `job.json` and `meeting.json` (without its transcript): background
+/// executor only.
 pub fn read_job(
     lib: &Library,
     job: &JobId,
@@ -164,7 +164,7 @@ impl<'a> GenerationBatchReader<'a> {
     }
 
     /// Like [`read_job`], also returning the meeting's title from the same
-    /// word-stripped meeting read when the job is terminal (skipping the
+    /// segment-free meeting read when the job is terminal (skipping the
     /// meeting read for pending, retrying, cancelled, superseded, and error
     /// outcomes).
     pub(crate) fn read_job_with_title(
@@ -189,7 +189,7 @@ impl<'a> GenerationBatchReader<'a> {
         let load_title = || {
             with_title
                 .then(|| {
-                    lib.load_meeting_without_words(meeting)
+                    lib.load_meeting_without_segments(meeting)
                         .ok()
                         .and_then(|m| m.title)
                 })
@@ -201,7 +201,7 @@ impl<'a> GenerationBatchReader<'a> {
                 Err(e) => return (Err(e), None),
             }
         }
-        let finished = || match lib.load_meeting_without_words(meeting) {
+        let finished = || match lib.load_meeting_without_segments(meeting) {
             Ok(m) => {
                 let created = target.result_created(&m);
                 let title = with_title.then_some(m.title).flatten();

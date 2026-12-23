@@ -1752,35 +1752,44 @@ impl AppState {
             )
             .collect();
         self.job_meeting_titles.retain(|id, _| ids.contains(id));
-        for id in ids {
-            if self.job_meeting_titles.contains_key(&id) {
-                continue;
-            }
-            self.job_meeting_titles.insert(id.clone(), None);
-            let library = self.library.clone();
-            let task = self.cli.spawn(cx.background_executor(), {
-                let id = id.clone();
-                async move {
+        let missing: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !self.job_meeting_titles.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.job_meeting_titles
+            .extend(missing.iter().map(|id| (id.clone(), None)));
+        let library = self.library.clone();
+        let task = self.cli.spawn(cx.background_executor(), async move {
+            let lookup = library.meeting_lookup_tolerant().ok();
+            missing
+                .into_iter()
+                .map(|id| {
                     // A loaded, untitled meeting is distinct from a missing one.
-                    library
-                        .load_meeting_without_words(&id)
-                        .ok()
-                        .map(|meeting| meeting.title.unwrap_or_default())
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                let title = task.await;
-                let _ = this.update(cx, |state, cx| {
+                    let title = lookup
+                        .as_ref()
+                        .and_then(|lookup| lookup.load_without_segments(&id).ok())
+                        .map(|meeting| meeting.title.unwrap_or_default());
+                    (id, title)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let titles = task.await;
+            let _ = this.update(cx, |state, cx| {
+                for (id, title) in titles {
                     if let Some(entry) = state.job_meeting_titles.get_mut(&id)
                         && *entry != title
                     {
                         *entry = title;
                         cx.notify();
                     }
-                });
-            })
-            .detach();
-        }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn cli(&self) -> &CliRunner {
@@ -3849,6 +3858,44 @@ mod tests {
             assert_eq!(jobs.ui_updates, 2);
             assert!(jobs.active.is_empty());
             assert_eq!(jobs.completed, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_batch_of_job_titles_scans_the_folders_once(cx: &mut TestAppContext) {
+        #[cfg(debug_assertions)]
+        use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
+        use broscribe_core::schema::{self, Meeting, Source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let (lib, tx) = state.read_with(cx, |s, _| (s.library().clone(), s.worker.sender()));
+        let id = |n: u32| MeetingId::parse(&format!("m-00000{n}")).unwrap();
+        lib.write(|tx| {
+            for (n, title) in [(1, Some("Synthetic plan")), (2, None)] {
+                let mut meeting = Meeting::new(id(n), Source::Import, schema::now());
+                meeting.title = title.map(str::to_owned);
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        #[cfg(debug_assertions)]
+        reset_read_counters();
+        // The third meeting does not exist.
+        for n in 1..=3 {
+            tx.send(line(&format!(
+                r#"{{"event":"job_failed","job_id":"j-00000{n}","kind":"enrich","meeting_id":"{}","message":"Synthetic failure"}}"#,
+                id(n)
+            )));
+        }
+        cx.run_until_parked();
+        #[cfg(debug_assertions)]
+        assert_eq!(scan_meeting_folders_count(), 1);
+        state.read_with(cx, |s, _| {
+            let titles = [1, 2, 3].map(|n| s.job_meeting_title(&id(n)));
+            assert_eq!(titles, [Some("Synthetic plan"), Some(""), None]);
         });
     }
 
