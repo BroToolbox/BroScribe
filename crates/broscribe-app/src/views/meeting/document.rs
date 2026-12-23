@@ -583,4 +583,21 @@ mod tests {
             &["Save notes", "Discard edits"],
         );
     }
+
+    #[gpui::test]
+    fn reopening_keeps_the_main_tab_shown_beside_the_rail(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        let id = meeting.update(visual, |view, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            view.meeting_id.clone()
+        });
+        kit::dialog_gate::click(visual, "speaker-details-1", gpui::Role::Button);
+        drop(meeting);
+        app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        app.update(visual, |state, cx| state.navigate(Route::meeting(id), cx));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("meeting-about").is_some());
+    }
 }

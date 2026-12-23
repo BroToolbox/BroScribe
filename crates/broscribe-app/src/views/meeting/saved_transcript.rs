@@ -296,6 +296,8 @@ impl MeetingView {
             self.transcript_list.splice(0..1, 0);
         }
         self.stacked = stacked;
+        // The rail its menu was placed in moved or went away.
+        self.speaker_menu = None;
         // An untouched meeting starts at the top, including its header.
         if scroll.item_ix == 0 && scroll.offset_in_item == gpui::Pixels::ZERO {
             self.place_transcript().scroll_to(scroll);
@@ -1339,7 +1341,7 @@ impl MeetingView {
                     }
                     let should_focus = had_focus
                         && !view.find_open
-                        && view.tab == MeetingTab::Transcript
+                        && view.transcript_visible()
                         && view.naming.is_none()
                         && view.rename.is_none();
                     if closed_same
@@ -2590,7 +2592,7 @@ impl MeetingView {
                 let fence = fence.clone();
                 kit::MenuItem::new(label).on_click(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.tab == MeetingTab::Transcript
+                        if this.transcript_visible()
                             && !this.translation.active()
                             && (!this.embedded || this.on_current_meeting(cx))
                             && this.shown_fence().as_ref() == Some(&fence)
@@ -2736,7 +2738,7 @@ impl MeetingView {
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
                     let view = view.read(cx);
-                    if view.tab == MeetingTab::Transcript
+                    if view.transcript_visible()
                         && view.naming_generation == generation
                         && view.active_transcript_row() == Some(ix)
                         && view.state.read(cx).route().selected_meeting() == Some(&view.meeting_id)

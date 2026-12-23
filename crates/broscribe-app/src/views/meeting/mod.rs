@@ -3150,7 +3150,7 @@ pub struct MeetingView {
 impl MeetingView {
     pub(crate) fn detail_focus(&self) -> &gpui::FocusHandle {
         self.active_transcript_row()
-            .filter(|_| self.tab == MeetingTab::Transcript)
+            .filter(|_| self.transcript_visible())
             .map_or(&self.detail_focus, |ix| &self.transcript_rows[ix])
     }
 
@@ -3297,7 +3297,12 @@ impl MeetingView {
             cx.on_release(move |this, cx| {
                 let place = crate::state::MeetingPlace {
                     notes_draft: this.notes.draft(this.state.read(cx).library().root(), cx),
-                    tab: this.tab,
+                    // The rail sits beside the main tab in a wide window.
+                    tab: if this.tab == MeetingTab::Speakers && !this.stacked {
+                        this.primary_tab
+                    } else {
+                        this.tab
+                    },
                     playback_s: this.playback.position_s,
                     transcript: this.transcript_scroll_top(),
                     overview: this.enrichment_scroll.offset(),
@@ -3691,6 +3696,18 @@ impl MeetingView {
         self.tab
     }
 
+    /// Whether the transcript is on screen. A wide window keeps the main tab
+    /// beside the Speakers rail, whichever of the two was used last.
+    fn transcript_visible(&self) -> bool {
+        self.tab == MeetingTab::Transcript
+            || (!self.stacked && self.primary_tab == MeetingTab::Transcript)
+    }
+
+    /// Whether the Speakers rail is on screen.
+    fn speakers_visible(&self) -> bool {
+        !self.stacked || self.tab == MeetingTab::Speakers
+    }
+
     fn visible_tabs(&self) -> &'static [(MeetingTab, Key)] {
         if self.stacked {
             &MEETING_TABS
@@ -3755,7 +3772,7 @@ impl MeetingView {
             self.speaker_menu = None;
             // Pickers live on the tab they were opened from.
             self.end_naming(cx);
-            if tab != MeetingTab::Transcript {
+            if !self.transcript_visible() {
                 self.close_merge(cx);
                 let was_editing =
                     self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
@@ -4453,7 +4470,7 @@ impl MeetingView {
         }
         if let Some((seg_id, focus_row)) = self.pending_focus_segment.take()
             && focus_row
-            && self.tab == MeetingTab::Transcript
+            && self.transcript_visible()
             && !self.find_open
             && self.transcript_text_edit.is_none()
             && self.transcript_split_edit.is_none()
@@ -6644,8 +6661,7 @@ impl MeetingView {
     }
 
     fn cancel_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let transcript_visible = self.tab == MeetingTab::Transcript
-            || (!self.stacked && self.primary_tab == MeetingTab::Transcript);
+        let transcript_visible = self.transcript_visible();
         let find_focused = self.find_open
             && transcript_visible
             && self.find_input.read(cx).focus_handle(cx).is_focused(window);
@@ -7042,12 +7058,12 @@ impl MeetingView {
         let Some(session) = self.naming.as_ref().filter(|n| n.generation == generation) else {
             return;
         };
-        let tab = match session.target {
-            NamingTarget::Speaker(_) => MeetingTab::Speakers,
-            NamingTarget::Line { .. } => MeetingTab::Transcript,
+        let visible = match session.target {
+            NamingTarget::Speaker(_) => self.speakers_visible(),
+            NamingTarget::Line { .. } => self.transcript_visible(),
         };
         let current = matches!(self.state.read(cx).route(), Route::Meeting { id } if *id == self.meeting_id)
-            && self.tab == tab
+            && visible
             && self
                 .data
                 .as_ref()
@@ -7318,7 +7334,7 @@ impl MeetingView {
     }
 
     fn dismiss_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab == MeetingTab::Speakers
+        if self.speakers_visible()
             && let Some(session) = self.naming.as_ref()
             && matches!(session.target, NamingTarget::Speaker(_))
         {
@@ -17446,6 +17462,68 @@ mod lane_tests {
                 "recurring voice promotion in another meeting must promote S9 in open meeting: {review:?}"
             );
             assert!(!review.too_short.contains(&sid(9)));
+        });
+    }
+
+    #[gpui::test]
+    fn transcript_actions_work_after_using_the_speakers_rail(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Word;
+        let (meeting, visual, _app, _lib, _s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let segment = &mut meeting.segments[0];
+                segment.text = "Alpha bravo".into();
+                segment.words = [("Alpha", 5.0), ("bravo", 6.5)]
+                    .map(|(text, start)| Word {
+                        text: text.into(),
+                        start,
+                        end: start + 1.0,
+                    })
+                    .into();
+            });
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        fixture::click_meeting_control(visual, "speaker-details-1");
+        visual.simulate_keystrokes("escape");
+        meeting.update_in(visual, |view, window, cx| {
+            assert!(!view.stacked);
+            assert_eq!(
+                (view.tab, view.primary_tab),
+                (MeetingTab::Speakers, MeetingTab::Transcript)
+            );
+            view.select_transcript_row(1, window, cx);
+            assert!(view.detail_focus() == &view.transcript_rows[1]);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("shift-f10");
+        let copy = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::MenuItem) && node.label() == Some("Copy line")
+                })
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(copy, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        assert!(copied.is_some_and(|text| text.ends_with("line 2")));
+
+        // A split hands focus to the new line, still beside the rail.
+        meeting.update_in(visual, |view, window, cx| {
+            assert_eq!(view.tab, MeetingTab::Speakers);
+            view.open_transcript_split_edit(0, window, cx);
+            view.submit_transcript_split_edit(window, cx);
+        });
+        visual.run_until_parked();
+        meeting.update_in(visual, |view, window, _| {
+            assert_eq!(view.data.as_ref().unwrap().lines[1].text, "bravo");
+            assert_eq!(view.focused_transcript_row(window), Some(1));
         });
     }
 }

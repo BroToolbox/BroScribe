@@ -30,7 +30,7 @@ pub(super) type RecheckRevision = (JobId, u64, u64, Option<JobState>);
 pub(super) struct OpenSpeakerMenu {
     pub(super) speaker: SpeakerId,
     pub(super) fence: SpeakerFence,
-    popup: kit::RowPopup,
+    pub(super) popup: kit::RowPopup,
 }
 
 #[derive(Clone)]
@@ -461,24 +461,16 @@ impl MeetingView {
 
     fn reveal_speaker(&self, index: usize) {
         if let Some(bounds) = self.speaker_rows_bounds.bounds_for_item(index) {
-            let viewport = if self.stacked {
-                self.transcript_list.viewport_bounds()
-            } else {
-                self.enrichment_scroll.bounds()
-            };
+            let viewport = self.rail_scroll.bounds();
             let mut delta = gpui::Pixels::ZERO;
             if bounds.top() < viewport.top() {
                 delta = viewport.top() - bounds.top();
             } else if bounds.bottom() > viewport.bottom() {
                 delta = -((bounds.bottom() - viewport.bottom()).min(bounds.top() - viewport.top()));
             }
-            if self.stacked {
-                self.place_transcript().scroll_by(-delta);
-            } else {
-                let mut offset = self.enrichment_scroll.offset();
-                offset.y += delta;
-                self.enrichment_scroll.set_offset(offset);
-            }
+            let mut offset = self.rail_scroll.offset();
+            offset.y += delta;
+            self.rail_scroll.set_offset(offset);
         }
     }
 
@@ -486,12 +478,7 @@ impl MeetingView {
         let Some(current) = self.speaker_rows_bounds.bounds_for_item(index) else {
             return step(index, last + 1, down);
         };
-        let viewport = if self.stacked {
-            self.transcript_list.viewport_bounds()
-        } else {
-            self.enrichment_scroll.bounds()
-        };
-        let page = viewport.size.height.max(px(1.));
+        let page = self.rail_scroll.bounds().size.height.max(px(1.));
         let distance = |other| {
             self.speaker_rows_bounds
                 .bounds_for_item(other)
@@ -651,11 +638,7 @@ impl MeetingView {
         } else {
             self.speaker_list_focus.clone()
         };
-        let viewport = if self.stacked {
-            self.transcript_list.viewport_bounds()
-        } else {
-            self.enrichment_scroll.bounds()
-        };
+        let viewport = self.rail_scroll.bounds();
         let position = position.unwrap_or_else(|| {
             self.speaker_rows_bounds
                 .bounds_for_item(index)
@@ -695,9 +678,7 @@ impl MeetingView {
                 let opener = opener.clone();
                 move |window: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.tab == MeetingTab::Speakers
-                            && this.shown_fence() == Some(fence.clone())
-                        {
+                        if this.speakers_visible() && this.shown_fence() == Some(fence.clone()) {
                             opener.focus(window, cx);
                             this.close_speaker_menu(window, cx);
                             match &command {
@@ -1567,7 +1548,6 @@ impl MeetingView {
                         .test_support(),
                 )
             }));
-        let menu = self.speaker_menu.as_ref().map(|open| open.popup.render());
         div()
             .id("speakers")
             .flex()
@@ -1659,7 +1639,6 @@ impl MeetingView {
                     .children(self.speakers_without_evidence(data, cx))
                     .test_support(),
             )
-            .children(menu)
             .into_any_element()
     }
 }
@@ -2471,5 +2450,95 @@ mod tests {
             menu_items.iter().any(|item| item == "Not this person"),
             "confirmed speaker menu must contain 'Not this person', got {menu_items:?}"
         );
+    }
+
+    fn menu_item(visual: &mut VisualTestContext, label: &str) -> gpui::Bounds<Pixels> {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::MenuItem) && node.label() == Some(label))
+                .unwrap_or_else(|| panic!("no command {label:?}"))
+                .bounds()
+        })
+    }
+
+    #[gpui::test]
+    fn wide_rail_speaker_menu_acts_beside_the_transcript(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            super::super::tests::open_edited_rooted(cx, |_, _| {});
+        click_meeting_control(visual, "speaker-more-2");
+        view.read_with(visual, |view, _| {
+            assert!(!view.stacked && view.speaker_menu.is_some());
+            assert_eq!(view.tab, MeetingTab::Transcript);
+        });
+        let item = menu_item(visual, "Can't tell").center();
+        visual.simulate_click(item, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(view.read_with(visual, |view, _| view.speaker_menu.is_none()));
+        let saved = lib.load_meeting(&fixture.meeting).unwrap();
+        assert!(saved.speaker(sid(2)).unwrap().review_dismissed_at.is_some());
+    }
+
+    #[gpui::test]
+    fn speaker_keys_scroll_the_rail_that_holds_the_list(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) =
+            super::super::tests::open_edited_rooted(cx, |meeting, _| {
+                for n in 4..=24 {
+                    let mut speaker = meeting.speakers[1].clone();
+                    speaker.id = sid(n);
+                    speaker.talk_s = 1.0 / f64::from(n);
+                    meeting.speakers.push(speaker);
+                    let mut segment = meeting.segments[0].clone();
+                    segment.id = n;
+                    segment.speaker = Some(sid(n));
+                    segment.start = f64::from(n) * 5.0;
+                    segment.end = segment.start + 3.0;
+                    meeting.segments.push(segment);
+                }
+            });
+        visual.update(|_, cx| {
+            let keys = crate::ui::keymap::key_bindings_for(HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        for (width, stacked) in [(1440., false), (800., true)] {
+            crate::ui::kit::resize(visual, width, 900.);
+            visual.update(draw_and_read);
+            view.update_in(visual, |view, window, cx| {
+                assert_eq!(view.stacked, stacked);
+                view.focus_about(about::Section::Speakers, window, cx);
+                view.speaker_list_focus.focus(window, cx);
+            });
+            visual.update(draw_and_read);
+            let selected_is_shown = |visual: &mut VisualTestContext, key: &str| {
+                visual.simulate_keystrokes(key);
+                visual.update(draw_and_read);
+                view.read_with(visual, |view, _| {
+                    let rows = &view.data.as_ref().unwrap().speakers;
+                    let index = rows
+                        .iter()
+                        .position(|row| Some(row.id) == view.selected_speaker)
+                        .unwrap();
+                    let row = view.speaker_rows_bounds.bounds_for_item(index).unwrap();
+                    let rail = view.rail_scroll.bounds();
+                    assert!(
+                        row.top() >= rail.top() - px(1.) && row.bottom() <= rail.bottom() + px(1.),
+                        "{width} {key}: {row:?} outside {rail:?}"
+                    );
+                    (index, rows.len() - 1)
+                })
+            };
+            let (index, last) = selected_is_shown(visual, "end");
+            assert_eq!(index, last);
+            assert_eq!(selected_is_shown(visual, "home").0, 0);
+            let (index, last) = selected_is_shown(visual, "pagedown");
+            assert!(index > 1 && index < last, "{width}: {index}");
+            selected_is_shown(visual, "end");
+            visual.simulate_keystrokes("shift-f10");
+            let menu = menu_item(visual, "Can't tell");
+            let rail = view.read_with(visual, |view, _| view.rail_scroll.bounds());
+            assert!(rail.contains(&menu.origin), "{width}: {menu:?} {rail:?}");
+            visual.simulate_keystrokes("escape");
+        }
     }
 }
