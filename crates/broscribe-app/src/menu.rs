@@ -739,7 +739,10 @@ pub fn sync_taskbar(
             Ok(()) => {
                 status.taskbars.insert(id, (state, description));
             }
-            Err(error) => tracing::warn!(code = error.code(), "setting taskbar recording overlay"),
+            Err(error) => {
+                status.taskbars.remove(&id);
+                tracing::warn!(code = error.code(), "setting taskbar recording overlay");
+            }
         }
     });
 }
@@ -803,11 +806,14 @@ impl StatusSources {
         let InstalledStatus { item, shown, .. } = &mut *status;
         let Some(item) = item.as_mut() else { return };
         let next = self.presentation(cx);
-        if let Err(error) = next.apply(item.as_mut(), shown.as_ref()) {
-            tracing::warn!(%error, "status item");
-        } else {
-            *shown = Some(next);
-        }
+        // A refused update may be half applied: the next refresh sets everything.
+        *shown = match next.apply(item.as_mut(), shown.as_ref()) {
+            Ok(()) => Some(next),
+            Err(error) => {
+                tracing::warn!(%error, "status item");
+                None
+            }
+        };
     }
 
     fn config_presentation(&self, cx: &App) -> (bool, bool) {
@@ -4817,6 +4823,91 @@ mod tests {
         fn set_badge_count(&mut self, n: usize) -> broscribe_platform::Result<()> {
             self.0.borrow_mut().set_badge_count(n)
         }
+        fn set_taskbar_state(
+            &mut self,
+            window: &dyn broscribe_platform::overlay::HasWindowHandle,
+            state: TaskbarState,
+            description: &'static str,
+        ) -> broscribe_platform::Result<()> {
+            self.0
+                .borrow_mut()
+                .set_taskbar_state(window, state, description)
+        }
+    }
+
+    /// A tray or taskbar that took the recording mark and then failed must
+    /// lose the mark again when the recording ends.
+    #[gpui::test]
+    fn a_half_applied_recording_indicator_goes_away_with_the_recording(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let (tx, _clicks) = futures::channel::mpsc::unbounded();
+        let tray = Rc::new(RefCell::new(FakeStatusItem::new(tx)));
+        cx.update(|cx| {
+            let daemon = DaemonClient::detached(std::sync::Arc::new(Unreachable), cx);
+            let notifications = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().into(),
+                cx,
+            );
+            let sources = StatusSources {
+                agent: cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx)),
+                state,
+                daemon: daemon.clone(),
+                notifications,
+            };
+            let status = Rc::new(RefCell::new(InstalledStatus {
+                item: Some(Box::new(SharedStatusItem(tray.clone()))),
+                mac_factory: None,
+                wanted: true,
+                shown: None,
+                taskbars: HashMap::new(),
+            }));
+            cx.set_global(TaskbarStatus(status.clone()));
+            let window = cx
+                .open_window_sync(gpui::WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|_| gpui::Empty);
+                    cx.new(|cx| gpui::component::Root::new(view, window, cx))
+                })
+                .unwrap();
+            daemon.update(cx, |daemon, _| daemon.connected = true);
+            sources.refresh(&status, cx);
+            sync_taskbar(window, None, cx);
+            let idle = tray.borrow().title.clone();
+
+            daemon.update(cx, |daemon, _| {
+                daemon.panel.recording = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "session_id": "synthetic", "status": "recording",
+                        "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 14.,
+                        "health": { "tracks": [] },
+                    }))
+                    .unwrap(),
+                );
+            });
+            tray.borrow_mut().refuse_next = true;
+            sources.refresh(&status, cx);
+            tray.borrow_mut().refuse_next = true;
+            sync_taskbar(window, Some(RecordingStatus::Recording), cx);
+            assert_eq!(tray.borrow().icon, StatusIcon::Recording);
+
+            daemon.update(cx, |daemon, _| daemon.panel.recording = None);
+            sources.refresh(&status, cx);
+            sync_taskbar(window, None, cx);
+            let tray = tray.borrow();
+            assert_eq!((tray.icon, &tray.title), (StatusIcon::Idle, &idle));
+            assert_eq!(
+                *tray.taskbar_states.lock().unwrap(),
+                [
+                    TaskbarState::None,
+                    TaskbarState::Recording,
+                    TaskbarState::None
+                ]
+            );
+        });
     }
 
     #[gpui::test]
