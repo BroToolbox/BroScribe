@@ -9,8 +9,8 @@ use broscribe_platform::{
     AudioEncoder, DecoderChain, EncodeSettings, EncodedTrack, EncoderTrack, PcmSink, PcmSource,
 };
 
-use crate::journal::{SessionManifest, SessionState, Track, load_manifest};
-use crate::timeline::{Timeline, TimelineOptions, TrackStream};
+use crate::journal::Track;
+use crate::timeline::{Timeline, TrackStream};
 use crate::{Error, Result};
 
 /// What was encoded for one track.
@@ -38,14 +38,6 @@ pub struct TrackVerification {
     pub sample_rate: u32,
     pub frames: u64,
     pub rms: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FinalizeReport {
-    pub manifest: SessionManifest,
-    pub timeline: Timeline,
-    pub encoded: EncodeReport,
-    pub verified: Vec<TrackVerification>,
 }
 
 /// Measures what flows through a source.
@@ -272,55 +264,11 @@ pub fn verify(decoders: &DecoderChain, report: &EncodeReport) -> Result<Vec<Trac
         .collect()
 }
 
-/// Plans the timeline of the stopped journal in `dir`, encodes it to `out`
-/// and verifies the result; a file that fails verification is removed.
-/// The journal is left in place.
-pub fn finalize(
-    dir: &Path,
-    out: &Path,
-    encoder: &dyn AudioEncoder,
-    decoders: &DecoderChain,
-    options: &TimelineOptions,
-) -> Result<FinalizeReport> {
-    let manifest = load_manifest(dir)?;
-    if manifest.state != SessionState::Stopped {
-        return Err(Error::InvalidInput(format!(
-            "recording session {} has not stopped (recover it first)",
-            manifest.session_id
-        )));
-    }
-    if options.cutoff.is_some() {
-        return Err(Error::InvalidInput(
-            "final audio covers the whole journal; a cutoff is for process-now jobs".into(),
-        ));
-    }
-    let timeline = Timeline::plan(dir, &manifest, options)?;
-    if timeline.frames == 0 {
-        return Err(Error::InvalidInput(format!(
-            "recording session {} captured no audio",
-            manifest.session_id
-        )));
-    }
-    let encoded = encode(&timeline, out, encoder)?;
-    let verified = match verify(decoders, &encoded) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(out);
-            return Err(e);
-        }
-    };
-    Ok(FinalizeReport {
-        manifest,
-        timeline,
-        encoded,
-        verified,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::{JournalWriter, SessionMeta};
+    use crate::journal::{JournalWriter, SessionMeta, load_manifest};
+    use crate::timeline::TimelineOptions;
     use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
 
     fn stopped_journal(root: &Path) -> PathBuf {
@@ -334,6 +282,11 @@ mod tests {
         dir
     }
 
+    fn timeline(dir: &Path) -> Timeline {
+        let manifest = load_manifest(dir).unwrap();
+        Timeline::plan(dir, &manifest, &TimelineOptions::default()).unwrap()
+    }
+
     #[test]
     fn encodes_two_tracks_and_verifies_each() {
         let root = tempfile::tempdir().unwrap();
@@ -341,23 +294,17 @@ mod tests {
         let out = root.path().join("audio.json");
         let encoder = FakeEncoder::default();
         let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
-        let report =
-            finalize(&dir, &out, &encoder, &decoders, &TimelineOptions::default()).unwrap();
-        assert_eq!(report.encoded.frames, 2500);
-        assert_eq!(report.verified.len(), 2);
-        assert_eq!(report.verified[0].track, Track::Mic);
-        assert!((report.verified[0].rms - 0.5).abs() < 1e-6);
-        assert_eq!(
-            report.verified[1].frames, 2500,
-            "system padded to the mic length"
-        );
+        let encoded = encode(&timeline(&dir), &out, &encoder).unwrap();
+        let verified = verify(&decoders, &encoded).unwrap();
+        assert_eq!(encoded.frames, 2500);
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0].track, Track::Mic);
+        assert!((verified[0].rms - 0.5).abs() < 1e-6);
+        assert_eq!(verified[1].frames, 2500, "system padded to the mic length");
         assert_eq!(
             encoder.calls.lock().unwrap()[0],
             vec!["mic".to_string(), "system".to_string()]
         );
-        // The journal stays until the caller removes it.
-        assert!(dir.exists());
-        crate::journal::remove(&dir).unwrap();
     }
 
     #[test]
@@ -365,9 +312,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = stopped_journal(root.path());
         let out = root.path().join("audio.json");
-        let manifest = load_manifest(&dir).unwrap();
-        let timeline = Timeline::plan(&dir, &manifest, &TimelineOptions::default()).unwrap();
-        let mut report = encode(&timeline, &out, &FakeEncoder::default()).unwrap();
+        let mut report = encode(&timeline(&dir), &out, &FakeEncoder::default()).unwrap();
         report.tracks.swap(0, 1);
         let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
         assert_eq!(verify(&decoders, &report).unwrap_err().code(), "decode");
@@ -429,21 +374,16 @@ mod tests {
     }
 
     #[test]
-    fn an_encoder_that_stops_early_is_refused_and_the_journal_stays() {
+    fn an_encoder_that_stops_early_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let dir = stopped_journal(root.path());
         let out = root.path().join("audio.json");
-        let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
-        let options = TimelineOptions::default();
         // Each count alone gives it away: what it read, then what it reports.
         for (read, reported) in [(2000, 2500), (2500, 2499)] {
             let encoder = ShortEncoder { read, reported };
-            finalize(&dir, &out, &encoder, &decoders, &options).unwrap_err();
+            encode(&timeline(&dir), &out, &encoder).unwrap_err();
             assert!(!out.exists(), "the short file is removed");
         }
-        // The same journal still finalizes whole.
-        let report = finalize(&dir, &out, &FakeEncoder::default(), &decoders, &options).unwrap();
-        assert_eq!(report.verified[0].frames, 2500);
     }
 
     #[test]
@@ -480,21 +420,5 @@ mod tests {
         check(0, 1_000 + 1_601, 0.0).unwrap_err();
         check(1, 1_000, 0.0).unwrap_err();
         check(0, 1_000, f64::NAN).unwrap_err();
-    }
-
-    #[test]
-    fn refuses_a_running_session() {
-        let root = tempfile::tempdir().unwrap();
-        let w = JournalWriter::create(root.path(), "r", SessionMeta::default(), 1.0, 1).unwrap();
-        let decoders = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
-        let err = finalize(
-            w.dir(),
-            &root.path().join("a.json"),
-            &FakeEncoder::default(),
-            &decoders,
-            &TimelineOptions::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "invalid_input");
     }
 }
