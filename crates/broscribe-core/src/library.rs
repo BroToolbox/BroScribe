@@ -2735,7 +2735,8 @@ fn people_stamp(people: &Path) -> Result<PeopleStamp> {
             Ok(m) if m.is_file() => out.push((path, m.len(), m.modified().ok())),
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io_at(&path, e)),
+            // The listing skips it as well; it is read again once it can be.
+            Err(_) => out.push((path, u64::MAX, None)),
         }
     }
     out.sort();

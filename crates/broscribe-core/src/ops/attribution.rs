@@ -32,6 +32,17 @@ pub use crate::schema::SegmentFingerprint;
 /// Minimum duration in seconds for a clean voice sample.
 pub const MIN_CLEAN_S: f64 = 1.5;
 
+/// Longest silence in seconds inside a turn cut from stored segments: the
+/// pause the diarizer and VAD already bridge (`min_duration_off` and
+/// `min_silence_duration` in the model registry).
+const MAX_TURN_GAP_S: f64 = 0.5;
+
+/// Whether a segment starting at `start` continues the turn that ended at
+/// `end`.
+pub fn continues_turn(end: f64, start: f64) -> bool {
+    start - end <= MAX_TURN_GAP_S + live_identity::ROUNDING_S
+}
+
 /// The fingerprint of `segment`.
 pub fn segment_fingerprint(segment: &Segment) -> SegmentFingerprint {
     SegmentFingerprint {

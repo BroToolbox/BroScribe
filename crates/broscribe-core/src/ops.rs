@@ -72,8 +72,8 @@ pub(crate) use attribution::generated_is_stale;
 pub use attribution::{
     LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
     SegmentAttribution, SegmentFingerprint, Staleness, attribution_revision, carry_line_labels,
-    dismiss_live_review, effective_attribution, enrichment_is_stale, forget_line_people,
-    line_sample_supported, mark_generated_stale, meeting_references_person,
+    continues_turn, dismiss_live_review, effective_attribution, enrichment_is_stale,
+    forget_line_people, line_sample_supported, mark_generated_stale, meeting_references_person,
     reapply_utterance_people, relabel_actions, relabel_generated, segment_fingerprint,
     set_utterance_people, template_is_stale, withdraw_line_samples,
 };
@@ -211,7 +211,7 @@ pub struct NameOutcome {
     /// The person the speaker was named as before (`confirmed` or `auto`),
     /// when different; their samples from this meeting were removed.
     pub previous_person_id: Option<PersonId>,
-    /// `false` when the speaker had neither samples nor a centroid.
+    /// `false` without samples or a centroid that holds only their speech.
     pub voiceprint_added: bool,
     /// Weak samples attributable to this speaker promoted to confirmed.
     pub promoted: usize,
@@ -1900,7 +1900,7 @@ pub(super) fn name_speaker_with_revision(
     // A split or merge can move audio during extraction without changing
     // the speaker namespace or group. Validate under the naming write lock.
     if samples.iter().any(|s| s.namespace.is_some()) {
-        let runs = speaker_runs(&meeting, speaker_id, true);
+        let runs = learnable_speech(&meeting, speaker_id);
         if samples
             .iter()
             .any(|s| s.namespace.is_some() && !sample_in_runs(&runs, s.start, s.end))
@@ -1965,6 +1965,14 @@ pub(super) fn name_speaker_with_revision(
         }
     } else if !conflicting_lines
         && let Some(sample) = confirmation_centroid(&meeting, speaker_id, &pid)?
+        && holds_own_speech(
+            &meeting,
+            speaker_id,
+            speaker
+                .centroid
+                .iter()
+                .flat_map(|c| c.ranges.iter().copied()),
+        )
     {
         prints.push(sample);
     }
@@ -2057,7 +2065,7 @@ pub(super) fn name_speaker_with_revision(
     if conflicting_lines {
         // The worker skips an entire clean turn when any of its lines
         // belongs to someone else. Keep that boundary after the job ends.
-        let excluded = speaker_runs(&meeting, speaker_id, true)
+        let excluded = learnable_speech(&meeting, speaker_id)
             .into_iter()
             .filter(|&(a, b)| !evidence.allows_sample(speaker_id, &pid, a, b));
         let speaker = meeting
@@ -2079,6 +2087,8 @@ pub(super) fn name_speaker_with_revision(
     for e in &mut vps.embeddings {
         if e.strength == Strength::Weak
             && sample_of_speaker(e, &meeting, speaker_id, auto_id.as_ref())
+            && (e.source.kind != VoiceprintKind::Auto
+                || holds_own_speech(&meeting, speaker_id, e.source.audio_ranges()))
             && e.source
                 .audio_ranges()
                 .all(|[a, b]| evidence.allows_sample(speaker_id, &pid, f64::from(a), f64::from(b)))
@@ -6616,9 +6626,68 @@ fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
     })
 }
 
+/// The speech of `speaker` a voice may learn from, in time order. Naming, the
+/// worker, centroids and re-embedding all cut their samples from it.
+///
+/// Where the analysis saved who spoke when, this is the speaker's clean speech
+/// outside every other line, where it touches a line of their own. It leaves
+/// out voices the recogniser wrote no words for, music and noise, and a gap
+/// between words does not cut it. Tracks without it (older analyses, tracks
+/// taken as one voice) use the runs of segments.
+pub fn learnable_speech(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
+    let Some(own) = meeting.speaker(speaker) else {
+        return Vec::new();
+    };
+    if !has_saved_speech(meeting, &own.track) {
+        return speaker_runs(meeting, speaker, true);
+    }
+    let (lines, others): (Vec<_>, Vec<_>) = meeting
+        .segments
+        .iter()
+        .filter(|s| s.track == own.track)
+        .partition(|s| s.speaker == Some(speaker) && s.speech_overlap.is_empty());
+    let others: Vec<_> = others.iter().map(|s| (s.start, s.end)).collect();
+    transcript_edits::subtract_ranges(&own.clean_speech, &others)
+        .into_iter()
+        .map(|[a, b]| (a, b))
+        .filter(|&(a, b)| lines.iter().any(|line| line.start < b && line.end > a))
+        .collect()
+}
+
+fn has_saved_speech(meeting: &Meeting, track: &str) -> bool {
+    let mut speakers = meeting.speakers.iter();
+    speakers.any(|s| s.track == track && !s.clean_speech.is_empty())
+}
+
+/// Whether audio in `ranges` may become a confirmed voice of `speaker`: the
+/// first analysis also averages stretches without a word, such as music on
+/// hold. Each range must lie in [`learnable_speech`], apart from half a second
+/// in all, since the next speaker's first word often starts before the turn
+/// ends. Without saved clean speech there is nothing to check.
+fn holds_own_speech(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    mut ranges: impl Iterator<Item = [f32; 2]>,
+) -> bool {
+    let analysed = meeting
+        .speaker(speaker)
+        .is_some_and(|own| has_saved_speech(meeting, &own.track));
+    let own = learnable_speech(meeting, speaker);
+    !analysed
+        || ranges.all(|range| {
+            let [start, end] = range.map(f64::from);
+            let inside = own
+                .iter()
+                .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
+            attribution::continues_turn(inside.sum(), end - start)
+        })
+}
+
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;
-/// another speaker's or an unassigned segment ends a run), as confirmation
-/// samples are cut.
+/// another speaker's or an unassigned segment ends a run). With `clean_only`,
+/// overlapping speech or a silence that [`continues_turn`] refuses ends a run
+/// too. Without it, silences are bridged so samples learned across one are
+/// still found.
 fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<(f64, f64)> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
@@ -6634,7 +6703,14 @@ fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<
         let mine = s.speaker == Some(speaker) && (!clean_only || s.speech_overlap.is_empty());
         let same_track = track == Some(s.track.as_str());
         match runs.last_mut() {
-            Some(last) if mine && open && same_track => last.1 = last.1.max(s.end),
+            Some(last)
+                if mine
+                    && open
+                    && same_track
+                    && (!clean_only || continues_turn(last.1, s.start)) =>
+            {
+                last.1 = last.1.max(s.end)
+            }
             _ if mine => runs.push((s.start, s.end)),
             _ => {}
         }
