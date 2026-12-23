@@ -18,8 +18,10 @@ use std::{
 };
 
 /// System calendars are local and cheap to read: refreshed on the one-minute maintenance
-/// tick (with margin for its own duration), not on the remote providers' daily schedule.
+/// tick (with margin for its own duration), more often than the remote providers.
 const NATIVE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(55);
+/// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
+const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// Maintenance seam; production delegates expiry/daily refresh policy to the
 /// integration service. Tests provide a local fake, never remote accounts.
@@ -56,6 +58,19 @@ pub trait IntegrationMaintenance: Send + Sync {
 pub struct CalendarRead {
     pub cache: CalendarCache,
     pub incomplete: bool,
+    /// Every event ID of each meeting [`cached_calendars`] joined, the listed one first.
+    pub copies: Vec<Vec<String>>,
+}
+
+impl CalendarRead {
+    /// Every event ID of the meeting `id` names, the one it is listed under first.
+    pub(crate) fn ids(&self, id: &str) -> Vec<String> {
+        let mut copies = self.copies.iter();
+        copies
+            .find(|ids| ids.iter().any(|copy| copy == id))
+            .cloned()
+            .unwrap_or_else(|| vec![id.to_owned()])
+    }
 }
 
 /// Account I/O boundary: tests drive the real maintenance scheduler without
@@ -219,7 +234,7 @@ fn provider_contexts() -> impl Iterator<Item = IntegrationId> {
 /// every one-minute maintenance tick; a forced (user) sync ignores it. Only affirmative
 /// permanent denials / auth blocks (`Forbidden`, `insufficient_grant`, `Denied` routes with
 /// no non-denial route error, `ReauthRequired`, `ConditionalAccessBlocked`) stay out of the
-/// hourly retry loop and instead wait for the normal 24-hour daily sync (`daily_only`).
+/// hourly retry loop and instead wait 24 hours (`daily_only`).
 /// Either cooldown belongs to one sign-in and selection: a new generation, selection
 /// generation or configuration reload starts afresh.
 #[derive(Clone, Copy)]
@@ -253,9 +268,9 @@ enum SyncDisposition {
     },
 }
 
-/// Only affirmative permanent-denial / auth-blocked sync errors wait for the 24-hour daily
-/// sync. Every other failure (`account_identity_unavailable`, `transient`, `timeout`,
-/// `library_busy`, `io`, `invalid_provider_response`, etc.) keeps exponential backoff.
+/// Only affirmative permanent-denial / auth-blocked sync errors wait 24 hours. Every other
+/// failure (`account_identity_unavailable`, `transient`, `timeout`, `library_busy`, `io`,
+/// `invalid_provider_response`, etc.) keeps exponential backoff.
 fn is_permanent_denial_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
     matches!(
         error,
@@ -517,7 +532,9 @@ impl IntegrationMaintenance for AccountMaintenance {
                 } else {
                     None
                 };
-            if unavailable.is_some() && !report_requested {
+            // Nothing to read, so nothing to save; selecting a calendar clears `last_sync`.
+            let idle = account.selected_calendars.is_empty() && account.last_sync.is_some();
+            if (unavailable.is_some() || idle) && !report_requested {
                 continue;
             }
             contexts.push((
@@ -554,7 +571,7 @@ impl IntegrationMaintenance for AccountMaintenance {
             }
             let every = match id.calendar_provider() {
                 Some(CalendarProvider::EventKit) => NATIVE_SYNC_EVERY,
-                None => chrono::Duration::days(1),
+                None => REMOTE_SYNC_EVERY,
             };
             let stale = state.last_sync.is_none_or(|at| now - at >= every);
             let (needs_retry, backing_off) = {
@@ -1073,7 +1090,9 @@ fn write_session_calendar(
 }
 
 /// The helper reads only the existing calendar caches and checks their current
-/// authority. No sync, network request, or new permission request.
+/// authority. No sync, network request, or new permission request. The agenda, saved
+/// choices, detection and reminders all read here, so a meeting in two sources is one
+/// meeting for each of them.
 pub(crate) fn cached_calendars(
     shared: &Shared,
     include_sources: bool,
@@ -1138,6 +1157,7 @@ pub(crate) fn cached_calendars(
     }
     read.cache.events.extend(remote.cache.events);
     read.incomplete |= remote.incomplete;
+    read.copies = read.cache.join_sources();
     Ok((read, sources))
 }
 
@@ -1403,7 +1423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_calendar_scheduler_syncs_stale_daily_but_not_fresh_or_signed_out_accounts() {
+    async fn record_calendar_scheduler_syncs_every_quarter_hour_but_not_signed_out_accounts() {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
         let now = chrono::DateTime::parse_from_rfc3339("2026-11-14T12:00:00Z")
@@ -1469,10 +1489,10 @@ mod tests {
         };
         await_polls(2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 1);
-        *lock(&clock) = now + chrono::Duration::hours(23) + chrono::Duration::minutes(59);
+        *lock(&clock) = now + chrono::Duration::minutes(14);
         await_polls(accounts.keeps.load(Ordering::SeqCst) + 2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 1);
-        *lock(&clock) = now + chrono::Duration::days(1);
+        *lock(&clock) = now + chrono::Duration::minutes(15);
         await_polls(accounts.keeps.load(Ordering::SeqCst) + 2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 2);
         lock(&accounts.google).status = broscribe_integrations::AccountStatus::SignedOut;
@@ -3790,7 +3810,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            (!exclude_call).then(|| Rearm::Occurrence(id.clone()))
+            (!exclude_call).then(|| Rearm::Occurrence(vec![id.clone()]))
         );
         if exclude_call {
             broscribe_core::config::Config::update(&data, |config| {
@@ -4022,7 +4042,10 @@ mod tests {
         };
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         daemon
@@ -4035,7 +4058,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         // While the browser tab is hidden, the cache changes which
@@ -4051,7 +4077,10 @@ mod tests {
         crate::detection::tick(&daemon).await;
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         lock(&windows)[0].title = Some("Meet - Browser sync".into());
@@ -4078,7 +4107,7 @@ mod tests {
         crate::detection::tick(&daemon).await;
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id)))
+            (DetectState::Idle, Some(Rearm::Occurrence(vec![meet_id])))
         );
 
         CalendarCache {
@@ -4153,7 +4182,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            Some(Rearm::Occurrence(teams_id.clone()))
+            Some(Rearm::Occurrence(vec![teams_id.clone()]))
         );
         crate::detection::tick(&daemon).await;
         assert_eq!(
@@ -4162,7 +4191,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            Some(Rearm::Occurrence(teams_id.clone()))
+            Some(Rearm::Occurrence(vec![teams_id.clone()]))
         );
 
         mic.set(vec![MicUser {
@@ -4743,6 +4772,10 @@ mod tests {
                 }
                 let outcome = if *account == remote_ref('b') {
                     AccountSyncOutcome::Denied
+                } else if *account == remote_ref('d') {
+                    AccountSyncOutcome::Available
+                } else if *account == remote_ref('e') {
+                    AccountSyncOutcome::NoSelection
                 } else {
                     AccountSyncOutcome::Partial
                 };
@@ -4829,6 +4862,12 @@ mod tests {
                 },
             ],
         )]);
+        // D: healthy.
+        map.extend([make_account('d', Vec::new())]);
+        // E: signed in, no calendar selected yet.
+        let (account, mut unselected) = make_account('e', Vec::new());
+        unselected.selected_calendars.clear();
+        map.insert(account, unselected);
 
         let svc = Arc::new(DeniedVsTransientAccounts {
             accounts: Mutex::new(map),
@@ -4871,8 +4910,14 @@ mod tests {
             "partial account with transient error must continue exponential retry (got {})",
             count('c')
         );
+        assert_eq!(
+            count('d'),
+            7,
+            "a healthy account syncs on every pass at least 15 minutes after its last"
+        );
+        assert_eq!(count('e'), 1, "nothing to read again without a selection");
 
-        // At 24 hours (1440 min), normal daily sync runs once for A and B.
+        // At 24 hours (1440 min), the denial wait ends once for A and B.
         tick(1440);
         assert_eq!(count('a'), 2);
         assert_eq!(count('b'), 2);
@@ -5011,7 +5056,7 @@ mod tests {
                 "permanent Google 403 must not retry hourly (minute {mins})"
             );
         }
-        // Normal 24h daily sync runs once at minute 1440.
+        // The denial wait ends at minute 1440.
         assert_eq!(tick(1440), 2);
         assert_eq!(tick(1500), 2);
         // Reselecting calendars bumps selection_generation -> immediate retry.
@@ -5146,8 +5191,8 @@ mod tests {
             2,
             "concurrently reselected Google calendars must sync on the next tick instead of waiting 24h"
         );
-        // Once selection 2 synced, subsequent ticks within 24h stay quiet.
-        *lock(&clock) = start + chrono::Duration::minutes(60);
+        // Once selection 2 synced, ticks within the next 15 minutes stay quiet.
+        *lock(&clock) = start + chrono::Duration::minutes(15);
         maintenance.sync(None, false).unwrap();
         assert_eq!(svc.calls.load(Ordering::SeqCst), 2);
     }
