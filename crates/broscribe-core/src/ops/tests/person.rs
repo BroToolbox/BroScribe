@@ -1359,6 +1359,18 @@ fn indexed(lib: &Library) -> BTreeSet<MeetingId> {
         .collect()
 }
 
+/// How many index rows hold a voice vector or a suggestion.
+fn voices(lib: &Library) -> i64 {
+    index_db(lib)
+        .query_row(
+            "SELECT COUNT(*) FROM speakers
+             WHERE check_evidence IS NOT NULL OR suggested_person_id IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn ana_heard(meeting_id: &str, day: u32) -> Meeting {
     let mut meeting = ana_named(meeting_id, day);
     meeting.speakers[0].centroid = Some(Centroid::new(MODEL, &basis(0), 3));
@@ -1437,17 +1449,7 @@ fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
             });
         }
         let (_tmp, lib) = setup(vec![(ana, vec![basis(0)])], meetings);
-        let vectors = || -> i64 {
-            index_db(&lib)
-                .query_row(
-                    "SELECT COUNT(*) FROM speakers
-                     WHERE check_evidence IS NOT NULL OR suggested_person_id IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(vectors(), 21);
+        assert_eq!(voices(&lib), 21);
         let forget = || {
             with_index(&lib, |tx, index| {
                 if voice_only {
@@ -1460,12 +1462,12 @@ fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
         refuse_indexing(&lib, &ids[20]);
         for _ in 0..2 {
             assert_eq!(forget().unwrap_err().code(), crate::cleanup::PENDING);
-            assert_eq!(vectors(), 1, "voice only {voice_only}");
+            assert_eq!(voices(&lib), 1, "voice only {voice_only}");
             assert_eq!(listed(&lib), BTreeSet::from([mid(&ids[20])]));
         }
         index_db(&lib).execute_batch("DROP TRIGGER stop").unwrap();
         forget().unwrap();
-        assert_eq!(vectors(), 0, "voice only {voice_only}");
+        assert_eq!(voices(&lib), 0, "voice only {voice_only}");
         assert_eq!(indexed(&lib).is_empty(), !voice_only, "a name stays");
         assert!(Index::health(lib.root()).unwrap().is_current());
     }
@@ -1490,17 +1492,7 @@ fn a_forget_finishes_what_the_other_forget_of_the_person_left() {
             );
             let voice = || with_index(&lib, |tx, index| forget_voice(tx, index, ANA));
             let person = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
-            let vectors = || -> i64 {
-                index_db(&lib)
-                    .query_row(
-                        "SELECT COUNT(*) FROM speakers
-                         WHERE check_evidence IS NOT NULL OR suggested_person_id IS NOT NULL",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            };
-            assert_eq!(vectors(), 2);
+            assert_eq!(voices(&lib), 2);
             stop_after("meeting.json");
             if voice_first { voice() } else { person() }.unwrap_err();
             if !keep_index {
@@ -1510,7 +1502,10 @@ fn a_forget_finishes_what_the_other_forget_of_the_person_left() {
             }
             if !voice_first {
                 voice().unwrap();
-                assert_eq!(vectors(), 0, "{case}");
+                assert_eq!(voices(&lib), 0, "{case}");
+                let person = crate::cleanup::Target::Person(pid(ANA));
+                let entry = crate::cleanup::pending_entry(lib.root(), &person).unwrap();
+                assert!(entry.is_some(), "{case}: the rest is still to do");
             }
             person().unwrap();
             assert_eq!(indexed(&lib), BTreeSet::new(), "{case}");
@@ -1522,6 +1517,49 @@ fn a_forget_finishes_what_the_other_forget_of_the_person_left() {
                 assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
             }
         }
+    }
+}
+
+#[test]
+fn a_person_forget_leaves_the_pending_voice_forget_of_another_profile() {
+    for started in [true, false] {
+        let ana = Person::new(pid(ANA), "Ana Example");
+        let (tmp, lib) = setup(
+            vec![(ana, vec![basis(0)])],
+            vec![ana_heard(MA, 1), ana_heard(MB, 2)],
+        );
+        kept_enrollment(&lib, &pid(ANA), b"synthetic");
+        let [first, second] = ["first", "second"]
+            .map(|name| lib.clone().with_cleanup_profile(&tmp.path().join(name)));
+        let voice = || with_index(&first, |tx, index| forget_voice(tx, index, ANA));
+        let record = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_JSON);
+        let saved = fs::read(&record).unwrap();
+        if started {
+            stop_after("meeting.json");
+        } else {
+            fs::write(&record, "{ not json").unwrap();
+        }
+        voice().unwrap_err();
+        if !started {
+            fs::write(&record, saved).unwrap();
+        }
+        let entries = || crate::cleanup::pending_entries(lib.root()).unwrap();
+        let entry = entries();
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].untouched, !started);
+
+        let before = library_files(&lib);
+        let preview = preview_forget(&second, ANA, true, |_, _| {}).map(drop);
+        let write = with_index(&second, |tx, index| forget_person(tx, index, ANA)).map(drop);
+        for refused in [preview, write] {
+            assert_eq!(refused.unwrap_err().code(), "cleanup_other_profile");
+        }
+        assert_eq!(changed_files(&lib, &before), [""; 0], "started {started}");
+        assert_eq!(entries(), entry);
+
+        with_index(&first, |tx, index| forget_person(tx, index, ANA)).unwrap();
+        assert_eq!(entries(), []);
+        assert_eq!(indexed(&lib), BTreeSet::new());
     }
 }
 

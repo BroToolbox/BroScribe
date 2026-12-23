@@ -5171,12 +5171,16 @@ fn plan_forget(
     if let Some(entry) = &previous {
         entry.check_profile(lib)?;
     }
+    let other = crate::cleanup::pending_entry(lib.root(), &other)?;
+    if anonymise && let Some(voice) = &other {
+        // Closed together with this one, so it has to be ours too.
+        voice.check_profile(lib)?;
+    }
     let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
     // What a started attempt was changing, also one to forget only the voice,
     // or the whole person, instead. An entry that does not say is from an older
     // version, and any meeting listed for repair may be one of them.
     let mut earlier = BTreeSet::new();
-    let other = crate::cleanup::pending_entry(lib.root(), &other)?;
     for entry in previous.iter().chain(&other).filter(|e| !e.untouched) {
         match &entry.identity.forget_meetings {
             Some(ids) => earlier.extend(ids.iter().cloned()),
