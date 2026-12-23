@@ -1851,10 +1851,7 @@ impl WriteTx<'_> {
     /// Authoritative folder and metadata-only record for `id` (skipping
     /// `segments`/`words`), with the same conflicting-folder checks as
     /// [`Self::meeting_dir`].
-    pub(crate) fn find_meeting_without_segments(
-        &self,
-        id: &MeetingId,
-    ) -> Result<(PathBuf, Meeting)> {
+    pub fn find_meeting_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_segments(d))
     }
 

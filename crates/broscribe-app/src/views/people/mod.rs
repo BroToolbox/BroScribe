@@ -1212,7 +1212,7 @@ fn retained_after_forget(
         ));
     }
     for id in &outcome.meetings_changed {
-        let (Ok(meeting), Ok(dir)) = (tx.load_meeting(id), tx.meeting_dir(id)) else {
+        let Ok((dir, meeting)) = tx.find_meeting_without_segments(id) else {
             continue;
         };
         let title = meeting
