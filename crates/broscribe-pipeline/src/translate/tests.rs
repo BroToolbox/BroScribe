@@ -28,7 +28,11 @@ fn seg(id: u32, speaker: Option<u32>, start: f64, text: &str) -> Segment {
         start,
         end: start + 4.0,
         text: text.into(),
-        words: Vec::new(),
+        words: vec![schema::Word {
+            text: "synthetic".into(),
+            start,
+            end: start + 1.0,
+        }],
     }
 }
 
@@ -192,7 +196,11 @@ fn the_translation_is_stored_beside_an_unchanged_transcript() {
     let fx = Fixture::new();
     let id = basic(&fx);
     let before = fx.lib.load_meeting(&id).unwrap();
+    #[cfg(debug_assertions)]
+    broscribe_core::library::reset_read_counters();
     let job = enqueue(&fx, &id, "PT-br").unwrap();
+    #[cfg(debug_assertions)]
+    assert_eq!(broscribe_core::library::transcript_reads().1, 0);
     let queue = Queue::open(fx.lib.root()).unwrap();
     let queued = queue.get(&job).unwrap();
     assert_eq!(queued.key, format!("{id}/pt-BR"));
@@ -1340,6 +1348,8 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
     let secrets = broscribe_platform::fakes::FakeSecretStore::default();
     let lease2 = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
     let inp2 = parse_job_input(&lease2.claimed_job().input).unwrap();
+    #[cfg(debug_assertions)]
+    broscribe_core::library::reset_read_counters();
     let out2 = run_translate_job(
         &fx.env(),
         &lease2.claimed_job().input,
@@ -1348,6 +1358,8 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
         Some(&lease2),
     )
     .unwrap();
+    #[cfg(debug_assertions)]
+    assert_eq!(broscribe_core::library::transcript_reads().1, 0);
     lease2.release(&fx.lib).unwrap();
 
     assert_eq!(out2.chunks, 0);

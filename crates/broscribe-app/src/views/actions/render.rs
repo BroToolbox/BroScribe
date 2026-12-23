@@ -14,7 +14,7 @@ use gpui::{
 
 use super::data::Sort;
 use super::filter_picker::FilterPicker;
-use super::{ActionsView, Due, Filters, Pane, Row, Status, data};
+use super::{ActionsView, Due, Filters, Pane, Row, Status, data, key_id};
 use crate::i18n::{self, Key, PluralKey};
 use crate::ui::brand::brand;
 use crate::ui::format::{self, format_clock, local_date_in};
@@ -238,23 +238,23 @@ impl ActionsView {
                                             t(Key::ActionsSort),
                                             vec![
                                                 OptionItem::new(
-                                                    Key::ActionsByDue.id(),
+                                                    key_id(Key::ActionsByDue),
                                                     t(Key::ActionsByDue),
                                                 ),
                                                 OptionItem::new(
-                                                    Key::ActionsByOwner.id(),
+                                                    key_id(Key::ActionsByOwner),
                                                     t(Key::ActionsByOwner),
                                                 ),
                                             ],
-                                            if self.filters.sort == Sort::Due {
-                                                Key::ActionsByDue.id()
+                                            key_id(if self.filters.sort == Sort::Due {
+                                                Key::ActionsByDue
                                             } else {
-                                                Key::ActionsByOwner.id()
-                                            },
+                                                Key::ActionsByOwner
+                                            }),
                                             cx,
                                             |this, value, _, cx| {
                                                 this.filters.sort =
-                                                    if value == Key::ActionsByOwner.id() {
+                                                    if value == key_id(Key::ActionsByOwner) {
                                                         Sort::Owner
                                                     } else {
                                                         Sort::Due

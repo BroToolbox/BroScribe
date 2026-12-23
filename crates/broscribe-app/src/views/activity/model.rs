@@ -1885,8 +1885,9 @@ pub(crate) enum PendingPhase {
         cause: Option<String>,
         conflict_paths: Option<String>,
     },
-    /// Tier B: journal cannot be queued in this library until the user chooses
-    /// a library (`unknown == true`) or opens its owning library (`false`).
+    /// Tier B: journal cannot be queued in this library: it names none and can
+    /// only be discarded (`unknown == true`), or its owning library is not the
+    /// open one (`false`).
     /// Never presented as "Retrying" or "tries again automatically".
     LibraryBlocked {
         unknown: bool,
@@ -2723,7 +2724,19 @@ pub(super) fn rows_from(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn rows_built() -> usize {
+    ROWS_BUILT.get()
+}
+
 pub(super) fn rows(view: &ActivityController, cx: &App) -> Vec<Row> {
+    #[cfg(test)]
+    ROWS_BUILT.set(ROWS_BUILT.get() + 1);
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
