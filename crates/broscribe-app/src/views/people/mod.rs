@@ -5102,6 +5102,15 @@ mod tests {
             assert_eq!(spec.remove_aliases, remove, "{typed}");
         }
         let empty = PersonForm::default();
+        // Both parts are stored next to the whole name too.
+        p.aliases = ["Lima, Ana", "Lima", "Ana"].map(String::from).into();
+        let form = PersonForm {
+            aliases: "Lima, Ana, Lima, Ana, Ivy".into(),
+            ..only_role.clone()
+        };
+        let spec = edit_spec(&state_of(&p, "same"), &form).unwrap();
+        assert_eq!(spec.add_aliases, ["Ivy"]);
+        assert!(spec.remove_aliases.is_empty());
         assert!(edit_spec(&baseline, &empty).is_err());
     }
 

@@ -28,15 +28,16 @@ impl PersonForm {
         let key = |words: &[String]| words.join(",").to_lowercase();
         let typed = words(&self.aliases);
         let mut rest = &typed[..];
-        let mut out = Vec::new();
+        let mut out: Vec<String> = Vec::new();
         while let Some(first) = rest.first() {
             let starts_here = |name: &&String| {
                 let name = words(name);
                 let typed = rest.get(..name.len());
                 !name.is_empty() && typed.is_some_and(|typed| key(typed) == key(&name))
             };
-            let longest = stored.iter().filter(starts_here);
-            let name = longest.max_by_key(|name| words(name).len());
+            // The longest one, but each only once while another fits.
+            let fitting = stored.iter().filter(starts_here);
+            let name = fitting.max_by_key(|name| (!out.contains(name), words(name).len()));
             let name = name.unwrap_or(first);
             let seen = |o: &String| o.to_lowercase() == name.to_lowercase();
             if !out.iter().any(seen) {
