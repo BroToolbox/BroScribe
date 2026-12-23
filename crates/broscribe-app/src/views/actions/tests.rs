@@ -1825,6 +1825,7 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
         person: Some(person.clone()),
     };
     app.update(cx, |s, cx| s.navigate(profile.clone(), cx));
+    cx.update(|cx| crate::menu::install_app_menu(Some(&app), |_, _| {}, cx));
     let (shell, visual) = crate::ui::u56_tests::root_shell(&app, cx);
     crate::ui::kit::resize(visual, 1440., 900.);
     visual.run_until_parked();
@@ -1840,6 +1841,19 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
     assert!(crate::ui::kit::tab_to(visual, "Done: Calibrate compass"));
     press(visual, "space");
     assert_eq!(open(), 1);
+    visual.update(|_, cx| {
+        let edit = cx
+            .get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name == "Edit")
+            .unwrap();
+        assert!(edit.items.iter().any(|item| matches!(
+            item,
+            gpui::OwnedMenuItem::Action { name, disabled: false, .. }
+                if name == "Undo Action Item Status Change"
+        )));
+    });
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert_eq!(tree.all("person-action-done-0").len(), 1);
@@ -1868,35 +1882,52 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
 fn a_profile_cannot_complete_an_action_reassigned_to_someone_else() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
-    let (meeting, _, person) = seed(&lib, 0);
-    let complete = || {
+    let (first, second, person) = seed(&lib, 0);
+    let complete = |meeting: &MeetingId| {
         let shown = items(&lib)
             .into_iter()
-            .find(|a| a.meeting_id.as_ref() == Some(&meeting))
+            .find(|a| a.meeting_id.as_ref() == Some(meeting))
             .unwrap();
         let mut edit = Edit::toggle(&shown);
         edit.owner = Some(person.clone());
         edit
     };
-    let undo = data::write(&lib, complete()).unwrap();
+    let refused = |edit: Edit| {
+        let meeting = edit.key.meeting.clone().unwrap();
+        assert_eq!(
+            data::write(&lib, edit).err().unwrap().code(),
+            "action_changed"
+        );
+        let saved = lib.load_meeting(&meeting).unwrap().enrichment.unwrap();
+        assert_eq!(saved.actions[0].status, ActionStatus::Open);
+    };
+    let undo = data::write(&lib, complete(&first)).unwrap();
     data::write(&lib, undo).unwrap();
-    let edit = complete();
+
+    let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Kim Example");
+    let edit = complete(&first);
     ops::with_index(&lib, |tx, index| {
-        let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Kim Example");
         tx.save_person(&other)?;
         index.upsert_person(tx, &other)?;
         let change = ops::ActionEdit {
-            owner: Some(other.id),
+            owner: Some(other.id.clone()),
             ..Default::default()
         };
-        ops::edit_action(tx, index, &meeting, &edit.key.id, change)
+        ops::edit_action(tx, index, &first, &edit.key.id, change)
     })
     .unwrap();
-    assert_eq!(
-        data::write(&lib, edit).err().unwrap().code(),
-        "action_changed"
-    );
-    assert!(items(&lib).iter().all(|a| a.status == ActionStatus::Open));
+    refused(edit);
+
+    // Saved, but not indexed yet: the list still names the previous owner.
+    let edit = complete(&second);
+    lib.write(|tx| {
+        let mut saved = tx.library().load_meeting(&second)?;
+        let result = saved.enrichment.as_mut().unwrap();
+        result.line_people.insert("P1".into(), other.id.clone());
+        tx.save_meeting(&saved)
+    })
+    .unwrap();
+    refused(edit);
 }
 
 #[gpui::test]

@@ -597,8 +597,8 @@ fn digest_due(fired_on: Option<NaiveDate>, checked: Option<Instant>, now: DateTi
 }
 
 fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
-    // Nobody would see them: the next pass looks again.
-    if !s.bus.has_subscribers() {
+    // Nobody would get them: the next pass looks again.
+    if s.bus.subscriber_count() == 0 {
         return;
     }
     let settings = &config.notifications;
@@ -645,7 +645,7 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
     }
 }
 
-/// Posts a digest and saves its day, unless no app was there to receive it.
+/// Posts a digest and saves its day, unless no subscriber was there to receive it.
 fn announce(s: &Shared, notice: NotificationRequest, mark: impl FnOnce(&mut Watermarks)) {
     if s.bus.publish(Event::Notification(notice)) == 0 {
         return;

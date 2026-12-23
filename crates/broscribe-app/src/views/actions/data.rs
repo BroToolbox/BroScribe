@@ -529,16 +529,18 @@ pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
         lib,
         || edit.shown.check(lib, meeting, &key.id),
         |tx, index| {
+            // The owner comes from the index: a stale one proves nothing.
             if edit.owner.is_some()
-                && !index
-                    .list_actions(&ActionQuery {
-                        owner: edit.owner.clone(),
-                        meeting: Some(meeting.clone()),
-                        source: Some(ActionSource::Summary),
-                        ..Default::default()
-                    })?
-                    .iter()
-                    .any(|item| item.action_id == key.id)
+                && (!Index::health(lib.root())?.meetings_and_people_current()
+                    || !index
+                        .list_actions(&ActionQuery {
+                            owner: edit.owner.clone(),
+                            meeting: Some(meeting.clone()),
+                            source: Some(ActionSource::Summary),
+                            ..Default::default()
+                        })?
+                        .iter()
+                        .any(|item| item.action_id == key.id))
             {
                 return Err(changed());
             }

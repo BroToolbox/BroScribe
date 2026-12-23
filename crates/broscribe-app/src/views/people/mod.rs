@@ -2221,7 +2221,17 @@ impl PeopleView {
         self.selected.as_ref()
     }
 
-    pub(crate) fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
+    /// The Edit menu's name for the Undo on offer.
+    pub(crate) fn undo_for_focus(&self, window: &Window, cx: &App) -> Option<i18n::MenuKey> {
+        self.can_undo_for_focus(window, cx)
+            .then_some(if self.action_undo().is_some() {
+                i18n::MenuKey::MenuEditUndoActionStatus
+            } else {
+                i18n::MenuKey::MenuEditUndoEditPerson
+            })
+    }
+
+    fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
         if self.editor.is_some() || self.identity_busy() {
             return false;
         }

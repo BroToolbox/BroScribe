@@ -1921,11 +1921,11 @@ impl MainWindow {
                     .review
                     .as_ref()
                     .is_some_and(|view| view.read(cx).can_undo_for_focus(window, cx)),
-            people_undo: matches!(self.shown.route, Route::People { .. })
-                && self
-                    .people
-                    .as_ref()
-                    .is_some_and(|people| people.read(cx).can_undo_for_focus(window, cx)),
+            people_undo: self
+                .people
+                .as_ref()
+                .filter(|_| matches!(self.shown.route, Route::People { .. }))
+                .and_then(|people| people.read(cx).undo_for_focus(window, cx)),
             actions_undo: self.actions.undo_generation(cx),
             find: meeting.is_some()
                 || matches!(
