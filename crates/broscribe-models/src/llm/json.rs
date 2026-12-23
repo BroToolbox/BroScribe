@@ -173,9 +173,8 @@ pub(super) fn unwrap_dictation_envelope(envelope: Value, keys: &[String]) -> Res
 }
 
 /// Checks `value` against the JSON Schema subset BroScribe's schemas use:
-/// `type` (string or list), `properties`, `required` (a missing nullable
-/// property counts as `null`), `additionalProperties: false`, `items`,
-/// `enum`, `minimum`/`maximum`, `minLength`/`maxLength`,
+/// `type` (string or list), `properties`, `required`, `additionalProperties:
+/// false`, `items`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`,
 /// `minItems`/`maxItems`. Other keywords are ignored.
 pub fn check_schema(value: &Value, schema: &Value) -> Result<(), String> {
     check_at(value, schema, "$")
@@ -275,12 +274,7 @@ fn check_object(
     let props = schema.get("properties").and_then(Value::as_object);
     if let Some(Value::Array(required)) = schema.get("required") {
         for key in required.iter().filter_map(Value::as_str) {
-            // Strict mode lists every property. One that may be null and was
-            // left out means null, which is how the reply types read it.
-            let nullable = props
-                .and_then(|p| p.get(key))
-                .is_some_and(|sub| check_at(&Value::Null, sub, path).is_ok());
-            if !map.contains_key(key) && !nullable {
+            if !map.contains_key(key) {
                 return Err(format!("{path}: missing required property `{key}`"));
             }
         }
@@ -377,8 +371,7 @@ mod tests {
         );
         let err = check_schema(&json!({"s":"x","n":1,"list":[],"secret":1}), &schema).unwrap_err();
         assert!(!err.contains("secret"), "{err}");
-        assert!(check_schema(&json!({"s":"x","list":[]}), &schema).is_ok());
-        assert!(check_schema(&json!({"n":1,"list":[]}), &schema).is_err());
+        assert!(check_schema(&json!({"s":"x","list":[]}), &schema).is_err());
         assert!(check_schema(&json!([1]), &schema).is_err());
     }
 }

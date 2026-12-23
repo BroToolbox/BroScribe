@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::chain::Verdict;
+use super::json::check_schema;
 
 /// Limits that keep a runaway reply out of `meeting.json`.
 const MAX_ITEMS: usize = 200;
@@ -240,20 +241,38 @@ fn clear_unknown_placeholders(text: &mut String, ctx: &ReplyContext<'_>) -> usiz
     replaced
 }
 
+/// Checks what a provider returned against the `schema` it was given. A
+/// summary's title is extra: one left out or of another type is made `null`
+/// first, so it never costs the summary or another request.
+pub(super) fn check_reply(value: &mut Value, schema: &Value) -> Result<(), String> {
+    if schema["properties"].get("title").is_some()
+        && !value["title"].is_string()
+        && let Some(reply) = value.as_object_mut()
+    {
+        reply.insert("title".into(), Value::Null);
+    }
+    check_schema(value, schema)
+}
+
 /// A suggested title that can be shown as written: one short line without
-/// control characters, placeholders or the labels of this prompt, which
-/// nothing would turn into names. Any other is dropped without an issue.
+/// control characters, placeholders or the labels of this prompt (`S?` is a
+/// speaker nobody could tell), which nothing would turn into names. Any other
+/// is dropped without an issue.
 fn usable_title(title: &str, ctx: &ReplyContext<'_>) -> Option<String> {
     let title = title.trim();
     let label = |word: &str| {
-        ctx.line_labels.iter().any(|label| label == word)
-            || SpeakerId::parse(word).is_ok_and(|id| ctx.speakers.contains(&id))
+        let bare = word.trim_end_matches('?');
+        word == "S?"
+            || ctx.line_labels.iter().any(|label| label == bare)
+            || SpeakerId::parse(bare).is_ok_and(|id| ctx.speakers.contains(&id))
     };
     let usable = !title.is_empty()
         && title.chars().count() <= MAX_TITLE
         && !title.chars().any(is_name_control)
         && !title.contains("{{")
-        && !title.split(|c: char| !c.is_alphanumeric()).any(label);
+        && !title
+            .split(|c: char| !c.is_alphanumeric() && c != '?')
+            .any(label);
     usable.then(|| title.to_owned())
 }
 
@@ -502,7 +521,6 @@ pub fn check_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::json::check_schema;
 
     fn speakers() -> Vec<SpeakerId> {
         vec![SpeakerId::new(1).unwrap(), SpeakerId::new(2).unwrap()]
@@ -567,6 +585,11 @@ mod tests {
             (json!("Plan with {{S1}}"), None),
             (json!("S1, S2: planning"), None),
             (json!("P1 reviews the plan"), None),
+            (json!("Planning with S?"), None),
+            (json!("Who is S2?"), None),
+            (json!("Why AWS?"), Some("Why AWS?")),
+            (json!(["Planning"]), None),
+            (json!(7), None),
             (json!("Two\nlines"), None),
             (json!("Plan \u{202e}txet"), None),
             (json!("  "), None),
@@ -574,7 +597,7 @@ mod tests {
         ] {
             let mut v = sample();
             v["title"] = title;
-            assert!(check_schema(&v, &enrichment_schema()).is_ok(), "{v}");
+            check_reply(&mut v, &enrichment_schema()).unwrap();
             let Verdict::Accept(reply) = check_enrichment(&v, &ctx) else {
                 panic!("asked again: {v}");
             };
@@ -582,7 +605,7 @@ mod tests {
         }
         let mut none = sample();
         none.as_object_mut().unwrap().remove("title");
-        assert!(check_schema(&none, &enrichment_schema()).is_ok());
+        check_reply(&mut none, &enrichment_schema()).unwrap();
         assert!(matches!(check_enrichment(&none, &ctx), Verdict::Accept(_)));
     }
 

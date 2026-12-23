@@ -2661,6 +2661,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// Through the real transport and chain: a title that is no string costs
+    /// neither the summary nor a second request.
+    #[test]
+    fn a_malformed_title_costs_no_second_request() {
+        let mut answer = reply("Write the release notes", "S2", &[]);
+        answer["title"] = json!(["Planning"]);
+        let (url, calls) = serve_chat_counted(&answer);
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.title = None;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let mut config = Config::default();
+        let mut provider = consented_http();
+        provider.base_url = Some(url);
+        config.providers.insert("openai-http".into(), provider);
+        config.save(&fx.input).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let (_, confirmation) = llm_confirmation(&config, &registry, None).unwrap();
+        let revision = TranscriptRevision::capture(&fx.lib.load_meeting(&id).unwrap()).unwrap();
+        let input = with_revision(
+            &revision,
+            job_input(&import_pass(&id, false, Some(&confirmation))).unwrap(),
+        )
+        .unwrap();
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        run_enrich_job(&fx.env(), &input, &fx.input, &secrets, None).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.enrichment.is_some() && meeting.title.is_none());
+    }
+
     #[test]
     fn concurrent_reanalysis_remaps_or_clears_snapshot_references() {
         struct ReanalyzingProvider<'a> {
@@ -4628,8 +4665,18 @@ endpoint = "chat/completions"
         }
         let fx = Fixture::new();
         let id = add_meeting(&fx);
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.title = None;
+                    Ok(())
+                })
+            })
+            .unwrap();
         let llm = FakeLlm::new("fake");
-        llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
+        let mut answer = reply("{{S2}} writes notes", "S2", &[]);
+        answer["title"] = json!("From the earlier transcript");
+        llm.push_reply(answer);
         let provider = CorrectingProvider {
             fx: &fx,
             id: id.clone(),
@@ -4639,6 +4686,7 @@ endpoint = "chat/completions"
         assert!(out.stale);
         let m = fx.lib.load_meeting(&id).unwrap();
         assert!(m.enrichment.as_ref().unwrap().stale && ops::enrichment_is_stale(&m));
+        assert_eq!(m.title, None);
     }
 
     #[test]

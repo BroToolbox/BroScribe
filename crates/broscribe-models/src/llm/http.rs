@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 use crate::execution::ExecutionContext;
 
 use super::agent_cli::check_consent;
-use super::json::{check_schema, parse_dictation_text, parse_json_text};
+use super::json::{parse_dictation_text, parse_json_text};
 use super::registry::{ProviderEntry, ProviderRuntime};
+use super::reply::check_reply;
 use super::{Completion, LlmProvider};
 use crate::outbound::{OutboundProvider, RequestScope, provider_dispatch};
 
@@ -461,8 +462,8 @@ impl OpenAiHttpProvider {
             }
             Err(status) => return Err(Error::Inference(format!("{}: HTTP {status}", self.id))),
         };
-        let reply = reply_content(&self.id, &text, scope)?;
-        check_schema(&reply.value, schema)
+        let mut reply = reply_content(&self.id, &text, scope)?;
+        check_reply(&mut reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
         if used_fallback {
             self.json_schema_unsupported.store(true, Ordering::Relaxed);
