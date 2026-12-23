@@ -847,6 +847,7 @@ fn show_and_get_meeting_project_the_same_enrichment() {
     e.remove("requested_model");
     e.insert("model".into(), "old-alias".into());
     std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    f.cli_ok(&["speakers", "name", &legacy, "S1", "Ana Example"]);
 
     let ids: Vec<String> = f.ids[..3].iter().map(|id| id.as_str().to_owned()).collect();
     let mcp = f.mcp(
@@ -866,6 +867,8 @@ fn show_and_get_meeting_project_the_same_enrichment() {
         assert_eq!(shown["enrichment"], meeting["enrichment"], "{id}");
         let e = &shown["enrichment"];
         assert_eq!(e["provider"], "fake");
+        let first = if i == 0 { "Ana Example" } else { "Speaker 1" };
+        assert_eq!(e["summary"], format!("{first} and Speaker 2 met."));
         assert_eq!(
             e["topics"],
             json!([if i == 0 { "pricing" } else { "planning" }])
