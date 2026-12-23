@@ -37,10 +37,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use broscribe_capture::anchors::{PlacementIndex, placements};
@@ -62,7 +61,7 @@ use broscribe_ipc::{Event, IpcError, Track, WorkerProblem};
 use serde_json::Value;
 
 use crate::bus::EventBus;
-use crate::live::{LiveSettings, backoff};
+use crate::live::{LiveSettings, WorkerProcess, backoff};
 use crate::shutdown::Shutdown;
 use crate::worker_cmd::WorkerCommand;
 
@@ -225,12 +224,18 @@ impl Progress {
     }
 }
 
-/// A running live-speakers worker.
+/// A running live-speakers worker, the one `preview.input` writes to.
 struct SpeakersChild {
-    child: Child,
-    reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
+    process: WorkerProcess,
+    preview: Arc<LivePreview>,
     progress: Progress,
+}
+
+impl Drop for SpeakersChild {
+    /// Before the process goes: ends its writer.
+    fn drop(&mut self) {
+        *lock(&self.preview.input) = None;
+    }
 }
 
 /// How one live-speakers worker ended.
@@ -648,19 +653,10 @@ impl LivePreview {
         epoch: u64,
         admission: &Arc<broscribe_core::maintenance::ModeLease>,
     ) -> std::io::Result<SpeakersChild> {
-        let mut cmd = worker.std_command(
+        let (mut process, mut stdin, stdout) = WorkerProcess::spawn(worker.std_command(
             library,
             &[OsStr::new("live-speakers"), OsStr::new(&self.session_id)],
-        );
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = cmd.spawn()?;
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::other("live speakers worker pipes missing"));
-        };
+        ))?;
         let start = serde_json::to_string(&SpeakersStart {
             session_id: self.session_id.clone(),
             journal_dir: self.journal_dir.clone(),
@@ -668,83 +664,74 @@ impl LivePreview {
             settings: self.settings.clone(),
         })
         .map_err(std::io::Error::other)?;
+        // Declared after `process`, so a failed start drops it first and the
+        // writer ends before it is joined.
         let (tx, rx) = mpsc::channel::<SpeakersInput>();
-        *lock(&self.input) = Some(tx);
-        let writer_admission = Arc::clone(admission);
-        let writer = std::thread::Builder::new()
-            .name("speakers-writer".into())
-            .spawn(move || {
-                let _admission = writer_admission;
-                if writeln!(stdin, "{start}")
+        process.thread("speakers-writer", admission, move || {
+            if writeln!(stdin, "{start}")
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                return;
+            }
+            // Ends when the sender is dropped (stop, restart): stdin
+            // closes and the worker exits.
+            for message in rx {
+                let Ok(line) = serde_json::to_string(&message) else {
+                    continue;
+                };
+                if writeln!(stdin, "{line}")
                     .and_then(|()| stdin.flush())
                     .is_err()
                 {
                     return;
                 }
-                // Ends when the sender is dropped (stop, restart): stdin
-                // closes and the worker exits.
-                for message in rx {
-                    let Ok(line) = serde_json::to_string(&message) else {
-                        continue;
-                    };
-                    if writeln!(stdin, "{line}")
-                        .and_then(|()| stdin.flush())
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            })?;
+            }
+        })?;
         let progress = Progress::new();
-        let reader = {
-            let admission = Arc::clone(admission);
-            let preview = Arc::clone(self);
-            let progress = progress.clone();
-            std::thread::Builder::new()
-                .name("speakers-reader".into())
-                .spawn(move || {
-                    let _admission = admission;
-                    for line in BufReader::new(stdout).lines() {
-                        let Ok(line) = line else {
+        let preview = Arc::clone(self);
+        let heard = progress.clone();
+        process.thread("speakers-reader", admission, move || {
+            let progress = heard;
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else {
+                    return;
+                };
+                // Before readiness only `loading`/`ready` are signs
+                // of life; after it, any valid line.
+                match SpeakersEvent::parse(&line) {
+                    Ok(event) => {
+                        let unavailable = matches!(event, SpeakersEvent::Unavailable { .. });
+                        if progress.is_ready()
+                            || matches!(
+                                event,
+                                SpeakersEvent::Loading { .. } | SpeakersEvent::Ready { .. }
+                            )
+                        {
+                            progress.last_line.store(progress.now(), Ordering::SeqCst);
+                        }
+                        preview.on_event(event, epoch, &progress);
+                        if unavailable {
                             return;
-                        };
-                        // Before readiness only `loading`/`ready` are signs
-                        // of life; after it, any valid line.
-                        match SpeakersEvent::parse(&line) {
-                            Ok(event) => {
-                                let unavailable =
-                                    matches!(event, SpeakersEvent::Unavailable { .. });
-                                if progress.is_ready()
-                                    || matches!(
-                                        event,
-                                        SpeakersEvent::Loading { .. } | SpeakersEvent::Ready { .. }
-                                    )
-                                {
-                                    progress.last_line.store(progress.now(), Ordering::SeqCst);
-                                }
-                                preview.on_event(event, epoch, &progress);
-                                if unavailable {
-                                    return;
-                                }
-                            }
-                            Err(e) => tracing::warn!("live speakers: {e}"),
                         }
                     }
-                })?
-        };
+                    Err(e) => tracing::warn!("live speakers: {e}"),
+                }
+            }
+        })?;
+        *lock(&self.input) = Some(tx);
         Ok(SpeakersChild {
-            child,
-            reader,
-            writer,
+            process,
+            preview: Arc::clone(self),
             progress,
         })
     }
 
-    /// Waits for the worker to exit; kills it when it is not ready within
-    /// `load_deadline`, is silent, or makes no useful progress while audio
-    /// is pending; stops it through end of stdin when the session ends or
-    /// the config turns analysis off. Returns how it ended and whether it
-    /// had got ready.
+    /// Waits until the worker exits, is not ready within `load_deadline`, is
+    /// silent, or makes no useful progress while audio is pending; stops it
+    /// through end of stdin when the session ends or the config turns
+    /// analysis off. Then ends what is left of it, and returns how it ended
+    /// and whether it had got ready.
     async fn watch(
         &self,
         mut w: SpeakersChild,
@@ -759,7 +746,7 @@ impl LivePreview {
             .min(config.poll)
             .max(Duration::from_millis(1));
         let ended = loop {
-            match w.child.try_wait() {
+            match w.process.child.try_wait() {
                 Ok(Some(status)) if status.success() => break Ended::Finished,
                 Ok(Some(status)) => {
                     tracing::warn!("live speakers worker exited ({status})");
@@ -768,22 +755,20 @@ impl LivePreview {
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!("live speakers worker: {e}");
-                    let _ = w.child.kill();
                     break Ended::Failed(WorkerProblem::Exited);
                 }
             }
             if stop.is_triggered() {
-                self.close(&mut w.child).await;
+                self.close(&mut w.process.child).await;
                 break Ended::Stopped;
             }
             if !config.enabled().await {
                 tracing::info!("live speakers turned off; stopping the worker");
-                self.close(&mut w.child).await;
+                self.close(&mut w.process.child).await;
                 break Ended::Disabled;
             }
             let p = &w.progress;
             if let Some(&reason) = p.unavailable.get() {
-                let _ = w.child.kill();
                 break Ended::Unavailable(reason);
             }
             let now = p.now();
@@ -791,13 +776,11 @@ impl LivePreview {
                 tracing::warn!(
                     "live speakers worker not ready within {load_deadline:?}; restarting it"
                 );
-                let _ = w.child.kill();
                 break Ended::Failed(WorkerProblem::LoadTimeout);
             }
             let heard = p.last_line.load(Ordering::SeqCst);
             if now.saturating_sub(heard) > limit {
                 tracing::warn!("live speakers worker silent; restarting it");
-                let _ = w.child.kill();
                 break Ended::Failed(WorkerProblem::Silent);
             }
             // Heartbeats alone are not progress: audio pending and no
@@ -811,7 +794,6 @@ impl LivePreview {
                 && now.saturating_sub(progressed) > limit;
             if stalled || busy > limit {
                 tracing::warn!("live speakers worker made no progress; restarting it");
-                let _ = w.child.kill();
                 break Ended::Failed(WorkerProblem::Stalled);
             }
             tokio::select! {
@@ -819,16 +801,10 @@ impl LivePreview {
                 () = stop.wait() => {}
             }
         };
-        // Close stdin (the writer ends), reap the child, join the threads:
-        // nothing of this worker is published after this returns.
-        *lock(&self.input) = None;
+        // Killed, reaped and joined off the reactor: nothing of this worker
+        // is published after this returns.
         let progress = w.progress.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = w.child.wait();
-            let _ = w.writer.join();
-            let _ = w.reader.join();
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || drop(w)).await;
         // A worker that said it cannot run is terminal, whichever way its end
         // was noticed first (exit, kill, or the line read after the exit).
         let ended = match (ended, progress.unavailable.get()) {
@@ -838,15 +814,14 @@ impl LivePreview {
         (ended, progress.is_ready())
     }
 
-    /// End of stdin asks the worker to exit; kills it if it does not
-    /// within two seconds.
+    /// End of stdin asks the worker to exit; it has two seconds before it
+    /// is killed.
     async fn close(&self, child: &mut Child) {
         *lock(&self.input) = None;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let _ = child.kill();
     }
 }
 

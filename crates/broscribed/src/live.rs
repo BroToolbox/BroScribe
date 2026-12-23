@@ -21,12 +21,13 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use broscribe_core::maintenance::ModeLease;
 use broscribe_ipc::live::{Frame, LIVE_RATE, LiveIdentitySettings, write_frame_compact_into};
 use broscribe_ipc::{Event, LiveEvent, LiveFrame, LiveSink, PreviewState, Track, WorkerProblem};
 use broscribe_platform_native::ipc::NonBlockingStdin;
@@ -194,16 +195,6 @@ impl LiveQueue {
         self.ready.notify_all();
     }
 
-    /// Records a frame that was popped but never reached a worker.
-    pub fn note_lost(&self, frame: &LiveFrame) {
-        let mut q = lock(&self.inner);
-        let t = frame.track.index();
-        q.gaps[t] = Some(match q.gaps[t] {
-            Some((from, to)) => (from.min(frame.start_sample), to.max(frame.end_sample())),
-            None => (frame.start_sample, frame.end_sample()),
-        });
-    }
-
     /// Ends the queue: pushes are ignored, pops return [`Popped::Closed`]
     /// once drained.
     pub fn close(&self) {
@@ -271,7 +262,7 @@ pub type PreviewCallback = dyn Fn(&str, PreviewState) + Send + Sync;
 pub struct LiveRun {
     pub worker: WorkerCommand,
     pub library: PathBuf,
-    pub admission: Arc<broscribe_core::maintenance::ModeLease>,
+    pub admission: Arc<ModeLease>,
     /// The recording this supervisor serves: every event and preview state
     /// it produces names it, however late it arrives.
     pub session_id: String,
@@ -430,12 +421,77 @@ impl Life {
     }
 }
 
+/// A worker process and the threads on its pipes. Dropping it kills and
+/// reaps the process and joins the threads, so a start that fails half-way
+/// leaves nothing behind; that blocks, so drop it off the reactor.
+pub(crate) struct WorkerProcess {
+    pub(crate) child: Child,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl WorkerProcess {
+    pub(crate) fn spawn(mut cmd: Command) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let pipes = (child.stdin.take(), child.stdout.take());
+        let process = Self {
+            child,
+            threads: Vec::new(),
+        };
+        let (Some(stdin), Some(stdout)) = pipes else {
+            return Err(std::io::Error::other("live worker pipes missing"));
+        };
+        Ok((process, stdin, stdout))
+    }
+
+    /// Runs `work` on a named thread that holds `admission` until it ends.
+    pub(crate) fn thread(
+        &mut self,
+        name: &str,
+        admission: &Arc<ModeLease>,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        #[cfg(test)]
+        test_support::may_start(name)?;
+        let admission = Arc::clone(admission);
+        self.threads.push(
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let _admission = admission;
+                    work();
+                })?,
+        );
+        Ok(())
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct Worker {
-    child: Child,
-    sender: JoinHandle<()>,
-    reader: JoinHandle<()>,
+    process: WorkerProcess,
     life: Arc<Life>,
+    queue: Arc<LiveQueue>,
     sender_stop: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    /// Before the process goes: ends the sender's queue wait without
+    /// closing the recording's shared queue, whose audio is its successor's.
+    fn drop(&mut self) {
+        self.queue.stop_sender(&self.sender_stop);
+    }
 }
 
 /// How one worker ended.
@@ -449,65 +505,47 @@ struct Ended {
 }
 
 fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
-    let mut cmd = run.worker.std_command(
+    let (process, stdin, stdout) = WorkerProcess::spawn(run.worker.std_command(
         &run.library,
         &[OsStr::new("live"), OsStr::new(&run.session_id)],
-    );
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let mut child = cmd.spawn()?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(std::io::Error::other("live worker pipes missing"));
+    ))?;
+    let mut worker = Worker {
+        process,
+        life: Arc::new(Life::new()),
+        queue: Arc::clone(&run.queue),
+        sender_stop: Arc::new(AtomicBool::new(false)),
     };
     let stdin = NonBlockingStdin::new(stdin)?;
-    let life = Arc::new(Life::new());
-    let sender_stop = Arc::new(AtomicBool::new(false));
 
-    let sender = {
-        let admission = Arc::clone(&run.admission);
-        let queue = Arc::clone(&run.queue);
-        let bus = run.bus.clone();
-        let session_id = run.session_id.clone();
-        let keepalive = run.settings.keepalive;
-        let stopped = Arc::clone(&sender_stop);
-        std::thread::Builder::new()
-            .name("live-sender".into())
-            .spawn(move || {
-                let _admission = admission;
-                send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped)
-            })?
-    };
-    let reader = {
-        let admission = Arc::clone(&run.admission);
-        let bus = run.bus.clone();
-        let session_id = run.session_id.clone();
-        let life = Arc::clone(&life);
-        let on_preview = Arc::clone(&run.on_preview);
-        let preview = run.preview.clone();
-        std::thread::Builder::new()
-            .name("live-reader".into())
-            .spawn(move || {
-                let _admission = admission;
-                read_events(
-                    stdout,
-                    &session_id,
-                    &bus,
-                    &life,
-                    on_preview.as_ref(),
-                    preview.as_deref(),
-                )
-            })?
-    };
-    Ok(Worker {
-        child,
-        sender,
-        reader,
-        life,
-        sender_stop,
-    })
+    let queue = Arc::clone(&run.queue);
+    let bus = run.bus.clone();
+    let session_id = run.session_id.clone();
+    let keepalive = run.settings.keepalive;
+    let stopped = Arc::clone(&worker.sender_stop);
+    worker
+        .process
+        .thread("live-sender", &run.admission, move || {
+            send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped);
+        })?;
+
+    let bus = run.bus.clone();
+    let session_id = run.session_id.clone();
+    let life = Arc::clone(&worker.life);
+    let on_preview = Arc::clone(&run.on_preview);
+    let preview = run.preview.clone();
+    worker
+        .process
+        .thread("live-reader", &run.admission, move || {
+            read_events(
+                stdout,
+                &session_id,
+                &bus,
+                &life,
+                on_preview.as_ref(),
+                preview.as_deref(),
+            );
+        })?;
+    Ok(worker)
 }
 
 /// Sender thread: queue → worker stdin, keepalives when idle. Ends on this
@@ -576,8 +614,21 @@ fn send_frames(
     let mut wire_buf = Vec::new();
     // Spans this worker has; sent before any later audio frame.
     let mut languages_sent = 0;
+    // Each dropped range is published once, here: what the queue dropped as
+    // soon as it is taken, a frame this worker's pipe refused when it fails.
+    let lost = |f: &LiveFrame| {
+        let gap = Gap {
+            track: f.track,
+            from_sample: f.start_sample,
+            to_sample: f.end_sample(),
+        };
+        bus.publish(gap.event(session_id));
+    };
     loop {
         let popped = queue.pop_with_stop(keepalive, Some(stopped));
+        if let Popped::Frame(_, Some(gap)) = &popped {
+            bus.publish(gap.event(session_id));
+        }
         for (start_sample, language) in queue.languages_after(languages_sent) {
             let frame = Frame::Language {
                 start_sample,
@@ -585,32 +636,21 @@ fn send_frames(
             };
             if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf).is_err() {
                 if let Popped::Frame(f, _) = &popped {
-                    queue.note_lost(f);
+                    lost(f);
                 }
                 return;
             }
             languages_sent += 1;
         }
         match popped {
-            Popped::Frame(frame, gap) => {
-                if let Some(g) = gap {
-                    bus.publish(g.event(session_id));
-                }
+            Popped::Frame(frame, _) => {
                 let frame = Frame::Audio(frame);
                 if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf)
                     .and_then(|()| stdin.flush())
                     .is_err()
                 {
                     if let Frame::Audio(f) = &frame {
-                        queue.note_lost(f);
-                        bus.publish(
-                            Gap {
-                                track: f.track,
-                                from_sample: f.start_sample,
-                                to_sample: f.end_sample(),
-                            }
-                            .event(session_id),
-                        );
+                        lost(f);
                     }
                     return;
                 }
@@ -634,7 +674,7 @@ fn send_frames(
 /// after it, every valid line is. A terminal `unavailable` line ends
 /// reading: the worker exits after it.
 fn read_events(
-    stdout: std::process::ChildStdout,
+    stdout: ChildStdout,
     session_id: &str,
     bus: &EventBus,
     life: &Life,
@@ -697,16 +737,16 @@ fn read_events(
     }
 }
 
-/// Waits for the worker to exit, killing it when it shows no sign of life,
-/// misses the load deadline, reports itself unavailable or the session
-/// ends; then joins its threads.
+/// Waits until the worker exits, shows no sign of life, misses the load
+/// deadline, reports itself unavailable or the session ends; then ends what
+/// is left of it.
 async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
     let settings = &run.settings;
     let tick = Duration::from_secs(1)
         .min(settings.silence_kill)
         .min(settings.load_deadline);
     let problem = loop {
-        match worker.child.try_wait() {
+        match worker.process.child.try_wait() {
             Ok(Some(status)) => {
                 tracing::warn!("live preview worker exited ({status})");
                 break Some(WorkerProblem::Exited);
@@ -714,17 +754,14 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("live preview worker: {e}");
-                let _ = worker.child.kill();
                 break Some(WorkerProblem::Exited);
             }
         }
         if run.stop.is_triggered() {
-            let _ = worker.child.kill();
             break None;
         }
         let life = &worker.life;
         if let Some(&reason) = life.unavailable.get() {
-            let _ = worker.child.kill();
             break Some(reason);
         }
         if !life.is_ready() && life.started.elapsed() > settings.load_deadline {
@@ -732,7 +769,6 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
                 "live preview worker not ready within {:?}; restarting it",
                 settings.load_deadline
             );
-            let _ = worker.child.kill();
             break Some(WorkerProblem::LoadTimeout);
         }
         if life.silent_for() > settings.silence_kill {
@@ -740,7 +776,6 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
                 "live preview worker silent for {:?}; restarting it",
                 settings.silence_kill
             );
-            let _ = worker.child.kill();
             break Some(WorkerProblem::Silent);
         }
         tokio::select! {
@@ -748,16 +783,10 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
             () = run.stop.wait() => {}
         }
     };
-    run.queue.stop_sender(&worker.sender_stop);
-    // Reap and join off the async workers. The sender's queue wait was
-    // interrupted without closing the recording's shared audio queue.
+    // Killed, reaped and joined off the reactor: nothing of this worker is
+    // published after this returns.
     let life = Arc::clone(&worker.life);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = worker.child.wait();
-        let _ = worker.sender.join();
-        let _ = worker.reader.join();
-    })
-    .await;
+    let _ = tokio::task::spawn_blocking(move || drop(worker)).await;
     // A worker that said it cannot run is terminal, whichever way its end
     // was noticed first (exit, kill, or the line read after the exit).
     let (problem, terminal) = match (problem, life.unavailable.get()) {
@@ -779,6 +808,20 @@ mod timing_fixture;
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::WorkerCommand;
+
+    thread_local! {
+        /// The start step that fails next on this thread.
+        pub(crate) static FAILS_TO_START: std::cell::Cell<&'static str> =
+            const { std::cell::Cell::new("") };
+    }
+
+    pub(super) fn may_start(step: &str) -> std::io::Result<()> {
+        if FAILS_TO_START.get() == step {
+            FAILS_TO_START.set("");
+            return Err(std::io::Error::other("synthetic start failure"));
+        }
+        Ok(())
+    }
 
     /// Handle to the once-compiled, once-warmed std-only timing child.
     #[derive(Clone, Copy)]
@@ -1181,6 +1224,90 @@ mod tests {
         }
     }
 
+    /// Every dropped range is published once, whichever write failed and
+    /// however many workers it took: what the queue dropped, then the frame
+    /// each broken pipe refused.
+    #[test]
+    fn record_live_sender_reports_each_lost_range_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = TimingWorker::new();
+        let feed = |args: &[&str], dead: bool, queue: &LiveQueue, bus: &EventBus| {
+            let mut child = fixture
+                .command(args)
+                .std_command(tmp.path(), &[])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            if dead {
+                child.wait().unwrap();
+            }
+            send_frames(
+                NonBlockingStdin::new(stdin).unwrap(),
+                "synthetic-live",
+                queue,
+                bus,
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+            );
+            child.wait().unwrap();
+        };
+        for language in [false, true] {
+            let queue = LiveQueue::new(300);
+            if language {
+                queue.set_language(0, "en");
+            }
+            for i in 0..5 {
+                queue.push(frame(Track::Mic, i * 100, 100));
+            }
+            queue.close();
+            let bus = EventBus::new(16);
+            let sub = bus.subscribe();
+            feed(&["warm-up"], true, &queue, &bus);
+            feed(&["warm-up"], true, &queue, &bus);
+            let path = tmp.path().join(format!("received-{language}"));
+            let args = ["save-stdin", "0", path.to_str().unwrap()];
+            feed(&args, false, &queue, &bus);
+            let mut gaps = Vec::new();
+            while let Some(event) = sub.try_next() {
+                if let Event::PreviewGap { from_s, to_s, .. } = event {
+                    gaps.push((sample_at(from_s), sample_at(to_s)));
+                }
+            }
+            assert_eq!(gaps, [(0, 200), (200, 300), (300, 400)], "{language}");
+            let bytes = std::fs::read(path).unwrap();
+            let mut r = bytes.as_slice();
+            let audio: Vec<u64> =
+                std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap())
+                    .filter_map(|f| match f {
+                        Frame::Audio(f) => Some(f.start_sample),
+                        _ => None,
+                    })
+                    .collect();
+            assert_eq!(audio, [400], "{language}");
+        }
+    }
+
+    /// A start that fails after the sender thread ran leaves no thread or
+    /// process behind to take the frames queued for the next worker.
+    #[test]
+    fn record_live_failed_start_leaves_the_queue_to_the_next_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let received = tmp.path().join("received");
+        let worker = TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]);
+        let run = live_run(
+            tmp.path(),
+            worker,
+            LiveSettings::default(),
+            Arc::new(|_: &str, _| {}),
+        );
+        test_support::FAILS_TO_START.set("live-reader");
+        assert!(spawn_worker(&run).is_err());
+        assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
+        run.queue.push(frame(Track::Mic, 0, 100));
+        assert_eq!(run.queue.queued_samples(Track::Mic), 100);
+    }
+
     /// A supervised synthetic worker and every preview state it published,
     /// with when.
     struct Supervised {
@@ -1190,6 +1317,31 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
 
+    fn live_run(
+        root: &std::path::Path,
+        worker: WorkerCommand,
+        settings: LiveSettings,
+        on_preview: Arc<PreviewCallback>,
+    ) -> LiveRun {
+        LiveRun {
+            worker: WorkerCommand {
+                data_dir_override: Some(root.join("data")),
+                ..worker
+            },
+            library: root.join("library"),
+            admission: Arc::new(
+                ModeLease::acquire(&root.join("data"), ModeLease::DEFAULT_WAIT).unwrap(),
+            ),
+            session_id: "synthetic-live".into(),
+            settings,
+            queue: Arc::new(LiveQueue::with_seconds(1)),
+            bus: EventBus::new(64),
+            stop: Arc::new(Shutdown::new()),
+            on_preview,
+            preview: None,
+        }
+    }
+
     fn supervised(
         worker: WorkerCommand,
         settings: LiveSettings,
@@ -1197,32 +1349,13 @@ mod tests {
     ) -> Supervised {
         let tmp = tempfile::tempdir().unwrap();
         let states = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(Shutdown::new());
         let sink = Arc::clone(&states);
-        let run = LiveRun {
-            worker: WorkerCommand {
-                data_dir_override: Some(tmp.path().join("data")),
-                ..worker
-            },
-            library: tmp.path().join("library"),
-            admission: Arc::new(
-                broscribe_core::maintenance::ModeLease::acquire(
-                    &tmp.path().join("data"),
-                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-                )
-                .unwrap(),
-            ),
-            session_id: "synthetic-live".into(),
-            settings,
-            queue: Arc::new(LiveQueue::with_seconds(1)),
-            bus: EventBus::new(64),
-            stop: Arc::clone(&stop),
-            on_preview: Arc::new(move |session_id: &str, p| {
-                assert_eq!(session_id, "synthetic-live");
-                lock(&sink).push((Instant::now(), p));
-            }),
-            preview: None,
-        };
+        let on_preview = Arc::new(move |session_id: &str, p| {
+            assert_eq!(session_id, "synthetic-live");
+            lock(&sink).push((Instant::now(), p));
+        });
+        let run = live_run(tmp.path(), worker, settings, on_preview);
+        let stop = Arc::clone(&run.stop);
         let task = tokio::spawn(async move {
             supervise(run).await;
             // Keep the executable until every child has been reaped.
