@@ -8,11 +8,9 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use broscribe_platform::Result;
 use broscribe_platform::about::{
-    AboutFacts, BuildInfoState, InspectedInstallation, LocationNote, Packaging,
-    PlatformAboutReader, SealState, SignatureFacts, SignatureKind, build_info_state,
-    canonical_temp_dir, collect_about, install_folder, running_executable,
+    BuildInfoState, InspectedInstallation, LocationNote, Packaging, SealState, SignatureFacts,
+    SignatureKind, build_info_state, canonical_temp_dir, install_folder,
 };
 
 /// Network file systems (`statfs` magic numbers).
@@ -60,7 +58,7 @@ fn location_notes(root: &Path) -> Vec<LocationNote> {
     notes
 }
 
-fn inspect(executable: &Path) -> InspectedInstallation {
+pub fn inspect(executable: &Path) -> InspectedInstallation {
     let folder = install_folder(executable);
     let location = folder.as_deref().or_else(|| executable.parent());
     InspectedInstallation {
@@ -82,42 +80,14 @@ fn inspect(executable: &Path) -> InspectedInstallation {
 
 /// The build information of `executable`'s installation folder, without
 /// anything else [`inspect`] establishes (no location checks).
-fn build_info(executable: &Path) -> BuildInfoState {
+pub fn build_info(executable: &Path) -> BuildInfoState {
     build_info_state(install_folder(executable).as_deref())
-}
-
-/// About facts of the running build on Linux.
-#[derive(Clone, Debug)]
-pub struct LinuxAboutReader {
-    app_version: String,
-}
-
-impl LinuxAboutReader {
-    /// `app_version` is the calling executable's `CARGO_PKG_VERSION`.
-    pub fn new(app_version: impl Into<String>) -> Self {
-        Self {
-            app_version: app_version.into(),
-        }
-    }
-}
-
-impl PlatformAboutReader for LinuxAboutReader {
-    fn read(&self) -> Result<AboutFacts> {
-        Ok(collect_about(
-            &self.app_version,
-            inspect(&running_executable()?),
-        ))
-    }
-
-    fn read_build(&self) -> Result<BuildInfoState> {
-        Ok(build_info(&running_executable()?))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_platform::about::Notarization;
+    use broscribe_platform::about::{Notarization, collect_about};
     use broscribe_platform::update::BUILD_INFO_FILE;
 
     #[test]

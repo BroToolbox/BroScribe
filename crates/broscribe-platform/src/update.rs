@@ -330,6 +330,27 @@ pub fn read_build_info(file: &Path, app_id: String) -> Result<PayloadIdentity> {
     })
 }
 
+/// The identity of the installation or payload folder `root`: a real folder,
+/// never a link, that names its product in its build information.
+pub fn inspect_folder(root: &Path) -> Result<PayloadIdentity> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() && !crate::release_layout::is_reparse(&meta) => {}
+        Ok(_) => {
+            return Err(Error::InvalidInput(format!(
+                "{} is not a folder",
+                root.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::NotFound(root.display().to_string()));
+        }
+        Err(e) => return Err(Error::io_at(root, e)),
+    }
+    let mut identity = read_build_info(&root.join(BUILD_INFO_FILE), String::new())?;
+    identity.app_id = identity.product.clone();
+    Ok(identity)
+}
+
 /// Whether target triple `target` names this process's architecture and
 /// operating system (`aarch64-apple-darwin` on Apple silicon Macs).
 pub fn target_matches_host(target: &str) -> bool {

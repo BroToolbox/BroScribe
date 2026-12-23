@@ -34,7 +34,7 @@ use objc2_core_foundation::{
     CFArray, CFDictionary, CFRetained, CFString, CFType, CFURL, CFURLPathStyle,
 };
 
-use crate::about::temporary_folders;
+use crate::about::{bundle_root, temporary_folders};
 
 type OsStatus = i32;
 type SecCsFlags = u32;
@@ -495,17 +495,6 @@ pub(crate) fn is_staged_bundle(executable: &Path) -> bool {
         }
         _ => false,
     }
-}
-
-fn bundle_root(executable: &Path) -> Option<PathBuf> {
-    executable
-        .ancestors()
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "app")
-                && path.join("Contents/Info.plist").is_file()
-        })
-        .last()
-        .map(Path::to_path_buf)
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {

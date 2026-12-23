@@ -5,7 +5,7 @@
 //! `mount_point`, `dictation_policy`), which build and are unit-tested on every OS.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
-mod about;
+pub mod about;
 #[cfg(target_os = "windows")]
 mod dictation;
 mod dictation_policy;
@@ -61,15 +61,12 @@ pub mod uninstall;
 mod update;
 #[cfg(target_os = "windows")]
 mod visual;
-#[cfg(target_os = "windows")]
-mod watcher;
 
 #[cfg(target_os = "windows")]
 pub use windows_only::*;
 
 #[cfg(target_os = "windows")]
 mod windows_only {
-    pub use crate::about::WinAboutReader;
     pub use crate::audio::{WinMicCapture, WinMicUsageMonitor, WinSystemAudioCapture};
     pub use crate::devices::WinDeviceInfo;
     pub use crate::dictation::{WinDictationOutput, WinGlobalHotkeyMonitor, WinSystemAudioMuter};
@@ -95,7 +92,6 @@ mod windows_only {
     pub use crate::ui::{WinAppUiReader, WinStatusItem, WinWindowInspector};
     pub use crate::update::WindowsUpdatePlatform;
     pub use crate::visual::WinVisualTileReader;
-    pub use crate::watcher::WinLibraryWatcher;
     pub use broscribe_platform::ffmpeg_encoder::FfmpegEncoder;
     pub use broscribe_platform::ffmpeg_player::FfplayPlayer;
     pub type WinAudioEncoder = FfmpegEncoder;

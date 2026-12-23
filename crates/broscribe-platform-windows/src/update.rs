@@ -26,14 +26,14 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use broscribe_platform::release_layout::WINDOWS_FFMPEG;
+use broscribe_platform::about::install_folder;
+use broscribe_platform::release_layout::{WINDOWS_FFMPEG, is_reparse};
 use broscribe_platform::update::{
-    BUILD_INFO_FILE, Installation, InstallationProcess, PayloadIdentity, Replacement,
-    SignerIdentity, SigningFacility, UpdatePlatform, VerifyRequest, installed_executable,
-    read_build_info, target_matches_host,
+    Installation, InstallationProcess, PayloadIdentity, Replacement, SignerIdentity,
+    SigningFacility, UpdatePlatform, VerifyRequest, inspect_folder, installed_executable,
+    target_matches_host,
 };
 use broscribe_platform::{Error, Result};
 use windows::Win32::Foundation::{
@@ -47,9 +47,7 @@ use windows::Win32::Security::WinTrust::{
     WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::core::PCWSTR;
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
@@ -221,10 +219,6 @@ unsafe fn leaf_fingerprint(state: HANDLE) -> Result<String> {
     Ok(hex(&digest))
 }
 
-fn is_reparse(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-}
-
 fn ffmpeg_name(name: &std::ffi::OsStr) -> bool {
     WINDOWS_FFMPEG
         .iter()
@@ -310,15 +304,6 @@ fn check_tree(root: &Path, pin: Option<&str>, machine: u16, preserved: &[String]
         }
     }
     Ok(executables)
-}
-
-fn installation_root(executable: &Path) -> Option<PathBuf> {
-    let folder = executable.parent()?;
-    [Some(folder), folder.parent()]
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.join(BUILD_INFO_FILE).is_file())
-        .map(Path::to_path_buf)
 }
 
 /// Lowercase file names of the executables shipped under `root`; links and
@@ -443,7 +428,7 @@ impl UpdatePlatform for WindowsUpdatePlatform {
         ) {
             return Err(service("update_location_unsupported", problem));
         }
-        let root = installation_root(&executable).ok_or_else(|| {
+        let root = install_folder(&executable).ok_or_else(|| {
             Error::NotConfigured(
                 "this is not an installed release build (no build information)".into(),
             )
@@ -514,22 +499,7 @@ impl UpdatePlatform for WindowsUpdatePlatform {
     }
 
     fn inspect(&self, root: &Path) -> Result<PayloadIdentity> {
-        match std::fs::symlink_metadata(root) {
-            Ok(meta) if meta.is_dir() && !is_reparse(&meta) => {}
-            Ok(_) => {
-                return Err(Error::InvalidInput(format!(
-                    "{} is not a folder",
-                    root.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NotFound(root.display().to_string()));
-            }
-            Err(e) => return Err(Error::io_at(root, e)),
-        }
-        let mut identity = read_build_info(&root.join(BUILD_INFO_FILE), String::new())?;
-        identity.app_id = identity.product.clone();
-        Ok(identity)
+        inspect_folder(root)
     }
 
     fn verify(&self, root: &Path, request: &VerifyRequest<'_>) -> Result<SignerIdentity> {
@@ -643,6 +613,7 @@ impl UpdatePlatform for WindowsUpdatePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_platform::update::BUILD_INFO_FILE;
 
     #[test]
     fn sync_dir_succeeds_for_an_ordinary_directory() {

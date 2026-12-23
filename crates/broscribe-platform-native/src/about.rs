@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use broscribe_platform::about::PlatformAboutReader;
+use broscribe_platform::about::{NativeAboutReader, PlatformAboutReader};
 
 use crate::{NativePlatform, imp};
 
@@ -16,17 +16,10 @@ impl NativePlatform {
     /// needs the build information (the agent at start) calls
     /// [`PlatformAboutReader::read_build`], which checks no signature.
     pub fn about_reader(app_version: impl Into<String>) -> Arc<dyn PlatformAboutReader> {
-        #[cfg(target_os = "macos")]
-        {
-            Arc::new(imp::MacAboutReader::new(app_version))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Arc::new(imp::LinuxAboutReader::new(app_version))
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Arc::new(imp::WinAboutReader::new(app_version))
-        }
+        Arc::new(NativeAboutReader {
+            app_version: app_version.into(),
+            inspect: imp::about::inspect,
+            build_info: imp::about::build_info,
+        })
     }
 }
