@@ -1,4 +1,4 @@
-//! One process per job; sensitive material never travels in arguments.
+//! One process per job or batch of voice jobs; sensitive material never travels in arguments.
 use broscribe_core::config::{Config, Profile};
 use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
 use broscribe_core::{Error, Library, Result};
@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 struct Args {
@@ -23,8 +24,11 @@ struct Args {
 enum Command {
     /// Serve warm dictation requests from stdin.
     Dictate,
+    /// Run a job, or several in turn. Closing stdin ends several after the
+    /// job that runs.
     RunOne {
-        job_id: String,
+        #[arg(required = true)]
+        job_ids: Vec<String>,
     },
     /// Settle interrupted Move journals, including foreground-only imports.
     RecoverMoves,
@@ -91,11 +95,11 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         args.library.as_deref(),
         config.as_ref().and_then(|config| config.library.as_deref()),
     );
-    let run_one_id = match &args.command {
-        Command::RunOne { job_id } => Some(JobId::parse(job_id)?),
-        _ => None,
-    };
-    let translation = run_one_id.as_ref().is_some_and(|id| {
+    let run_ids = match &args.command {
+        Command::RunOne { job_ids } => job_ids.iter().map(|id| JobId::parse(id)).collect(),
+        _ => Ok(Vec::new()),
+    }?;
+    let translation = run_ids.first().is_some_and(|id| {
         Queue::open_existing(&root)
             .ok()
             .flatten()
@@ -184,7 +188,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             )
         }
         Command::RunOne { .. } | Command::RecoverMoves => {
-            let provider = if run_one_id.is_none() {
+            let provider = if run_ids.is_empty() {
                 broscribe_models::Registry::builtin()?.migrate_profile(&mut config.profile);
                 None
             } else if translation {
@@ -221,15 +225,26 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 data_dir: paths.data_dir,
                 secrets,
             };
-            let result = if let Some((id, provider)) = run_one_id.zip(provider) {
-                broscribe_pipeline::worker::work_job(&env, &provider, &opts, &id, &mut |event| {
-                    use std::io::Write;
+            let result = if let Some(provider) = provider {
+                let closed = std::sync::Arc::new(AtomicBool::new(false));
+                if run_ids.len() > 1 {
+                    let closed = closed.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                        closed.store(true, Ordering::Relaxed);
+                    });
+                }
+                let stop = || closed.load(Ordering::Relaxed);
+                let mut emit = |event: &broscribe_pipeline::worker::WorkerEvent| {
                     let mut out = std::io::stdout().lock();
                     if serde_json::to_writer(&mut out, event).is_ok() {
                         let _ = writeln!(out);
                         let _ = out.flush();
                     }
-                })?
+                };
+                broscribe_pipeline::worker::work_jobs(
+                    &env, &provider, &opts, &run_ids, &stop, &mut emit,
+                )?
             } else {
                 broscribe_pipeline::worker::recover_interrupted_moves(&env, &opts)?
             };

@@ -281,6 +281,45 @@ async fn crashed_worker_retries_then_fails_after_three_attempts() {
 }
 
 #[tokio::test]
+async fn a_recording_tells_a_voice_batch_to_end_after_the_job_that_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = r#"{"event":"progress","message":"stdin closed"}"#;
+    let worker = synthetic_command(
+        tmp.path(),
+        "worker",
+        &format!("cat > /dev/null; echo '{line}'"),
+        &format!("findstr \"^\" > nul\r\necho {line}"),
+    );
+    let d = daemon_with(tmp.path(), worker, None);
+    let lib = profile_library(tmp.path());
+    let queue = Queue::open(lib.root()).unwrap();
+    for key in ["first", "second"] {
+        let input = serde_json::json!({ "meeting_id": "m-0000a1", "model": "synthetic" });
+        lib.write(|tx| queue.enqueue(tx, "confirm-samples", key, input))
+            .unwrap();
+    }
+    let mut events = d.subscribe();
+    d.start_background();
+    let mut closed = false;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !closed {
+            if let Some(Event::JobProgress(p)) = events.next().await {
+                closed = p.message.is_some();
+                if p.phase == "started" && d.state().recording.is_none() {
+                    // The agent waits for the worker by then.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let start = Request::new(Call::RecordStart(Default::default()));
+                    d.handle(start).await.outcome.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .expect("the worker is told");
+    d.finish().await;
+}
+
+#[tokio::test]
 async fn socket_subscription_replays_pending_prompts() {
     // A short folder on Unix: the agent's socket lives under the data folder.
     // Windows uses a named pipe and has no /tmp.

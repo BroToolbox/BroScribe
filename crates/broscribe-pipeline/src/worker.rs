@@ -75,7 +75,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::centroid_of;
-use crate::audio::{KeptSamples, TARGET_RATE, decode_meeting_ranges, decode_meeting_track};
+use crate::audio::{
+    KeptSamples, Samples as _, TARGET_RATE, decode_meeting_ranges, decode_meeting_track,
+};
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
@@ -345,6 +347,10 @@ pub(crate) struct WorkerModels {
     checked: crate::audio::CheckedFiles,
 }
 
+/// The longest track kept decoded between voice jobs: 256 MiB, about 70
+/// minutes.
+const KEPT_TRACK: usize = (256 << 20) / size_of::<f32>();
+
 impl WorkerModels {
     /// Release all cached ML runtimes (keeping any confirmation PCM cache intact
     /// when only switching to the lightweight speaker embedder).
@@ -457,7 +463,8 @@ impl WorkerModels {
     /// reusing the last decoded track when consecutive confirmation jobs target
     /// the same file and track and its [`broscribe_core::cleanup::FileVersion`]
     /// is unchanged. A second job that needs other ranges keeps the whole
-    /// track, so a queue of them decodes a recording at most twice.
+    /// track, so jobs of one track decode it at most twice in a row. A track
+    /// over [`KEPT_TRACK`] is decoded for each job instead.
     fn decode_confirmation_track(
         &mut self,
         lib: &Library,
@@ -494,7 +501,7 @@ impl WorkerModels {
             if cached_samples.holds(ranges, source.offset_s) {
                 return Ok(Some(Arc::clone(cached_samples)));
             }
-            another = true;
+            another = cached_samples.total() <= KEPT_TRACK;
         }
         // Drop any previously cached track before decoding its replacement so
         // peak PCM memory never holds two full tracks concurrently.
@@ -638,31 +645,60 @@ pub fn work_job(
     id: &JobId,
     emit: EventSink<'_>,
 ) -> Result<WorkerSummary> {
-    let queue = Queue::open(env.lib.root())?;
-    let job = queue.get(id)?;
-    if !env.lib.can_run_job(&job) {
-        return Ok(WorkerSummary::default());
-    }
-    if job.is_prepared_import() {
-        return recover_and_report_moves(env, opts, std::slice::from_ref(&job), emit);
-    }
-    discard_abandoned_setup_imports_logged(env);
-    let mut tried: HashSet<JobId> = HashSet::from([job.id.clone()]);
-    let mut models = WorkerModels::default();
-    let mut summary = WorkerSummary::default();
-    dispatch(
+    work_jobs(
         env,
         provider,
         opts,
-        &queue,
-        &job,
-        &mut models,
-        &mut tried,
+        std::slice::from_ref(id),
+        &|| false,
         emit,
-        &mut summary,
-    );
-    if let Err(e) = apply_completed_retention(env, opts, &summary.retention) {
-        retention_failed(&job, &e, emit, &mut summary);
+    )
+}
+
+/// [`work_job`] for each of `ids` in turn, with the models and audio the
+/// earlier ones loaded. Ends after a failed job, or before the next one once
+/// `stop` says so. A job of a batch that is gone (cancelled) is skipped.
+pub fn work_jobs(
+    env: &Env<'_>,
+    provider: &dyn ModelProvider,
+    opts: &WorkerOptions,
+    ids: &[JobId],
+    stop: &dyn Fn() -> bool,
+    emit: EventSink<'_>,
+) -> Result<WorkerSummary> {
+    let queue = Queue::open(env.lib.root())?;
+    let mut models = WorkerModels::default();
+    let mut summary = WorkerSummary::default();
+    for (n, id) in ids.iter().enumerate() {
+        if summary.failed > 0 || (n > 0 && stop()) {
+            break;
+        }
+        let job = match queue.get(id) {
+            Err(Error::NotFound(_)) if ids.len() > 1 => continue,
+            job => job?,
+        };
+        if !env.lib.can_run_job(&job) {
+            continue;
+        }
+        if job.is_prepared_import() {
+            return recover_and_report_moves(env, opts, std::slice::from_ref(&job), emit);
+        }
+        discard_abandoned_setup_imports_logged(env);
+        let before = summary.retention.len();
+        dispatch(
+            env,
+            provider,
+            opts,
+            &queue,
+            &job,
+            &mut models,
+            &mut HashSet::from([job.id.clone()]),
+            emit,
+            &mut summary,
+        );
+        if let Err(e) = apply_completed_retention(env, opts, &summary.retention[before..]) {
+            retention_failed(&job, &e, emit, &mut summary);
+        }
     }
     Ok(summary)
 }
@@ -3411,8 +3447,6 @@ mod tests {
     fn worker_models_reuses_decoded_confirmation_track_and_invalidates_on_change() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Mutex, Weak};
-
-        use crate::audio::Samples as _;
 
         struct CountingDecoder {
             calls: Arc<AtomicUsize>,
@@ -6671,7 +6705,8 @@ mod follow_up_tests {
     use broscribe_platform::fakes::FakeProcessProbe;
 
     use super::*;
-    use crate::testutil::Fixture;
+    use crate::import::{ImportOptions, import_file};
+    use crate::testutil::{Fixture, models};
 
     fn options(fx: &Fixture) -> WorkerOptions {
         WorkerOptions::new(
@@ -7674,6 +7709,78 @@ mod follow_up_tests {
 
     /// A checkpointed manifest entry whose resolve keeps failing (here the
     /// models never load) counts an attempt per run and stops at the limit.
+    #[test]
+    fn a_voice_batch_loads_its_model_once_and_ends_at_a_failure_or_a_stop() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl ModelProvider for Counting {
+            fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+                BrokenModels.load(profile)
+            }
+            fn load_vad(&self, id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+                BrokenModels.load_vad(id)
+            }
+            fn load_asr(&self, id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                BrokenModels.load_asr(id)
+            }
+            fn load_embedder(
+                &self,
+                id: &str,
+            ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FakeModelProvider::default().load_embedder(id)
+            }
+        }
+
+        let fx = Fixture::new();
+        let voices = [0, 1, 2].map(|voice| [(Some(voice), 4.0), (None, 1.0)]);
+        let file = fx.wav("voices.wav", voices.as_flattened());
+        let meeting = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let name = |n: u32| {
+            broscribe_core::ops::with_index(&fx.lib, |tx, index| {
+                broscribe_core::ops::name_and_queue(
+                    tx,
+                    index,
+                    &meeting,
+                    SpeakerId::new(n).unwrap(),
+                    &format!("Voice Example {n}"),
+                    &fx.config.profile.speaker_embedding,
+                )
+            })
+            .unwrap();
+        };
+        let waiting = || {
+            let jobs = queue.list(CONFIRM_KIND).unwrap();
+            let queued = jobs.into_iter().filter(|j| j.state == JobState::Queued);
+            queued.map(|j| j.id).collect::<Vec<_>>()
+        };
+        let run = |ids: &[JobId], models: &dyn ModelProvider, stop: bool| {
+            let done = work_jobs(&fx.env(), models, &options(&fx), ids, &|| stop, &mut |_| {});
+            let done = done.unwrap();
+            (done.done, done.failed)
+        };
+        (1..=3).for_each(name);
+
+        let ids = waiting();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(run(&ids, &BrokenModels, false), (0, 1));
+        assert_eq!(waiting(), ids[1..], "the rest was not claimed");
+
+        let models = Counting(0.into());
+        assert_eq!(run(&ids[1..], &models, true), (1, 0));
+        assert_eq!(waiting(), ids[2..], "the job that ran ended first");
+
+        name(2);
+        let cancelled = JobId::for_key(CONFIRM_KIND, "cancelled");
+        let mut ids = waiting();
+        assert_eq!(ids.len(), 2);
+        ids.insert(1, cancelled);
+        assert_eq!(run(&ids, &models, false), (2, 0));
+        assert_eq!(models.0.into_inner(), 2, "once for each batch");
+    }
+
     #[test]
     fn a_checkpointed_manifest_entry_failing_to_resolve_stops_at_the_limit() {
         let fx = Fixture::new();
