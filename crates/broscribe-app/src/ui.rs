@@ -155,14 +155,11 @@ struct ShellSnapshot {
     worker_notice: Option<WorkerNotice>,
     setup_incomplete: bool,
     setup_progress: Option<usize>,
-    /// What the keywords-only button shows.
-    search_privacy: (bool, bool),
 }
 
 impl ShellSnapshot {
-    fn of(state: &AppState, cx: &App) -> Self {
+    fn of(state: &AppState) -> Self {
         Self {
-            search_privacy: (state.searches_remotely(), state.keywords_only(cx)),
             route: state.route().clone(),
             meetings_count: state.meetings_count(),
             review_count: state.review_count(),
@@ -515,7 +512,7 @@ impl MainWindow {
             cx.observe_in(&state, window, |this, state, window, cx| {
                 this.sync_sidebar_targets(cx);
                 this.sync_route(window, cx);
-                let shown = ShellSnapshot::of(state.read(cx), cx);
+                let shown = ShellSnapshot::of(state.read(cx));
                 if shown != this.shown {
                     if this.tray_place == StatusIconPlace::NotificationArea
                         && !shown.setup_incomplete
@@ -755,7 +752,7 @@ impl MainWindow {
                 cx.notify();
             }),
         ];
-        let shown = ShellSnapshot::of(state.read(cx), cx);
+        let shown = ShellSnapshot::of(state.read(cx));
         let tray_place = status_icon_place(cx);
         let tray_notice = tray_notice(
             tray_place,
@@ -2618,7 +2615,7 @@ impl MainWindow {
                     .when_some(
                         crate::views::search::keywords_only_toggle(
                             "toolbar-keywords-only",
-                            false,
+                            &self.toolbar_search,
                             &self.state,
                             cx,
                         ),
@@ -7558,6 +7555,21 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(scroll.offset(), offset);
         });
+
+        // With nothing typed there is nothing to forget: the list stays.
+        let data = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data).unwrap();
+        visual.update(|_, cx| crate::ui_state::install(&data, cx));
+        for on in [true, false] {
+            state.update(visual, |state, cx| state.toggle_keywords_only(cx));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(state.read(cx).keywords_only(cx), on);
+                assert_eq!(state.read(cx).search().results().len(), 233);
+                assert_eq!(scroll.offset(), offset);
+            });
+        }
 
         state.update(visual, |state, cx| {
             state.navigate(

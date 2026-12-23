@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::state::{AppEvent, AppState, Route};
-use crate::ui::MainWindow;
+use crate::ui::{HistoryEntry, MainWindow};
 use crate::views::library::LibraryPlace;
 use crate::views::search::{DEBOUNCE, SearchEvent, SearchView};
 
@@ -41,8 +41,8 @@ impl Surface {
                 }
             }),
             cx.subscribe_in(state, window, |shell, _, event: &AppEvent, window, cx| {
-                if let AppEvent::ForgetSearches { in_meetings } = event {
-                    Self::forget_searches(shell, *in_meetings, window, cx);
+                if let AppEvent::ForgetSearches = event {
+                    Self::forget_searches(shell, window, cx);
                 }
                 if let AppEvent::OpenMatchedMeetingLine {
                     id,
@@ -84,29 +84,43 @@ impl Surface {
         }
     }
 
-    fn forget_searches(
-        shell: &mut MainWindow,
-        in_meetings: bool,
-        window: &mut Window,
-        cx: &mut Context<MainWindow>,
-    ) {
+    /// The choice is turned off last: until then, any read is by keywords.
+    fn forget_searches(shell: &mut MainWindow, window: &mut Window, cx: &mut Context<MainWindow>) {
+        shell.search.pending = None;
+        shell
+            .library
+            .update(cx, |view, cx| view.clear_text(window, cx));
+        if matches!(shell.state.read(cx).route(), Route::Search { query } if !query.is_empty()) {
+            // The same page without its words, not a new visit.
+            let route = Route::Search {
+                query: String::new(),
+            };
+            shell.history_target = Some(HistoryEntry {
+                route: route.clone(),
+                review_tab: None,
+                list: None,
+            });
+            shell.go(route, cx);
+            shell.sync_route(window, cx);
+        }
+        shell
+            .toolbar_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        shell
+            .search
+            .view
+            .update(cx, |view, cx| view.show(String::new(), window, cx));
         for history in [&mut shell.back, &mut shell.forward] {
             history.retain(|entry| !matches!(entry.route, Route::Search { .. }));
-            let places = history.iter_mut().filter_map(|entry| entry.list.as_mut());
-            places
-                .chain(&mut shell.last_meetings_place)
-                .for_each(LibraryPlace::forget_text);
         }
-        if in_meetings {
-            shell.search.pending = None;
-            shell
-                .toolbar_search
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        } else {
-            shell
-                .library
-                .update(cx, |view, cx| view.clear_text(window, cx));
-        }
+        let entries = shell.back.iter_mut().chain(&mut shell.forward);
+        entries
+            .filter_map(|entry| entry.list.as_mut())
+            .chain(&mut shell.last_meetings_place)
+            .for_each(LibraryPlace::forget_text);
+        shell
+            .state
+            .update(cx, |state, cx| state.set_keywords_only(false, cx));
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {

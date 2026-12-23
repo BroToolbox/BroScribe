@@ -692,8 +692,6 @@ struct Shown {
     index_missing: bool,
     transcript_error: Option<TranscriptError>,
     more: bool,
-    /// What the keywords-only button shows.
-    search_privacy: (bool, bool),
 }
 
 #[derive(Default, PartialEq)]
@@ -1530,11 +1528,15 @@ impl LibraryView {
             .update(cx, |state, cx| state.search_meetings(query, cx));
     }
 
+    /// Without a search to undo, the list stays as it is.
     pub(crate) fn clear_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_results = false;
+        self.pending_search = None;
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.search_now(cx);
+        if self.state.read(cx).search().query().text.is_some() {
+            self.search_now(cx);
+        }
     }
 
     fn retry_search(&mut self, cx: &mut Context<Self>) {
@@ -1677,7 +1679,6 @@ impl LibraryView {
             search.has_more(),
         );
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
-        let search_privacy = (state.searches_remotely(), state.keywords_only(cx));
         let locale = i18n::locale(cx);
         let locale_changed = self
             .shown
@@ -1696,7 +1697,6 @@ impl LibraryView {
                 && shown.index_missing == search.index_missing()
                 && shown.transcript_error.as_ref() == transcript_error
                 && shown.more == more
-                && shown.search_privacy == search_privacy
         });
         let rebuild = self.now != now
             || waiting_changed
@@ -1712,7 +1712,6 @@ impl LibraryView {
             index_missing: search.index_missing(),
             transcript_error: transcript_error.cloned(),
             more,
-            search_privacy,
         });
         let now_selected =
             self.selected.and_then(|row| self.rows.get(row)) == Some(&LibraryRow::Now);

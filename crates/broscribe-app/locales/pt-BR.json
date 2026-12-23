@@ -2068,7 +2068,7 @@
   "search.index_repair": "O índice de busca precisa de reparo.",
   "search.keywords_only": "Apenas palavras-chave",
   "search.keywords_only_off": "Suas palavras podem ir para o servidor de busca. Ligue Apenas palavras-chave para mantê-las neste computador.",
-  "search.keywords_only_on": "Apenas palavras-chave está ligado. Suas palavras ficam neste computador. Ao desligar, suas outras buscas são apagadas.",
+  "search.keywords_only_on": "Apenas palavras-chave está ligado. Suas palavras ficam neste computador. Ao desligar, o que você digitou é apagado. As novas palavras poderão ir para o servidor de busca.",
   "search.library_changed": "A biblioteca mudou várias vezes durante a leitura.",
   "search.loading_more": "Carregando mais resultados…",
   "search.match_people": "Encontrado em pessoas",

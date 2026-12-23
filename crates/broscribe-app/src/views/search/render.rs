@@ -3,12 +3,14 @@
 use broscribe_core::index::{MeetingHit, MetadataMatch};
 use gpui::assets::IconName;
 use gpui::base::Selectable as _;
-use gpui::component::{ActiveTheme as _, Sizable as _, button::ButtonVariants as _};
+use gpui::component::{
+    ActiveTheme as _, Sizable as _, button::ButtonVariants as _, input::InputState,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div,
+    AnyElement, App, Context, Div, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, div,
 };
 
 use super::{AppState, Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
@@ -40,7 +42,7 @@ impl Moment {
 /// search server, and while it is on, to turn it off.
 pub(crate) fn keywords_only_toggle(
     id: &'static str,
-    in_meetings: bool,
+    input: &Entity<InputState>,
     state: &Entity<AppState>,
     cx: &App,
 ) -> Option<kit::Button> {
@@ -53,7 +55,7 @@ pub(crate) fn keywords_only_toggle(
     } else {
         (IconName::LockOpen, Key::SearchKeywordsOnlyOff)
     };
-    let state = state.clone();
+    let (input, state) = (input.clone(), state.clone());
     Some(
         kit::Button::new(id)
             .debug_selector(move || id.into())
@@ -64,8 +66,12 @@ pub(crate) fn keywords_only_toggle(
             .toggled(on)
             .accessibility_label(i18n::t(Key::SearchKeywordsOnly, cx))
             .tooltip(i18n::t(hint, cx))
-            .on_click(move |_, _, cx| {
-                state.update(cx, |state, cx| state.toggle_keywords_only(in_meetings, cx));
+            .on_click(move |_, window, cx| {
+                // Turned off, it empties the field: ready for new words.
+                if state.read(cx).keywords_only(cx) && !input.read(cx).value().is_empty() {
+                    input.focus_handle(cx).focus(window, cx);
+                }
+                state.update(cx, |state, cx| state.toggle_keywords_only(cx));
             }),
     )
 }

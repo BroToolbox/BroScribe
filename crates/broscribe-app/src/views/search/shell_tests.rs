@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn turning_keywords_only_off_forgets_every_other_search(cx: &mut TestAppContext) {
+    fn nothing_typed_under_keywords_only_is_ever_sent(cx: &mut TestAppContext) {
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
@@ -556,7 +556,7 @@ mod tests {
         visual.simulate_resize(size(px(1440.), px(900.)));
         state.update(visual, |state, cx| {
             state.set_config(search_server(SERVER), cx);
-            state.toggle_keywords_only(true, cx);
+            state.toggle_keywords_only(cx);
         });
         visual.run_until_parked();
 
@@ -572,10 +572,12 @@ mod tests {
                 });
             });
             visual.simulate_input(words);
-            clock.advance_clock(crate::views::search::DEBOUNCE);
-            visual.run_until_parked();
-            clock.advance_clock(crate::views::search::DEBOUNCE);
-            visual.run_until_parked();
+        };
+        let settle = |visual: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                clock.advance_clock(crate::views::search::DEBOUNCE);
+                visual.run_until_parked();
+            }
         };
         let press = |visual: &mut gpui::VisualTestContext, toggle| {
             kit::dialog_gate::draw(visual);
@@ -598,58 +600,73 @@ mod tests {
                 .collect();
             assert!(stray.is_empty(), "{stray:?} instead of {expected}");
         };
-        type_words(visual, false, "violet");
-        only(calls(), "keyword violet");
-        type_words(visual, true, "schedule");
-        only(calls(), "keyword schedule");
-
-        // Off in the toolbar: its words are searched again, those in Meetings
-        // are gone from the field, its pages and the way back.
-        press(visual, TOGGLES[0]);
-        only(calls(), "auto schedule");
-        let text = |visual: &gpui::VisualTestContext| {
-            main.read_with(visual, |main, cx| {
-                let query = state.read(cx).search().query();
-                (main.library.read(cx).filters(cx).text, query.text.clone())
+        // The words in both fields, the ones searched for, and the focus.
+        let fields = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let main = main.read(cx);
+                let toolbar = main.toolbar_search.read(cx);
+                (
+                    toolbar.value().to_string(),
+                    main.library.read(cx).filters(cx).text,
+                    state.read(cx).search().query().text.clone(),
+                    toolbar.focus_handle(cx).is_focused(window),
+                    main.library.read(cx).search_has_focus(window, cx),
+                )
             })
         };
-        assert_eq!(text(visual), (String::new(), None));
-        travel(visual, false);
+        let empty = |toolbar: bool| (String::new(), String::new(), None, toolbar, !toolbar);
         let route = |visual: &gpui::VisualTestContext| {
             state.read_with(visual, |state, _| state.route().clone())
         };
-        assert_eq!(route(visual), Route::Meetings);
-        state.update(visual, |state, cx| {
-            state.refresh_all(cx);
-            state.load_more_meetings(cx);
-        });
-        visual.run_until_parked();
-        assert_eq!(text(visual), (String::new(), None));
+        // Everything that reads a search again without new words.
+        let replay = |visual: &mut gpui::VisualTestContext| {
+            for step in [None, Some(false), Some(true), Some(true), Some(false)] {
+                if let Some(forward) = step {
+                    travel(visual, forward);
+                }
+                state.update(visual, |state, cx| {
+                    state.refresh_all(cx);
+                    state.load_more_meetings(cx);
+                });
+                settle(visual);
+            }
+        };
+
+        // Searched in both fields, then replaced in the toolbar and turned
+        // off there before the new words are searched for.
+        type_words(visual, false, "violet");
+        settle(visual);
+        only(calls(), "keyword violet");
+        type_words(visual, true, "schedule");
+        settle(visual);
+        only(calls(), "keyword schedule");
+        type_words(visual, true, "budget");
+        press(visual, TOGGLES[0]);
+        let query = String::new();
+        assert_eq!(route(visual), Route::Search { query });
+        assert_eq!(fields(visual), empty(true));
+        replay(visual);
         assert_eq!(calls(), [] as [String; 0]);
-        assert_eq!(shown(visual), [false, false]);
+
+        // New words may go. Turned on, they are searched here at once.
+        type_words(visual, true, "agenda");
+        settle(visual);
+        only(calls(), "auto agenda");
+        press(visual, TOGGLES[0]);
+        only(calls(), "keyword agenda");
 
         // The same from the Meetings field, with a Search in the history.
-        press(visual, TOGGLES[0]);
-        type_words(visual, true, "budget");
-        only(calls(), "keyword budget");
-        travel(visual, false);
-        type_words(visual, false, "agenda");
-        only(calls(), "keyword agenda");
-        press(visual, TOGGLES[1]);
-        only(calls(), "auto agenda");
-        for forward in [true, false, false] {
-            travel(visual, forward);
-            assert!(!matches!(route(visual), Route::Search { .. }));
-        }
-        state.update(visual, |state, cx| {
-            state.navigate(Route::Meetings, cx);
-            state.refresh_all(cx);
-        });
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
         visual.run_until_parked();
-        only(calls(), "auto agenda");
-
-        // While the choice is on nothing is sent, not even words typed before.
+        type_words(visual, false, "violet");
+        settle(visual);
+        only(calls(), "keyword violet");
+        type_words(visual, false, "budget");
         press(visual, TOGGLES[1]);
-        only(calls(), "keyword agenda");
+        assert_eq!(route(visual), Route::Meetings);
+        assert_eq!(fields(visual), empty(false));
+        assert_eq!(shown(visual), [false, false]);
+        replay(visual);
+        assert_eq!(calls(), [] as [String; 0]);
     }
 }

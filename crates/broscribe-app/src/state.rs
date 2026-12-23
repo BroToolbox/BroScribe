@@ -349,11 +349,8 @@ pub enum AppEvent {
         segment: u32,
         snippet: String,
     },
-    /// Drop the searches typed anywhere but in the Meetings field
-    /// (`in_meetings`) or the toolbar's.
-    ForgetSearches {
-        in_meetings: bool,
-    },
+    /// Forget every search typed so far, then turn "Keywords only" off.
+    ForgetSearches,
     PreviewPeopleMerge(broscribe_core::ops::PersonPair),
     ReviewCountChanged(usize),
     LibraryChanged(Changes),
@@ -1197,29 +1194,21 @@ impl AppState {
         crate::ui_state::keywords_only(cx)
     }
 
-    /// Changed in the Meetings field (`in_meetings`) or the toolbar's.
-    /// Searches read the choice as they start, so the listed ones run again.
-    /// Turned off, only the words in that field stay: all others may have
-    /// been typed to stay on this computer, so they are forgotten.
-    pub fn toggle_keywords_only(&mut self, in_meetings: bool, cx: &mut Context<Self>) {
-        let on = !self.keywords_only(cx);
-        crate::ui_state::remember_keywords_only(on, cx);
-        if self.search.query().text.is_some() {
-            if on || in_meetings {
-                self.rerun_search_if_visible(cx);
-            } else {
-                let query = self.search.query().clone();
-                self.search_meetings(
-                    SearchQuery {
-                        text: None,
-                        ..query
-                    },
-                    cx,
-                );
-            }
+    /// Turning it off is left to the window, which first forgets every word
+    /// typed so far: they may have been meant to stay on this computer.
+    pub fn toggle_keywords_only(&mut self, cx: &mut Context<Self>) {
+        if self.keywords_only(cx) {
+            cx.emit(AppEvent::ForgetSearches);
+        } else {
+            self.set_keywords_only(true, cx);
         }
-        if !on {
-            cx.emit(AppEvent::ForgetSearches { in_meetings });
+    }
+
+    /// Searches read the choice as they start, so turned on, they run again.
+    pub(crate) fn set_keywords_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::ui_state::remember_keywords_only(on, cx);
+        if on && self.search.query().text.is_some() {
+            self.rerun_search_if_visible(cx);
         }
         cx.notify();
     }

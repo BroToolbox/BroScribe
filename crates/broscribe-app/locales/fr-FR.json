@@ -2068,7 +2068,7 @@
   "search.index_repair": "L’index de recherche doit être réparé.",
   "search.keywords_only": "Mots-clés uniquement",
   "search.keywords_only_off": "Vos mots peuvent être envoyés au serveur de recherche. Activez Mots-clés uniquement pour les garder sur cet ordinateur.",
-  "search.keywords_only_on": "Mots-clés uniquement est activé. Vos mots restent sur cet ordinateur. Le désactiver efface vos autres recherches.",
+  "search.keywords_only_on": "Mots-clés uniquement est activé. Vos mots restent sur cet ordinateur. Le désactiver efface ce que vous avez saisi. Les nouveaux mots pourront être envoyés au serveur de recherche.",
   "search.library_changed": "La bibliothèque a changé plusieurs fois pendant la lecture.",
   "search.loading_more": "Chargement d’autres résultats…",
   "search.match_people": "Résultat dans les personnes",

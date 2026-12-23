@@ -255,7 +255,7 @@ impl LibraryView {
                     .when_some(
                         crate::views::search::keywords_only_toggle(
                             "library-keywords-only",
-                            true,
+                            &self.search_input,
                             &self.state,
                             cx,
                         ),
