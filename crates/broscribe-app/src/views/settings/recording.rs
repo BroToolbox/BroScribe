@@ -688,7 +688,7 @@ impl SettingsView {
                 Key::SettingsRecordingAudioCheckMeasured,
                 &[("mic", mic), ("output", output)],
             ),
-            None if !self.state.read(cx).config().audio_checks.is_empty() => {
+            None if last_audio_check(self.state.read(cx).config()).is_some() => {
                 i18n::t_in(locale, Key::SettingsRecordingAudioCheckMeasuredUnnamed).to_owned()
             }
             None => i18n::t_in(locale, Key::SettingsRecordingAudioCheckNotRun).to_owned(),

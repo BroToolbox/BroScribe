@@ -14,7 +14,8 @@
 //! cancel and close; folders of earlier processes removed by
 //! [`remove_orphan_capture_dirs`]), and pause app playback first. A capture
 //! keeps the device it was recorded on (the helper names the one it opened),
-//! which is what the enrollment records. Device opens and stops run off the
+//! which is what the enrollment records; a sample recorded on the default
+//! microphone stores no device. Device opens and stops run off the
 //! UI thread, and drawing the meter never locks the audio buffer. The meter
 //! redraws at most 10 times a second and only when what it shows changed
 //! (level, clipping or elapsed second), so elapsed time also advances in
@@ -84,6 +85,7 @@ use broscribe_core::names::validate_name;
 use broscribe_core::schema::{Handling, VoiceprintKind};
 use broscribe_core::{Library, MeetingId};
 use broscribe_ipc::{Call, IpcError};
+use broscribe_platform::devices::{is_known_pair, recording_pair};
 use broscribe_platform::system::NotificationAuthorization;
 use broscribe_platform::{
     AudioDevice, CaptureSession, HostPlatform, MicCapture, MicChunk, PcmSink, SettingsPane,
@@ -2288,39 +2290,47 @@ struct AudioCheckResult {
 }
 
 impl AudioCheckResult {
-    /// The helper measured the echo path; otherwise the recommendation is a
-    /// default, not a finding about these devices.
-    fn measured(&self) -> bool {
-        self.delay_ms.is_some() && self.leakage_db.is_some()
+    /// Why Continue saves nothing: the echo path was not measured, so the
+    /// recommendation is a default and not a finding, or the system did not
+    /// name the devices, so the finding could be reused on others.
+    fn unsaved(&self) -> Option<Key> {
+        if self.delay_ms.is_none() || self.leakage_db.is_none() {
+            Some(Key::SetupStepsUnmeasured)
+        } else if !is_known_pair(&self.input.id, &self.output.id) {
+            Some(Key::SetupStepsUnknownDevices)
+        } else {
+            None
+        }
     }
 }
 
 /// Runs the helper's `audio_check` (it plays the synthetic test sound and
-/// listens) and ties the report to the default device pair, which must not
-/// change while the check runs.
+/// listens) and ties the report to the microphone it measured and the default
+/// output, which must not change while the check runs.
 fn run_audio_check(
     devices: &dyn broscribe_platform::DeviceInfo,
     request: impl FnOnce(Call, Duration) -> Result<Value, SetupCause>,
 ) -> Result<AudioCheckResult, SetupCause> {
-    let pair = || -> Result<_, SetupCause> {
-        let input = devices
-            .default_input()
-            .map_err(SetupCause::core)?
-            .ok_or(SetupCause::Label(Key::FeedbackAgentInputMissing))?;
-        let output = devices
-            .default_output()
-            .map_err(SetupCause::core)?
-            .ok_or(SetupCause::Label(Key::FeedbackAgentOutputMissing))?;
-        Ok((input, output))
+    let list = || devices.devices().map_err(SetupCause::core);
+    let pair = |all: &[_], mic: Option<&str>| -> Result<_, SetupCause> {
+        let (input, output) = recording_pair(all, mic);
+        Ok((
+            input.ok_or(SetupCause::Label(Key::FeedbackAgentInputMissing))?,
+            output.ok_or(SetupCause::Label(Key::FeedbackAgentOutputMissing))?,
+        ))
     };
-    let (input, output) = pair()?;
+    let before = list()?;
+    pair(&before, None)?;
     let value = request(
         Call::AudioCheck {
             seconds: AUDIO_CHECK_SECONDS,
         },
         Duration::from_secs_f64(AUDIO_CHECK_SECONDS) + Duration::from_secs(20),
     )?;
-    let (after_input, after_output) = pair()?;
+    // The pinned microphone while it is connected, else the default input.
+    let mic = value["device_id"].as_str();
+    let (input, output) = pair(&before, mic)?;
+    let (after_input, after_output) = pair(&list()?, mic)?;
     if after_input.id != input.id
         || after_output.id != output.id
         || after_output.output_data_source != output.output_data_source
@@ -2396,7 +2406,8 @@ fn audio_check_to_save(
     echo_choice: Option<&str>,
 ) -> Option<broscribe_core::config::AudioCheckChoice> {
     result
-        .measured()
+        .unsaved()
+        .is_none()
         .then(|| audio_check_choice(result, echo_choice.unwrap_or(&result.recommendation)))
 }
 
@@ -2632,6 +2643,7 @@ pub struct SetupAssistant {
     capture_generation: u64,
     capture: Option<ActiveCapture>,
     devices: Option<std::result::Result<Vec<AudioDevice>, SetupCause>>,
+    /// The microphone the user chose; `None` follows the system default.
     device: Option<String>,
     /// The device of the capture just handed to [`Self::captured`].
     captured_device: Option<String>,
@@ -3795,7 +3807,7 @@ impl SetupAssistant {
                 this.echo_choice = result
                     .as_ref()
                     .ok()
-                    .filter(|r| r.measured())
+                    .filter(|r| r.unsaved().is_none())
                     .map(|r| r.recommendation.clone());
                 this.audio_check = Some(result);
                 cx.notify();
@@ -4069,11 +4081,6 @@ impl SetupAssistant {
                 this.agent_location_advisory = advisory;
                 if recording_devices.is_some() {
                     this.recording_devices = recording_devices;
-                }
-                if this.device.is_none()
-                    && let Ok(devices) = &result
-                {
-                    this.device = devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
                 }
                 this.devices = Some(result);
                 if changed {
@@ -8371,7 +8378,7 @@ mod tests {
         ] {
             let value = report(delay, leakage);
             let result = run_audio_check(&devices, |_, _| Ok(value)).unwrap();
-            assert!(!result.measured());
+            assert_eq!(result.unsaved(), Some(Key::SetupStepsUnmeasured));
             assert!(audio_check_to_save(&result, Some("full_aec")).is_none());
             assert!(audio_check_to_save(&result, None).is_none());
         }
@@ -8436,6 +8443,27 @@ mod tests {
             config.audio_check_for("mic", "out", Some("Headphones")),
             None
         );
+        // The agent measured a pinned microphone: the default one keeps its own.
+        let mut pinned = FakeDeviceInfo::device("usb-mic", DeviceTransport::Usb, true, false);
+        pinned.is_default_input = false;
+        let default = FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false);
+        let mut answer = report.clone();
+        answer["device_id"] = "usb-mic".into();
+        let measured = |output: &broscribe_platform::DeviceDetails| {
+            let all = vec![default.clone(), pinned.clone(), output.clone()];
+            run_audio_check(&FakeDeviceInfo::new(all), |_, _| Ok(answer.clone())).unwrap()
+        };
+        config.set_audio_check(audio_check_to_save(&measured(&speakers), Some("none")).unwrap());
+        for (mic, handling) in [("usb-mic", "none"), ("mic", "full_aec")] {
+            let saved = config.audio_check_for(mic, "out", Some("Speakers"));
+            assert_eq!(saved, Some(handling), "{mic}");
+        }
+        // Devices the system does not name: measured, but not saved.
+        let mut unnamed = speakers.clone();
+        unnamed.id = "pipewire:output_default".into();
+        let unnamed = measured(&unnamed);
+        assert_eq!(unnamed.unsaved(), Some(Key::SetupStepsUnknownDevices));
+        assert!(audio_check_to_save(&unnamed, Some("none")).is_none());
         // Devices changing mid-check void the measurement.
         let mut headphones = speakers.clone();
         headphones.output_data_source = Some("Headphones".into());
@@ -9896,6 +9924,83 @@ mod tests {
         // at once, the other on leaving.
         cx.run_until_parked();
         assert_eq!(mic.stopped.load(Ordering::SeqCst), 2);
+    }
+
+    /// Setup records the system's default microphone of the moment, whether
+    /// the earlier one was unplugged or only replaced, until the user chooses.
+    #[gpui::test]
+    fn setup_follows_the_default_microphone_until_one_is_chosen(cx: &mut TestAppContext) {
+        struct ChangingMic {
+            listed: Mutex<Vec<AudioDevice>>,
+            asked: Mutex<Vec<Option<String>>>,
+        }
+        impl MicCapture for ChangingMic {
+            fn devices(&self) -> broscribe_platform::Result<Vec<AudioDevice>> {
+                Ok(self.listed.lock().unwrap().clone())
+            }
+            fn start(
+                &self,
+                device: Option<&str>,
+                sink: broscribe_platform::MicSink,
+            ) -> broscribe_platform::Result<Box<dyn CaptureSession>> {
+                self.asked.lock().unwrap().push(device.map(str::to_owned));
+                FakeMicCapture::new(16_000).start(None, sink)
+            }
+        }
+        let list = |ids: &[&str], default: &str| -> Vec<AudioDevice> {
+            ids.iter()
+                .map(|id| AudioDevice {
+                    id: (*id).to_owned(),
+                    name: (*id).to_owned(),
+                    is_default: *id == default,
+                    sample_rates: vec![16_000],
+                })
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let mic = Arc::new(ChangingMic {
+            listed: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        let deps = SetupDeps {
+            mic: mic.clone(),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(gpui::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), deps, window, cx));
+        // The devices change, the list loads again, and a capture starts.
+        let mut record = |devices: Vec<AudioDevice>, choose: Option<&str>| {
+            *mic.listed.lock().unwrap() = devices.clone();
+            window
+                .update(cx, |this, _, cx| {
+                    this.helper = Some(Ok(HelperRoute::Native));
+                    this.load_devices(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let shown = window
+                .update(cx, |this, _, cx| {
+                    if let Some(id) = choose {
+                        this.device = Some(id.to_owned());
+                    }
+                    this.start_capture(CapturePurpose::MicCheck, cx);
+                    this.shown_mic(&devices)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |this, _, cx| this.cancel_capture(cx))
+                .unwrap();
+            (shown, mic.asked.lock().unwrap().pop().unwrap())
+        };
+        let chosen = |id: &str| (id.to_owned(), Some(id.to_owned()));
+        assert_eq!(record(list(&["a", "b"], "a"), None), ("a".into(), None));
+        assert_eq!(record(list(&["b"], "b"), None), ("b".into(), None));
+        assert_eq!(record(list(&["a", "b"], "a"), None), ("a".into(), None));
+        assert_eq!(record(list(&["a", "b"], "a"), Some("b")), chosen("b"));
+        assert_eq!(record(list(&["a", "b", "c"], "c"), None), chosen("b"));
     }
 
     #[test]

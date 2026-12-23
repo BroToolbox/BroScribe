@@ -352,6 +352,37 @@ mod tests {
     }
 
     #[test]
+    fn an_output_shared_by_speakers_and_headphones_counts_as_speakers() {
+        for (name, setup) in [
+            (
+                "Laptop Audio Controller Speaker + Headphones",
+                Setup::SpeakersMic,
+            ),
+            (
+                "Laptop Audio Controller Speaker + Headphones + Headset",
+                Setup::SpeakersMic,
+            ),
+            (
+                "Laptop Audio Controller Headset + Speaker",
+                Setup::SpeakersMic,
+            ),
+            ("Speakers / Headphones (Laptop Audio)", Setup::SpeakersMic),
+            ("Speakers and Headphones", Setup::SpeakersMic),
+            ("Headphones / Speakers", Setup::SpeakersMic),
+            // Windows' name for a headset on its "Speakers" endpoint.
+            ("Speakers (Synthetic USB Headset)", Setup::Headphones),
+            ("Laptop Audio Controller Headphones", Setup::Headphones),
+        ] {
+            let mic = dev("Laptop Audio Controller Microphone", Transport::Pci, 48_000);
+            assert_eq!(
+                detect(Some(mic), Some(dev(name, Transport::Pci, 48_000))),
+                setup,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn builtin_output_with_headphone_data_source() {
         let mic = dev("MacBook Pro Microphone", Transport::BuiltIn, 48_000);
         let mut out = dev("External Headphones", Transport::BuiltIn, 48_000);

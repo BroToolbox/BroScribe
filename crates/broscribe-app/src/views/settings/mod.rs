@@ -2973,7 +2973,7 @@ impl SettingsView {
         self.permission_generation += 1;
         let generation = self.permission_generation;
         let state = self.state.read(cx);
-        let measured = state.config().audio_checks.last().cloned();
+        let measured = last_audio_check(state.config()).cloned();
         let locale = i18n::locale(cx);
         let data = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
@@ -5102,6 +5102,17 @@ pub(super) fn about_architecture_key(os: &str, arch: &str) -> crate::i18n::Key {
         (_, "x86") => Key::SettingsAboutArchX86,
         _ => Key::SettingsAboutArchUnknown,
     }
+}
+
+/// The latest audio check recordings can use: one saved under a stand-in for
+/// "the default" is never used again.
+pub(super) fn last_audio_check(
+    config: &broscribe_core::config::Config,
+) -> Option<&broscribe_core::config::AudioCheckChoice> {
+    config
+        .audio_checks
+        .iter()
+        .rfind(|c| broscribe_platform::devices::is_known_pair(&c.input_uid, &c.output_uid))
 }
 
 /// The microphone options: "System default", then each device. A pinned
