@@ -478,6 +478,97 @@ fn srt_is_the_transcript_as_timed_cues() {
     );
 }
 
+/// Saves `lines` as the pt-BR translation of `m`'s segments.
+fn translate(m: &mut Meeting, lines: &[&str]) {
+    use crate::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
+    let segments = std::iter::zip(&m.segments, lines)
+        .map(|(s, text)| TranslatedSegment {
+            segment_id: s.id,
+            track: s.track.clone(),
+            start: s.start,
+            end: s.end,
+            source_text_sha256: sha256_hex(s.text.as_bytes()),
+            text: (*text).into(),
+        })
+        .collect();
+    let translation = TranscriptTranslation {
+        target_lang: "pt-BR".into(),
+        provider: "fake".into(),
+        model: None,
+        translated_at: crate::schema::now(),
+        source_fingerprint: crate::translation::source_fingerprint(m),
+        segments,
+    };
+    m.translations.insert("pt-BR".into(), translation);
+}
+
+#[test]
+fn a_saved_translation_replaces_every_line_or_refuses() {
+    let mut m = meeting();
+    // Speech that starts and ends inside its line.
+    m.segments[0].words[0].start = 1.3;
+    m.segments[0].words[1].end = 2.2;
+    // A corrected line and a current summary: both are tied to the original text.
+    let line = crate::ops::segment_fingerprint(&m.segments[1]);
+    m.utterance_people.push(crate::schema::UtterancePerson {
+        track: line.track,
+        start: line.start,
+        end: line.end,
+        text_sha256: line.text_sha256,
+        person_id: pid(BO),
+        at: crate::schema::now(),
+        live_decision: None,
+    });
+    let (revision, attribution) = (
+        crate::index::meeting_window_revision(&m),
+        crate::ops::attribution_revision(&m),
+    );
+    let summary = m.enrichment.as_mut().unwrap();
+    (summary.revision, summary.attribution_revision) = (revision, attribution);
+    let export = |m: &Meeting, format, lang| {
+        let sections = [ExportSection::Summary, ExportSection::Transcript];
+        render_export_in(m, &people(), &sections, format, true, lang)
+    };
+    let original = export(&m, ExportFormat::Srt, None).unwrap().content;
+
+    // Two words again: their times must not come from the original's words.
+    translate(&mut m, &["Oi, gente.", "Vamos?", "Sim."]);
+    assert_eq!(
+        export(&m, ExportFormat::Srt, None).unwrap().content,
+        original
+    );
+    let srt = export(&m, ExportFormat::Srt, Some("PT-br")).unwrap();
+    assert_eq!(
+        srt.content,
+        "1\n00:00:01,000 --> 00:00:02,500\nAna Example: Oi, gente.\n\n\
+         2\n00:00:03,000 --> 00:00:04,000\nBo Invented: Vamos?\n\n\
+         3\n01:01:01,000 --> 01:01:03,000\nVoice 2: Sim.\n\n"
+    );
+    let md = export(&m, ExportFormat::Markdown, Some("pt-BR")).unwrap();
+    assert!(md.content.contains("Bo Invented: Vamos?"), "{}", md.content);
+    assert!(!md.content.contains("Shall we start?"), "{}", md.content);
+    assert!(!md.content.contains(STALE_MARK), "{}", md.content);
+
+    let refused = |m: &Meeting, format, lang| export(m, format, Some(lang)).unwrap_err();
+    assert_eq!(
+        refused(&m, ExportFormat::Json, "pt-BR").code(),
+        "invalid_input"
+    );
+    assert_eq!(refused(&m, ExportFormat::Srt, "fr").code(), "not_found");
+    let summary = [ExportSection::Summary];
+    let md = ExportFormat::Markdown;
+    let error = render_export_in(&m, &people(), &summary, md, true, Some("pt-BR")).unwrap_err();
+    assert!(error.to_string().contains("transcript"), "{error}");
+    // One line edited since, one translated to nothing.
+    m.segments[0].text = "Hello everyone.".into();
+    m.translations.get_mut("pt-BR").unwrap().segments[2].text = " ".into();
+    for format in [ExportFormat::Srt, ExportFormat::Markdown] {
+        let error = refused(&m, format, "pt-BR");
+        assert_eq!(error.code(), "invalid_input");
+        assert!(error.to_string().contains("2 transcript line"), "{error}");
+    }
+}
+
 #[test]
 fn srt_without_a_transcript_is_empty_and_reports_it() {
     let mut m = meeting();

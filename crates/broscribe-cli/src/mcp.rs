@@ -1095,16 +1095,17 @@ struct ExportParams {
     /// transcript, summary, decisions, actions, notes, template:<id>.
     #[serde(default)]
     include: Vec<String>,
-    /// Opt into Saved Notes with the notes section.
+    /// Off by default. Needs notes.
     include_saved_notes: Option<bool>,
-    /// Include timed notes and bookmarks (default true).
+    /// Timed notes and bookmarks (default true).
     include_timed_notes: Option<bool>,
-    /// Output format (default `md`).
     #[serde(default)]
     format: ExportFormatParam,
-    /// Include timestamps (default true).
+    /// Default true.
     #[serde(default)]
     timestamps: Option<bool>,
+    /// Transcript translation tag (md, srt).
+    translation: Option<String>,
 }
 
 // ---- results ----
@@ -1786,6 +1787,7 @@ impl Server {
                     p.timestamps.unwrap_or(true),
                     p.include_saved_notes.unwrap_or(false),
                     p.include_timed_notes,
+                    p.translation.as_deref(),
                 )?;
                 Ok(json!({
                     "content": doc.content,

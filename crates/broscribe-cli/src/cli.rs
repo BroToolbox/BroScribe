@@ -1028,6 +1028,10 @@ pub(crate) struct ExportArgs {
     /// Leave timestamps out of the transcript and items (not for srt).
     #[arg(long)]
     pub no_timestamps: bool,
+    /// Write the transcript in this saved translation (BCP 47 tag; md and srt)
+    /// instead of the original. Refused while changed lines need translating.
+    #[arg(long, value_name = "TAG")]
+    pub translation: Option<String>,
     /// Write to a file outside the library (mode 0600). Use `-` for stdout.
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
@@ -1475,6 +1479,10 @@ pub(crate) struct ReprocessArgs {
     /// Recognise the text again; keep speakers and diarization.
     #[arg(long)]
     pub asr_only: bool,
+    /// Spoken language of the whole recording: a BCP 47 tag the speech model
+    /// supports, or `auto` to detect it (default: keep the saved languages).
+    #[arg(long, value_name = "TAG")]
+    pub lang: Option<String>,
     /// Queue the reprocessing for the background worker and return its job
     /// ID instead of running it here; a queued or running reprocessing of
     /// the meeting is `library_busy` either way.

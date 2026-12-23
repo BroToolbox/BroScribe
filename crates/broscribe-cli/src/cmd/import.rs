@@ -195,19 +195,11 @@ fn env<'a>(
     }
 }
 
-/// Whisper resolves tags through its decoder, including aliases. Other
-/// recognizers advertise their language parameter and coverage in the registry.
 fn asr_takes_language(data_dir: &Path, config: &Config, lang: &str) -> Result<bool> {
     let registry = Registry::load(data_dir)?;
-    Ok(registry.get(&config.profile.asr).is_some_and(|entry| {
-        if entry.runtime == broscribe_models::whisper::RUNTIME {
-            return matches!(
-                broscribe_models::whisper::whisper_language(lang),
-                Ok(Some(_))
-            );
-        }
-        entry.params.contains_key("language") && entry.supports_language(lang)
-    }))
+    Ok(registry
+        .get(&config.profile.asr)
+        .is_some_and(|entry| entry.takes_language() && entry.recognises_language(lang)))
 }
 
 fn outcome_line(o: &ImportOutcome) -> String {

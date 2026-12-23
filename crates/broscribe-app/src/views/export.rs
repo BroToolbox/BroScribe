@@ -1,8 +1,11 @@
 //! The meeting view's Export… form (design §4 meeting view, §6): which
 //! sections (transcript, summary, decisions, action items, each template
 //! result), timestamps on or off, and the format (Markdown, plain text,
-//! JSON or SRT). A section the meeting does not have is shown disabled; a stale one
-//! is marked, and the export marks it too. Export asks for a file with the
+//! JSON or SRT), and for Markdown and SRT the transcript's language: the
+//! original or a saved translation. A section the meeting does not have is
+//! shown disabled; a stale one is marked, and the export marks it too. When
+//! lines changed after the translation, the form says how many and does not
+//! export. Export asks for a file with the
 //! native save dialog and runs `broscribe export <m> --include … --format …
 //! [--no-timestamps] --spec-stdin` with `{"out": <path>}` on stdin, so the
 //! chosen path (often the meeting's title) never reaches argv; the CLI
@@ -21,10 +24,11 @@ use crate::ui::kit::Checkbox;
 use broscribe_core::MeetingId;
 use broscribe_core::config::Config;
 use broscribe_core::export::{
-    ExportFormat, ExportSection, available_sections, outside_library_parent,
+    ExportFormat, ExportSection, available_sections, exports_translation, outside_library_parent,
 };
 use broscribe_core::ops;
 use broscribe_core::schema::Meeting;
+use broscribe_core::translation::View;
 use broscribe_platform::paths::{AppPaths, FileActions, SavePath};
 use broscribe_platform_native::NativePlatform;
 use gpui::component::{ActiveTheme as _, Disableable as _};
@@ -34,9 +38,11 @@ use gpui::{
     Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::{ChildKind, CliError, failure_text};
 use crate::state::AppState;
+use crate::ui::format::language_display_name_in;
+use crate::ui::select::{OptionItem, Picker};
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 
@@ -275,6 +281,7 @@ pub fn run_export(
         sections,
         format,
         timestamps,
+        None,
         ExportNotesOptions::default(),
         out,
         cx,
@@ -288,6 +295,7 @@ pub(crate) fn run_export_with_notes(
     sections: &[ExportSection],
     format: ExportFormat,
     timestamps: bool,
+    translation: Option<&str>,
     notes: ExportNotesOptions,
     out: &Path,
     cx: &gpui::App,
@@ -296,12 +304,14 @@ pub(crate) fn run_export_with_notes(
         return Err(ExportError::OutsideLibrary);
     }
     let spec = export_spec_with_notes(out, notes).map_err(|_| ExportError::InvalidName)?;
-    Ok(state.cli().run_with_stdin(
-        export_args(meeting, sections, format, timestamps),
-        ChildKind::Command,
-        spec,
-        cx.background_executor(),
-    ))
+    let mut args = export_args(meeting, sections, format, timestamps);
+    if let Some(language) = translation {
+        args.push("--translation".into());
+        args.push(language.into());
+    }
+    Ok(state
+        .cli()
+        .run_with_stdin(args, ChildKind::Command, spec, cx.background_executor()))
 }
 
 /// The file name the save dialog suggests: the meeting's title (or ID)
@@ -460,6 +470,10 @@ pub struct ExportForm {
     sections: Vec<SectionChoice>,
     timestamps: bool,
     format: ExportFormat,
+    /// The saved translation picked; empty for the original.
+    translation: String,
+    /// Lines of the picked translation that changed since.
+    stale_lines: usize,
     running: bool,
     notice: Option<ExportError>,
 }
@@ -475,6 +489,8 @@ impl ExportForm {
             meeting,
             timestamps: true,
             format: ExportFormat::Markdown,
+            translation: String::new(),
+            stale_lines: 0,
             running: false,
             notice: None,
         }
@@ -510,6 +526,66 @@ impl ExportForm {
         cx.notify();
     }
 
+    fn set_translation(&mut self, language: &str, cx: &mut Context<Self>) {
+        self.translation = language.to_owned();
+        self.stale_lines =
+            View::new(&self.meeting, language).map_or(0, |translation| translation.stale_lines());
+        cx.notify();
+    }
+
+    fn exports_transcript(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|c| c.section == ExportSection::Transcript && self.included(c))
+    }
+
+    /// The translation this export writes; `None` for the original.
+    fn translation(&self) -> Option<&str> {
+        (!self.translation.is_empty()
+            && exports_translation(self.format)
+            && self.exports_transcript())
+        .then_some(self.translation.as_str())
+    }
+
+    /// Changed lines that keep the picked translation from being exported.
+    fn blocking_lines(&self) -> usize {
+        self.translation().map_or(0, |_| self.stale_lines)
+    }
+
+    fn translation_picker(&self, cx: &Context<Self>) -> gpui::Div {
+        let locale = i18n::locale(cx);
+        let mut options = vec![OptionItem::new(
+            "",
+            i18n::t_in(locale, Key::MeetingTranslationOriginal),
+        )];
+        options.extend(
+            self.meeting
+                .translations
+                .keys()
+                .map(|tag| OptionItem::new(tag, language_display_name_in(locale, tag))),
+        );
+        crate::ui::kit::field(
+            "export-translation-label",
+            i18n::t_in(locale, Key::MeetingTranslationLanguage),
+            Some((
+                "export-translation-help".into(),
+                i18n::t_in(locale, Key::ExportTranslationHelp).into(),
+            )),
+            |label| {
+                Picker::new(
+                    "export-translation",
+                    label,
+                    options,
+                    self.translation().unwrap_or_default(),
+                    cx,
+                    |this, language, _, cx| this.set_translation(language, cx),
+                )
+                .disabled(self.running || !exports_translation(self.format))
+            },
+            cx,
+        )
+    }
+
     fn has_transcript(&self) -> bool {
         self.sections
             .iter()
@@ -540,7 +616,7 @@ impl ExportForm {
     /// Asks for a file, then writes the export there through the CLI.
     pub fn export(&mut self, cx: &mut Context<Self>) {
         let sections = self.chosen();
-        if self.running || sections.is_empty() {
+        if self.running || sections.is_empty() || self.blocking_lines() > 0 {
             return;
         }
         let has_notes = sections.contains(&ExportSection::Notes);
@@ -556,17 +632,18 @@ impl ExportForm {
         };
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
-        let library = state.library().root().to_owned();
+        let library = state.library().clone();
         let executor = cx.background_executor().clone();
         let picked =
             choose_export_path(state, &suggested_file_name(&self.meeting, self.format), cx);
         self.running = true;
         self.notice = None;
         cx.notify();
-        let (meeting, format, timestamps) = (
+        let (meeting, format, timestamps, translation) = (
             self.meeting.id.clone(),
             self.format,
             self.timestamps || self.format == ExportFormat::Srt,
+            self.translation().map(str::to_owned),
         );
         cx.spawn(async move |this, cx| {
             let path = match picked.await {
@@ -596,6 +673,7 @@ impl ExportForm {
                     &sections,
                     format,
                     timestamps,
+                    translation.as_deref(),
                     notes_options,
                     &path,
                     cx,
@@ -607,13 +685,30 @@ impl ExportForm {
                 Ok(task) => task.await.map_err(ExportError::Command),
                 Err(refusal) => Err(refusal),
             };
+            let mut edited = None;
             let config = if result.is_ok() {
+                let library = library.root().to_owned();
                 remember_export_dir(data_dir, library, path.clone(), executor).await
             } else {
+                if let Some(language) = translation {
+                    // Refused for lines edited since the form opened?
+                    let check = executor.spawn(async move {
+                        let fresh = library.load_meeting_without_words(&meeting).ok()?;
+                        let stale = View::new(&fresh, &language).ok()?.stale_lines();
+                        (stale > 0).then_some((fresh, stale))
+                    });
+                    edited = check.await;
+                }
                 None
             };
             this.update(cx, |this, cx| {
                 this.running = false;
+                if let Some((meeting, stale)) = edited {
+                    // The form's own count and advice, not another folder.
+                    (this.meeting, this.stale_lines) = (meeting.into(), stale);
+                    cx.notify();
+                    return;
+                }
                 if let Some(config) = config {
                     this.state
                         .update(cx, |state, cx| state.apply_saved_config(config, cx));
@@ -719,26 +814,16 @@ impl Render for ExportForm {
                 |_| format_row,
                 cx,
             ))
-            .when(
-                self.sections.iter().any(|section| {
-                    section.section == ExportSection::Transcript && self.included(section)
-                }),
-                |el| {
-                    el.child(
-                        text_line(
-                            "export-local-note",
-                            Role::Note,
-                            t(if self.meeting.translations.is_empty() {
-                                Key::ExportPrivacy
-                            } else {
-                                Key::ExportPrivacyOriginal
-                            }),
-                        )
+            .when(self.exports_transcript(), |el| {
+                el.when(!self.meeting.translations.is_empty(), |el| {
+                    el.child(self.translation_picker(cx))
+                })
+                .child(
+                    text_line("export-local-note", Role::Note, t(Key::ExportPrivacy))
                         .text_role(TextRole::Caption)
                         .text_color(theme.muted_foreground),
-                    )
-                },
-            )
+                )
+            })
     }
 }
 
@@ -748,6 +833,8 @@ impl ExportForm {
         let t = |key| i18n::t(key, cx);
         let idle = !self.running;
         let chosen = self.sections.iter().any(|choice| self.included(choice));
+        let changed = self.blocking_lines();
+        let ready = idle && chosen && changed == 0;
         let actions = div()
             .flex()
             .gap_2()
@@ -769,8 +856,8 @@ impl ExportForm {
                     } else {
                         t(Key::ImportExport)
                     })
-                    .map(|button| crate::ui::kit::primary(button, !idle || !chosen, cx))
-                    .disabled(!idle || !chosen)
+                    .map(|button| crate::ui::kit::primary(button, !ready, cx))
+                    .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
             ));
         div()
@@ -788,6 +875,14 @@ impl ExportForm {
                     )
                     .text_role(TextRole::Caption),
                 )
+            })
+            .when(changed > 0, |el| {
+                el.child(status_line(
+                    "export-translation-changed",
+                    StatusKind::Attention,
+                    i18n::plural(PluralKey::ExportTranslationChanged, changed as u64, cx),
+                    cx,
+                ))
             })
             .when_some(self.notice.as_ref(), |el, error| {
                 el.child(
@@ -1026,6 +1121,92 @@ mod tests {
         empty_form.update(cx, |f, cx| {
             f.set_format(ExportFormat::Srt, cx);
             assert_eq!(f.format, ExportFormat::Markdown);
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_translation_is_offered_for_markdown_and_subtitles_until_lines_change(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("export.log");
+        let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            crate::test_support::append_log_line(&log, &req.full_joined());
+            if req.full_joined().contains(" --format md ") {
+                return Err(CliError::answered("invalid_input", "1 line changed"));
+            }
+            Ok(json!({"path": "x", "sections": ["transcript"], "omitted": []}))
+        });
+        let mut meeting = generated_meeting(&lib, &fixture.meeting);
+        let segments = meeting.segments.iter().map(|s| TranslatedSegment {
+            segment_id: s.id,
+            track: s.track.clone(),
+            start: s.start,
+            end: s.end,
+            source_text_sha256: sha256_hex(s.text.as_bytes()),
+            text: "Linha sintética".into(),
+        });
+        let translation = TranscriptTranslation {
+            target_lang: "pt-BR".into(),
+            provider: "synthetic".into(),
+            model: None,
+            translated_at: now(),
+            source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),
+            segments: segments.collect(),
+        };
+        meeting.translations.insert("pt-BR".into(), translation);
+        let mut edited = meeting.clone();
+        edited.segments[0].text = "An edited synthetic line".into();
+
+        let (form, visual) = crate::ui::kit::root_window(cx, 560., 780., |_, cx| {
+            cx.new(|_| ExportForm::new(app.clone(), meeting))
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("export-translation")),
+                ("ComboBox", "Transcript language")
+            );
+        });
+        form.update(visual, |f, cx| {
+            assert_eq!(f.translation(), None, "the original is the default");
+            f.set_translation("pt-BR", cx);
+            assert_eq!(f.translation(), Some("pt-BR"));
+            f.set_format(ExportFormat::Json, cx);
+            assert_eq!(f.translation(), None);
+            f.set_format(ExportFormat::Srt, cx);
+            f.export(cx);
+        });
+        let out = dir.path().join("synthetic.srt");
+        visual.simulate_new_path_selection(move |_| Some(out));
+        visual.run_until_parked();
+        let args = std::fs::read_to_string(dir.path().join("export.log")).unwrap();
+        assert!(args.contains(" --translation pt-BR"), "{args}");
+
+        // A line edited while the form was open: its own count, no folder advice.
+        lib.write(|tx| tx.save_meeting(&edited)).unwrap();
+        form.update(visual, |f, cx| {
+            f.set_format(ExportFormat::Markdown, cx);
+            assert_eq!(f.blocking_lines(), 0);
+            f.export(cx);
+        });
+        let out = dir.path().join("synthetic.md");
+        visual.simulate_new_path_selection(move |_| Some(out));
+        visual.run_until_parked();
+        form.read_with(visual, |f, _| {
+            assert_eq!(f.blocking_lines(), 1);
+            assert!(!f.running && f.notice().is_none());
+        });
+
+        let changed = visual.new(|_| ExportForm::new(app, edited));
+        changed.update(visual, |f, cx| {
+            f.set_translation("pt-BR", cx);
+            assert_eq!(f.blocking_lines(), 1);
+            f.export(cx);
+            assert!(!f.running, "changed lines are never exported");
+            f.set_translation("", cx);
+            assert_eq!(f.blocking_lines(), 0);
         });
     }
 

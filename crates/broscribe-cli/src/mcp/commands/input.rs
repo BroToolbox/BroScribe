@@ -614,6 +614,8 @@ pub(super) struct ReprocessInput {
     /// Re-run ASR only, keeping diarization.
     #[serde(default)]
     pub(super) asr_only: bool,
+    /// BCP 47 tag or auto; omit to keep.
+    pub(super) language: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1148,13 +1150,14 @@ pub(super) struct ExportFileInput {
     /// Sections; omit for all except Saved Notes.
     #[serde(default)]
     pub(super) include: Vec<String>,
-    /// Opt into Saved Notes with the notes section.
+    /// Off by default. Needs notes.
     pub(super) include_saved_notes: Option<bool>,
-    /// Include timed notes and bookmarks (default true).
+    /// Timed notes and bookmarks (default true).
     pub(super) include_timed_notes: Option<bool>,
     #[serde(default)]
     pub(super) no_timestamps: bool,
-    /// New path outside library/data dir.
+    /// Transcript translation tag (md, srt).
+    pub(super) translation: Option<String>,
     pub(super) out: PathBuf,
 }
 
