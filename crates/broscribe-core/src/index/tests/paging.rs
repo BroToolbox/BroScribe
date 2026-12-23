@@ -155,6 +155,21 @@ fn meeting_pages_equal_the_unpaged_order_without_gaps_or_repeats() {
 #[test]
 fn search_pages_equal_keyword_listing_and_fused_rankings() {
     let (_tmp, lib) = paging_library();
+    // Lines of four lengths, three of each: scores differ, with ties at each.
+    let mut m = many_meetings().remove(0);
+    m.id = mid("m-0000aa");
+    m.segments = (0..12u32)
+        .map(|i| {
+            let text = format!("budget{}", " line".repeat(2 + i as usize % 4));
+            seg(i, Some(1), f64::from(i / 6), &text)
+        })
+        .collect();
+    crate::ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
     cache_vectors(&lib);
     let r = reader(&lib);
     assert!(r.vectors_attached());
