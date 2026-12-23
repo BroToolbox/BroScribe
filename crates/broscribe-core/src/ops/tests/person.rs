@@ -799,16 +799,21 @@ fn a_copied_meeting_folder_never_replaces_the_current_meeting() {
 }
 
 /// Every file of the library but the derived index, the pending list and
-/// the cleanup lock.
+/// the lock files.
 fn library_files(lib: &Library) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![lib.root().to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if [paths::INDEX_DIR, ".cleanup-pending.json", ".cleanup-fence"]
-                .iter()
-                .any(|name| path.ends_with(name))
+            if [
+                paths::INDEX_DIR,
+                ".cleanup-pending.json",
+                ".cleanup-fence",
+                ".lock",
+            ]
+            .iter()
+            .any(|name| path.ends_with(name))
             {
                 continue;
             }
@@ -820,6 +825,16 @@ fn library_files(lib: &Library) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
+}
+
+fn changed_files(lib: &Library, before: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<String> {
+    let after = library_files(lib);
+    let files: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    files
+        .into_iter()
+        .filter(|file| before.get(*file) != after.get(*file))
+        .map(|file| file.display().to_string())
+        .collect()
 }
 
 #[test]
@@ -888,13 +903,7 @@ fn a_conflicting_folder_stops_an_edit_before_its_first_change() {
                 _ => "invalid_input",
             };
             assert_eq!(error.code(), expected, "{action}: {error}");
-            let after = library_files(&lib);
-            let changed: Vec<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|file| before.get(*file) != after.get(*file))
-                .collect();
-            assert!(changed.is_empty(), "{action} changed {changed:?}");
+            assert_eq!(changed_files(&lib, &before), [""; 0], "{action}");
         }
     }
     let target = crate::cleanup::Target::Person(pid(ANA));
@@ -975,4 +984,47 @@ fn a_forget_lists_a_copy_whose_name_is_not_utf8() {
             .unwrap()
             .contains("backup-")
     );
+}
+
+#[test]
+fn an_unreadable_meeting_never_stops_a_person_edit() {
+    let bia = Person::new(pid(BIA), "Bia Example");
+    for name in ["2026-11-02-1000-damaged-0000b2", "backup copy"] {
+        let (_tmp, lib) = library();
+        lib.write(|tx| tx.save_person(&bia)).unwrap();
+        let damaged = lib
+            .meeting_dir(&mid(MA))
+            .unwrap()
+            .with_file_name(name)
+            .join(paths::MEETING_JSON);
+        fs::create_dir(damaged.parent().unwrap()).unwrap();
+        fs::write(&damaged, "{ not json").unwrap();
+
+        let renamed = edit(
+            &lib,
+            &PersonEditSpec {
+                name: Some("Ana Silva".into()),
+                emails: Some(vec!["ana.new@example.com".into()]),
+                ..PersonEditSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.meetings_rerendered, 1);
+        let text = md(&lib, MA);
+        assert!(text.contains("Ana Silva") && text.contains("ana.new@example.com"));
+        let undone = undo(&lib, &renamed.undo_id.unwrap()).unwrap();
+        assert_eq!(undone.meetings_rerendered, 1);
+
+        // A meeting's own folder may name the profile a merge removes.
+        let pair = PersonPair::new(pid(ANA), pid(BIA));
+        let request = MergePeople {
+            source: pid(ANA),
+            keep: pid(BIA),
+            revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+        };
+        let merged = with_index(&lib, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        });
+        assert_eq!(merged.is_ok(), name == "backup copy", "{name}: {merged:?}");
+    }
 }

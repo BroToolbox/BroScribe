@@ -2948,7 +2948,7 @@ impl ReviewEdit {
             let (before, after) = change.details.as_ref()?.sides(redo);
             Some((&before.as_ref()?.0, &after.as_ref()?.0))
         });
-        let mut refresh = super::person_edit::meetings_to_refresh(&lib, changes)?;
+        let mut refresh = super::person_edit::meetings_to_refresh(tx, changes)?;
         refresh.retain(|id| !self.meetings.contains_key(id));
         // A restored caption can make a group member count as confirmed.
         // Validate the profiles replay will publish, including withdrawals,

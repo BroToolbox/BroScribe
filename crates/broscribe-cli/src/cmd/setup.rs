@@ -376,7 +376,7 @@ pub(super) fn upsert_me(
     if created || me != before {
         // No meeting names a person created here.
         let known = (!created).then_some((&before, &me));
-        let refresh = ops::meetings_to_refresh(&lib, known)?;
+        let refresh = ops::meetings_to_refresh(tx, known)?;
         tx.save_person(&me)?;
         index.upsert_person(tx, &me)?;
         ops::rerender_meetings(tx, index, &refresh)?;
@@ -504,7 +504,7 @@ fn seed_people(
             .zip(notes.iter())
             .map(|(&idx, note)| (&people[idx], note.as_str()))
             .collect();
-        let refresh = ops::meetings_to_refresh(&lib, known.iter().map(|(a, b)| (a, *b)))?;
+        let refresh = ops::meetings_to_refresh(tx, known.iter().map(|(a, b)| (a, *b)))?;
         let saved = tx.save_people_batch_returning(&batch)?;
         index.upsert_saved_people(tx, &saved)?;
         ops::rerender_meetings(tx, index, &refresh)?;
@@ -1361,6 +1361,10 @@ mod seed_tests {
             Ok(dirs)
         })
         .unwrap();
+        // A meeting that cannot be read keeps nobody from being edited.
+        let damaged = dirs[0].with_file_name("damaged-0000c3");
+        std::fs::create_dir(&damaged).unwrap();
+        std::fs::write(damaged.join(paths::MEETING_JSON), "{ not json").unwrap();
         let templates: Vec<_> = dirs
             .iter()
             .map(|dir| dir.join(paths::MEETING_TEMPLATES_DIR).join("notes.md"))

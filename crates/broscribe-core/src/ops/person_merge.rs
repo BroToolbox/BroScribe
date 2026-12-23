@@ -688,7 +688,7 @@ pub fn merge_people(
         let mut meetings = Vec::new();
         let mut refresh = Vec::new();
         for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-            let (dir, probe) = home?;
+            let (_, probe) = home?;
             let touches_source = super::meeting_references_person(&probe, &source.id)
                 || probe
                     .live_attributions
@@ -697,11 +697,12 @@ pub fn merge_people(
                 || pending.affected.contains(&probe.id);
             if !touches_source {
                 if pending.first_email && super::meeting_references_person(&probe, &keep.id) {
+                    tx.find_meeting_without_segments(&probe.id)?;
                     refresh.push(probe.id);
                 }
                 continue;
             }
-            let mut meeting = lib.load_meeting_at(&dir)?;
+            let mut meeting = tx.load_meeting(&probe.id)?;
             let changed =
                 remap_meeting(&mut meeting, &source.id, &keep, &source_fence, &keep_fence);
             if changed {
@@ -717,7 +718,6 @@ pub fn merge_people(
                 meetings.push(meeting);
             }
         }
-        lib.check_homes(meetings.iter().map(|m| &m.id).chain(&refresh))?;
         fsutil::write_json_atomic(&path, &pending)?;
 
         append_unique(

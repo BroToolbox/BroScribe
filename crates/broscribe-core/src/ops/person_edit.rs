@@ -367,7 +367,7 @@ pub fn edit_person(
             .map(|f| (*f, after.field(*f).to_owned()))
             .collect(),
     };
-    let refresh = meetings_to_refresh(&lib, [(before, &next)])?;
+    let refresh = meetings_to_refresh(tx, [(before, &next)])?;
     // An Undo history that cannot be read is never overwritten: it may be
     // a newer version's, or readable again once access is fixed.
     let mut history = read_history(&lib, id).map_err(|e| history_unreadable(id, &e))?;
@@ -430,7 +430,7 @@ pub fn undo_person_edit(
         Err(e) => return Err(e),
     }
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
-    let refresh = meetings_to_refresh(&lib, [(&state.person, &next)])?;
+    let refresh = meetings_to_refresh(tx, [(&state.person, &next)])?;
 
     history.entries.remove(pos);
     history.prune(now);
@@ -455,9 +455,10 @@ pub fn undo_person_edit(
 /// The meetings whose `meeting.md` reads differently after `changes` (each
 /// person before and after): it prints a person's name and first e-mail,
 /// never their aliases or other e-mails. Call it before the first write: it
-/// refuses while one of them has conflicting folders.
+/// refuses while one of them has conflicting folders. A meeting that cannot
+/// be read is skipped, so it never keeps a person from being edited.
 pub fn meetings_to_refresh<'a>(
-    lib: &Library,
+    tx: &WriteTx<'_>,
     changes: impl IntoIterator<Item = (&'a Person, &'a Person)>,
 ) -> Result<Vec<MeetingId>> {
     let people: Vec<_> = changes
@@ -469,16 +470,25 @@ pub fn meetings_to_refresh<'a>(
     if people.is_empty() {
         return Ok(ids);
     }
-    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-        let (_, meeting) = home?;
+    for home in tx
+        .library()
+        .meeting_homes(Library::load_meeting_without_segments_at)?
+    {
+        let meeting = match home {
+            Ok((_, meeting)) => meeting,
+            Err(error) => {
+                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
+                continue;
+            }
+        };
         if people
             .iter()
             .any(|id| meeting_references_person(&meeting, id))
         {
+            tx.find_meeting_without_segments(&meeting.id)?;
             ids.push(meeting.id);
         }
     }
-    lib.check_homes(&ids)?;
     Ok(ids)
 }
 

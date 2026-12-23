@@ -539,25 +539,38 @@ impl Library {
     /// Every meeting with its own folder, in ID order, for callers that go on
     /// to change what they find. Saves go by ID, so a folder that is not the
     /// meeting's own ([`is_meeting_home`]) is left out: what it holds would
-    /// replace the current meeting.
+    /// replace the current meeting. One without an ID in its name is not even
+    /// read. A meeting or calendar branch that cannot be read is an error
+    /// item, so each caller decides whether to go on.
     pub fn meeting_homes<'a>(
         &'a self,
         load: impl Fn(&Self, &Path) -> Result<Meeting> + 'a,
     ) -> Result<impl Iterator<Item = Result<(PathBuf, Meeting)>> + 'a> {
-        let mut dirs = self.list_meeting_dirs()?;
+        let mut skipped = Vec::new();
+        let mut dirs = self.scan_meeting_folders(&mut skipped)?;
+        dirs.retain(|dir| {
+            let named = crate::lifecycle::meeting_id_of_folder(dir).is_some();
+            if !named {
+                tracing::warn!("skipping a meeting folder without an ID in its name");
+            }
+            named
+        });
         dirs.sort_by_cached_key(|dir| crate::lifecycle::meeting_id_of_folder(dir));
-        Ok(dirs
-            .into_iter()
-            .filter_map(move |dir| match load(self, &dir) {
-                Ok(meeting) => is_meeting_home(&dir, &meeting.id).then_some(Ok((dir, meeting))),
-                Err(error) => Some(Err(error)),
-            }))
+        let homes = dirs.into_iter().filter_map(move |dir| {
+            Self::load_meeting_candidate_with(&dir, |dir| load(self, dir))
+                .map(|found| {
+                    found
+                        .filter(|meeting| is_meeting_home(&dir, &meeting.id))
+                        .map(|meeting| (dir, meeting))
+                })
+                .transpose()
+        });
+        Ok(skipped.into_iter().map(Err).chain(homes))
     }
 
     /// The folders that keep a save of one of `ids` from choosing its own, by
-    /// the writer's rule ([`WriteTx::meeting_dir`]). An edit of several
-    /// meetings asks before its first change, so a conflict never stops it
-    /// halfway.
+    /// the writer's rule ([`WriteTx::meeting_dir`]), for a plan that names
+    /// them all.
     pub(crate) fn conflicting_homes<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a MeetingId>,
@@ -577,17 +590,6 @@ impl Library {
             }
         }
         Ok(out)
-    }
-
-    /// [`Self::conflicting_homes`] as the refusal a save would answer.
-    pub(crate) fn check_homes<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a MeetingId>,
-    ) -> Result<()> {
-        match self.conflicting_homes(ids)?.as_slice() {
-            [first, second, ..] => Err(conflicting_folders(first, second)),
-            _ => Ok(()),
-        }
     }
 
     /// The meeting tree's folders, sorted, including unpublished folders
@@ -1757,7 +1759,11 @@ impl WriteTx<'_> {
                     continue;
                 }
                 if let Some((first, _)) = &selected {
-                    return Err(conflicting_folders(first, &dir));
+                    return Err(Error::InvalidInput(format!(
+                        "meeting {id} has conflicting folders: {} and {}",
+                        first.display(),
+                        dir.display()
+                    )));
                 }
                 selected = Some((dir, meeting));
             }
@@ -2625,18 +2631,10 @@ fn may_hold_meeting(dir: &Path, id: &MeetingId, meeting: Option<&Meeting>) -> bo
     )
 }
 
-fn conflicting_folders(first: &Path, second: &Path) -> Error {
-    Error::InvalidInput(format!(
-        "a meeting has conflicting folders: {} and {}",
-        first.display(),
-        second.display()
-    ))
-}
-
 /// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
 /// to. Saves go by ID, so what a copy holds (a Finder "… copy", a restored
 /// backup) would replace the current meeting: a copy is skipped and logged.
-pub(crate) fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
+pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
     let home = crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id);
     if !home {
         tracing::warn!(meeting = id.as_str(), "skipping a copy of a meeting folder");
