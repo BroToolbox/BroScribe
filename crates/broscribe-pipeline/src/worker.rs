@@ -3246,7 +3246,25 @@ fn write_wav_16k_to_writer(
     writer: &mut impl std::io::Write,
     samples: &[f32],
 ) -> Result<broscribe_core::ledger::Mark> {
-    let header = wav_16k_header(samples.len())?;
+    let data_len = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| n.checked_add(36).is_some())
+        .ok_or_else(|| Error::InvalidInput("audio too long for a WAV file".into()))?;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    header[24..28].copy_from_slice(&TARGET_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(TARGET_RATE * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
     let mut mark = broscribe_core::ledger::FileMarkBuilder::new();
     mark.update(&header);
     writer
@@ -3268,57 +3286,17 @@ fn write_wav_16k_to_writer(
     Ok(mark.finish())
 }
 
-fn wav_16k_header(samples: usize) -> Result<[u8; 44]> {
+/// 16-bit PCM mono WAV at 16 kHz.
+pub fn wav_16k_bytes(samples: &[f32]) -> Result<Vec<u8>> {
     let data_len = samples
+        .len()
         .checked_mul(2)
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| n.checked_add(36).is_some())
         .ok_or_else(|| Error::InvalidInput("audio too long for a WAV file".into()))?;
-    let mut header = [0u8; 44];
-    header[0..4].copy_from_slice(b"RIFF");
-    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
-    header[8..16].copy_from_slice(b"WAVEfmt ");
-    header[16..20].copy_from_slice(&16u32.to_le_bytes());
-    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
-    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
-    header[24..28].copy_from_slice(&TARGET_RATE.to_le_bytes());
-    header[28..32].copy_from_slice(&(TARGET_RATE * 2).to_le_bytes());
-    header[32..34].copy_from_slice(&2u16.to_le_bytes());
-    header[34..36].copy_from_slice(&16u16.to_le_bytes());
-    header[36..40].copy_from_slice(b"data");
-    header[40..44].copy_from_slice(&data_len.to_le_bytes());
-    Ok(header)
-}
-
-/// 16-bit PCM mono WAV at 16 kHz.
-pub fn wav_16k_bytes(samples: &[f32]) -> Result<Vec<u8>> {
-    let mut b = Vec::with_capacity(44 + 2 * samples.len());
+    let mut b = Vec::with_capacity(44 + data_len as usize);
     write_wav_16k_to_writer(Path::new("wav"), &mut b, samples)?;
     Ok(b)
-}
-
-/// Samples `clip` of a playback copy as a WAV of their own, with the bytes
-/// the copy holds. `None` when it is not a WAV [`write_wav_16k_to_writer`]
-/// makes, cannot be read or ends before the clip.
-pub(crate) fn cut_wav_16k(
-    copy: &mut std::fs::File,
-    clip: &std::ops::Range<usize>,
-) -> Option<Vec<u8>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let total = usize::try_from(copy.metadata().ok()?.len().checked_sub(44)? / 2).ok()?;
-    let mut header = [0; 44];
-    copy.rewind().ok()?;
-    copy.read_exact(&mut header).ok()?;
-    if clip.end > total || header != wav_16k_header(total).ok()? {
-        return None;
-    }
-    let mut wav = wav_16k_header(clip.len()).ok()?.to_vec();
-    wav.resize(44 + 2 * clip.len(), 0);
-    copy.seek(SeekFrom::Start(44 + 2 * clip.start as u64))
-        .ok()?;
-    copy.read_exact(&mut wav[44..]).ok()?;
-    Some(wav)
 }
 
 /// Writes [`wav_16k_bytes`] atomically; the folder must exist.
@@ -7282,70 +7260,6 @@ mod follow_up_tests {
         match std::fs::read_dir(cache.join(PLAYBACK_CACHE_DIR)) {
             Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
             Err(_) => Vec::new(),
-        }
-    }
-
-    /// A clip has the bytes of its stretch of the whole mix, without decoding
-    /// anything when there is a playback copy. A replaced recording gives none.
-    #[test]
-    fn clips_from_the_copy_and_from_the_recording_equal_the_mix() {
-        use crate::audio::{playback_clip, playback_mix};
-        use crate::import::{ImportOptions, import_file};
-        use broscribe_core::ops;
-        use broscribe_platform::{DecoderChain, fakes::FakeDecoder};
-
-        let fx = Fixture::new();
-        let file = fx.wav("reference.wav", &[(Some(0), 3.0), (Some(1), 2.0)]);
-        let other = fx.wav("other.wav", &[(Some(2), 3.0), (Some(3), 2.0)]);
-        let options = ImportOptions {
-            handling: Some(schema::Handling::Reference),
-            ..Default::default()
-        };
-        let mut models = crate::testutil::models();
-        let id = import_file(&fx.env(), &mut models, &file, &options)
-            .unwrap()
-            .meeting_id;
-        let meeting = fx.lib.load_meeting(&id).unwrap();
-        let sha = &meeting.recording.as_ref().unwrap().sha256;
-        let queue = Queue::open(fx.lib.root()).unwrap();
-        let input = serde_json::json!({ "meeting_id": id });
-        let job = fx
-            .lib
-            .write(|tx| queue.enqueue(tx, PLAYBACK_KIND, id.as_str(), input))
-            .unwrap();
-        let cache = fx._tmp.path().join("cache");
-        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        playback_job(&fx.env(), &cache, &lease, lease.claimed_job(), &mut |_| {}).unwrap();
-        let ready = ready_playback_cache(&fx.lib, &cache, &id, sha).unwrap();
-        let copy = ops::open_ready_playback_cache(&fx.lib, &cache, &id, sha, &ready.unwrap());
-        let copy = copy.unwrap();
-
-        // Louder than full scale outside the clip: the whole track sets the level.
-        let mut loud = vec![0.5; 240_000];
-        loud[..480].fill(-2.0);
-        let loud = DecoderChain::new(vec![Box::new(FakeDecoder::new("loud", 48_000, loud))]);
-        let nothing = DecoderChain::default();
-        for (mixed, decoders, copy) in [
-            (&fx.chain, &nothing, copy.as_ref()),
-            (&fx.chain, &fx.chain, None),
-            (&loud, &loud, None),
-        ] {
-            let mix = playback_mix(&fx.lib, mixed, &meeting).unwrap();
-            let clip = |clip| playback_clip(&fx.lib, decoders, &meeting, copy, clip);
-            for part in [40_001..56_003, 0..1, mix.len() - 9..mix.len()] {
-                let expected = wav_16k_bytes(&mix[part.clone()]).unwrap();
-                assert!(clip(part.clone()).unwrap() == Some(expected), "{part:?}");
-            }
-            assert_eq!(clip(5..5).unwrap(), None);
-        }
-        let past_the_end = 79_999..80_001;
-        let outside = playback_clip(&fx.lib, &fx.chain, &meeting, copy.as_ref(), past_the_end);
-        assert_eq!(outside.unwrap(), None);
-
-        crate::testutil::replace_file(&other, &file);
-        for copy in [copy.as_ref(), None] {
-            let error = playback_clip(&fx.lib, &fx.chain, &meeting, copy, 0..9).unwrap_err();
-            assert!(ops::is_recording_changed(&error), "{error}");
         }
     }
 

@@ -152,7 +152,7 @@ pub fn decode_meeting_ranges(
 ) -> Result<KeptSamples> {
     let parts = parts_of(ranges, source.offset_s);
     read_track(lib, meeting, source, checked, |path| {
-        decode_parts(decoders, path, Some(source.track_index), &parts)
+        Ok(decode_parts(decoders, path, Some(source.track_index), &parts, usize::MAX)?.0)
     })
 }
 
@@ -206,52 +206,46 @@ pub fn playback_mix(
     Ok(mix)
 }
 
-/// Samples `clip` of [`playback_mix`] as a WAV file, `None` outside the
-/// recording: cut from `copy`, the verified playback copy, when it is usable.
-/// Without one, a single track is decoded keeping only the clip; several are
-/// mixed whole, because the peak of the whole mix sets the level.
+/// Samples `clip` of [`playback_mix`], `None` outside the recording. A single
+/// track is decoded keeping only the clip; several are mixed whole, because
+/// the peak of the whole mix sets the level.
 pub fn playback_clip(
     lib: &broscribe_core::Library,
     decoders: &DecoderChain,
     meeting: &broscribe_core::schema::Meeting,
-    copy: Option<&broscribe_core::cleanup::OpenPlaybackCache>,
     clip: Part<usize>,
-) -> Result<Option<Vec<u8>>> {
-    if clip.is_empty() {
-        return Ok(None);
-    }
+) -> Result<Option<Vec<f32>>> {
     let tracks = meeting_tracks(meeting);
-    let mut checked = CheckedFiles::default();
-    if let Some(copy) = copy {
-        for source in &tracks {
-            checked.check_track(source)?;
-        }
-        if let Some(wav) = copy
-            .clone_if_current()
-            .and_then(|mut file| crate::worker::cut_wav_16k(&mut file, &clip))
-            .filter(|_| copy.is_current())
-        {
-            return Ok(Some(wav));
-        }
-    }
-    if let [source] = tracks.as_slice()
-        && crate::multitrack::offset_frames(source.offset_s)? == 0
-    {
-        let kept = read_track(lib, meeting, source, &mut checked, |path| {
-            let clip = std::slice::from_ref(&clip);
-            decode_parts(decoders, path, Some(source.track_index), clip)
-        })?;
-        if clip.end > kept.total() {
+    let [source] = tracks.as_slice() else {
+        let mut mix = playback_mix(lib, decoders, meeting)?;
+        if clip.end > mix.len() {
             return Ok(None);
         }
-        let peak = kept.peak.max(1.0);
-        let samples: Vec<f32> = kept.part(clip)?.iter().map(|x| x / peak).collect();
-        return crate::worker::wav_16k_bytes(&samples).map(Some);
+        mix.truncate(clip.end);
+        mix.drain(..clip.start);
+        return Ok(Some(mix));
+    };
+    let offset = crate::multitrack::offset_frames(source.offset_s)?;
+    let (skip, start) = crate::multitrack::placement(offset, usize::MAX);
+    let local = |frame: usize| frame.saturating_sub(start).saturating_add(skip);
+    let part = local(clip.start)..local(clip.end);
+    let mut checked = CheckedFiles::default();
+    let (mut kept, peak) = read_track(lib, meeting, source, &mut checked, |path| {
+        let parts = std::slice::from_ref(&part);
+        decode_parts(decoders, path, Some(source.track_index), parts, skip)
+    })?;
+    if clip.end > start + kept.total().saturating_sub(skip) {
+        return Ok(None);
     }
-    playback_mix(lib, decoders, meeting)?
-        .get(clip)
-        .map(crate::worker::wav_16k_bytes)
-        .transpose()
+    let mut samples = kept.parts.remove(0).1;
+    // Silence before a track that starts later.
+    samples.splice(..0, std::iter::repeat_n(0.0, clip.len() - part.len()));
+    if peak > 1.0 {
+        for sample in &mut samples {
+            *sample /= peak;
+        }
+    }
+    Ok(Some(samples))
 }
 
 /// 16 kHz mono samples addressed by their place in the whole track.
@@ -275,8 +269,6 @@ impl<T: AsRef<[f32]> + ?Sized> Samples for T {
 /// never silence.
 pub struct KeptSamples {
     total: usize,
-    /// Largest magnitude in the whole track.
-    peak: f32,
     /// In track order, each with its samples.
     parts: Vec<(Part<usize>, Vec<f32>)>,
 }
@@ -285,7 +277,6 @@ impl KeptSamples {
     fn keep(&mut self, samples: &[f32]) {
         let (from, to) = (self.total, self.total + samples.len());
         self.total = to;
-        self.peak = samples.iter().fold(self.peak, |a, b| a.max(b.abs()));
         let first = self.parts.partition_point(|(part, _)| part.end <= from);
         for (part, kept) in &mut self.parts[first..] {
             if part.start >= to {
@@ -339,29 +330,37 @@ fn parts_of(ranges: &[Range], offset_s: f64) -> Vec<Part<usize>> {
 struct RangeSink {
     resample: Resample16k,
     kept: KeptSamples,
+    /// Largest magnitude from this sample of the track on.
+    peak_from: usize,
+    peak: f32,
 }
 
 impl RangeSink {
-    fn new(parts: &[Part<usize>]) -> Self {
+    fn new(parts: &[Part<usize>], peak_from: usize) -> Self {
         Self {
             resample: Resample16k::new(),
             kept: KeptSamples {
                 total: 0,
-                peak: 0.0,
                 parts: parts.iter().map(|p| (p.clone(), Vec::new())).collect(),
             },
+            peak_from,
+            peak: 0.0,
         }
     }
 
     fn keep(&mut self) {
-        self.kept.keep(self.resample.output());
+        let samples = self.resample.output();
+        let before = self.peak_from.saturating_sub(self.kept.total);
+        let heard = samples.iter().skip(before);
+        self.peak = heard.fold(self.peak, |a, b| a.max(b.abs()));
+        self.kept.keep(samples);
         self.resample.discard_output();
     }
 
-    fn finish(mut self) -> KeptSamples {
+    fn finish(mut self) -> (KeptSamples, f32) {
         self.resample.flush();
         self.keep();
-        self.kept
+        (self.kept, self.peak)
     }
 }
 
@@ -427,18 +426,20 @@ pub fn decode_ranges_16k(
     path: &Path,
     ranges: &[Range],
 ) -> Result<KeptSamples> {
-    decode_parts(chain, path, None, &parts_of(ranges, 0.0))
+    Ok(decode_parts(chain, path, None, &parts_of(ranges, 0.0), usize::MAX)?.0)
 }
 
+/// `parts` of a track, and its largest magnitude from sample `peak_from` on.
 fn decode_parts(
     chain: &DecoderChain,
     path: &Path,
     index: Option<usize>,
     parts: &[Part<usize>],
-) -> Result<KeptSamples> {
-    let new = || RangeSink::new(parts);
+    peak_from: usize,
+) -> Result<(KeptSamples, f32)> {
+    let new = || RangeSink::new(parts, peak_from);
     if parts.is_empty() {
-        return Ok(new().kept);
+        return Ok(new().finish());
     }
     let (sink, ..) = decode_checked(chain, path, index, new, |s| s.resample.emitted_s())?;
     Ok(sink.finish())
@@ -633,7 +634,7 @@ mod tests {
         assert!((d.samples[0] - 0.2).abs() < 1e-6);
         let part = 8_000..24_000;
         let parts = std::slice::from_ref(&part);
-        let kept = decode_parts(&chain, Path::new("/tmp/x.m4a"), Some(1), parts).unwrap();
+        let (kept, _) = decode_parts(&chain, Path::new("/tmp/x.m4a"), Some(1), parts, 0).unwrap();
         assert_eq!(kept.total(), 32_000);
         assert_eq!(kept.part(part.clone()).unwrap(), &d.samples[part]);
 
@@ -722,7 +723,7 @@ mod tests {
             &[48_000, 44_100, 16_000],
         ] {
             let mut full = Resample16k::new();
-            let mut kept = RangeSink::new(&parts_of(&ranges, 0.0));
+            let mut kept = RangeSink::new(&parts_of(&ranges, 0.0), 30_000);
             for sink in [&mut full as &mut dyn PcmSink, &mut kept] {
                 for &rate in rates {
                     sink.format(rate).unwrap();
@@ -731,9 +732,9 @@ mod tests {
                     }
                 }
             }
-            let (full, kept) = (full.finish(), kept.finish());
+            let (full, (kept, peak)) = (full.finish(), kept.finish());
             assert_eq!(kept.total(), full.len());
-            assert_eq!(kept.peak, full.iter().fold(0.0, |a, b| b.abs().max(a)));
+            assert_eq!(peak, full[30_000..].iter().fold(0.0, |a, b| b.abs().max(a)));
             for (a, b) in ranges {
                 let cut = |s: f64| ((s * 16_000.0) as usize).min(full.len());
                 for part in [part_s(full.len(), a, b), cut(a)..cut(b)] {
@@ -829,5 +830,32 @@ mod tests {
         assert_eq!(mixed.len(), 4);
         assert!((mixed[2] - 1.0).abs() < 1e-4, "{mixed:?}");
         assert!((mixed[3] + 1.0).abs() < 1e-4, "{mixed:?}");
+
+        // A clip of one track is its stretch of the mix at both ends, wherever
+        // the track starts. Its loud start counts only while it is heard.
+        let mut loud: Vec<f32> = (0..48_000).map(|i| (i % 97) as f32 / 100.0).collect();
+        loud[..4_800].fill(-2.0);
+        let decoder = |samples| Box::new(FakeDecoder::new("loud", 48_000, samples));
+        let chain = DecoderChain::new(vec![decoder(loud)]);
+        for offset_s in [0.0, 0.250_04, -0.05, -0.250_04, -2.0] {
+            m.recording.as_mut().unwrap().sources[0].offset_s = offset_s;
+            let mix = playback_mix(&lib, &chain, &m).unwrap();
+            let end = mix.len();
+            let part = |a: usize, b: usize| a.min(end)..b.min(end);
+            for clip in [
+                part(0, 9),
+                part(3_990, 4_090),
+                part(end.saturating_sub(9), end),
+            ] {
+                let samples = playback_clip(&lib, &chain, &m, clip.clone()).unwrap();
+                assert_eq!(
+                    samples.as_deref(),
+                    mix.get(clip.clone()),
+                    "{offset_s} {clip:?}"
+                );
+            }
+            let past = playback_clip(&lib, &chain, &m, end..end + 1).unwrap();
+            assert_eq!(past, None, "{offset_s}");
+        }
     }
 }
