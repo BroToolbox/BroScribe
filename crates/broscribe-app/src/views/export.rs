@@ -1176,6 +1176,7 @@ mod tests {
         let translation = TranscriptTranslation {
             target_lang: "pt-BR".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),

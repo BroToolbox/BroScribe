@@ -308,6 +308,22 @@ fn requests_are_bounded_and_oversized_segments_are_reassembled() {
 
 #[test]
 fn translating_again_sends_only_the_lines_that_changed() {
+    /// Reports `models` in turn, then the last one for every reply.
+    struct Reporting<'a>(Echo, &'a [&'a str]);
+    impl LlmProvider for Reporting<'_> {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn complete_json(&self, prompt: &str, schema: &Value, t: Duration) -> Result<Completion> {
+            let mut out = self.0.complete_json(prompt, schema, t)?;
+            let reply = self.0.inner.calls().min(self.1.len()) - 1;
+            out.reported_model = Some(self.1[reply].into());
+            Ok(out)
+        }
+    }
     let fx = Fixture::new();
     let line =
         |i: u32| format!("Synthetic line {i} about the plan, the budget and the next steps.");
@@ -317,43 +333,54 @@ fn translating_again_sends_only_the_lines_that_changed() {
             .map(|i| seg(i, Some(1), f64::from(i) * 5.0, &line(i)))
             .collect(),
     );
-    let translate = |model: &str| {
-        let job = enqueue(&fx, &id, "es").unwrap();
-        let llm = Echo {
-            inner: FakeLlm::new("fake").with_reported_model(model),
+    // Corrects `lines`, then translates at `server`. Every line is current
+    // afterwards. Returns what was sent and saved.
+    let correct = |lines: std::ops::Range<usize>, server: &str, models: &[&str]| {
+        let mut m = fx.lib.load_meeting(&id).unwrap();
+        for s in &mut m.segments[lines] {
+            s.text.push_str(" Corrected.");
+        }
+        fx.lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        let dest = Destination {
+            confirmation: server.into(),
+            ..dest()
         };
-        let (out, lease) = run_job(&fx, &job, &llm);
+        let job = fx
+            .lib
+            .write(|tx| enqueue_translate_request(tx, &id, "es", &dest));
+        let llm = Reporting(Echo::new(), models);
+        let (out, lease) = run_job(&fx, &job.unwrap(), &llm);
         lease.release(&fx.lib).unwrap();
         assert_eq!(out.unwrap().segments, 500);
         let saved = fx.lib.load_meeting(&id).unwrap();
         let view = broscribe_core::translation::View::new(&saved, "es").unwrap();
         assert_eq!(view.stale_lines(), 0);
-        assert_eq!(view.translation.model.as_deref(), Some(model));
-        (llm.inner.prompts(), saved)
+        (llm.0.inner.prompts(), saved.translations["es"].clone())
     };
-    let correct = |text: &str| {
-        let mut m = fx.lib.load_meeting(&id).unwrap();
-        m.segments[250].text = text.into();
-        fx.lib.write(|tx| tx.save_meeting(&m)).unwrap();
-    };
-    let (all, first) = translate("model-a");
-    assert!(all.len() > 10, "{} requests", all.len());
+    let (sent, first) = correct(0..0, "server-a", &["m1"]);
+    assert_eq!(sent.len(), 13);
 
-    correct("The corrected line.");
-    let (sent, second) = translate("model-a");
+    let (sent, second) = correct(250..251, "server-a", &["m1"]);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].matches("] S1: ").count(), 1);
-    assert!(sent[0].contains("[250] S1: The corrected line.\n"));
-    let (first, second) = (&first.translations["es"], &second.translations["es"]);
-    assert_eq!(second.segments[250].text, "es:The corrected line.");
+    assert!(sent[0].contains(&format!("[250] S1: {} Corrected.\n", line(250))));
+    assert!(second.segments[250].text.ends_with(" Corrected."));
     assert_eq!(second.segments[..250], first.segments[..250]);
     assert_eq!(second.segments[251..], first.segments[251..]);
 
     // Nothing changed: the user wants a fresh translation of everything.
-    assert_eq!(translate("model-a").0.len(), all.len());
+    assert_eq!(correct(0..0, "server-a", &["m1"]).0.len(), 13);
+    // The same provider at another address: nothing is kept.
+    assert_eq!(correct(9..10, "server-b", &["m1"]).0.len(), 13);
     // Another model answers: its credit must hold for every line.
-    correct("Corrected once more.");
-    assert_eq!(translate("model-b").0.len(), 1 + all.len());
+    let (sent, saved) = correct(9..10, "server-b", &["m2"]);
+    assert_eq!((sent.len(), saved.model.as_deref()), (1 + 13, Some("m2")));
+    // Only the second reply comes from another model: the rest is sent too,
+    // and lines from two models are not kept the next time.
+    let (sent, saved) = correct(0..41, "server-b", &["m2", "m3"]);
+    assert_eq!((sent.len(), saved.destination), (2 + 12, None));
+    assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 13);
+    assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 1);
 }
 
 #[test]

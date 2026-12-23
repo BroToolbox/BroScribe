@@ -5594,6 +5594,7 @@ mod tests {
                 TranscriptTranslation {
                     target_lang: "es".into(),
                     provider: "synthetic".into(),
+                    destination: None,
                     model: None,
                     translated_at: broscribe_core::schema::now(),
                     source_fingerprint: broscribe_core::translation::source_fingerprint(&m),

@@ -2314,6 +2314,7 @@ mod tests {
                     broscribe_core::schema::TranscriptTranslation {
                         target_lang: "es".into(),
                         provider: "fake".into(),
+                        destination: None,
                         model: None,
                         translated_at: now(),
                         source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
@@ -2629,6 +2630,7 @@ mod tests {
                     broscribe_core::schema::TranscriptTranslation {
                         target_lang: "es".into(),
                         provider: "fake".into(),
+                        destination: None,
                         model: None,
                         translated_at: now(),
                         source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
@@ -2681,6 +2683,7 @@ mod tests {
                         broscribe_core::schema::TranscriptTranslation {
                             target_lang: "fr".into(),
                             provider: "fake".into(),
+                            destination: None,
                             model: None,
                             translated_at: now(),
                             source_fingerprint: broscribe_core::translation::source_fingerprint(m),
@@ -2829,6 +2832,7 @@ mod tests {
                     broscribe_core::schema::TranscriptTranslation {
                         target_lang: "es".into(),
                         provider: "fake".into(),
+                        destination: None,
                         model: None,
                         translated_at: now(),
                         source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
@@ -3702,6 +3706,7 @@ mod tests {
                     broscribe_core::schema::TranscriptTranslation {
                         target_lang: "es".into(),
                         provider: "fake".into(),
+                        destination: None,
                         model: None,
                         translated_at: now(),
                         source_fingerprint: broscribe_core::translation::source_fingerprint(&m),

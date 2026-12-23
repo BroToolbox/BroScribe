@@ -94,6 +94,7 @@ fn published_translation_worker_repairs_with_unreadable_provider_settings() {
                 TranscriptTranslation {
                     target_lang: "es".into(),
                     provider: "synthetic".into(),
+                    destination: None,
                     model: None,
                     translated_at: now(),
                     source_fingerprint: fingerprint,

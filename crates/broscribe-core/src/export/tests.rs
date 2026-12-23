@@ -515,6 +515,7 @@ fn translate(m: &mut Meeting, lines: &[&str]) {
     let translation = TranscriptTranslation {
         target_lang: "pt-BR".into(),
         provider: "fake".into(),
+        destination: None,
         model: None,
         translated_at: crate::schema::now(),
         source_fingerprint: crate::translation::source_fingerprint(m),

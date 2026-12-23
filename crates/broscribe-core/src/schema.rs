@@ -802,6 +802,11 @@ pub struct TranscriptTranslation {
     pub target_lang: String,
     /// Registry provider ID that produced every segment.
     pub provider: String,
+    /// Opaque fingerprint of the provider, its address and the requested
+    /// model; `None` when several models answered or an older version saved
+    /// it. Only a run for the same one keeps lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub translated_at: DateTime<FixedOffset>,
