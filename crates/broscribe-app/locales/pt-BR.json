@@ -53,6 +53,18 @@
   "meeting.merge.second": "Manter segunda voz",
   "meeting.merge.saved": "Linhas unidas",
   "meeting.merge.failed": "Não foi possível unir estas linhas",
+  "meeting.replace.with": "Substituir por",
+  "meeting.replace.whole_words": "Palavras inteiras",
+  "meeting.replace.all": "Substituir tudo ({count})",
+  "meeting.replace.saved": {
+    "one": "{n} ocorrência substituída.",
+    "other": "{n} ocorrências substituídas."
+  },
+  "meeting.replace.skipped": {
+    "one": "{n} ocorrência ignorada. Está em uma tradução, em uma linha com texto não salvo ou dividida entre duas partes de uma linha.",
+    "other": "{n} ocorrências ignoradas. Estão em uma tradução, em uma linha com texto não salvo ou divididas entre duas partes de uma linha."
+  },
+  "meeting.replace.add_word": "Adicionar “{word}” à lista de palavras",
   "meeting.rail.title": "Vozes e marcadores",
   "update.card.next_launch": "Lembrar ao reabrir o BroScribe",
   "update.card.details": "Ver todas as atualizações",

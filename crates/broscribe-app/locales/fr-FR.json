@@ -53,6 +53,18 @@
   "meeting.merge.second": "Garder la deuxième voix",
   "meeting.merge.saved": "Lignes fusionnées",
   "meeting.merge.failed": "Impossible de fusionner ces lignes",
+  "meeting.replace.with": "Remplacer par",
+  "meeting.replace.whole_words": "Mots entiers",
+  "meeting.replace.all": "Tout remplacer ({count})",
+  "meeting.replace.saved": {
+    "one": "{n} occurrence remplacée.",
+    "other": "{n} occurrences remplacées."
+  },
+  "meeting.replace.skipped": {
+    "one": "{n} occurrence ignorée. Elle se trouve dans une traduction, dans une ligne avec du texte non enregistré ou entre deux parties d’une ligne.",
+    "other": "{n} occurrences ignorées. Elles se trouvent dans une traduction, dans une ligne avec du texte non enregistré ou entre deux parties d’une ligne."
+  },
+  "meeting.replace.add_word": "Ajouter « {word} » à la liste de mots",
   "meeting.rail.title": "Voix et signets",
   "update.card.next_launch": "Me le rappeler à la réouverture de BroScribe",
   "update.card.details": "Voir toutes les mises à jour",

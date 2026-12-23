@@ -53,6 +53,18 @@
   "meeting.merge.second": "Keep second speaker",
   "meeting.merge.saved": "Lines merged",
   "meeting.merge.failed": "Couldn’t merge these lines",
+  "meeting.replace.with": "Replace with",
+  "meeting.replace.whole_words": "Whole words",
+  "meeting.replace.all": "Replace all ({count})",
+  "meeting.replace.saved": {
+    "one": "Replaced {n} match.",
+    "other": "Replaced {n} matches."
+  },
+  "meeting.replace.skipped": {
+    "one": "{n} match skipped. It is in a translation, in a line with unsaved text or split between two parts of a line.",
+    "other": "{n} matches skipped. They are in a translation, in a line with unsaved text or split between two parts of a line."
+  },
+  "meeting.replace.add_word": "Add “{word}” to the word list",
   "meeting.rail.title": "Speakers and bookmarks",
   "update.card.next_launch": "Remind me when I reopen BroScribe",
   "update.card.details": "See all updates",
