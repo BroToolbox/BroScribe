@@ -4132,7 +4132,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     (last.as_deref(), idx),
                     (Some("node"), 0)
                         | (Some("node_id"), 1)
-                        | (Some("account_node_id" | "account_args"), 2)
+                        | (
+                            Some("account_node_id" | "account_args" | "route_command"),
+                            2
+                        )
                 )
             {
                 return true;
