@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -861,35 +860,27 @@ fn is_json(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// A drag starts with a bounded check. The CLI validates the complete manifest.
+/// What a drag looks like it holds, by name only: this runs on the window's
+/// thread. [`inspect_paths`] reads the files after the drop.
 pub(crate) fn accepts_drop(paths: &[PathBuf]) -> bool {
-    paths.iter().any(|path| {
-        is_media(path) || path.is_dir() || (is_json(path) && inspect_manifest(path).is_some())
-    })
+    paths
+        .iter()
+        .any(|path| is_media(path) || is_json(path) || path.is_dir())
 }
 
+/// Reads only what the form shows, with the keys in any order. The CLI
+/// validates the complete manifest.
 fn inspect_manifest(path: &Path) -> Option<PathInfo> {
-    let mut prefix = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut prefix)
-        .ok()?;
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&prefix) {
-        return (value["format"].as_str() == Some(MANIFEST_FORMAT)).then(|| PathInfo::Manifest {
-            meetings: value["meetings"].as_array().map(Vec::len),
-        });
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format: String,
+        meetings: Option<Vec<serde::de::IgnoredAny>>,
     }
-    // For larger manifests, the format marker is in the top-level header.
-    // Full validation belongs to the importer.
-    let prefix = String::from_utf8_lossy(&prefix);
-    let (_, format) = prefix.split_once("\"format\"")?;
-    let format = format.trim_start().strip_prefix(':')?.trim_start();
-    format
-        .strip_prefix('"')?
-        .strip_prefix(MANIFEST_FORMAT)?
-        .starts_with('"')
-        .then_some(PathInfo::Manifest { meetings: None })
+    let file = std::fs::File::open(path).ok()?;
+    let header: Header = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    (header.format == MANIFEST_FORMAT).then_some(PathInfo::Manifest {
+        meetings: header.meetings.map(|m| m.len()),
+    })
 }
 
 fn inspect_paths(paths: &[PathBuf]) -> Vec<PathInfo> {
@@ -2252,6 +2243,34 @@ mod tests {
             handling: Handling::Copy,
             participants: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_manifest_is_known_wherever_its_format_field_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        let entry = r#"{"audio_path": "/synthetic/demo.wav", "format": "other"}"#;
+        let meetings = vec![entry; 100].join(",");
+        let inspect = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            inspect_paths(std::slice::from_ref(&path)).remove(0)
+        };
+        assert_eq!(
+            inspect(format!(
+                r#"{{"version": 1, "meetings": [{meetings}], "format": "{MANIFEST_FORMAT}"}}"#
+            )),
+            PathInfo::Manifest {
+                meetings: Some(100)
+            }
+        );
+        // The format of something inside is not the file's.
+        assert_eq!(
+            inspect(format!(r#"{{"data": {{"format": "{MANIFEST_FORMAT}"}}}}"#)),
+            PathInfo::Unsupported
+        );
+        // Dragging decides by name: it never opens the file.
+        assert!(accepts_drop(&[dir.path().join("not-there.json")]));
+        assert!(!accepts_drop(&[dir.path().join("notes.pdf")]));
     }
 
     #[gpui::test]
