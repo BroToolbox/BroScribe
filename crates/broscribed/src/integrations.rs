@@ -18,7 +18,7 @@ use std::{
 };
 
 /// System calendars are local and cheap to read: refreshed on the one-minute maintenance
-/// tick (with margin for its own duration), not on the remote providers' daily schedule.
+/// tick (with margin for its own duration), more often than the remote providers.
 const NATIVE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(55);
 /// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
 const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
@@ -255,8 +255,9 @@ enum SyncDisposition {
     },
 }
 
-/// Only affirmative permanent-denial / auth-blocked sync errors wait 24 hours. Every other failure (`account_identity_unavailable`, `transient`, `timeout`,
-/// `library_busy`, `io`, `invalid_provider_response`, etc.) keeps exponential backoff.
+/// Only affirmative permanent-denial / auth-blocked sync errors wait 24 hours. Every other
+/// failure (`account_identity_unavailable`, `transient`, `timeout`, `library_busy`, `io`,
+/// `invalid_provider_response`, etc.) keeps exponential backoff.
 fn is_permanent_denial_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
     matches!(
         error,
@@ -518,7 +519,9 @@ impl IntegrationMaintenance for AccountMaintenance {
                 } else {
                     None
                 };
-            if unavailable.is_some() && !report_requested {
+            // Nothing to read, so nothing to save; selecting a calendar clears `last_sync`.
+            let idle = account.selected_calendars.is_empty() && account.last_sync.is_some();
+            if (unavailable.is_some() || idle) && !report_requested {
                 continue;
             }
             contexts.push((
@@ -4738,6 +4741,8 @@ mod tests {
                     AccountSyncOutcome::Denied
                 } else if *account == remote_ref('d') {
                     AccountSyncOutcome::Available
+                } else if *account == remote_ref('e') {
+                    AccountSyncOutcome::NoSelection
                 } else {
                     AccountSyncOutcome::Partial
                 };
@@ -4826,6 +4831,10 @@ mod tests {
         )]);
         // D: healthy.
         map.extend([make_account('d', Vec::new())]);
+        // E: signed in, no calendar selected yet.
+        let (account, mut unselected) = make_account('e', Vec::new());
+        unselected.selected_calendars.clear();
+        map.insert(account, unselected);
 
         let svc = Arc::new(DeniedVsTransientAccounts {
             accounts: Mutex::new(map),
@@ -4873,6 +4882,7 @@ mod tests {
             7,
             "a healthy account syncs on every pass at least 15 minutes after its last"
         );
+        assert_eq!(count('e'), 1, "nothing to read again without a selection");
 
         // At 24 hours (1440 min), the denial wait ends once for A and B.
         tick(1440);

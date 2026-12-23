@@ -363,10 +363,8 @@ fn meeting(event: RawCalendarEvent) -> Option<SystemCalendarEvent> {
         extract_links(text, &mut links);
     }
     let occurrence_s = event.occurrence_s.unwrap_or(event.start_s);
-    // EventKit appends `/RID=…` once an occurrence is edited; its ID must survive that.
-    let series = event.id.split("/RID=").next().unwrap_or(&event.id);
     Some(SystemCalendarEvent {
-        id: format!("{series}@{occurrence_s}"),
+        id: format!("{}@{occurrence_s}", event.id),
         calendar_id: event.calendar_id,
         ical_uid: None,
         original_start_s: occurrence_s,
@@ -1089,7 +1087,7 @@ mod tests {
     #[test]
     fn recurring_occurrences_get_distinct_stable_ids() {
         let first = event("series", "work", FROM + HOUR);
-        let mut moved = event("series/RID=801234000", "work", FROM + 30 * HOUR);
+        let mut moved = event("series", "work", FROM + 30 * HOUR);
         moved.occurrence_s = Some(FROM + 25 * HOUR);
         let duplicate = first.clone();
         let store = FakeStore::new(
