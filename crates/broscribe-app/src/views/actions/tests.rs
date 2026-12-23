@@ -1757,7 +1757,7 @@ fn escape_returns_from_the_new_action_form_and_row_menu_to_their_openers(cx: &mu
 fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestAppContext) {
     use crate::ui::kit::{
         dialog_gate::{click, draw},
-        focused_node,
+        focused_node, tab_to,
     };
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
@@ -1785,6 +1785,16 @@ fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestA
             focus.as_ref().unwrap().is_focused(window)
         })
     };
+    let to_picker = |visual: &mut VisualTestContext| {
+        assert!(
+            (0..40).any(|_| {
+                visual.simulate_keystrokes("tab");
+                draw(visual);
+                on_picker(visual)
+            }),
+            "Tab reaches the due date picker"
+        );
+    };
     let start_from = |visual: &mut VisualTestContext, preset: CopyKey| {
         view.update_in(visual, |v, window, cx| {
             let editor = v.editor.as_mut().unwrap();
@@ -1793,14 +1803,7 @@ fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestA
             cx.notify();
         });
         draw(visual);
-        assert!(
-            (0..12).any(|_| {
-                visual.simulate_keystrokes("tab");
-                draw(visual);
-                on_picker(visual)
-            }),
-            "Tab reaches the due date picker"
-        );
+        to_picker(visual);
     };
     click(visual, "actions-new", gpui::Role::Button);
     visual.simulate_input("Book the room");
@@ -1850,7 +1853,48 @@ fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestA
     click(visual, "action-edit-date-clear", gpui::Role::Button);
     assert!(on_picker(visual), "Clear returns focus to the picker");
     click(visual, "action-save", gpui::Role::Button);
-    assert_eq!(items(&lib).pop().unwrap().due, None);
+    let saved = items(&lib).pop().unwrap();
+    assert_eq!(saved.due, None);
+
+    // Another choice closes a calendar left open, which then opens afresh.
+    click(visual, &menu, gpui::Role::Button);
+    visual.simulate_keystrokes("home enter");
+    to_picker(visual);
+    keys(visual, &["enter", "down", "enter"]);
+    to_picker(visual);
+    assert!(calendar_open(visual), "focus can leave the open calendar");
+    keys(visual, &["enter", "up", "enter"]);
+    assert!(!calendar_open(visual));
+    keys(visual, &["enter", "down", "enter", "enter"]);
+    assert!(!calendar_open(visual));
+    assert_eq!(reason(visual), None, "Enter chose the focused day");
+
+    // A refused save brings the field back without its calendar.
+    keys(visual, &["enter"]);
+    assert!(calendar_open(visual));
+    data::write(&lib, data::Edit::toggle(&saved)).unwrap();
+    view.update_in(visual, |v, window, cx| {
+        let text = v.editor.as_ref().unwrap().text.clone();
+        text.update(cx, |text, cx| text.focus(window, cx));
+    });
+    keys(visual, &["enter"]);
+    assert!(!calendar_open(visual));
+
+    // Back on the button, one Escape closes the calendar, the next the form.
+    assert!(tab_to(visual, "Due date, "));
+    keys(visual, &["enter"]);
+    assert!(tab_to(visual, "Due date, "));
+    assert!(calendar_open(visual));
+    keys(visual, &["escape"]);
+    assert!(!calendar_open(visual));
+    let focused = visual.update(|window, _| focused_node(window));
+    assert!(focused.1.starts_with("Due date, "));
+    let text = view.read_with(visual, |v, cx| {
+        v.editor.as_ref().unwrap().text.read(cx).value().to_string()
+    });
+    assert_eq!(text, "Book the room");
+    keys(visual, &["escape"]);
+    assert!(view.read_with(visual, |v, _| v.editor.is_none()));
 }
 
 #[gpui::test]

@@ -10,8 +10,8 @@ use chrono::{Days, Local, NaiveDate};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Role, Styled as _, Subscription, Window, div, rems,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Role, Styled as _, Subscription, Window, div, rems,
 };
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
@@ -231,6 +231,17 @@ impl ActionsView {
         }
     }
 
+    /// Escape closes an open calendar, back to its button, before the form.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor
+            && editor.date.update(cx, |date, cx| date.close(window, cx))
+        {
+            editor.date.focus_handle(cx).focus(window, cx);
+        } else {
+            self.cancel_editor(window, cx);
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.write.is_some() || self.editor_catalog(cx).is_none() || self.read_error.is_some() {
             return;
@@ -239,6 +250,7 @@ impl ActionsView {
         let Ok(fields) = editor.fields(Local::now().date_naive(), cx) else {
             return;
         };
+        editor.date.update(cx, |date, cx| date.close(window, cx));
         let shown = editor.shown.clone();
         let clear_unlinked = !editor.unlinked_owner;
         let success = if shown.is_none() {
@@ -425,12 +437,12 @@ impl ActionsView {
             .py(kit::SPACE_3)
             .on_action(
                 cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
-                    this.cancel_editor(window, cx);
+                    this.escape(window, cx);
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    this.cancel_editor(window, cx);
+                    this.escape(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -484,6 +496,8 @@ impl ActionsView {
                                 cx,
                                 move |this, value, window, cx| {
                                     if let Some(editor) = &mut this.editor {
+                                        // A preset removes the field.
+                                        editor.date.update(cx, |date, cx| date.close(window, cx));
                                         let chosen =
                                             choices.iter().find(|entry| entry.0.id() == value);
                                         if chosen.is_none() {
