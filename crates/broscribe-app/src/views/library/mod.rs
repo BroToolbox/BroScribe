@@ -1135,6 +1135,9 @@ impl LibraryView {
         if view.state.read(cx).search().generation() == 0 {
             view.search_now(cx);
         }
+        // The window before this one may have closed under Settings.
+        view.state
+            .update(cx, |state, cx| state.cover_search(false, cx));
         view.sync_with_window(Some(window), None, cx);
         view.check_transcription_models(false, cx);
         view
@@ -1159,6 +1162,8 @@ impl LibraryView {
             return;
         }
         self.covered_by_settings = covered;
+        self.state
+            .update(cx, |state, cx| state.cover_search(covered, cx));
         if !covered && self.is_visible(cx) {
             self.on_enter_route(window, cx);
         }

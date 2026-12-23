@@ -5736,6 +5736,81 @@ mod tests {
         );
     }
 
+    /// Settings covers Meetings without changing the route: its text search
+    /// waits, and runs once when Settings closes.
+    #[gpui::test]
+    fn a_text_search_waits_while_settings_covers_meetings(cx: &mut TestAppContext) {
+        use crate::state::Route;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(FakePaths::new(dir.path()).default_library_dir()).unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            library.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cli = TestCli::fake({
+            let searches = Arc::clone(&searches);
+            move |req, _| {
+                if req.words().first().is_some_and(|word| word == "search") {
+                    searches.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(serde_json::json!({"results": [], "next_cursor": null}))
+            }
+        });
+        let count = || searches.load(Ordering::SeqCst);
+        let (state, main, _, visual) =
+            settings_host_window_with(cx, dir.path(), Config::default(), cli);
+        let leave = |visual: &mut gpui::VisualTestContext| {
+            assert!(visual.update(|window, cx| {
+                main.update(cx, |main, cx| main.leave_settings(window, cx))
+            }));
+            visual.run_until_parked();
+        };
+        leave(visual);
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Meetings, cx);
+            state.search_meetings(
+                broscribe_core::index::SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(count(), 1);
+
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.open_settings_with_follow_up(
+                    Some(SettingsPage::SpeechAndVoices),
+                    false,
+                    SettingsPageFollowUp::None,
+                    window,
+                    cx,
+                )
+            })
+        });
+        for seconds in [8., 9.] {
+            state.update(visual, |state, cx| {
+                let mut config = state.config().clone();
+                config.set_review_min_speech_s(seconds).unwrap();
+                state.set_config(config, cx);
+            });
+            visual.run_until_parked();
+        }
+        assert_eq!(count(), 1, "Settings covers Meetings");
+        leave(visual);
+        assert_eq!(count(), 2, "Meetings shows again");
+    }
+
     /// A quit question can bring a closed Settings back; its page is read again.
     #[gpui::test]
     fn settings_brought_back_by_a_question_reads_its_page(cx: &mut TestAppContext) {

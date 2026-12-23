@@ -658,6 +658,8 @@ pub struct AppState {
     /// Meetings is not visible, so hidden text queries do not spawn cold
     /// `broscribe search` subprocesses off-route.
     search_refresh_pending: bool,
+    /// Settings covers the Meetings list; the route stays.
+    search_covered: bool,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -840,6 +842,7 @@ impl AppState {
             route_visit: 0,
             search: MeetingSearch::default(),
             search_refresh_pending: false,
+            search_covered: false,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -2670,9 +2673,7 @@ impl AppState {
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
-            if self.search_refresh_pending
-                && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
-            {
+            if self.search_refresh_pending && self.search_shown() {
                 self.rerun_search(cx);
                 return;
             }
@@ -2681,6 +2682,19 @@ impl AppState {
     }
 
     // ---- search ----
+
+    fn search_shown(&self) -> bool {
+        !self.search_covered && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    }
+
+    /// Settings covers or uncovers the Meetings list; a refresh that waited
+    /// runs once it is shown again.
+    pub(crate) fn cover_search(&mut self, covered: bool, cx: &mut Context<Self>) {
+        self.search_covered = covered;
+        if self.search_refresh_pending && self.search_shown() {
+            self.rerun_search(cx);
+        }
+    }
 
     /// Starts a bounded, cancellable read of the first search page.
     pub fn search_meetings(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
@@ -2705,12 +2719,10 @@ impl AppState {
     }
 
     /// Refreshes the Meetings search, deferring text searches while Meetings
-    /// is off-route so background library churn never spawns hidden CLI
-    /// `broscribe search` subprocesses.
+    /// is off-route or under Settings, so background library churn never
+    /// spawns hidden CLI `broscribe search` subprocesses.
     pub(crate) fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.search.query().text.is_some()
-            && !matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
-        {
+        if self.search.query().text.is_some() && !self.search_shown() {
             self.search.cancel();
             self.search_refresh_pending = true;
         } else {
