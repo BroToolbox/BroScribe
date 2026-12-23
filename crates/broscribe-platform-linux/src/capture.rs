@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::audio_ring::{
     CAPACITY, ClockAnchor, Mixer, RATE, TimedRing, deliver_timed, scaled_ticks,
 };
-use broscribe_platform::devices::collect_devices;
+use broscribe_platform::devices::{collect_devices, default_device_id, is_default_stand_in};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
     MicSink, MicUsageMonitor, MicUser, Result, SystemAudioCapture,
@@ -82,6 +82,34 @@ impl CaptureSession for Session {
 fn host() -> cpal::Host {
     cpal::host_from_id(cpal::HostId::PipeWire).unwrap_or_else(|_| cpal::default_host())
 }
+/// Identifiers of the default microphone and output. cpal's PipeWire defaults
+/// are constant stand-ins, so the real nodes come from PipeWire's metadata;
+/// without it cpal's answer stands.
+fn default_ids(host: &cpal::Host) -> (Option<String>, Option<String>) {
+    let id = |device: Option<cpal::Device>| Some(device?.id().ok()?.to_string());
+    let input = id(host.default_input_device());
+    let output = id(host.default_output_device());
+    if host.id() != cpal::HostId::PipeWire {
+        return (input, output);
+    }
+    let (source, sink) = read_graph(|graph| {
+        (
+            graph.default_source.borrow().clone(),
+            graph.default_sink.borrow().name.clone(),
+        )
+    })
+    .unwrap_or_default();
+    let listed: Vec<String> = host
+        .devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| id(Some(device)))
+        .collect();
+    (
+        default_device_id(&listed, source.as_deref(), input),
+        default_device_id(&listed, sink.as_deref(), output),
+    )
+}
 #[derive(Default)]
 pub struct LinuxMicCapture;
 impl MicCapture for LinuxMicCapture {
@@ -92,7 +120,7 @@ impl MicCapture for LinuxMicCapture {
     /// whose formats cannot be read right now is listed without them.
     fn devices(&self) -> Result<Vec<AudioDevice>> {
         let host = host();
-        let default = host.default_input_device().and_then(|d| d.id().ok());
+        let (default, _) = default_ids(&host);
         let listed = host
             .input_devices()
             .map_err(|e| crate::platform_error("listing Linux microphones", e))?;
@@ -101,6 +129,12 @@ impl MicCapture for LinuxMicCapture {
                 .id()
                 .map_err(|e| crate::platform_error("reading microphone id", e))?;
             if id == cpal::DeviceId::new(cpal::HostId::Alsa, "null") {
+                return Ok(None);
+            }
+            let id = id.to_string();
+            let is_default = default.as_ref() == Some(&id);
+            // A pin on a stand-in left out here records the default input.
+            if is_default_stand_in(&id) && !is_default {
                 return Ok(None);
             }
             let mut sample_rates = BTreeSet::new();
@@ -114,8 +148,8 @@ impl MicCapture for LinuxMicCapture {
                 }
             }
             Ok(Some(AudioDevice {
-                is_default: default.as_ref() == Some(&id),
-                id: id.to_string(),
+                is_default,
+                id,
                 name: device.to_string(),
                 sample_rates: sample_rates.into_iter().collect(),
             }))
@@ -142,7 +176,6 @@ impl MicCapture for LinuxMicCapture {
                         .map_err(|e| crate::platform_error("opening microphone host", e))?,
                     None => host(),
                 };
-                let follows_default = parsed_id.is_none();
                 let device = match parsed_id.as_ref() {
                     Some(id) => host
                         .device_by_id(id)
@@ -172,10 +205,9 @@ impl MicCapture for LinuxMicCapture {
                     other => return Err(Error::Unsupported(format!("CPAL microphone sample format {other}"))),
                 }?;
                 stream.play().map_err(|e| crate::platform_error("starting microphone", e))?;
-                let default_id = follows_default.then(|| device.id().ok()).flatten();
-                Ok((stream, ring, failed, rate, device.to_string(), host, default_id))
+                Ok((stream, ring, failed, rate, device.to_string()))
             })();
-            let (stream, ring, failed, rate, name, host, default_id) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
+            let (stream, ring, failed, rate, name) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
             if ready.send(Ok((rate, name))).is_err() { return; }
             // CPAL stamps each block with its capture instant on the stream's
             // own clock; pairing that clock with `Instant` on every pass maps
@@ -184,18 +216,9 @@ impl MicCapture for LinuxMicCapture {
             let anchor = |stream: &cpal::Stream| {
                 ClockAnchor::new(stream.now().as_nanos() as i128, Instant::now())
             };
-            let mut last_check = Instant::now();
             let mut clock = anchor(&stream);
+            // cpal's PipeWire stream reports a changed default itself (`failed`).
             while !thread_stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-                if let Some(initial) = &default_id
-                    && last_check.elapsed() >= Duration::from_secs(1)
-                {
-                    last_check = Instant::now();
-                    if host.default_input_device().and_then(|d| d.id().ok()).as_ref() != Some(initial) {
-                        fail(&thread_failure, "default microphone changed");
-                        break;
-                    }
-                }
                 clock = anchor(&stream);
                 if let Err(error) = deliver_timed(&ring, rate, clock, &mut sink) {
                     fail(&thread_failure, error.to_string());
@@ -276,15 +299,20 @@ impl DeviceInfo for LinuxDeviceInfo {
     /// failing the list; only a listing where no device is readable fails.
     fn devices(&self) -> Result<Vec<DeviceDetails>> {
         let host = host();
-        let input = host.default_input_device().and_then(|d| d.id().ok());
-        let output = host.default_output_device().and_then(|d| d.id().ok());
+        let (input, output) = default_ids(&host);
         let listed = host
             .devices()
             .map_err(|e| crate::platform_error("listing audio devices", e))?;
         collect_devices("audio devices", listed, |device| -> Result<_> {
             let id = device
                 .id()
-                .map_err(|e| crate::platform_error("reading audio device id", e))?;
+                .map_err(|e| crate::platform_error("reading audio device id", e))?
+                .to_string();
+            let is_default_input = input.as_ref() == Some(&id);
+            let is_default_output = output.as_ref() == Some(&id);
+            if is_default_stand_in(&id) && !is_default_input && !is_default_output {
+                return Ok(None);
+            }
             let description = device
                 .description()
                 .map_err(|e| crate::platform_error("reading audio device description", e))?;
@@ -332,7 +360,7 @@ impl DeviceInfo for LinuxDeviceInfo {
                 _ => DeviceTransport::Unknown,
             };
             Ok(Some(DeviceDetails {
-                id: id.to_string(),
+                id,
                 name: description.name().into(),
                 manufacturer: description.manufacturer().unwrap_or_default().into(),
                 transport,
@@ -342,8 +370,8 @@ impl DeviceInfo for LinuxDeviceInfo {
                 available_rates: rates.into_iter().collect(),
                 input_channels,
                 output_channels,
-                is_default_input: input.as_ref() == Some(&id),
-                is_default_output: output.as_ref() == Some(&id),
+                is_default_input,
+                is_default_output,
             }))
         })
     }
@@ -392,6 +420,7 @@ struct Graph {
     _client_bindings: Rc<RefCell<HashMap<u32, ClientBinding>>>,
     links: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
     default_sink: Rc<RefCell<DefaultSink>>,
+    default_source: Rc<RefCell<Option<String>>>,
     _bindings: Rc<RefCell<HashMap<u32, NodeBinding>>>,
     _metadata: Rc<RefCell<HashMap<u32, MetadataBinding>>>,
     _listener: pw::registry::Listener,
@@ -410,12 +439,15 @@ impl Graph {
         let cbr = client_bindings.clone();
         let links = Rc::new(RefCell::new(HashMap::new()));
         let default_sink = Rc::new(RefCell::new(DefaultSink::default()));
+        let default_source = Rc::new(RefCell::new(None));
         let bindings = Rc::new(RefCell::new(HashMap::new()));
         let metadata = Rc::new(RefCell::new(HashMap::new()));
         let n = nodes.clone();
         let l = links.clone();
         let d = default_sink.clone();
         let removed_sink = default_sink.clone();
+        let s = default_source.clone();
+        let removed_source = default_source.clone();
         let b = bindings.clone();
         let m = metadata.clone();
         let r = registry.clone();
@@ -541,22 +573,17 @@ impl Graph {
                     {
                         if let Ok(metadata) = r.bind::<pw::metadata::Metadata, _>(global) {
                             let default_sink = d.clone();
+                            let default_source = s.clone();
                             let listener = metadata
                                 .add_listener_local()
                                 .property(move |subject, key, _, value| {
                                     if key == Some("default.audio.sink") {
-                                        let name = value
-                                            .and_then(|v| {
-                                                serde_json::from_str::<serde_json::Value>(v).ok()
-                                            })
-                                            .and_then(|v| {
-                                                v.get("name")
-                                                    .and_then(|n| n.as_str())
-                                                    .map(str::to_owned)
-                                            });
-                                        default_sink.borrow_mut().update(name);
+                                        default_sink.borrow_mut().update(node_name(value));
+                                    } else if key == Some("default.audio.source") {
+                                        *default_source.borrow_mut() = node_name(value);
                                     } else if subject == 0 && key.is_none() {
                                         default_sink.borrow_mut().update(None);
+                                        *default_source.borrow_mut() = None;
                                     }
                                     0
                                 })
@@ -580,6 +607,7 @@ impl Graph {
                 br.borrow_mut().remove(&id);
                 if mr.borrow_mut().remove(&id).is_some() {
                     removed_sink.borrow_mut().update(None);
+                    *removed_source.borrow_mut() = None;
                 }
                 cr.borrow_mut().remove(&id);
                 cbr.borrow_mut().remove(&id);
@@ -593,11 +621,17 @@ impl Graph {
             _client_bindings: client_bindings,
             links,
             default_sink,
+            default_source,
             _bindings: bindings,
             _metadata: metadata,
             _listener: listener,
         }
     }
+}
+/// The node a `default.audio.*` metadata value names (`{"name": "…"}`).
+fn node_name(value: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(value?).ok()?;
+    Some(value.get("name")?.as_str()?.to_owned())
 }
 fn process_property<'a>(
     node: &'a Node,
@@ -641,6 +675,32 @@ fn roundtrip(
         loop_.iterate(pw::loop_::Timeout::Finite(TICK));
     }
     Ok(())
+}
+
+/// Connects to PipeWire and hands `read` one snapshot of its graph. PipeWire
+/// objects stay on the calling thread, which must not be GPUI's.
+fn read_graph<T>(read: impl FnOnce(&Graph) -> T) -> Result<T> {
+    pw::init();
+    let loop_ = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
+    let context = pw::context::ContextRc::new(&loop_, None)
+        .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
+    let error = Rc::new(RefCell::new(None));
+    let error_slot = error.clone();
+    let _errors = core
+        .add_listener_local()
+        .error(move |_, _, _, message| *error_slot.borrow_mut() = Some(message.to_owned()))
+        .register();
+    let registry = core
+        .get_registry_rc()
+        .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
+    let graph = Graph::new(&registry);
+    roundtrip(loop_.loop_(), &core, &error)?;
+    roundtrip(loop_.loop_(), &core, &error)?; // node info from bound proxies
+    Ok(read(&graph))
 }
 
 /// The graph snapshot is also the seam used by synthetic PipeWire tests.
@@ -705,31 +765,12 @@ fn mic_users_from_graph(
 pub struct LinuxMicUsageMonitor;
 impl MicUsageMonitor for LinuxMicUsageMonitor {
     fn mic_users(&self) -> Result<Vec<MicUser>> {
-        // PipeWire objects remain on this worker/calling thread, not GPUI.
-        pw::init();
-        let loop_ = pw::main_loop::MainLoopRc::new(None)
-            .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
-        let context = pw::context::ContextRc::new(&loop_, None)
-            .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
-        let core = context
-            .connect_rc(None)
-            .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
-        let error = Rc::new(RefCell::new(None));
-        let error_slot = error.clone();
-        let _errors = core
-            .add_listener_local()
-            .error(move |_, _, _, message| *error_slot.borrow_mut() = Some(message.to_owned()))
-            .register();
-        let registry = core
-            .get_registry_rc()
-            .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
-        let graph = Graph::new(&registry);
-        roundtrip(loop_.loop_(), &core, &error)?;
-        roundtrip(loop_.loop_(), &core, &error)?; // node info from bound proxies
-        let nodes = graph.nodes.borrow();
-        let links = graph.links.borrow();
-        let clients = graph.clients.borrow();
-        let mut users = mic_users_from_graph(&nodes, &links, &clients);
+        let mut users = read_graph(|graph| {
+            let nodes = graph.nodes.borrow();
+            let links = graph.links.borrow();
+            let clients = graph.clients.borrow();
+            mic_users_from_graph(&nodes, &links, &clients)
+        })?;
         attribute_helpers(&mut users, crate::process_tree::proc_info);
         Ok(users)
     }
@@ -1350,6 +1391,15 @@ fn reap(monitor: Monitor, ended: &mut Vec<Arc<TimedRing>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_metadata_names_a_node() {
+        let name = |value| node_name(Some(value));
+        assert_eq!(name(r#"{"name":"usb-mic"}"#).as_deref(), Some("usb-mic"));
+        assert_eq!(name(r#"{"name":null}"#), None);
+        assert_eq!(name("not json"), None);
+        assert_eq!(node_name(None), None);
+    }
 
     #[test]
     fn anonymous_capture_stream_does_not_hide_identified_mic_users() {

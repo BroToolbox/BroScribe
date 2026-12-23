@@ -116,6 +116,32 @@ pub trait DeviceInfo: Send + Sync {
     }
 }
 
+/// Whether `id` is one of the constant names cpal's PipeWire backend gives to
+/// "whatever the default is now". It never says which hardware is in use, so
+/// nothing measured on one device may be reused through it.
+pub fn is_default_stand_in(id: &str) -> bool {
+    matches!(
+        id,
+        "pipewire:input_default" | "pipewire:output_default" | "pipewire:sink_default"
+    )
+}
+
+/// The identifier of the default device: the `listed` one PipeWire names
+/// (`node`), or cpal's `stand_in` when it names none of them.
+pub fn default_device_id(
+    listed: &[String],
+    node: Option<&str>,
+    stand_in: Option<String>,
+) -> Option<String> {
+    node.and_then(|node| {
+        listed
+            .iter()
+            .find(|id| id.strip_prefix("pipewire:") == Some(node))
+    })
+    .cloned()
+    .or(stand_in)
+}
+
 /// Reads each device a backend listed, keeping the readable ones (NA28).
 ///
 /// One device that cannot be read never hides the others (a pinned
@@ -249,6 +275,24 @@ mod tests {
 
     fn mics(slots: &[Slot]) -> Result<Vec<AudioDevice>> {
         collect_devices("microphones", slots, read_mic)
+    }
+
+    #[test]
+    fn the_default_is_the_node_pipewire_names_while_it_is_listed() {
+        let listed = [
+            "pipewire:input_default",
+            "pipewire:usb-mic",
+            "pipewire:speakers",
+        ]
+        .map(String::from);
+        let default = |node| default_device_id(&listed, node, Some(listed[0].clone())).unwrap();
+        assert_eq!(default(Some("usb-mic")), "pipewire:usb-mic");
+        assert!(!is_default_stand_in(&default(Some("usb-mic"))));
+        // Unplugged since, or no metadata: cpal's answer, known as a stand-in.
+        for node in [Some("gone"), None] {
+            assert!(is_default_stand_in(&default(node)));
+        }
+        assert_eq!(default_device_id(&listed, None, None), None);
     }
 
     #[test]

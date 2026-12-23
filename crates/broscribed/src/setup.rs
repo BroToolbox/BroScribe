@@ -4,7 +4,7 @@
 use broscribe_core::config::Config;
 use broscribe_dsp::{DeviceDescriptor, EchoHandling, Setup, SetupInput, SetupRules, Transport};
 use broscribe_ipc::IpcError;
-use broscribe_platform::{DeviceDetails, DeviceInfo, MicCapture};
+use broscribe_platform::{DeviceDetails, DeviceInfo, MicCapture, devices::is_default_stand_in};
 use std::path::Path;
 
 /// The microphone capture opens for `config`: the pinned one while it is
@@ -69,6 +69,12 @@ pub(crate) fn resolve(
     };
     let (input, output) = pair.unwrap_or((None, None));
     let echo_handling = match (&input, &output) {
+        // A check saved under a stand-in may come from other hardware.
+        (Some(input), Some(output))
+            if is_default_stand_in(&input.id) || is_default_stand_in(&output.id) =>
+        {
+            None
+        }
         (Some(input), Some(output)) => config
             .audio_check_for(&input.id, &output.id, output.output_data_source.as_deref())
             .and_then(
@@ -403,6 +409,33 @@ mod tests {
         );
         config.set_audio_check(choice("Speakers", "garbage"));
         assert_eq!(resolved(&config).echo_handling, None);
+    }
+
+    /// PipeWire's stand-ins keep their names when the user moves from
+    /// headphones to speakers, so a check saved under them is not reused.
+    #[test]
+    fn an_audio_check_saved_under_a_default_stand_in_is_not_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handling = |input: &str, output: &str| {
+            let devices = FakeDeviceInfo::new(vec![
+                FakeDeviceInfo::device(input, DeviceTransport::Unknown, true, false),
+                FakeDeviceInfo::device(output, DeviceTransport::Unknown, false, true),
+            ]);
+            let mut config = Config::default();
+            config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+                input_uid: input.into(),
+                output_uid: output.into(),
+                output_data_source: None,
+                echo_handling: "none".into(),
+            });
+            resolve(&devices, tmp.path(), &config, None, true, None)
+                .unwrap()
+                .echo_handling
+        };
+        let (mic, out) = ("pipewire:usb-mic", "pipewire:speakers");
+        assert_eq!(handling(mic, out).as_deref(), Some("none"));
+        assert_eq!(handling("pipewire:input_default", out), None);
+        assert_eq!(handling(mic, "pipewire:output_default"), None);
     }
 
     /// Classification describes the microphone capture opens: a connected
