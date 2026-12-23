@@ -45,6 +45,8 @@ pub use login::{LoginAttemptId, LoginAttemptState, LoginAttemptStatus};
 
 const LOCK_WAIT: Duration = Duration::from_secs(70);
 const DAY: i64 = 86400;
+/// How old the saved time of an unchanged system-calendar read may get.
+const NATIVE_LAST_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 #[derive(Default)]
 struct Coordinator {
@@ -2130,9 +2132,17 @@ impl Integrations {
         cache.prune(now);
         self.state(id, |dir, s| {
             Self::fence(id, generation, s)?;
-            let _ = crate::store::write_json_private_changed(&dir.join(CALENDAR_FILE), &cache)?;
+            let changed =
+                crate::store::write_json_private_changed(&dir.join(CALENDAR_FILE), &cache)?
+                    || s.capabilities.calendar != Capability::Available;
             s.capabilities.calendar = Capability::Available;
-            s.last_sync = Some(now);
+            // The agent reads every minute: an unchanged read rarely rewrites the state.
+            if changed
+                || s.last_sync
+                    .is_none_or(|at| (now - at).abs() >= NATIVE_LAST_SYNC_EVERY)
+            {
+                s.last_sync = Some(now);
+            }
             Ok(())
         })?;
         Ok(cache)

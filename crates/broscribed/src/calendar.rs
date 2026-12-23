@@ -1,11 +1,7 @@
 //! Serve the agenda from authority-checked local copies and apply
 //! per-occurrence recording policies to new detections.
 
-use std::{
-    cell::{OnceCell, RefCell},
-    collections::{BTreeMap, HashMap},
-    path::Path,
-};
+use std::{cell::OnceCell, collections::BTreeMap, path::Path};
 
 use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
 use broscribe_detect::{Detector, OpenDetection, Policy, PolicyChoice, Rearm, same_occurrence};
@@ -72,7 +68,6 @@ pub(crate) fn upcoming(
             }
         }
     }
-    let lookup = CalendarLookup::new(cache);
     let people = if rows.iter().all(|event| event.attendees.is_empty()) {
         Vec::new()
     } else {
@@ -103,7 +98,7 @@ pub(crate) fn upcoming(
                 .and_then(|app| apps.get(app))
                 .map(|facts| from_detection(facts.configured));
             let (mut policy, mut effective_policy, mut detected) =
-                describe_policy(&apps, &lookup, event, &ids, chosen);
+                describe_policy(&apps, cache, event, &ids, chosen);
             if incomplete {
                 effective_policy = None;
                 detected = false;
@@ -118,7 +113,7 @@ pub(crate) fn upcoming(
                 detected = detection.sample.as_ref().is_some_and(|sample| {
                     same_occurrence(&sample.occurrence_ids, &ids)
                         || (!incomplete
-                            && lookup
+                            && cache
                                 .detection_event_id(&detection.app_id, sample.detected_at.into())
                                 .as_deref()
                                 == Some(id))
@@ -276,74 +271,9 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
         .collect()
 }
 
-type DetectionMemo = HashMap<(String, DateTime<Utc>), Option<String>>;
-
-/// Request-scoped per-app and per-identity index over [`CalendarCache::events`]
-/// with `(app, at)` memoization, matching [`CalendarCache::detection_event_id`]
-/// identically while avoiding O(R × E) full-calendar scans on `calendar.upcoming`.
-struct CalendarLookup<'a> {
-    by_app: HashMap<&'a str, Vec<&'a CalendarEvent>>,
-    by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>>,
-    memo: RefCell<DetectionMemo>,
-}
-
-impl<'a> CalendarLookup<'a> {
-    fn new(cache: &'a CalendarCache) -> Self {
-        let mut by_app: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
-        let mut by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
-        for event in &cache.events {
-            if let Some(app) = event.app.as_deref() {
-                by_app.entry(app).or_default().push(event);
-            }
-            if let Some(key) = event.identity_key() {
-                by_identity.entry(key).or_default().push(event);
-            }
-        }
-        Self {
-            by_app,
-            by_identity,
-            memo: RefCell::new(HashMap::new()),
-        }
-    }
-
-    fn detection_event_id(&self, app: &str, at: DateTime<Utc>) -> Option<String> {
-        let key = (app.to_owned(), at);
-        if let Some(cached) = self.memo.borrow().get(&key) {
-            return cached.clone();
-        }
-        let result = (|| {
-            let candidates = self.by_app.get(app)?;
-            let mut matches = candidates
-                .iter()
-                .copied()
-                .filter(|event| event.is_detection_candidate(app, at));
-            let first = matches.next()?;
-            let id = first.recording_policy_id()?;
-            if !matches.all(|event| {
-                event.start == first.start
-                    && event.end == first.end
-                    && event.recording_policy_id().as_ref() == Some(&id)
-            }) {
-                return None;
-            }
-            if let Some(siblings) = self.by_identity.get(first.identity_key()?)
-                && siblings.iter().any(|event| {
-                    (event.app != first.app || event.start != first.start || event.end != first.end)
-                        && event.recording_policy_id().as_ref() == Some(&id)
-                })
-            {
-                return None;
-            }
-            Some(id)
-        })();
-        self.memo.borrow_mut().insert(key, result.clone());
-        result
-    }
-}
-
 fn describe_policy(
     apps: &BTreeMap<String, AppPolicy>,
-    lookup: &CalendarLookup<'_>,
+    cache: &CalendarCache,
     event: &CalendarEvent,
     ids: &[String],
     chosen: Option<EventPolicyChoice>,
@@ -358,7 +288,7 @@ fn describe_policy(
     };
     let desired = chosen.map_or_else(|| from_detection(facts.configured), |choice| choice.policy);
     let matching =
-        |at| event_id.is_some() && lookup.detection_event_id(app, at).as_deref() == event_id;
+        |at| event_id.is_some() && cache.detection_event_id(app, at).as_deref() == event_id;
     let detected = facts.detected_at.is_some_and(matching);
     if facts.silenced_at.is_some_and(matching) {
         match &facts.rearm {
@@ -557,8 +487,7 @@ pub(crate) fn set_policy(
         None
     } else {
         let apps = app_policies(detector.as_ref());
-        let lookup = CalendarLookup::new(cache);
-        describe_policy(&apps, &lookup, event, &ids, chosen).1
+        describe_policy(&apps, cache, event, &ids, chosen).1
     };
     drop(detector);
     Ok(json!({
@@ -808,9 +737,8 @@ mod prop_tests {
                 },
             );
             let event_id = event.recording_policy_id();
-            let lookup = CalendarLookup::new(&cache);
             let (policy, effective, detected) =
-                describe_policy(&apps, &lookup, &event, &Vec::from_iter(event_id), chosen);
+                describe_policy(&apps, &cache, &event, &Vec::from_iter(event_id), chosen);
 
             if !app_known {
                 prop_assert_eq!(policy, chosen.map(|c| c.policy));
@@ -996,58 +924,6 @@ mod prop_tests {
                         ev
                     );
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn calendar_lookup_matches_cache_detection_event_id_with_conflicts() {
-        use chrono::TimeZone;
-        let base = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
-        let make = |uid: &str, app: &str, start_min: i64, dur_min: i64| -> CalendarEvent {
-            serde_json::from_value(serde_json::json!({
-                "id": format!("{uid}-{app}-{start_min}"),
-                "integration": "google",
-                "title": "Synthetic",
-                "start": base + chrono::TimeDelta::minutes(start_min),
-                "end": base + chrono::TimeDelta::minutes(start_min + dur_min),
-                "app": app,
-                "ical_uid": uid,
-                "occurrence_id": (base + chrono::TimeDelta::minutes(start_min)).to_rfc3339(),
-            }))
-            .unwrap()
-        };
-        let native = |id: &str, app: &str| CalendarEvent {
-            integration: IntegrationId::SystemCalendar,
-            ical_uid: None,
-            ..make(id, app, 300, 30)
-        };
-        let cache = CalendarCache {
-            events: vec![
-                // System calendar events have no UID: one clean, one ambiguous.
-                native("n1", "meet"),
-                native("n2", "zoom"),
-                native("n3", "zoom"),
-                make("u1", "zoom", 0, 30),
-                // Ambiguous duplicate UID with another app at the same occurrence.
-                make("u2", "zoom", 60, 30),
-                make("u2", "meet", 60, 30),
-                // Two distinct overlapping zoom events at 120..150.
-                make("u3", "zoom", 120, 30),
-                make("u4", "zoom", 125, 30),
-                // Clean non-conflicting teams event.
-                make("u5", "teams", 200, 30),
-            ],
-        };
-        let lookup = CalendarLookup::new(&cache);
-        for app in ["zoom", "meet", "teams", "unknown"] {
-            for offset_min in [-5, 0, 10, 60, 120, 130, 200, 240, 300] {
-                let at = base + chrono::TimeDelta::minutes(offset_min);
-                assert_eq!(
-                    lookup.detection_event_id(app, at),
-                    cache.detection_event_id(app, at),
-                    "app={app} offset_min={offset_min}"
-                );
             }
         }
     }
