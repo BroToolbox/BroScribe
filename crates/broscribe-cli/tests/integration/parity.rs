@@ -2506,8 +2506,6 @@ fn people_company_and_role_cli_and_mcp_parity() {
     );
 }
 
-// As in make_legacy_review_index, use Python's SQLite module on Unix.
-#[cfg(unix)]
 #[test]
 fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     let f = Fixture::new_small();
@@ -2526,24 +2524,12 @@ fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     let other_id = other["person"]["id"].as_str().unwrap();
 
     let downgrade = |lib_dir: &Path| {
-        let status = std::process::Command::new("python3")
-            .arg("-c")
-            .arg(
-                r#"
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute('PRAGMA journal_mode = DELETE').fetchall()
-    db.executescript('''
-        ALTER TABLE people DROP COLUMN company;
-        ALTER TABLE people DROP COLUMN role;
-        UPDATE meta SET value = '13' WHERE key = 'schema_version';
-    ''')
-"#,
-            )
-            .arg(Index::path(lib_dir))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::mcp::downgrade_index(
+            lib_dir,
+            "ALTER TABLE people DROP COLUMN company;
+             ALTER TABLE people DROP COLUMN role;
+             UPDATE meta SET value = '13' WHERE key = 'schema_version';",
+        );
     };
 
     // Pending CRM backfill surfaces cleanly in `library check` and `library repair --dry-run`,

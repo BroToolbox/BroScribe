@@ -4456,9 +4456,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
     };
     use broscribe_pipeline::{bench, worker};
     use broscribe_platform::uninstall::FakeDesktopUninstall;
-    use broscribe_updates::{
-        CheckOutcome, FakeInstallAdmission, InstallAdmission, UpdateExpectation,
-    };
+    use broscribe_updates::{CheckOutcome, FakeInstallAdmission, UpdateExpectation};
 
     #[cfg(windows)]
     let mut windows_allowlist_cases = Vec::new();

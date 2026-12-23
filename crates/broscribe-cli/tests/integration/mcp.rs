@@ -4032,38 +4032,25 @@ fn mcp_meeting_and_transcript_search_filters_share_indexed_row_details() {
     });
 }
 
-// Build a genuine layout-9 database from the synthetic library. Python's
-// SQLite module keeps fixture creation independent of CLI crate dependencies.
-#[cfg(unix)]
-fn make_legacy_review_index(library: &Path) {
-    let output = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import sqlite3
-import sys
+/// Edits the library's search index as an older version left it.
+pub(crate) fn downgrade_index(library: &Path, sql: &str) {
+    let db = rusqlite::Connection::open(Index::path(library)).unwrap();
+    db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    db.execute_batch(sql).unwrap();
+}
 
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute('PRAGMA journal_mode = DELETE').fetchall()
-    db.executescript('''
-        DROP INDEX IF EXISTS speakers_dismissed;
-        ALTER TABLE speakers DROP COLUMN review_evidence;
-        ALTER TABLE speakers DROP COLUMN check_evidence;
-        ALTER TABLE meetings DROP COLUMN has_live_review;
-        ALTER TABLE meetings DROP COLUMN has_live_naming;
-        ALTER TABLE meetings DROP COLUMN review_audio;
-        ALTER TABLE meetings DROP COLUMN provisional_session_id;
-        UPDATE meta SET value = '9' WHERE key = 'schema_version';
-    ''')
-"#,
-        )
-        .arg(Index::path(library))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+/// Turns the synthetic library's index into a genuine layout-9 database.
+fn make_legacy_review_index(library: &Path) {
+    downgrade_index(
+        library,
+        "DROP INDEX IF EXISTS speakers_dismissed;
+         ALTER TABLE speakers DROP COLUMN review_evidence;
+         ALTER TABLE speakers DROP COLUMN check_evidence;
+         ALTER TABLE meetings DROP COLUMN has_live_review;
+         ALTER TABLE meetings DROP COLUMN has_live_naming;
+         ALTER TABLE meetings DROP COLUMN review_audio;
+         ALTER TABLE meetings DROP COLUMN provisional_session_id;
+         UPDATE meta SET value = '9' WHERE key = 'schema_version';",
     );
     assert!(Index::review_upgrade_pending(library).unwrap());
 }
@@ -4149,7 +4136,6 @@ fn read_only_layout_9_supports_cli_and_mcp_search_and_review() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn incomplete_writable_backfill_preserves_cli_and_mcp_keyword_hits() {
     with_parity_client(|client, root, id| async move {
@@ -4189,7 +4175,6 @@ fn incomplete_writable_backfill_preserves_cli_and_mcp_keyword_hits() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn mcp_speaker_and_people_review_each_backfill_writable_legacy_indexes() {
     with_parity_client(|client, root, _| async move {

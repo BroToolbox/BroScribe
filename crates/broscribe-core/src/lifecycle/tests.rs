@@ -3563,44 +3563,51 @@ fn r75_forget_person_skips_unrelated_foreign_live_sidecars() {
 
 #[test]
 fn r35_a_discard_retry_leaves_a_replacement_capture_in_place() {
-    let fx = Fx::new();
-    let journal = fx.journal(SESSION);
-    let job = fx.enqueue(
-        "record-provisional",
-        &format!("{SESSION}@1"),
-        serde_json::json!({ "session_id": SESSION, "journal_dir": journal }),
-    );
-    let running = fx.claim(&job);
-    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
-    let first = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
-    assert!(first.pending.is_some(), "{first:?}");
-    running.fail(&fx.lib, "synthetic: discarded").unwrap();
-    running.release(&fx.lib).unwrap();
-    // The journal was moved aside and another capture restored there.
-    fs::rename(&journal, fx.tmp.path().join("set-aside")).unwrap();
-    fs::create_dir_all(journal.join("mic")).unwrap();
-    fs::write(
-        journal.join(SESSION_MANIFEST),
-        serde_json::json!({
-            "version": SESSION_MANIFEST_VERSION, "session_id": SESSION, "state": "stopped", "owner_pid": 4242,
-            "started_at": "2026-11-02T10:00:00.333Z",
-            "meta": { "library_root": fx.lib.root().canonicalize().unwrap() },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(journal.join("mic").join("000000.f32"), [7u8; 16]).unwrap();
-    let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
-    assert!(retry.complete, "{retry:?}");
-    assert_eq!(
-        serde_json::to_value(&retry).unwrap()["left_in_place"],
-        serde_json::json!([{ "path": journal, "reason": "changed" }])
-    );
-    assert!(
-        journal.join("mic").join("000000.f32").is_file(),
-        "the replacement stays"
-    );
-    assert!(fx.queue().get(&job).is_err(), "the session's own job went");
+    for requested_before_the_job in [false, true] {
+        let fx = Fx::new();
+        let journal = fx.journal(SESSION);
+        if requested_before_the_job {
+            write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+        }
+        let job = fx.enqueue(
+            "record-provisional",
+            &format!("{SESSION}@1"),
+            serde_json::json!({ "session_id": SESSION, "journal_dir": journal }),
+        );
+        let running = fx.claim(&job);
+        if !requested_before_the_job {
+            write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+        }
+        let first = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+        assert!(first.pending.is_some(), "{first:?}");
+        running.fail(&fx.lib, "synthetic: discarded").unwrap();
+        running.release(&fx.lib).unwrap();
+        // The journal was moved aside and another capture restored there.
+        fs::rename(&journal, fx.tmp.path().join("set-aside")).unwrap();
+        fs::create_dir_all(journal.join("mic")).unwrap();
+        fs::write(
+            journal.join(SESSION_MANIFEST),
+            serde_json::json!({
+                "version": SESSION_MANIFEST_VERSION, "session_id": SESSION, "state": "stopped", "owner_pid": 4242,
+                "started_at": "2026-11-02T10:00:00.333Z",
+                "meta": { "library_root": fx.lib.root().canonicalize().unwrap() },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(journal.join("mic").join("000000.f32"), [7u8; 16]).unwrap();
+        let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+        assert!(retry.complete, "{retry:?}");
+        assert_eq!(
+            serde_json::to_value(&retry).unwrap()["left_in_place"],
+            serde_json::json!([{ "path": journal, "reason": "changed" }])
+        );
+        assert!(
+            journal.join("mic").join("000000.f32").is_file(),
+            "the replacement stays"
+        );
+        assert!(fx.queue().get(&job).is_err(), "the session's own job went");
+    }
 }
 
 #[test]
@@ -3855,12 +3862,11 @@ fn r35_a_record_job_without_a_meeting_id_never_blocks_deletion() {
     .unwrap();
     // The final job removed the journal on success.
     fs::remove_dir_all(&journal).unwrap();
-    for report in [
-        delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap(),
-        delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap(),
-    ] {
-        assert!(report.pending.is_none(), "{report:?}");
-    }
+    let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(plan.pending.is_none(), "{plan:?}");
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(report.pending.is_none(), "{report:?}");
+    assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
     for job in [&provisional, &late, &final_job] {
         assert!(fx.queue().get(job).is_err(), "{job} left");
     }
@@ -4311,28 +4317,6 @@ fn r43_queue_cleanup_keeps_nested_recording_references() {
 // ---- round-27 reproductions (synthetic data; written against the
 // pre-ledger engine, where each failed) ----
 
-/// Neon r27: a "Process now" job that never recorded a meeting ID does not
-/// block deleting the saved recording once its journal is gone.
-#[test]
-fn r35_probe_process_now_without_a_meeting_id() {
-    let fx = Fx::new();
-    let journal = fx.journal(SESSION);
-    let input = serde_json::json!({ "session_id": SESSION, "journal_dir": journal });
-    let provisional = fx.enqueue("record-provisional", &format!("{SESSION}@1"), input.clone());
-    let m = recording("m-000001", ProcessingStatus::Done);
-    fx.save(&m);
-    let final_job = fx.enqueue("record-final", SESSION, input);
-    fs::write(
-        fx.queue().job_dir(&final_job).join(RECORD_MEETING_ID_FILE),
-        m.id.as_str(),
-    )
-    .unwrap();
-    fs::remove_dir_all(&journal).unwrap();
-    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
-    assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
-    assert!(fx.queue().get(&provisional).is_err());
-}
-
 /// R27A-1 / R27B-1: a meeting that references another meeting's recording
 /// keeps it when that other meeting is deleted.
 #[test]
@@ -4347,40 +4331,6 @@ fn r35_probe_reference_to_another_meetings_recording() {
     fx.save(&b);
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &a.id).unwrap();
     assert!(audio.is_file(), "{report:?}");
-}
-
-/// R27A-2: an old discard request never removes a different capture
-/// restored at its journal path (started 333 ms later, other audio).
-#[test]
-fn r35_probe_discard_replacement_capture() {
-    let fx = Fx::new();
-    let journal = fx.journal(SESSION);
-    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
-    let job = fx.enqueue(
-        "record-provisional",
-        &format!("{SESSION}@1"),
-        serde_json::json!({ "session_id": SESSION, "journal_dir": journal }),
-    );
-    let running = fx.claim(&job);
-    let first = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
-    assert!(first.pending.is_some());
-    running.fail(&fx.lib, "synthetic").unwrap();
-    running.release(&fx.lib).unwrap();
-    fs::rename(&journal, fx.tmp.path().join("set-aside")).unwrap();
-    fs::create_dir_all(journal.join("mic")).unwrap();
-    fs::write(
-        journal.join(SESSION_MANIFEST),
-        serde_json::json!({
-            "version": SESSION_MANIFEST_VERSION, "session_id": SESSION, "state": "stopped", "owner_pid": 4242,
-            "started_at": "2026-11-02T10:00:00.333Z",
-            "meta": { "library_root": fx.lib.root().canonicalize().unwrap() },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(journal.join("mic").join("000000.f32"), [7u8; 16]).unwrap();
-    let _ = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE);
-    assert!(journal.join("mic").join("000000.f32").is_file());
 }
 
 #[test]

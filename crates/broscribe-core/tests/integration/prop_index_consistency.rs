@@ -23,6 +23,8 @@ use broscribe_core::{
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use proptest::prelude::*;
 
+use crate::prop_config;
+
 const TEST_MODEL: &str = "nemo-titanet-large";
 
 const TITLES: &[&str] = &[
@@ -50,23 +52,6 @@ const ALIAS_POOL: &[&str] = &["A. Ex", "B. Ex", "C. Ex", "D. Ex"];
 const WORDS: &[&str] = &[
     "aurora", "beacon", "cobalt", "delta", "ember", "fjord", "granite", "harbor",
 ];
-
-fn prop_config(long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 32 }
-        });
-    ProptestConfig {
-        cases,
-        source_file: Some(file!()),
-        ..ProptestConfig::default()
-    }
-}
 
 #[derive(Clone, Debug)]
 enum IndexAction {
@@ -784,7 +769,7 @@ fn run_index_sequence(actions: &[IndexAction]) -> std::result::Result<(), TestCa
 }
 
 proptest! {
-    #![proptest_config(prop_config(192))]
+    #![proptest_config(prop_config(32, 192))]
 
     #[test]
     fn prop_search_index_matches_fresh_rebuild(
