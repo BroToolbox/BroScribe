@@ -5,6 +5,7 @@ use std::ops::Range;
 use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
 use broscribe_core::names::fold_search_text;
+use futures::channel::oneshot;
 use gpui::assets::IconName;
 use gpui::component::input::Copy;
 use gpui::{
@@ -40,6 +41,59 @@ pub(super) struct TranscriptTextEdit {
     pub(super) _subscription: Subscription,
 }
 
+impl TranscriptTextEdit {
+    /// The typed text, unless it says what the line already says.
+    fn draft(&self, cx: &App) -> Option<LineDraft> {
+        let text = self.textarea.read(cx).value();
+        let typed = text.trim();
+        (!typed.is_empty() && typed != self.current_text.trim()).then(|| LineDraft {
+            segment_ids: self.segment_ids.clone(),
+            fingerprints: self.fingerprints.clone(),
+            start: self.line_start,
+            text: text.to_string(),
+        })
+    }
+}
+
+/// Text from a line editor that closed without Save or Cancel. In memory
+/// only, like [`NotesDraft`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct LineDraft {
+    segment_ids: Vec<u32>,
+    fingerprints: Vec<ops::SegmentFingerprint>,
+    start: f64,
+    text: String,
+}
+
+impl LineDraft {
+    /// Whether its own segments, still the same pieces of the recording,
+    /// now say this and nothing else.
+    pub(super) fn saved_in(&self, data: &MeetingData) -> bool {
+        let mut shown = Vec::new();
+        for (id, was) in self.segment_ids.iter().zip(&self.fingerprints) {
+            let Some(now) = data
+                .segment_indices
+                .get(id)
+                .and_then(|&ix| data.meeting.segments.get(ix))
+                .filter(|now| (&now.track, now.start, now.end) == (&was.track, was.start, was.end))
+            else {
+                return false;
+            };
+            // An edit can leave some of them empty, and no line shows those.
+            if !now.text.is_empty() || now.original_text.is_none() {
+                shown.push(*id);
+            }
+        }
+        data.lines.iter().any(|line| {
+            line.segment_ids == shown
+                && line
+                    .text
+                    .split_whitespace()
+                    .eq(self.text.split_whitespace())
+        })
+    }
+}
+
 pub(super) struct TranscriptSplitEdit {
     pub(super) generation: u64,
     pub(super) segment_ids: Vec<u32>,
@@ -66,6 +120,18 @@ pub(super) fn line_fingerprints_match(
                 .find(|s| s.id == *seg_id)
                 .is_some_and(|s| ops::segment_fingerprint(s) == *fp)
         })
+}
+
+/// The shown line made of exactly these segments, with the same words.
+pub(super) fn unchanged_line(
+    data: &MeetingData,
+    segment_ids: &[u32],
+    fingerprints: &[ops::SegmentFingerprint],
+) -> Option<usize> {
+    data.lines
+        .iter()
+        .position(|line| line.segment_ids == segment_ids)
+        .filter(|_| line_fingerprints_match(&data.meeting, segment_ids, fingerprints))
 }
 
 const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
@@ -283,9 +349,19 @@ impl MeetingView {
             .with_uniform_item_height((self.transcript_rem * 4.5).max(px(48.)));
     }
 
-    pub(super) fn set_stacked(&mut self, stacked: bool) {
+    pub(super) fn set_stacked(
+        &mut self,
+        stacked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if stacked == self.stacked {
             return;
+        }
+        // Menus were placed for the old layout.
+        self.close_speaker_menu(window, cx);
+        if let Some(menu) = self.transcript_menu.take() {
+            menu.restore_focus(window, cx);
         }
         let scroll = self.transcript_list.logical_scroll_top();
         if stacked {
@@ -299,6 +375,47 @@ impl MeetingView {
         // An untouched meeting starts at the top, including its header.
         if scroll.item_ix == 0 && scroll.offset_in_item == gpui::Pixels::ZERO {
             self.place_transcript().scroll_to(scroll);
+        }
+        if stacked {
+            self.keep_one_pane(window, cx);
+        }
+        self.sync_about_visibility(cx);
+    }
+
+    /// Of two panes the main one stays, unless the focus is in the rail and
+    /// no line editor is open.
+    fn keep_one_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_rail = self.rail_focus.contains_focused(window, cx);
+        let editor = if let Some(edit) = &self.transcript_text_edit {
+            let field = edit.textarea.read(cx).focus_handle(cx);
+            let focused = edit.form_focus.contains_focused(window, cx);
+            Some((edit.segment_ids[0], field, focused))
+        } else if let Some(edit) = &self.transcript_split_edit {
+            let focused = edit.form_focus.contains_focused(window, cx);
+            Some((edit.segment_ids[0], edit.form_focus.clone(), focused))
+        } else {
+            let merge = self.pending_merge.as_ref();
+            let focused = self.merge_has_focus(window, cx);
+            merge.map(|(ids, _)| (ids[0], self.merge_focus.clone(), focused))
+        };
+        if in_rail && editor.is_none() {
+            self.set_tab(MeetingTab::Speakers, cx);
+        } else if self.tab == MeetingTab::Speakers
+            && self.shown_wide
+            // A name picker opened outside the rail stays open.
+            && (editor.is_some() || self.naming.is_none())
+        {
+            self.set_tab(self.primary_tab, cx);
+        }
+        // Revealing the editor also selects its line, which must not leave a
+        // focus that is elsewhere on the page.
+        if let Some((segment, field, focused)) = editor
+            && (in_rail || focused)
+        {
+            self.reveal_transcript_segment(segment, false, window, cx);
+            if in_rail {
+                field.focus(window, cx);
+            }
         }
     }
 
@@ -578,6 +695,7 @@ impl MeetingView {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
+        self.keep_line_draft(cx);
         if let Some(prev) = self.transcript_text_edit.take() {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
@@ -590,7 +708,17 @@ impl MeetingView {
         self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
-        let initial = line.text.clone();
+        let initial = self.state.update(cx, |state, _| {
+            let kept = state
+                .line_drafts(&self.meeting_id)
+                .find(|draft| {
+                    draft.segment_ids == line.segment_ids && draft.fingerprints == fingerprints
+                })
+                .cloned()?;
+            state.retain_line_drafts(&self.meeting_id, |draft| *draft != kept);
+            Some(kept.text)
+        });
+        let initial = initial.unwrap_or_else(|| line.text.clone());
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(i18n::t(Key::MeetingLineText, cx))
@@ -633,6 +761,140 @@ impl MeetingView {
         cx.notify();
     }
 
+    /// Keeps changed text of the open line editor, before something other
+    /// than Save or Cancel closes it.
+    pub(super) fn keep_line_draft(&mut self, cx: &mut App) {
+        if let Some(draft) = self
+            .transcript_text_edit
+            .as_ref()
+            .and_then(|edit| edit.draft(cx))
+        {
+            let id = self.meeting_id.clone();
+            self.state
+                .update(cx, |state, _| state.keep_line_draft(id, draft));
+        }
+    }
+
+    /// Whether a line editor, open or closed, holds unsaved text.
+    pub(super) fn line_text_unsaved(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.line_drafts(&self.meeting_id).next().is_some()
+            || self
+                .transcript_text_edit
+                .as_ref()
+                .is_some_and(|edit| edit.draft(cx).is_some())
+    }
+
+    /// Kept line text, with a way back to its line while that is unchanged.
+    pub(super) fn line_draft_rows(&self, cx: &Context<Self>) -> Option<kit::ScrollArea> {
+        let data = self.data.as_ref();
+        let can_edit = !self.translation.active()
+            && data.is_some_and(|data| data.meeting.processing.status == ProcessingStatus::Done);
+        let state = self.state.read(cx);
+        let rows = state
+            .line_drafts(&self.meeting_id)
+            .enumerate()
+            .map(|(n, draft)| {
+                let line = data
+                    .and_then(|data| unchanged_line(data, &draft.segment_ids, &draft.fingerprints));
+                let message = if line.is_some() || data.is_none() {
+                    Key::MeetingLineUnsaved
+                } else {
+                    Key::MeetingLineUnsavedChanged
+                };
+                let time = format_clock(draft.start);
+                let message = i18n::fmt(message, &[("time", &time)], cx);
+                let copied = draft.text.clone();
+                let edited = draft.clone();
+                let discarded = draft.clone();
+                div()
+                    .id(("line-draft-row", n))
+                    .role(Role::Group)
+                    .aria_label(message.clone())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .px(kit::SPACE_3)
+                    .py(kit::SPACE_1)
+                    .child(kit::status_line(
+                        ("line-draft", n),
+                        StatusKind::Attention,
+                        message,
+                        cx,
+                    ))
+                    .when(line.is_some(), |row| {
+                        row.child(
+                            button(
+                                ("line-draft-edit", n),
+                                i18n::fmt(Key::MeetingLineEditAt, &[("time", &time)], cx),
+                                can_edit,
+                                cx,
+                                move |this, window, cx| {
+                                    let Some(ix) = this.data.as_ref().and_then(|data| {
+                                        unchanged_line(
+                                            data,
+                                            &edited.segment_ids,
+                                            &edited.fingerprints,
+                                        )
+                                    }) else {
+                                        return;
+                                    };
+                                    let segment = edited.segment_ids[0];
+                                    this.reveal_transcript_segment(segment, false, window, cx);
+                                    this.open_transcript_text_edit(ix, window, cx);
+                                },
+                            )
+                            .ghost()
+                            .small(),
+                        )
+                    })
+                    .child(
+                        button(
+                            ("line-draft-copy", n),
+                            i18n::t(Key::MenuEditCopy, cx),
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                this.transcript_copy_status = Some(CopyStatus::Line);
+                                cx.notify();
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("line-draft-discard", n),
+                            i18n::t(Key::MeetingNotesDiscard, cx),
+                            true,
+                            cx,
+                            move |this, window, cx| {
+                                this.state.update(cx, |state, _| {
+                                    state.retain_line_drafts(&this.meeting_id, |draft| {
+                                        *draft != discarded
+                                    })
+                                });
+                                this.detail_focus().clone().focus(window, cx);
+                                cx.notify();
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+            })
+            .collect::<Vec<_>>();
+        // Many kept lines must leave the transcript its room.
+        (!rows.is_empty()).then(|| {
+            kit::scroll_y("line-drafts")
+                .max_h(rems(6.))
+                .flex()
+                .flex_col()
+                .children(rows)
+        })
+    }
+
     pub(super) fn cancel_transcript_text_edit(
         &mut self,
         window: &mut Window,
@@ -641,7 +903,7 @@ impl MeetingView {
         self.finish_transcript_text_edit(true, window, cx);
     }
 
-    fn finish_transcript_text_edit(
+    pub(super) fn finish_transcript_text_edit(
         &mut self,
         restore_focus: bool,
         window: &mut Window,
@@ -667,10 +929,10 @@ impl MeetingView {
         let Some(edit) = &self.transcript_text_edit else {
             return;
         };
-        let draft = edit.textarea.read(cx).value().trim().to_owned();
-        if draft.is_empty() || draft == edit.current_text.trim() {
+        let Some(saving) = edit.draft(cx) else {
             return;
-        }
+        };
+        let draft = saving.text.trim().to_owned();
         let edit_generation = edit.generation;
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
@@ -679,6 +941,19 @@ impl MeetingView {
         let model = self.model_and_thresholds(cx).0;
         let target = EditTarget::Line(segment_ids.clone());
         let history_target = target.clone();
+        // The editor, or the whole view, may close before the write ends.
+        let (written, saved) = oneshot::channel();
+        let state = self.state.downgrade();
+        let meeting = self.meeting_id.clone();
+        cx.spawn(async move |_, cx| {
+            if saved.await.is_ok() {
+                let _ = state.update(cx, |state, cx| {
+                    state.retain_line_drafts(&meeting, |draft| *draft != saving);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         self.run_write_then(
             target,
             Key::MeetingLineWaitEdit,
@@ -719,15 +994,19 @@ impl MeetingView {
                     };
                     Ok((outcome, edit_receipt, vector_err))
                 })
+                .inspect(|_| {
+                    let _ = written.send(());
+                })
             },
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
-                    if view
+                    if let Some(edit) = view
                         .transcript_text_edit
                         .as_ref()
-                        .is_some_and(|e| e.generation == edit_generation)
+                        .filter(|e| e.generation == edit_generation)
                     {
-                        view.finish_transcript_text_edit(true, window, cx);
+                        let had_focus = edit.form_focus.contains_focused(window, cx);
+                        view.finish_transcript_text_edit(had_focus, window, cx);
                     }
                     view.remember_identity(
                         history_target,
@@ -832,12 +1111,13 @@ impl MeetingView {
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
                     if let Some(gen_id) = closing_generation
-                        && view
+                        && let Some(edit) = view
                             .transcript_text_edit
                             .as_ref()
-                            .is_some_and(|e| e.generation == gen_id)
+                            .filter(|e| e.generation == gen_id)
                     {
-                        view.finish_transcript_text_edit(true, window, cx);
+                        let had_focus = edit.form_focus.contains_focused(window, cx);
+                        view.finish_transcript_text_edit(had_focus, window, cx);
                     }
                     view.remember_identity(
                         history_target,
@@ -1105,6 +1385,7 @@ impl MeetingView {
         let fence = SpeakerFence::of(&data.meeting);
         self.dismiss_line_naming(window, cx);
         self.transcript_menu = None;
+        self.keep_line_draft(cx);
         if let Some(prev) = self.transcript_text_edit.take() {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
@@ -1339,7 +1620,7 @@ impl MeetingView {
                     }
                     let should_focus = had_focus
                         && !view.find_open
-                        && view.tab == MeetingTab::Transcript
+                        && view.transcript_visible()
                         && view.naming.is_none()
                         && view.rename.is_none();
                     if closed_same
@@ -1930,6 +2211,7 @@ impl MeetingView {
         if self.transcript_speaker == key {
             return;
         }
+        self.keep_line_draft(cx);
         self.finish_transcript_text_edit(false, window, cx);
         self.finish_transcript_split_edit(false, window, cx);
         self.close_merge(cx);
@@ -2590,7 +2872,7 @@ impl MeetingView {
                 let fence = fence.clone();
                 kit::MenuItem::new(label).on_click(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.tab == MeetingTab::Transcript
+                        if this.transcript_visible()
                             && !this.translation.active()
                             && (!this.embedded || this.on_current_meeting(cx))
                             && this.shown_fence().as_ref() == Some(&fence)
@@ -2736,7 +3018,7 @@ impl MeetingView {
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
                     let view = view.read(cx);
-                    if view.tab == MeetingTab::Transcript
+                    if view.transcript_visible()
                         && view.naming_generation == generation
                         && view.active_transcript_row() == Some(ix)
                         && view.state.read(cx).route().selected_meeting() == Some(&view.meeting_id)
