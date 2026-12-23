@@ -630,10 +630,15 @@ struct MeetingDetails {
     provisional_session_id: Option<String>,
 }
 
-/// SQL for the people meeting `?1` links: participants, named speakers and
-/// people a line is attributed to. `relations`: [`Index::relations_ready`].
-pub(super) fn meeting_people_sql(relations: bool) -> &'static str {
-    if relations {
+/// The people part of a meeting's `meetings_fts` row, in its order: each
+/// participant as listed, then the linked people by name. Yields the name to
+/// show and the indexed text. `relations`: [`Index::relations_ready`].
+pub(super) fn people_texts(
+    conn: &Connection,
+    meeting: &str,
+    relations: bool,
+) -> Result<Vec<(String, String)>> {
+    let linked = if relations {
         "SELECT person_id FROM person_meetings
          WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')"
     } else {
@@ -641,51 +646,56 @@ pub(super) fn meeting_people_sql(relations: bool) -> &'static str {
          UNION SELECT person_id FROM speakers
          WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
          UNION SELECT person_id FROM utterances WHERE meeting_id = ?1"
-    }
-}
-
-fn matched_person(
-    conn: &Connection,
-    meeting: &str,
-    people: &str,
-    relations: bool,
-) -> Result<Option<String>> {
-    use crate::names::folded_name;
-    let matches: Vec<_> = people
-        .split('\u{1f}')
-        .skip(1)
-        .step_by(2)
-        .map(folded_name)
-        .filter(|term| !term.is_empty())
-        .collect();
-    let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
+    };
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
                 coalesce(t.name, '') || ' ' || coalesce(t.email, '')
          FROM participants t LEFT JOIN people p ON p.id = t.person_id
-         WHERE t.meeting_id = ?1
-         UNION ALL
-         SELECT p.name, p.name FROM people p WHERE p.id IN ({})",
-            meeting_people_sql(relations)
-        ))
-        .map_err(db)?;
-    let mut candidates = statement.query([meeting]).map_err(db)?;
+         WHERE t.meeting_id = ?1 ORDER BY t.rowid",
+        &format!("SELECT name, name FROM people WHERE id IN ({linked}) ORDER BY name_fold, id"),
+    ] {
+        let mut statement = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = statement.query([meeting]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            out.push((row.get(0).map_err(db)?, row.get(1).map_err(db)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The person whose indexed text holds most of the matches marked in
+/// `people` ([`MATCHED_PEOPLE`]); `None` when the texts are not the indexed
+/// ones or every match spans two people.
+fn matched_person(people: &str, texts: Vec<(String, String)>) -> Option<String> {
+    let mut plain = String::with_capacity(people.len());
+    let mut matches = Vec::new();
+    for (i, part) in people.split('\u{1f}').enumerate() {
+        let start = plain.len();
+        plain.push_str(part);
+        if i % 2 == 1 {
+            matches.push((start, plain.len()));
+        }
+    }
     let mut best = None;
     let mut best_score = 0;
-    while let Some(row) = candidates.next().map_err(db)? {
-        let name: String = row.get(0).map_err(db)?;
-        let key: String = row.get(1).map_err(db)?;
-        let key = folded_name(&format!("{name} {key}"));
+    let mut start = 0;
+    for (name, text) in texts {
+        let end = start + text.len();
+        if plain.get(start..end) != Some(text.as_str()) {
+            return None;
+        }
         let score = matches
             .iter()
-            .filter(|term| key.contains(term.as_str()))
+            .filter(|(from, to)| start <= *from && *to <= end)
             .count();
         if score > best_score && !name.is_empty() {
             best_score = score;
             best = Some(name);
         }
+        start = end + 1;
     }
-    Ok(best)
+    best
 }
 
 /// Query text under construction with its positional parameters.
@@ -2910,7 +2920,10 @@ impl Index {
                 metadata_match: metadata_match.map(parse_enum).transpose()?,
                 matched_person: people
                     .and_then(|people| people.contains('\u{1f}').then_some(people))
-                    .map(|people| matched_person(&self.conn, &id, &people, relations))
+                    .map(|people| {
+                        let texts = people_texts(&self.conn, &id, relations)?;
+                        Ok::<_, Error>(matched_person(&people, texts))
+                    })
                     .transpose()?
                     .flatten(),
             });

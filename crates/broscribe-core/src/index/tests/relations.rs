@@ -221,3 +221,48 @@ fn person_queries_answer_alike_from_relations_and_source_rows() {
     check();
     rename("Related");
 }
+
+/// A people match names the person whose text matched, never someone whose
+/// name only contains the words.
+#[test]
+fn a_people_match_names_the_person_it_highlights() {
+    let (_tmp, lib) = setup();
+    let mut idx = index_incrementally(&lib);
+    let guest = |name: &str, email: Option<&str>| Participant {
+        name: Some(name.into()),
+        email: email.map(Into::into),
+        ..Default::default()
+    };
+    let mut m = meetings().remove(0);
+    m.participants = vec![
+        guest("Joanne Red", None),
+        guest("Ann Green", Some("green@example.net")),
+        guest("Zélia Blue", None),
+        Participant {
+            email: Some("ana@example.com".into()),
+            person_id: Some(pid(ANA)),
+            ..Default::default()
+        },
+    ];
+    for _ in 0..2 {
+        lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
+        for (words, expected) in [
+            ("ann", Some("Ann Green")),
+            ("joanne", Some("Joanne Red")),
+            ("ann green", Some("Ann Green")),
+            ("green@example.net", Some("Ann Green")),
+            ("zelia", Some("Zélia Blue")),
+            ("ana@example.com", Some("Ana Example")),
+            // Named as a speaker only.
+            ("bruno", Some("Bruno Sample")),
+            // One match across two people is neither's.
+            ("red-ann", None),
+            ("example-bruno", None),
+        ] {
+            let hits = idx.search_meetings(&text(words)).unwrap();
+            let named = hits.first().and_then(|h| h.matched_person.as_deref());
+            assert_eq!(named, expected, "{words}");
+        }
+        m.participants.reverse();
+    }
+}

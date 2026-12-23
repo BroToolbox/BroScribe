@@ -3073,20 +3073,10 @@ fn refresh_meeting_fts(
     )?;
     // Fixed order (participants as listed, then people by name), so the
     // text is the same however the rows were written.
-    let mut participants = collect_strings(
-        conn,
-        "SELECT coalesce(name, '') || ' ' || coalesce(email, '') FROM participants
-         WHERE meeting_id = ?1 ORDER BY rowid",
-        id,
-    )?;
-    participants.extend(collect_strings(
-        conn,
-        &format!(
-            "SELECT name FROM people WHERE id IN ({}) ORDER BY name_fold, id",
-            search::meeting_people_sql(relations)
-        ),
-        id,
-    )?);
+    let participants: Vec<String> = search::people_texts(conn, id, relations)?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
     conn.prepare_cached(
         "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
          VALUES (?1, ?2, ?3, ?4)",
