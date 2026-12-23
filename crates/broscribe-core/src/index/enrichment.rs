@@ -863,6 +863,11 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
             let n = sql.bind(owner.as_str().to_owned());
             sql.push(&format!(" AND x.owner_person_id = ?{n}"));
         }
+        if let Some(meeting) = &q.meeting {
+            // Uses the index; the filter on `m.id` below still decides.
+            let n = sql.bind(meeting.as_str().to_owned());
+            sql.push(&format!(" AND x.meeting_id = ?{n}"));
+        }
         if let Some(text) = &q.text {
             let Some(words) = fts_query(text) else {
                 return Ok(None);

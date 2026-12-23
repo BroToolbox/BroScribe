@@ -266,3 +266,32 @@ fn a_people_match_names_the_person_it_highlights() {
         m.participants.reverse();
     }
 }
+
+/// One meeting's actions leave out a manual one without a meeting and one
+/// whose meeting is not indexed.
+#[test]
+fn one_meetings_actions_are_only_its_own() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    for (id, meeting) in [("a1", Some(M1)), ("a2", None), ("a3", Some("m-00dead"))] {
+        conn.execute(
+            "INSERT INTO manual_actions(action_id, text, meeting_id, status, created_at,
+                                        created_key, revision)
+             VALUES (?1, 'Send notes', ?2, 'open', '2026-11-10T10:00:00Z', '', 'r')",
+            params![id, meeting],
+        )
+        .unwrap();
+    }
+    let ids = |meeting: Option<&str>| -> Vec<String> {
+        let q = ActionQuery {
+            meeting: meeting.map(mid),
+            ..Default::default()
+        };
+        let items = reader(&lib).list_actions(&q).unwrap();
+        items.into_iter().map(|a| a.action_id).collect()
+    };
+    assert_eq!(ids(None).len(), 3);
+    assert_eq!(ids(Some(M1)), ["a1"]);
+    assert!(ids(Some("m-00dead")).is_empty());
+}
