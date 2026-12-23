@@ -48,7 +48,6 @@ use broscribe_models::llm::{
 };
 use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope};
 use broscribe_platform::SecretStore;
-use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -458,7 +457,7 @@ fn template_published(
         language: language.as_deref(),
         speakers: &speakers.iter().map(ToString::to_string).collect::<Vec<_>>(),
         labels: &labels,
-        start: meeting.known_start(),
+        day: &date_line(&meeting, &chrono::Local, false),
     };
     let schema = template_schema();
     let check = |v: &Value| check_template(v, &ctx);
@@ -588,7 +587,7 @@ struct Frame<'a> {
     language: Option<&'a str>,
     speakers: &'a [String],
     labels: &'a [String],
-    start: Option<DateTime<FixedOffset>>,
+    day: &'a str,
 }
 
 const RULES: &str = "\
@@ -635,7 +634,7 @@ impl Frame<'_> {
                 self.labels.join(", ")
             ));
         }
-        p.push_str(&date_line(self.start));
+        p.push_str(self.day);
     }
 
     /// The prompt for the whole transcript, or (map) for one part of it.

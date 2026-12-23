@@ -173,6 +173,10 @@ fn a_template_runs_without_an_enrichment_and_is_stored_and_rendered() {
     let prompt = &llm.prompts()[0];
     assert!(prompt.contains("<instructions>\nWrite clear notes of this meeting"));
     assert!(prompt.contains("Speakers: S1, S2."));
+    // An import without a date: stated deadlines stay, and the Markdown
+    // reply has no `due` to speak of.
+    assert!(prompt.contains("is not known. Keep dates and deadlines as they were said"));
+    assert!(!prompt.contains("due"));
     assert!(prompt.contains("[00:00:30] S2: I will write the release notes."));
     // The rules name the tags once; the data block closes once.
     assert_eq!(prompt.matches("\n</transcript>\n").count(), 1);
@@ -839,14 +843,13 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
 #[test]
 fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
     let speakers = vec!["S1".to_owned(), "S2".to_owned()];
-    let start = schema::now();
-    let day = date_line(Some(start));
+    let day = "\nThe day.\n";
     let frame = Frame {
         instructions: "Write structured notes covering goals and risks.",
         language: Some("en"),
         speakers: &speakers,
         labels: &[],
-        start: Some(start),
+        day,
     };
     let no_notes = frame.document_prompt("[00:00:00] S1: Hello.", "", None);
     assert!(!no_notes.contains("The ## Notes block contains"));
@@ -898,7 +901,7 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
         Reduce::Final,
     );
     for prompt in [&no_notes, &p1, &p2, &reduced] {
-        assert!(prompt.find("</instructions>").unwrap() < prompt.find(&day).unwrap());
+        assert!(prompt.find("</instructions>").unwrap() < prompt.find(day).unwrap());
     }
     assert!(!reduced.contains("The ## Notes block contains"));
 }

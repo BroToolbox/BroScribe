@@ -81,7 +81,7 @@ use broscribe_models::outbound::{
 };
 pub use broscribe_models::outbound::{llm_confirmation, llm_provider_ids};
 use broscribe_platform::SecretStore;
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -991,6 +991,7 @@ fn enrich_published(
     // Issues of kept but flawed map replies count as much as the reduce's.
     let mut issues = Vec::new();
     let with_labels = !labels.is_empty();
+    let day = date_line(&meeting, &chrono::Local, true);
     let out = if chunks.len() == 1 {
         let prompt = transcript_prompt(
             &chunks[0].text,
@@ -1000,7 +1001,7 @@ fn enrich_published(
             with_labels,
             instructions,
             template_body,
-            meeting.known_start(),
+            &day,
         );
         go_on()?;
         complete(&prompt)?
@@ -1021,7 +1022,7 @@ fn enrich_published(
                 with_labels,
                 instructions,
                 template_body,
-                meeting.known_start(),
+                &day,
             );
             go_on()?;
             let out = complete(&prompt)?;
@@ -1216,9 +1217,9 @@ pub fn restore_previous(
 
 /// Whether the meeting changed in a way the prompt built from `snapshot`
 /// no longer reflects: transcript windows, line attribution, notes,
-/// bookmarks or speaker grouping (the prompt labelled grouped speakers as
-/// their group). Generated content committed after such a change is stored
-/// stale.
+/// bookmarks, the known start or speaker grouping (the prompt labelled
+/// grouped speakers as their group). Generated content committed after such
+/// a change is stored stale.
 pub(crate) fn changed_since(snapshot: &Meeting, current: &Meeting) -> bool {
     transcript_changed(snapshot, current)
 }
@@ -1655,19 +1656,51 @@ pub(crate) fn language_line(language: Option<&str>) -> String {
     }
 }
 
-/// The local day the meeting took place, which relative dates count from.
-/// It differs per meeting, so it goes after the part of the prompt that
-/// providers can cache.
-pub(crate) fn date_line(start: Option<DateTime<FixedOffset>>) -> String {
-    match start {
-        Some(at) => format!(
-            "\nThe meeting took place on {}. Work out relative dates (\"tomorrow\", \"by \
-             Friday\") from that day.\n",
-            at.with_timezone(&chrono::Local).format("%A %Y-%m-%d")
-        ),
-        None => "\nThe date of the meeting is not known. Give no due dates (null in a `due` \
-                 field) and keep relative dates (\"tomorrow\", \"by Friday\") as they were said.\n"
-            .to_owned(),
+/// What a prompt says about the day of the meeting, which relative dates
+/// count from. It differs per meeting, so it goes after the part of the
+/// prompt that providers can cache. `has_due`: the reply has a `due` field.
+pub(crate) fn date_line<Tz: TimeZone>(meeting: &Meeting, tz: &Tz, has_due: bool) -> String {
+    let Some(start) = meeting.known_start() else {
+        return if has_due {
+            "\nThe date of the meeting is not known. Set every `due` to null. When a deadline was \
+             said, keep it in the action's text in the words that were used, full dates included. \
+             Never work out a calendar date from words like \"tomorrow\" or \"Friday\".\n"
+        } else {
+            "\nThe date of the meeting is not known. Keep dates and deadlines as they were said, \
+             full dates included. Never work out a calendar date from words like \"tomorrow\" or \
+             \"Friday\".\n"
+        }
+        .to_owned();
+    };
+    // Recordings are stored in UTC. Any other offset came with the date
+    // someone gave, whose day must not move with this computer's zone.
+    // shortcut: a date given at UTC+0 counts as UTC, store its zone if that matters.
+    let day_of = |at: DateTime<FixedOffset>| match at.offset().local_minus_utc() {
+        0 => at.with_timezone(tz).date_naive(),
+        _ => at.date_naive(),
+    };
+    let day = day_of(start);
+    let ran_past_midnight =
+        TimeDelta::try_milliseconds((meeting_duration(meeting) * 1000.0) as i64)
+            .and_then(|length| start.checked_add_signed(length))
+            .is_some_and(|end| day_of(end) > day);
+    let named = day.format("%A %Y-%m-%d");
+    if ran_past_midnight {
+        let keep = if has_due {
+            "Keep them in the action's text as they were said, and set `due` only for dates that \
+             were stated in full."
+        } else {
+            "Keep them as they were said."
+        };
+        format!(
+            "\nThe meeting started on {named} and ran past midnight, so the day that relative \
+             dates (\"tomorrow\", \"by Friday\") count from is uncertain. {keep}\n"
+        )
+    } else {
+        format!(
+            "\nThe meeting took place on {named}. Work out relative dates (\"tomorrow\", \"by \
+             Friday\") from that day.\n"
+        )
     }
 }
 
@@ -1702,7 +1735,7 @@ fn transcript_prompt(
     line_labels: bool,
     instructions: Option<&str>,
     template: Option<&str>,
-    start: Option<DateTime<FixedOffset>>,
+    day: &str,
 ) -> String {
     let mut p = String::with_capacity(transcript.len() + notes.len() + 3_000);
     p.push_str(
@@ -1736,7 +1769,7 @@ fn transcript_prompt(
     if let Some(t) = template {
         p.push_str(&template_block(t));
     }
-    p.push_str(&date_line(start));
+    p.push_str(day);
     if !notes.is_empty() {
         p.push('\n');
         p.push_str(NOTES_RULE);
@@ -2780,6 +2813,42 @@ mod tests {
         assert!(e.actions[0].stale && e.actions[0].status == ActionStatus::Done);
     }
 
+    fn at(date: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(date).unwrap()
+    }
+
+    #[test]
+    fn the_meeting_day_follows_the_zone_only_for_utc_starts() {
+        let line = |start: &str, zone_h: i32, length_s: f64, has_due| {
+            let mut m = Meeting::new(MeetingId::random(), Source::Recording, at(start));
+            m.duration_s = length_s;
+            date_line(&m, &FixedOffset::east_opt(zone_h * 3600).unwrap(), has_due)
+        };
+        for (start, zone_h, day) in [
+            // Stored in UTC: the local day, on both sides of UTC.
+            ("2026-11-25T02:30:00Z", -3, "Tuesday 2026-11-24"),
+            ("2026-11-24T22:30:00Z", 2, "Wednesday 2026-11-25"),
+            // Given with its own offset: the day as written.
+            ("2026-11-24T00:00:00+01:00", -5, "Tuesday 2026-11-24"),
+            ("2026-11-24T22:30:00-05:00", 1, "Tuesday 2026-11-24"),
+        ] {
+            let line = line(start, zone_h, 60.0, true);
+            assert!(
+                line.contains(&format!("took place on {day}. Work out")),
+                "{line}"
+            );
+        }
+        // 23:55 local for ten minutes: "tomorrow" may count from either day.
+        for start in ["2026-11-25T02:55:00Z", "2026-11-24T23:55:00-03:00"] {
+            let summary = line(start, -3, 600.0, true);
+            assert!(summary.contains("started on Tuesday 2026-11-24 and ran past midnight"));
+            assert!(summary.contains("Keep them in the action's text as they were said"));
+            assert!(summary.contains("set `due` only for dates that were stated in full"));
+            assert!(!summary.contains("Work out") && !summary.contains("23:55"));
+            assert!(!line(start, -3, 600.0, false).contains("due"));
+        }
+    }
+
     #[test]
     fn due_dates_need_a_known_meeting_day() {
         let fx = Fixture::new();
@@ -2795,15 +2864,10 @@ mod tests {
         };
         // A file's own time: the provider's guess is not stored.
         assert_eq!(run(), None);
-        // Late evening, stored in UTC as recordings are: the local day counts.
-        let local = chrono::NaiveDate::from_ymd_opt(2026, 11, 24)
-            .and_then(|d| d.and_hms_opt(23, 30, 0))
-            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
-            .unwrap();
         fx.lib
             .write(|tx| {
                 tx.update_meeting(&id, |m| {
-                    m.started_at = local.to_utc().fixed_offset();
+                    m.started_at = at("2026-11-24T10:00:00-03:00");
                     m.started_at_known = true;
                     Ok(())
                 })
@@ -2812,6 +2876,8 @@ mod tests {
         assert_eq!(run().as_deref(), Some("2026-11-27"));
 
         let prompts = llm.prompts();
+        // The deadline itself is not lost: the action's text keeps it.
+        assert!(prompts[0].contains("Set every `due` to null. When a deadline was said, keep it"));
         let unknown = prompts[0].find("The date of the meeting is not known.");
         let known = prompts[1].find("The meeting took place on Tuesday 2026-11-24.");
         assert_eq!(known, unknown);
@@ -3180,16 +3246,8 @@ mod tests {
             assert!(!p.contains("<preferences>"));
         }
         // Standard summary asks for plain prose rather than headings.
-        let standard = transcript_prompt(
-            "[00:00:00] S1: Hi.",
-            "",
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-        );
+        let standard =
+            transcript_prompt("[00:00:00] S1: Hi.", "", None, None, false, None, None, "");
         assert!(standard.contains("in plain prose"));
         assert!(!standard.contains("Markdown # headings"));
         let e = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
@@ -4031,7 +4089,7 @@ endpoint = "chat/completions"
             false,
             None,
             Some(body),
-            None,
+            "",
         );
         assert_eq!(map_p.matches("\n</template>\n").count(), 1, "{map_p}");
         assert!(!map_p.contains("<</template>>") && map_p.matches("</template>").count() == 1);
@@ -5631,8 +5689,7 @@ endpoint = "chat/completions"
 
     #[test]
     fn prompt_omits_notes_rule_when_empty_and_keeps_map_prefix_cacheable() {
-        let start = schema::now();
-        let day = date_line(Some(start));
+        let day = "\nThe day.\n";
         let without_notes = transcript_prompt(
             "[00:00:00] S1: Hello.",
             "",
@@ -5641,7 +5698,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
-            Some(start),
+            day,
         );
         assert!(!without_notes.contains("The ## Notes block contains"));
         assert!(!without_notes.contains("## Notes\n<notes>"));
@@ -5654,7 +5711,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
-            Some(start),
+            day,
         );
         assert!(with_notes.contains("The ## Notes block contains"));
         assert!(with_notes.contains("## Notes\n<notes>"));
@@ -5672,7 +5729,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
-            Some(start),
+            day,
         );
         let p2 = transcript_prompt(
             "[00:10:00] S1: Chunk two.",
@@ -5687,10 +5744,10 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
-            Some(start),
+            day,
         );
         for part in [&p1, &p2] {
-            assert!(part.find(&day).unwrap() < part.find("This is part").unwrap());
+            assert!(part.find(day).unwrap() < part.find("This is part").unwrap());
         }
         let prefs_end1 = p1.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
         let prefs_end2 = p2.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
