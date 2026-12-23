@@ -574,9 +574,7 @@ impl StatusItem for WinStatusItem {
     }
     /// The waveform glyph for `icon`; the tooltip says the state in words.
     fn set_icon(&mut self, icon: StatusIcon) -> Result<()> {
-        if self.tray.icon.replace(icon) == icon {
-            return Ok(());
-        }
+        self.tray.icon.set(icon);
         notify(self.hwnd, &self.tray, NIM_MODIFY)
     }
     fn set_menu(&mut self, items: Vec<MenuItemSpec>) -> Result<()> {
