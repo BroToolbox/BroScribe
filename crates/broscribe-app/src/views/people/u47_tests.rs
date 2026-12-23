@@ -827,6 +827,55 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_contact_undo_stays_until_it_worked_or_never_can(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let a = Person::new(PersonId::random(), "Amira Fiction");
+    save_people(&lib, &[&a]);
+    let answers = Arc::new(std::sync::Mutex::new(vec![
+        Err("undo_unavailable"),
+        Ok(()),
+        Err("busy"),
+    ]));
+    let next = answers.clone();
+    let state = state_with_fake_cli(
+        dir.path(),
+        lib,
+        move |req, _| {
+            if req.joined().contains("people undo-edit")
+                && let Err(code) = next.lock().unwrap().pop().unwrap()
+            {
+                return Err(CliError::new(code, "synthetic"));
+            }
+            Ok(serde_json::json!({}))
+        },
+        cx,
+    );
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1040.)));
+    select(&people, &a, &mut visual);
+    let offer = |visual: &mut VisualTestContext| {
+        people.update(visual, |view, cx| {
+            view.undo = Some(PeopleView::offer_undo(a.id.clone(), "pu-u47".into(), cx));
+            view.message = Some(PeopleMessage::Saved(PersonLabel::Name(a.name.clone())));
+            cx.notify();
+        })
+    };
+    let offered =
+        |visual: &VisualTestContext| people.read_with(visual, |view, _| view.undo.is_some());
+    offer(&mut visual);
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(offered(&visual), "busy");
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(!offered(&visual), "done");
+    offer(&mut visual);
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(!offered(&visual), "refused for good");
+    assert!(answers.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
 fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
@@ -1910,14 +1959,20 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
     visual.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(860.)));
     select(&people, &me, &mut visual);
     people.update(&mut visual, |view, cx| {
-        view.own_voice_undo = Some(own_voice::VoiceUndo::Ready(Box::new(edit.unwrap())));
+        view.identity_undo = Some(IdentityUndo::Ready {
+            person: me.id.clone(),
+            label: Key::PeopleListUndoVoice,
+            undone_message: Key::PeopleSectionUndone,
+            fail_prefix: Key::PeopleSectionUndoFailed,
+            edit: Box::new(edit.unwrap()),
+        });
         view.message = Some(PeopleMessage::Identified(id, meeting.title.clone()));
         view.message_kind = StatusKind::Done;
         cx.notify();
     });
 
     let lock = LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
-    click(&mut visual, "person-undo-own-voice", Role::Button);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
     assert_eq!(named(), Some(me.id.clone()));
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
@@ -1926,7 +1981,7 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
                 .1
                 .contains("still working")
         );
-        tree.find("person-undo-own-voice");
+        tree.find("person-undo-identity-action");
     });
     drop(lock);
 
@@ -1938,7 +1993,7 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
         .unwrap()
         .join(broscribe_core::paths::MEETING_TEMPLATES_DIR);
     std::fs::write(&obstruction, b"synthetic").unwrap();
-    click(&mut visual, "person-undo-own-voice", Role::Button);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
     assert_eq!(named(), Some(me.id.clone()));
     assert!(retention_args(dir.path()).is_empty());
     assert!(audio.iter().all(|path| path.is_file()));
@@ -1949,11 +2004,14 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
                 .1
                 .starts_with("Couldn't undo")
         );
-        tree.find("person-undo-own-voice");
+        tree.find("person-undo-identity-action");
     });
     std::fs::remove_file(obstruction).unwrap();
 
-    click(&mut visual, "person-undo-own-voice", Role::Button);
+    visual.update(|window, cx| people.read(cx).detail_focus.clone().focus(window, cx));
+    draw(&mut visual);
+    visual.simulate_keystrokes("secondary-z");
+    visual.run_until_parked();
     assert_eq!(named(), None);
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
@@ -1961,7 +2019,7 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
             tree.read(tree.find("people-message")).1,
             "Voice identification undone."
         );
-        assert!(tree.all("person-undo-own-voice").is_empty());
+        assert!(tree.all("person-undo-identity-action").is_empty());
     });
 }
 

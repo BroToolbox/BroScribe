@@ -740,7 +740,10 @@ pub fn merge_people(
         keep.company = keep.company.or(source.company);
         keep.role = keep.role.or(source.role);
         keep.needs_review &= source.needs_review;
-        let notes = if source_notes.trim().is_empty() || keep_notes.ends_with(&source_notes) {
+        // The same note, or the one an interrupted merge already added below.
+        let added = |rest: &str| rest.is_empty() || rest.ends_with("\n\n");
+        let has_source = keep_notes.trim_end().strip_suffix(source_notes.trim_end());
+        let notes = if source_notes.trim().is_empty() || has_source.is_some_and(added) {
             keep_notes
         } else if keep_notes.trim().is_empty() {
             source_notes

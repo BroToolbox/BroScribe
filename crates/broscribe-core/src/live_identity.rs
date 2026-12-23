@@ -406,6 +406,14 @@ pub fn forget_fence(lib: &Library, person_id: &str) -> Result<String> {
 /// [`NEVER_FORGOTTEN`]).
 pub fn forget_fences(lib: &Library) -> Result<std::collections::BTreeMap<PersonId, String>> {
     let mut out = std::collections::BTreeMap::new();
+    // Nobody was ever forgotten: no profile to read.
+    let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
+    match fs::read_dir(&dir).map(|mut entries| entries.next().is_none()) {
+        Ok(false) => {}
+        Ok(true) => return Ok(out),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(Error::io_at(&dir, e)),
+    }
     for person in lib.list_people()? {
         let fence = forget_fence(lib, person.id.as_str())?;
         if fence != NEVER_FORGOTTEN {
@@ -745,25 +753,75 @@ pub fn refresh_review_notes(
         .iter()
         .filter(|r| r.needs_review())
         .map(|r| {
-            let who = r
-                .person_id
-                .as_ref()
-                .and_then(|p| names.get(p))
-                .map_or("someone", String::as_str);
-            let (a, b) = r.span_s();
-            let why = match r.outcome {
-                LiveOutcome::Partial => "covers only part of the final lines there",
-                LiveOutcome::Conflicting => "conflicts with another name for the same lines",
-                _ => "matches no final line",
-            };
-            format!(
-                "Check the name you gave while recording ({who}, {}–{}). It {why}.",
-                clock(a),
-                clock(b)
-            )
+            let who = r.person_id.as_ref().and_then(|p| names.get(p));
+            review_note(who.map_or("someone", String::as_str), &review_reason(r))
         })
         .collect();
     meeting.set_review_notes(schema::ReviewSource::LivePreview, notes);
+}
+
+fn review_note(who: &str, reason: &str) -> String {
+    format!("Check the name you gave while recording ({who}{reason}")
+}
+
+/// All of a record's note after the name.
+fn review_reason(record: &LiveAttribution) -> String {
+    let (a, b) = record.span_s();
+    let why = match record.outcome {
+        LiveOutcome::Partial => "covers only part of the final lines there",
+        LiveOutcome::Conflicting => "conflicts with another name for the same lines",
+        _ => "matches no final line",
+    };
+    format!(", {}–{}). It {why}.", clock(a), clock(b))
+}
+
+/// Whether a LivePreview note of `meeting` can name `person`.
+pub(crate) fn review_note_names(meeting: &Meeting, person: &PersonId) -> bool {
+    let mut records = meeting.live_attributions.iter();
+    records.any(|r| r.needs_review() && r.person_id.as_ref() == Some(person))
+}
+
+/// Puts the current names in the LivePreview notes, each in its place. A note
+/// the user dismissed stays away, unlike with [`refresh_review_notes`].
+/// Returns whether a note changed.
+pub(crate) fn rename_in_review_notes(
+    meeting: &mut Meeting,
+    people: &crate::render::PeopleLookup,
+) -> bool {
+    let open = meeting
+        .live_attributions
+        .iter()
+        .filter(|r| r.needs_review());
+    // Each record's note as it should read, its part after the name, and
+    // whether the name is known.
+    let current: std::collections::BTreeMap<String, (String, bool)> = open
+        .map(|r| {
+            let reason = review_reason(r);
+            let name = r.person_id.as_ref().and_then(|p| people.get(p));
+            let note = review_note(name.map_or("someone", |p| p.name.as_str()), &reason);
+            (note, (reason, name.is_some()))
+        })
+        .collect();
+    let shown: Vec<_> = meeting
+        .review_notes
+        .iter()
+        .map(|n| n.text.clone())
+        .collect();
+    let mut changed = false;
+    for note in &mut meeting.review_notes {
+        if note.source != schema::ReviewSource::LivePreview || current.contains_key(&note.text) {
+            continue;
+        }
+        let mut same = current
+            .iter()
+            .filter(|(text, (reason, _))| !shown.contains(text) && note.text.ends_with(reason));
+        // With two it could be either person's: leave it.
+        if let (Some((text, (_, true))), None) = (same.next(), same.next()) {
+            note.text.clone_from(text);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Recording-time names needing attention in the saved recording.

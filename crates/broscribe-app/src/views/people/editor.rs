@@ -18,8 +18,35 @@ pub struct PersonForm {
 }
 
 impl PersonForm {
-    fn aliases(&self) -> Vec<String> {
-        split_list(&self.aliases, &[',', '\n'])
+    /// The other names in the field: each `stored` one whose words stand there
+    /// one after the other, then every word that none of them covers. A stored
+    /// name can contain a comma, for example from a directory. One that is also
+    /// part of a longer name stays until that one goes.
+    fn aliases(&self, stored: &[String]) -> Vec<String> {
+        let words = |text: &str| -> Vec<String> {
+            let words = text.split([',', '\n']).map(|word| word.trim().to_owned());
+            words.filter(|word| !word.is_empty()).collect()
+        };
+        let typed = words(&self.aliases.to_lowercase());
+        let mut covered = vec![false; typed.len()];
+        let mut out = Vec::new();
+        for name in stored {
+            let key = words(&name.to_lowercase());
+            let len = key.len().max(1);
+            for at in 0..typed.len() {
+                if typed.get(at..at + len) == Some(&key[..]) {
+                    covered[at..at + len].fill(true);
+                    out.push(name.clone());
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (word, covered) in words(&self.aliases).into_iter().zip(covered) {
+            if !covered && seen.insert(word.to_lowercase()) {
+                out.push(word);
+            }
+        }
+        out
     }
 
     fn emails(&self) -> Vec<String> {
@@ -58,7 +85,7 @@ impl PersonForm {
         self.validate(None)?;
         Ok(ops::NewPersonSpec {
             name: self.name.trim().to_owned(),
-            aliases: self.aliases(),
+            aliases: self.aliases(&[]),
             emails: self.emails(),
             company: changed_value(&self.company, None),
             role: changed_value(&self.role, None),
@@ -111,7 +138,7 @@ fn changes(baseline: &PersonState, form: &PersonForm) -> PersonEditSpec {
     let (add_aliases, remove_aliases) = if form.aliases == person.aliases.join(", ") {
         Default::default()
     } else {
-        diff_lists(&person.aliases, &form.aliases())
+        diff_lists(&person.aliases, &form.aliases(&person.aliases))
     };
     let (add_emails, remove_emails) = if form.emails == person.emails.join(", ") {
         Default::default()
@@ -783,8 +810,9 @@ impl PeopleView {
         .detach();
     }
 
-    /// The Undo `undo_id` of `person` finished: its offer ends either way,
-    /// and the outcome shows only while that person is still shown.
+    /// The Undo `undo_id` of `person` finished. Its offer ends, unless it
+    /// failed and can be tried again. The outcome shows only while that person
+    /// is still shown.
     pub(super) fn finish_undo(
         &mut self,
         person: &PersonId,
@@ -797,9 +825,18 @@ impl PeopleView {
             .as_ref()
             .is_some_and(|undo| undo.undo_id == undo_id && &undo.person == person);
         if current {
-            self.undo = None;
+            let retry = result.as_ref().is_err_and(|error| {
+                // Core refuses these for good.
+                !matches!(
+                    error.code.as_str(),
+                    "stale_person" | "undo_unavailable" | "not_found"
+                )
+            });
+            // With its full time: the first timer can have run out meanwhile.
+            self.undo = retry.then(|| Self::offer_undo(person.clone(), undo_id.to_owned(), cx));
         }
         let restored = result.is_ok();
+        let stale = matches!(&result, Err(e) if e.code == "stale_person");
         if current && self.selected.as_ref() == Some(person) {
             self.message_kind = if restored {
                 StatusKind::Done
@@ -811,7 +848,7 @@ impl PeopleView {
                 Err(error) => PeopleMessage::UndoFailed(error),
             });
         }
-        if restored {
+        if restored || stale {
             self.reload(cx);
         }
         cx.notify();

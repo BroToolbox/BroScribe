@@ -5295,7 +5295,6 @@
   "people.section.saving": "Salvando seu nome…",
   "people.section.identified": "Em “{title}”, {voice} agora aparece como “Eu”. Verificando outras vozes.",
   "people.section.voice_failed": "Não foi possível usar esta voz.",
-  "people.section.undoing": "Desfazendo a identificação de voz…",
   "people.section.undone": "Identificação de voz desfeita.",
   "people.section.undo_failed": "Não foi possível desfazer a identificação de voz.",
   "people.section.instructions": "Escolha uma reunião em que você falou e ouça as vozes para encontrar a sua.",

@@ -1004,6 +1004,41 @@ fn r61_person_merge_and_review_restore_leave_unlisted_enrollment_audio() {
 }
 
 #[test]
+fn a_merge_keeps_a_note_that_ends_another_one() {
+    for (kept, source, expected) in [
+        ("Not approved", "approved", "Not approved\n\napproved"),
+        ("Approved", "Approved\n", "Approved"),
+        // What a merge that stopped after saving the profile left.
+        (
+            "Not approved\n\napproved",
+            "approved",
+            "Not approved\n\napproved",
+        ),
+    ] {
+        let people = [(ANA, "Ana Example"), (BIA, "Bia Example")]
+            .map(|(id, name)| (Person::new(pid(id), name), vec![]));
+        let (_tmp, lib) = setup(people.into(), vec![]);
+        lib.write(|tx| {
+            tx.save_person_with_notes(&lib.load_person(&pid(ANA))?, kept)?;
+            tx.save_person_with_notes(&lib.load_person(&pid(BIA))?, source)
+        })
+        .unwrap();
+        let pair = PersonPair::new(pid(ANA), pid(BIA));
+        let request = MergePeople {
+            keep: pid(ANA),
+            source: pid(BIA),
+            revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+        };
+        with_index(&lib, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+        .unwrap();
+        let (_, notes) = lib.load_person_with_notes(&pid(ANA)).unwrap();
+        assert_eq!(notes.trim_end(), expected);
+    }
+}
+
+#[test]
 fn person_merge_inherits_empty_company_and_role_and_undo_restores() {
     let a = meeting(MA, 1, vec![named(1, ANA), named(2, ANA)]);
     let b = meeting(MB, 2, vec![named(1, BIA)]);

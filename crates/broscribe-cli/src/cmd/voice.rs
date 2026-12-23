@@ -1638,7 +1638,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
             other => other?,
         };
         let m = lib.load_meeting_without_words(&outcome.meeting_id)?;
-        let people = lib.people_lookup()?;
+        let people = lib.people_lookup_for_meeting(&m)?;
         let me = lib.self_person()?.map(|person| person.id);
         for speaker in &m.speakers {
             let person = speaker.named_person().or_else(|| {

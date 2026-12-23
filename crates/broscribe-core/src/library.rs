@@ -2137,21 +2137,27 @@ impl WriteTx<'_> {
     }
 
     /// Writes `meeting.md` and the template files again from the saved
-    /// record, which stays as it is. The meeting must be listed for repair
-    /// ([`Self::mark_meetings`]) until its index update.
+    /// record, which changes only where a review note shows an older name.
+    /// The meeting must be listed for repair ([`Self::mark_meetings`]) until
+    /// its index update.
     pub(crate) fn rerender_meeting(
         &self,
         id: &MeetingId,
         kept: &mut Vec<crate::cleanup::LeftItem>,
     ) -> Result<Meeting> {
-        let (dir, meeting) = self.find_to_render(id)?;
-        self.write_meeting_at(
-            &meeting,
-            dir,
-            MeetingWrite::RenderedOnly,
-            Some(kept),
-            &mut false,
-        )?;
+        let (dir, mut meeting) = self.find_to_render(id)?;
+        let mut policy = MeetingWrite::RenderedOnly;
+        let mut notes = meeting.review_notes.iter();
+        if notes.any(|n| n.source == schema::ReviewSource::LivePreview) {
+            let people = self.people_lookup()?;
+            if crate::live_identity::rename_in_review_notes(&mut meeting, &people) {
+                // Saving the record needs its word timings.
+                meeting = self.lib.load_meeting_at(&dir)?;
+                crate::live_identity::rename_in_review_notes(&mut meeting, &people);
+                policy = MeetingWrite::KeepAll;
+            }
+        }
+        self.write_meeting_at(&meeting, dir, policy, Some(kept), &mut false)?;
         Ok(meeting)
     }
 
@@ -2490,6 +2496,17 @@ impl WriteTx<'_> {
     }
 
     pub fn save_person_with_notes(&mut self, person: &Person, notes: &str) -> Result<()> {
+        self.save_person_tracked(person, notes, &mut false)
+    }
+
+    /// `published` is set once the new `person.md` is in place, also when a
+    /// later step fails.
+    pub(crate) fn save_person_tracked(
+        &mut self,
+        person: &Person,
+        notes: &str,
+        published: &mut bool,
+    ) -> Result<()> {
         crate::ops::check_profile_write(self.lib, &person.id)?;
         self.capture_review_person(&person.id)?;
         let mut person = person.clone();
@@ -2499,15 +2516,10 @@ impl WriteTx<'_> {
         let dir = self.lib.person_dir(&person.id);
         let index_item = IndexItem::Person(person.id.clone());
         let marked_index = self.index_changed(index_item.clone())?;
-        let mut wrote_record = false;
         let saved = fsutil::create_dir_durable(&dir).and_then(|_| {
-            fsutil::write_atomic_tracked(
-                &dir.join(paths::PERSON_MD),
-                text.as_bytes(),
-                &mut wrote_record,
-            )
+            fsutil::write_atomic_tracked(&dir.join(paths::PERSON_MD), text.as_bytes(), published)
         });
-        if !wrote_record && saved.is_err() && marked_index {
+        if !*published && saved.is_err() && marked_index {
             self.index_unmark(&index_item);
         }
         self.state().people = None;

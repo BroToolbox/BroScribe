@@ -617,6 +617,15 @@ impl CheckEvidence {
             && self.centroid.model == config.profile.speaker_embedding
     }
 
+    /// Whether `print` comes from another recording.
+    fn is_independent(&self, print: &Voiceprint) -> bool {
+        let digest = print.source.sha256.as_deref();
+        print.source.meeting_id.as_ref() != Some(&self.meeting)
+            && !(digest.is_some()
+                && (digest == self.recording_sha256.as_deref()
+                    || digest == self.source_sha256.as_deref()))
+    }
+
     fn speaker_fence(&self) -> SpeakerFence {
         SpeakerFence {
             speaker_namespace: self.namespace.clone(),
@@ -954,6 +963,29 @@ fn sample_outlier_revisions(
 type LegacyEvidenceRefresher<'a> =
     &'a mut dyn FnMut(&CheckEvidence) -> Option<Option<CheckEvidence>>;
 
+/// How a confirmed speaker scores against its own person's samples, with its
+/// vector and norm.
+fn own_score<'a>(
+    input: &CheckEvidence,
+    profile: &'a Profile,
+    config: &Config,
+) -> Result<Option<(Vec<f32>, f64, MatchStats<'a>)>> {
+    // Only the kept speaker's own speech backs its centroid.
+    if !input.matches(config) {
+        return Ok(None);
+    }
+    let Some((vector, query_norm)) =
+        identity::usable_vector(&input.centroid.vector_b64, input.centroid.dim)?
+            .and_then(identity::vector_with_norm)
+    else {
+        return Ok(None);
+    };
+    let below = config.identity_checks.similarity_floor;
+    let independent = |print: &Voiceprint| input.is_independent(print);
+    let stats = score_against_profile(&vector, query_norm, profile, below, &independent);
+    Ok(stats.map(|stats| (vector, query_norm, stats)))
+}
+
 /// Evaluates one confirmed speaker against `profile` and `all_profiles`.
 /// Returns `Ok(Some((alert, base_revision)))` when an alert triggers.
 #[allow(clippy::too_many_arguments)]
@@ -969,26 +1001,9 @@ fn evaluate_alert(
     compared: &mut usize,
     unreadable_meetings: &mut BTreeSet<MeetingId>,
 ) -> Result<Option<(IdentityAlert, String)>> {
-    // Only the kept speaker's own speech backs its centroid.
-    if !input.matches(config) {
-        return Ok(None);
-    }
-    let Some((vector, query_norm)) =
-        identity::usable_vector(&input.centroid.vector_b64, input.centroid.dim)?
-            .and_then(identity::vector_with_norm)
-    else {
-        return Ok(None);
-    };
-    let independent = |print: &Voiceprint| {
-        let digest = print.source.sha256.as_deref();
-        print.source.meeting_id.as_ref() != Some(&input.meeting)
-            && !(digest.is_some()
-                && (digest == input.recording_sha256.as_deref()
-                    || digest == input.source_sha256.as_deref()))
-    };
     let below = config.identity_checks.similarity_floor;
-    let Some(self_stats) = score_against_profile(&vector, query_norm, profile, below, &independent)
-    else {
+    let independent = |print: &Voiceprint| input.is_independent(print);
+    let Some((vector, query_norm, self_stats)) = own_score(input, profile, config)? else {
         return Ok(None);
     };
     if self_stats.score >= below {
@@ -1552,40 +1567,15 @@ fn run_indexed_checks(
     lib: &Library,
     index: &Index,
     config: &Config,
-    only_person: Option<&PersonId>,
+    person: Option<(PersonId, Profile)>,
     pending: &BTreeSet<MeetingId>,
     files: &mut ReviewFiles<'_>,
     include_clips: bool,
 ) -> Result<IdentityChecks> {
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
-    let preloaded = if let Some(id) = only_person {
-        let name = super::review_voice_files::read_person_name(lib, id)?;
-        let mut profile = load_profile_cached(lib, id, model, Some(below), true, false)?;
-        profile.name = Some(name);
-        if profile.data.samples.is_empty() {
-            return Ok(IdentityChecks::default());
-        }
-        Some((id.clone(), profile))
-    } else {
-        None
-    };
-    let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
-        lib,
-        model,
-        only_person.is_none().then_some(below),
-        true,
-        only_person.is_none(),
-        preloaded,
-    )?;
-    let mut names = BTreeMap::new();
-    let mut checks = IdentityChecks {
-        unreadable_profiles: unreadable_profile_ids.len(),
-        ..IdentityChecks::default()
-    };
-    if all_profiles.is_empty() {
-        return Ok(checks);
-    }
+    let only_person = person.as_ref().map(|(id, _)| id.clone());
+    let only_person = only_person.as_ref();
     let mut unreadable_meeting_ids = BTreeSet::new();
     let mut pending_titles: BTreeMap<MeetingId, Option<String>> = BTreeMap::new();
     let mut inputs = match only_person {
@@ -1609,6 +1599,36 @@ fn run_indexed_checks(
                 unreadable_meeting_ids.insert(id.clone());
             }
         }
+    }
+    // Someone else's voice matters only once one of the person's own speakers
+    // or samples does not match them.
+    let mut compare_others = true;
+    if let Some((id, profile)) = &person {
+        compare_others = !profile.data.low_self_samples.is_empty();
+        for input in inputs.iter().filter(|input| &input.person == id) {
+            compare_others = compare_others
+                || own_score(input, profile, config)?.is_some_and(|(.., own)| own.score < below);
+        }
+    }
+    let (all_profiles, mut unreadable_profile_ids) = if compare_others {
+        load_all_profiles(
+            lib,
+            model,
+            only_person.is_none().then_some(below),
+            true,
+            only_person.is_none(),
+            person,
+        )?
+    } else {
+        (person.into_iter().collect(), BTreeSet::new())
+    };
+    let mut names = BTreeMap::new();
+    let mut checks = IdentityChecks {
+        unreadable_profiles: unreadable_profile_ids.len(),
+        ..IdentityChecks::default()
+    };
+    if all_profiles.is_empty() {
+        return Ok(checks);
     }
     let mut speaker_rejections = BTreeMap::new();
     let mut fresh_rejections = BTreeSet::new();
@@ -1765,14 +1785,17 @@ pub fn identity_checks_indexed_with_clips(
     config: &Config,
     include_clips: bool,
 ) -> Result<IdentityChecks> {
+    let mut target = None;
     if let Some(person) = person {
         let model = &config.profile.speaker_embedding;
         let below = config.identity_checks.similarity_floor;
-        let _ = super::review_voice_files::read_person_name(lib, person)?;
-        let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
+        let name = super::review_voice_files::read_person_name(lib, person)?;
+        let mut profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
         if profile.data.samples.is_empty() {
             return Ok(IdentityChecks::default());
         }
+        profile.name = Some(name);
+        target = Some((person.clone(), profile));
     }
     let pending = Index::pending_review_state(lib.root())?;
     let index = if pending.rebuild {
@@ -1789,7 +1812,7 @@ pub fn identity_checks_indexed_with_clips(
             lib,
             &index,
             config,
-            person,
+            target,
             &pending.meetings,
             &mut files,
             include_clips,

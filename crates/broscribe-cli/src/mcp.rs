@@ -3861,84 +3861,81 @@ fn load_transcript_inputs(
     lib: &Library,
     id: &MeetingId,
     include_words: bool,
-    speaker_filter: bool,
 ) -> Result<TranscriptInputs> {
-    if !speaker_filter {
-        let dir = lib.meeting_dir(id)?;
-        let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
-        if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
-            let key = TranscriptCacheKey {
-                meeting_path: meeting_path.clone(),
-                include_words,
-            };
-            {
-                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = cache.iter().position(|entry| {
-                    entry.key == key
-                        && entry.meeting_version == meeting_version
-                        && entry
-                            .person_versions
-                            .iter()
-                            .all(|(path, state)| person_file_state(path) == Some(*state))
-                }) {
-                    let hit = cache.remove(pos).expect("index valid");
-                    let out = (
-                        Arc::clone(&hit.meeting),
-                        Arc::clone(&hit.people),
-                        Arc::clone(&hit.segments_by_id),
-                    );
-                    cache.push_front(hit);
-                    return Ok(out);
-                }
+    let dir = lib.meeting_dir(id)?;
+    let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
+    if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
+        let key = TranscriptCacheKey {
+            meeting_path: meeting_path.clone(),
+            include_words,
+        };
+        {
+            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.iter().position(|entry| {
+                entry.key == key
+                    && entry.meeting_version == meeting_version
+                    && entry
+                        .person_versions
+                        .iter()
+                        .all(|(path, state)| person_file_state(path) == Some(*state))
+            }) {
+                let hit = cache.remove(pos).expect("index valid");
+                let out = (
+                    Arc::clone(&hit.meeting),
+                    Arc::clone(&hit.people),
+                    Arc::clone(&hit.segments_by_id),
+                );
+                cache.push_front(hit);
+                return Ok(out);
             }
-            let meeting = if include_words {
-                lib.load_meeting_at(&dir)?
-            } else {
-                lib.load_meeting_without_words_at(&dir)?
-            };
-            let referenced = Library::referenced_person_ids(&meeting);
-            let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
-                .iter()
-                .map(|pid| {
-                    let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
-                    person_file_state(&path).map(|state| (path, state))
-                })
-                .collect();
-            let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
-            let segments_by_id = Arc::new(if include_words {
-                let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
-                for (idx, seg) in meeting.segments.iter().enumerate() {
-                    map.entry(seg.id).or_insert(idx);
-                }
-                map
-            } else {
-                std::collections::HashMap::new()
-            });
-            let meeting = Arc::new(meeting);
-            // Re-verify `meeting.json` and every referenced `person.md` did not
-            // change during the read before caching.
-            if let Some(person_versions) = person_versions
-                && file_version_if_regular(&meeting_path) == Some(meeting_version)
-                && person_versions
-                    .iter()
-                    .all(|(path, state)| person_file_state(path) == Some(*state))
-            {
-                let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                cache.retain(|entry| entry.key != key);
-                if cache.len() >= TRANSCRIPT_CACHE_MAX {
-                    cache.pop_back();
-                }
-                cache.push_front(CachedTranscript {
-                    key,
-                    meeting_version,
-                    person_versions,
-                    meeting: Arc::clone(&meeting),
-                    people: Arc::clone(&people),
-                    segments_by_id: Arc::clone(&segments_by_id),
-                });
-            }
-            return Ok((meeting, people, segments_by_id));
         }
+        let meeting = if include_words {
+            lib.load_meeting_at(&dir)?
+        } else {
+            lib.load_meeting_without_words_at(&dir)?
+        };
+        let referenced = Library::referenced_person_ids(&meeting);
+        let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
+            .iter()
+            .map(|pid| {
+                let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
+                person_file_state(&path).map(|state| (path, state))
+            })
+            .collect();
+        let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
+        let segments_by_id = Arc::new(if include_words {
+            let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
+            for (idx, seg) in meeting.segments.iter().enumerate() {
+                map.entry(seg.id).or_insert(idx);
+            }
+            map
+        } else {
+            std::collections::HashMap::new()
+        });
+        let meeting = Arc::new(meeting);
+        // Re-verify `meeting.json` and every referenced `person.md` did not
+        // change during the read before caching.
+        if let Some(person_versions) = person_versions
+            && file_version_if_regular(&meeting_path) == Some(meeting_version)
+            && person_versions
+                .iter()
+                .all(|(path, state)| person_file_state(path) == Some(*state))
+        {
+            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|entry| entry.key != key);
+            if cache.len() >= TRANSCRIPT_CACHE_MAX {
+                cache.pop_back();
+            }
+            cache.push_front(CachedTranscript {
+                key,
+                meeting_version,
+                person_versions,
+                meeting: Arc::clone(&meeting),
+                people: Arc::clone(&people),
+                segments_by_id: Arc::clone(&segments_by_id),
+            });
+        }
+        return Ok((meeting, people, segments_by_id));
     }
 
     let meeting = if include_words {
@@ -3946,11 +3943,7 @@ fn load_transcript_inputs(
     } else {
         lib.load_meeting_without_words(id)?
     };
-    let people = if speaker_filter {
-        lib.people_lookup()?
-    } else {
-        lib.people_lookup_for_meeting(&meeting)?
-    };
+    let people = lib.people_lookup_for_meeting(&meeting)?;
     let segments_by_id = if include_words {
         let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
         for (idx, seg) in meeting.segments.iter().enumerate() {
@@ -3987,8 +3980,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         .map(crate::args::parse_clock)
         .transpose()?;
     let to_s = p.to.as_deref().map(crate::args::parse_clock).transpose()?;
-    let (meeting, people, segments_by_id) =
-        load_transcript_inputs(lib, &id, p.include_words, p.speaker.is_some())?;
+    let (meeting, people, segments_by_id) = load_transcript_inputs(lib, &id, p.include_words)?;
     let filter = TranscriptFilter {
         who: p
             .speaker

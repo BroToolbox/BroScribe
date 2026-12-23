@@ -33,7 +33,7 @@ pub(super) fn review_notes(
             writeln!(out, "Review note marked as checked.")
         });
     }
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_meeting(&shown)?;
     let notes: Vec<_> = ops::visible_review_notes(&shown, &people).collect();
     let value: Vec<_> = notes
         .iter()

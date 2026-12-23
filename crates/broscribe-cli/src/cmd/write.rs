@@ -319,7 +319,8 @@ pub(super) fn attribute(
             .find(|a| a.segment_id == *first && a.line)?
             .person_id
     });
-    let name = person_id.as_ref().and_then(|p| {
+    // The JSON replies here and in `speakers reject` name nobody.
+    let name = person_id.as_ref().filter(|_| !ctx.json).and_then(|p| {
         let people = lib.people_lookup_for_ids([p]).ok()?;
         people.display_name(p).map(str::to_owned)
     });
@@ -1603,9 +1604,8 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let _ = super::kick_agent(ctx);
-            let people = lib.people_lookup_for_ids(
-                std::iter::once(&outcome.rejected).chain(&outcome.after.person_id),
-            )?;
+            let shown = std::iter::once(&outcome.rejected).chain(&outcome.after.person_id);
+            let people = lib.people_lookup_for_ids(shown.filter(|_| !ctx.json))?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             ctx.emit(value, |out| {

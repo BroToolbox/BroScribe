@@ -1019,17 +1019,6 @@ impl PeopleView {
                             window,
                         ))
                     }))
-                    .when(
-                        matches!(self.own_voice_undo, Some(own_voice::VoiceUndo::Ready(_))),
-                        |line| {
-                            line.child(kit::text_action(
-                                "person-undo-own-voice",
-                                i18n::t(Key::PeopleListUndoVoice, cx),
-                                cx,
-                                |this: &mut Self, _, cx| this.undo_own_voice(cx),
-                            ))
-                        },
-                    )
                     .when_some(
                         match &self.identity_undo {
                             Some(IdentityUndo::Ready { person, label, .. })
