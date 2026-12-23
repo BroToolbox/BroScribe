@@ -694,6 +694,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         return voice_from_meeting(ctx, &lib, &config, from, speaker, name, &a.emails);
     }
 
+    let seconds = check_seconds(a.seconds, MAX_PASSAGE_S)?;
     // Only the two models an enrollment uses, loaded before recording, so a
     // missing one fails before the user reads anything.
     let mut vad = ctx.deps.models.load_vad(&config.profile.vad)?;
@@ -702,7 +703,6 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         .models
         .load_embedder(&config.profile.speaker_embedding)?;
     let (passage, phrase, device, analysis, microphone) = if a.mic {
-        let seconds = check_seconds(a.seconds, MAX_PASSAGE_S)?;
         let p = passage_for(lang.as_deref());
         ctx.note(format!(
             "Recording 1 of 2 ({seconds:.0} s, recording now). Read this text aloud at a natural pace. If you finish before the time is up, read it again from the start. You do not need to improvise, finish it or read it perfectly; this is not a pronunciation test:\n\n{}\n",
@@ -1368,33 +1368,16 @@ fn voice_from_meeting(
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
     let model = config.profile.speaker_embedding.clone();
-    // As `speakers name`: a merged member stands for its group's kept
-    // speaker, and the fence refuses speakers regrouped meanwhile.
-    let current = lib.load_meeting_without_words(&mid)?;
-    if current.speaker(sid).is_none() {
-        return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
-    }
-    let fence = ops::SpeakerFence::of(&current);
-    let kept = ops::effective_speaker(&current, sid);
-    let samples = match ctx.deps.models.load_embedder(&model) {
-        Ok(embedder) => broscribe_pipeline::confirmation_samples(
-            lib,
-            &ctx.deps.decoder,
-            embedder.as_ref(),
-            &mid,
-            kept,
-        )?,
-        Err(e @ Error::ModelMissing(_)) => {
-            ctx.note(format!("note: {e}; using the speaker's stored centroid"));
-            Vec::new()
-        }
-        Err(e) => return Err(e),
-    };
+    let (fence, kept, samples) = super::write::sample_speaker(ctx, lib, &model, &mid, sid, None)?;
     let data_dir = ctx.data_dir().to_path_buf();
     let (me, outcome) = ops::with_index(lib, |tx, index| {
-        // Before Me is saved: a refused naming must leave it as it was.
+        // Before Me is saved: a refused naming must leave it as it was. The
+        // fence does not notice a speaker removed with their last line.
         let saved = tx.load_meeting(&mid)?;
         ops::check_speaker_fence(&saved, &fence)?;
+        if [sid, kept].iter().any(|id| saved.speaker(*id).is_none()) {
+            return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
+        }
         ops::check_confirmation_samples(&saved, kept, &samples)?;
         let (me, _) = upsert_me(tx, index, name, emails)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;

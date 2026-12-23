@@ -2561,10 +2561,12 @@ fn setup_voice_mic_needs_the_voice_model_before_the_reading() {
 }
 
 /// Saves its meeting once, while the speaker model embeds the first turn: what
-/// another process can do to a meeting being sampled.
+/// another process can do to a meeting being sampled. The model then returns
+/// its vector.
 #[derive(Clone)]
 struct ChangeWhileEmbedding(
     std::sync::Arc<std::sync::Mutex<Option<(Library, broscribe_core::schema::Meeting)>>>,
+    Option<Vec<f32>>,
 );
 impl broscribe_models::ModelProvider for ChangeWhileEmbedding {
     fn load(
@@ -2597,7 +2599,7 @@ impl broscribe_models::SpeakerEmbedder for ChangeWhileEmbedding {
         if let Some((lib, changed)) = self.0.lock().unwrap().take() {
             lib.write(|tx| tx.save_meeting(&changed))?;
         }
-        Ok(Some(vec![0.25; 16]))
+        Ok(self.1.clone())
     }
 }
 
@@ -2606,8 +2608,15 @@ fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
     use broscribe_core::SpeakerId;
     let mut f = Fixture::new();
     f.json(&["setup", "--non-interactive", "--name", "Robin Example"]);
-    let lib = f.library();
-    let me = lib.self_person().unwrap().unwrap();
+    // Me on disk, in the index and in the config.
+    let state = |f: &Fixture| {
+        (
+            f.library().self_person().unwrap().unwrap(),
+            f.json(&["people"]),
+            Config::load(&f.data_dir()).unwrap(),
+        )
+    };
+    let me = state(&f);
     let [s1, s2] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
     let refused = |f: &Fixture, id: &str, speaker: &str| {
         let (code, out, _) = f.run(&[
@@ -2622,7 +2631,7 @@ fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
             "New Example",
         ]);
         assert_eq!(code, 1, "{out}");
-        assert_eq!(lib.self_person().unwrap().unwrap(), me);
+        assert_eq!(state(f), me);
         let e: Value = serde_json::from_str(&out).unwrap();
         e["error"]["code"].as_str().unwrap().to_owned()
     };
@@ -2650,13 +2659,33 @@ fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
     for s in &mut moved.segments {
         s.speaker = Some(s1);
     }
-    for (expected, changed) in [("speakers_regrouped", grouped), ("invalid_input", moved)] {
+    // Merging a speaker's last line removes them; no turn left, no sample.
+    let mut removed = moved.clone();
+    removed.speakers.retain(|s| s.id != s2);
+    let vector = Some(vec![0.25; 16]);
+    for (expected, changed, vector) in [
+        ("speakers_regrouped", grouped, vector.clone()),
+        ("invalid_input", moved, vector),
+        ("not_found", removed, None),
+    ] {
         let lib = f.library();
         lib.write(|tx| tx.save_meeting(&original)).unwrap();
-        f.deps.models = Box::new(ChangeWhileEmbedding(std::sync::Arc::new(
-            std::sync::Mutex::new(Some((lib, changed))),
-        )));
+        f.deps.models = Box::new(ChangeWhileEmbedding(
+            std::sync::Arc::new(std::sync::Mutex::new(Some((lib, changed)))),
+            vector,
+        ));
         assert_eq!(refused(&f, &id, "S2"), expected);
+    }
+
+    // What only a reading has is refused, not ignored.
+    for reading in [
+        &["--keep-as-enrollment"][..],
+        &["--device", "desk"],
+        &["--seconds", "20"],
+    ] {
+        let from = ["setup", "voice", "--from", &id, "--speaker", "S2"];
+        let (code, _, _) = f.run(&[&from[..], reading].concat());
+        assert_eq!(code, 2, "{reading:?}");
     }
 }
 

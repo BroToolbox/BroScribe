@@ -1168,6 +1168,45 @@ fn write_review_entry(out: &mut dyn Write, entry: &ops::ReviewEntry) -> std::io:
     Ok(())
 }
 
+/// What naming `speaker` prepares outside the lock: the fence that refuses
+/// the write if the speakers were regrouped meanwhile, the kept speaker a
+/// merged member stands for, and samples of that one's clean turns. Without
+/// the voice model or audio there are none, and ops uses the centroid.
+pub(super) fn sample_speaker(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    model: &str,
+    meeting: &MeetingId,
+    speaker: SpeakerId,
+    expect: Option<&str>,
+) -> Result<(ops::SpeakerFence, SpeakerId, Vec<ops::ConfirmationSample>)> {
+    let current = lib.load_meeting_without_words(meeting)?;
+    if let Some(expected) = expect {
+        ops::check_speaker_revision(&current, speaker, expected)?;
+    }
+    if current.speaker(speaker).is_none() {
+        return Err(Error::NotFound(format!(
+            "speaker {speaker} in meeting {meeting}"
+        )));
+    }
+    let kept = ops::effective_speaker(&current, speaker);
+    let samples = match ctx.deps.models.load_embedder(model) {
+        Ok(embedder) => broscribe_pipeline::confirmation_samples(
+            lib,
+            &ctx.deps.decoder,
+            embedder.as_ref(),
+            meeting,
+            kept,
+        )?,
+        Err(e @ Error::ModelMissing(_)) => {
+            ctx.note(format!("note: {e}; using the speaker's stored centroid"));
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((ops::SpeakerFence::of(&current), kept, samples))
+}
+
 pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -1392,33 +1431,8 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         } => {
             let mid = meeting_id(&meeting)?;
             let sid = speaker_id(&speaker)?;
-            // A merged member names its group's kept speaker, whose clean
-            // turns are embedded here, outside the lock; the fence refuses
-            // the naming if the speakers were regrouped meanwhile.
-            let current = lib.load_meeting_without_words(&mid)?;
-            if let Some(expected) = &expect {
-                ops::check_speaker_revision(&current, sid, expected)?;
-            }
-            if current.speaker(sid).is_none() {
-                return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
-            }
-            let fence = ops::SpeakerFence::of(&current);
-            let kept = ops::effective_speaker(&current, sid);
-            // Without the model or audio, ops falls back to the centroid.
-            let samples = match ctx.deps.models.load_embedder(&model) {
-                Ok(embedder) => broscribe_pipeline::confirmation_samples(
-                    &lib,
-                    &ctx.deps.decoder,
-                    embedder.as_ref(),
-                    &mid,
-                    kept,
-                )?,
-                Err(e @ Error::ModelMissing(_)) => {
-                    ctx.note(format!("note: {e}; using the speaker's stored centroid"));
-                    Vec::new()
-                }
-                Err(e) => return Err(e),
-            };
+            let (fence, _, samples) =
+                sample_speaker(ctx, &lib, &model, &mid, sid, expect.as_deref())?;
             // Core saves the naming and requests the speaker recheck (this
             // meeting first) in the same write; the recheck itself runs in
             // the queue, never here.
