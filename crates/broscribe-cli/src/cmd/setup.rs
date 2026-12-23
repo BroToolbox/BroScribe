@@ -323,21 +323,22 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     let Some(first) = rows.first() else {
         return Vec::new();
     };
-    let labels: Vec<String> = first
-        .iter()
-        .map(|cell| fold(cell).chars().filter(|c| c.is_alphabetic()).collect())
-        .collect();
+    // A word is looked for in the whole cell ("Ana Mendes" has no "name"), a
+    // label of the lists below by its letters alone.
+    let cells: Vec<String> = first.iter().map(|cell| fold(cell)).collect();
+    let letters = |cell: &String| cell.chars().filter(|c| c.is_alphabetic()).collect();
+    let labels: Vec<String> = cells.iter().map(letters).collect();
     let labelled = |known: &[&str]| labels.iter().position(|l| known.contains(&l.as_str()));
-    let containing = |word: &str| labels.iter().position(|l| l.contains(word));
-    let is_mail = |label: &String| {
+    let containing = |word: &str| cells.iter().position(|cell| cell.contains(word));
+    let is_mail = |cell: &String| {
         let words = ["mail", "courriel", "messagerie", "correio"];
-        words.iter().any(|word| label.contains(word))
+        words.iter().any(|word| cell.contains(word))
     };
-    let known = labels.iter().any(is_mail) || containing("name").is_some();
+    let known = cells.iter().any(is_mail) || containing("name").is_some();
     // "Nome" and "Nom" as words of their own: Nomura is a name.
-    let nome = |cell: &String| words(&fold(cell)).any(|word| ["nome", "nom"].contains(&word));
+    let nome = |cell: &String| words(cell).any(|word| ["nome", "nom"].contains(&word));
     let has_header = first.iter().all(|cell| leading_address(cell).is_none())
-        && (known || first.iter().any(nome));
+        && (known || cells.iter().any(nome));
     if !has_header {
         return rows
             .iter()
@@ -358,9 +359,8 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     }
     // Chosen by its label alone, whatever it holds: the next one can be a
     // manager's. Google puts a label or type column before each address.
-    let email = labels
-        .iter()
-        .position(|l| is_mail(l) && l != "emaillabel" && l != "emailtype")
+    let email = (0..cells.len())
+        .find(|&i| is_mail(&cells[i]) && !["emaillabel", "emailtype"].contains(&labels[i].as_str()))
         // "Nom;Adresse électronique": the second column, as without a header.
         .or((!known).then_some(1));
     let mut full = &[
@@ -379,6 +379,7 @@ fn parse_csv(text: &str) -> Vec<Contact> {
         "familyname",
         "surname",
         "sobrenome",
+        "últimonome",
         "apelido",
         "nom",
     ]);
@@ -407,7 +408,8 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             } else {
                 format!("{given} {family}")
             };
-            let address = words(cell(email)).find(|word| names::is_email(word));
+            // Alone or as in "Ana <ana@…>"; "c/o cy@…" is someone else's.
+            let address = cell(email).rsplit('<').next().and_then(leading_address);
             Contact {
                 name: Some(name),
                 emails: address.map(str::to_owned).into_iter().collect(),

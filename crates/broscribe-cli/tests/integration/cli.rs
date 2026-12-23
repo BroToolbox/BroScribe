@@ -1231,6 +1231,10 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Exemplo", "Bo Teste"],
         ),
         (
+            "Ana Mendes,\nBo Test,bo@x.test\n",
+            &["Ana Mendes", "Bo Test <bo@x.test>"],
+        ),
+        (
             "Nomura,\nBo Test,bo@x.test\n",
             &["Bo Test <bo@x.test>", "Nomura"],
         ),
@@ -1299,8 +1303,12 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana@x.test>"],
         ),
         (
-            "Name,Email\nAna Example,Ana Example <ana@x.test>\n",
-            &["Ana Example <ana@x.test>"],
+            "Name,Email\nAna Example,Ana Example <ana@x.test>\nBo Test,c/o ana@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Primeiro nome;Último nome;E-mail\nAna;Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
         ),
         // Two people with one name, by file format.
         (
