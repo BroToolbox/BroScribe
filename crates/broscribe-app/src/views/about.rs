@@ -24,7 +24,7 @@ use gpui::component::{ActiveTheme as _, Disableable as _, Root};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString, Stateful,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, Stateful,
     StatefulInteractiveElement as _, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions, div,
 };
@@ -39,11 +39,11 @@ use crate::ui::{text_line, title, windows};
 /// This executable's version, given to the platform's About reader.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub(super) fn localized_architecture(locale: Locale, os: &str, arch: &str) -> &'static str {
+fn localized_architecture(locale: Locale, os: &str, arch: &str) -> &'static str {
     i18n::t_in(locale, super::settings::about_architecture_key(os, arch))
 }
 
-pub(super) fn localized_translation(locale: Locale, translated: Option<bool>) -> &'static str {
+fn localized_translation(locale: Locale, translated: Option<bool>) -> &'static str {
     let key = match translated {
         Some(true) => Key::SettingsAboutTranslationTranslated,
         Some(false) => Key::SettingsAboutTranslationNative,
@@ -52,11 +52,7 @@ pub(super) fn localized_translation(locale: Locale, translated: Option<bool>) ->
     i18n::t_in(locale, key)
 }
 
-pub(super) fn localized_packaging(
-    locale: Locale,
-    packaging: Packaging,
-    notes: &[LocationNote],
-) -> String {
+fn localized_packaging(locale: Locale, packaging: Packaging, notes: &[LocationNote]) -> String {
     let mut text = i18n::t_in(
         locale,
         match packaging {
@@ -78,7 +74,7 @@ pub(super) fn localized_packaging(
     text
 }
 
-pub(super) fn localized_mismatch(locale: Locale, mismatch: &Mismatch) -> String {
+fn localized_mismatch(locale: Locale, mismatch: &Mismatch) -> String {
     match mismatch {
         Mismatch::AppVersion {
             running,
@@ -106,6 +102,102 @@ pub(super) fn localized_mismatch(locale: Locale, mismatch: &Mismatch) -> String 
         Mismatch::InventoryTarget { .. } => {
             i18n::t_in(locale, Key::SettingsAboutMismatchInventoryTarget).to_owned()
         }
+    }
+}
+
+/// The build facts of the About window and of Settings › About, one node for
+/// each field and its value.
+pub(super) fn build_fact_rows(
+    locale: Locale,
+    facts: &AboutFacts,
+    cx: &App,
+) -> [Stateful<gpui::Div>; 4] {
+    let architecture = &facts.architecture;
+    [
+        (
+            "about-architecture",
+            Key::SettingsAboutArchLabel,
+            localized_architecture(locale, &architecture.os, &architecture.arch).to_owned(),
+        ),
+        (
+            "about-translation",
+            Key::SettingsAboutTranslationLabel,
+            localized_translation(locale, architecture.translated).to_owned(),
+        ),
+        (
+            "about-build",
+            Key::SettingsAboutBuildLabel,
+            build_text_in(locale, &facts.build),
+        ),
+        (
+            "about-installation",
+            Key::SettingsAboutInstallationLabel,
+            localized_packaging(locale, facts.packaging, &facts.location_notes),
+        ),
+    ]
+    .map(|(id, label, value)| fact_row(id, i18n::t_in(locale, label), value, cx))
+}
+
+pub(super) fn mismatch_lines(
+    locale: Locale,
+    facts: &AboutFacts,
+    cx: &App,
+) -> Vec<Stateful<gpui::Div>> {
+    let mismatches = facts.mismatches();
+    let line = |(i, mismatch)| {
+        kit::status_line(
+            format!("about-mismatch-{i}"),
+            kit::StatusKind::Failed,
+            localized_mismatch(locale, mismatch),
+            cx,
+        )
+    };
+    mismatches.iter().enumerate().map(line).collect()
+}
+
+/// How many components the shipped licence inventory names, or why it can't
+/// be read.
+pub(super) fn licence_lines(
+    locale: Locale,
+    licences: &LicenceInventoryState,
+    cx: &App,
+) -> Vec<Stateful<gpui::Div>> {
+    let alert =
+        |id: &'static str, text: String| kit::status_line(id, kit::StatusKind::Failed, text, cx);
+    match licences {
+        LicenceInventoryState::Present(inventory) => {
+            let mut lines = vec![
+                text_line(
+                    "about-licences",
+                    Role::Status,
+                    i18n::plural_in(
+                        locale,
+                        PluralKey::AboutLicensesComponents,
+                        inventory.components as u64,
+                    ),
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            ];
+            if !inventory.complete {
+                lines.push(alert(
+                    "about-licences-incomplete",
+                    i18n::plural_in(
+                        locale,
+                        PluralKey::AboutLicensesIncomplete,
+                        inventory.unresolved as u64,
+                    ),
+                ));
+            }
+            lines
+        }
+        LicenceInventoryState::Missing => vec![alert(
+            "about-licences-missing",
+            i18n::t_in(locale, Key::SettingsAboutLicensesMissing).to_owned(),
+        )],
+        LicenceInventoryState::Invalid { .. } => vec![alert(
+            "about-licences-invalid",
+            i18n::t_in(locale, Key::AboutLicensesInvalid).to_owned(),
+        )],
     }
 }
 
@@ -159,7 +251,7 @@ pub(super) fn agent_protocol_in(locale: Locale, protocol: Option<u32>) -> String
 
 // Reader reasons may include an OS message or parser details. Leave those
 // in the diagnostic report and describe the state here.
-pub(super) fn build_text_in(locale: Locale, build: &BuildInfoState) -> String {
+fn build_text_in(locale: Locale, build: &BuildInfoState) -> String {
     match build {
         BuildInfoState::Present(info) => info.build.to_string(),
         BuildInfoState::Missing => i18n::t_in(locale, Key::SettingsAboutBuildMissing).to_owned(),
@@ -434,13 +526,6 @@ impl AboutView {
     /// and value).
     fn lines(&self, cx: &App) -> Vec<Stateful<gpui::Div>> {
         let locale = i18n::locale(cx);
-        let alert = |id: SharedString, text: String| {
-            crate::ui::kit::status_line(id, crate::ui::kit::StatusKind::Failed, text, cx)
-        };
-        // One "Field: value" node per fact (SYS-40).
-        let fact = |id: &'static str, label: Key, value: String| {
-            fact_row(id, i18n::t_in(locale, label), value, cx)
-        };
         let mut lines = vec![crate::ui::heading(
             "about-build-heading",
             i18n::t_in(locale, Key::AboutBuildHeading),
@@ -456,95 +541,41 @@ impl AboutView {
                 return lines;
             }
             Some(Err(why)) => {
-                lines.push(alert(
-                    "about-unavailable".into(),
+                lines.push(kit::status_line(
+                    "about-unavailable",
+                    kit::StatusKind::Failed,
                     failure_text(
                         i18n::t_in(locale, Key::AboutUnavailable),
                         &core_user_text_in(locale, why),
                         "",
                     ),
+                    cx,
                 ));
                 return lines;
             }
             Some(Ok(facts)) => facts,
         };
-        let architecture = &facts.architecture;
+        lines.extend(build_fact_rows(locale, facts, cx));
         lines.extend([
-            fact(
-                "about-architecture",
-                Key::SettingsAboutArchLabel,
-                localized_architecture(locale, &architecture.os, &architecture.arch).to_owned(),
-            ),
-            fact(
-                "about-translation",
-                Key::SettingsAboutTranslationLabel,
-                localized_translation(locale, architecture.translated).to_owned(),
-            ),
-            fact(
-                "about-build",
-                Key::SettingsAboutBuildLabel,
-                build_text_in(locale, &facts.build),
-            ),
-            fact(
-                "about-installation",
-                Key::SettingsAboutInstallationLabel,
-                localized_packaging(locale, facts.packaging, &facts.location_notes),
-            ),
-            fact(
+            fact_row(
                 "about-signing",
-                Key::AboutSigning,
+                i18n::t_in(locale, Key::AboutSigning),
                 signature_line_in(locale, &facts.signature),
+                cx,
             ),
-            fact(
+            fact_row(
                 "about-notarization",
-                Key::AboutNotarization,
-                notarization_line_in(locale, facts.signature.notarization).to_owned(),
+                i18n::t_in(locale, Key::AboutNotarization),
+                notarization_line_in(locale, facts.signature.notarization),
+                cx,
             ),
         ]);
-        lines.extend(facts.mismatches().iter().enumerate().map(|(i, mismatch)| {
-            alert(
-                format!("about-mismatch-{i}").into(),
-                localized_mismatch(locale, mismatch),
-            )
-        }));
+        lines.extend(mismatch_lines(locale, facts, cx));
         lines.push(crate::ui::heading(
             "about-licences-heading",
             i18n::t_in(locale, Key::SettingsAboutThirdPartyLicenses),
         ));
-        match &facts.licences {
-            LicenceInventoryState::Present(inventory) => {
-                lines.push(
-                    text_line(
-                        "about-licences",
-                        Role::Status,
-                        i18n::plural_in(
-                            locale,
-                            PluralKey::AboutLicensesComponents,
-                            inventory.components as u64,
-                        ),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                );
-                if !inventory.complete {
-                    lines.push(alert(
-                        "about-licences-incomplete".into(),
-                        i18n::plural_in(
-                            locale,
-                            PluralKey::AboutLicensesIncomplete,
-                            inventory.unresolved as u64,
-                        ),
-                    ));
-                }
-            }
-            LicenceInventoryState::Missing => lines.push(alert(
-                "about-licences-missing".into(),
-                i18n::t_in(locale, Key::SettingsAboutLicensesMissing).to_owned(),
-            )),
-            LicenceInventoryState::Invalid { .. } => lines.push(alert(
-                "about-licences-invalid".into(),
-                i18n::t_in(locale, Key::AboutLicensesInvalid).to_owned(),
-            )),
-        }
+        lines.extend(licence_lines(locale, &facts.licences, cx));
         lines
     }
 }
