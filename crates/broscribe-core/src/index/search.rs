@@ -701,11 +701,18 @@ pub(super) fn people_texts(
     Ok(out)
 }
 
-/// The first person whose indexed texts hold most of the words marked in
-/// `people` ([`MATCHED_PEOPLE`]), each counted once: an address may repeat a
-/// name. A linked person's roster entries and profile count together. `None`
-/// when the texts are not the indexed ones or every match spans two of them.
-fn matched_person(people: &str, texts: Vec<(Option<String>, String, String)>) -> Option<String> {
+/// The first person whose indexed texts hold most of the words of `query`
+/// whole, then most of the words marked in `people` ([`MATCHED_PEOPLE`]), each
+/// counted once: an address may repeat a name. A linked person's roster
+/// entries and profile count together. `None` when the texts are not the
+/// indexed ones or every match spans two of them.
+fn matched_person(
+    query: &str,
+    people: &str,
+    texts: Vec<(Option<String>, String, String)>,
+) -> Option<String> {
+    let query = fold_search_text(query);
+    let query: HashSet<_> = search_words(&query).map(str::to_owned).collect();
     let mut plain = String::with_capacity(people.len());
     let mut matches = Vec::new();
     for (i, part) in people.split('\u{1f}').enumerate() {
@@ -741,7 +748,7 @@ fn matched_person(people: &str, texts: Vec<(Option<String>, String, String)>) ->
         .into_iter()
         .filter(|(_, name, words)| !name.is_empty() && !words.is_empty())
         .rev() // `max_by_key` keeps the last of equals
-        .max_by_key(|(.., words)| words.len())
+        .max_by_key(|(.., words)| (words.intersection(&query).count(), words.len()))
         .map(|(_, name, _)| name)
 }
 
@@ -1529,6 +1536,7 @@ impl Index {
                     .conn
                     .prepare_cached("SELECT meeting_id FROM windows WHERE id = ?1")
                     .map_err(db)?;
+                let mut best = Vec::new();
                 for (key, item) in self.fused_ranking(q, fts_text.as_deref(), &voices)? {
                     if best.len() == limit {
                         break;
@@ -1536,7 +1544,6 @@ impl Index {
                     let Some(mid_str) = win_meeting_stmt
                         .query_row([&key.window], |r| r.get::<_, String>(0))
                         .optional()
-                let mut best = Vec::new();
                         .map_err(db)?
                     else {
                         continue;
@@ -1545,6 +1552,8 @@ impl Index {
                         best.push((key, item));
                     }
                 }
+                let best = self.fused_hits(q, fts_text.as_deref(), best)?;
+                hits.extend(best.into_iter().map(|(_, hit)| hit));
             } else {
                 let Ok(Some(text)) = text_match(q) else {
                     return Ok(Vec::new());
@@ -1552,8 +1561,6 @@ impl Index {
                 let meetings = self.dated_meetings();
                 let mut sql = Sql::new(format!(
                     "SELECT u.id, m.id
-                let best = self.fused_hits(q, fts_text.as_deref(), best)?;
-                hits.extend(best.into_iter().map(|(_, hit)| hit));
                      FROM utterances_fts
                      JOIN utterances u ON u.id = utterances_fts.rowid
                      JOIN {meetings} m ON m.id = u.meeting_id
@@ -2397,6 +2404,7 @@ impl Index {
             // No word holds `*`, so it can mark the one that may go on.
             last.push('*');
         }
+        let terms: BTreeSet<_> = words.into_iter().collect();
         let terms = serde_json::to_string(&terms)
             .map_err(|error| Error::Internal(format!("search terms: {error}")))?;
         self.conn
@@ -2404,7 +2412,6 @@ impl Index {
                 "search_has_word",
                 2,
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        let terms: BTreeSet<_> = words.into_iter().collect();
                 |args| {
                     let field = fold_search_text(args.get_raw(0).as_str()?);
                     let term = args.get_raw(1).as_str()?;
@@ -2538,7 +2545,7 @@ impl Index {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(db)?
         };
-        self.hydrate_meeting_hits(rows, voices)
+        self.hydrate_meeting_hits(q, rows, voices)
     }
 
     /// One page of [`Index::search_meetings`]: the same meetings in the same
@@ -2638,7 +2645,7 @@ impl Index {
                     started_keys.push(r.get::<_, String>(11).map_err(db)?);
                 }
             }
-            let hits = self.hydrate_meeting_hits(raw_rows, voices)?;
+            let hits = self.hydrate_meeting_hits(q, raw_rows, voices)?;
             return Ok(hits
                 .into_iter()
                 .zip(started_keys)
@@ -2725,7 +2732,7 @@ impl Index {
                 row,
             });
         }
-        let hits = self.hydrate_meeting_hits(raw_rows, voices)?;
+        let hits = self.hydrate_meeting_hits(q, raw_rows, voices)?;
         Ok(hits.into_iter().zip(page_keys).collect())
     }
 
@@ -2899,6 +2906,7 @@ impl Index {
     /// per-row queries.
     fn hydrate_meeting_hits(
         &self,
+        q: &SearchQuery,
         rows: Vec<MeetingRaw>,
         voices: &MeetingVoices,
     ) -> Result<Vec<MeetingHit>> {
@@ -2969,7 +2977,8 @@ impl Index {
                     .and_then(|people| people.contains('\u{1f}').then_some(people))
                     .map(|people| {
                         let texts = people_texts(&self.conn, &id, relations)?;
-                        Ok::<_, Error>(matched_person(&people, texts))
+                        let query = q.text.as_deref().unwrap_or_default();
+                        Ok::<_, Error>(matched_person(query, &people, texts))
                     })
                     .transpose()?
                     .flatten(),

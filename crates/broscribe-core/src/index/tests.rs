@@ -738,6 +738,36 @@ fn a_word_being_typed_also_matches_the_words_it_starts() {
 }
 
 #[test]
+fn the_matched_person_holds_the_whole_word_before_a_longer_one() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut meeting = meetings().remove(0);
+    meeting.participants = ["Tomas Silva", "Tom Reed"]
+        .map(|name| Participant {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+        .into();
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        Index::rebuild(tx)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    for (words, person) in [("tom", "Tom Reed"), ("toma", "Tomas Silva")] {
+        let query = SearchQuery {
+            prefix: true,
+            ..text(words)
+        };
+        let page = idx.search_meetings_page(&query, &CursorRequest::first(5));
+        for hits in [idx.search_meetings(&query).unwrap(), page.unwrap().items] {
+            assert_eq!(hits[0].matched_person.as_deref(), Some(person), "{words}");
+        }
+    }
+}
+
+#[test]
 fn reader_keeps_its_snapshot_across_rebuild() {
     let (_tmp, lib) = setup();
     drop(index_incrementally(&lib));
