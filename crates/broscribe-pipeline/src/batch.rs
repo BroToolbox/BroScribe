@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages, segment_runs};
-use crate::audio::{decode_16k, file_sha256};
+use crate::audio::{CheckedFiles, decode_16k};
 use crate::finish::{
     CachedPeopleSamples, file_mtime, finish_meeting_with_cache, meeting_json_version,
     title_from_path,
@@ -654,6 +654,8 @@ struct Run<'r, 'a> {
     canonical: std::cell::RefCell<CanonicalIndex>,
     /// People after seeding, for matching hints and participants.
     people: Vec<Person>,
+    /// The entries' files as hashed before the first analysis.
+    checked: std::cell::RefCell<CheckedFiles>,
     encoder: Option<&'r dyn broscribe_platform::AudioEncoder>,
     redact_decode_errors: bool,
 }
@@ -719,6 +721,7 @@ fn import_manifest_inner(
     // later one is reported as its own failure instead.
     let canonical_index = CanonicalIndex::build(env.lib)?;
     let mut keys: BTreeMap<String, usize> = BTreeMap::new();
+    let mut checked = CheckedFiles::default();
     let inputs: Vec<_> = manifest
         .meetings
         .iter()
@@ -732,7 +735,7 @@ fn import_manifest_inner(
             if !e.audio_path.is_file() {
                 return Err(Error::NotFound(e.audio_path.display().to_string()));
             }
-            let hash = entry_hash(e)?;
+            let hash = hash_entry(e, &mut checked)?;
             canonical_index.check(&hash, e.source_id.as_deref())?;
             let key = e.source_id.clone().unwrap_or_else(|| hash.sha256.clone());
             if let Some(first) = keys.get(&key) {
@@ -805,6 +808,7 @@ fn import_manifest_inner(
         queue.clone(),
         &batch,
         inputs,
+        checked,
         canonical_index,
         summary,
         redact_decode_errors,
@@ -827,6 +831,7 @@ fn run_sealed(
     queue: Queue,
     batch: &BatchFile,
     inputs: Vec<Result<EntryHash>>,
+    checked: CheckedFiles,
     canonical_index: CanonicalIndex,
     mut summary: BatchSummary,
     redact_decode_errors: bool,
@@ -842,6 +847,7 @@ fn run_sealed(
         canonical: std::cell::RefCell::new(canonical_index),
         encoder: Some(opts.encoder.as_ref()),
         redact_decode_errors,
+        checked: std::cell::RefCell::new(checked),
         people: env.lib.list_people()?,
     };
 
@@ -931,8 +937,12 @@ impl EntryHash {
 /// first file. Hints and source paths do not change audio identity; neither
 /// does writing the default track 0 as `null` or as `0`.
 pub fn entry_hash(entry: &ManifestMeeting) -> Result<EntryHash> {
+    hash_entry(entry, &mut CheckedFiles::default())
+}
+
+fn hash_entry(entry: &ManifestMeeting, checked: &mut CheckedFiles) -> Result<EntryHash> {
     if entry.sources.is_empty() {
-        let (sha256, bytes) = file_sha256(&entry.audio_path)?;
+        let (sha256, bytes) = checked.hash(&entry.audio_path)?;
         return Ok(EntryHash {
             sha256,
             bytes,
@@ -943,7 +953,7 @@ pub fn entry_hash(entry: &ManifestMeeting) -> Result<EntryHash> {
     let mut files = Vec::with_capacity(entry.sources.len());
     let mut bytes = 0u64;
     for source in &entry.sources {
-        let (sha, size) = file_sha256(&source.path)?;
+        let (sha, size) = checked.hash(&source.path)?;
         bytes = bytes.saturating_add(size);
         files.push(sha);
     }
@@ -1077,6 +1087,7 @@ pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> 
             batch: batch.id,
             started_at: batch.created_at,
             canonical: std::cell::RefCell::new(CanonicalIndex::default()),
+            checked: Default::default(),
             people: Vec::new(),
             encoder: None,
             redact_decode_errors: false,
@@ -1242,6 +1253,20 @@ impl Run<'_, '_> {
                 }
             })
             .collect()
+    }
+
+    /// The entry's files may have been replaced since the batch hashed them,
+    /// before its first analysis: what was read from them is saved only while
+    /// they still hold what `hash` records.
+    fn check_unchanged(&self, entry: &ManifestMeeting, hash: &EntryHash) -> Result<()> {
+        let mut checked = self.checked.borrow_mut();
+        if entry.sources.is_empty() {
+            return checked.check(&entry.audio_path, &hash.sha256, hash.bytes);
+        }
+        for (source, sha) in entry.sources.iter().zip(&hash.files) {
+            checked.check(&source.path, sha, 0)?;
+        }
+        Ok(())
     }
 
     /// Returns how many hinted people were dropped as forgotten meanwhile.
@@ -1501,26 +1526,17 @@ impl Run<'_, '_> {
                 saved_recording.original_path = None;
             }
             meeting.recording = Some(saved_recording);
+            if staged.is_none() || !entry.sources.is_empty() {
+                self.check_unchanged(entry, hash)?;
+            }
             if !entry.sources.is_empty() {
-                // The sources may have changed since the batch hashed them,
-                // before or after they were decoded: hash them again now and
-                // publish only when they still hold what `sha` records. Every
-                // source hash recorded comes from this one pass. (A change
-                // undone before this pass goes unseen.)
-                let current = entry_hash(entry)?;
-                if current.sha256 != sha {
-                    return Err(Error::Internal(format!(
-                        "the sources of {} do not match what was analysed; import it again",
-                        path.display()
-                    )));
-                }
                 let rec = meeting.recording.as_mut().expect("recording set");
                 rec.source_sha256 = Some(sha.to_owned());
                 if handling == Handling::Reference {
                     rec.sources = entry
                         .sources
                         .iter()
-                        .zip(current.files)
+                        .zip(hash.files.iter().cloned())
                         .map(|(s, sha256)| schema::RecordingSource {
                             path: s.path.clone(),
                             track_index: s.audio_track_index.unwrap_or(0),
@@ -1655,6 +1671,7 @@ impl Run<'_, '_> {
                 env.decoders.probe(path).ok().and_then(|i| i.created_at),
             )
         };
+        self.check_unchanged(entry, hash)?;
         let original = existing
             .recording
             .as_ref()

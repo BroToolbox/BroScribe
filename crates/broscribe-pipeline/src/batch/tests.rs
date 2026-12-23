@@ -9,6 +9,7 @@ use broscribe_models::SpeakerEmbedder;
 use chrono::DateTime;
 
 use super::*;
+use crate::audio::file_sha256;
 use crate::import::{ImportOptions, import_file};
 use crate::manifest::{ManifestParticipant, ManifestPerson, SpeakerHint};
 use crate::testutil::{Fixture, models};
@@ -839,6 +840,48 @@ fn a_file_changed_after_hashing_is_never_published_as_its_copy() {
     let dir = fx.lib.meeting_dir(&meeting.id).unwrap();
     assert_eq!(std::fs::read(dir.join(&recording.path)).unwrap(), current);
     assert_eq!(recording.sha256, file_sha256(&path).unwrap().0);
+}
+
+/// A long manifest hashes every file first. One replaced before its turn is
+/// neither imported in place nor used to learn a hinted voice.
+#[test]
+fn a_file_replaced_while_an_earlier_entry_runs_teaches_nothing() {
+    for existing in [false, true] {
+        let mut fx = Fixture::new();
+        calibrated(&mut fx, None);
+        let first = fx.wav("first.wav", &[(Some(1), 4.0), (Some(2), 4.0)]);
+        let second = fx.wav("second.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+        let options = BatchOptions {
+            handling: Some(Handling::Reference),
+            ..Default::default()
+        };
+        if existing {
+            let man = manifest(Vec::new(), vec![entry(1, &second, 2, Vec::new())]);
+            let s = import_manifest(&fx.env(), &mut models(), &man, &options).unwrap();
+            assert!(s.failed.is_empty(), "{:?}", s.failed);
+        }
+        let hints = vec![hint(Some("Ana Example"), false, &[(0.0, 4.0)])];
+        let mut man = manifest(
+            Vec::new(),
+            vec![entry(0, &first, 1, Vec::new()), entry(1, &second, 2, hints)],
+        );
+        man.id = "second-batch".into();
+        let mut m = models();
+        m.embedder = Box::new(HookEmbedder {
+            inner: m.embedder,
+            hook: Mutex::new(Some(Box::new(move || {
+                crate::testutil::replace_file(&other, &second);
+            }))),
+        });
+        let s = import_manifest(&fx.env(), &mut m, &man, &options).unwrap();
+        assert_eq!(s.failed.len(), 1, "{:?}", s.failed);
+        let refused = &s.failed[0].message;
+        assert!(refused.ends_with(ops::RECORDING_CHANGED), "{refused}");
+        let meetings = fx.lib.list_meeting_dirs().unwrap().len();
+        assert_eq!(meetings, 1 + usize::from(existing));
+        assert!(fx.lib.find_person_by_name("Ana Example").unwrap().is_none());
+    }
 }
 
 /// Files left in the queue's job folders that look like staged audio.

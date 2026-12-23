@@ -43,7 +43,7 @@ use serde::Serialize;
 
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, Turn, analyze, speaker_ids, speaker_ranges};
-use crate::audio::{decode_16k, file_sha256};
+use crate::audio::{CheckedFiles, decode_16k};
 use crate::batch::{HintPick, MeetingFailure, pick_hint_person};
 use crate::finish::{apply_merge, title_from_path};
 use crate::hints::{
@@ -297,8 +297,9 @@ pub fn calibrate(
     // One entry per recording (by SHA-256): the same file listed twice, by
     // the same path or another, would otherwise sit on both sides of a split.
     let mut hinted: Vec<(&ManifestMeeting, String, u64)> = Vec::new();
+    let mut checked = CheckedFiles::default();
     for entry in manifest.meetings.iter().filter(|m| !m.hints.is_empty()) {
-        let (sha, bytes) = match file_sha256(&entry.audio_path) {
+        let (sha, bytes) = match checked.hash(&entry.audio_path) {
             Ok(x) => x,
             Err(e) => {
                 report.failed.push(failure(entry, &e));
@@ -328,6 +329,7 @@ pub fn calibrate(
         let (sha, bytes) = (sha.as_str(), *bytes);
         let analyzed = (|| -> Result<CalData> {
             let decoded = decode_16k(env.decoders, &entry.audio_path)?;
+            checked.check(&entry.audio_path, sha, bytes)?;
             let analysis = analyze(&decoded.samples, models, AnalyzeOptions { run_asr: false })?;
             let groups = group_hints(&entry.hints, &registry.people);
             let ids: Vec<PersonId> = groups
