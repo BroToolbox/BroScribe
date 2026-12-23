@@ -8311,7 +8311,10 @@ mod tests {
             );
             assert_eq!(
                 tree.read(tree.find("reveal-library")).1,
-                NativePlatform::host_platform().reveal_label()
+                crate::i18n::reveal_label_in(
+                    crate::i18n::Locale::EnUs,
+                    NativePlatform::host_platform()
+                )
             );
             assert!(tree.nodes.iter().all(|node| node.name != "Save"));
             view.update(cx, |this, cx| {

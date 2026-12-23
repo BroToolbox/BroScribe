@@ -151,11 +151,6 @@ impl NativePlatform {
         Box::new(imp::MacAppUiReader::default())
     }
 
-    /// Optional non-prompting visual/OCR tile fallback on macOS (design §9).
-    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
-        Self::visual_tile_reader_for(&Self::paths().data_dir())
-    }
-
     /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`.
     pub fn visual_tile_reader_for(
         _data_dir: &std::path::Path,
@@ -289,10 +284,6 @@ impl NativePlatform {
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::WinAppUiReader)
     }
-    /// Optional non-prompting visual/OCR tile fallback on Windows (design §9).
-    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
-        Self::visual_tile_reader_for(&Self::paths().data_dir())
-    }
     /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`.
     pub fn visual_tile_reader_for(
         _data_dir: &std::path::Path,
@@ -407,10 +398,6 @@ impl NativePlatform {
     }
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::LinuxAppUiReader)
-    }
-    /// Optional non-prompting visual/OCR tile fallback on Linux X11 (design §9).
-    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
-        Self::visual_tile_reader_for(&Self::paths().data_dir())
     }
     /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`
     /// so Linux OCR loads `<data_dir>/models/ocrs-latin` when installed.

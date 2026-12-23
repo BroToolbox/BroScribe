@@ -15035,7 +15035,10 @@ mod tests {
                 .map(|node| node.name)
                 .collect::<Vec<_>>()
         };
-        let reveal = NativePlatform::host_platform().reveal_object_label("recording");
+        let reveal = crate::i18n::reveal_recording_in(
+            crate::i18n::Locale::EnUs,
+            NativePlatform::host_platform(),
+        );
         assert_eq!(
             menu(&mut visual),
             [
@@ -15044,7 +15047,7 @@ mod tests {
                 "Copy transcript",
                 "Transcribe again…",
                 "When the recording is deleted",
-                reveal.as_str(),
+                reveal,
                 "Keyboard shortcuts",
                 "Delete meeting"
             ]
@@ -15190,7 +15193,10 @@ mod tests {
             crate::ui::a11y_tree::draw_and_read(window, cx);
         });
         let trigger = view.read_with(&visual, |view, _| view.delete_focus.clone());
-        let reveal = NativePlatform::host_platform().reveal_object_label("recording");
+        let reveal = crate::i18n::reveal_recording_in(
+            crate::i18n::Locale::EnUs,
+            NativePlatform::host_platform(),
+        );
         let commands = [
             "Rename",
             "Change date…",
@@ -15198,7 +15204,7 @@ mod tests {
             "Copy summary",
             "Transcribe again…",
             "When the recording is deleted",
-            reveal.as_str(),
+            reveal,
             "Keyboard shortcuts",
             "Delete meeting",
         ];
@@ -15649,7 +15655,10 @@ mod tests {
         assert!(alert.contains("BroScribe expects it at ") && alert.contains("synthetic.m4a"));
         assert_eq!(
             tree.read(tree.find("recording-show-folder")).1,
-            NativePlatform::host_platform().reveal_object_label("folder")
+            crate::i18n::reveal_folder_in(
+                crate::i18n::Locale::EnUs,
+                NativePlatform::host_platform()
+            )
         );
         assert!(tree.all("playback-bar").is_empty());
         std::fs::write(&path, b"synthetic").unwrap();
