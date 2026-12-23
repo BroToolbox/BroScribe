@@ -2,8 +2,10 @@
 //! (design §11, plan M2 §9.6, §10.1): runs recognition (and, unless `--asr-only`,
 //! diarization and identity) again on the stored recording, keeping
 //! confirmed names, rejections and user-set action statuses. Afterwards:
-//! search vectors and retention for the meeting, then enrichment when
-//! `auto_enrich` applies and the existing enrichment became stale.
+//! search vectors and retention for the meeting, then enrichment when the
+//! setting for the meeting's source (`auto_enrich` for an import,
+//! `auto_enrich_recorded_opt_in` for a recording) approved it when the
+//! transcript was saved and still does, and it has no current one.
 //!
 //! The run holds the meeting's `reprocess` queue job under a lease, so it
 //! and a queued reprocessing never run at once (`library_busy`); a worker
@@ -27,13 +29,14 @@ use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::{Error, Library, MeetingId, Result};
 use broscribe_models::{Registry, Role};
 use broscribe_pipeline::Env;
+use broscribe_pipeline::enrich::ApprovalAtSave;
 use broscribe_pipeline::reprocess::{
     AUTO_LANGUAGE, InteractiveReprocess, ReprocessOptions, SpeechProfile,
     enqueue_reprocess_request, profile_named, run_reprocess_interactive,
 };
 use serde_json::json;
 
-use super::enrich::watch_interrupts;
+use super::enrich::{Approval, watch_interrupts};
 use super::meeting_id;
 use crate::cli::ReprocessArgs;
 use crate::{Ctx, to_value};
@@ -117,6 +120,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
         execution: &deps.execution,
         progress: Some(ctx.pipeline_progress()),
     };
+    let source = lib.load_meeting(&id)?.source;
+    let data_dir = ctx.data_dir().to_owned();
+    let approval = ApprovalAtSave::new(&data_dir, source);
     let cancelled = Arc::new(AtomicBool::new(false));
     watch_interrupts(cancelled.clone(), STOP_NOTICE, ctx.background_notes());
     let ran = run_reprocess_interactive(
@@ -130,6 +136,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
         deps.models.as_ref(),
         &cancelled,
         Some(&search),
+        &|| approval.read(),
     )?;
     let out = match ran {
         InteractiveReprocess::Ran(out) => out,
@@ -160,8 +167,13 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
         let publications = std::slice::from_ref(publication);
         super::retain_publications(ctx, &lib, publications);
         if out.needs_enrichment {
-            enrichment =
-                super::enrich::queue_after_import(ctx, &lib, &config, publications, None, false);
+            enrichment = super::enrich::queue_after_import(
+                ctx,
+                &lib,
+                publications,
+                Approval::AtSave(&approval),
+                false,
+            );
         }
     }
     let mut value = to_value(&out)?;

@@ -5,7 +5,7 @@ mod editor;
 mod filter_picker;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::time::Duration;
 
@@ -234,6 +234,8 @@ struct ActionsView {
     resume_focus: Option<Pane>,
     active: bool,
     revisions: (u64, u64),
+    /// Who receives summaries, as last drawn.
+    receivers: String,
     results_revision: Option<(u64, u64)>,
     read: Option<Task<()>>,
     read_error: Option<CopyKey>,
@@ -303,6 +305,13 @@ impl ActionsView {
                         this.read(true, false, cx);
                     }
                 }
+                // The empty page names who receives summaries, which can
+                // change in Settings, another window.
+                let receivers = state.read(cx).summary_receiver_names(this.locale);
+                if receivers != this.receivers {
+                    this.receivers = receivers;
+                    cx.notify();
+                }
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
                 InputEvent::Change => this.words_changed(true, cx),
@@ -342,6 +351,7 @@ impl ActionsView {
             resume_focus: None,
             active: false,
             revisions,
+            receivers: String::new(),
             results_revision: None,
             read: None,
             read_error: None,
@@ -517,6 +527,9 @@ impl ActionsView {
                             if let Some(editor) = this.editor.as_mut() {
                                 editor.initial_owner(&results.catalog);
                             }
+                        }
+                        if results.catalog.is_empty() {
+                            (this.state).update(cx, |state, cx| state.ask_summary_receivers(cx));
                         }
                         this.results = Some(results);
                         this.results_revision = Some(revision);

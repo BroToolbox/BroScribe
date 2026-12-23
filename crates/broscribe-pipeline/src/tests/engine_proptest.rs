@@ -1024,6 +1024,7 @@ impl EngineHarness {
             false,
             &encoder,
             &authority,
+            &|| {},
         );
         let _ = lease.release(&self.lib);
         match res {
@@ -1119,6 +1120,7 @@ impl EngineHarness {
                     false,
                     &encoder,
                     &authority,
+                    &|| {},
                 );
                 FAIL_AT.set(None);
                 assert!(err.is_err(), "RecordAfterRename failpoint must trigger");

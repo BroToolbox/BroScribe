@@ -80,11 +80,21 @@ impl gpui::Render for ActionsView {
                             text_line(
                                 "actions-empty-body",
                                 Role::Label,
-                                t(if none {
-                                    Key::ActionsEmptyBody
+                                if none {
+                                    gpui::SharedString::from(i18n::fmt(
+                                        Key::ActionsEmptyBody,
+                                        &[(
+                                            "destinations",
+                                            &self
+                                                .state
+                                                .read(cx)
+                                                .summary_receiver_names(self.locale),
+                                        )],
+                                        cx,
+                                    ))
                                 } else {
-                                    Key::ActionsChangeFilters
-                                }),
+                                    t(Key::ActionsChangeFilters).into()
+                                },
                             )
                             .whitespace_normal(),
                             none,

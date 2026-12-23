@@ -1064,7 +1064,11 @@ impl Server {
         self.command_read(
             &ctx,
             Command::Settings {
-                action: SettingsCmd::AutomaticSummaries { value: None },
+                action: SettingsCmd::AutomaticSummaries {
+                    value: None,
+                    recorded: None,
+                    expect_providers: None,
+                },
             },
             None,
         )

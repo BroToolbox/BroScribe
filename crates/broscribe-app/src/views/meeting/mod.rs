@@ -44,7 +44,7 @@ mod follow_up;
 mod header;
 mod history;
 mod overview;
-mod recording_actions;
+pub(crate) mod recording_actions;
 use recording_actions::RecordingResult;
 mod render;
 mod saved_transcript;

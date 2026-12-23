@@ -164,6 +164,23 @@ fn generation_run(kind: &str) -> Option<String> {
         .then(|| format!("{:032x}", rand::random::<u128>()))
 }
 
+/// Whether the waiting generation `job` could only be refused where the
+/// automatic `input` can run: it was queued for an earlier transcript, or
+/// automatically under an approval withdrawn since. A request that can still
+/// run is the user's, with its provider and instructions.
+fn outdated_generation(job: &Job, input: &serde_json::Value) -> bool {
+    use crate::publication::TranscriptRevision;
+    let approval = |input: &serde_json::Value| input["provider_confirmation"].clone();
+    matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+        && job.state == JobState::Queued
+        && !job.is_interactive()
+        && input["auto"] == true
+        && TranscriptRevision::deserialize(&input["publication_revision"]).is_ok_and(|revision| {
+            !revision.is_read_by(&job.input)
+                || job.input["auto"] == true && approval(&job.input) != approval(input)
+        })
+}
+
 /// Lease token a revoked job keeps: matches no holder.
 pub(crate) const REVOKED_TOKEN: &str = "revoked";
 
@@ -1050,6 +1067,8 @@ impl Queue {
     /// and attempts. A playback request means the caller needs a usable cache,
     /// so completed playback work can also be queued again. Repeating an
     /// explicit name likewise requests fresh samples after a completed job.
+    /// An automatic summary or template takes the place of a waiting one that
+    /// could only be refused ([`outdated_generation`]).
     pub fn enqueue(
         &self,
         tx: &mut WriteTx<'_>,
@@ -1071,7 +1090,8 @@ impl Queue {
                             && input.get("live_promotion_at").is_none()
                             && (input.get("naming_revision").is_some()
                                 || (input.get("lines").is_some()
-                                    && input["preserve_existing_samples"] == false))));
+                                    && input["preserve_existing_samples"] == false))))
+                    || outdated_generation(&job, &input);
                 if job.state != JobState::Done || rebuild {
                     require_job_profile(tx.library(), &job)?;
                 }

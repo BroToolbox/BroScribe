@@ -1014,13 +1014,13 @@ fn embedding_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
 
 /// Holds the first embedding request: `arrived` is signalled when it came
 /// in, and it is answered once `release` is.
-struct Gate {
-    arrived: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+pub(super) struct Gate {
+    pub(super) arrived: std::sync::mpsc::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
 }
 
 /// [`embedding_server`], its first request held by `gate`.
-fn embedding_server_gated(
+pub(super) fn embedding_server_gated(
     mut gate: Option<Gate>,
 ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1083,7 +1083,7 @@ const MERGED: &str = "We should ship the pricing memo Agreed the roadmap looks g
 
 /// Semantic search through the loopback embedding server at `base`, with
 /// the provider enabled and consented (synthetic settings).
-fn use_embedding_server(data: &Path, base: String) {
+pub(super) fn use_embedding_server(data: &Path, base: String) {
     Config::update(data, |config| {
         config.profile.text_embedding = "openai-embeddings".into();
         config.providers.insert(
@@ -2873,6 +2873,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 vec!["settings", "automatic-summaries", "off"],
             ),
             (
+                "set_automatic_summaries",
+                json!({"recorded":false}),
+                vec!["settings", "automatic-summaries", "--recorded", "off"],
+            ),
+            (
                 "set_notification_settings",
                 json!({"calendar_lead_minutes":5,"sound":false}),
                 vec![
@@ -3098,6 +3103,24 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         );
         let kept = ok(&client, "get_summary_instructions", empty()).await;
         assert_eq!(kept["default_template"], "meeting-notes");
+        // Sending every recording starts with a person, who is told where.
+        let on = call(
+            &client,
+            "set_automatic_summaries",
+            json!({"recorded": true}),
+        )
+        .await;
+        assert_eq!(on.is_error, Some(true));
+        let error = &on.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "unsupported");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Settings > Summaries and AI")
+        );
+        let state = ok(&client, "get_automatic_summaries", empty()).await;
+        assert_eq!(state["recorded_meetings"], false);
         // Empty string and unknown template ID fail cleanly with matching codes.
         for (bad, expected_code) in [("", "invalid_input"), ("nonexistent", "not_found")] {
             let reply = call(

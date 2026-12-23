@@ -9136,6 +9136,238 @@ fn enrich_queue_returns_its_job_and_one_request_at_a_time() {
     assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
 }
 
+/// A recorded meeting, and a consented provider at `base_url`.
+fn recorded_meeting(f: &Fixture, base_url: String) -> String {
+    let id = imported_meeting(f, "recorded.wav");
+    f.library()
+        .write(|tx| {
+            let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+            meeting.source = broscribe_core::schema::Source::Recording;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+    Config::update(&f.data_dir(), |config| {
+        config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base_url),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// On is for the providers of now, as the command does it.
+fn switch_recorded_summaries(data: &Path, on: bool) {
+    let registry = broscribe_models::llm::ProviderRegistry::load(data).unwrap();
+    Config::update(data, |config| {
+        let to = broscribe_models::outbound::recorded_recipients(config, &registry)?;
+        config.approve_recorded(on.then_some(&to));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// An approval names its recipients. A provider that is put in front, or that
+/// `models.toml` brings back, gets nothing, neither what waits nor what is
+/// saved next, until the user switches it on again; nor does anyone when the
+/// file holds a word the switch did not write.
+#[test]
+fn recorded_meetings_never_go_to_a_provider_the_user_did_not_approve() {
+    const ENTRY: &str = "[[provider]]\nid = \"local-http\"\nname = \"Second server\"\n\
+        vendor = \"a second test server\"\nruntime = \"openai-compatible-http\"\n\
+        endpoint = \"chat/completions\"\n";
+    for change in ["preferred", "restored", "off", ""] {
+        let [(first, a), (second, b)] = std::array::from_fn(|_| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let base = format!("http://{}/v1", server.local_addr().unwrap());
+            (server, base)
+        });
+        let f = Fixture::new();
+        let id = recorded_meeting(&f, a);
+        let registry = f.data_dir().join("models.toml");
+        Config::update(&f.data_dir(), |config| {
+            let mut provider = config.providers["openai-http"].clone();
+            provider.base_url = Some(b);
+            config.providers.insert("local-http".into(), provider);
+            if change == "preferred" {
+                config.profile.llm = vec!["openai-http".into()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        if change == "preferred" {
+            std::fs::write(&registry, ENTRY).unwrap();
+        }
+        let on = ["settings", "automatic-summaries", "--recorded", "on"];
+        let approved = f.json(&on);
+        assert_eq!(approved["recorded_meetings"], true, "{approved}");
+        assert!(!approved["providers"].to_string().contains("Second server"));
+        assert!(f.json(&["reprocess", &id])["enrichment"]["queued"].is_array());
+
+        match change {
+            // MCP `prefer_provider` runs this command.
+            "preferred" => drop(f.json(&["providers", "prefer", "local-http"])),
+            "restored" => std::fs::write(&registry, ENTRY).unwrap(),
+            word => drop(
+                Config::update(&f.data_dir(), |config| {
+                    config.auto_enrich_recorded_opt_in = Some(word.into());
+                    Ok(())
+                })
+                .unwrap(),
+            ),
+        }
+        f.json(&["queue", "work"]);
+        let answer = f.json(&["reprocess", &id]);
+        assert!(answer["enrichment"].is_null(), "{change:?}: {answer}");
+        f.json(&["queue", "work"]);
+        for server in [&first, &second] {
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{change:?}"
+            );
+        }
+        let now = f.json(&["settings", "automatic-summaries"]);
+        assert_eq!(now["recorded_meetings"], false, "{change:?}: {now}");
+        let named = now["providers"][0].as_str().unwrap();
+        let joined = matches!(change, "preferred" | "restored");
+        assert_eq!(named.starts_with("Second server"), joined, "{now}");
+        assert_eq!(f.json(&on)["recorded_meetings"], true);
+        assert!(f.json(&["reprocess", &id])["enrichment"]["queued"].is_array());
+    }
+}
+
+/// A command line tool can name its server in an argument. With another one
+/// there, the same tool gets nothing until the user switches it on again. One
+/// without a name is shown by its ID.
+#[cfg(unix)]
+#[test]
+fn recorded_meetings_never_go_to_another_server_of_the_same_tool() {
+    let f = Fixture::new();
+    let id = recorded_meeting(&f, "http://127.0.0.1:9/v1".into());
+    let (bin, sent) = (f.tmp.path().join("fakebin"), f.tmp.path().join("sent"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in --version) echo 'tool 1.0.0'; exit 0;; --help) echo '  -p'; exit 0;; esac\n\
+         printf '%s\\n' \"$*\" >> '{}'\n\
+         cat > /dev/null\n\
+         printf '%s\\n' '{{\"summary\":\"Synthetic.\",\"topics\":[],\"keywords\":[],\"tags\":[],\"decisions\":[],\"actions\":[]}}'\n",
+        sent.display()
+    );
+    broscribe_platform::fakes::write_script(&bin.join("synthetic-tool"), script);
+    let server = |name: &str| {
+        let entry = format!(
+            "[[provider]]\nid = \"synthetic-tool\"\nname = \" \"\nvendor = \"Nobody\"\n\
+             runtime = \"agent-cli\"\nbinary = \"synthetic-tool\"\nprompt_transport = \"stdin\"\n\
+             args = [{{ flag = \"-p\", need = \"required\" }}]\n\
+             trailing_args = [\"--server\", \"{name}\"]\n"
+        );
+        std::fs::write(f.data_dir().join("models.toml"), entry).unwrap();
+    };
+    let sent_to = |name: &str| {
+        let sent = std::fs::read_to_string(&sent).unwrap_or_default();
+        sent.matches(&format!("--server {name}")).count()
+    };
+    let summarize = || {
+        // As for a new recording: nothing summarized yet.
+        f.library()
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+                meeting.enrichment = None;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let queued = f.json(&["reprocess", &id])["enrichment"]["queued"].is_array();
+        // A queued job looks for tools on the PATH of its process.
+        let work = std::process::Command::new(env!("CARGO_BIN_EXE_broscribe"))
+            .args(["--json", "--library"])
+            .arg(f.library().root())
+            .args(["queue", "work"])
+            .env("BROSCRIBE_DATA_DIR", f.data_dir())
+            .env("HOME", f.tmp.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(work.status.success(), "{work:?}");
+        queued
+    };
+    server("a");
+    f.json(&["providers", "enable", "synthetic-tool", "--accept"]);
+    f.json(&["providers", "disable", "openai-http"]);
+    let on = ["settings", "automatic-summaries", "--recorded", "on"];
+    assert_eq!(
+        f.json(&on)["providers"],
+        serde_json::json!(["synthetic-tool"])
+    );
+    assert!(summarize());
+    assert_eq!((sent_to("a"), sent_to("b")), (1, 0));
+
+    server("b");
+    let queued = summarize();
+    assert_eq!((queued, sent_to("a"), sent_to("b")), (false, 1, 0));
+    let now = f.json(&["settings", "automatic-summaries"]);
+    assert_eq!(now["recorded_meetings"], false, "{now}");
+    f.json(&on);
+    assert!(summarize());
+    assert_eq!((sent_to("a"), sent_to("b")), (1, 1));
+}
+
+/// Reprocessing a recorded meeting follows the setting for recorded meetings,
+/// never the one for imports.
+#[test]
+fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
+    let f = Fixture::new();
+    let id = recorded_meeting(&f, "http://127.0.0.1:9/v1".into());
+    for recorded in [false, true] {
+        switch_recorded_summaries(&f.data_dir(), recorded);
+        let queued = &f.json(&["reprocess", &id])["enrichment"]["queued"];
+        assert_eq!(queued.is_array(), recorded, "{queued}");
+    }
+}
+
+/// What counts is the approval while the transcript was saved: one switched on
+/// while Search still embeds that transcript is for later ones.
+#[test]
+fn reprocess_never_sends_a_transcript_saved_while_that_was_off() {
+    use super::mcp::{Gate, embedding_server_gated, use_embedding_server};
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let f = Fixture::new();
+    let base = format!("http://{}/v1", provider.local_addr().unwrap());
+    let id = recorded_meeting(&f, base);
+    let (arrived_tx, arrived) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (search, _) = embedding_server_gated(Some(Gate {
+        arrived: arrived_tx,
+        release: release_rx,
+    }));
+    use_embedding_server(&f.data_dir(), search);
+    let data = f.data_dir();
+    let switch = std::thread::spawn(move || {
+        arrived
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("Search embeds the saved transcript");
+        switch_recorded_summaries(&data, true);
+        release.send(()).unwrap();
+    });
+    let answer = f.json(&["reprocess", &id]);
+    switch.join().unwrap();
+    assert!(answer["enrichment"].is_null(), "{answer}");
+    f.json(&["queue", "work"]);
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 /// CL03: `reprocess` runs through the meeting's leased `reprocess` job (a
 /// finished run leaves no job behind), and a reprocessing already queued
 /// for the meeting refuses the synchronous one (`library_busy`) instead of

@@ -1270,7 +1270,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set whether automatic summaries are permitted through consented providers.",
+        description = "Automatic summaries: `enabled` for imports, `recorded: false` stops those of recorded meetings.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1280,13 +1280,20 @@ impl Server {
     async fn set_automatic_summaries(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ToggleInput>,
+        Parameters(p): Parameters<AutomaticSummariesInput>,
     ) -> CallToolResult {
+        if p.enabled.is_none() && p.recorded.is_none() {
+            return reply::<Value>(Err(Error::InvalidInput(
+                "pass `enabled`, `recorded` or both".into(),
+            )));
+        }
         self.command_write(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::AutomaticSummaries {
-                    value: Some(on_off(p.enabled)),
+                    value: p.enabled.map(on_off),
+                    recorded: p.recorded.map(on_off),
+                    expect_providers: None,
                 },
             },
             None,

@@ -8,7 +8,7 @@ use std::time::Duration;
 use broscribe_core::{Error, Result};
 use serde_json::Value;
 
-use super::json::check_schema;
+use super::reply::check_reply;
 use super::{Completion, LlmProvider};
 
 #[derive(Debug)]
@@ -84,9 +84,9 @@ impl LlmProvider for FakeLlm {
             .expect("fake lock")
             .push(prompt.to_string());
         let next = self.replies.lock().expect("fake lock").pop_front();
-        let reply = next
+        let mut reply = next
             .unwrap_or_else(|| Err(Error::Inference(format!("{}: no scripted reply", self.id))))?;
-        check_schema(&reply, schema).map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
+        check_reply(&mut reply, schema).map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
         Ok(Completion {
             value: reply,
             reported_model: self.reported_model.clone(),

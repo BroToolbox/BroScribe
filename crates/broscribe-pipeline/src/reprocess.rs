@@ -174,6 +174,7 @@ pub(crate) fn run_reprocess_job_leased(
         cache,
         lease,
         None,
+        &|| {},
     )
 }
 
@@ -196,7 +197,10 @@ pub enum InteractiveReprocess {
 /// reservation and the claim keeps it ([`InteractiveReprocess::Queued`]).
 /// `cancelled` is checked before the run and again before the commit: once
 /// set, nothing is saved, the job is failed ("interrupted", never re-run)
-/// and the error code is `interrupted`.
+/// and the error code is `interrupted`. `saving` is called just before the
+/// transcript is written, under the library lock
+/// ([`crate::enrich::ApprovalAtSave`]).
+#[allow(clippy::too_many_arguments)]
 pub fn run_reprocess_interactive(
     env: &Env<'_>,
     meeting_id: &MeetingId,
@@ -205,6 +209,7 @@ pub fn run_reprocess_interactive(
     models: &dyn ModelProvider,
     cancelled: &AtomicBool,
     search_confirmation: Option<&str>,
+    saving: &dyn Fn(),
 ) -> Result<InteractiveReprocess> {
     let input = ReprocessJobInput {
         meeting_id: meeting_id.clone(),
@@ -225,7 +230,7 @@ pub fn run_reprocess_interactive(
             // The input as claimed: the reservation's, unless another request
             // replaced it before the claim.
             let claimed = ReprocessJobInput::parse(&lease.claimed_job().input)?;
-            run_input(env, &claimed, models, None, lease, Some(cancelled))
+            run_input(env, &claimed, models, None, lease, Some(cancelled), saving)
         })?;
     Ok(match ran {
         Some(out) => InteractiveReprocess::Ran(Box::new(out)),
@@ -325,6 +330,7 @@ fn run_input(
     cache: Option<&mut crate::worker::WorkerModels>,
     lease: &LeaseHandle,
     cancelled: Option<&AtomicBool>,
+    saving: &dyn Fn(),
 ) -> Result<ReprocessOutcome> {
     let meeting = env.lib.load_meeting(&input.meeting_id)?;
     if !audio_available(env.lib, &meeting)? {
@@ -371,6 +377,7 @@ fn run_input(
             lease,
             input.search_confirmation.as_deref().unwrap_or_default(),
             cancelled,
+            saving,
             &mut checked,
         )
     };
@@ -662,6 +669,7 @@ pub(crate) fn reprocess(
                 lease,
                 "",
                 None,
+                &|| {},
                 checked,
             )
         },
@@ -680,6 +688,7 @@ fn reprocess_published(
     lease: &LeaseHandle,
     search_confirmation: &str,
     cancelled: Option<&AtomicBool>,
+    saving: &dyn Fn(),
     checked: &mut CheckedFiles,
 ) -> Result<ReprocessOutcome> {
     let interrupted = || {
@@ -744,6 +753,7 @@ fn reprocess_published(
         let regions =
             transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources, checked)?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
+            saving();
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
                 return Err(e);
@@ -974,6 +984,7 @@ fn reprocess_published(
         };
         let mut me_changed = false;
         let published = lease.commit(env.lib, JobState::Done, |tx, _| {
+            saving();
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
                 return Err(e);
@@ -2758,6 +2769,7 @@ mod tests {
                 &SpeechOnly,
                 &AtomicBool::new(false),
                 None,
+                &|| {},
             )
             .unwrap() else {
                 panic!("expected an interactive run")
@@ -2831,6 +2843,7 @@ mod tests {
             &MissingModels,
             &AtomicBool::new(false),
             None,
+            &|| {},
         )
         .unwrap()
         {
@@ -2857,10 +2870,17 @@ mod tests {
             .meeting_id;
         fx.wav("call.wav", &[(Some(2), 3.0)]);
         let idle = AtomicBool::new(false);
-        let opts = ReprocessOptions::default();
-        let error =
-            run_reprocess_interactive(&fx.env(), &id, None, opts, &MissingModels, &idle, None)
-                .unwrap_err();
+        let error = run_reprocess_interactive(
+            &fx.env(),
+            &id,
+            None,
+            ReprocessOptions::default(),
+            &MissingModels,
+            &idle,
+            None,
+            &|| {},
+        )
+        .unwrap_err();
         assert!(ops::is_recording_changed(&error), "{error}");
     }
 
@@ -3582,6 +3602,7 @@ mod tests {
                 &holder,
                 "",
                 None,
+                &|| {},
                 &mut CheckedFiles::default(),
             )
             .unwrap_err();
@@ -3626,6 +3647,7 @@ mod tests {
             &provider,
             &not_cancelled,
             None,
+            &|| {},
         )
         .unwrap_err();
         assert_eq!(err.code(), "library_busy");
@@ -3648,6 +3670,7 @@ mod tests {
             &provider,
             &not_cancelled,
             None,
+            &|| {},
         )
         .unwrap();
         assert!(matches!(&ran, InteractiveReprocess::Ran(out) if out.skipped.is_none()));
@@ -3694,6 +3717,7 @@ mod tests {
             &FakeModelProvider::default(),
             &cancelled,
             None,
+            &|| {},
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
@@ -4071,6 +4095,7 @@ mod tests {
             &provider,
             &not_cancelled,
             None,
+            &|| {},
         )
         .unwrap_err();
         assert_eq!(err.code(), "library_busy");
@@ -4092,6 +4117,7 @@ mod tests {
             &provider,
             &AtomicBool::new(true),
             None,
+            &|| {},
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");

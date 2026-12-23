@@ -53,7 +53,9 @@ use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
     check_translation, complete_with_fallback, translation_schema,
 };
-use broscribe_models::outbound::{JobApproval, RequestScope, llm_confirmation, llm_provider_ids};
+use broscribe_models::outbound::{
+    AutoApproval, JobApproval, RequestScope, llm_confirmation, llm_provider_ids,
+};
 use broscribe_platform::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -405,7 +407,7 @@ fn run_with_providers(
     let only = Some(input.provider.as_str());
     let expected = input.provider_confirmation.as_deref();
     require_job_confirmation(&config, &registry, only, expected)?;
-    check_llm_confirmation(&config, &registry, only, expected)?;
+    check_llm_confirmation(&config, &registry, only, expected, AutoApproval::Manual)?;
     let (providers, refused) = open_llm_providers_at(
         &config,
         &registry,

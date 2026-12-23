@@ -9,7 +9,7 @@ use std::path::Path;
 
 use broscribe_cli::{Deps, run_isolated};
 use broscribe_core::Library;
-use broscribe_core::config::Config;
+use broscribe_core::config::{AutoEnrich, Config, ProviderConfig};
 use broscribe_core::queue::{JobId, Queue};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
@@ -678,6 +678,94 @@ fn settings_lane_configuration_round_trips_through_json() {
         command(&deps, &["settings", "automatic-summaries"]).1["automatic_summaries"],
         false
     );
+    // Recorded meetings have a switch of their own, off until asked for.
+    let (_, both, _) = command(&deps, &["settings", "automatic-summaries", "on"]);
+    assert_eq!(
+        (&both["automatic_summaries"], &both["recorded_meetings"]),
+        (&json!(true), &json!(false))
+    );
+    // It goes on only when it is known who receives them; a refusal saves
+    // nothing, and off always works.
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+        .unwrap()
+        .data_dir;
+    let recorded = |state| {
+        let args = [
+            "settings",
+            "automatic-summaries",
+            "off",
+            "--recorded",
+            state,
+        ];
+        let (code, answer, _) = command(&deps, &args);
+        let saved = Config::load(&data).unwrap();
+        (code, answer, saved)
+    };
+    let (code, _, saved) = recorded("on");
+    assert_ne!(code, 0, "no provider");
+    assert!(saved.recorded_opt_in().is_none() && saved.auto_enrich == AutoEnrich::New);
+    Config::update(&data, |config| {
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let registry = data.join(broscribe_models::registry::USER_REGISTRY_FILE);
+    std::fs::write(&registry, "not a registry").unwrap();
+    let (code, _, saved) = recorded("on");
+    assert_ne!(code, 0, "unreadable registry");
+    assert!(saved.recorded_opt_in().is_none() && saved.auto_enrich == AutoEnrich::New);
+    std::fs::remove_file(&registry).unwrap();
+    // The providers the user was shown, or none saved.
+    let expect = |shown: &str| {
+        let shown = format!("--expect-providers={shown}");
+        let args = [
+            "settings",
+            "automatic-summaries",
+            "--recorded",
+            "on",
+            &shown,
+        ];
+        command(&deps, &args)
+    };
+    let (code, answer, _) = expect("another-list");
+    assert_eq!(
+        (code, &answer["error"]["code"]),
+        (1, &json!("consent_required"))
+    );
+    assert_eq!(Config::load(&data).unwrap().recorded_opt_in(), None);
+    let shown = command(&deps, &["settings", "automatic-summaries"]).1;
+    let shown = shown["provider_confirmation"].as_str().unwrap();
+    assert_eq!(expect(shown).1["recorded_meetings"], true);
+    let first = Config::load(&data).unwrap().recorded_opt_in();
+    let (code, answer, saved) = recorded("on");
+    assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(true)));
+    assert_eq!(answer["automatic_summaries"], false);
+    assert!(
+        answer["providers"][0]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1")
+    );
+    assert!(
+        first.is_some() && saved.recorded_opt_in() == first,
+        "on already"
+    );
+    // Unreadable, nobody knows who receives them: not that nobody does.
+    std::fs::write(&registry, "not a registry").unwrap();
+    let unread = command(&deps, &["settings", "automatic-summaries"]).1;
+    assert!(answer["providers_error"].is_null() && unread["providers_error"].is_string());
+    let (code, answer, saved) = recorded("off");
+    assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(false)));
+    assert!(saved.recorded_opt_in().is_none());
+    std::fs::remove_file(&registry).unwrap();
 
     let words = root.path().join("synthetic-words.txt");
     std::fs::write(&words, "Acorn release\n").unwrap();

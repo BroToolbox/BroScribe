@@ -681,9 +681,10 @@ fn retry<'a>(
     .map(str::to_owned)
     .collect();
     if matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND) {
-        // A retry is still bound to the destination the user confirmed.
+        // A retry is still bound to the destination the user confirmed, but
+        // is a request of its own: without `Config::recorded_opt_in`.
         // Older jobs without a confirmation keep the CLI's consent checks.
-        if let Some(expected) = input("provider_confirmation") {
+        if let Some(expected) = input("provider_confirmation").and_then(|c| c.split('@').next()) {
             args.push(format!("--expect-providers={expected}"));
         }
         if job.input["instructions"].is_string() {
@@ -3053,7 +3054,7 @@ mod tests {
             let mut input = json!({
                 "meeting_id": meeting.id,
                 "provider": "-synthetic",
-                "provider_confirmation": "original-destination",
+                "provider_confirmation": "original-destination@0123456789abcdef",
             });
             if kind == TEMPLATE_KIND {
                 input["template_id"] = "--instructions-stdin".into();

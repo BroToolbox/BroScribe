@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confirmation::Preview;
 use crate::dictation_config::DictationConfig;
-use crate::schema::Handling;
+use crate::schema::{Handling, Source};
 use crate::{Error, Result, fsutil};
 
 pub const CONFIG_FILE: &str = "config.toml";
@@ -109,6 +109,13 @@ pub struct Config {
     pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
+    /// Names the user's choice to have each recorded meeting summarized on
+    /// its own and who receives them (design §8.4), as
+    /// [`Self::recorded_approval`] reads it; absent: only on request. A
+    /// separate key, so an older version ignores it instead of refusing the
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_enrich_recorded_opt_in: Option<String>,
     /// The built-in summary's saved instructions (`[enrichment]`).
     #[serde(skip_serializing_if = "EnrichmentConfig::is_unset")]
     pub enrichment: EnrichmentConfig,
@@ -258,7 +265,8 @@ impl EnrichmentConfig {
 #[serde(default)]
 pub struct TemplatesConfig {
     /// Template IDs run after each automatic enrichment, only when
-    /// `auto_enrich` and a consented provider permit it. Empty by default.
+    /// [`Config::auto_enriches`] and a consented provider permit it. Empty by
+    /// default.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auto: Vec<String>,
 }
@@ -2381,6 +2389,42 @@ impl Config {
         fitted
     }
 
+    /// Whether the user has meetings from `source` summarized without asking
+    /// each time. Not yet permission to send a recorded one: that approval
+    /// names its recipients, which `outbound::auto_approved` compares.
+    pub fn auto_enriches(&self, source: Source) -> bool {
+        match source {
+            Source::Import => self.auto_enrich == AutoEnrich::New,
+            Source::Recording => self.recorded_approval().is_some(),
+        }
+    }
+
+    /// The approval for recorded meetings: its random ID and the fingerprint
+    /// of the providers it was given for. Any other value approves nothing.
+    pub fn recorded_approval(&self) -> Option<(&str, &str)> {
+        let (id, recipients) = (self.auto_enrich_recorded_opt_in.as_deref()?).split_once(' ')?;
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        (hex(id, 32) && hex(recipients, 64)).then_some((id, recipients))
+    }
+
+    /// Approves exactly `recipients` for recorded meetings, or nobody. The
+    /// same ones again keep the approval; off and on again is another one,
+    /// whatever the clock says.
+    pub fn approve_recorded(&mut self, recipients: Option<&str>) {
+        if recipients.is_none() || self.recorded_approval().map(|(_, r)| r) != recipients {
+            self.auto_enrich_recorded_opt_in =
+                recipients.map(|r| format!("{:032x} {r}", rand::random::<u128>()));
+        }
+    }
+
+    /// What the confirmation of a job queued for a recorded meeting ends
+    /// with, so that it is worth nothing once the user switched that off,
+    /// also after they switch it on again. An older version compares the
+    /// whole confirmation and refuses it.
+    pub fn recorded_opt_in(&self) -> Option<String> {
+        self.recorded_approval().map(|(id, _)| format!("@{id}"))
+    }
+
     /// The settings of provider `id`, if any.
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.providers.get(id)
@@ -2853,6 +2897,55 @@ mod tests {
         assert!(c.provider("codex-cli").is_none());
     }
 
+    /// Off and on again is another opt-in, and so is one for other recipients;
+    /// on while on, and any other edit, keeps the one saved.
+    #[test]
+    fn each_switch_on_for_recorded_meetings_is_its_own_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|who| who.repeat(64));
+        let switch = |to: Option<&str>| {
+            Config::update(dir.path(), |c| {
+                c.approve_recorded(to);
+                c.auto_enrich = AutoEnrich::Off;
+                Ok(())
+            })
+            .unwrap();
+            let saved = Config::load(dir.path()).unwrap();
+            assert_eq!(saved.recorded_approval().map(|(_, to)| to), to);
+            saved.recorded_opt_in()
+        };
+        let first = switch(Some(&a));
+        assert!(first.is_some());
+        assert_eq!(switch(Some(&a)), first);
+        let other = switch(Some(&b));
+        assert!(other.is_some() && other != first);
+        assert_eq!(switch(None), None);
+        let second = switch(Some(&b));
+        assert!(second.is_some() && second != other);
+    }
+
+    /// Only what the switch writes is an approval: not a word someone put in
+    /// the file, nor an ID that names nobody.
+    #[test]
+    fn a_value_the_switch_did_not_write_approves_nothing() {
+        let (id, to) = ("0".repeat(32), "a".repeat(64));
+        for (value, on) in [
+            (format!("{id} {to}"), true),
+            (String::new(), false),
+            ("off".into(), false),
+            (id.clone(), false),
+            (format!("{id} "), false),
+            (format!("off {to}"), false),
+        ] {
+            let toml = format!("auto_enrich_recorded_opt_in = \"{value}\"");
+            let mut config: Config = toml::from_str(&toml).unwrap();
+            assert_eq!(config.auto_enriches(Source::Recording), on, "{value:?}");
+            assert_eq!(config.recorded_opt_in().is_some(), on, "{value:?}");
+            config.approve_recorded(None);
+            assert_eq!(config.auto_enrich_recorded_opt_in, None);
+        }
+    }
+
     #[test]
     fn retention_toml_shapes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2877,6 +2970,7 @@ mod tests {
             let c = Config::load(dir.path()).unwrap();
             assert_eq!(c.retention, want, "{text}");
             assert_eq!(c.auto_enrich, AutoEnrich::New);
+            assert!(!c.auto_enriches(Source::Recording), "off after an update");
         }
         std::fs::write(
             Config::path(dir.path()),

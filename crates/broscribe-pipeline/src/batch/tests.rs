@@ -58,6 +58,23 @@ fn manifest(people: Vec<ManifestPerson>, meetings: Vec<ManifestMeeting>) -> Mani
     }
 }
 
+/// The user's title in a manifest replaces one a summary suggested, but not a
+/// stored title that is no longer the file's.
+#[test]
+fn a_manifest_title_replaces_a_suggested_one() {
+    let fx = Fixture::new();
+    let entry = entry(0, &fx.input.join("a.wav"), 1, Vec::new());
+    let id = fx.lib.new_meeting_id().unwrap();
+    let mut meeting = Meeting::new(id, schema::Source::Import, schema::now());
+    meeting.suggest_title("Suggested");
+    let mut renamed = meeting.clone();
+    renamed.title_source = Some(schema::TitleSource::File);
+    for (mut meeting, title) in [(meeting, "Sync 0"), (renamed, "Suggested")] {
+        merge_metadata(&mut meeting, &entry, Vec::new(), &[], &[]);
+        assert_eq!(meeting.title.as_deref(), Some(title));
+    }
+}
+
 fn calibrated(fx: &mut Fixture, merge: Option<f32>) {
     let naming =
         broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(50.0), Some(10.0)).unwrap();

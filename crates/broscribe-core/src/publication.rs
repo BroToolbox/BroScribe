@@ -76,6 +76,19 @@ impl TranscriptRevision {
             && self.windows == meeting_window_revision(meeting))
     }
 
+    /// Whether generation work queued with `input` reads this transcript, by
+    /// what [`Self::matches`] compares; older work names the transcript alone.
+    pub(crate) fn is_read_by(&self, input: &serde_json::Value) -> bool {
+        match input.get("publication_revision") {
+            Some(queued) => Self::deserialize(queued).is_ok_and(|queued| {
+                self.meeting == queued.meeting
+                    && self.transcript == queued.transcript
+                    && self.windows == queued.windows
+            }),
+            None => input["transcript_revision"].as_str() == Some(&self.transcript),
+        }
+    }
+
     pub fn require_current(&self, tx: &WriteTx<'_>) -> Result<Meeting> {
         let meeting = tx.load_meeting(&self.meeting)?;
         if !self.matches(&meeting)? {

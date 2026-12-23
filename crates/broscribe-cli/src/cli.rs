@@ -1708,8 +1708,20 @@ pub(crate) enum SettingsCmd {
     ImportHandling { value: Option<HandlingArg> },
     /// Show a consent reminder when recording.
     ConsentReminder { value: Option<OnOff> },
-    /// Summarise single imported recordings automatically when a provider is available.
-    AutomaticSummaries { value: Option<OnOff> },
+    /// Summarise meetings automatically when a provider is available.
+    AutomaticSummaries {
+        /// Single imported recordings.
+        value: Option<OnOff>,
+        /// Meetings you record: once each is saved, its date, transcript,
+        /// timestamped notes and bookmarks go to your AI provider without
+        /// asking again.
+        #[arg(long, value_name = "ON|OFF")]
+        recorded: Option<OnOff>,
+        /// Require the providers this command reported
+        /// (`provider_confirmation`) when switching recorded meetings on.
+        #[arg(long, requires = "recorded")]
+        expect_providers: Option<String>,
+    },
     /// Report or set how meeting-app speaking indicators name speakers without captions.
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.

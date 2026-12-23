@@ -11,13 +11,14 @@ use serde_json::Value;
 
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
 use super::json::{
-    check_schema, parse_dictation_envelope, parse_dictation_text, parse_json_text,
-    unwrap_dictation_envelope, unwrap_envelope,
+    parse_dictation_envelope, parse_dictation_text, parse_json_text, unwrap_dictation_envelope,
+    unwrap_envelope,
 };
 use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
 use super::registry::{
     OutputSource, PromptTransport, ProviderEntry, ProviderRuntime, ReportedModel, StderrHeader,
 };
+use super::reply::check_reply;
 use super::{Completion, LlmProvider};
 use crate::execution::ExecutionContext;
 use crate::outbound::{OutboundProvider, RequestScope};
@@ -272,13 +273,13 @@ impl AgentCliProvider {
                 reported_from_stderr(&out.stderr_head, stderr_header)
             }
         };
-        let reply = if dictation {
+        let mut reply = if dictation {
             unwrap_dictation_envelope(envelope, &self.entry.output_keys)
         } else {
             unwrap_envelope(envelope, &self.entry.output_keys, parse_json_text)
         }
         .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
-        check_schema(&reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
+        check_reply(&mut reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         Ok(Completion {
             value: reply,
             reported_model,

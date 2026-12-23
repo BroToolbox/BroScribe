@@ -38,7 +38,7 @@ use broscribe_core::ops::{attribution_revision, forget_line_people};
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, LeaseHandle, Queue, template_job_key};
 use broscribe_core::render::format_hms;
-use broscribe_core::schema::{self, ReviewSource, TemplateResult, sha256_hex};
+use broscribe_core::schema::{self, ReviewSource, Source, TemplateResult, sha256_hex};
 use broscribe_core::templates::{self, Template};
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
@@ -53,9 +53,9 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, automatic_refusal,
-    bind_generation_input, bind_publication, changed_since, check_llm_confirmation, check_request,
-    chunk_lines, claim_and_run, date_line, interrupted, language_line, llm_confirmation,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, bind_generation_input,
+    bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
+    claim_and_run, claim_refusal, date_line, interrupted, job_confirmation, language_line,
     meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at, publish,
     reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
 };
@@ -259,6 +259,7 @@ pub fn run_template_interactive(
             &template,
             Some(lease),
             Some(cancelled),
+            AutoApproval::Manual,
         )
     })?;
     Ok(match ran {
@@ -282,28 +283,26 @@ pub fn run_template_job(
     lease: Option<&LeaseHandle>,
 ) -> Result<QueuedRun<TemplateOutcome>> {
     let input = parse_job_input(input)?;
-    if input.auto
-        && !env
-            .lib
-            .load_meeting(&input.meeting_id)?
-            .import_kind
-            .is_meeting()
-    {
-        return Ok(QueuedRun::Skipped(
-            "Other audio is not summarized automatically.".into(),
-        ));
-    }
     let config = Config::load(data_dir)?;
     let registry = ProviderRegistry::load(data_dir)?;
-    if input.auto
-        && let Some(why) = automatic_template_refusal(&config, &registry, &input.template_id)
-    {
-        env.say(format_args!(
-            "{}: automatic template {} skipped: {why}",
-            input.meeting_id, input.template_id
-        ));
-        return Ok(QueuedRun::Skipped(why));
-    }
+    let auto = if input.auto {
+        let meeting = env.lib.load_meeting(&input.meeting_id)?;
+        if !meeting.import_kind.is_meeting() {
+            return Ok(QueuedRun::Skipped(
+                "Other audio is not summarized automatically.".into(),
+            ));
+        }
+        if let Some(why) = automatic_template_refusal(&config, &registry, meeting.source, &input) {
+            env.say(format_args!(
+                "{}: automatic template {} skipped: {why}",
+                input.meeting_id, input.template_id
+            ));
+            return Ok(QueuedRun::Skipped(why));
+        }
+        AutoApproval::Template(meeting.source, &input.template_id)
+    } else {
+        AutoApproval::Manual
+    };
     let template = templates::get(data_dir, &input.template_id)?;
     require_job_confirmation(
         &config,
@@ -312,23 +311,31 @@ pub fn run_template_job(
         input.provider_confirmation.as_deref(),
     )?;
     run_with_providers(
-        env, data_dir, &config, &registry, secrets, &input, &template, lease, None,
+        env, data_dir, &config, &registry, secrets, &input, &template, lease, None, auto,
     )
     .map(QueuedRun::Ran)
 }
 
 /// Why the current configuration no longer allows an automatic run of
-/// template `id`, if it does not: `[templates] auto` must still list it and
-/// the `auto_enrich` policy must still allow automatic runs.
+/// the template of `job` for a meeting from `source`, if it does not:
+/// `[templates] auto` must still list it and the summary setting for that
+/// source must still allow the run.
 fn automatic_template_refusal(
     config: &Config,
     registry: &ProviderRegistry,
-    id: &str,
+    source: Source,
+    job: &TemplateJobInput,
 ) -> Option<String> {
-    if !config.templates.auto.iter().any(|a| a == id) {
+    let id = &job.template_id;
+    if !config.templates.auto.contains(id) {
         return Some(format!("template {id} is no longer in [templates] auto"));
     }
-    automatic_refusal(config, registry)
+    claim_refusal(
+        config,
+        registry,
+        source,
+        job.provider_confirmation.as_deref(),
+    )
 }
 
 /// Opens the providers `config` and `registry` (read when the job started)
@@ -344,12 +351,14 @@ fn run_with_providers(
     template: &Template,
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
+    auto: AutoApproval<'_>,
 ) -> Result<TemplateOutcome> {
     check_llm_confirmation(
         config,
         registry,
         input.provider.as_deref(),
         input.provider_confirmation.as_deref(),
+        auto,
     )?;
     let (providers, refused) = open_llm_providers_at(
         config,
@@ -371,11 +380,7 @@ fn run_with_providers(
         DEFAULT_TIMEOUT,
         lease,
         cancelled,
-        if input.auto {
-            AutoApproval::Template(&input.template_id)
-        } else {
-            AutoApproval::Manual
-        },
+        auto,
     )?;
     out.issues.extend(refused);
     Ok(out)
@@ -732,8 +737,8 @@ impl Frame<'_> {
 
 /// After an automatic enrichment of `meeting_id` succeeded: queues each
 /// template of `[templates] auto` that exists (read fresh from `data_dir`)
-/// when `auto_enrich` and a consented provider still permit it. Returns the
-/// template IDs queued. Nothing is queued by default (the list is empty).
+/// when the summary setting for the meeting's source and a consented provider
+/// still permit it. Returns the template IDs queued. Nothing is queued by default (the list is empty).
 #[cfg(test)]
 fn queue_auto_templates(
     lib: &Library,
@@ -752,15 +757,18 @@ pub(crate) fn queue_auto_templates_bound(
 ) -> Result<Vec<String>> {
     let meeting_id = revision.meeting();
     let config = Config::load(data_dir)?;
-    if config.templates.auto.is_empty() || !lib.load_meeting(meeting_id)?.import_kind.is_meeting() {
+    if config.templates.auto.is_empty() {
         return Ok(Vec::new());
     }
+    let meeting = lib.load_meeting(meeting_id)?;
     let registry = ProviderRegistry::load(data_dir)?;
-    if !auto_enrich_applies(&config, &registry) {
+    if !meeting.import_kind.is_meeting() || !auto_enrich_applies(&config, &registry, meeting.source)
+    {
         return Ok(Vec::new());
     }
-    check_llm_confirmation(&config, &registry, None, expected)?;
-    let (_, provider_confirmation) = llm_confirmation(&config, &registry, None)?;
+    let auto = AutoApproval::Summary(meeting.source);
+    check_llm_confirmation(&config, &registry, None, expected, auto)?;
+    let provider_confirmation = job_confirmation(&config, &registry, None, auto)?;
     let mut queued = Vec::new();
     for id in &config.templates.auto {
         let template = match templates::get(data_dir, id) {
@@ -783,12 +791,8 @@ pub(crate) fn queue_auto_templates_bound(
         };
         lib.write(|tx| {
             let value = bind_publication(tx, revision, input.to_value()?)?;
-            Queue::open(tx.root())?.enqueue(
-                tx,
-                TEMPLATE_KIND,
-                &template_job_key(meeting_id, &template.id),
-                value,
-            )
+            let key = template_job_key(meeting_id, &template.id);
+            Queue::open(tx.root())?.enqueue(tx, TEMPLATE_KIND, &key, value)
         })?;
         queued.push(template.id);
     }
