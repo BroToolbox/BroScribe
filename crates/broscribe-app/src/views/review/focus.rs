@@ -197,35 +197,29 @@ impl FocusMode {
         &self.answers
     }
 
-    /// Voices in scope still waiting that were skipped.
-    pub fn skipped_count(&self, rows: &[(RowKey, Option<String>)]) -> usize {
-        rows.iter()
-            .filter(|(k, _)| self.skipped.contains(k))
-            .count()
-    }
-
-    /// The position of `rows[current]` among the voices seen ("2 of 7"):
-    /// the answered and skipped voices come before it.
-    pub fn progress(&self, rows: &[(RowKey, Option<String>)]) -> (usize, usize) {
-        let total = self.seen.len().max(self.answers.len() + rows.len());
-        let done = self.answers.len() + self.skipped_count(rows);
+    /// The position of the voice shown among the voices seen ("2 of 7"), with
+    /// `waiting` voices in scope and `skipped` of them skipped: the answered
+    /// and skipped voices come before it.
+    pub fn progress(&self, waiting: usize, skipped: usize) -> (usize, usize) {
+        let total = self.seen.len().max(self.answers.len() + waiting);
+        let done = self.answers.len() + skipped;
         ((done + 1).min(total.max(1)), total)
     }
 
     /// What to show: the first voice in scope not skipped (`rows` are
-    /// `(index in the queue, key)` in queue order), else the first
-    /// duplicate not skipped (global mode only), else the finish.
+    /// `(index in the queue, key)` in queue order, read only up to it), else
+    /// the first duplicate not skipped (global mode only), else the finish.
     pub fn phase(
         &self,
         loaded: bool,
-        rows: &[(usize, RowKey)],
+        mut rows: impl Iterator<Item = (usize, RowKey)>,
         duplicates: &[PersonDuplicate],
     ) -> Phase {
         if !loaded {
             return Phase::Loading;
         }
-        if let Some((ix, _)) = rows.iter().find(|(_, k)| !self.skipped.contains(k)) {
-            return Phase::Voice(*ix);
+        if let Some((ix, _)) = rows.find(|(_, k)| !self.skipped.contains(k)) {
+            return Phase::Voice(ix);
         }
         if self.scope.is_none()
             && let Some(ix) = duplicates
@@ -433,40 +427,32 @@ impl ReviewView {
         self.focus.as_ref()
     }
 
-    /// The voices in scope: (index in the queue, key, meeting title).
-    fn scoped_rows(&self) -> Vec<(usize, RowKey, Option<String>)> {
-        let Some(focus) = &self.focus else {
-            return Vec::new();
-        };
+    /// The voices in scope with their index in the queue. Lazy, so that a
+    /// redraw reads the queue only up to the voice it shows.
+    fn scoped_rows(&self) -> impl Iterator<Item = (usize, &ReviewRow)> {
+        let scope = self.focus.as_ref().and_then(|focus| focus.scope.as_ref());
         self.rows[..self.primary_len]
             .iter()
             .enumerate()
-            .filter(|(_, row)| {
-                let key = row.key();
-                focus.scope.as_ref().is_none_or(|scope| {
-                    key.0 == *scope
+            .filter(move |(_, row)| {
+                scope.is_none_or(|scope| {
+                    row.entry.item.meeting_id == *scope
                         || self
                             .identity
                             .snapshot
                             .groups
-                            .get(&key)
+                            .get(&row.key())
                             .is_some_and(|g| g.has_meeting(scope))
                 })
             })
-            .map(|(ix, row)| (ix, row.key(), row.entry.item.meeting_title.clone()))
-            .collect()
     }
 
     pub(crate) fn focus_phase(&self) -> Phase {
         let Some(focus) = &self.focus else {
             return Phase::Finished;
         };
-        let rows: Vec<_> = self
-            .scoped_rows()
-            .into_iter()
-            .map(|(ix, key, _)| (ix, key))
-            .collect();
-        focus.phase(self.loaded, &rows, &self.identity.snapshot.duplicates)
+        let rows = self.scoped_rows().map(|(ix, row)| (ix, row.key()));
+        focus.phase(self.loaded, rows, &self.identity.snapshot.duplicates)
     }
 
     /// After a read of the queue: records answered voices and selects the
@@ -477,8 +463,7 @@ impl ReviewView {
         }
         let rows: Vec<_> = self
             .scoped_rows()
-            .into_iter()
-            .map(|(_, key, title)| (key, title))
+            .map(|(_, row)| (row.key(), row.entry.item.meeting_title.clone()))
             .collect();
         if let Some(focus) = self.focus.as_mut() {
             focus.observe(&rows);
@@ -1052,15 +1037,15 @@ mod tests {
         ns.iter().map(|&n| (key(n), None)).collect()
     }
 
-    fn indexed(ns: &[u32]) -> Vec<(usize, RowKey)> {
-        ns.iter().enumerate().map(|(i, &n)| (i, key(n))).collect()
+    fn indexed(ns: &[u32]) -> impl Iterator<Item = (usize, RowKey)> {
+        ns.iter().enumerate().map(|(i, &n)| (i, key(n)))
     }
 
     #[test]
     fn answered_voices_are_recorded_with_their_intent_and_undo_brings_them_back() {
         let mut focus = FocusMode::new(None);
         focus.observe(&rows(&[1, 2, 3]));
-        assert_eq!(focus.progress(&rows(&[1, 2, 3])), (1, 3));
+        assert_eq!(focus.progress(3, 0), (1, 3));
         focus.intend(
             &key(1),
             Outcome::Named(PersonLabel::Name("Ana Example".into())),
@@ -1071,7 +1056,7 @@ mod tests {
             focus.answers()[0].outcome.text_in(Locale::PtBr),
             "Identificada como Ana Example"
         );
-        assert_eq!(focus.progress(&rows(&[2, 3])), (2, 3));
+        assert_eq!(focus.progress(2, 0), (2, 3));
         // A recheck named speaker 3 on its own.
         focus.observe(&rows(&[2]));
         assert_eq!(
@@ -1081,7 +1066,7 @@ mod tests {
         // Undo: speaker 1 waits again.
         focus.observe(&rows(&[1, 2]));
         assert_eq!(focus.answers().len(), 1);
-        assert_eq!(focus.progress(&rows(&[1, 2])), (2, 3));
+        assert_eq!(focus.progress(2, 0), (2, 3));
     }
 
     #[test]
@@ -1105,16 +1090,17 @@ mod tests {
     fn skipping_moves_to_the_next_voice_then_the_finish_and_can_be_revisited() {
         let mut focus = FocusMode::new(None);
         focus.observe(&rows(&[1, 2]));
-        assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(0));
+        // A redraw reads the queue only up to the voice it shows.
+        let first_only = indexed(&[1, 2]).inspect(|(ix, _)| assert_eq!(*ix, 0));
+        assert_eq!(focus.phase(true, first_only, &[]), Phase::Voice(0));
         focus.skip(&key(1));
-        assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(1));
-        assert_eq!(focus.progress(&rows(&[1, 2])), (2, 2));
+        assert_eq!(focus.phase(true, indexed(&[1, 2]), &[]), Phase::Voice(1));
+        assert_eq!(focus.progress(2, 1), (2, 2));
         focus.skip(&key(2));
-        assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Finished);
-        assert_eq!(focus.skipped_count(&rows(&[1, 2])), 2);
+        assert_eq!(focus.phase(true, indexed(&[1, 2]), &[]), Phase::Finished);
         focus.revisit_skipped();
-        assert_eq!(focus.phase(true, &indexed(&[1, 2]), &[]), Phase::Voice(0));
-        assert_eq!(focus.phase(false, &indexed(&[1, 2]), &[]), Phase::Loading);
+        assert_eq!(focus.phase(true, indexed(&[1, 2]), &[]), Phase::Voice(0));
+        assert_eq!(focus.phase(false, indexed(&[1, 2]), &[]), Phase::Loading);
     }
 
     fn item(assignment: Assignment, suggested: Option<(&PersonId, &str)>) -> ReviewItem {

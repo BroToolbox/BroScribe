@@ -176,12 +176,17 @@ impl ReviewView {
                 .unwrap_or_else(|| i18n::t(Key::ReviewThisMeeting, cx))
                 .to_owned()
         });
-        let rows: Vec<_> = self
-            .scoped_rows()
-            .into_iter()
-            .map(|(_, key, title)| (key, title))
-            .collect();
-        let progress = self.focus.as_ref().map(|focus| focus.progress(&rows));
+        let (waiting, skipped) = self.focus.as_ref().map_or((0, 0), |focus| {
+            self.scoped_rows()
+                .fold((0, 0), |(waiting, skipped), (_, row)| {
+                    let skip = focus.skipped.contains(&row.key());
+                    (waiting + 1, skipped + usize::from(skip))
+                })
+        });
+        let progress = self
+            .focus
+            .as_ref()
+            .map(|focus| focus.progress(waiting, skipped));
         let heading = match phase {
             Phase::Voice(_) => {
                 let (at, total) = progress.unwrap_or((1, 1));
@@ -337,7 +342,7 @@ impl ReviewView {
                 .into_any_element(),
             Phase::Duplicate(ix) => self.render_focus_duplicate(ix, cx).into_any_element(),
             Phase::Finished => self
-                .render_focus_finish(&rows, window, cx)
+                .render_focus_finish(skipped, window, cx)
                 .into_any_element(),
         };
         let mut recheck = self.render_review_recheck(cx);
@@ -1194,7 +1199,7 @@ impl ReviewView {
 
     fn render_focus_finish(
         &self,
-        rows: &[(RowKey, Option<String>)],
+        skipped: usize,
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -1202,7 +1207,6 @@ impl ReviewView {
             return div().id("identify-empty");
         };
         let answers = focus.answers();
-        let skipped = focus.skipped_count(rows);
         let heading = if answers.is_empty() && skipped == 0 {
             if focus.scope.is_some() {
                 i18n::t(Key::ReviewNoScoped, cx)
