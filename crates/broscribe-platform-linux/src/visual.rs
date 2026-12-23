@@ -125,34 +125,35 @@ impl VisualTileReader for LinuxVisualTileReader {
 /// Resolves the detection and recognition `.onnx` files listed in `.verified`
 /// (ensuring the marker matches `LINUX_OCR_MODEL_ID` and contains valid
 /// relative file paths). The marker names them by the registry's `detection`
-/// and `recognition` parameters; one written before it did is read by the
-/// file names of the built-in model.
+/// and `recognition` parameters, two different files; one written before it
+/// did is read by the file names, as up to v0.6.0.
 fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = std::fs::read_to_string(marker_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if value.get("id").and_then(serde_json::Value::as_str) != Some(LINUX_OCR_MODEL_ID) {
         return None;
     }
-    let files = value.get("files")?.as_array()?;
-    let resolve = |role: &str, built_in: &str| {
-        let named = value["params"][role].as_str();
-        files
-            .iter()
-            .filter_map(|entry| entry.get("path")?.as_str())
-            .filter(|rel| {
-                !(rel.starts_with('/') || rel.contains("..") || rel.contains('\\'))
-                    && rel.ends_with(".onnx")
-            })
-            .find(|rel| {
-                named.map_or_else(
-                    || rel.to_ascii_lowercase().contains(built_in),
-                    |name| *rel == name,
-                )
-            })
-            .map(|rel| dir.join(rel))
-            .filter(|path| path.is_file())
+    let files: Vec<&str> = value
+        .get("files")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry.get("path")?.as_str())
+        .filter(|rel| {
+            !(rel.starts_with('/') || rel.contains("..") || rel.contains('\\'))
+                && rel.ends_with(".onnx")
+                && dir.join(rel).is_file()
+        })
+        .collect();
+    let role = |name: &str| value["params"][name].as_str();
+    let (det, rec) = if let (Some(det), Some(rec)) = (role("detection"), role("recognition")) {
+        (det != rec && files.contains(&det) && files.contains(&rec)).then_some((det, rec))?
+    } else {
+        let named = |rel: &str, part: &str| rel.to_ascii_lowercase().contains(part);
+        let det = files.iter().find(|rel| named(rel, "det"))?;
+        let rec = files.iter().find(|rel| *rel != det && named(rel, "rec"))?;
+        (*det, *rec)
     };
-    Some((resolve("detection", "det")?, resolve("recognition", "rec")?))
+    Some((dir.join(det), dir.join(rec)))
 }
 
 fn load_ocr_engine(det_path: &Path, rec_path: &Path) -> Option<OcrEngine> {
@@ -504,32 +505,44 @@ mod tests {
         std::fs::write(dir.join(VERIFIED_MARKER), b"{}").unwrap();
         assert!(reader.verified_ocr_models().is_none());
 
-        // Valid marker with custom filenames resolves both paths.
-        std::fs::write(
-            dir.join(VERIFIED_MARKER),
-            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"},{"path":"custom-rec.onnx","bytes":3,"sha256":"00"}]}"#,
-        )
-        .unwrap();
-        let (_, det, rec) = reader.verified_ocr_models().unwrap();
-        assert!(det.ends_with("custom-det.onnx"));
-        assert!(rec.ends_with("custom-rec.onnx"));
-
-        // The registry's own names decide, whatever the files are called.
-        std::fs::write(
-            dir.join(VERIFIED_MARKER),
-            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"},{"path":"custom-rec.onnx","bytes":3,"sha256":"00"}],"params":{"detection":"custom-rec.onnx","recognition":"custom-det.onnx"}}"#,
-        )
-        .unwrap();
-        let (_, det, rec) = reader.verified_ocr_models().unwrap();
-        assert!(det.ends_with("custom-rec.onnx"));
-        assert!(rec.ends_with("custom-det.onnx"));
-
-        // One that is no verified file fails closed.
-        std::fs::write(
-            dir.join(VERIFIED_MARKER),
-            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"}],"params":{"detection":"custom-det.onnx","recognition":"custom-rec.onnx"}}"#,
-        )
-        .unwrap();
-        assert!(reader.verified_ocr_models().is_none());
+        for (det, rec, params, expected) in [
+            // An older marker without roles: by name, never one file twice.
+            ("custom-det.onnx", "custom-rec.onnx", "", true),
+            ("recording-det.onnx", "recording-rec.onnx", "", true),
+            // The registry's own names decide, whatever the files are called.
+            (
+                "custom-rec.onnx",
+                "custom-det.onnx",
+                r#","params":{"detection":"custom-rec.onnx","recognition":"custom-det.onnx"}"#,
+                true,
+            ),
+            // One file for both roles, or one that is not verified.
+            (
+                "custom-det.onnx",
+                "custom-rec.onnx",
+                r#","params":{"detection":"custom-det.onnx","recognition":"custom-det.onnx"}"#,
+                false,
+            ),
+            (
+                "custom-det.onnx",
+                "custom-rec.onnx",
+                r#","params":{"detection":"custom-det.onnx","recognition":"other.onnx"}"#,
+                false,
+            ),
+        ] {
+            for file in [det, rec] {
+                std::fs::write(dir.join(file), b"synthetic").unwrap();
+            }
+            std::fs::write(
+                dir.join(VERIFIED_MARKER),
+                format!(
+                    r#"{{"id":"ocrs-latin","sources":[],"files":[{{"path":"{det}"}},{{"path":"{rec}"}}]{params}}}"#
+                ),
+            )
+            .unwrap();
+            let found = reader.verified_ocr_models().map(|(_, det, rec)| (det, rec));
+            let pair = (dir.join(det), dir.join(rec));
+            assert_eq!(found, expected.then_some(pair), "{det} {rec} {params}");
+        }
     }
 }

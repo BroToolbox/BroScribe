@@ -24,8 +24,9 @@ pub const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(1800);
 pub const MIN_OCR_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an OCR nameplate result is cached per scoped tile key.
 pub const OCR_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Maximum cached tile entries.
-pub const CACHE_CAP: usize = 64;
+/// Maximum cached tile entries. It bounds how many unnamed tiles take turns
+/// at OCR ([`VisualCache`]); no supported meeting app shows more than 49.
+pub const CACHE_CAP: usize = 256;
 /// Backoff after consecutive capture failures.
 pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 /// Maximum consecutive failures before backing off.
@@ -231,7 +232,7 @@ impl VisualCache {
     /// The one of `tiles` whose turn it is to be read, when the rate limit
     /// allows it: one never read, else the one read longest ago. A name still
     /// fresh is not read again. In a call with more unnamed tiles than fit in
-    /// [`OCR_CACHE_TTL`], every tile gets its turn.
+    /// [`OCR_CACHE_TTL`], every tile gets its turn, up to [`CACHE_CAP`] tiles.
     fn next_ocr(
         &self,
         tiles: impl Iterator<Item = TileCacheKey>,
