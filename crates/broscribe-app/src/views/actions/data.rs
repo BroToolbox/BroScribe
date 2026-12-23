@@ -395,7 +395,7 @@ pub(in crate::views) struct StatusVersion {
     status: ActionStatus,
     source: StatusSource,
     updated: Option<DateTime<FixedOffset>>,
-    at: f64,
+    at: Option<f64>,
 }
 
 impl From<&ActionItem> for StatusVersion {
@@ -415,7 +415,7 @@ impl From<&Action> for StatusVersion {
             status: action.status,
             source: action.status_source,
             updated: action.status_updated_at,
-            at: action.at_s,
+            at: Some(action.at_s),
         }
     }
 }
@@ -571,45 +571,77 @@ pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     })
 }
 
+/// Where a meeting page opens for an action or decision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    Line(u32),
+    /// The transcript at this second, where no single line is known.
+    Time(f64),
+}
+
 #[derive(Clone)]
-pub(super) struct Source {
-    pub meeting: MeetingId,
-    pub action: bool,
-    pub manual: bool,
-    pub id: String,
-    pub at: f64,
-    pub stale: bool,
+pub(crate) struct Source {
+    pub(super) meeting: MeetingId,
+    pub(super) action: bool,
+    pub(super) id: String,
+    /// `None` for a manual action: its file knows.
+    pub(super) at: Option<f64>,
+    pub(super) stale: bool,
 }
 
 impl Source {
-    pub(super) fn segment(&self, lib: &Library) -> Option<u32> {
-        if self.stale || !self.at.is_finite() || self.at < 0. {
+    pub(in crate::views) fn action(item: &ActionItem) -> Option<Self> {
+        Some(Self {
+            meeting: item.meeting_id.clone()?,
+            action: true,
+            id: item.action_id.clone(),
+            at: item.at_s,
+            stale: item.stale || item.enrichment_stale,
+        })
+    }
+
+    pub(crate) fn meeting(&self) -> &MeetingId {
+        &self.meeting
+    }
+
+    /// `None` opens the meeting itself.
+    pub(crate) fn place(&self, lib: &Library) -> Option<Place> {
+        if self.stale || self.at.is_some_and(|at| !at.is_finite() || at < 0.) {
             return None;
         }
         let meeting = lib.load_meeting_without_words(&self.meeting).ok()?;
-        if self.manual {
+        let Some(at) = self.at else {
             let action = manual_actions::get(lib, &self.id).ok()?;
-            let at = action
-                .at_s
-                .filter(|_| action.meeting_id.as_ref() == Some(&self.meeting))?;
-            return manual_actions::line_at(&meeting, at).map(|line| line.id);
-        }
+            let linked = action.meeting_id.as_ref() == Some(&self.meeting);
+            let at = action.at_s.filter(|_| linked)?;
+            let mut lines = manual_actions::lines_from(&meeting, at);
+            return Some(match (lines.next(), lines.next()) {
+                (Some(line), None) => Place::Line(line.id),
+                _ => Place::Time(at),
+            });
+        };
         let enrichment = meeting.enrichment.as_ref().filter(|e| !e.stale)?;
         let current = if self.action {
             enrichment
                 .actions
                 .iter()
-                .any(|item| item.id == self.id && item.at_s == self.at && !item.stale)
+                .any(|item| item.id == self.id && item.at_s == at && !item.stale)
         } else {
             enrichment
                 .decisions
                 .iter()
-                .any(|item| item.id == self.id && item.at_s == self.at)
+                .any(|item| item.id == self.id && item.at_s == at)
         };
         if !current {
             return None;
         }
-        manual_actions::line_at(&meeting, self.at).map(|line| line.id)
+        // In a gap or an overlap the timestamp does not identify one line.
+        let mut covering = meeting
+            .segments
+            .iter()
+            .filter(|line| line.start <= at && at < line.end && !line.text.trim().is_empty());
+        let line = covering.next()?;
+        covering.next().is_none().then_some(Place::Line(line.id))
     }
 }
 

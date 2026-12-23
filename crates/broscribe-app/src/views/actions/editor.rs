@@ -67,7 +67,7 @@ impl Editor {
         let text = self.text.read(cx).value().trim().to_owned();
         if self.manual()
             && (text.is_empty()
-                || text.chars().count() > 4096
+                || text.chars().count() > manual_actions::MAX_TEXT
                 || text.chars().any(broscribe_core::names::is_name_control))
         {
             return Err(Key::ActionsTextRequired);
@@ -562,8 +562,11 @@ impl ActionsView {
                                 cx,
                                 |this, value, _, cx| {
                                     if let Some(editor) = &mut this.editor {
-                                        editor.meeting = MeetingId::parse(value).ok();
-                                        editor.at_s = None;
+                                        let next = MeetingId::parse(value).ok();
+                                        if editor.meeting != next {
+                                            editor.meeting = next;
+                                            editor.at_s = None;
+                                        }
                                         cx.notify();
                                     }
                                 },

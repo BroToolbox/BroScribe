@@ -699,21 +699,20 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
     let mut source = Source {
         meeting,
         action: true,
-        manual: false,
         id: "action-1".into(),
-        at: 8.,
+        at: Some(8.),
         stale: false,
     };
-    assert_eq!(source.segment(&lib), Some(17));
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
     source.stale = true;
-    assert_eq!(source.segment(&lib), None);
+    assert_eq!(source.place(&lib), None);
     source.stale = false;
-    source.at = 5.;
-    assert_eq!(source.segment(&lib), None);
+    source.at = Some(5.);
+    assert_eq!(source.place(&lib), None);
     source.id = "decision-1".into();
     source.action = false;
-    source.at = 8.;
-    assert_eq!(source.segment(&lib), Some(17));
+    source.at = Some(8.);
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
 
     ops::with_index(&lib, |tx, index| {
         let mut meeting = tx.load_meeting(&source.meeting)?;
@@ -721,16 +720,18 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
         let mut overlap = meeting.segments[0].clone();
         overlap.id = 18;
         overlap.track = "system".into();
+        // It starts just where the decision points to.
+        overlap.start = 8.;
         meeting.segments.push(overlap);
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)
     })
     .unwrap();
-    assert_eq!(source.segment(&lib), None, "overlapping lines");
+    assert_eq!(source.place(&lib), None, "overlapping lines");
     source.action = true;
     source.id = "action-1".into();
-    source.at = 5.;
-    assert_eq!(source.segment(&lib), None, "timestamp in a gap");
+    source.at = Some(5.);
+    assert_eq!(source.place(&lib), None, "timestamp in a gap");
 }
 
 fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity<AppState> {
@@ -1533,7 +1534,9 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
     let lib = Library::open(dir.path().join("lib")).unwrap();
     let (meeting, ..) = seed(&lib, 0);
     let app = state(cx, dir.path(), lib.clone());
-    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let (main, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1280., 900.);
+    let view = main.read_with(visual, |main, _| main.actions_surface().view().clone());
     app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
     visual.run_until_parked();
     app.update(visual, |_, cx| {
@@ -1559,16 +1562,47 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
         let row = actions.iter().position(|item| item.action_id == saved.id);
         view.row_source(&Row::Action(row.unwrap())).unwrap()
     });
-    assert_eq!(source.segment(&lib), Some(17));
-    // Without a line there, the link still opens the meeting.
-    lib.write(|tx| {
-        tx.update_meeting(&source.meeting, |meeting| {
-            meeting.segments[0].start = 7.;
-            Ok(())
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
+    // Once the line is gone, or another speaker's starts with it, only the
+    // time is known.
+    for change in [
+        |lines: &mut Vec<Segment>| {
+            let mut other = lines[0].clone();
+            (other.id, other.track) = (18, "system".into());
+            lines.insert(0, other);
+        },
+        |lines: &mut Vec<Segment>| {
+            lines.truncate(1);
+            lines[0].start = 4.;
+        },
+    ] {
+        lib.write(|tx| {
+            tx.update_meeting(source.meeting(), |meeting| {
+                change(&mut meeting.segments);
+                Ok(())
+            })
         })
-    })
-    .unwrap();
-    assert_eq!(source.segment(&lib), None);
+        .unwrap();
+        assert_eq!(source.place(&lib), Some(data::Place::Time(6.)));
+    }
+    let tab = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        main.read_with(visual, |main, cx| {
+            main.meeting_view().unwrap().read(cx).tab()
+        })
+    };
+    app.update(visual, |s, cx| s.open_source(source.clone(), cx));
+    assert_eq!(tab(visual), crate::views::meeting::MeetingTab::Transcript);
+    // Going elsewhere first wins over the answer.
+    app.update(visual, |s, cx| {
+        s.open_source(source, cx);
+        s.navigate(Route::Today, cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_with(visual, |s, _| s.route().clone()),
+        Route::Today
+    );
 }
 
 #[gpui::test]
@@ -1704,6 +1738,7 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
     use crate::ui::kit::dialog_gate::click;
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, ..) = seed(&lib, 0);
     let today = chrono::Local::now().date_naive();
     for due in [Some(today), today.succ_opt()] {
         data::save_fields(
@@ -1712,6 +1747,9 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
             broscribe_core::manual_actions::Create {
                 text: format!("Task {}", due.unwrap()),
                 due,
+                // From the line the meeting has at 6 s.
+                meeting_id: Some(meeting.clone()),
+                at_s: Some(6.),
                 ..Default::default()
             },
             false,
@@ -1719,7 +1757,17 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
         .unwrap();
     }
     let app = state(cx, dir.path(), lib.clone());
-    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let (main, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1280., 900.);
+    let view = main.read_with(visual, |main, _| main.actions_surface().view().clone());
+    app.update(visual, |s, cx| s.navigate(Route::Today, cx));
+    visual.run_until_parked();
+    click(visual, "today-action-meeting-0", gpui::Role::Button);
+    main.read_with(visual, |main, cx| {
+        assert_eq!(app.read(cx).route(), &Route::meeting(meeting.clone()));
+        let tab = main.meeting_view().unwrap().read(cx).tab();
+        assert_eq!(tab, crate::views::meeting::MeetingTab::Transcript);
+    });
     app.update(visual, |s, cx| s.navigate(Route::Today, cx));
     visual.run_until_parked();
     click(visual, "today-action-done-0", gpui::Role::CheckBox);
@@ -2198,8 +2246,11 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
     assert_eq!(open(), 2);
     assert!(crate::ui::kit::tab_to(visual, "Synthetic trial"));
     press(visual, "enter");
-    app.read_with(visual, |s, _| {
-        assert_eq!(s.route(), &Route::meeting(first.clone()))
+    shell.read_with(visual, |shell, cx| {
+        assert_eq!(app.read(cx).route(), &Route::meeting(first.clone()));
+        // At the line the action points to, not on the summary.
+        let tab = shell.meeting_view().unwrap().read(cx).tab();
+        assert_eq!(tab, crate::views::meeting::MeetingTab::Transcript);
     });
     app.update(visual, |s, cx| s.navigate(profile, cx));
     visual.run_until_parked();

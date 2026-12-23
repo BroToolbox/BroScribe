@@ -1,6 +1,6 @@
 //! The Actions route owns cross-meeting reads, selection and status Undo.
 
-pub(super) mod data;
+pub(crate) mod data;
 mod editor;
 mod render;
 #[cfg(test)]
@@ -8,7 +8,6 @@ pub(crate) mod tests;
 
 use std::time::Duration;
 
-use broscribe_core::index::ActionSource;
 use broscribe_core::schema::ActionStatus;
 use broscribe_core::{MeetingId, PersonId};
 use gpui::component::input::{InputEvent, InputState};
@@ -246,7 +245,6 @@ struct ActionsView {
     outcome: Option<(kit::StatusKind, CopyKey)>,
     reveal_after_edit: bool,
     edit_pane: Option<Pane>,
-    source: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -362,7 +360,6 @@ impl ActionsView {
             outcome: None,
             reveal_after_edit: false,
             edit_pane: None,
-            source: None,
             _subscriptions: subscriptions,
         };
         // A list that takes focus shows its selected row: Enter and Space
@@ -426,7 +423,6 @@ impl ActionsView {
             }
         } else {
             self.read = None;
-            self.source = None;
         }
     }
 
@@ -674,25 +670,14 @@ impl ActionsView {
     fn row_source(&self, row: &Row) -> Option<Source> {
         let results = self.results.as_ref()?;
         match *row {
-            Row::Action(i) => {
-                let item = &results.actions[i];
-                Some(Source {
-                    meeting: item.meeting_id.clone()?,
-                    action: true,
-                    manual: item.source == ActionSource::Manual,
-                    id: item.action_id.clone(),
-                    at: item.at_s,
-                    stale: item.stale || item.enrichment_stale,
-                })
-            }
+            Row::Action(i) => Source::action(&results.actions[i]),
             Row::Decision(i) => {
                 let item = &results.decisions[i];
                 Some(Source {
                     meeting: item.meeting_id.clone(),
                     action: false,
-                    manual: false,
                     id: item.decision_id.clone(),
-                    at: item.at_s,
+                    at: Some(item.at_s),
                     stale: item.enrichment_stale,
                 })
             }
@@ -710,24 +695,9 @@ impl ActionsView {
         } else {
             Selection::Decision(source.meeting.clone(), source.id.clone())
         });
-        let library = self.state.read(cx).library().clone();
-        let job = cx.background_spawn(async move {
-            let line = source.segment(&library);
-            (source.meeting, line)
-        });
-        self.source = Some(cx.spawn(async move |weak, cx| {
-            let (meeting, line) = job.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.source = None;
-                if this.active && matches!(this.state.read(cx).route(), Route::Actions) {
-                    this.resume_focus = Some(pane);
-                    this.state.update(cx, |state, cx| match line {
-                        Some(line) => state.open_meeting_at_line(meeting, line, cx),
-                        None => state.open_meeting(meeting, cx),
-                    });
-                }
-            });
-        }));
+        self.resume_focus = Some(pane);
+        self.state
+            .update(cx, |state, cx| state.open_source(source, cx));
     }
 
     fn toggle(&mut self, index: usize, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {

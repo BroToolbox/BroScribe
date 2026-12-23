@@ -2673,15 +2673,18 @@ impl MeetingView {
     }
 
     /// Opens the action form with this line's words and its place.
-    fn new_line_action(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(super) fn new_line_action(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
         let Some(line) = data.lines.get(ix) else {
             return;
         };
+        // A turn too long for the form leaves its text to the user.
+        let words = Some(line.text.trim())
+            .filter(|words| words.chars().count() <= broscribe_core::manual_actions::MAX_TEXT);
         let event = crate::state::AppEvent::NewMeetingAction {
             meeting: data.meeting.id.clone(),
             line: Some(crate::state::SpokenLine {
-                text: line.text.trim().to_owned(),
+                text: words.unwrap_or_default().to_owned(),
                 start: line.start,
             }),
         };

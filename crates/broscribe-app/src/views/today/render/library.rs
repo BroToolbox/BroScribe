@@ -544,7 +544,7 @@ impl TodayView {
             .on_change(cx.listener(move |view, _, _, cx| {
                 view.save_action(shown.as_ref(), edit.clone(), false, cx)
             }));
-        let meeting = item.meeting_id.clone().map(|id| {
+        let meeting = data::Source::action(item).map(|source| {
             let title = meeting_title(item.meeting_title.as_deref(), locale);
             kit::design_button(
                 ("today-action-meeting", i),
@@ -555,7 +555,11 @@ impl TodayView {
                     ..Default::default()
                 },
                 cx,
-                move |view, _, cx| view.open_meeting(id.clone(), cx),
+                move |view, _, cx| {
+                    let source = source.clone();
+                    view.state
+                        .update(cx, |state, cx| state.open_source(source, cx))
+                },
             )
             .text_color(cx.theme().muted_foreground)
             .tooltip(i18n::t(Key::ActionsOpenMeeting, cx))

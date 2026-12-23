@@ -150,7 +150,9 @@ pub struct ActionItem {
     /// owner name; `None` without an owner.
     pub owner: Option<String>,
     pub due: Option<NaiveDate>,
-    pub at_s: f64,
+    /// `None` for a manual action: the index does not hold its time
+    /// ([`crate::manual_actions::add_times`]).
+    pub at_s: Option<f64>,
     pub status: ActionStatus,
     pub status_source: StatusSource,
     pub status_updated_at: Option<DateTime<FixedOffset>>,
@@ -845,7 +847,7 @@ type ActionRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    f64,
+    Option<f64>,
     String,
     String,
     Option<String>,
@@ -912,7 +914,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
         sql.push(&format!(
             " UNION ALL
             SELECT coalesce(m.id,''), m.title, coalesce(m.started_at,x.created_at),
-                   x.action_id, x.text, NULL, {}, x.due, 0.0, x.status, 'user',
+                   x.action_id, x.text, NULL, {}, x.due, NULL, x.status, 'user',
                    x.status_updated_at, 0, 0, coalesce(m.started_unix,x.created_key), 0,
                    x.owner_person_id, x.revision
             FROM manual_actions x

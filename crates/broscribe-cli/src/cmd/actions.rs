@@ -97,7 +97,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     )?;
     q.prefix = a.typing.prefix;
     let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(ctx.json);
-    let (items, value) = action_list(&index, &q, page.as_ref())?;
+    let (items, value) = action_list(&lib, &index, &q, page.as_ref())?;
     let next = value["next_cursor"].as_str().map(str::to_owned);
     ctx.emit(value, |out| {
         if items.is_empty() {
@@ -120,7 +120,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
                 i.started_at.format("%Y-%m-%d"),
                 match i.source {
                     ActionSource::Manual => "manual".to_owned(),
-                    ActionSource::Summary => format_hms(i.at_s),
+                    ActionSource::Summary => i.at_s.map(format_hms).unwrap_or_default(),
                 },
                 i.text,
                 i.owner

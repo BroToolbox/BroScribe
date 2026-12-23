@@ -2,16 +2,18 @@
 //! Only the library writer replaces actions.json. Its owners are stored as
 //! selected, so undoing a profile merge restores the original assignments.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::index::{Index, IndexItem};
+use crate::index::{ActionItem, ActionSource, Index, IndexItem};
 use crate::schema::{self, ActionStatus, Meeting, ProcessingStatus, Segment};
 use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, lifecycle, ops, paths};
 
 const VERSION: u32 = 1;
+/// The most characters an action's text has.
+pub const MAX_TEXT: usize = 4096;
 
 /// Summary IDs are local to a meeting. Manual IDs are library-wide, even when linked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub struct ManualAction {
     pub due: Option<NaiveDate>,
     pub meeting_id: Option<MeetingId>,
     /// The second of the meeting its transcript line starts at. Not written
-    /// without one: a version from before this field refuses the file.
+    /// without one: a build from before this field refuses the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_s: Option<f64>,
     pub status: ActionStatus,
@@ -148,7 +150,7 @@ pub struct Edit {
 fn text(value: &str) -> Result<&str> {
     let value = value.trim();
     if value.is_empty()
-        || value.chars().count() > 4096
+        || value.chars().count() > MAX_TEXT
         || value.chars().any(crate::names::is_name_control)
     {
         return Err(Error::InvalidInput(
@@ -158,19 +160,33 @@ fn text(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-/// The transcript line spoken at `at`: the one that starts there, else the
-/// only one that covers it. A time survives corrected, split and renamed lines.
-pub fn line_at(meeting: &Meeting, at: f64) -> Option<&Segment> {
-    let starts = meeting.segments.iter().find(|line| line.start == at);
-    starts.or_else(|| {
-        // In a gap or an overlap the time does not identify one line.
-        let mut covering = meeting
-            .segments
-            .iter()
-            .filter(|line| line.start <= at && at < line.end);
-        let line = covering.next()?;
-        covering.next().is_none().then_some(line)
-    })
+/// Whole milliseconds, which a file gives back unchanged. The last digit of
+/// a longer number can differ after a read, and with it the revision.
+fn millis(seconds: f64) -> f64 {
+    (seconds * 1000.).round() / 1000.
+}
+
+/// The transcript lines that start at `at`; one with its text removed is not
+/// shown. Two speakers can start together, and only the time is saved, so more
+/// than one names none of them.
+pub fn lines_from(meeting: &Meeting, at: f64) -> impl Iterator<Item = &Segment> {
+    let lines = meeting.segments.iter();
+    lines.filter(move |line| millis(line.start) == millis(at) && !line.text.trim().is_empty())
+}
+
+/// Adds the times of manual actions, which the index does not hold, to a
+/// list. Without a readable file they stay unknown.
+pub fn add_times(lib: &Library, items: &mut [ActionItem]) {
+    if items.iter().all(|item| item.source != ActionSource::Manual) {
+        return;
+    }
+    let saved = load(lib).unwrap_or_default().into_iter();
+    let times: HashMap<_, _> = saved.map(|action| (action.id, action.at_s)).collect();
+    for item in items {
+        if item.source == ActionSource::Manual {
+            item.at_s = times.get(&item.action_id).copied().flatten();
+        }
+    }
 }
 
 fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&MeetingId>) -> Result<()> {
@@ -265,8 +281,7 @@ pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
 }
 
 fn resolve_items(lib: &Library, items: &[ManualAction]) -> Result<Vec<ManualAction>> {
-    let mut owner_cache: std::collections::HashMap<PersonId, Option<PersonId>> =
-        std::collections::HashMap::new();
+    let mut owner_cache: HashMap<PersonId, Option<PersonId>> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut resolved = item.clone();
@@ -319,10 +334,12 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
     let mut items = load(lib)?;
     let value = text(&spec.text)?;
     check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
-    if let Some(at) = spec.at_s {
+    let at_s = spec.at_s.map(millis);
+    if let Some(at) = at_s {
         let meeting = spec.meeting_id.as_ref();
-        let meeting = meeting.map(|id| lib.load_meeting(id)).transpose()?;
-        if meeting.is_none_or(|meeting| line_at(&meeting, at).is_none()) {
+        let meeting = meeting.map(|id| lib.load_meeting_without_words(id));
+        let meeting = meeting.transpose()?;
+        if meeting.is_none_or(|meeting| lines_from(&meeting, at).next().is_none()) {
             return Err(Error::InvalidInput(
                 "Choose a meeting and the start of one of its transcript lines.".into(),
             ));
@@ -340,7 +357,7 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
         text: value.into(),
         owner_person_id: spec.owner,
         meeting_id: spec.meeting_id,
-        at_s: spec.at_s,
+        at_s,
         due: spec.due,
         status: ActionStatus::Open,
         created_at: now,
@@ -838,10 +855,19 @@ mod tests {
             words: vec![],
             speech_overlap: vec![],
         };
-        meeting.segments = vec![line(1, 2., 6.), line(2, 4., 8.), line(3, 9., 10.)];
-        let starts = |at| line_at(&meeting, at).map(|line| line.id);
-        assert_eq!([4., 3., 7., 9.].map(starts), [2, 1, 2, 3].map(Some));
-        assert_eq!([5., 8.5, 10., f64::NAN].map(starts), [None; 4]);
+        // Two speakers start together at 4 s.
+        meeting.segments = vec![line(1, 1.14, 6.), line(2, 4., 8.), line(3, 4., 5.)];
+        let starts = |at| {
+            let lines = lines_from(&meeting, at);
+            lines.map(|line| line.id).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(1.1400000000000001), [1]);
+        assert_eq!(starts(4.), [2, 3]);
+        assert!(starts(2.).is_empty() && starts(f64::NAN).is_empty());
+        let mut removed = meeting.clone();
+        removed.segments[2].text = " ".into();
+        let left = lines_from(&removed, 4.).map(|line| line.id);
+        assert_eq!(left.collect::<Vec<_>>(), [2]);
         lib.write(|tx| {
             tx.create_meeting_dir(&meeting)?;
             tx.save_meeting(&meeting)
@@ -858,11 +884,27 @@ mod tests {
                 create(tx, index, spec)
             })
         };
-        for (meeting_id, at) in [(None, 4.), (Some(&meeting.id), 8.5)] {
+        for (meeting_id, at) in [(None, 4.), (Some(&meeting.id), 2.)] {
             let error = add(meeting_id, Some(at)).unwrap_err();
             assert_eq!(error.code(), "invalid_input");
         }
-        // Without a line the file stays readable for earlier versions.
+        // The number is written so that reading the file gives it back: the
+        // listed revision still fits.
+        let added = add(Some(&meeting.id), Some(1.1400000000000001)).unwrap();
+        let ro = Index::open_for_actions(&lib).unwrap();
+        let mut listed = ro.list_actions(&ActionQuery::default()).unwrap();
+        assert_eq!(listed[0].at_s, None, "the index does not know it");
+        add_times(&lib, &mut listed);
+        assert_eq!(listed[0].at_s, Some(1.14));
+        assert_eq!(listed[0].revision, Some(added.revision()));
+        assert_eq!(get(&lib, &added.id).unwrap(), added);
+        drop(ro);
+        let (id, revision) = (&added.id, listed[0].revision.as_deref());
+        ops::with_index(&lib, |tx, index| {
+            set_status(tx, index, id, ActionStatus::Done, revision)
+        })
+        .unwrap();
+        // Without a line the file stays readable for builds before the field.
         let plain = add(Some(&meeting.id), None).unwrap();
         assert!(serde_json::to_value(&plain).unwrap().get("at_s").is_none());
 

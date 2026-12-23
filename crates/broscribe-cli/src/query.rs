@@ -465,11 +465,12 @@ pub(crate) fn action_query(
 
 /// The count is library-wide, even when the action rows are filtered or paged.
 pub(crate) fn action_list(
+    lib: &Library,
     index: &Index,
     query: &ActionQuery,
     page: Option<&CursorRequest>,
 ) -> Result<(Vec<ActionItem>, Value)> {
-    let (items, mut value) = index.read_snapshot_without_vectors(|| {
+    let (mut items, mut value) = index.read_snapshot_without_vectors(|| {
         let mut value =
             json!({ "meetings_without_summary": index.count_meetings_without_summary()? });
         let items = if let Some(request) = page {
@@ -484,6 +485,7 @@ pub(crate) fn action_list(
         };
         Ok((items, value))
     })?;
+    broscribe_core::manual_actions::add_times(lib, &mut items);
     value["actions"] = crate::to_value(&items)?;
     Ok((items, value))
 }

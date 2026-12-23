@@ -3104,6 +3104,7 @@ pub struct MeetingView {
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
     pending_generated: Option<MeetingTab>,
+    pending_time: Option<f64>,
     find_input: Entity<InputState>,
     find_open: bool,
     find_hits: Vec<usize>,
@@ -3482,6 +3483,7 @@ impl MeetingView {
             pending_library_match: None,
             pending_library_command: None,
             pending_generated: None,
+            pending_time: None,
             find_input,
             find_open: false,
             find_hits: Vec::new(),
@@ -4588,6 +4590,9 @@ impl MeetingView {
         if first_load && self.detail_focus.is_focused(window) {
             self.detail_focus().focus(window, cx);
         }
+        if let Some(at) = self.pending_time.take() {
+            self.open_transcript_time(at, window, cx);
+        }
         if let Some(start) = self.playback.pending_start
             && let Playable::File(path) = self.playable()
         {
@@ -4666,6 +4671,34 @@ impl MeetingView {
         }
         self.set_tab(tab, cx);
         self.focus_tab(tab, window, cx);
+    }
+
+    /// Shows the transcript at a time without choosing a line for it.
+    pub(crate) fn open_transcript_time(
+        &mut self,
+        at: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(MeetingTab::Transcript, cx);
+        let Some(data) = &self.data else {
+            self.pending_time = Some(at);
+            return;
+        };
+        let index = line_at(&data.lines, at).unwrap_or(0);
+        if !self.playback.loaded && !self.playback.preparing {
+            // The arrow keys start from the paused position.
+            self.set_position(at, false, window, cx);
+        }
+        self.following_transcript = false;
+        if let Some(row) = self.unhidden_row(index, window, cx) {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: self.transcript_item(row),
+                offset_in_item: px(0.),
+            });
+        }
+        self.detail_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn reveal_library_match(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -14388,6 +14421,49 @@ mod tests {
                 format!("[00:00:05] {label}: line 1")
             );
         }
+    }
+
+    #[gpui::test]
+    fn a_time_opens_the_transcript_there_without_choosing_a_line(cx: &mut TestAppContext) {
+        let (view, visual, ..) = open_edited_rooted(cx, |_, _| {});
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            view.open_transcript_time(11., window, cx);
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.playback.position_s, 11.);
+            assert_eq!(view.playback.current_line, Some(1));
+            assert_eq!(view.transcript_cursor, None);
+            assert_eq!(view.focused_transcript_row(window), None);
+            // While the meeting is still being read, the time waits.
+            let data = view.data.take();
+            view.open_transcript_time(5., window, cx);
+            assert_eq!(view.pending_time, Some(5.));
+            view.data = data;
+        });
+    }
+
+    #[gpui::test]
+    fn a_turn_too_long_for_an_action_leaves_its_text_empty(cx: &mut TestAppContext) {
+        use broscribe_core::manual_actions::MAX_TEXT;
+        let (view, visual, app, ..) = open_edited_rooted(cx, |m, _| {
+            m.segments[0].text = "a".repeat(MAX_TEXT);
+            m.segments[1].text = "a".repeat(MAX_TEXT + 1);
+        });
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _events = visual.update(|_, cx| {
+            cx.subscribe(&app, move |_, event: &crate::state::AppEvent, _| {
+                if let crate::state::AppEvent::NewMeetingAction { line, .. } = event {
+                    events.borrow_mut().push(line.clone().unwrap());
+                }
+            })
+        });
+        for ix in 0..2 {
+            view.update(visual, |view, cx| view.new_line_action(ix, cx));
+        }
+        let lines = seen.borrow();
+        assert_eq!(lines[0].text.len(), MAX_TEXT);
+        assert!(lines[1].text.is_empty() && lines[1].start > lines[0].start);
     }
 
     #[gpui::test]

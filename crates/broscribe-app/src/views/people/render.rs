@@ -859,7 +859,7 @@ impl PeopleView {
                 .text_color(cx.theme().muted_foreground)
                 .child(shown)
         });
-        let meeting = item.meeting_id.clone().map(|id| {
+        let meeting = actions::Source::action(item).map(|source| {
             let title = actions::meeting_title(item.meeting_title.as_deref(), locale);
             kit::design_button(
                 ("person-action-meeting", i),
@@ -871,8 +871,9 @@ impl PeopleView {
                 },
                 cx,
                 move |this: &mut Self, _, cx| {
+                    let source = source.clone();
                     this.state
-                        .update(cx, |state, cx| state.open_meeting(id.clone(), cx))
+                        .update(cx, |state, cx| state.open_source(source, cx))
                 },
             )
             .text_color(cx.theme().muted_foreground)

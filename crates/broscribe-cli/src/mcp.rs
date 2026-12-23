@@ -1438,7 +1438,7 @@ impl Server {
                     at,
                 )?;
                 let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(true);
-                let (_, value) = query::action_list(&index, &q, page.as_ref())?;
+                let (_, value) = query::action_list(&lib, &index, &q, page.as_ref())?;
                 Ok(value)
             })
             .await,
