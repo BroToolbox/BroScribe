@@ -1,7 +1,7 @@
 //! Explicit handoffs to local apps. Nothing opens until the user chooses it.
 use super::*;
 use crate::ui::format::local_date_time_in;
-use broscribe_core::follow_up::{FollowUp, format_task_list_with};
+use broscribe_core::follow_up::{FollowUp, TaskDraft, format_task_list_with};
 use broscribe_platform::FollowUpLauncher;
 use std::sync::Arc;
 
@@ -13,13 +13,17 @@ enum Handoff {
     Reminders,
 }
 
+/// A reminder already added, with the action it came from.
+pub(super) type CreatedReminder = (String, TaskDraft);
+
 struct Preview {
     launcher: Arc<dyn FollowUpLauncher>,
     library: Library,
     meeting_id: MeetingId,
     locale: Locale,
+    /// What is left to hand off: without the `created` reminders.
     draft: FollowUp,
-    completed: usize,
+    created: Vec<CreatedReminder>,
     busy: bool,
     feedback: Option<(StatusKind, Key)>,
 }
@@ -27,7 +31,7 @@ struct Preview {
 impl Preview {
     fn task_list(&self) -> String {
         let locale = self.locale;
-        format_task_list_with(&self.draft.tasks[self.completed..], |due| {
+        format_task_list_with(&self.draft.tasks, |due| {
             let date = due
                 .parse()
                 .map(|day| crate::ui::format::month_day_year(locale, day))
@@ -41,9 +45,10 @@ impl Preview {
         people: &PeopleLookup,
         locale: Locale,
         now: chrono::DateTime<chrono::Utc>,
+        created: &[CreatedReminder],
     ) -> FollowUp {
         let title = shown_title_in(locale, meeting.title.as_deref());
-        FollowUp::localized(
+        let mut draft = FollowUp::localized(
             meeting,
             &title,
             now,
@@ -57,7 +62,13 @@ impl Preview {
                 }
                 .who(a.owner_speaker, a.owner_name.as_deref())
             },
-        )
+        );
+        (draft.task_ids, draft.tasks) = std::mem::take(&mut draft.task_ids)
+            .into_iter()
+            .zip(std::mem::take(&mut draft.tasks))
+            .filter(|task| !created.contains(task))
+            .unzip();
+        draft
     }
 
     fn new(
@@ -65,34 +76,48 @@ impl Preview {
         locale: Locale,
         library: Library,
         launcher: Arc<dyn FollowUpLauncher>,
-        completed: &[broscribe_core::follow_up::TaskDraft],
+        created: &[CreatedReminder],
     ) -> Self {
         let mut preview = Self {
             launcher,
             library,
             locale,
             meeting_id: data.meeting.id.clone(),
-            draft: Self::draft(&data.meeting, &data.people, locale, chrono::Utc::now()),
-            completed: 0,
+            draft: Self::draft(
+                &data.meeting,
+                &data.people,
+                locale,
+                chrono::Utc::now(),
+                created,
+            ),
+            created: created.to_vec(),
             busy: false,
             feedback: None,
         };
-        // Only skip tasks known to have been created in this meeting view.
-        if !completed.is_empty() && preview.draft.tasks.starts_with(completed) {
-            preview.complete_tasks(completed.len());
+        if !created.is_empty() {
+            preview.show_progress();
         }
         preview
     }
 
-    fn complete_tasks(&mut self, created: usize) {
-        self.completed += created.min(self.draft.tasks.len() - self.completed);
-        self.feedback = Some(if self.completed == self.draft.tasks.len() {
+    fn show_progress(&mut self) {
+        self.feedback = Some(if self.draft.tasks.is_empty() {
             (StatusKind::Done, Key::MeetingFollowCreated)
-        } else if created == 0 {
-            (StatusKind::Failed, Key::MeetingFollowReminderError)
         } else {
             (StatusKind::Attention, Key::MeetingFollowPartial)
         });
+    }
+
+    fn complete_tasks(&mut self, count: usize) {
+        let count = count.min(self.draft.tasks.len());
+        let ids = self.draft.task_ids.drain(..count);
+        self.created
+            .extend(ids.zip(self.draft.tasks.drain(..count)));
+        if count == 0 {
+            self.feedback = Some((StatusKind::Failed, Key::MeetingFollowReminderError));
+        } else {
+            self.show_progress();
+        }
     }
 
     fn hand_off(&mut self, kind: Handoff, cx: &mut Context<Self>) {
@@ -104,7 +129,7 @@ impl Preview {
         let library = self.library.clone();
         let id = self.meeting_id.clone();
         let locale = self.locale;
-        let completed = self.completed;
+        let created = self.created.clone();
         self.busy = true;
         self.feedback = Some((StatusKind::Pending, Key::MeetingFollowPending));
         cx.notify();
@@ -118,7 +143,7 @@ impl Preview {
                 .people_lookup_for_meeting(&meeting)
                 .map_err(|_| Key::MeetingFollowChanged)?;
             if !meeting.import_kind.is_meeting()
-                || Self::draft(&meeting, &people, locale, draft.invite.dtstamp) != draft
+                || Self::draft(&meeting, &people, locale, draft.invite.dtstamp, &created) != draft
             {
                 return Err(Key::MeetingFollowChanged);
             }
@@ -126,9 +151,7 @@ impl Preview {
                 Handoff::Copy => Ok(None),
                 Handoff::Mail => launcher.open_mail_draft(&draft.mail).map(|_| None),
                 Handoff::Invite => launcher.open_calendar_invite(&draft.invite).map(|_| None),
-                Handoff::Reminders => launcher
-                    .create_reminders(&draft.tasks[completed..])
-                    .map(Some),
+                Handoff::Reminders => launcher.create_reminders(&draft.tasks).map(Some),
             }
             .map_err(|err| match (kind, err) {
                 (Handoff::Reminders, broscribe_core::Error::Unsupported(_)) => {
@@ -212,7 +235,7 @@ impl Render for Preview {
                 cx,
                 |this, _, cx| this.hand_off(Handoff::Invite, cx),
             ))
-            .when(self.completed < self.draft.tasks.len(), |el| {
+            .when(!self.draft.tasks.is_empty(), |el| {
                 el.child(text_line("follow-tasks", Role::Label, tasks).whitespace_normal())
                     .child(button(
                         "follow-copy",
@@ -271,7 +294,7 @@ impl MeetingView {
                 i18n::locale(cx),
                 library,
                 launcher.into(),
-                &self.completed_reminders,
+                &self.created_reminders,
             )
         });
         let view = cx.weak_entity();
@@ -294,11 +317,7 @@ impl MeetingView {
                 .on_cancel(move |_, _, cx| !cancel.read(cx).busy)
                 .on_close(move |_, window, cx| {
                     let _ = view.update(cx, |view, cx| {
-                        let progress = progress.read(cx);
-                        if progress.completed > 0 {
-                            view.completed_reminders =
-                                progress.draft.tasks[..progress.completed].to_vec();
-                        }
+                        view.created_reminders = progress.read(cx).created.clone();
                         view.follow_up_open = false;
                         cx.notify();
                     });
@@ -359,9 +378,9 @@ mod tests {
         preview.update(visual, |p, cx| p.hand_off(Handoff::Invite, cx));
         visual.run_until_parked();
         assert_eq!(launcher.invites.lock().unwrap().len(), 1);
-        let completed = preview.update(visual, |p, _| {
+        let created = preview.update(visual, |p, _| {
             p.complete_tasks(1);
-            p.draft.tasks[..p.completed].to_vec()
+            p.created.clone()
         });
         let reopened = meeting.read_with(visual, |v, _| {
             Preview::new(
@@ -369,7 +388,7 @@ mod tests {
                 Locale::EnUs,
                 lib.clone(),
                 launcher.clone(),
-                &completed,
+                &created,
             )
         });
         let preview = visual.new(|_| reopened);
@@ -411,5 +430,56 @@ mod tests {
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(visual.update(|window, cx| meeting.read(cx).follow_up_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn a_retry_offers_exactly_the_tasks_that_have_no_reminder(cx: &mut gpui::TestAppContext) {
+        let (_meeting, visual, _app, lib, synthetic, dir) = super::super::tests::open_edited_rooted(
+            cx,
+            |m, _| {
+                m.enrichment=Some(serde_json::from_value(json!({
+                    "provider":"synthetic","created_at":"2026-11-14T00:00:00Z",
+                    "summary":"Synthetic handoff","attribution_revision":ops::attribution_revision(m),
+                    "actions":[{"id":"a1","text":"Call the venue"},{"id":"a2","text":"Call the venue"},
+                        {"id":"a3","text":"Order lunch"}]
+                })).unwrap());
+            },
+        );
+        let launcher =
+            Arc::new(broscribe_platform::fakes::FakeFollowUpLauncher::with_native_reminders());
+        let preview = |created: &[CreatedReminder]| {
+            let data = load_meeting_data(&lib, &synthetic.meeting, dir.path()).unwrap();
+            Preview::new(&data, Locale::EnUs, lib.clone(), launcher.clone(), created)
+        };
+        // The first of three reminders was added.
+        let mut first = preview(&[]);
+        first.complete_tasks(1);
+        let edit = |change: fn(&mut Vec<broscribe_core::schema::Action>)| {
+            lib.write(|tx| {
+                tx.update_meeting(&synthetic.meeting, |m| {
+                    change(&mut m.enrichment.as_mut().unwrap().actions);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            preview(&first.created).draft.task_ids
+        };
+        assert_eq!(edit(|actions| actions.rotate_right(1)), ["a3", "a2"]);
+        let done = edit(|actions| {
+            actions.rotate_left(1);
+            actions[0].status = broscribe_core::schema::ActionStatus::Done;
+        });
+        assert_eq!(done, ["a2", "a3"]);
+        let retry = visual.new(|_| preview(&first.created));
+        retry.update(visual, |p, cx| p.hand_off(Handoff::Reminders, cx));
+        visual.run_until_parked();
+        let titles: Vec<_> = launcher
+            .reminders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|task| task.title.clone())
+            .collect();
+        assert_eq!(titles, ["Call the venue", "Order lunch"]);
     }
 }

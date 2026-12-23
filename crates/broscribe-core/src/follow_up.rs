@@ -55,6 +55,10 @@ pub struct FollowUp {
     pub mail: EmailDraft,
     pub invite: CalendarInviteDraft,
     pub tasks: Vec<TaskDraft>,
+    /// The action each task comes from, in the same order. Never sent out:
+    /// two actions can look the same.
+    #[serde(skip)]
+    pub task_ids: Vec<String>,
     pub summary_stale: bool,
 }
 
@@ -101,19 +105,22 @@ impl FollowUp {
         let title = title.replace(char::is_control, " ");
         let summary_stale = crate::ops::enrichment_is_stale(meeting);
         let mut body = String::new();
-        let mut tasks = Vec::new();
+        let (mut task_ids, mut tasks) = (Vec::new(), Vec::new());
         if let Some(e) = meeting.enrichment.as_ref().filter(|_| !summary_stale) {
             body = text(e, &e.summary);
-            tasks.extend(
-                e.actions
-                    .iter()
-                    .filter(|a| a.status == crate::schema::ActionStatus::Open && !a.stale)
-                    .map(|a| TaskDraft {
+            (task_ids, tasks) = e
+                .actions
+                .iter()
+                .filter(|a| a.status == crate::schema::ActionStatus::Open && !a.stale)
+                .map(|a| {
+                    let task = TaskDraft {
                         title: text(e, &a.text),
                         owner: owner(e, a).filter(|s| !s.is_empty()),
                         due: a.due.map(|date| date.to_string()),
-                    }),
-            );
+                    };
+                    (a.id.clone(), task)
+                })
+                .unzip();
         }
         let invite = CalendarInviteDraft {
             uid: format!("{}-{}", meeting.id, now.timestamp_micros()),
@@ -133,6 +140,7 @@ impl FollowUp {
             mail,
             invite,
             tasks,
+            task_ids,
             summary_stale,
         }
     }
