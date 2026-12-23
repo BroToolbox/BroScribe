@@ -1,7 +1,7 @@
 //! The agent's notification scheduler (design §4, Notifications): calendar
 //! lead reminders with a Record button, the long-recording reminder, the
 //! low-disk warning while recording (always on), and the daily digests of
-//! voices waiting and of Me's actions due today.
+//! voices waiting and of Me's actions due or overdue.
 //!
 //! Every reminder fires at most once per key. The keys (watermarks) live in
 //! `<data_dir>/notification-state.json`, written atomically, so an agent
@@ -597,6 +597,10 @@ fn digest_due(fired_on: Option<NaiveDate>, checked: Option<Instant>, now: DateTi
 }
 
 fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
+    // Nobody would see them: the next pass looks again.
+    if !s.bus.has_subscribers() {
+        return;
+    }
     let settings = &config.notifications;
     let today = now.date_naive();
     let (voices, actions, actions_since) = {
@@ -621,8 +625,9 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
         match broscribe_core::ops::voices_needing_names(&s.lib, config) {
             Ok(0) => {}
             Ok(count) => {
-                mark_digest(s, |marks| marks.voices_on = Some(today));
-                s.notify(voices_notice(today, count));
+                announce(s, voices_notice(today, count), |marks| {
+                    marks.voices_on = Some(today)
+                });
             }
             Err(error) => tracing::warn!(code = error.code(), "voices digest: voices to name"),
         }
@@ -631,15 +636,20 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
         match actions_due(&s.lib, actions_since, today) {
             Ok(0) => {}
             Ok(count) => {
-                mark_digest(s, |marks| marks.actions_on = Some(today));
-                s.notify(actions_notice(today, count));
+                announce(s, actions_notice(today, count), |marks| {
+                    marks.actions_on = Some(today)
+                });
             }
             Err(error) => tracing::warn!(code = error.code(), "actions digest: index read"),
         }
     }
 }
 
-fn mark_digest(s: &Shared, mark: impl FnOnce(&mut Watermarks)) {
+/// Posts a digest and saves its day, unless no app was there to receive it.
+fn announce(s: &Shared, notice: NotificationRequest, mark: impl FnOnce(&mut Watermarks)) {
+    if s.bus.publish(Event::Notification(notice)) == 0 {
+        return;
+    }
     let mut reminders = lock(&s.reminders);
     mark(&mut reminders.marks);
     reminders.save();
@@ -991,5 +1001,41 @@ mod tests {
             today.succ_opt().unwrap()
         );
         assert_eq!(actions_since_day(Some(late), today), today);
+    }
+
+    #[test]
+    fn a_digest_waits_for_an_app_and_is_then_posted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::scheduler::tests::daemon(dir.path());
+        let s = &daemon.shared;
+        let nine = Local.with_ymd_and_hms(2026, 3, 2, 9, 0, 0).unwrap();
+        broscribe_core::ops::with_index(&s.lib, |tx, index| {
+            let mut me = broscribe_core::schema::Person::new(
+                broscribe_core::PersonId::parse("p-0a0a0a").unwrap(),
+                "Robin Sample",
+            );
+            me.is_self = true;
+            tx.save_person(&me)?;
+            index.upsert_person(tx, &me)?;
+            let fields = broscribe_core::manual_actions::Create {
+                text: "Send the plan".into(),
+                owner: Some(me.id),
+                due: Some(nine.date_naive()),
+                ..Default::default()
+            };
+            broscribe_core::manual_actions::create(tx, index, fields)
+        })
+        .unwrap();
+        let config = Config::default();
+        digests(s, &config, nine);
+        assert_eq!(lock(&s.reminders).marks.actions_on, None);
+        let app = s.bus.subscribe();
+        digests(s, &config, nine);
+        digests(s, &config, nine);
+        let posted = std::iter::from_fn(|| app.try_next())
+            .filter(|event| matches!(event, Event::Notification(_)))
+            .count();
+        assert_eq!(posted, 1);
+        assert_eq!(lock(&s.reminders).marks.actions_on, Some(nine.date_naive()));
     }
 }

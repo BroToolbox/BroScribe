@@ -113,6 +113,10 @@ impl EventBus {
         }
     }
 
+    pub fn has_subscribers(&self) -> bool {
+        !lock(&self.shared.subs).queues.is_empty()
+    }
+
     /// Queues `event` for every subscriber; never blocks on a subscriber.
     /// Returns how many subscribers it was queued for.
     pub fn publish(&self, event: Event) -> usize {
