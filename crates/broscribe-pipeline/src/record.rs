@@ -1991,6 +1991,18 @@ pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerI
     carried
 }
 
+/// The user merged the person this naming link was for into their own profile.
+/// Only a merge marks a row self that naming alone created. The user's own
+/// calendar, roster or attendance row is self anyway, and v0.6.0 also tagged it
+/// for a namesake's captions, so it proves nothing.
+fn merged_into_self(link: &schema::Participant) -> bool {
+    link.is_self
+        && link
+            .evidence
+            .iter()
+            .all(|e| e == "captions" || e == "ui_activity")
+}
+
 fn carry_caption_participants(old: &Meeting, new: &mut Meeting) {
     use broscribe_readers::captions::folded_name;
     for tag in ["captions", "ui_activity"] {
@@ -2005,9 +2017,14 @@ fn carry_caption_participants(old: &Meeting, new: &mut Meeting) {
                 continue;
             }
             // A forgotten link (no person) stays separate: it must not mark an
-            // unlinked roster entry of the same name.
+            // unlinked roster entry of the same name. So does a merge into the
+            // local user, whose own row would hide it.
+            let merged = merged_into_self(prior);
             let linked = new.participants.iter_mut().find(|p| {
-                prior.person_id.is_some() && p.person_id == prior.person_id && same_name(p)
+                prior.person_id.is_some()
+                    && p.person_id == prior.person_id
+                    && same_name(p)
+                    && merged_into_self(p) == merged
             });
             match linked {
                 Some(p) => p.evidence.push(tag.into()),
@@ -2015,6 +2032,7 @@ fn carry_caption_participants(old: &Meeting, new: &mut Meeting) {
                     name: prior.name.clone(),
                     person_id: prior.person_id.clone(),
                     evidence: vec![tag.into()],
+                    is_self: merged,
                     ..schema::Participant::default()
                 }),
             }
@@ -2539,9 +2557,29 @@ pub(crate) fn plan_caption_names(
         }
         // A person this meeting's captions already named keeps the naming
         // even after the user renamed them.
-        let linked = caption_participant(meeting, naming)
+        let link = caption_participant(meeting, naming);
+        let linked = link
             .and_then(|p| p.person_id.as_ref())
             .and_then(|id| people.iter().find(|p| p.id == *id));
+        // Earlier versions linked other people's captions to the local user.
+        // Without proof of a merge the voice stays unnamed and the link as it is:
+        // matching the name anew would pass a forget filter that checked the link.
+        if let Some(me) = linked.filter(|p| p.is_self)
+            && !link.is_some_and(merged_into_self)
+        {
+            // A recheck keeps the name of a speaker without a usable voice
+            // vector: withdraw the one that rested on this link alone.
+            if let Some(speaker) = meeting.speaker_mut(naming.speaker_id)
+                && speaker.auto_source == Some(schema::AutoNameSource::Captions)
+                && ops::auto_person(speaker) == Some(&me.id)
+            {
+                speaker.person_id = None;
+                speaker.assignment = Assignment::None;
+                speaker.auto_source = None;
+                speaker.score = None;
+            }
+            continue;
+        }
         let matched = linked
             .or_else(|| alignment::match_person(naming, people, roster))
             .cloned();
@@ -2658,7 +2696,7 @@ pub(crate) fn write_caption_names(
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
-        if prints.explicitly_removed(print) {
+        if !ops::voiceprints_match(person, &prints) || prints.explicitly_removed(print) {
             continue;
         }
         prints.upsert(vec![print.clone()]);
@@ -3232,6 +3270,71 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.lib.list_people().unwrap().len(), 2);
         assert!(meeting.speakers[0].person_id.is_none());
+    }
+
+    /// Replay and the final pass agree on a caption link to the local user: it
+    /// names them only when they merged that person into their own profile.
+    #[test]
+    fn record_caption_link_to_the_local_user_needs_their_merge() {
+        let fixture = Fixture::new();
+        let speaker_id = SpeakerId::new(1).unwrap();
+        let mut me = Person::new(fixture.lib.new_person_id(), "Alex Example");
+        me.is_self = true;
+        let row = |evidence: &[&str], is_self| schema::Participant {
+            name: Some("Alex Example".into()),
+            person_id: Some(me.id.clone()),
+            evidence: evidence.iter().map(|e| (*e).to_owned()).collect(),
+            is_self,
+            ..schema::Participant::default()
+        };
+        let meeting_with = |rows: &[schema::Participant]| {
+            let mut meeting = Meeting::new(
+                fixture.lib.new_meeting_id().unwrap(),
+                Source::Recording,
+                schema::now(),
+            );
+            meeting
+                .speakers
+                .push(schema::Speaker::new(speaker_id, "system"));
+            meeting.participants = rows.to_vec();
+            meeting
+        };
+        for (link, merged) in [
+            // v0.6.0: a namesake's captions, without and with the user's own row.
+            (row(&["captions"], false), false),
+            (row(&["calendar", "captions"], true), false),
+            (row(&["captions"], true), true),
+            (row(&["captions", "ui_activity"], true), true),
+        ] {
+            let replayed = meeting_with(std::slice::from_ref(&link));
+            let mut last = meeting_with(&[]);
+            let mut last_with_own_row = meeting_with(&[row(&["calendar"], true)]);
+            carry_caption_participants(&replayed, &mut last);
+            carry_caption_participants(&replayed, &mut last_with_own_row);
+            for mut meeting in [replayed, last, last_with_own_row] {
+                let rows = meeting.participants.clone();
+                fixture
+                    .lib
+                    .write(|tx| {
+                        tx.save_person(&me)?;
+                        let mut index = Index::open(tx.root())?;
+                        apply_caption_names(
+                            tx,
+                            &mut index,
+                            &mut meeting,
+                            None,
+                            &[],
+                            &[caption_name(speaker_id)],
+                            &broscribe_readers::alignment::RangeEmbeddings::default(),
+                        )
+                    })
+                    .unwrap();
+                let named = meeting.speakers[0].person_id.as_ref();
+                assert_eq!(named, merged.then_some(&me.id), "{link:?} in {rows:?}");
+                assert_eq!(meeting.participants, rows, "the link stays");
+                assert_eq!(fixture.lib.list_people().unwrap().len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -5899,6 +6002,13 @@ mod tests {
         // final pass will. The user confirmed its system voice as Ana, and
         // her confirmation sample names that speaker.
         let shift = |s: SpeakerId| SpeakerId::new(s.number() + 10).unwrap();
+        // An older copy that sorts first never stands in for the meeting.
+        let dir = fixture.lib.meeting_dir(&id).unwrap();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let copy = dir.with_file_name(format!("{}-0-backup", &name[..15]));
+        assert!(copy < dir);
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
         let mut earlier = fixture.lib.load_meeting(&id).unwrap();
         for speaker in &mut earlier.speakers {
             speaker.id = shift(speaker.id);

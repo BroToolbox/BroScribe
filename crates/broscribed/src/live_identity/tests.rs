@@ -305,6 +305,32 @@ fn record_live_evidence_change_drops_suggestions_and_forgotten_names() {
     assert!(board.refresh_evidence("e2", &names).is_empty());
 }
 
+/// After a forget the first window with the new evidence may come from the
+/// other track, while this one has gone quiet.
+#[test]
+fn record_live_evidence_change_on_one_track_drops_suggestions_on_both() {
+    let mut board = PreviewBoard::new("s1", LiveIdentitySettings::default());
+    let ana = [(1, Some("p-ana"))];
+    let spans = [Span(0.0, 10.0, 1, false)];
+    let turn = board.ingest_segment(&seg(1.0, 4.0, &[]), &names);
+    board.ingest_window(&window(1, 0.0, 10.0, &spans, &ana, "e1"), &names);
+    let suggested = board.turn(&turn.turn_id).unwrap().clone();
+    assert_eq!(suggested.status, LiveTurnStatus::Suggested);
+    let mic = SpeakerWindow {
+        track: Track::Mic,
+        ..window(1, 0.0, 10.0, &[], &[], "e2")
+    };
+    let changed = board.ingest_window(&mic, &names);
+    assert_eq!(changed.len(), 1, "the system turn is published");
+    assert!(changed[0].suggestion.is_none());
+    assert_eq!(changed[0].status, LiveTurnStatus::Voice);
+    assert!(changed[0].revision > suggested.revision);
+    // The picker opened on the old suggestion can no longer confirm it.
+    let mut confirm = params(&suggested, LiveAction::Confirm, Some("p-ana"));
+    confirm.evidence = "e2".into();
+    assert_eq!(board.check(&confirm).unwrap_err().code(), STALE_REVISION);
+}
+
 #[test]
 fn record_live_board_is_bounded() {
     let settings = LiveIdentitySettings::default();
