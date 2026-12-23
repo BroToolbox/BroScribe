@@ -764,6 +764,21 @@ impl Sql {
         Ok(())
     }
 
+    /// Matches the transcript's full text. In one meeting the scan is bounded
+    /// to the range of its rows; [`Sql::meeting_filters`] still decides.
+    fn transcript_match(&mut self, q: &SearchQuery, text: &str) {
+        let n = self.bind(text.to_owned());
+        self.push(&format!(" AND utterances_fts MATCH ?{n}"));
+        if let Some(id) = &q.meeting {
+            let n = self.bind(id.as_str().to_owned());
+            self.push(&format!(
+                " AND utterances_fts.rowid BETWEEN
+                      (SELECT min(id) FROM utterances WHERE meeting_id = ?{n})
+                      AND (SELECT max(id) FROM utterances WHERE meeting_id = ?{n})"
+            ));
+        }
+    }
+
     /// Filters on the named person of utterance or window alias `alias`.
     fn person_filter(&mut self, q: &SearchQuery, alias: &str) {
         if let Some(person) = &q.person {
@@ -1315,8 +1330,7 @@ impl Index {
                  JOIN {meetings} m ON m.id = u.meeting_id
                  WHERE 1 = 1",
             ));
-            let n = sql.bind(text.clone());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, &text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(
@@ -1333,8 +1347,7 @@ impl Index {
                      JOIN {meetings} m ON m.id = u.meeting_id
                      WHERE 1 = 1",
             ));
-            let n = sql.bind(text.clone());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, &text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(") SELECT uid, score, started, mid, st, seg FROM hits WHERE 1 = 1");
@@ -1486,8 +1499,7 @@ impl Index {
                      JOIN {meetings} m ON m.id = u.meeting_id
                      WHERE 1 = 1",
                 ));
-                let n = sql.bind(text.clone());
-                sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+                sql.transcript_match(q, &text);
                 sql.person_filter(q, "u");
                 sql.meeting_filters(q, &voices)?;
                 sql.push(
@@ -1632,8 +1644,7 @@ impl Index {
              JOIN {meetings} m ON m.id = u.meeting_id
              WHERE 1 = 1"
         ));
-        let n = sql.bind(text.to_owned());
-        sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+        sql.transcript_match(q, text);
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;
         sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
@@ -1703,8 +1714,7 @@ impl Index {
                  JOIN {meetings} m ON m.id = u.meeting_id
                  WHERE 1 = 1"
             ));
-            let n = sql.bind(text.to_owned());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, text);
             sql.person_filter(q, "u");
             sql.meeting_filters(q, voices)?;
             sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
@@ -1753,8 +1763,7 @@ impl Index {
         }
         sql.push(" WHERE 1 = 1");
         if let Some(text) = text {
-            let n = sql.bind(text.to_owned());
-            sql.push(&format!(" AND utterances_fts MATCH ?{n}"));
+            sql.transcript_match(q, text);
         }
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;

@@ -795,3 +795,55 @@ fn limited_person_listings_are_prefixes_of_the_full_listing() {
         }
     }
 }
+
+/// Searching one meeting returns the library's matches in it, in the same
+/// order, also once its rows were written again after everyone else's.
+#[test]
+fn matches_in_one_meeting_are_the_librarys_matches_there() {
+    let (_tmp, lib) = paging_library();
+    let mut writer = Index::open(lib.root()).unwrap();
+    let mut again = many_meetings().remove(2);
+    again
+        .segments
+        .insert(0, seg(9, Some(1), 0.0, "line of budget"));
+    let silent = Meeting::new(mid("m-000009"), Source::Import, ts("2020-01-01T09:00:00Z"));
+    lib.write(|tx| {
+        tx.save_meeting(&again)?;
+        writer.upsert_meeting(tx, &again)?;
+        tx.create_meeting_dir(&silent)?;
+        tx.save_meeting(&silent)?;
+        writer.upsert_meeting(tx, &silent)
+    })
+    .unwrap();
+    let r = reader(&lib);
+    for words in ["budget", "budget line", "budget-line"] {
+        let library = r.search(&text(words)).unwrap();
+        for meeting in r.meeting_ids().unwrap() {
+            let mut expected = library.clone();
+            expected.retain(|h| h.meeting_id == meeting);
+            let q = SearchQuery {
+                meeting: Some(meeting.clone()),
+                ..text(words)
+            };
+            assert_eq!(r.search(&q).unwrap(), expected, "{words} {meeting}");
+            assert_eq!(all_pages(1, |p| r.search_page(&q, p)), expected);
+            let best = r.search_best_meeting_hits(&q, &HashSet::new(), 5).unwrap();
+            assert!(best.iter().map(|(_, h)| h).eq(expected.first()));
+            let mut hybrid = r
+                .search(&SearchQuery {
+                    mode: SearchMode::Hybrid,
+                    ..q.clone()
+                })
+                .unwrap();
+            hybrid.iter_mut().for_each(|h| h.score = None);
+            assert!(hybrid.iter().all(|h| expected.contains(h)));
+            assert_eq!(hybrid.is_empty(), expected.is_empty());
+            let limited = SearchQuery {
+                limit: Some(2),
+                ..q
+            };
+            let head = expected.len().min(2);
+            assert_eq!(r.search(&limited).unwrap(), expected[..head]);
+        }
+    }
+}
