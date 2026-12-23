@@ -160,6 +160,11 @@ pub fn is_builtin(id: &str) -> bool {
     builtin(id).is_some()
 }
 
+/// The shipped name of the built-in template `id`.
+pub fn builtin_name(id: &str) -> Option<&'static str> {
+    builtin(id).map(|b| b.name)
+}
+
 /// `invalid_input` unless `id` is 1–[`ID_MAX_CHARS`] characters of `a-z`,
 /// `0-9` and `-`.
 pub fn validate_id(id: &str) -> Result<()> {

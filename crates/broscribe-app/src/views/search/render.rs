@@ -25,6 +25,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::library::{
     highlighted_snippet, plain_snippet, search_speaker_in, snippet_position, spoken_snippet,
 };
+use crate::views::template_catalog::result_name_in;
 
 impl Moment {
     fn speaker(&self, locale: Locale) -> String {
@@ -686,10 +687,10 @@ impl SearchView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let locale = i18n::locale(cx);
-        let kind = hit
-            .template_name
-            .as_deref()
-            .unwrap_or_else(|| i18n::t(Key::MeetingAboutSummary, cx));
+        let kind = match (&hit.template_id, &hit.template_name) {
+            (Some(id), Some(name)) => result_name_in(locale, id, name),
+            _ => i18n::t(Key::MeetingAboutSummary, cx),
+        };
         let meeting = title(&hit.meeting_title, cx);
         let stale = hit.stale.then(|| i18n::t(Key::TemplatesStale, cx));
         let mut spoken = vec![kind.to_owned(), meeting.to_owned()];
