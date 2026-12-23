@@ -100,8 +100,9 @@ pub use live_speaker::{
     sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
-    ActionEdit, ActionOwnerExpectation, NOTES_BODY_MAX_BYTES, dismiss_review_note, edit_action,
-    normalize_notes_body, notes_body_revision, review_note_revision, set_meeting_notes,
+    ActionEdit, ActionOwnerExpectation, NOTES_BODY_MAX_BYTES, NOTES_CHANGED, dismiss_review_note,
+    edit_action, normalize_notes_body, notes_body_revision, review_note_revision,
+    set_meeting_notes,
 };
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
