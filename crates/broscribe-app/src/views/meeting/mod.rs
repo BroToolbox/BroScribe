@@ -3051,7 +3051,6 @@ pub struct MeetingView {
     transcript_menu: Option<kit::RowPopup>,
     transcript_copy_status: Option<saved_transcript::CopyStatus>,
     transcript_text_edit: Option<saved_transcript::TranscriptTextEdit>,
-    line_drafts: Vec<LineDraft>,
     transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
     transcript_edit_generation: u64,
     vector_refresh_failed: Option<MeetingCause>,
@@ -3297,9 +3296,11 @@ impl MeetingView {
             // Playback this view started ends with it; the app no longer
             // counts it as shown.
             cx.on_release(move |this, cx| {
-                this.keep_line_draft(cx);
+                // A deleted meeting keeps nothing.
+                if this.state.read(cx).meeting_view_active(shown_token) {
+                    this.keep_line_draft(cx);
+                }
                 let place = crate::state::MeetingPlace {
-                    line_drafts: std::mem::take(&mut this.line_drafts),
                     notes_draft: this.notes.draft(this.state.read(cx).library().root(), cx),
                     // The rail sits beside the main tab in a wide window.
                     tab: if this.tab == MeetingTab::Speakers && !this.stacked {
@@ -3401,10 +3402,6 @@ impl MeetingView {
             transcript_menu: None,
             transcript_copy_status: None,
             transcript_text_edit: None,
-            line_drafts: restore_place
-                .as_ref()
-                .map(|place| place.line_drafts.clone())
-                .unwrap_or_default(),
             transcript_split_edit: None,
             transcript_edit_generation: 0,
             vector_refresh_failed: None,
@@ -4452,8 +4449,9 @@ impl MeetingView {
             }
             closed_editors.push(ids);
         }
-        // A save can finish after its editor or its view closed.
-        self.line_drafts.retain(|draft| !draft.saved_in(&data));
+        self.state.update(cx, |state, _| {
+            state.retain_line_drafts(&self.meeting_id, |draft| !draft.saved_in(&data))
+        });
         self.notes.sync(&data.meeting, window, cx);
         // An async translation can arrive while the original is being edited.
         // Leave the original visible and focused until the editor closes.
@@ -14111,6 +14109,20 @@ mod tests {
         })
     }
 
+    /// Opens the text editor of `line` and types `text` over its words.
+    pub(super) fn type_in_line(
+        meeting: &Entity<MeetingView>,
+        visual: &mut gpui::VisualTestContext,
+        line: usize,
+        text: &str,
+    ) {
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(line, window, cx);
+            let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        });
+    }
+
     pub(super) fn menu_item(
         visual: &mut gpui::VisualTestContext,
         label: &str,
@@ -17540,13 +17552,6 @@ mod lane_tests {
         use crate::views::person_picker::fixtures;
         let (meeting, visual, _app, lib, s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
         let id = &s.meeting;
-        let type_in = |visual: &mut gpui::VisualTestContext, line, text: &str| {
-            meeting.update_in(visual, |view, window, cx| {
-                view.open_transcript_text_edit(line, window, cx);
-                let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
-                input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
-            });
-        };
         let typed = |visual: &mut gpui::VisualTestContext| {
             meeting.read_with(visual, |view, cx| {
                 let edit = view.transcript_text_edit.as_ref()?;
@@ -17555,7 +17560,7 @@ mod lane_tests {
         };
         let kept = Some("Synthetic correction".to_owned());
 
-        type_in(visual, 0, "Synthetic correction");
+        fixture::type_in_line(&meeting, visual, 0, "Synthetic correction");
         for control in ["speaker-details-1", "speaker-name-1"] {
             fixture::click_meeting_control(visual, control);
             assert_eq!(typed(visual), kept, "{control}");
@@ -17592,7 +17597,7 @@ mod lane_tests {
         );
         assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
 
-        type_in(visual, 1, "Second correction");
+        fixture::type_in_line(&meeting, visual, 1, "Second correction");
         meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
         assert_eq!(typed(visual), None);
         assert_eq!(visual.update(|_, cx| pending_notes(cx)), Some(id.clone()));
@@ -17623,13 +17628,10 @@ mod lane_tests {
             visual.run_until_parked();
         };
         let type_yes = |visual: &mut VisualTestContext| {
-            meeting.update_in(visual, |view, window, cx| {
+            meeting.update(visual, |view, _| {
                 assert_eq!(view.data.as_ref().unwrap().lines[0].text, "Yes Yes");
-                view.set_tab(MeetingTab::Transcript, cx);
-                view.open_transcript_text_edit(0, window, cx);
-                let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
-                input.update(cx, |input, cx| input.set_value("Yes", window, cx));
             });
+            fixture::type_in_line(&meeting, visual, 0, "Yes");
         };
         let fence = SpeakerFence::of(&lib.load_meeting(id).unwrap());
         ops::with_index(&lib, |tx, index| {
@@ -17648,11 +17650,15 @@ mod lane_tests {
         .unwrap();
         reload(visual);
 
-        // The editor closes during a save that leaves the line one segment.
+        // The text is opened again during its save, which leaves the line one
+        // segment.
         type_yes(visual);
         meeting.update_in(visual, |view, window, cx| {
             view.submit_transcript_text_edit(window, cx);
             view.set_tab(MeetingTab::Overview, cx);
+            view.set_tab(MeetingTab::Transcript, cx);
+            view.open_transcript_text_edit(0, window, cx);
+            assert!(view.line_text_unsaved(cx));
         });
         visual.run_until_parked();
         meeting.read_with(visual, |view, _| {
@@ -17681,6 +17687,51 @@ mod lane_tests {
     }
 
     #[gpui::test]
+    fn splitting_a_line_keeps_the_text_typed_over_all_of_it(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Word;
+        let (meeting, visual, _app, _lib, s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let segment = &mut meeting.segments[0];
+                segment.text = "Yes Yes".into();
+                segment.words = [5.0, 6.5]
+                    .map(|start| Word {
+                        text: "Yes".into(),
+                        start,
+                        end: start + 1.0,
+                    })
+                    .into();
+            });
+        let pending = |visual: &mut VisualTestContext| visual.update(|_, cx| pending_notes(cx));
+        fixture::type_in_line(&meeting, visual, 0, "Yes");
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_split_edit(0, window, cx);
+            view.submit_transcript_split_edit(window, cx);
+        });
+        visual.run_until_parked();
+        // The first half keeps the segment's number and says what was typed.
+        meeting.read_with(visual, |view, _| {
+            let lines = &view.data.as_ref().unwrap().lines;
+            assert_eq!(
+                (lines[0].text.as_str(), &lines[0].segment_ids),
+                ("Yes", &vec![1])
+            );
+            assert_eq!(lines[1].text, "Yes");
+        });
+        assert_eq!(pending(visual), Some(s.meeting.clone()));
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(pending(visual), Some(s.meeting));
+        fixture::click_meeting_control(visual, "line-draft-edit-0");
+        meeting.read_with(visual, |view, cx| {
+            let edit = view.transcript_text_edit.as_ref().unwrap();
+            assert_eq!(edit.current_text, "Yes Yes");
+            assert_eq!(edit.textarea.read(cx).value().as_str(), "Yes");
+        });
+    }
+
+    #[gpui::test]
     fn many_kept_lines_leave_the_transcript_its_room(cx: &mut TestAppContext) {
         let (meeting, visual, _app, _lib, _s, _dir) =
             fixture::open_edited_rooted(cx, |meeting, _| {
@@ -17692,14 +17743,10 @@ mod lane_tests {
                     meeting.segments.push(segment);
                 }
             });
-        meeting.update_in(visual, |view, window, cx| {
-            for line in 0..10 {
-                view.open_transcript_text_edit(line, window, cx);
-                let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
-                input.update(cx, |input, cx| {
-                    input.set_value(format!("Correction {line}"), window, cx)
-                });
-            }
+        for line in 0..10 {
+            fixture::type_in_line(&meeting, visual, line, &format!("Correction {line}"));
+        }
+        meeting.update(visual, |view, cx| {
             view.set_tab(MeetingTab::Overview, cx);
             view.set_tab(MeetingTab::Transcript, cx);
         });
@@ -17744,12 +17791,11 @@ mod lane_tests {
         // A line editor stays, although the rail was used last.
         fixture::click_meeting_control(visual, "speaker-details-1");
         visual.simulate_keystrokes("escape");
-        meeting.update_in(visual, |view, window, cx| {
-            view.open_transcript_text_edit(0, window, cx);
-            let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
-            input.update(cx, |input, cx| input.set_value("Typed", window, cx));
-            assert_eq!(view.tab, MeetingTab::Speakers);
-        });
+        fixture::type_in_line(&meeting, visual, 0, "Typed");
+        assert_eq!(
+            meeting.read_with(visual, |view, _| view.tab),
+            MeetingTab::Speakers
+        );
         let tree = visual.update(draw_and_read);
         assert_ne!(tree.read(tree.find("tab-1")).1, "Transcript");
         crate::ui::kit::resize(visual, 800., 900.);
