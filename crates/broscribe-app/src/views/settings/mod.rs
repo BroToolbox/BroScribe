@@ -1563,8 +1563,8 @@ pub(crate) enum SettingsPageFollowUp {
     WordList,
     YourVoice,
     CheckUpdates,
-    /// The heading of a section, from a search in Settings.
-    Section(&'static str),
+    /// The heading with this id, or the page's own, from a search in Settings.
+    Heading(Option<&'static str>),
 }
 
 #[derive(Default)]
@@ -1638,12 +1638,10 @@ pub struct SettingsView {
     /// Not a tab stop: the start of the page's content, so the next tab stop
     /// after it is the page's first control (ACC-07).
     pane_focus: FocusHandle,
-    /// Move focus from `pane_focus` to the first control once the page is
-    /// drawn.
-    first_control_pending: bool,
+    /// The focus of the heading that a search went to.
+    heading_focus: FocusHandle,
     your_voice_focus: FocusHandle,
-    your_voice_pending: bool,
-    your_voice_visit: u64,
+    landing: Option<search::Landing>,
     updates: Option<Entity<UpdateView>>,
     updates_observer: Option<Subscription>,
     uninstall: uninstall::RemovalDialog,
@@ -1986,10 +1984,9 @@ impl SettingsView {
             page_scroll,
             maintenance: maintenance::Maintenance::new(cx),
             pane_focus: cx.focus_handle().tab_stop(false),
-            first_control_pending: false,
+            heading_focus: cx.focus_handle().tab_stop(false),
             your_voice_focus: cx.focus_handle().tab_stop(false),
-            your_voice_pending: false,
-            your_voice_visit: 0,
+            landing: None,
             updates: None,
             updates_observer: None,
             uninstall: uninstall::RemovalDialog::default(),
@@ -2436,9 +2433,7 @@ impl SettingsView {
     /// window opens, and when another window opens it at a page. Moving
     /// through the page list keeps focus in the list.
     pub(crate) fn focus_first_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane_focus.focus(window, cx);
-        self.first_control_pending = true;
-        cx.notify();
+        self.land(None, self.pane_focus.clone(), true, window, cx);
     }
 
     pub(crate) fn has_blocking_guard_or_dialog(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -2534,8 +2529,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.your_voice_pending = false;
-        self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
+        self.landing = None;
         match page {
             SettingsPage::SpeechAndVoices => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
@@ -2666,7 +2660,7 @@ impl SettingsView {
             SettingsPageFollowUp::YourVoice => {
                 self.focus_your_voice(window, cx);
             }
-            SettingsPageFollowUp::Section(id) => self.focus_section(id, window, cx),
+            SettingsPageFollowUp::Heading(id) => self.focus_heading(id, window, cx),
             SettingsPageFollowUp::CheckUpdates => {
                 if focus_content {
                     self.focus_first_control(window, cx);
@@ -2748,14 +2742,12 @@ impl SettingsView {
     }
 
     pub(crate) fn focus_your_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.first_control_pending = false;
-        self.your_voice_focus.focus(window, cx);
-        self.your_voice_pending = true;
-        cx.notify();
+        let focus = self.your_voice_focus.clone();
+        self.land(Some("settings-your-voice"), focus, true, window, cx);
     }
 
     pub(crate) fn has_pending_focus_target(&self) -> bool {
-        self.your_voice_pending || self.first_control_pending
+        self.landing.is_some()
     }
 
     #[cfg(test)]
@@ -2816,7 +2808,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.first_control_pending = false;
+        self.landing = None;
         let (index, item) = summary_section_target(section);
         let focus = self.summary_section_focus[index].clone();
         let scroll = self.page_scroll.clone();
@@ -2828,14 +2820,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn focus_word_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_word_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.words.read(cx).focus_handle(cx);
-        let scroll = self.page_scroll.clone();
-        window.on_next_frame(move |window, cx| {
-            scroll.scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
-            focus.focus(window, cx);
-            window.refresh();
-        });
+        self.land(Some("settings-word-list"), focus, false, window, cx);
     }
 
     pub(crate) fn check_for_updates_from_menu(&self, cx: &mut Context<Self>) {
@@ -3184,7 +3171,7 @@ impl SettingsView {
                 this.saving.remove("word-list");
                 this.setting_notices.remove("word-list");
                 match result {
-                    Ok(saved) => {
+                    Ok(added) => {
                         if this.words.read(cx).value().as_ref() == text {
                             this.words
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -5288,6 +5275,7 @@ impl SpeechAndVoicesCard {
         Self::Search,
     ];
 
+    #[cfg(test)]
     pub(super) fn scroll_index(self) -> usize {
         // The page header precedes the cards.
         1 + Self::ORDER.iter().position(|card| *card == self).unwrap()

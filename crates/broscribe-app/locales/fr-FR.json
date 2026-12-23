@@ -5969,7 +5969,7 @@
   "settings.dictation.popup_unsupported": "Cet ordinateur ne peut pas encore afficher le popup. Les sons de début et de fin signalent l’écoute.",
   "settings.dictation.preview_sample": "Alors pour la coupole, on valide la commande de carton d’ici vendredi",
   "settings.dictation.preview_aria": "Aperçu du popup",
-  "settings.dictation.mic_heading": "Micro et son",
+  "settings.dictation.mic_heading": "Microphone et son",
   "settings.dictation.mic_title": "Micro",
   "settings.dictation.sound_title": "Son au début et à la fin",
   "settings.dictation.sound_note": "Indique l’écoute sans regarder.",

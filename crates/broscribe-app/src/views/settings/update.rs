@@ -2889,9 +2889,11 @@ impl UpdateView {
         use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
         let busy = self.busy();
         let locale = i18n::locale(cx);
-        let mut parts = vec![Part::Node(
+        let mut parts = vec![Part::Node(super::search::landing_heading(
+            "updates-title",
             title("updates-title", i18n::t(Key::SettingsPageUpdatesTitle, cx)).aria_level(2),
-        )];
+            cx,
+        ))];
         parts.extend(self.facts(cx));
         match (&self.phase, &self.pending) {
             (Phase::Loading, _) => parts.push(Part::Node(status_line(

@@ -1143,7 +1143,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((page, follow_up)) = settings::search_result(result)
+        if let Some((page, heading)) = settings::search_result(result)
+            && let follow_up = SettingsPageFollowUp::Heading(heading)
             && self.show_settings_page(page, true, follow_up, window, cx)
         {
             self.scroll_settings_sidebar_to(page);
@@ -2228,6 +2229,13 @@ impl MainWindow {
         self.settings_open
             || !matches!(self.shown.route, Route::Identify { .. })
             || self.identify_navigation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_sidebar_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open_narrow {
+            self.toggle_sidebar(window, cx);
+        }
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {

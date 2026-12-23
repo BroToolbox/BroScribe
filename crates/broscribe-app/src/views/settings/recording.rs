@@ -329,7 +329,11 @@ impl SettingsView {
                 |el| el.w_full().min_w_0().flex_none(),
                 |el| el.flex_grow(1.).flex_basis(gpui::rems(15.)).min_w_0(),
             )
-            .child(crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label))
+            .child(super::search::landing_heading(
+                "settings-mic-title",
+                crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label),
+                cx,
+            ))
             .child(muted(
                 "settings-mic-note",
                 i18n::t_in(locale, Key::SettingsRecordingMicNote),

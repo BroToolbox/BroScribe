@@ -1403,6 +1403,11 @@ impl AgentsView {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(super) fn choose_tools_for_test(&mut self) {
+        self.subview = AiToolsSubview::ChooseTools;
+    }
+
     fn open_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.controls_enabled() {
             return;

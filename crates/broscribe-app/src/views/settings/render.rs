@@ -1668,7 +1668,11 @@ impl SettingsView {
             .gap(kit::SPACE_1)
             .flex_none()
             .items_stretch()
-            .child(title("settings-page-title", page.title_in(locale)).aria_level(2))
+            .child(super::search::landing_heading(
+                "settings-page-title",
+                title("settings-page-title", page.title_in(locale)).aria_level(2),
+                cx,
+            ))
             .child(
                 muted("settings-page-description", pane_intro_in(locale, page), cx)
                     .text_role(TextRole::Body),
@@ -1823,44 +1827,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.your_voice_pending) {
-            let anchor = self.your_voice_focus.clone();
-            let scroll = self.page_scroll.clone();
-            let visit = self.your_voice_visit;
-            let view = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let still_your_voice = view
-                    .read_with(cx, |this, _| {
-                        this.active
-                            && this.window_page == SettingsPage::SpeechAndVoices
-                            && this.your_voice_visit == visit
-                    })
-                    .unwrap_or(false);
-                if !still_your_voice {
-                    return;
-                }
-                scroll.scroll_to_top_of_item(SpeechAndVoicesCard::YourVoice.scroll_index());
-                if anchor.is_focused(window) {
-                    window.focus_next(cx);
-                    if !anchor.contains_focused(window, cx) {
-                        anchor.focus(window, cx);
-                    }
-                }
-                window.refresh();
-            });
-        }
-        if std::mem::take(&mut self.first_control_pending) {
-            // This frame draws the page; the next one starts with focus on
-            // its first control, unless something else took focus meanwhile.
-            let anchor = self.pane_focus.clone();
-            window.on_next_frame(move |window, cx| {
-                if anchor.is_focused(window) {
-                    window.focus_next(cx);
-                    if !anchor.contains_focused(window, cx) {
-                        anchor.focus(window, cx);
-                    }
-                }
-            });
+        if let Some(landing) = self.landing.take() {
+            self.arrive_when_drawn(landing, window, cx);
         }
         let page = self.window_page;
         if page == SettingsPage::Storage
