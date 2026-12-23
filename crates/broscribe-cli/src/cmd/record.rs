@@ -490,7 +490,8 @@ fn follow_live(
     let session_id = session_or_active(&data_dir, session)?;
     let bounds = Bounds {
         max_events,
-        deadline: max_seconds.map(|s| Instant::now() + Duration::from_secs(s)),
+        // A limit past what the clock can hold never arrives: no deadline.
+        deadline: max_seconds.and_then(|s| Instant::now().checked_add(Duration::from_secs(s))),
     };
     let mut follow = Follow::new(session_id);
     let outcome = (|| {

@@ -58,6 +58,7 @@ broscribe-models = { workspace = true, features = ["test-support"] }
 broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribed.workspace = true
 rmcp = { workspace = true, features = ["client"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "time"] }
 sha2.workspace = true

@@ -22,6 +22,20 @@ pub fn is_name_control(c: char) -> bool {
         )
 }
 
+/// Whether `s` is the bare e-mail address of a person typed by the user: one
+/// `@` between two non-empty sides, with no space or angle bracket.
+pub fn is_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !s.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
+}
+
 /// A person name or alias as the user (or a reader) supplied it, trimmed:
 /// non-empty, one line without [`is_name_control`] characters, at most
 /// [`NAME_MAX_CHARS`] characters. Returns the trimmed slice of `name`

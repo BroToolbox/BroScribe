@@ -54,7 +54,7 @@ mod state;
 mod transport;
 mod updater;
 
-pub use admission::{FakeInstallAdmission, InstallAdmission, InstallLease};
+pub use admission::{FakeInstallAdmission, InstallLease};
 pub use manifest::{
     ArchiveFormat, Artifact, ENVELOPE_FORMAT, LocalizedReleaseNotes, MANIFEST_FORMAT,
     ReleaseManifest, SIGNING_CONTEXT, verify_envelope, verify_release_envelope,

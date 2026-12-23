@@ -721,15 +721,16 @@ pub enum SpeakersEvent {
         embedder: String,
     },
     /// Sign of life, about once a second, from a thread independent of
-    /// inference: closed audio waiting for analysis and how long the
-    /// current window has been running (0 when idle).
+    /// inference: closed audio waiting for analysis, on the track with most
+    /// of it, and how long the current window has been running (0 when idle).
     Heartbeat {
         pending_s: f64,
         busy_ms: u64,
     },
     Window(SpeakerWindow),
-    /// Audio of `track` in this range was never analysed (backlog skipped,
-    /// journal gap); the recording itself is unaffected.
+    /// Audio of `track` in this range was never analysed: backlog skipped, or
+    /// a chunk that is gone or no longer the one recorded. It promises
+    /// nothing about the recording, whose final pass leaves out such a chunk.
     Gap {
         track: Track,
         from_sample: u64,
@@ -877,7 +878,7 @@ pub enum LiveIdentityStatus {
         elapsed_ms: u64,
     },
     Ready,
-    /// Running, but older audio was skipped to catch up.
+    /// Running, but some audio was skipped ([`SpeakersEvent::Gap`]).
     Behind,
     /// The worker failed and restarts; turns are track-only meanwhile.
     Restarting {

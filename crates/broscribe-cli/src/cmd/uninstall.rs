@@ -3304,7 +3304,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
             &mut report,
         );
     }
-    drop(update_lock);
+    if let Some(lock) = update_lock {
+        let _ = lock.unlock();
+    }
     if !dry_run && report.blocked() {
         for dir in update_state_dirs(&profiles) {
             if present(&dir).unwrap_or(false)

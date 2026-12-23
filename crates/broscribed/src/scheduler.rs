@@ -1239,11 +1239,9 @@ mod tests {
     fn script_worker(dir: &std::path::Path, sh: &str, ps: &str) -> crate::WorkerCommand {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let _ = ps;
             let path = dir.join("worker.sh");
-            std::fs::write(&path, format!("#!/bin/sh\n{sh}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            broscribe_platform::fakes::write_script(&path, format!("#!/bin/sh\n{sh}\n"));
             crate::WorkerCommand::new(path)
         }
         #[cfg(windows)]

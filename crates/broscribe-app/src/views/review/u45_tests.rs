@@ -1027,9 +1027,10 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
 /// has a button, take Tab through every row, drawn or not: forward from
 /// their start to their last row, backward from their end to their first.
 #[cfg(test)]
-#[gpui::test]
-fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(cx: &mut TestAppContext) {
-    use broscribe_core::config::ReadingSize;
+fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
+    cx: &mut TestAppContext,
+    size: broscribe_core::config::ReadingSize,
+) {
     let (view, visual, _s, _dir) = long_review_queue(cx, 11);
     let required = view.update(visual, |view, cx| {
         let required = fill_secondary_lists(view, 10);
@@ -1056,29 +1057,46 @@ fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(cx: &mut Te
             .filter(|(ix, _)| (*ix == 1) == (tab == ReviewTab::Dismissed))
             .map(|(_, label)| label.as_str())
             .collect();
-        for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            kit::use_text_size(visual, size);
-            let mut forward = true;
-            let (page, lists) = (page.clone(), lists.clone());
-            kit::assert_tab_region_after(
-                visual,
-                &format!("Review {tab:?} at {size:?}"),
-                "review-rows",
-                &required,
-                move |visual| {
-                    for (ix, list) in lists.iter().enumerate() {
-                        assert!(list.item_count() >= 10, "list {ix} is virtual");
-                        show_list(visual, &page, list);
-                        kit::wheel_to_edge(visual, list, ix == 0 || !forward);
-                        if ix == 0 {
-                            assert_eq!(list.item_is_above_viewport(5), Some(true));
-                        }
+        kit::use_text_size(visual, size);
+        let mut forward = true;
+        kit::assert_tab_region_after(
+            visual,
+            &format!("Review {tab:?} at {size:?}"),
+            "review-rows",
+            &required,
+            move |visual| {
+                for (ix, list) in lists.iter().enumerate() {
+                    assert!(list.item_count() >= 10, "list {ix} is virtual");
+                    show_list(visual, &page, list);
+                    kit::wheel_to_edge(visual, list, ix == 0 || !forward);
+                    if ix == 0 {
+                        assert_eq!(list.item_is_above_viewport(5), Some(true));
                     }
-                    forward = false;
-                },
-            );
-        }
+                }
+                forward = false;
+            },
+        );
     }
+}
+
+#[gpui::test]
+fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_at_standard(
+    cx: &mut TestAppContext,
+) {
+    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
+        cx,
+        broscribe_core::config::ReadingSize::Standard,
+    );
+}
+
+#[gpui::test]
+fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_at_largest(
+    cx: &mut TestAppContext,
+) {
+    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
+        cx,
+        broscribe_core::config::ReadingSize::Largest,
+    );
 }
 
 #[cfg(test)]

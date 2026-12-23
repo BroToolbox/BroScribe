@@ -950,6 +950,7 @@ dependencies = [
  "clap",
  "proptest",
  "rmcp",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",

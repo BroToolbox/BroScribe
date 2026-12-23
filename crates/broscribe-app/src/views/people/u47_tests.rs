@@ -2066,14 +2066,12 @@ fn r13_own_voice_dialog_tab_reveals_every_voice(cx: &mut TestAppContext) {
         required.push("Cancel");
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
             crate::ui::kit::use_text_size(&mut visual, size);
-            for scope in ["own-voice-dialog-scroll", "own-voice-dialog-body"] {
-                crate::ui::kit::assert_tab_region(
-                    &mut visual,
-                    &format!("Own voice, {voices} voices"),
-                    scope,
-                    &required,
-                );
-            }
+            crate::ui::kit::assert_tab_regions(
+                &mut visual,
+                &format!("Own voice, {voices} voices"),
+                &["own-voice-dialog-scroll", "own-voice-dialog-body"],
+                &required,
+            );
         }
     }
 }
