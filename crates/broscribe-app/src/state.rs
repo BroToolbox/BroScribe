@@ -45,7 +45,6 @@ use crate::jobs::{
 use crate::learning::{Recheck, read_recheck_in};
 use crate::views::generate::{
     GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, list_providers,
-    providers_fingerprint,
 };
 use crate::views::library::pages::{MeetingSearch, PageJob, PageOutcome};
 use crate::views::removal_result::LeftInPlace;
@@ -696,7 +695,9 @@ pub struct AppState {
     /// Providers currently undergoing a configuration, key, enable, disable,
     /// preference or default-model write in any window.
     provider_writes: BTreeSet<String>,
-    generation_providers: Option<(String, ProviderLookup)>,
+    generation_providers: Option<(u64, ProviderLookup)>,
+    /// Counts changes of `config.providers`, so views need not compare them.
+    providers_revision: u64,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
     model_catalog: Entity<crate::model_catalog::ModelCatalog>,
@@ -869,6 +870,7 @@ impl AppState {
             provider_key_revision: 0,
             provider_writes: BTreeSet::new(),
             generation_providers: None,
+            providers_revision: 0,
             last_generation: None,
             model_downloads,
             model_catalog,
@@ -1071,6 +1073,9 @@ impl AppState {
         let language_changed = self.config.app.language != config.app.language;
         let hide_titles = self.config.notifications.show_meeting_title
             && !config.notifications.show_meeting_title;
+        if self.config.providers != config.providers {
+            self.providers_revision += 1;
+        }
         self.config = config;
         if hide_titles && let Some(host) = self.notifications() {
             host.update(cx, |host, cx| host.hide_meeting_titles(cx));
@@ -1898,14 +1903,13 @@ impl AppState {
 
     /// The complete provider catalog, including providers that are now off.
     pub(crate) fn generation_providers(&mut self, cx: &App) -> ProviderLookup {
-        let fingerprint = providers_fingerprint(&self.config);
         if let Some((cached, list)) = &self.generation_providers
-            && cached == &fingerprint
+            && *cached == self.providers_revision
         {
             return list.clone();
         }
         let list = list_providers(self, cx);
-        self.generation_providers = Some((fingerprint, list.clone()));
+        self.generation_providers = Some((self.providers_revision, list.clone()));
         list
     }
 
@@ -1935,6 +1939,10 @@ impl AppState {
             .find(|row| row.id == id)
             .filter(|row| row.name != row.id)
             .map(|row| row.name.as_str())
+    }
+
+    pub(crate) fn providers_revision(&self) -> u64 {
+        self.providers_revision
     }
 
     /// The cached model list of a provider under one config.

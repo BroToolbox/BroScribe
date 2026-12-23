@@ -46,9 +46,7 @@ use crate::ui::kit::{self, BadgeTone, StatusKind};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::generate::{
-    ModelCacheKey, ModelList, model_cache_key, parse_model_list, providers_fingerprint,
-};
+use crate::views::generate::{ModelCacheKey, ModelList, model_cache_key, parse_model_list};
 
 use super::render::{
     settings_card, settings_card_row, settings_list_row, settings_row_list, settings_section,
@@ -276,11 +274,11 @@ struct OtherModelDraft {
 
 #[derive(Clone, PartialEq)]
 struct ProvidersStateSnapshot {
-    providers: String,
+    providers: u64,
     profile_llm: Vec<String>,
     reading_size: broscribe_core::config::ReadingSize,
-    active_model_list: Option<(ModelCacheKey, Option<ModelList>)>,
-    active_model_revision: Option<u64>,
+    /// The default provider's list: its key, whether it is cached, and its revisions.
+    active_model_list: Option<(ModelCacheKey, bool, u64, u64)>,
     provider_key_revision: u64,
     writing_providers: std::collections::BTreeSet<String>,
 }
@@ -461,6 +459,8 @@ pub struct ProvidersView {
     models_loading_for: Option<(ModelCacheKey, u64, u64)>,
     models_error: Option<(ModelCacheKey, u64, u64, ProviderCause)>,
     default_models_enabled: bool,
+    /// No page shows this view; [`Self::reload`] catches up when one does.
+    hidden: bool,
     model_save_generation: u64,
     model_saving: Option<(u64, String)>,
     model_notice: Option<(String, ProviderResult)>,
@@ -559,17 +559,19 @@ impl ProvidersView {
             (
                 key_rev,
                 ProvidersStateSnapshot {
-                    providers: providers_fingerprint(config),
+                    providers: state.providers_revision(),
                     profile_llm: config.profile.llm.clone(),
                     reading_size: config.appearance.reading_size,
                     active_model_list: None,
-                    active_model_revision: None,
                     provider_key_revision: key_rev,
                     writing_providers: state.writing_providers().clone(),
                 },
             )
         };
         let _state_observer = cx.observe(&state, |this, _, cx| {
+            if this.hidden {
+                return;
+            }
             let snapshot = this.state_snapshot(cx);
             if snapshot == this.last_state_snapshot {
                 return;
@@ -604,6 +606,7 @@ impl ProvidersView {
             models_loading_for: None,
             models_error: None,
             default_models_enabled: true,
+            hidden: false,
             model_save_generation: 0,
             model_saving: None,
             model_notice: None,
@@ -691,6 +694,10 @@ impl ProvidersView {
         self
     }
 
+    pub(crate) fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
     pub(crate) fn set_default_models_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.default_models_enabled == enabled {
             return;
@@ -704,22 +711,22 @@ impl ProvidersView {
     fn state_snapshot(&self, cx: &App) -> ProvidersStateSnapshot {
         let state = self.state.read(cx);
         let config = state.config();
-        let (active_model_list, active_model_revision) = match self.active_default_provider(config)
-        {
-            Some(provider) => {
-                let key = model_cache_key(&provider.id, config);
-                let list = state.model_list(&key).cloned();
-                let rev = state.model_list_revision(&provider.id);
-                (Some((key, list)), Some(rev))
-            }
-            None => (None, None),
-        };
+        let active_model_list = self.active_default_provider(config).map(|provider| {
+            let key = model_cache_key(&provider.id, config);
+            let cached = state.model_list(&key).is_some();
+            let cache_revision = state.model_list_cache_revision(&provider.id);
+            (
+                key,
+                cached,
+                cache_revision,
+                state.model_list_revision(&provider.id),
+            )
+        });
         ProvidersStateSnapshot {
-            providers: providers_fingerprint(config),
+            providers: state.providers_revision(),
             profile_llm: config.profile.llm.clone(),
             reading_size: config.appearance.reading_size,
             active_model_list,
-            active_model_revision,
             provider_key_revision: state.provider_key_revision(),
             writing_providers: state.writing_providers().clone(),
         }

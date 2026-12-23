@@ -44,7 +44,6 @@ use crate::ui::{Spoken as _, text_line};
 use crate::views::export::{ExportError, run_export};
 use crate::views::generate::{
     GenerateEvent, GeneratePanel, Phase, ProviderLookup, is_usable_provider, job_state_in,
-    providers_fingerprint,
 };
 use crate::views::template_catalog::{display_description_in, list_failure_in, list_templates};
 
@@ -147,7 +146,7 @@ pub struct TemplatesTab {
     panels: HashMap<String, TemplatePanel>,
     result_actions: HashMap<String, ResultActions>,
     link_failed: bool,
-    catalog: Option<(String, ProviderLookup)>,
+    catalog: Option<(u64, ProviderLookup)>,
     auto: Vec<String>,
     window: Option<gpui::AnyWindowHandle>,
     subscriptions: Vec<Subscription>,
@@ -405,18 +404,18 @@ impl TemplatesTab {
     }
 
     fn load_catalog(&mut self, cx: &mut Context<Self>) {
-        let fingerprint = providers_fingerprint(self.state.read(cx).config());
+        let revision = self.state.read(cx).providers_revision();
         if self
             .catalog
             .as_ref()
-            .is_some_and(|(loaded, _)| loaded == &fingerprint)
+            .is_some_and(|(loaded, _)| *loaded == revision)
         {
             return;
         }
         let lookup = self
             .state
             .update(cx, |state, cx| state.generation_providers(cx));
-        self.catalog = Some((fingerprint, lookup.clone()));
+        self.catalog = Some((revision, lookup.clone()));
         cx.spawn(async move |tab, cx| {
             let _ = lookup.await;
             tab.update(cx, |_, cx| cx.notify()).ok();
@@ -1874,12 +1873,12 @@ impl Render for TemplatesTab {
             self.subscriptions = vec![
                 cx.observe_global::<i18n::ActiveLocale>(|_, cx| cx.notify()),
                 cx.observe(&self.state, |this, state, cx| {
-                    let config = state.read(cx).config();
-                    let automatic = &config.templates.auto;
-                    let providers_changed =
-                        this.catalog.as_ref().is_some_and(|(fingerprint, _)| {
-                            fingerprint != &providers_fingerprint(config)
-                        });
+                    let state = state.read(cx);
+                    let automatic = &state.config().templates.auto;
+                    let providers_changed = this
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|(revision, _)| *revision != state.providers_revision());
                     if &this.auto != automatic || providers_changed {
                         this.auto.clone_from(automatic);
                         cx.notify();

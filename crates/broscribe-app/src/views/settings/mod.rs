@@ -1458,7 +1458,6 @@ struct ModelsModel {
     row_focus: RefCell<BTreeMap<String, FocusHandle>>,
     batch: Option<BatchDownload>,
     batch_status: Option<(String, StatusKind, BatchText)>,
-    seen_profile_fingerprint: String,
     seen_text_embedding: String,
 }
 
@@ -1692,7 +1691,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = state.read(cx).config().clone();
-        let seen_profile_fingerprint = config.profile.speech_profile_fingerprint();
         let seen_text_embedding = config.profile.text_embedding.clone();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
         let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
@@ -1731,23 +1729,20 @@ impl SettingsView {
         let assistant_closed = crate::ui::setup_window::on_closed(cx, move |cx| {
             let _ = settings.update(cx, |view, cx| {
                 view.setup = None;
-                view.load_models(cx);
-                view.load_enrollment(cx);
-                if view.window_page == SettingsPage::Recording {
-                    view.load_permissions(cx);
-                } else if view.window_page == SettingsPage::Notifications {
-                    view.load_notifications_permission(cx);
+                // Closed Settings reads its page again when it opens.
+                if !view.active {
+                    return;
                 }
-                view.providers
-                    .update(cx, |providers, cx| providers.reload(cx));
-                view.agents.update(cx, |agents, cx| agents.reload(cx));
-                if view.window_page == SettingsPage::Privacy {
-                    view.search_providers
-                        .update(cx, |providers, cx| providers.reload(cx));
-                    view.integrations
-                        .update(cx, |integrations, cx| integrations.reload(cx));
-                    let updates = view.ensure_updates_view(cx);
-                    updates.update(cx, |view, cx| view.refresh(cx));
+                view.load_models(cx);
+                match view.window_page {
+                    SettingsPage::Recording => view.load_permissions(cx),
+                    SettingsPage::Notifications => view.load_notifications_permission(cx),
+                    page @ (SettingsPage::SpeechAndVoices
+                    | SettingsPage::SummariesAndAi
+                    | SettingsPage::SummaryTemplates
+                    | SettingsPage::AiTools
+                    | SettingsPage::Privacy) => view.refresh_page_data(page, cx),
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -1830,11 +1825,10 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |this, state, cx| {
-                let (revision, fp, text_embedding) = {
+                let (revision, text_embedding) = {
                     let s = state.read(cx);
                     (
                         s.people_revision(),
-                        s.config().profile.speech_profile_fingerprint(),
                         s.config().profile.text_embedding.clone(),
                     )
                 };
@@ -1853,8 +1847,9 @@ impl SettingsView {
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
                     }
                 }
-                if fp != this.models.seen_profile_fingerprint {
-                    this.models.seen_profile_fingerprint = fp.clone();
+                if this.models.batch.is_some() || this.models.batch_status.is_some() {
+                    let config = state.read(cx).config();
+                    let fp = config.profile.speech_profile_fingerprint();
                     if this
                         .models
                         .batch_status
@@ -1980,7 +1975,6 @@ impl SettingsView {
             disk_use: None,
             disk_use_generation: Arc::new(AtomicU64::new(0)),
             models: ModelsModel {
-                seen_profile_fingerprint,
                 seen_text_embedding,
                 ..Default::default()
             },
@@ -2471,9 +2465,7 @@ impl SettingsView {
     ) {
         self.active = true;
         let target = page.unwrap_or_else(|| self.current_page());
-        self.providers.update(cx, |p, cx| {
-            p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
-        });
+        self.show_providers(Some(target), cx);
         // A terminal may have changed the settings; the page reads its own data.
         reload_config(&self.state, cx).detach();
         self.mics.result = None;
@@ -2489,10 +2481,27 @@ impl SettingsView {
 
     pub(crate) fn on_leave_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
-        self.providers
-            .update(cx, |p, cx| p.set_default_models_enabled(false, cx));
+        self.show_providers(None, cx);
         self.reset_page_transient_state(self.window_page, window, cx);
         self.discard_speaker_grouping_failure_and_draft(window, cx);
+    }
+
+    /// The provider views follow the app only while `page` shows them.
+    fn show_providers(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        self.providers.update(cx, |view, cx| {
+            view.set_hidden(!matches!(
+                page,
+                Some(
+                    SettingsPage::SummariesAndAi
+                        | SettingsPage::SummaryTemplates
+                        | SettingsPage::Privacy
+                )
+            ));
+            view.set_default_models_enabled(page == Some(SettingsPage::SummariesAndAi), cx);
+        });
+        self.search_providers.update(cx, |view, _| {
+            view.set_hidden(page != Some(SettingsPage::SpeechModels))
+        });
     }
 
     fn reset_page_transient_state(
@@ -2702,9 +2711,7 @@ impl SettingsView {
             return;
         }
         self.reset_page_transient_state(self.window_page, window, cx);
-        self.providers.update(cx, |p, cx| {
-            p.set_default_models_enabled(page == SettingsPage::SummariesAndAi, cx);
-        });
+        self.show_providers(Some(page), cx);
         self.refresh_page_data(page, cx);
         self.window_page = page;
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -8707,6 +8714,73 @@ mod tests {
             .update(cx, |this, _, _| assert!(this.setup.is_none()))
             .unwrap();
         assert_eq!(listings(), before_close + 1);
+    }
+
+    /// A saved key or the assistant's close starts nothing for a closed
+    /// Settings; opening it reads its page.
+    #[gpui::test]
+    fn closed_settings_reads_nothing_until_it_opens_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        for page in [
+            SettingsPage::Privacy,
+            SettingsPage::SpeechModels,
+            SettingsPage::SummariesAndAi,
+        ] {
+            window
+                .update(cx, |this, window, cx| this.set_page(page, window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let reads = |cx: &mut TestAppContext| {
+            let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+            let count = |command: &str| log.lines().filter(|l| l.ends_with(command)).count();
+            let voices = window
+                .update(cx, |this, _, _| this.enrollment.generation)
+                .unwrap();
+            (
+                count("providers list"),
+                count("agents status"),
+                count("models list"),
+                voices,
+            )
+        };
+        window
+            .update(cx, |this, window, cx| this.on_leave_embedded(window, cx))
+            .unwrap();
+        let before = reads(cx);
+        state.update(cx, |state, cx| {
+            state.invalidate_model_lists_for_provider("remote", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before, "a saved key");
+
+        window
+            .update(cx, |this, window, cx| this.open_setup(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let before = reads(cx);
+        window
+            .update(cx, |this, _, cx| {
+                let setup = this.setup.clone().unwrap();
+                setup.update(cx, |setup, cx| setup.close(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before, "the assistant closed");
+
+        window
+            .update(cx, |this, window, cx| {
+                this.on_enter_embedded(None, SettingsPageFollowUp::None, false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            reads(cx),
+            (before.0 + 1, before.1, before.2, before.3),
+            "opened again on Summaries and AI"
+        );
     }
 
     #[gpui::test]
