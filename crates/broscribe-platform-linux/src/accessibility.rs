@@ -187,6 +187,14 @@ struct Budget {
     deadline: Instant,
     visited: HashSet<(String, String)>,
 }
+impl Budget {
+    /// Whether the time is up, asked when there is more to read: marks the cut.
+    fn expired(&mut self) -> bool {
+        let expired = Instant::now() >= self.deadline;
+        self.incomplete.time_budget |= expired;
+        expired
+    }
+}
 
 /// A text attribute, clipped at [`MAX_TEXT`] characters (marked).
 fn bounded(text: String, incomplete: &mut AxIncomplete) -> Option<String> {
@@ -518,19 +526,31 @@ fn walk<'a>(
             // Another origin: identity only, nothing inside is read.
             return Ok(node);
         }
-        if web && has_text {
+        if web && has_text && !budget.expired() {
             node.value = read_whole(read_text(connection, &proxy).await, &mut budget.incomplete);
         }
-        let count = read(count, &mut budget.incomplete).unwrap_or(0).max(0);
-        // The whole list in one call when it fits the budget; an app that
-        // answers it badly is asked for each child instead.
-        let listed = if count > 0 && depth < budget.max_depth && count as usize <= budget.left {
-            let listed = proxy.get_children().await.ok();
-            listed.filter(|children| children.len() == count as usize)
-        } else {
-            None
-        };
-        let mut listed = listed.map(Vec::into_iter);
+        let mut count = read(count, &mut budget.incomplete).unwrap_or(0).max(0);
+        // The whole list in one call when it fits the budget. An app that does
+        // not list as many as it counts is asked for the count again, since
+        // the window may have changed, and then for each child.
+        let whole = |children: &Vec<ObjectRefOwned>, count| children.len() == count as usize;
+        let mut listed = None;
+        if count > 0
+            && depth < budget.max_depth
+            && count as usize <= budget.left
+            && !budget.expired()
+        {
+            let children = proxy.get_children().await.ok();
+            if !children.as_ref().is_some_and(|c| whole(c, count)) && !budget.expired() {
+                count = read(proxy.child_count().await, &mut budget.incomplete)
+                    .map_or(count, |again| again.max(0));
+            }
+            match children {
+                Some(children) if whole(&children, count) => listed = Some(children.into_iter()),
+                Some(_) => budget.incomplete.read_failed = true,
+                None => {}
+            }
+        }
         for index in 0..count {
             if depth >= budget.max_depth {
                 budget.incomplete.depth_cap = true;
@@ -540,8 +560,7 @@ fn walk<'a>(
                 budget.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= budget.deadline {
-                budget.incomplete.time_budget = true;
+            if budget.expired() {
                 break;
             }
             // A child that could not be read leaves the snapshot partial
@@ -1118,7 +1137,10 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Lists {
         Whole,
+        /// One fewer than it counts.
         Short,
+        /// The last person came after the first count.
+        Grown,
         Not,
     }
 
@@ -1128,7 +1150,7 @@ mod tests {
         objects: Vec<Fake>,
         lists: Lists,
         policy: AxScopePolicy,
-        nodes: usize,
+        (nodes, seconds): (usize, u64),
     ) -> (AxTree, Vec<String>) {
         const GUID: &str = "0123456789abcdef0123456789abcdef";
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1176,7 +1198,12 @@ mod tests {
                 match member.as_str() {
                     "GetRole" => app.reply(&header, &object.role).await,
                     "Name" => answer!(object.name),
-                    "ChildCount" => answer!(object.children.len() as i32),
+                    "ChildCount" => {
+                        let call = format!("{member} {index}");
+                        let first = asked.borrow().iter().filter(|c| **c == call).count() == 1;
+                        let late = first && index == 2 && lists == Lists::Grown;
+                        answer!((object.children.len() - usize::from(late)) as i32)
+                    }
                     "GetInterfaces" => {
                         let mut interfaces = vec!["org.a11y.atspi.Accessible"];
                         interfaces.extend(object.text.map(|_| "org.a11y.atspi.Text"));
@@ -1210,7 +1237,7 @@ mod tests {
             left: nodes,
             max_depth: 10,
             incomplete: AxIncomplete::default(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + Duration::from_secs(seconds),
             visited: HashSet::new(),
         };
         let scope = AxScope::new(1, policy);
@@ -1237,7 +1264,8 @@ mod tests {
     #[test]
     fn children_come_in_one_call_and_one_by_one_from_an_app_that_lists_them_badly() {
         const PAGE: &str = "https://call.example/room";
-        let read = |lists, nodes| walk_fake(fake_call(PAGE), lists, Default::default(), nodes);
+        let read =
+            |lists, nodes| walk_fake(fake_call(PAGE), lists, Default::default(), (nodes, 10));
         let (whole, asked) = read(Lists::Whole, 100);
         assert_eq!(whole.incomplete, AxIncomplete::default());
         let people = &whole.root.children[0].children[0].children;
@@ -1247,17 +1275,43 @@ mod tests {
         assert_eq!(times(&asked, "GetChildren"), 4);
         assert_eq!(times(&asked, "GetChildAtIndex"), 0);
 
-        for lists in [Lists::Short, Lists::Not] {
+        // Nobody is dropped by a list that grew since the count, by a short one
+        // or by a refusal. The app of the short one contradicts itself, so its
+        // tree does not pass for whole.
+        for (lists, one_by_one) in [(Lists::Grown, 0), (Lists::Short, 7), (Lists::Not, 7)] {
             let (tree, asked) = read(lists, 100);
             assert_eq!(tree.root, whole.root);
-            assert_eq!(tree.incomplete, AxIncomplete::default());
-            assert_eq!(times(&asked, "GetChildAtIndex"), 7);
+            assert_eq!(tree.incomplete.read_failed, lists == Lists::Short);
+            assert_eq!(times(&asked, "GetChildAtIndex"), one_by_one);
         }
 
         // The node limit still cuts the tree, and says so.
         let (cut, asked) = read(Lists::Whole, 4);
         assert!(cut.incomplete.node_cap);
         assert_eq!(times(&asked, "GetRole"), 4);
+    }
+
+    /// The time ran out on the fields of an element: neither its text nor its
+    /// children are requested any more.
+    #[test]
+    fn nothing_more_is_requested_after_the_deadline() {
+        let mut objects = fake_call("https://call.example/room");
+        objects.swap(0, 6);
+        let policy = AxScopePolicy {
+            document_text: true,
+            ..Default::default()
+        };
+        let (tree, asked) = walk_fake(objects, Lists::Whole, policy, (100, 0));
+        assert!(tree.incomplete.time_budget);
+        assert_eq!(tree.root.title.as_deref(), Some("Notes"));
+        for more in [
+            "CharacterCount",
+            "GetText",
+            "GetChildren",
+            "GetChildAtIndex",
+        ] {
+            assert_eq!(times(&asked, more), 0, "{more}");
+        }
     }
 
     /// A rule may read a document's text, but only in its own origins: the
@@ -1268,7 +1322,7 @@ mod tests {
             origins: vec!["https://call.example".into()],
             document_text: true,
         };
-        let read = |url| walk_fake(fake_call(url), Lists::Whole, policy.clone(), 100);
+        let read = |url| walk_fake(fake_call(url), Lists::Whole, policy.clone(), (100, 10));
         let (tree, _) = read("https://call.example/room");
         let page = &tree.root.children[0].children[1];
         assert_eq!(page.value.as_deref(), Some("synthetic page text"));
