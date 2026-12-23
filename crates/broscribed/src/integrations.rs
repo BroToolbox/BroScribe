@@ -20,6 +20,8 @@ use std::{
 /// System calendars are local and cheap to read: refreshed on the one-minute maintenance
 /// tick (with margin for its own duration), not on the remote providers' daily schedule.
 const NATIVE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(55);
+/// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
+const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// Maintenance seam; production delegates expiry/daily refresh policy to the
 /// integration service. Tests provide a local fake, never remote accounts.
@@ -219,7 +221,7 @@ fn provider_contexts() -> impl Iterator<Item = IntegrationId> {
 /// every one-minute maintenance tick; a forced (user) sync ignores it. Only affirmative
 /// permanent denials / auth blocks (`Forbidden`, `insufficient_grant`, `Denied` routes with
 /// no non-denial route error, `ReauthRequired`, `ConditionalAccessBlocked`) stay out of the
-/// hourly retry loop and instead wait for the normal 24-hour daily sync (`daily_only`).
+/// hourly retry loop and instead wait 24 hours (`daily_only`).
 /// Either cooldown belongs to one sign-in and selection: a new generation, selection
 /// generation or configuration reload starts afresh.
 #[derive(Clone, Copy)]
@@ -253,8 +255,7 @@ enum SyncDisposition {
     },
 }
 
-/// Only affirmative permanent-denial / auth-blocked sync errors wait for the 24-hour daily
-/// sync. Every other failure (`account_identity_unavailable`, `transient`, `timeout`,
+/// Only affirmative permanent-denial / auth-blocked sync errors wait 24 hours. Every other failure (`account_identity_unavailable`, `transient`, `timeout`,
 /// `library_busy`, `io`, `invalid_provider_response`, etc.) keeps exponential backoff.
 fn is_permanent_denial_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
     matches!(
@@ -554,7 +555,7 @@ impl IntegrationMaintenance for AccountMaintenance {
             }
             let every = match id.calendar_provider() {
                 Some(CalendarProvider::EventKit) => NATIVE_SYNC_EVERY,
-                None => chrono::Duration::days(1),
+                None => REMOTE_SYNC_EVERY,
             };
             let stale = state.last_sync.is_none_or(|at| now - at >= every);
             let (needs_retry, backing_off) = {
@@ -1395,7 +1396,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_calendar_scheduler_syncs_stale_daily_but_not_fresh_or_signed_out_accounts() {
+    async fn record_calendar_scheduler_syncs_every_quarter_hour_but_not_signed_out_accounts() {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
         let now = chrono::DateTime::parse_from_rfc3339("2026-11-14T12:00:00Z")
@@ -1461,10 +1462,10 @@ mod tests {
         };
         await_polls(2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 1);
-        *lock(&clock) = now + chrono::Duration::hours(23) + chrono::Duration::minutes(59);
+        *lock(&clock) = now + chrono::Duration::minutes(14);
         await_polls(accounts.keeps.load(Ordering::SeqCst) + 2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 1);
-        *lock(&clock) = now + chrono::Duration::days(1);
+        *lock(&clock) = now + chrono::Duration::minutes(15);
         await_polls(accounts.keeps.load(Ordering::SeqCst) + 2).await;
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 2);
         lock(&accounts.google).status = broscribe_integrations::AccountStatus::SignedOut;
@@ -4735,6 +4736,8 @@ mod tests {
                 }
                 let outcome = if *account == remote_ref('b') {
                     AccountSyncOutcome::Denied
+                } else if *account == remote_ref('d') {
+                    AccountSyncOutcome::Available
                 } else {
                     AccountSyncOutcome::Partial
                 };
@@ -4821,6 +4824,8 @@ mod tests {
                 },
             ],
         )]);
+        // D: healthy.
+        map.extend([make_account('d', Vec::new())]);
 
         let svc = Arc::new(DeniedVsTransientAccounts {
             accounts: Mutex::new(map),
@@ -4863,8 +4868,13 @@ mod tests {
             "partial account with transient error must continue exponential retry (got {})",
             count('c')
         );
+        assert_eq!(
+            count('d'),
+            7,
+            "a healthy account syncs on every pass at least 15 minutes after its last"
+        );
 
-        // At 24 hours (1440 min), normal daily sync runs once for A and B.
+        // At 24 hours (1440 min), the denial wait ends once for A and B.
         tick(1440);
         assert_eq!(count('a'), 2);
         assert_eq!(count('b'), 2);
@@ -5003,7 +5013,7 @@ mod tests {
                 "permanent Google 403 must not retry hourly (minute {mins})"
             );
         }
-        // Normal 24h daily sync runs once at minute 1440.
+        // The denial wait ends at minute 1440.
         assert_eq!(tick(1440), 2);
         assert_eq!(tick(1500), 2);
         // Reselecting calendars bumps selection_generation -> immediate retry.
@@ -5138,8 +5148,8 @@ mod tests {
             2,
             "concurrently reselected Google calendars must sync on the next tick instead of waiting 24h"
         );
-        // Once selection 2 synced, subsequent ticks within 24h stay quiet.
-        *lock(&clock) = start + chrono::Duration::minutes(60);
+        // Once selection 2 synced, ticks within the next 15 minutes stay quiet.
+        *lock(&clock) = start + chrono::Duration::minutes(15);
         maintenance.sync(None, false).unwrap();
         assert_eq!(svc.calls.load(Ordering::SeqCst), 2);
     }
