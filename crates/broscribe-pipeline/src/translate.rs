@@ -214,7 +214,7 @@ fn request_input(
     interactive: bool,
 ) -> Result<(String, Value)> {
     let lang = normalize_lang(lang)?;
-    let meeting = tx.load_meeting(meeting_id)?;
+    let meeting = tx.load_meeting_without_words(meeting_id)?;
     if !meeting.segments.iter().any(|s| !s.text.trim().is_empty()) {
         return Err(Error::InvalidInput(format!(
             "{meeting_id} has no transcript text to translate"
@@ -312,7 +312,7 @@ fn run_reserved(
             Err(error) => return Err(error),
         }
         let input = parse_job_input(&reserved.input)?;
-        let meeting = tx.load_meeting(&input.meeting_id)?;
+        let meeting = tx.load_meeting_without_segments(&input.meeting_id)?;
         if !reserved.generation_published(&meeting) {
             return Err(Error::NotFound(format!("published {what}")));
         }
@@ -350,12 +350,12 @@ fn finish_already_published(
         return Ok(None);
     };
     let job = lease.claimed_job();
-    let meeting = lib.load_meeting(&input.meeting_id)?;
+    let meeting = lib.load_meeting_without_segments(&input.meeting_id)?;
     if !job.generation_published(&meeting) {
         return Ok(None);
     }
     publish(lib, Some(lease), |tx| {
-        let current = tx.library().load_meeting(&input.meeting_id)?;
+        let current = tx.library().load_meeting_without_words(&input.meeting_id)?;
         if !job.generation_published(&current) {
             return Err(Error::Internal(
                 "generation publication receipt disappeared".into(),
@@ -612,7 +612,7 @@ fn translate_published(
         _ => Ok(()),
     };
     go_on()?;
-    let meeting = env.lib.load_meeting(meeting_id)?;
+    let meeting = env.lib.load_meeting_without_words(meeting_id)?;
     // The transcript this job was requested for, before anything is sent.
     if source_fingerprint(&meeting) != input.source_fingerprint {
         return Err(stale_translation());

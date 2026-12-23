@@ -1630,7 +1630,6 @@ impl ActivityFeed {
                     .or_insert_with(|| folder.clone());
             }
         }
-        self.queue_ids = self.queue.iter().map(|item| item.id.clone()).collect();
         let mut rows: Vec<_> = self
             .queue
             .iter()

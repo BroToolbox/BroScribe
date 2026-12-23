@@ -733,12 +733,15 @@ fn body_names_text_region(body: &str, name: &str) -> bool {
         return true;
     }
     let is_ident_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-    crate::i18n::Key::ALL.iter().any(|key| {
-        if crate::i18n::t_in(crate::i18n::Locale::EnUs, *key) != name {
+    crate::i18n::ALL_ENTRIES.iter().any(|entry| {
+        if entry.locale != crate::i18n::Locale::EnUs
+            || entry.variant != "plain"
+            || entry.text != name
+        {
             return false;
         }
-        let needle = format!("Key::{}", key.variant_name());
-        body.match_indices(&needle).any(|(idx, _)| {
+        let needle = entry.path;
+        body.match_indices(needle).any(|(idx, _)| {
             !body[..idx].chars().next_back().is_some_and(is_ident_char)
                 && !body[idx + needle.len()..]
                     .chars()
