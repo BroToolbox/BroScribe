@@ -522,6 +522,150 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn a_forgotten_name_leaves_the_kept_results_with_the_edit(cx: &mut TestAppContext) {
+        use broscribe_core::index::{Index, SearchQuery};
+        use broscribe_core::schema::{Assignment, Person, Segment, Speaker};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Search is left or stays on screen, and the index can be read or not.
+        for (left, broken) in [(true, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let searches = Arc::new(AtomicUsize::new(0));
+            let (counted, root) = (searches.clone(), dir.path().join("lib"));
+            let state = shell_state_with_fake_cli(cx, dir.path(), move |req, _| {
+                if !req.words().iter().any(|word| word == "search") {
+                    return Ok(serde_json::json!({}));
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let query = SearchQuery {
+                    text: Some("renewal".into()),
+                    ..Default::default()
+                };
+                let hits = Index::open_readonly(&root).unwrap().search(&query).unwrap();
+                Ok(serde_json::json!({"mode": "keyword", "results": hits}))
+            });
+            let library = state.read_with(cx, |state, _| state.library().clone());
+            let mira = Person::new(library.new_person_id(), "Mira Vale");
+            let id = split_meeting(&state, "Synthetic planning", cx);
+            broscribe_core::ops::with_index(&library, |tx, index| {
+                tx.save_person(&mira)?;
+                index.upsert_person(tx, &mira)?;
+                let mut meeting = tx.load_meeting(&id)?;
+                let voice = broscribe_core::SpeakerId::new(1).unwrap();
+                let mut speaker = Speaker::new(voice, "system");
+                speaker.assignment = Assignment::Confirmed;
+                speaker.person_id = Some(mira.id.clone());
+                meeting.speakers.push(speaker);
+                meeting.segments.push(Segment {
+                    original_text: None,
+                    id: 1,
+                    start: 1.,
+                    end: 2.,
+                    text: "The renewal is due".into(),
+                    track: "system".into(),
+                    speaker: Some(voice),
+                    words: vec![],
+                    speech_overlap: vec![],
+                });
+                meeting.enrichment = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
+                        "summary": "{{S1}} agreed to the renewal"
+                    }))
+                    .unwrap(),
+                );
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            let (main, visual) = split_shell(&state, cx);
+            state.update(visual, |state, cx| {
+                let query = "renewal".into();
+                state.navigate(Route::Search { query }, cx);
+            });
+            visual.run_until_parked();
+            let row = format!("search-generated-{id}-");
+            let named = |visual: &mut gpui::VisualTestContext| {
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let mira = |text: &str| text.contains("Mira");
+                    let nodes = &tree.nodes;
+                    nodes.iter().any(|n| mira(&n.name) || mira(&n.description))
+                })
+            };
+            let listed = |visual: &mut gpui::VisualTestContext, id: &str| {
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let found = tree
+                        .nodes
+                        .iter()
+                        .find(|n| n.element_id.as_deref() == Some(id));
+                    found.map(|n| n.name.clone())
+                })
+            };
+            assert!(named(visual));
+            // The meeting comes first, then its summary.
+            visual.simulate_keystrokes("home down");
+            if left {
+                visual.simulate_keystrokes("enter");
+                visual.run_until_parked();
+                assert_eq!(
+                    state.read_with(visual, |state, _| state.route().clone()),
+                    Route::meeting(id.clone())
+                );
+            }
+
+            broscribe_core::ops::with_index(&library, |tx, index| {
+                broscribe_core::ops::forget_person(tx, index, mira.id.as_str())
+            })
+            .unwrap();
+            if broken {
+                std::fs::remove_file(Index::path(library.root())).unwrap();
+            }
+            let changes = crate::watch::Changes {
+                people: true,
+                ..Default::default()
+            };
+            state.update(visual, |state, cx| state.library_changed(&changes, cx));
+            visual.run_until_parked();
+            searches.store(0, Ordering::SeqCst);
+            if left {
+                visual.update(|window, cx| {
+                    window.dispatch_action(Box::new(crate::menu::NavigateBack), cx);
+                });
+            }
+            if broken {
+                assert!(!named(visual));
+                visual.run_until_parked();
+                assert!(!named(visual));
+                assert!(listed(visual, "search-failure").is_some());
+                continue;
+            }
+            // Up to the moment the transcript search has its answer, which
+            // the view does not have yet.
+            while searches.load(Ordering::SeqCst) == 0 {
+                assert!(!named(visual));
+                assert!(visual.executor().tick());
+            }
+            assert!(!named(visual));
+            let name = listed(visual, &row).expect("the summary is back");
+            assert!(name.ends_with("agreed to the renewal"), "{name}");
+            assert!(listed(visual, "search-moments").is_none());
+            visual.run_until_parked();
+            assert!(!named(visual));
+            assert!(listed(visual, "search-moments").is_some());
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            // The summary is still the selected row.
+            visual.update(|_, cx| {
+                let meeting = main.read(cx).meeting_view().unwrap().read(cx);
+                assert_eq!(meeting.tab(), crate::views::meeting::MeetingTab::Overview);
+            });
+        }
+    }
+
     /// A consented search server at `address`, named with stray spaces.
     fn search_server(address: &str) -> Config {
         let mut config = Config::default();

@@ -263,7 +263,9 @@ impl SearchView {
             if view.revisions != next {
                 view.revisions = next;
                 view.dirty = true;
-                if view.visible && !view.query.is_empty() {
+                if !view.visible {
+                    view.forget_results(cx);
+                } else if !view.query.is_empty() {
                     view.read(Load::Refresh, window, cx);
                 }
             }
@@ -274,10 +276,7 @@ impl SearchView {
         // R14B-1).
         let shown =
             crate::ui::kit::on_keyboard_focus(&focus, window, cx, |this: &mut Self, _, cx| {
-                if let Some(index) = this
-                    .active
-                    .as_ref()
-                    .and_then(|key| this.rows.iter().position(|row| row.key() == Some(key)))
+                if let Some(index) = this.active_row()
                     && crate::ui::kit::show_list_item(&this.list, index)
                 {
                     cx.notify();
@@ -446,8 +445,19 @@ impl SearchView {
             keywords_only: state.keywords_only(cx),
             cancel: cancel.clone(),
         };
-        let work = cx.background_spawn(async move { read.run(&library, &cli) });
         let task = cx.spawn_in(window, async move |view, cx| {
+            if kind == Load::Refresh {
+                let (read, library) = (read.clone(), library.clone());
+                let local = cx.background_spawn(async move { read.local(&library) });
+                if let Some(batch) = local.await {
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        if view.generation == generation && view.running.is_some() {
+                            view.show_local(batch, window, cx);
+                        }
+                    });
+                }
+            }
+            let work = cx.background_spawn(async move { read.run(&library, &cli) });
             let result = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if view.generation != generation || view.running.is_none() {
@@ -469,8 +479,16 @@ impl SearchView {
                         let shown = view.results.line_by_id.len().div_ceil(PAGE_SIZE);
                         view.moment_pages = view.moment_pages.max(shown);
                         view.rebuild_rows(cx);
+                        if view.active_row().is_none() {
+                            view.active = view.first_row();
+                        }
                     }
-                    Err(ReadError::Failed(error)) => view.error = Some((kind, error)),
+                    Err(ReadError::Failed(error)) => {
+                        view.error = Some((kind, error));
+                        if kind == Load::Refresh {
+                            view.forget_results(cx);
+                        }
+                    }
                     Err(ReadError::Cancelled) => return,
                     Err(ReadError::Stale) => {
                         unreachable!("stale cursors are retried by the reader")
@@ -497,6 +515,31 @@ impl SearchView {
         if kind != Load::Refresh {
             cx.notify();
         }
+    }
+
+    /// Drops every row: after an edit they may name someone who was
+    /// forgotten or renamed. The next read goes as deep and finds the
+    /// selected row again.
+    fn forget_results(&mut self, cx: &mut Context<Self>) {
+        self.results = Results::default();
+        self.mode = None;
+        self.rebuild_rows(cx);
+    }
+
+    /// Lists what a refresh found in the library, beside the shown Moments
+    /// until the transcript search answers.
+    fn show_local(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus_handle().is_focused(window);
+        let old = std::mem::take(&mut self.results);
+        self.results.apply(&mut batch);
+        self.results.groups = old.groups;
+        self.results.group_by_id = old.group_by_id;
+        self.results.line_by_id = old.line_by_id;
+        self.rebuild_rows(cx);
+        if focused {
+            self.focus_handle().focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
@@ -527,29 +570,25 @@ impl SearchView {
         }
         self.rows = rows;
         self.results_height = None;
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|key| !self.row_focus.contains_key(key))
-        {
-            self.active = self.first_row();
-        }
+    }
+
+    /// Where the selected row is; `None` while its results are read again.
+    fn active_row(&self) -> Option<usize> {
+        let active = self.active.as_ref()?;
+        self.rows.iter().position(|row| row.key() == Some(active))
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let index = self
-            .active
-            .as_ref()
-            .and_then(|active| self.rows.iter().position(|row| row.key() == Some(active)));
+        let index = self.active_row();
         let list_focused = self.focus.is_focused(window) || self.focus_handle().is_focused(window);
         match event.keystroke.key.as_str() {
             "escape" => cx.emit(SearchEvent::FocusToolbar),
             _ if !list_focused => return,
             "enter" | "space" => {
-                if let Some(active) = self.active.clone() {
+                if let Some(active) = self.active.clone().filter(|_| index.is_some()) {
                     self.activate(active, cx);
                 }
             }

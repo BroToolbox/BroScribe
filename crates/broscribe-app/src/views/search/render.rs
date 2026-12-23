@@ -313,6 +313,7 @@ impl SearchView {
             Some(Load::First) => Some(Key::LibraryListSearching),
             Some(Load::More | Load::Retry) => Some(Key::SearchLoadingMore),
             Some(Load::Refresh) if self.rows.is_empty() => Some(Key::LibraryListSearching),
+            Some(Load::Refresh) if self.mode.is_none() => Some(Key::SearchLoadingMore),
             _ => None,
         } {
             status = status.child(kit::notice_line(

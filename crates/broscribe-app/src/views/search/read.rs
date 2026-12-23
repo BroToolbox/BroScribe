@@ -185,6 +185,7 @@ fn is_cursor_error(code: &str) -> bool {
     matches!(code, CURSOR_STALE | CURSOR_MISMATCH | INVALID_CURSOR)
 }
 
+#[derive(Clone)]
 pub(super) struct Read {
     pub query: String,
     pub cursors: Cursors,
@@ -253,12 +254,22 @@ impl Read {
         Err(ReadError::Failed(IndexFailure::Message(reason)))
     }
 
-    fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
-        let query = SearchQuery {
+    /// Every list but Moments, to show while the transcripts are searched.
+    /// [`Self::run`] reads them again and reports what fails.
+    pub fn local(&self, lib: &Library) -> Option<Batch> {
+        let index = Index::open_readonly(lib.root()).ok()?;
+        self.local_lists(&index, &self.search_query()).ok()
+    }
+
+    fn search_query(&self) -> SearchQuery {
+        SearchQuery {
             text: Some(self.query.clone()),
             prefix: true,
             ..SearchQuery::default()
-        };
+        }
+    }
+
+    fn local_lists(&self, index: &Index, query: &SearchQuery) -> Result<Batch, ReadError> {
         let mut batch = Batch::new(self.cursors.clone(), self.replace);
         batch.people = self.catalog_pages(&mut batch.cursors.people, self.pages, |after| {
             index.search_people_page(&self.query, PAGE_SIZE, after)
@@ -279,7 +290,7 @@ impl Read {
             };
             let page = index
                 .search_meetings_page(
-                    &query,
+                    query,
                     &CursorRequest {
                         page_size: PAGE_SIZE,
                         after,
@@ -290,6 +301,12 @@ impl Read {
             batch.meetings.extend(page.items);
             batch.cursors.meetings = page.next_cursor.into();
         }
+        Ok(batch)
+    }
+
+    fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
+        let query = self.search_query();
+        let mut batch = self.local_lists(index, &query)?;
         let mut left = self.moments;
         while left > 0 {
             self.check_cancelled()?;
