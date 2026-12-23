@@ -883,7 +883,8 @@ impl PanelModel {
             return self.replace_turn(turn);
         }
         if let Some(pending) = &mut self.snapshot_pending {
-            pending.insert(turn.turn_id.clone(), true);
+            // The agent publishes a new turn at revision 1.
+            pending.insert(turn.turn_id.clone(), turn.revision == 1);
         }
         self.arrivals.push_back(turn.turn_id.clone());
         let at = self
@@ -10092,48 +10093,64 @@ mod tests {
         let turn = |id: &str, revision: u64| -> LiveTurn {
             serde_json::from_value(live_turn(id, revision, "preview", json!({}))).unwrap()
         };
-        let mut model = PanelModel::default();
-        model.apply(&recording("s1"), Instant::now());
-        model.upsert_turn(turn("mic-0", 1));
-        model.upsert_turn(turn("mic-16000", 1));
-        // Each time, the first row was named while the snapshot was on its way.
-        let mut answer = |named: u64, snapshot: Vec<LiveTurn>| {
+        // What happens while a snapshot is on its way, then the rows after it.
+        let answer = |model: &mut PanelModel, news: Vec<LiveTurn>, turns: Vec<LiveTurn>| {
             model.want_snapshot();
             model.take_snapshot_request().unwrap();
-            assert!(model.replace_turn(turn("mic-0", named)));
-            model.apply_snapshot(
-                "s1",
-                Some(LiveSnapshot {
-                    session_id: "s1".into(),
-                    track_pauses: vec![],
-                    identity: LiveIdentityState {
-                        status: LiveIdentityStatus::Ready,
-                        epoch: 1,
-                    },
-                    evidence: String::new(),
-                    turns: snapshot,
-                }),
-            );
+            for turn in news {
+                assert!(model.replace_turn(turn.clone()) || model.upsert_turn(turn));
+            }
+            let snapshot = LiveSnapshot {
+                session_id: "s1".into(),
+                track_pauses: vec![],
+                identity: LiveIdentityState {
+                    status: LiveIdentityStatus::Ready,
+                    epoch: 1,
+                },
+                evidence: String::new(),
+                turns,
+            };
+            model.apply_snapshot("s1", Some(snapshot));
             let rows = model.turns.iter();
             rows.map(|t| (t.turn_id.clone(), t.revision))
                 .collect::<Vec<_>>()
         };
         let row = |id: &str, revision: u64| (id.to_owned(), revision);
+        let mut model = PanelModel::default();
+        model.apply(&recording("s1"), Instant::now());
         assert_eq!(
-            answer(2, vec![turn("mic-0", 1), turn("mic-16000", 1)]),
-            [row("mic-0", 2), row("mic-16000", 1)],
-            "the name is newer than the snapshot"
+            answer(
+                &mut model,
+                vec![turn("mic-0", 2), turn("mic-32000", 1)],
+                vec![turn("mic-16000", 1)]
+            ),
+            [row("mic-16000", 1), row("mic-32000", 1)],
+            "an old row the agent dropped before this panel had any, and a new one"
         );
-        assert_eq!(
-            answer(3, vec![turn("mic-0", 4), turn("mic-16000", 1)]),
-            [row("mic-0", 4), row("mic-16000", 1)],
-            "the snapshot is newer than the name"
-        );
-        assert_eq!(
-            answer(5, vec![turn("mic-16000", 1)]),
-            [row("mic-16000", 1)],
-            "the agent dropped the row"
-        );
+        model.upsert_turn(turn("mic-0", 1));
+        for (named, snapshot, rows, why) in [
+            (
+                2,
+                vec![turn("mic-0", 1), turn("mic-16000", 1)],
+                vec![row("mic-0", 2), row("mic-16000", 1)],
+                "the name is newer than the snapshot",
+            ),
+            (
+                3,
+                vec![turn("mic-0", 4), turn("mic-16000", 1)],
+                vec![row("mic-0", 4), row("mic-16000", 1)],
+                "the snapshot is newer than the name",
+            ),
+            (
+                5,
+                vec![turn("mic-16000", 1)],
+                vec![row("mic-16000", 1)],
+                "the agent dropped the row",
+            ),
+        ] {
+            let named = vec![turn("mic-0", named)];
+            assert_eq!(answer(&mut model, named, snapshot), rows, "{why}");
+        }
     }
 
     #[gpui::test]
