@@ -8327,8 +8327,12 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    /// The calendar cache a test's reminders are checked against.
-    struct CachedCalendar(Mutex<Vec<broscribe_integrations::CalendarEvent>>);
+    /// The calendar cache a test's reminders and recordings read, and what
+    /// happens while the next read is under way.
+    struct CachedCalendar(
+        Mutex<Vec<broscribe_integrations::CalendarEvent>>,
+        Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    );
 
     impl crate::integrations::IntegrationMaintenance for CachedCalendar {
         fn reload(&self) -> Result<(), IpcError> {
@@ -8375,16 +8379,70 @@ pub(crate) mod tests {
             Ok(None)
         }
         fn remote_calendar_events(&self) -> Result<crate::integrations::CalendarRead, IpcError> {
+            let events = lock(&self.0).clone();
+            let meanwhile = lock(&self.1).take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
             Ok(crate::integrations::CalendarRead {
-                cache: broscribe_integrations::CalendarCache {
-                    events: lock(&self.0).clone(),
-                },
+                cache: broscribe_integrations::CalendarCache { events },
                 incomplete: false,
             })
         }
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_calendar_read_of_a_stopped_recording_never_updates_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let event = |invitee: &str| -> broscribe_integrations::CalendarEvent {
+            let now = chrono::Utc::now();
+            serde_json::from_value(json!({
+                "id": invitee,
+                "integration": "google",
+                "title": "Synthetic sync",
+                "start": now - chrono::TimeDelta::minutes(5),
+                "end": now + chrono::TimeDelta::hours(1),
+                "app": null,
+                "attendees": [{ "name": invitee, "email": null, "is_self": false }],
+                "google": { "generation": 1, "selection_generation": 1 },
+            }))
+            .unwrap()
+        };
+        let calendar = Arc::new(CachedCalendar(
+            Mutex::new(vec![event("Ana Example")]),
+            Mutex::default(),
+        ));
+        *lock(&d.shared.integrations) = Some(calendar.clone());
+        let first = start(&d).await;
+        // While the first recording's read is under way it stops, the calendar
+        // changes and the next recording starts with its own read.
+        let (daemon, changed, next) = (d.clone(), calendar.clone(), event("Bruno Example"));
+        let runtime = tokio::runtime::Handle::current();
+        *lock(&calendar.1) = Some(Box::new(move || {
+            runtime.block_on(async {
+                let stopped = daemon.handle(stop_active(&daemon)).await;
+                stopped.outcome.unwrap();
+                *lock(&changed.0) = vec![next];
+                start(&daemon).await;
+            });
+        }));
+        let s = Arc::clone(&d.shared);
+        tokio::task::spawn_blocking(move || crate::integrations::snapshot_calendar(&s))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = d.state().recording.unwrap();
+        assert_ne!(second.session_id, first);
+        let invitees: Vec<_> = second.expected_roster.iter().map(|m| &m.name).collect();
+        assert_eq!(invitees, ["Bruno Example"]);
+        let journal = d.shared.cfg.journal_root().join(&second.session_id);
+        let saved = std::fs::read_to_string(journal.join("calendar.json")).unwrap();
+        assert!(saved.contains("Bruno") && !saved.contains("Ana"), "{saved}");
+        d.finish().await;
     }
 
     /// A calendar reminder is never a detection ask: its Record starts a
@@ -8409,7 +8467,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let event_id = event.recording_policy_id().unwrap();
-        let calendar = Arc::new(CachedCalendar(Mutex::new(vec![event])));
+        let calendar = Arc::new(CachedCalendar(Mutex::new(vec![event]), Mutex::default()));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let reminder = |valid: chrono::TimeDelta| crate::reminders::CalendarReminder {
             data_dir: d.shared.cfg.data_dir.clone(),

@@ -882,11 +882,15 @@ pub(crate) async fn run(shared: Arc<Shared>) {
 }
 
 /// Snapshot cached, signed-in accounts into the durable session. No network;
-/// worker jobs consume this private copy even after a helper restart. Blocking.
+/// worker jobs consume this private copy even after a helper restart. A read that
+/// outlives its recording is dropped: the next one starts its own. Blocking.
 pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
-    if lock(&shared.session).is_none() {
+    let Some(session_id) = lock(&shared.session)
+        .as_ref()
+        .map(|a| a.handle.session_id().to_owned())
+    else {
         return Ok(());
-    }
+    };
     // Asked before taking the session lock: a slow permission check never holds capture.
     let service = lock(&shared.integrations).clone();
     let live = service.as_deref().map(live_calendars).unwrap_or_default();
@@ -902,13 +906,16 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         .calendar
         .invitees_for_suggestions();
     let mut session = lock(&shared.session);
-    let Some(active) = session.as_mut() else {
+    let Some(active) = session
+        .as_mut()
+        .filter(|a| a.handle.session_id() == session_id)
+    else {
         return Ok(());
     };
     let now = chrono::Utc::now();
     let write_result = write_session_calendar(
         &shared.cfg.data_dir,
-        &shared.cfg.journal_root().join(active.handle.session_id()),
+        &shared.cfg.journal_root().join(&session_id),
         now,
         &live,
         remote.cache.events,
