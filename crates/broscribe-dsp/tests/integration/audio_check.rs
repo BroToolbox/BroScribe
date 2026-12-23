@@ -2,9 +2,9 @@
 
 use std::sync::OnceLock;
 
-use broscribe_dsp::synth::{noise, room_impulse_response};
+use broscribe_dsp::synth::{convolve, noise, room_impulse_response};
 use broscribe_dsp::{
-    AudioCheckThresholds, EchoHandling, TestSignalSpec, analyze_audio_check, convolve, test_signal,
+    AudioCheckThresholds, EchoHandling, TestSignalSpec, analyze_audio_check, test_signal,
 };
 
 const RATE: u32 = 48_000;
