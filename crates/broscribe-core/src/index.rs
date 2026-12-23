@@ -1139,16 +1139,17 @@ impl Index {
         // ledgers. A read must neither do that work nor index a half-published transcript merge.
         let _guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO)?;
         check()?;
-        if Library::transcript_merge_pending(lib.root())?
-            || !Self::health(lib.root())?.backfill.people_crm
-        {
+        let health = Self::health(lib.root())?;
+        if Library::transcript_merge_pending(lib.root())? || !health.backfill.people_crm {
             return Ok(());
         }
         let mut index = Self::open(lib.root())?;
+        // A listed profile may have a name that search doesn't know yet. Only
+        // the repair updates both.
         backfill_people_crm_rows(
             lib,
             &mut index,
-            &BTreeSet::new(),
+            &health.people,
             &mut RepairReport::default(),
         )
     }
