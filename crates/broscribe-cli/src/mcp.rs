@@ -2465,7 +2465,11 @@ impl Server {
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let start = crate::args::parse_start(&p.date)?;
-                let out = ops::set_meeting_start(&lib, &data_dir, &id, start, || cancel.check())?;
+                let out = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| ops::set_meeting_start(tx, index, &data_dir, &id, &start.into()),
+                )?;
                 crate::to_value(&out)
             })
             .await,

@@ -185,10 +185,6 @@ impl FieldEdit {
             })
             .map(Value::Title);
         }
-        if let Value::Start(start) = &self.restore {
-            return ops::restore_meeting_start(lib, data_dir, id, start, || self.check(lib, id))
-                .map(Value::Start);
-        }
         ops::with_index_checked(
             lib,
             || self.check(lib, id),
@@ -201,6 +197,9 @@ impl FieldEdit {
                         meeting.updated_at = broscribe_core::schema::now();
                         tx.save_meeting(&meeting)?;
                         index.upsert_meeting(tx, &meeting)?;
+                    }
+                    (Scope::Start, Value::Start(start)) => {
+                        ops::set_meeting_start(tx, index, data_dir, id, start)?;
                     }
                     (Scope::Action(action), Value::Action(previous)) => {
                         // Summary regeneration preserves user-edited statuses.
@@ -587,6 +586,43 @@ mod tests {
     };
     use broscribe_core::queue::{Queue, RECORD_PROVISIONAL_KIND};
     use broscribe_core::schema::{ProcessingStatus, Source, TitleSource};
+
+    #[test]
+    fn undo_of_a_date_goes_back_to_what_the_write_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let at = |s| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let meeting = Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            at("2026-05-01T09:00:00Z"),
+        );
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        // Another program holds the library and changes the date first.
+        let theirs = at("2026-04-01T09:00:00Z");
+        let (locked, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ops::with_index(&lib, |tx, index| {
+                    locked.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    ops::set_meeting_start(tx, index, dir.path(), &meeting.id, &theirs.into())
+                })
+                .unwrap();
+            });
+            held.recv().unwrap();
+            let ours = at("2026-03-01T09:00:00Z");
+            let (_, edit) = edit_start(&lib, dir.path(), &meeting.id, ours).unwrap();
+            let edit = edit.unwrap();
+            edit.apply(&lib, dir.path(), &meeting.id).unwrap();
+        });
+        assert_eq!(lib.load_meeting(&meeting.id).unwrap().started_at, theirs);
+    }
 
     #[test]
     fn rename_undo_and_redo_restore_exact_title_and_session_sidecar() {

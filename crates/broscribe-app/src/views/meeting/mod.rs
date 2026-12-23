@@ -2186,6 +2186,20 @@ fn edit_tags(
     })
 }
 
+/// Changes the date and captures the Undo values under the same writer lock.
+fn edit_start(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    start: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(ops::StartOutcome, Option<history::FieldEdit>)> {
+    ops::with_index(lib, |tx, index| {
+        history::Scope::Start.record(lib, id, || {
+            ops::set_meeting_start(tx, index, data_dir, id, &start.into())
+        })
+    })
+}
+
 /// Tags typed in a tag field, comma-separated, trimmed, empty ones dropped.
 /// Every entry is a literal tag to add (a typed `-x` adds `-x`); removing is
 /// the chip's own action. Shared by the meeting header and the recording
@@ -6887,11 +6901,7 @@ impl MeetingView {
             Key::MeetingWaitSave,
             window,
             cx,
-            move |lib, scope| {
-                scope.record(lib, &id, || {
-                    ops::set_meeting_start(lib, &data_dir, &id, start, || Ok(()))
-                })
-            },
+            move |lib, _| edit_start(lib, &data_dir, &id, start),
             |view, result, window, cx| match result {
                 Ok(outcome) => {
                     view.close_date(window, cx);

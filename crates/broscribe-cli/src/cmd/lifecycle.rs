@@ -86,7 +86,9 @@ pub(super) fn date(ctx: &mut Ctx<'_>, meeting: &str, date: &str) -> Result<()> {
     let start = parse_start(date)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let out = ops::set_meeting_start(&lib, ctx.data_dir(), &id, start, || Ok(()))?;
+    let out = ops::with_index(&lib, |tx, index| {
+        ops::set_meeting_start(tx, index, ctx.data_dir(), &id, &start.into())
+    })?;
     ctx.emit(to_value(&out)?, |w| {
         writeln!(w, "{id}: started {}", out.started_at.to_rfc3339())?;
         if out.recording_kept {
