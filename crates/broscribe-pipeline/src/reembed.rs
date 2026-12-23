@@ -479,9 +479,9 @@ const SAME_VOICE: f32 = 0.5;
 
 /// The track `vp` was learned from, `None` when that is not certain. In a
 /// meeting with several tracks a print that names neither its track nor a
-/// current speaker is matched by voice, and only while every track is there
-/// (`complete`) and every voice heard in the sample can be compared: the best
-/// of what is left could be someone else.
+/// current speaker is matched by voice: every track must be there
+/// (`complete`), every voice that may be in the sample must be comparable, and
+/// one track alone must match. The best of what is left could be someone else.
 fn origin_track<'a>(
     meeting: &'a Meeting,
     vp: &'a Voiceprint,
@@ -509,8 +509,13 @@ fn origin_track<'a>(
         return None;
     }
     let old = vp.vector().ok()?;
-    let mut best: Option<(f32, &str)> = None;
+    let mut found: Option<&str> = None;
     for speaker in &meeting.speakers {
+        // Without saved clean speech nobody knows when its speakers talked.
+        let analysed = meeting
+            .speakers
+            .iter()
+            .any(|s| s.track == speaker.track && !s.clean_speech.is_empty());
         let mut spoken = meeting
             .segments
             .iter()
@@ -522,17 +527,19 @@ fn origin_track<'a>(
                 .audio_ranges()
                 .any(|[a, b]| end > f64::from(a) && start < f64::from(b))
         });
-        if !heard {
+        if analysed && !heard {
             continue;
         }
         let voice = speaker.centroid.as_ref().filter(|c| c.model == vp.model)?;
-        let score = broscribe_core::identity::cosine(&old, &voice.vector().ok()?);
-        if best.is_none_or(|(top, _)| score > top) {
-            best = Some((score, &speaker.track));
+        if broscribe_core::identity::cosine(&old, &voice.vector().ok()?) < SAME_VOICE {
+            continue;
         }
+        if found.is_some_and(|track| track != speaker.track) {
+            return None;
+        }
+        found = Some(&speaker.track);
     }
-    best.filter(|(score, _)| *score >= SAME_VOICE)
-        .map(|(_, track)| track)
+    found
 }
 
 /// The deterministic ID of `vp`'s new-model counterpart from `origin`.
@@ -1053,9 +1060,18 @@ mod tests {
         assert!(same(learned(&with_voice(&both), None), tone(0)));
         // The microphone's voice was forgotten, or nobody there matches.
         assert_eq!(learned(&both, None), None);
-        let mut alone = both.clone();
-        alone.segments.pop();
-        assert_eq!(learned(&alone, None), None);
+        let mut nobody = both.clone();
+        nobody.speaker_mut(mic).unwrap().centroid =
+            Some(schema::Centroid::new(old_model, &[0.0, 1.0], 1));
+        assert_eq!(learned(&nobody, None), None);
+        // The microphone has no words then. It still holds the voice, and a
+        // system voice that matches as well leaves the origin open.
+        let mut wordless = with_voice(&both);
+        wordless.segments.pop();
+        assert!(same(learned(&wordless, None), tone(0)));
+        wordless.speaker_mut(system).unwrap().centroid =
+            Some(schema::Centroid::new(old_model, &[0.6, 0.8], 1));
+        assert_eq!(learned(&wordless, None), None);
         // The microphone's file is gone.
         let mut gone = with_voice(&both);
         gone.recording.as_mut().unwrap().sources[0].path = fx.input.join("gone.wav");
