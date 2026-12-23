@@ -1744,10 +1744,17 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
         guest("Bia Example", "bia@example.com", None),
     ];
     let mut unlinked = meeting(MB, 2, vec![]);
-    unlinked.participants = vec![guest("A. Example", "Ana@example.com", None)];
+    // The second is linked to somebody else by a name they share.
+    unlinked.participants = vec![
+        guest("A. Example", "Ana@example.com", None),
+        guest("Ana Example", "ana@example.com", Some(CAI)),
+    ];
     for stopped in [false, true] {
         let (_tmp, lib) = setup(
-            vec![(ana.clone(), vec![basis(0)])],
+            vec![
+                (ana.clone(), vec![basis(0)]),
+                (Person::new(pid(CAI), "Ana Example"), vec![]),
+            ],
             vec![linked.clone(), unlinked.clone()],
         );
         let offered = |id: &str| {
@@ -1771,6 +1778,8 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
             );
             assert!(row.name.is_some(), "the calendar's name stays");
         }
+        let namesake = lib.load_meeting(&mid(MB)).unwrap().participants.remove(1);
+        assert_eq!((namesake.email, namesake.person_id), (None, Some(pid(CAI))));
         // An earlier version left the address: it is not offered either.
         lib.write(|tx| {
             tx.update_meeting(&mid(MB), |m| {
@@ -1781,6 +1790,29 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
         .unwrap();
         assert!(offered(MB).is_empty());
     }
+}
+
+/// Typing a name on a voice makes a profile without an address, and leaves the
+/// invited guest of that name unlinked.
+#[test]
+fn a_guest_forgotten_by_name_is_not_offered() {
+    use crate::follow_up::FollowUp;
+    let mut invited = meeting(MA, 1, vec![]);
+    invited.participants = vec![Participant {
+        name: Some("Ana Example".into()),
+        email: Some("ana@work.example".into()),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    }];
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(vec![(ana, vec![])], vec![invited]);
+    let offered = || {
+        let meeting = lib.load_meeting(&mid(MA)).unwrap();
+        FollowUp::participant_addresses(&lib, &meeting).unwrap()
+    };
+    assert_eq!(offered(), ["ana@work.example"]);
+    with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    assert!(offered().is_empty());
 }
 
 #[test]

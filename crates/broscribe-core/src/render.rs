@@ -699,7 +699,11 @@ fn participants(
         }
         out.push(FmParticipant {
             name,
-            email: p.email.clone(),
+            // The row holds only the address of an invitation.
+            email: p.email.clone().or_else(|| {
+                let person = people.get(p.person_id.as_ref()?)?;
+                person.emails.first().cloned()
+            }),
             talk_share: None,
         });
     }

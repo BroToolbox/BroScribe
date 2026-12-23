@@ -5288,6 +5288,9 @@ struct ForgetPlan {
     models: BTreeSet<String>,
     voiceprints: bool,
     folder: bool,
+    /// What still identifies the person, from the profile and an earlier
+    /// attempt's tombstone, for the plan and every record rewrite.
+    keys: HintKeys,
 }
 
 fn plan_forget(
@@ -5352,9 +5355,11 @@ fn plan_forget(
         removal.doubt(&profile, Doubt::RestoreProfile);
     }
     let mut keys = HintKeys::new(id, person);
-    // Their addresses, when an earlier attempt has removed the profile.
     match pending_scrub(lib.root(), id) {
-        Ok((digests, _)) => keys.digests = digests,
+        Ok((digests, was_self)) => {
+            keys.digests = digests;
+            keys.is_self |= was_self;
+        }
         Err(error) => removal.failed(&error, &lib.root().join(FORGOTTEN_DIR)),
     }
     let meeting_dirs = lib.list_meeting_dirs()?;
@@ -5364,7 +5369,7 @@ fn plan_forget(
         // in full when `load_full` is true.
         let m = lib.load_meeting_without_segments_at(meeting_dir)?;
         let has_anonymise_reference = anonymise
-            && (m.participants.iter().any(|p| keys.matches_row(p))
+            && (m.participants.iter().any(|p| keys.address_in(p))
                 || m.live_attributions
                     .iter()
                     .any(|a| a.person_id.as_ref() == Some(id))
@@ -5474,6 +5479,7 @@ fn plan_forget(
         models,
         voiceprints: had_voiceprints,
         folder: had_folder,
+        keys,
     })
 }
 
@@ -5499,6 +5505,7 @@ fn forget(
                 models,
                 voiceprints,
                 folder,
+                keys,
             } = plan;
             let actions = removal.forget_action_ids.clone();
             (
@@ -5511,25 +5518,12 @@ fn forget(
                     voiceprints,
                     folder,
                     actions,
+                    keys,
                 ),
             )
         });
-        let (meetings, earlier, copies, models, voiceprints, folder, actions) = rest.into_plan();
-        // Fence the identity while its profile can still supply names and
-        // aliases. Keep the same keys until every record rewrite finishes.
-        let mut keys = HintKeys::new(id, person);
-        let removal = removal.map(|mut removal| {
-            if removal.is_proven() {
-                match pending_scrub(&root, id) {
-                    Ok((digests, was_self)) => {
-                        keys.digests = digests;
-                        keys.is_self |= was_self;
-                    }
-                    Err(error) => removal.failed(&error, &root.join(FORGOTTEN_DIR)),
-                }
-            }
-            removal
-        });
+        let (meetings, earlier, copies, models, voiceprints, folder, actions, keys) =
+            rest.into_plan();
         let mut out = None;
         let prepare = |tx: &mut WriteTx<'_>| {
             if anonymise {
@@ -5705,8 +5699,11 @@ fn forget_records(
         if anonymise {
             // The name stays as the calendar or meeting app gave it.
             for p in &mut meeting.participants {
-                if keys.matches_row(p) {
+                let linked = p.person_id.as_ref() == Some(id);
+                if linked {
                     p.person_id = None;
+                }
+                if linked || keys.address_in(p) {
                     p.email = None;
                 }
             }
@@ -7028,12 +7025,10 @@ impl HintKeys {
         self.known(&key, &self.emails) || self.known(&key, &self.names)
     }
 
-    /// Whether `row` is linked to the person, or to nobody and has their address.
-    fn matches_row(&self, row: &schema::Participant) -> bool {
-        match &row.person_id {
-            Some(id) => id.as_str() == self.id,
-            None => (row.email.iter()).any(|email| self.known(email, &self.emails)),
-        }
+    /// Whether `row` has one of the person's addresses, whoever it is linked to.
+    fn address_in(&self, row: &schema::Participant) -> bool {
+        let address = row.email.as_deref();
+        address.is_some_and(|address| self.known(address, &self.emails))
     }
 
     fn entry_matches(&self, entry: &serde_json::Map<String, Value>) -> bool {
