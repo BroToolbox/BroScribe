@@ -58,8 +58,8 @@ pub trait IntegrationMaintenance: Send + Sync {
 pub struct CalendarRead {
     pub cache: CalendarCache,
     pub incomplete: bool,
-    /// Both event IDs of each meeting [`cached_calendars`] joined from two sources.
-    pub copies: Vec<[String; 2]>,
+    /// Every event ID of each meeting [`cached_calendars`] joined, the listed one first.
+    pub copies: Vec<Vec<String>>,
 }
 
 impl CalendarRead {
@@ -67,8 +67,9 @@ impl CalendarRead {
     pub(crate) fn ids(&self, id: &str) -> Vec<String> {
         let mut copies = self.copies.iter();
         copies
-            .find(|pair| pair.iter().any(|copy| copy == id))
-            .map_or_else(|| vec![id.to_owned()], |pair| pair.to_vec())
+            .find(|ids| ids.iter().any(|copy| copy == id))
+            .cloned()
+            .unwrap_or_else(|| vec![id.to_owned()])
     }
 }
 

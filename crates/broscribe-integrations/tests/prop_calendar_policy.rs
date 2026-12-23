@@ -326,7 +326,7 @@ fn prop_allows_policy_accepts_explicit_choices_both_ways_with_a_stable_id() {
                     conflicting_start: false,
                     details_omitted: false,
                     event_id: event_id.clone(),
-                    other_event_id: None,
+                    other_event_ids: Vec::new(),
                     title: Some("Synthetic".into()),
                     start: now,
                     end: now + TimeDelta::minutes(30),

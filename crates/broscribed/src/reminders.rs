@@ -210,12 +210,13 @@ fn agreed_copy<'a>(events: &'a [CalendarEvent], event_id: &str) -> Option<&'a Ca
 
 /// The meetings due at `now`: from `lead` minutes before the start to
 /// [`CALENDAR_GRACE`] after it (never past the end), one per occurrence and
-/// start, never one already fired or whose copies disagree.
+/// start, never one already fired or whose copies disagree. Marks them as
+/// fired under every ID, also when one of its IDs already was.
 fn due<'a>(
     read: &'a CalendarRead,
     lead: u8,
     now: DateTime<Utc>,
-    fired: &BTreeMap<String, DateTime<Utc>>,
+    fired: &mut BTreeMap<String, DateTime<Utc>>,
 ) -> Vec<Due<'a>> {
     let lead_delta = TimeDelta::minutes(i64::from(lead));
     let mut out: Vec<Due<'a>> = Vec::new();
@@ -237,7 +238,9 @@ fn due<'a>(
             continue;
         };
         let due = Due { event, ids };
-        if !due.keys(lead).any(|key| fired.contains_key(&key)) {
+        let repeated = due.keys(lead).any(|key| fired.contains_key(&key));
+        fired.extend(due.keys(lead).map(|key| (key, event.start)));
+        if !repeated {
             out.push(due);
         }
     }
@@ -264,14 +267,9 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
             .marks
             .calendar
             .retain(|_, start| now < *start + CALENDAR_KEEP);
-        let mut changed = reminders.marks.calendar.len() != before_len;
-        let due: Vec<_> = due(&read, lead, now, &reminders.marks.calendar);
-        for due in &due {
-            for key in due.keys(lead) {
-                changed |=
-                    reminders.marks.calendar.insert(key, due.event.start) != Some(due.event.start);
-            }
-        }
+        let kept = reminders.marks.calendar.len();
+        let due = due(&read, lead, now, &mut reminders.marks.calendar);
+        let changed = kept != before_len || reminders.marks.calendar.len() != kept;
         if changed {
             reminders.save();
         }
@@ -770,22 +768,24 @@ mod tests {
             event("synthetic-b", start + TimeDelta::hours(1), 30),
         ]);
         let mut fired = BTreeMap::new();
-        assert!(due(&events, 5, at(9, 54, 59), &fired).is_empty());
-        let first = due(&events, 5, at(9, 55, 0), &fired);
+        assert!(due(&events, 5, at(9, 54, 59), &mut fired).is_empty());
+        let first = due(&events, 5, at(9, 55, 0), &mut fired);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].event.ical_uid.as_deref(), Some("synthetic-a"));
-        fired.extend(first[0].keys(5).map(|key| (key, start)));
-        assert!(due(&events, 5, at(9, 58, 0), &fired).is_empty());
+        assert!(due(&events, 5, at(9, 58, 0), &mut fired).is_empty());
         // Another lead is another reminder; "at start" waits for the start.
-        assert!(due(&events, 0, at(9, 59, 59), &fired).is_empty());
-        assert_eq!(due(&events, 0, at(10, 0, 0), &fired).len(), 1);
+        assert!(due(&events, 0, at(9, 59, 59), &mut fired).is_empty());
+        assert_eq!(due(&events, 0, at(10, 0, 0), &mut fired).len(), 1);
         // A late pass still fires within the grace, never after it.
-        assert_eq!(due(&events, 1, at(10, 1, 59), &BTreeMap::new()).len(), 1);
-        assert!(due(&events, 1, at(10, 2, 0), &BTreeMap::new()).is_empty());
+        assert_eq!(
+            due(&events, 1, at(10, 1, 59), &mut BTreeMap::new()).len(),
+            1
+        );
+        assert!(due(&events, 1, at(10, 2, 0), &mut BTreeMap::new()).is_empty());
         // No stable occurrence ID, no reminder.
         let mut unstable = event("synthetic-c", start, 30);
         unstable.ical_uid = None;
-        assert!(due(&read(&[unstable]), 5, at(9, 57, 0), &BTreeMap::new()).is_empty());
+        assert!(due(&read(&[unstable]), 5, at(9, 57, 0), &mut BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -959,17 +959,15 @@ mod tests {
             ..event("local-a", start, 30)
         };
         let both = [mac.clone(), google.clone()];
-        // One source, both, or both and then one: never a second reminder.
-        for (first, then) in [
-            (&both[..1], &both[..]),
-            (&both[..], &both[..1]),
-            (&both[..], &both[1..]),
+        // Whichever sources come and go, one reminder.
+        for reads in [
+            [&both[..1], &both[..], &both[1..]],
+            [&both[1..], &both[..], &both[..1]],
+            [&both[..], &both[..1], &both[1..]],
         ] {
-            let first = read(first);
-            let posted = due(&first, 5, at(9, 57, 0), &BTreeMap::new());
-            assert_eq!(posted.len(), 1);
-            let fired = posted[0].keys(5).map(|key| (key, start)).collect();
-            assert!(due(&read(then), 5, at(9, 58, 0), &fired).is_empty());
+            let mut fired = BTreeMap::new();
+            let posted = reads.map(|events| due(&read(events), 5, at(9, 57, 0), &mut fired).len());
+            assert_eq!(posted, [1, 0, 0]);
         }
         // Its Record still finds the meeting once the other source lists it.
         let reminder = CalendarReminder {
@@ -986,7 +984,7 @@ mod tests {
         let mut stale = google.clone();
         stale.start -= TimeDelta::hours(1);
         let events = read(&[google, stale, mac]);
-        let posted = due(&events, 5, at(9, 57, 0), &BTreeMap::new());
+        let posted = due(&events, 5, at(9, 57, 0), &mut BTreeMap::new());
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].event.id, "local-a");
     }
@@ -1005,7 +1003,7 @@ mod tests {
             expires_at: start + REMINDER_VALID,
         };
         let reminded = |events: &[CalendarEvent]| -> Vec<Option<String>> {
-            due(&read(events), 5, at(9, 57, 0), &BTreeMap::new())
+            due(&read(events), 5, at(9, 57, 0), &mut BTreeMap::new())
                 .iter()
                 .map(|due| due.event.app.clone())
                 .collect()

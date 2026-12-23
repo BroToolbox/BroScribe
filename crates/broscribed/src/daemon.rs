@@ -8603,20 +8603,60 @@ pub(crate) mod tests {
         std::fs::write(data.join(file), "not json").unwrap();
         assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
 
-        // One meeting in two of the Mac's calendars and in Google.
+        // One meeting in two of the Mac's calendars and in Google, whichever of them
+        // names the call: Don't record saved on any one of them counts.
         let link = Some("https://zoom.us/j/1");
         let work = two_source_event(start, "system-calendar", "work", None, link);
         let home = two_source_event(start, "system-calendar", "home", None, link);
+        let plain = |event: &CalendarEvent| CalendarEvent {
+            app: None,
+            join_links: Vec::new(),
+            ..event.clone()
+        };
+        for events in [
+            [&work, &home, &first],
+            [&plain(&work), &plain(&home), &first],
+            [&work, &plain(&home), &plain(&first)],
+            [&plain(&home), &work, &plain(&first)],
+        ] {
+            for excluded in events {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &events);
+                assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(excluded), Choice::Never, true).unwrap();
+                assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Off));
+                assert_eq!(agenda(&d).await.len(), 1);
+            }
+        }
+
+        // "Record automatically" saved for one meeting never starts another one with
+        // the same title and time. First a room that is only in the Mac's notes.
+        let mut other = work.clone();
+        other.join_links = ["https://zoom.us/j/111", "https://zoom.us/j/1"]
+            .map(Into::into)
+            .into();
         let tmp = tempfile::tempdir().unwrap();
-        let d = two_source_daemon(
-            tmp.path(),
-            Policy::Auto,
-            Vec::new(),
-            &[&work, &home, &first],
-        );
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&other, &first]);
+        set_event_policy(&d.shared.cfg.data_dir, &id(&first), Choice::Auto, true).unwrap();
         assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
-        choose(&d, &id(&work), Choice::Never).await;
-        assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Ask));
+        // Then a Teams call, once the Zoom one it was saved for is listed twice.
+        let block = two_source_event(start, "system-calendar", "block", None, None);
+        let mut teams = event(start, "teams", "https://teams.microsoft.com/meet/123");
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&block, &first]);
+        choose(&d, &id(&block), Choice::Auto).await;
+        assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Auto));
+        for events in [
+            [&block, &work, &first, &teams],
+            [&work, &block, &teams, &first],
+        ] {
+            store(&d, &events);
+            let call =
+                crate::calendar::detection_policy(&d.shared, &Default::default(), "teams", start);
+            assert_eq!(call.0, PolicyChoice::Cap(Policy::Auto));
+        }
     }
 
     /// A source that appears or goes away during a call changes the ID its meeting is
@@ -8662,7 +8702,10 @@ pub(crate) mod tests {
             } else {
                 set_event_policy(&d.shared.cfg.data_dir, &id(&google), choice, true).unwrap();
             }
-            raise(&d);
+            // Ask must reach the held call by itself, while Zoom is still off.
+            if choice == Choice::Never {
+                raise(&d);
+            }
             assert_eq!(poll(&d), state, "{choice:?} saved here: {saved_here}");
         }
 
@@ -8739,7 +8782,7 @@ pub(crate) mod tests {
                 let rows = agenda(&d).await;
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].event_id, Some(id(&mac)));
-                assert_eq!(rows[0].other_event_id, Some(id(&google)));
+                assert_eq!(rows[0].other_event_ids, [id(&google)]);
                 assert_eq!(rows[0].effective_policy, Some(careful));
                 assert_eq!(detected(&d), PolicyChoice::Override(call));
                 assert_eq!(reminders(&d).len(), posted);

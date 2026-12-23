@@ -131,7 +131,7 @@ pub(crate) fn upcoming(
                     .is_some_and(|id| starts.get(id) == Some(&None)),
                 details_omitted: false,
                 event_id,
-                other_event_id: ids.into_iter().nth(1),
+                other_event_ids: ids.into_iter().skip(1).collect(),
                 title: event.title.clone(),
                 start: event.start,
                 end: event.end,
