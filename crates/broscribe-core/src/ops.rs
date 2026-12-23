@@ -5088,6 +5088,28 @@ pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime
     Ok(latest)
 }
 
+/// Whether `text` is, or holds as whole words, the name or an alias of
+/// someone who was forgotten.
+pub fn holds_forgotten_name(lib: &Library, text: &str) -> Result<bool> {
+    if !lib.root().join(FORGOTTEN_DIR).exists() {
+        return Ok(false);
+    }
+    // shortcut: a name of up to eight words, raise it if longer ones exist.
+    const NAME_WORDS: usize = 8;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for start in 0..words.len() {
+        for end in start + 1..=words.len().min(start + NAME_WORDS) {
+            let span = words[start..end].join(" ");
+            for name in [&*span, span.trim_matches(|c: char| !c.is_alphanumeric())] {
+                if name_forgotten_since(lib, name)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Writes the person ID's tombstone before removing the profile and
 /// returns the time and nonce for every tombstone of this forget. The ID carries the
 /// [`SCRUB_PENDING`] list until [`settle_scrub`] finds every record and

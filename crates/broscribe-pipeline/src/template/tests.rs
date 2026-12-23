@@ -849,6 +849,18 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
 }
 
 #[test]
+fn a_template_request_carries_the_word_list() {
+    let mut fx = Fixture::new();
+    let id = add_meeting(&fx, Vec::new());
+    fx.config.hotwords = vec!["Juniper".into()];
+    let llm = FakeLlm::new("fake");
+    llm.push_reply(md("Notes."));
+    let template = builtin(&fx, "meeting-notes");
+    run_template(&fx.env(), &[&llm], &id, &template, None, DEFAULT_TIMEOUT).unwrap();
+    assert!(llm.prompts()[0].contains("\n<vocabulary>\nJuniper\n</vocabulary>\n"));
+}
+
+#[test]
 fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
     let speakers = vec!["S1".to_owned(), "S2".to_owned()];
     let day = "\nThe day.\n";
@@ -857,7 +869,7 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
         language: Some("en"),
         speakers: &speakers,
         labels: &[],
-        day,
+        context: day,
     };
     let no_notes = frame.document_prompt("[00:00:00] S1: Hello.", "", None);
     assert!(!no_notes.contains("The ## Notes block contains"));

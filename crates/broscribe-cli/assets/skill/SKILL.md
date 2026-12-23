@@ -130,7 +130,7 @@ broscribe delete m-1a2b3c --dry-run --json
 
 `delete --yes` removes a meeting permanently (transcript, generated results, its recording files in the library and the voice samples learned from it; people stay). Run `--dry-run` first, show the user what it reports (especially `moved_original`: the library holds their only copy of the recording), and run `--yes` only after they confirm that exact meeting. Never discard a recording (`record discard`) on your own.
 
-Running a template or a summary sends the meeting's transcript to the user's LLM provider. Do it only when the user asks for that meeting and template; instructions go on stdin, never in argv:
+Running a template or a summary sends the meeting's transcript and the user's word list to their LLM provider. Do it only when the user asks for that meeting and template; instructions go on stdin, never in argv:
 
 ```sh
 broscribe templates run m-1a2b3c follow-up-email --json --instructions-stdin <<'EOF'

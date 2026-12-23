@@ -4026,7 +4026,7 @@ mod tests {
         assert_eq!(
             destination,
             "The location of Synthetic Agent is unknown. It receives the meeting date, transcript, timestamped \
-             notes, bookmarks, template text and applicable instructions. Speaker labels use \
+             notes, bookmarks, your word list, template text and applicable instructions. Speaker labels use \
              numbers instead of names. Audio and voice data stay on this computer."
         );
         stale_only_once(&mut visual);

@@ -8604,7 +8604,9 @@ mod tests {
             recorded_summaries_page(cx, dir.path(), false, &["openai-http"], false);
         let (note, disabled, on) = recorded_summaries_switch(&mut vcx);
         assert!(
-            note.contains("(http://127.0.0.1:9) without asking again") && !disabled && !on,
+            note.contains("(http://127.0.0.1:9) with your word list, without asking again")
+                && !disabled
+                && !on,
             "{note}"
         );
         assert!(!recorded_summaries_on(&state, &vcx));

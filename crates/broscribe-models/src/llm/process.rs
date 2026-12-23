@@ -731,6 +731,7 @@ mod tests {
         let scope = RequestScope::Transcript {
             library: &library,
             snapshot: &snapshot,
+            words: &[],
             job: None,
             auto: AutoApproval::Manual,
             cancelled: None,

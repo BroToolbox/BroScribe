@@ -1731,8 +1731,8 @@ pub(crate) enum SettingsCmd {
         /// Single imported recordings.
         value: Option<OnOff>,
         /// Meetings you record: once each is saved, its date, transcript,
-        /// timestamped notes and bookmarks go to your AI provider without
-        /// asking again.
+        /// timestamped notes and bookmarks go to your AI provider with your
+        /// word list, without asking again.
         #[arg(long, value_name = "ON|OFF")]
         recorded: Option<OnOff>,
         /// Require the providers this command reported

@@ -149,6 +149,10 @@ fn default_help_args() -> Vec<String> {
     vec!["--help".into()]
 }
 
+/// The approval of automatic summaries of recordings is a fingerprint of the
+/// whole serialized entry (`outbound::recorded_recipients`). A field added
+/// here must be left out while it has its default value, or an update
+/// switches that approval off.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderEntry {
     pub id: String,
@@ -242,7 +246,7 @@ impl ProviderEntry {
         if self.purpose == ProviderPurpose::Llm {
             text.push_str(
                 " Summaries and templates also send the meeting date, timestamped notes, \
-                 bookmarks and your instructions.",
+                 bookmarks, your word list and your instructions.",
             );
         }
         if let Some(url) = &self.terms_url {

@@ -57,7 +57,8 @@ use crate::enrich::{
     bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
     claim_and_run, claim_refusal, date_line, interrupted, job_confirmation, language_line,
     meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at, publish,
-    reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
+    reduce_levels, remap_to_current, require_job_confirmation, transcript_lines, vocabulary,
+    vocabulary_block,
 };
 
 /// Queue kind for meeting templates.
@@ -430,9 +431,11 @@ fn template_published(
     } else {
         env.lib.load_meeting(meeting_id)?
     };
+    let words = vocabulary(env)?;
     let scope = RequestScope::Transcript {
         library: env.lib,
         snapshot: &meeting,
+        words: &words,
         job: lease.map(|lease| JobApproval {
             lease,
             input: &lease.claimed_job().input,
@@ -462,7 +465,7 @@ fn template_published(
         language: language.as_deref(),
         speakers: &speakers.iter().map(ToString::to_string).collect::<Vec<_>>(),
         labels: &labels,
-        day: &date_line(&meeting, &chrono::Local, false),
+        context: &(vocabulary_block(&words) + &date_line(&meeting, &chrono::Local, false)),
     };
     let schema = template_schema();
     let check = |v: &Value| check_template(v, &ctx);
@@ -592,7 +595,8 @@ struct Frame<'a> {
     language: Option<&'a str>,
     speakers: &'a [String],
     labels: &'a [String],
-    day: &'a str,
+    /// The Word list and the meeting's date.
+    context: &'a str,
 }
 
 const RULES: &str = "\
@@ -639,7 +643,7 @@ impl Frame<'_> {
                 self.labels.join(", ")
             ));
         }
-        p.push_str(self.day);
+        p.push_str(self.context);
     }
 
     /// The prompt for the whole transcript, or (map) for one part of it.

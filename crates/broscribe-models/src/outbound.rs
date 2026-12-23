@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use broscribe_core::config::{Config, ProviderConsent};
 use broscribe_core::confirmation::Preview;
 use broscribe_core::index::{Index, meeting_window_revision};
-use broscribe_core::ops::attribution_revision;
+use broscribe_core::ops::{attribution_revision, holds_forgotten_name};
 use broscribe_core::publication::TranscriptRevision;
 pub use broscribe_core::publication::transcript_revision;
 use broscribe_core::publication::{PROVIDER_APPROVAL_CHANGED, SEARCH_APPROVAL_CHANGED};
@@ -329,6 +329,8 @@ pub enum RequestScope<'a> {
     Transcript {
         library: &'a Library,
         snapshot: &'a Meeting,
+        /// The words of the Word list the request carries.
+        words: &'a [&'a str],
         job: Option<JobApproval<'a>>,
         auto: AutoApproval<'a>,
         cancelled: Option<&'a AtomicBool>,
@@ -553,12 +555,19 @@ pub(crate) fn dispatch<T>(
         RequestScope::Transcript {
             library,
             snapshot,
+            words,
             job,
             auto,
             ..
         } => {
             let checked = library.write(|tx| {
                 check_job(tx, job)?;
+                for word in *words {
+                    // Someone can be forgotten while a long meeting is sent.
+                    if holds_forgotten_name(tx.library(), word)? {
+                        return Err(broscribe_core::publication::stale_transcript());
+                    }
+                }
                 let current = tx.load_meeting(&snapshot.id)?;
                 if transcript_changed(snapshot, &current) || current.segments != snapshot.segments {
                     return Err(broscribe_core::publication::stale_transcript());
@@ -711,6 +720,43 @@ mod tests {
     }
 
     #[test]
+    fn a_word_whose_person_was_just_forgotten_stops_the_request() {
+        use broscribe_core::{PersonId, ops, schema::Person};
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                tx.save_person(&Person::new(PersonId::random(), "Bea Invented"))
+            })
+            .unwrap();
+        let send = |words: &[&str]| {
+            let scope = RequestScope::Transcript {
+                library: &library,
+                snapshot: &meeting,
+                words,
+                job: None,
+                auto: AutoApproval::Manual,
+                cancelled: None,
+            };
+            dispatch(None, None, &scope, || Ok(()))
+        };
+        send(&["Juniper", "Bea Invented"]).unwrap();
+        ops::with_index(&library, |tx, index| {
+            ops::forget_person(tx, index, "Bea Invented")
+        })
+        .unwrap();
+        let refused = send(&["Juniper", "Bea Invented"]).unwrap_err();
+        assert_eq!(
+            refused.code(),
+            broscribe_core::publication::STALE_TRANSCRIPT
+        );
+        send(&["Juniper"]).unwrap();
+    }
+
+    #[test]
     fn changed_transcript_and_search_approval_have_distinct_refusals() {
         let tmp = tempfile::tempdir().unwrap();
         let library = Library::open(tmp.path()).unwrap();
@@ -735,6 +781,7 @@ mod tests {
             &RequestScope::Transcript {
                 library: &library,
                 snapshot: &snapshot,
+                words: &[],
                 job: None,
                 auto: AutoApproval::Manual,
                 cancelled: None,
