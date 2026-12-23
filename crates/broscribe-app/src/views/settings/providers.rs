@@ -1423,12 +1423,14 @@ impl ProvidersView {
     ) {
         if self.is_saving_model_for(&provider.id)
             || self.is_configuring(&provider.id)
-            || self.running(&provider.id).iter().any(|op| op.changes())
             || self.state.read(cx).is_provider_writing(&provider.id)
         {
             return;
         }
         self.reset_drafts(cx);
+        // The dialog never opens beside its last save's outcome.
+        self.results
+            .remove(&(provider.id.clone(), ProviderControl::Key));
         let config = self
             .state
             .read(cx)
@@ -1636,7 +1638,6 @@ impl ProvidersView {
         let key = (!key.is_empty()).then_some(key);
         if self.is_saving_model_for(&id)
             || self.is_configuring(&id)
-            || self.running(&id).iter().any(|op| op.changes())
             || self.state.read(cx).is_provider_writing(&id)
         {
             return;
@@ -4306,7 +4307,7 @@ pub(crate) mod tests {
                 enabled: true,
                 consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
-                ..Default::default()
+                model: Some("invented-model".into()),
             },
         );
         let state = providers_state_with(cx, dir.path(), Some(config));
@@ -4355,6 +4356,8 @@ pub(crate) mod tests {
             .update(cx, |this, window, cx| {
                 this.test("remote".into(), cx);
                 this.type_api_key("remote", "sk-synthetic", window, cx);
+                let model = this.http_form.as_ref().unwrap().model.clone();
+                model.update(cx, |input, cx| input.set_value("", window, cx));
                 this.save_http_form(window, cx);
                 assert_eq!(this.running("remote"), [ProviderOp::Test]);
             })
@@ -4391,6 +4394,31 @@ pub(crate) mod tests {
                 );
             })
             .unwrap();
+    }
+
+    /// The server dialog opens without its provider's last outcome; another
+    /// provider's stays.
+    #[gpui::test]
+    fn opening_the_server_dialog_drops_its_last_outcome(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = providers_state(cx, dir.path());
+        let (view, window) = providers_root(cx, state);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.update_in(&mut visual, |this, window, cx| {
+            for id in ["remote", "embed"] {
+                let saved = Ok(ProviderText::Label(Key::SettingsProvidersSetupSaved));
+                this.tell(id.into(), ProviderControl::Key, saved);
+            }
+            let row = this.rows().find(|row| row.id == "remote").unwrap().clone();
+            this.open_http_form(&row, cx.focus_handle(), window, cx);
+            assert_eq!(this.result("remote", ProviderControl::Key), None);
+            assert!(this.result("embed", ProviderControl::Key).is_some());
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("provider-setup-title");
+            assert!(tree.all("provider-key-result-remote").is_empty());
+        });
     }
 
     /// An outcome goes when its control goes: a disabled provider loses its

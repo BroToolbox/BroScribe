@@ -3523,13 +3523,19 @@ mod tests {
         whole.participants = vec!["synthetic-marker-other".into()];
         let mut requests = single.validate().unwrap();
         requests.extend(whole.validate().unwrap());
+        let manifest = dir.path().join("synthetic-marker-manifest.json");
+        let batch = form(
+            &[manifest.to_str().unwrap()],
+            vec![PathInfo::Manifest { meetings: None }],
+        );
+        requests.extend(batch.validate().unwrap());
         let runs = cx.update(ImportRuns::global);
         state.update(cx, |s, cx| s.start_imports(requests, &runs, cx));
         cx.run_until_parked();
         let done =
             ImportRunStatus::Done(ImportOutcome(serde_json::json!({"job_id": "j-synthetic"})));
         runs.read_with(cx, |r, _| {
-            assert_eq!(r.runs().len(), 2);
+            assert_eq!(r.runs().len(), 3);
             assert!(
                 r.runs().iter().all(|run| run.status == done),
                 "{:?}",
@@ -3547,6 +3553,7 @@ mod tests {
                 format!(
                     "--library {root} --json import --handling copy --auto-language --spec-stdin"
                 ),
+                format!("--library {root} --json import --spec-stdin --handling copy"),
             ]
         );
         assert!(!args.contains("synthetic-marker"), "{args}");
@@ -3571,6 +3578,7 @@ mod tests {
                     "title": null,
                     "participants": ["synthetic-marker-other"]
                 }),
+                serde_json::json!({"manifest": manifest.to_str().unwrap()}),
             ]
         );
     }

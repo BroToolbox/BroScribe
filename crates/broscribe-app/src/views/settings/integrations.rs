@@ -4391,9 +4391,9 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
-    /// CL02: "Use selected calendars" (the same view in Settings and the setup
-    /// assistant) starts exactly one child whose argv names no calendar; the
-    /// checked IDs, address-like ones included, reach it only as its stdin spec.
+    /// CL02: "Use selected calendars" starts exactly one child whose argv names
+    /// no calendar; the checked IDs, address-like ones included, reach it only
+    /// as its stdin spec.
     #[gpui::test]
     fn native_selection_child_carries_calendar_ids_only_on_stdin(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};

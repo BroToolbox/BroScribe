@@ -1074,29 +1074,6 @@ impl AgentsView {
         self.run_action(AgentsAction::Install, cx);
     }
 
-    /// `agents uninstall`: removes only what BroScribe manages.
-    pub fn uninstall(&mut self, cx: &mut Context<Self>) {
-        self.run_action(AgentsAction::Uninstall, cx);
-    }
-
-    /// Enables or disables MCP access if different from the current status.
-    pub fn set_mcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self
-            .status
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_none_or(|s| s.mcp.enabled == on)
-        {
-            return;
-        }
-        let action = if on {
-            AgentsAction::EnableMcp
-        } else {
-            AgentsAction::DisableMcp
-        };
-        self.run_action(action, cx);
-    }
-
     /// Summarises whether local AI tools (MCP and/or the command + skill) are enabled for Privacy.
     pub(crate) fn privacy_summary(&self) -> AiToolsPrivacyState {
         if self.status_loading || self.running.is_some() {
@@ -2083,8 +2060,7 @@ impl AgentsView {
                 (!checking).then_some(enabled),
                 switch,
                 cx,
-            )
-            .debug_selector(|| "agents-actions".into());
+            );
             if !checking {
                 switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
             }
@@ -2221,8 +2197,7 @@ impl AgentsView {
                 pending.is_none().then_some(mcp_on),
                 mcp_switch,
                 cx,
-            )
-            .debug_selector(|| "mcp-actions".into());
+            );
         }
 
         if let Some(key) = pending {
@@ -3683,13 +3658,7 @@ pub mod tests {
                     apply_tools_spec_to_file(&dir, req.stdin)
                 }
                 ("app", "open-at-login", _) => Ok(json!({ "open_at_login": third != "off" })),
-                ("models", "list", _) => {
-                    if dir.join("models.json").is_file() {
-                        read("models.json")
-                    } else {
-                        Ok(json!({ "models": [], "profiles": [] }))
-                    }
-                }
+                ("models", "list", _) => Ok(json!({ "models": [], "profiles": [] })),
                 _ => Ok(json!({})),
             }
         }

@@ -1971,7 +1971,7 @@ fn run_end() -> (oneshot::Sender<()>, RunEnd) {
     (over, end.shared())
 }
 
-/// Detection policies a meeting app can have (design §4.1 step 8).
+/// Detection policies a meeting app can have (design §4.1).
 pub const DETECT_POLICIES: [&str; 3] = ["auto", "ask", "off"];
 
 /// A supported meeting app (from `detect status`) and its detection policy.
@@ -2575,7 +2575,7 @@ pub struct SetupAssistant {
     /// Shown on screen; a hidden assistant captures and polls nothing.
     visible: bool,
 
-    // 1 Languages
+    // Language and speech model
     preferred_languages_saving: bool,
     failed_language_add: Option<String>,
     speech_model_manually_chosen: bool,
@@ -2591,7 +2591,7 @@ pub struct SetupAssistant {
     agent_start_error: Option<Outcome>,
     legacy_outcome: Option<Outcome>,
 
-    // capture (2, 4, 13)
+    // Capture
     capture_generation: u64,
     capture: Option<ActiveCapture>,
     devices: Option<std::result::Result<Vec<AudioDevice>, SetupCause>>,
@@ -2599,7 +2599,7 @@ pub struct SetupAssistant {
     /// The device of the capture just handed to [`Self::captured`].
     captured_device: Option<String>,
     mic_check: Option<Outcome>,
-    // 5 Audio check
+    // Audio check
     audio_check: Option<Result<AudioCheckResult, SetupCause>>,
     /// Live meters of the running audio check.
     audio_check_meters: HelperMeters,
@@ -2625,12 +2625,12 @@ pub struct SetupAssistant {
     accessibility_poll: Option<Task<()>>,
     helper_install: HelperInstall,
 
-    // 3 Models
+    // Models
     machine: Option<MachineInfo>,
     models_expanded: bool,
     profile_notice: Option<Outcome>,
 
-    // 4 Your voice
+    // Your voice
     name: Entity<InputState>,
     emails: Entity<InputState>,
     saved_identity: (String, String),
@@ -2658,21 +2658,21 @@ pub struct SetupAssistant {
     /// with [`Self::passage_clip`] until they are fixed and submitted.
     confirmation_clip: Option<Clip>,
 
-    // 6 Summaries: the shared provider view, LLM providers only. Leaving the
+    // Summaries: the shared provider view, LLM providers only. Leaving the
     // step or closing drops its API-key draft and consent question.
     providers: Entity<ProvidersView>,
 
-    // 8 Meeting apps
+    // Meeting apps
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
     /// `detect status` answered `enabled: false`.
     detection_off: bool,
     policy_errors: BTreeMap<String, Outcome>,
 
-    // 9 Storage
+    // Storage
     retention_days: Entity<InputState>,
     retention: RetentionGuard,
 
-    // 13 Try it
+    // Try it
     try_state: TryState<TryResult>,
     save_try_as_meeting: bool,
     try_job: Option<VoiceJob>,
@@ -3106,7 +3106,8 @@ impl SetupAssistant {
         self.go_to(self.step.next(), cx);
     }
 
-    /// Marks the current step done and moves on (Languages saves first).
+    /// Marks the current step done and moves on (Models saves the languages
+    /// first).
     /// Moving on waits for the progress write; a failed write stays on the
     /// step and says so.
     fn continue_step(&mut self, cx: &mut Context<Self>) {
@@ -3324,7 +3325,7 @@ impl SetupAssistant {
         }
     }
 
-    // ---- 1 Languages ----
+    // ---- Languages ----
 
     pub(in crate::views::setup) fn apply_preferred_language_action(
         &mut self,
@@ -3436,7 +3437,7 @@ impl SetupAssistant {
             result
         });
         if advance {
-            // Continue moves on only from Languages and only if no other
+            // Continue moves on only from Models and only if no other
             // navigation or Continue came after it.
             self.advance_after(task, false, cx);
         } else {
@@ -3671,7 +3672,7 @@ impl SetupAssistant {
             .map(|level| level.map(MeterLevel::readout))
     }
 
-    // ---- 5 Audio check ----
+    // ---- Audio check ----
     fn start_audio_check(&mut self, cx: &mut Context<Self>) {
         if self.audio_checking || self.model_action_busy(cx) {
             return;
@@ -4322,7 +4323,7 @@ impl SetupAssistant {
         }
     }
 
-    // ---- 3 Models ----
+    // ---- Models ----
 
     fn load_machine(&mut self, cx: &mut Context<Self>) {
         let system = self.deps.system.clone();
@@ -4675,7 +4676,7 @@ impl SetupAssistant {
         }
     }
 
-    // ---- 4 Your voice ----
+    // ---- Your voice ----
 
     fn invalidate_passage(&mut self) {
         self.passage_generation = self.passage_generation.wrapping_add(1);
@@ -5484,7 +5485,7 @@ impl SetupAssistant {
         cx.notify();
     }
 
-    // ---- 9 Storage ----
+    // ---- Storage ----
 
     fn clear_days_error(&mut self) {
         if matches!(
@@ -5517,7 +5518,7 @@ impl SetupAssistant {
         }
     }
 
-    // ---- 8 Meeting apps ----
+    // ---- Meeting apps ----
 
     fn load_meeting_apps(&mut self, cx: &mut Context<Self>) {
         let task = self
@@ -5605,7 +5606,7 @@ impl SetupAssistant {
         .detach();
     }
 
-    // ---- 13 Try it ----
+    // ---- Try it ----
 
     fn cancel_try(
         &mut self,
@@ -6141,7 +6142,7 @@ fn system_audio_instructions(locale: Locale, host: HostPlatform) -> &'static str
     i18n::t_in(locale, key)
 }
 
-/// The distinct non-empty lines of the Words field, in order.
+/// Saves the distinct non-empty lines of `text` to the word list, in order.
 pub(crate) fn save_word_list(
     state: &Entity<AppState>,
     text: &str,
