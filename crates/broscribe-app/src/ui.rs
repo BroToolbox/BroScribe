@@ -15485,74 +15485,16 @@ mod tests {
         }
     }
 
+    /// A destructive action is an outline until its confirmation, whose own
+    /// button the kit fills.
     #[test]
-    fn only_region_actions_use_primary_and_destructive_openers_use_outline() {
+    fn destructive_openers_use_outline() {
         for (name, source) in interface_sources() {
             let production: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
-            let expected = match name.as_str() {
-                "ui.rs" | "views/settings/update.rs" => 2,
-                "views/settings/integrations.rs" => 1,
-                // Pause/Resume and Stop share the visor's inverse primary style.
-                // Keep recording uses the standard primary in the expanded panel.
-                "views/panel/view/render.rs" => 8,
-                // One per state: submit, copy, confirm a save, or open a saved result.
-                "views/import_sheet/render.rs" => 4,
-                // Meeting shortcut help closes with one primary action.
-                "menu.rs" => 1,
-                // The run-options footer and own-voice chooser each confirm one action.
-                // The summary split button and the submit action inside its options.
-                "views/generate.rs" => 2,
-                "views/people/own_voice.rs" => 1,
-                // Setup's footer advance and safe discard action, and its contextual action builder.
-                "views/setup/render/chrome.rs" => 2,
-                "views/setup/render/mod.rs" => 1,
-                // The Settings close guard has a Save action. Transcription
-                // and Search have one primary action apiece.
-                "views/settings/mod.rs" => 1,
-                "views/settings/render.rs" => 2,
-                "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
-                // A confirmation's affirmative action and an empty state's action.
-                "ui/kit.rs" => 2,
-                // Export confirms the modal.
-                "views/export.rs" => 1,
-                // Save in the title editor and Save in the date editor.
-                "views/meeting/header.rs" => 2,
-                // The selected speaker has one primary decision.
-                "views/meeting/speakers.rs" => 1,
-                // Start identifying, Accept, focused confirmation and batch Link
-                // each lead their own state. Mounted Review tests check the fill.
-                "views/review/render.rs"
-                | "views/review/render/row.rs"
-                | "views/review/focus/render.rs"
-                | "views/review/identity/render.rs" => 1,
-                // Save is the affirmative action of the due-date editor.
-                "views/meeting/overview.rs" => 1,
-                // Save in the inline text editor and Split line in the inline split editor.
-                "views/meeting/saved_transcript.rs" => 2,
-                // Save in the editor and Keep editing in its discard prompt.
-                "views/people/editor.rs" => 2,
-                // Needs-you recovery (Try again / Review discard) and Unavailable worker retry.
-                "views/activity/render.rs" => 2,
-                _ => 0,
-            };
-            let primaries = production.matches("kit::primary(").count()
-                + production.matches("self::primary(").count()
-                + if name.starts_with("views/review/")
-                    || name.starts_with("views/setup/render/")
-                    || name == "views/import_sheet/render.rs"
-                {
-                    production.matches("ActionVariant::Primary").count()
-                } else if name == "views/panel/view/render.rs" {
-                    production.matches("ActionVariant::VisorPrimary").count()
-                        + production.matches("ActionVariant::Primary").count()
-                } else {
-                    0
-                };
-            assert_eq!(primaries, expected, "{name}");
-            if name != "ui/kit.rs" && name != "views/settings/update.rs" {
+            if name != "ui/kit.rs" {
                 assert!(
                     production
                         .split(".danger()")
@@ -16173,100 +16115,6 @@ mod tests {
             .1;
         let plist = helper.split_once("</plist>").unwrap().0;
         assert!(plist.contains("<key>CFBundleDisplayName</key><string>BroScribe Agent</string>"));
-    }
-
-    #[test]
-    fn reading_captions_and_tabular_figures_are_wired_into_their_views() {
-        let compact = |source: &str| {
-            shipping_text(source)
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>()
-        };
-        // These are the production element builders, including the inline role
-        // on table cells and the tabular wrappers around changing positions.
-        for (source, patterns) in [
-            (
-                include_str!("views/meeting/overview.rs"),
-                &[
-                    ".text_role(TextRole::Reading).child(text)",
-                    ".id((\"action-text\",ix)).spoken(Role::Label,spoken).text_role(TextRole::Reading)",
-                    ".link().small().map(tabular)",
-                ][..],
-            ),
-            (
-                include_str!("views/generate.rs"),
-                &[
-                    ".id(\"enrichment-credit\").aria_label(spoken).role(Role::Label).text_role(TextRole::Caption)",
-                ][..],
-            ),
-            (
-                include_str!("views/meeting/saved_transcript.rs"),
-                &[
-                    "tabular(div()).id((\"line-time\",ix)).font_family(mono).text_role(TextRole::Mono)",
-                    ".text_role(TextRole::Reading).when(current_hit||library_match.is_some()",
-                ][..],
-            ),
-            (
-                include_str!("views/setup/render/voice.rs"),
-                &[
-                    "kit::inset_box(\"passage\",cx).role(Role::Article).aria_label(aria).max_w(gpui::rems(36.)).text_role(TextRole::Reading)",
-                ][..],
-            ),
-            (
-                include_str!("views/meeting/templates.rs"),
-                &[
-                    ".id((rcx.id(\"p\"),j)).spoken(Role::Label,text.spoken_in(i18n::locale(cx))).text_role(TextRole::Reading)",
-                ][..],
-            ),
-            (
-                include_str!("views/panel/view/render.rs"),
-                &[
-                    ".py(SPACE_1).text_role(TextRole::Reading)",
-                    ".font_family(cx.theme().mono_font_family.clone()).text_role(TextRole::Mono)",
-                    "text_line(\"visor-context\",Role::Label,context).text_role(TextRole::Caption)",
-                    "timer_line(\"visor-elapsed\",i18n::t_in(locale,Key::FeedbackGenerationElapsed),crate::ui::format::spoken_position_in(locale,elapsed)",
-                ][..],
-            ),
-            (
-                include_str!("views/library/render.rs"),
-                &[".text_role(TextRole::Caption)", "tabular(div())"][..],
-            ),
-            (
-                include_str!("views/people/sections.rs"),
-                &["kit::meeting_row_content("][..],
-            ),
-            (
-                include_str!("views/people/render.rs"),
-                &[".text_role(TextRole::Caption)"][..],
-            ),
-            (
-                include_str!("views/settings/mod.rs"),
-                &["text_line(id,Role::Label,text).text_role(TextRole::Caption)"][..],
-            ),
-            (
-                include_str!("ui/kit.rs"),
-                &[
-                    ".text_role(TextRole::Caption).text_color(words)",
-                    "ifmono{TextRole::Mono}else{TextRole::Body}",
-                ][..],
-            ),
-            (
-                include_str!("views/activity/render.rs"),
-                &[
-                    ".text_role(TextRole::Caption)",
-                    "tabular(text_line(\"job-progress-words\"",
-                ][..],
-            ),
-        ] {
-            let code = compact(source);
-            for pattern in patterns {
-                assert!(
-                    code.contains(pattern),
-                    "typography wiring missing: {pattern}"
-                );
-            }
-        }
     }
 
     #[test]

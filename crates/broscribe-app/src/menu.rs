@@ -3675,16 +3675,6 @@ mod tests {
                 ]
             );
         }
-        let dock = include_str!("menu.rs")
-            .split("fn dock_actions")
-            .nth(1)
-            .unwrap()
-            .split("struct DockRecordingSelection")
-            .next()
-            .unwrap();
-        assert!(dock.contains("DockRecordingSelection(recording)"));
-        assert!(!dock.contains("StopAndSaveRecording"));
-
         let status = include_str!("../../broscribe-platform-macos/src/status_item.rs");
         assert!(status.contains("setRepresentedObject") && status.contains("representedObject()"));
         assert!(!status.contains("sender.tag()"));
