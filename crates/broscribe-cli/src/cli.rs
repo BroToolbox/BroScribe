@@ -1137,6 +1137,27 @@ impl From<ActionSourceArg> for broscribe_core::index::ActionSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DueArg {
+    Today,
+    Overdue,
+    Week,
+    None,
+}
+
+impl DueArg {
+    pub fn on(self, today: chrono::NaiveDate) -> broscribe_core::index::Due {
+        use broscribe_core::index::{Due, week_end};
+        match self {
+            Self::Today => Due::Between(today, today),
+            Self::Overdue => Due::OverdueOn(today),
+            Self::Week => Due::Between(today, week_end(today)),
+            Self::None => Due::Unset,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ActionsArgs {
     /// Show only manually created actions or only actions from summaries.
@@ -1148,6 +1169,9 @@ pub(crate) struct ActionsArgs {
     /// Only actions with this status.
     #[arg(long, value_enum)]
     pub status: Option<ActionStatusArg>,
+    /// Due today, open and overdue, due from today to Sunday, or no due date.
+    #[arg(long, value_enum)]
+    pub due: Option<DueArg>,
     /// Meeting start or standalone action creation since 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
     #[arg(long)]
     pub since: Option<String>,

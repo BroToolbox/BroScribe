@@ -2281,6 +2281,34 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
     assert_eq!(changed[1]["action"]["status"], "done");
 }
 
+/// The first page's day decides what is due today, also after midnight.
+#[test]
+fn a_due_filter_keeps_its_day_across_pages_on_both_front_ends() {
+    let f = Fixture::with_meetings(1);
+    let noon = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+        .unwrap()
+        .to_utc();
+    let day = noon.with_timezone(&chrono::Local).date_naive().to_string();
+    for text in ["Book the room", "Draft the agenda"] {
+        f.cli_ok(&["actions", "add", "--text", text, "--due", &day]);
+    }
+    f.cli_ok(&["actions", "add", "--text", "No date"]);
+    f.set_now(noon);
+    let first = f.cli_ok(&["actions", "--due", "today", "--page-size", "1"]);
+    f.set_now(noon + chrono::Duration::days(1));
+    let next = f
+        .mcp(vec![(
+            "list_action_items",
+            json!({"due":"today", "page_size":1, "cursor":first["next_cursor"]}),
+        )])
+        .remove(0);
+    let texts: std::collections::BTreeSet<_> = [&first, &next]
+        .map(|page| page["actions"][0]["text"].as_str().unwrap())
+        .into();
+    assert_eq!(texts, ["Book the room", "Draft the agenda"].into());
+    assert_eq!(next["next_cursor"], Value::Null);
+}
+
 #[test]
 fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
     let f = Fixture::with_meetings(3);

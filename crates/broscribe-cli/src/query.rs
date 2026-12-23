@@ -158,6 +158,7 @@ pub(crate) struct ActionFilters<'a> {
     /// `me`, or a person ID, name, alias or e-mail.
     pub owner: Option<&'a str>,
     pub status: Option<ActionStatus>,
+    pub due: Option<crate::cli::DueArg>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
     pub meeting: Option<&'a str>,
@@ -450,6 +451,9 @@ pub(crate) fn action_query(
             .map(|o| crate::cmd::actions::owner_id(lib, o))
             .transpose()?,
         status: f.status,
+        due: f
+            .due
+            .map(|due| due.on(at.with_timezone(&Local).date_naive())),
         since: bound(f.since, false, at)?,
         until: bound(f.until, true, at)?,
         meeting: meeting(f.meeting)?,

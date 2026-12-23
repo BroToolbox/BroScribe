@@ -65,7 +65,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 
 pub use enrichment::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, GeneratedHit, GeneratedKind,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Due, GeneratedHit,
+    GeneratedKind, week_end,
 };
 pub use page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, INVALID_CURSOR, IndexRevision, MAX_CURSOR_LEN,

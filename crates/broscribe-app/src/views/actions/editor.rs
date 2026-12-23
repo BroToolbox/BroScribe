@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use broscribe_core::index::{ActionItem, ActionSource};
+use broscribe_core::index::{ActionItem, ActionSource, week_end};
 use broscribe_core::manual_actions::{self, Create};
 use broscribe_core::{MeetingId, PersonId, ops};
 use chrono::{Days, Local, NaiveDate};
@@ -96,7 +96,7 @@ fn deadline(preset: Option<Key>, fixed: Option<NaiveDate>, today: NaiveDate) -> 
 }
 
 fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
-    let sunday = data::week_end(today);
+    let sunday = week_end(today);
     [
         (Key::FormatToday, Some(today)),
         (Key::FormatTomorrow, today.succ_opt()),

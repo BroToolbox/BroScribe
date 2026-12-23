@@ -1482,7 +1482,9 @@ fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
     assert_eq!(saved[0].meeting_id, Some(meeting));
     assert_eq!(
         saved[0].due,
-        Some(data::week_end(chrono::Local::now().date_naive()))
+        Some(broscribe_core::index::week_end(
+            chrono::Local::now().date_naive()
+        ))
     );
     assert_eq!(saved[0].text, "Review the map");
     assert!(view.read_with(visual, |v, _| v.editor.is_none()));
@@ -1894,7 +1896,7 @@ fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestA
     start_from(visual, CopyKey::ActionsThisWeek);
     keys(visual, &["enter", "down", "down", "down", "enter"]);
     keys(visual, &["right", "right", "right", "right", "enter"]);
-    let thursday = data::week_end(today) + chrono::Days::new(4);
+    let thursday = broscribe_core::index::week_end(today) + chrono::Days::new(4);
     assert!(!calendar_open(visual));
     click(visual, "action-save", gpui::Role::Button);
     let saved = items(&lib).pop().unwrap();

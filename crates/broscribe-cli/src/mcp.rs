@@ -572,6 +572,7 @@ struct ActionItemsParams {
     owner: Option<String>,
     #[serde(default)]
     status: Option<ActionStatusParam>,
+    due: Option<crate::cli::DueArg>,
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
@@ -1418,6 +1419,7 @@ impl Server {
                         source: p.source.map(Into::into),
                         owner: p.owner.as_deref(),
                         status: p.status.map(Into::into),
+                        due: p.due,
                         since: p.since.as_deref(),
                         until: p.until.as_deref(),
                         meeting: p.meeting_id.as_deref(),

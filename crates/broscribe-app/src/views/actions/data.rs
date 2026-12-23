@@ -4,13 +4,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use broscribe_core::index::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
+    self, ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
     PersonSummary,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
 use broscribe_core::{Error, MeetingId, PersonId, Result, ops};
-use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate, TimeZone as _};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone as _};
 
 use crate::i18n::{self, Key as CopyKey, Locale};
 use crate::ui::select::OptionItem;
@@ -62,17 +62,13 @@ impl Due {
         (Self::None, CopyKey::ActionsNoDue),
     ];
 
-    fn matches(self, item: &ActionItem, today: NaiveDate) -> bool {
+    fn query(self, today: NaiveDate) -> Option<index::Due> {
         match self {
-            Self::Any => true,
-            Self::Today => item.due == Some(today),
-            Self::Overdue => {
-                item.status == ActionStatus::Open && item.due.is_some_and(|date| date < today)
-            }
-            Self::Week => item
-                .due
-                .is_some_and(|date| (today..=week_end(today)).contains(&date)),
-            Self::None => item.due.is_none(),
+            Self::Any => None,
+            Self::Today => Some(index::Due::Between(today, today)),
+            Self::Overdue => Some(index::Due::OverdueOn(today)),
+            Self::Week => Some(index::Due::Between(today, index::week_end(today))),
+            Self::None => Some(index::Due::Unset),
         }
     }
 }
@@ -105,10 +101,6 @@ fn day_start(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
                 .earliest()
         })
         .map(|date| date.fixed_offset())
-}
-
-pub(super) fn week_end(today: NaiveDate) -> NaiveDate {
-    today + Days::new(6 - u64::from(today.weekday().num_days_from_monday()))
 }
 
 pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
@@ -293,11 +285,13 @@ pub(super) fn read_in(
         let text = (!filter.words.trim().is_empty()).then(|| filter.words.trim().to_owned());
         let meeting = &filter.meeting;
         let shared = filter.dates.is_some() || meeting.is_some() || text.is_some();
-        let mut actions = if shared || filter.owner.is_some() {
+        let due = filter.due.query(today);
+        let mut actions = if shared || filter.owner.is_some() || due.is_some() {
             index
                 .list_actions(&ActionQuery {
                     owner: filter.owner.clone(),
                     status: filter.status.query(),
+                    due,
                     since,
                     until,
                     meeting: meeting.clone(),
@@ -321,7 +315,6 @@ pub(super) fn read_in(
                 .cloned()
                 .collect()
         };
-        actions.retain(|item| filter.due.matches(item, today));
         let rank = |item: &ActionItem| match item.status {
             ActionStatus::Open => 0,
             ActionStatus::Done => 1,

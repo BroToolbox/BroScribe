@@ -1,6 +1,6 @@
-//! `actions [--source manual|summary] [--owner me|<person>] [--status s] [--since] [--until]
-//! [--meeting] [--query | --query-stdin] [--limit N | --page-size N
-//! [--cursor C]]`,
+//! `actions [--source manual|summary] [--owner me|<person>] [--status s]
+//! [--due today|overdue|week|none] [--since] [--until] [--meeting]
+//! [--query | --query-stdin] [--limit N | --page-size N [--cursor C]]`,
 //! `actions add|set|set-status|delete` and
 //! `decisions [--topic t] [--since] [--until] [--meeting]
 //! [--query | --query-stdin]` (plan M2 §2, §10.4). No default limit, unlike
@@ -84,6 +84,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
             source: a.source.map(Into::into),
             owner: a.owner.as_deref(),
             status: a.status.map(status_of),
+            due: a.due,
             since: a.since.as_deref(),
             until: a.until.as_deref(),
             meeting: a.meeting.as_deref(),

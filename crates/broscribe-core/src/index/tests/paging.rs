@@ -306,6 +306,72 @@ fn action_pages_equal_the_unpaged_order_and_filters() {
 }
 
 #[test]
+fn due_filters_cover_both_sources_and_every_page() {
+    use crate::manual_actions::{Create, create, set_status};
+    let (_tmp, lib) = paging_library();
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    // A Wednesday: its week ends on Sunday the 27th.
+    let today = day(23);
+    crate::ops::with_index(&lib, |tx, index| {
+        let mut m = tx.load_meeting(&mid("m-000004"))?;
+        let action = &mut m.enrichment.as_mut().unwrap().actions[0];
+        (action.text, action.due) = ("summary sunday".into(), Some(day(27)));
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)?;
+        for (text, due) in [
+            ("today", Some(today)),
+            ("late", Some(day(22))),
+            ("late but done", Some(day(22))),
+            ("monday", Some(day(28))),
+            ("undated", None),
+        ] {
+            let text = text.into();
+            create(
+                tx,
+                index,
+                Create {
+                    text,
+                    due,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let done = crate::manual_actions::load(tx.library())?[2].id.clone();
+        set_status(tx, index, &done, ActionStatus::Done, None)
+    })
+    .unwrap();
+    let r = reader(&lib);
+    let query = |due| ActionQuery {
+        due: Some(due),
+        ..Default::default()
+    };
+    for (due, expected) in [
+        (Due::Between(today, today), vec!["today"]),
+        (
+            Due::Between(today, week_end(today)),
+            vec!["today", "summary sunday"],
+        ),
+        (Due::OverdueOn(today), vec!["late"]),
+    ] {
+        let all = r.list_actions(&query(due)).unwrap();
+        let mut texts: Vec<_> = all.iter().map(|a| a.text.as_str()).collect();
+        texts.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(texts, expected, "{due:?}");
+        assert_eq!(all_pages(1, |p| r.list_actions_page(&query(due), p)), all);
+    }
+    let undated = r.list_actions(&query(Due::Unset)).unwrap();
+    assert!(undated.iter().all(|a| a.due.is_none()));
+    assert!(undated.iter().any(|a| a.text == "undated"));
+    let first = r
+        .list_actions_page(&query(Due::Unset), &CursorRequest::first(1))
+        .unwrap();
+    let after = CursorRequest::after(first.next_cursor.unwrap(), 1);
+    let error = r.list_actions_page(&query(Due::OverdueOn(today)), &after);
+    assert_eq!(error.unwrap_err().code(), CURSOR_MISMATCH);
+    assert_eq!(week_end(day(27)), day(27));
+}
+
+#[test]
 fn empty_and_exactly_full_results_end_without_a_cursor() {
     let (_tmp, lib) = paging_library();
     let r = reader(&lib);
