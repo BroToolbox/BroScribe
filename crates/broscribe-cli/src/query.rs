@@ -211,6 +211,7 @@ pub(crate) fn templates_view(
         .collect::<Result<_>>()?;
     let mut value = json!({ "templates": rows });
     if let Some(m) = meeting {
+        let staleness = ops::Staleness::new(m);
         let results: Vec<Value> = m
             .template_results
             .iter()
@@ -219,7 +220,7 @@ pub(crate) fn templates_view(
                     "template_id": r.template_id,
                     "template_name": r.template_name,
                     "created_at": r.created_at,
-                    "stale": ops::template_is_stale(m, r),
+                    "stale": staleness.is_stale(r),
                     "defined": defined.iter().any(|t| t.id == r.template_id),
                 })
             })

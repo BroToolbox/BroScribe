@@ -9,6 +9,7 @@
 //! and enrichment all read attribution through it, so `index rebuild`
 //! reproduces every derived row.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -179,21 +180,51 @@ pub(crate) fn generated_is_stale_with(
         || g.attribution_revision() != attr_rev
 }
 
+/// [`generated_is_stale`] for several pieces of one meeting's content: each
+/// revision hashes the transcript or its corrections, so it is computed at
+/// most once, and only when a piece needs it.
+pub struct Staleness<'a> {
+    meeting: &'a Meeting,
+    window: OnceCell<String>,
+    attribution: OnceCell<String>,
+}
+
+impl<'a> Staleness<'a> {
+    pub fn new(meeting: &'a Meeting) -> Self {
+        Self {
+            meeting,
+            window: OnceCell::new(),
+            attribution: OnceCell::new(),
+        }
+    }
+
+    pub fn is_stale(&self, g: &dyn GeneratedContent) -> bool {
+        let window = || meeting_window_revision(self.meeting);
+        let attribution = || attribution_revision(self.meeting);
+        g.marked_stale()
+            || (!g.revision().is_empty() && g.revision() != self.window.get_or_init(window))
+            || g.attribution_revision() != self.attribution.get_or_init(attribution)
+    }
+
+    /// [`Self::is_stale`] for the meeting's enrichment; `false` without one.
+    pub fn enrichment(&self) -> bool {
+        self.meeting
+            .enrichment
+            .as_ref()
+            .is_some_and(|e| self.is_stale(e))
+    }
+}
+
 /// Whether one piece of generated content (the enrichment or a template
 /// result) no longer matches the meeting's transcript: marked stale, or
 /// produced for another window or attribution revision.
 pub fn generated_is_stale(meeting: &Meeting, g: &dyn GeneratedContent) -> bool {
-    g.marked_stale()
-        || (!g.revision().is_empty() && g.revision() != meeting_window_revision(meeting))
-        || g.attribution_revision() != attribution_revision(meeting)
+    Staleness::new(meeting).is_stale(g)
 }
 
 /// [`generated_is_stale`] for the meeting's enrichment; `false` without one.
 pub fn enrichment_is_stale(meeting: &Meeting) -> bool {
-    meeting
-        .enrichment
-        .as_ref()
-        .is_some_and(|e| generated_is_stale(meeting, e))
+    Staleness::new(meeting).enrichment()
 }
 
 /// [`generated_is_stale`] for one template result.

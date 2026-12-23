@@ -1851,9 +1851,15 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     // Definitions and a meeting's results, including one whose template
     // was deleted (R1.4): the same document on both sides.
     assert_eq!(f.cli_ok(&["templates", "list"]), mcp[0]);
+    let hashed = broscribe_core::index::windows::window_revisions();
     assert_eq!(
         f.cli_ok(&["templates", "list", "--meeting", &first]),
         mcp[1]
+    );
+    assert_eq!(
+        broscribe_core::index::windows::window_revisions() - hashed,
+        1,
+        "two results share one hash of the transcript"
     );
     assert_eq!(
         rows(&mcp[1], "results")

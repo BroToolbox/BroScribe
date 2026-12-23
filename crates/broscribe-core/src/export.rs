@@ -426,7 +426,8 @@ fn markdown(
     sections: &[ExportSection],
     timestamps: bool,
 ) -> String {
-    let stale = crate::ops::enrichment_is_stale(meeting);
+    let staleness = crate::ops::Staleness::new(meeting);
+    let stale = staleness.enrichment();
     let md = NameStyle::Markdown;
     let mut out = format!("# {}\n\n{}\n", md.apply(title(meeting)), when(meeting));
     for s in sections {
@@ -480,7 +481,7 @@ fn markdown(
                     continue;
                 };
                 out.push_str(&format!("## {}\n\n", md.apply(&template_title(r))));
-                if crate::ops::template_is_stale(meeting, r) {
+                if staleness.is_stale(r) {
                     out.push_str(&format!("*{STALE_MARK}*\n\n"));
                 }
                 out.push_str(&crate::render::template_result_md(meeting, r, people));
@@ -538,7 +539,8 @@ fn text(
     sections: &[ExportSection],
     timestamps: bool,
 ) -> String {
-    let stale = crate::ops::enrichment_is_stale(meeting);
+    let staleness = crate::ops::Staleness::new(meeting);
+    let stale = staleness.enrichment();
     let plain = NameStyle::Plain;
     let mut out = format!("{}\n{}\n", plain.apply(title(meeting)), when(meeting));
     for s in sections {
@@ -611,7 +613,7 @@ fn text(
                     continue;
                 };
                 heading(&mut out, &plain.apply(&template_title(r)));
-                if crate::ops::template_is_stale(meeting, r) {
+                if staleness.is_stale(r) {
                     out.push_str(&format!("{STALE_MARK}\n\n"));
                 }
                 out.push_str(&substitute_speakers_as(
@@ -641,7 +643,8 @@ fn json_value(
     sections: &[ExportSection],
     timestamps: bool,
 ) -> Value {
-    let stale = crate::ops::enrichment_is_stale(meeting);
+    let staleness = crate::ops::Staleness::new(meeting);
+    let stale = staleness.enrichment();
     let mut out = serde_json::Map::new();
     out.insert(
         "meeting".into(),
@@ -738,7 +741,7 @@ fn json_value(
                         "provider": r.provider,
                         "model": r.model,
                         "created_at": r.created_at.to_rfc3339(),
-                        "stale": crate::ops::template_is_stale(meeting, r),
+                        "stale": staleness.is_stale(r),
                         "markdown": substitute_speakers_as(
                             meeting, &r.line_people, r.markdown.trim(), people, NameStyle::JsonMarkdown,
                         ),
