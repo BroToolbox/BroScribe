@@ -924,6 +924,14 @@ struct RestoreGenerationParams {
     expected: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum TranscriptFormatParam {
+    #[default]
+    Json,
+    Text,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TranscriptParams {
     meeting_id: String,
@@ -949,6 +957,9 @@ struct TranscriptParams {
     /// Add the stored translation (BCP-47, e.g. `pt-BR`) as `translation`.
     #[serde(default)]
     translation: Option<String>,
+    /// `text`: compact `[hh:mm:ss] Name: text` lines.
+    #[serde(default)]
+    format: TranscriptFormatParam,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3917,8 +3928,15 @@ fn load_transcript_inputs(
 /// speaker, label, attribution and filters, as the CLI `transcript` reads
 /// it), in MCP field names. When `offset` or `limit` is given, returns that
 /// slice along with `total` (and `next_offset` when more utterances follow).
+/// `format: "text"` returns the slice as the CLI prints it.
 fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     let max_count = p.limit.map(|n| limit(Some(n))).transpose()?;
+    let as_text = p.format == TranscriptFormatParam::Text;
+    if as_text && p.include_words {
+        return Err(Error::InvalidInput(
+            "text format has no word detail: omit include_words or use json".into(),
+        ));
+    }
     let id = meeting_id(&p.meeting_id)?;
     let from_s = p
         .from
@@ -3937,20 +3955,35 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         from_s,
         to_s,
     };
-    let all = transcript::transcript(&meeting, &people, &filter);
+    let mut all = transcript::transcript(&meeting, &people, &filter);
     let view = p
         .translation
         .as_deref()
         .map(|lang| translation::View::new(&meeting, lang))
         .transpose()?;
-    let total = all.len();
-    let sliced = p.offset.is_some() || max_count.is_some();
-    let start = p.offset.unwrap_or(0).min(total);
-    let end = match max_count {
-        Some(n) => start.saturating_add(n).min(total),
-        None => total,
-    };
-    let utterances: Vec<Value> = all[start..end]
+    let page = query::TranscriptPage::new(all.len(), p.offset, max_count);
+    let mut shown: Vec<_> = all.drain(page.rows.clone()).collect();
+    let mut out = json!({
+        "meeting_id": meeting.id,
+        "title": meeting.title,
+        "started_at": meeting.started_at,
+    });
+    if let Some(view) = &view {
+        out["translation"] = view.header(shown.iter().map(|s| s.segment_id));
+    }
+    page.describe(&mut out);
+    if as_text {
+        if let Some(view) = &view {
+            crate::cmd::read::apply_translation(view, &mut shown, None);
+        }
+        let lines: Vec<String> = transcript::merge_lines(&shown)
+            .iter()
+            .map(|line| line.display(render::NameStyle::Plain))
+            .collect();
+        out["text"] = lines.join("\n").into();
+        return Ok(out);
+    }
+    let utterances: Vec<Value> = shown
         .iter()
         .map(|s| {
             let mut u = json!({
@@ -3984,21 +4017,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
             u
         })
         .collect();
-    let mut out = json!({
-        "meeting_id": meeting.id,
-        "title": meeting.title,
-        "started_at": meeting.started_at,
-        "utterances": utterances,
-    });
-    if let Some(view) = &view {
-        out["translation"] = view.header(all[start..end].iter().map(|s| s.segment_id));
-    }
-    if sliced {
-        out["total"] = json!(total);
-        if end < total {
-            out["next_offset"] = json!(end);
-        }
-    }
+    out["utterances"] = utterances.into();
     Ok(out)
 }
 

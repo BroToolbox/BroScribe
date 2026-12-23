@@ -54,7 +54,10 @@ A meeting's record (title, time, participants, speakers and their names) and its
 broscribe show m-1a2b3c --json
 broscribe transcript m-1a2b3c --json
 broscribe transcript m-1a2b3c --json --speaker S2 --from 00:10:00 --to 00:20:00
+broscribe transcript m-1a2b3c --json --offset 0 --limit 200
 ```
+
+Read a long meeting in pages: `next_offset`, present while more follow, is the next `--offset`. Without `--json` the same page is compact `[hh:mm:ss] Name: text` lines.
 
 Each transcript segment carries `person_id` and `person_name` (who said it) and `attribution`: `"line"` when the user corrected who said that line, else `"speaker"` (the speaker's name). Over-split speakers may be merged into one: `speaker` is the speaker shown, and `original_speaker` the diarized one when it was merged into another.
 

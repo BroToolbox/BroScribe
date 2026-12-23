@@ -319,6 +319,8 @@ impl Server {
                     speaker: p.speaker,
                     from: p.from,
                     to: p.to,
+                    offset: None,
+                    limit: None,
                     find_stdin: true,
                     words: false,
                     translation: None,
