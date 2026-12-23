@@ -289,7 +289,8 @@ fn ffplay_args(
         // `normalize=0`: each track keeps its own level, as a native mixer plays them.
         graph.push_str(&format!("amix=inputs={}:normalize=0", tracks.len()));
         if let Some(d) = duration {
-            graph.push_str(&format!(",atrim=duration={d:.3}"));
+            // ffplay exits without playing out its last buffer: let that be silence.
+            graph.push_str(&format!(",atrim=duration={d:.3},apad=pad_dur=0.25"));
         }
         if rate != 1.0 {
             graph.push_str(&format!(",atempo={rate}"));
@@ -629,7 +630,12 @@ impl AudioPlayer for FfplayPlayer {
         match exited {
             Ok(None) if stuck => {
                 self.end_current();
-                PlayerState::Finished { position_s }
+                PlayerState::Failed {
+                    message: format!(
+                        "ffplay still ran {} s after the end of the clip",
+                        CLIP_END_GRACE.as_secs()
+                    ),
+                }
             }
             Ok(None) => PlayerState::Playing { position_s },
             Ok(Some(status)) if status.success() => {
@@ -793,6 +799,9 @@ mod tests {
         assert!(graph.contains(":si=1:sp=1.000[a0];"));
         assert!(graph.contains(":si=2:sp=1.000[a1];"));
         assert!(graph.ends_with("[a0][a1]amix=inputs=2:normalize=0[out0]"));
+        let args = ffplay_args(Path::new("/a.m4a"), &[1, 2], 1.0, Some(1.3), 1.0, false);
+        let graph = strings(args).pop().unwrap();
+        assert!(graph.ends_with("normalize=0,atrim=duration=0.300,apad=pad_dur=0.25[out0]"));
         // `\` → `\\` (option) → `\\\\` (graph); `'` → `\'` → `\\\'`; `:` → `\:` → `\\:`.
         assert_eq!(
             escape_filter_value("C:\\x,[a]'"),
@@ -977,14 +986,15 @@ mod tests {
         assert_eq!(player.poll(), PlayerState::Playing { position_s: 1.3 });
         drop(stdin); // the child exits, as ffplay does at the clip's end
         let until = Instant::now() + REAP_TIMEOUT;
-        while player.is_playing() && Instant::now() < until {
-            player.poll();
+        let mut state = player.poll();
+        while matches!(state, PlayerState::Playing { .. }) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
+            state = player.poll();
         }
-        assert!(!player.is_playing());
+        assert_eq!(state, PlayerState::Finished { position_s: 1.3 });
 
         let (mut player, _stdin) = playing(CLIP_END_GRACE + Duration::from_secs(1));
-        assert_eq!(player.poll(), PlayerState::Finished { position_s: 1.3 });
+        assert!(matches!(player.poll(), PlayerState::Failed { .. }));
         assert_eq!(player.poll(), PlayerState::Stopped);
     }
 
