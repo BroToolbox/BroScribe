@@ -98,11 +98,6 @@ impl SettingsView {
             .map(|(_, kind, text)| (*kind, text.text_in(locale)));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
         let on_models_page = self.window_page == SettingsPage::SpeechModels;
-        let visible_asr_cards = if on_models_page {
-            self.visible_speech_card_ids(cx)
-        } else {
-            Vec::new()
-        };
         let active_pulls: Vec<(String, String, PullState)> = catalog
             .pulls()
             .iter()
@@ -121,10 +116,10 @@ impl SettingsView {
                     {
                         return None;
                     }
-                    if visible_asr_cards.iter().any(|visible| visible == id) {
-                        return None;
-                    }
                     if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
+                        if on_models_page && self.shows_speech_card(row, cx) {
+                            return None;
+                        }
                         let is_speech_or_helper = row.roles.iter().any(|r| {
                             matches!(
                                 r.as_str(),
@@ -509,15 +504,14 @@ impl SettingsView {
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
-        let (error, loading, loaded, doctor_running, doctor, list) = {
+        let (error, loading, loaded, doctor_running, list) = {
             let catalog = self.state.read(cx).model_catalog().read(cx);
             (
                 catalog.error().map(|error| error.user_text_in(locale)),
                 catalog.loading(),
                 catalog.loaded(),
                 catalog.doctor_running(),
-                catalog.doctor().cloned(),
-                catalog.list().clone(),
+                catalog.shared_list(),
             )
         };
         let mut roles: Vec<String> = crate::model_catalog::HELPER_MODEL_ROLE_ORDER
@@ -629,7 +623,7 @@ impl SettingsView {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_doctor(cx))),
             ),
         );
-        match &doctor {
+        match self.state.read(cx).model_catalog().read(cx).doctor() {
             Some(Ok(v)) => {
                 let ok = v["ok"].as_bool().unwrap_or(false);
                 el = el.child(if ok {
