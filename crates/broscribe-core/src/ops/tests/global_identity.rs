@@ -1322,6 +1322,32 @@ fn a_name_is_saved_together_with_its_voice_request() {
     assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
 }
 
+/// "Can't tell" on another voice changes nothing the voice job is bound to,
+/// so it does not wait for it.
+#[test]
+fn a_voice_is_dismissed_while_the_samples_of_another_wait() {
+    let voices = vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))];
+    let (_tmp, lib) = setup(Vec::new(), vec![recorded(MA, 1, voices)]);
+    let named = with_index(&lib, |tx, index| {
+        name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
+    })
+    .unwrap();
+    let fence = SpeakerFence::of(&lib.load_meeting(&mid(MA)).unwrap());
+    with_index(&lib, |tx, index| {
+        dismiss_review(tx, index, &mid(MA), sid(2), &fence)
+    })
+    .unwrap();
+    let queue = Queue::open(lib.root()).unwrap();
+    let job = queue.get(&named.confirm_job_id.unwrap()).unwrap();
+    assert_eq!(job.state, queue::JobState::Queued);
+    let saved = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(saved.speakers[1].review_dismissed_at.is_some());
+    assert_eq!(
+        job.input["naming_revision"],
+        queue::naming_revision(&saved, sid(1)).unwrap()
+    );
+}
+
 /// The profiles change before the meeting: a name that is not saved gives
 /// back the previous owner's sample, its own and the profile it created.
 #[test]

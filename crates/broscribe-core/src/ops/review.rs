@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 
-use super::grouping::writable_meeting;
+use super::grouping::dismissable_meeting;
 use super::{
     REVIEW_SAMPLE_SEGMENTS, ReviewFiles, SpeakerFence, check_speaker_fence, effective_attribution,
     effective_speaker, effective_speakers, effective_talk_s, group_of, save_and_index,
@@ -392,7 +392,7 @@ fn set_dismissed(
     fence: &SpeakerFence,
     dismissal: Dismissal<'_>,
 ) -> Result<DismissOutcome> {
-    let mut meeting = writable_meeting(tx, meeting_id)?;
+    let mut meeting = dismissable_meeting(tx, meeting_id)?;
     check_speaker_fence(&meeting, fence)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));

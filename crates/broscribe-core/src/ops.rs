@@ -552,6 +552,13 @@ pub(crate) enum EditBusy {
     Enrichment,
 }
 
+/// The jobs [`EditBusy::ExceptConfirmAndVectors`] lets run.
+const BESIDE_CONFIRM: &[&str] = &[
+    crate::queue::CONFIRM_KIND,
+    crate::queue::VECTORS_KIND,
+    crate::queue::PLAYBACK_KIND,
+];
+
 /// The meeting, if a user edit (`what`, e.g. "correcting lines") may change
 /// it now: processing done (`invalid_input` after a failure, else
 /// `library_busy`) and no job of the `busy` set working on it.
@@ -568,14 +575,9 @@ pub(crate) fn editable_meeting(
         EditBusy::ExceptVectors => {
             queue.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?
         }
-        EditBusy::ExceptConfirmAndVectors => queue.check_meeting_idle_except(
-            &meeting,
-            &[
-                crate::queue::CONFIRM_KIND,
-                crate::queue::VECTORS_KIND,
-                crate::queue::PLAYBACK_KIND,
-            ],
-        )?,
+        EditBusy::ExceptConfirmAndVectors => {
+            queue.check_meeting_idle_except(&meeting, BESIDE_CONFIRM)?
+        }
         EditBusy::Enrichment => {
             queue.check_idle(crate::queue::ENRICH_KIND, meeting_id.as_str())?;
         }
