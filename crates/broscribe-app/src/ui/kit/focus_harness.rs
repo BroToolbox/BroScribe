@@ -224,7 +224,18 @@ pub(crate) fn assert_tab_region(
     scope: &str,
     required: &[&str],
 ) {
-    walk_tab_cycle(visual, context, Some(scope), required, &mut |_| {});
+    assert_tab_regions(visual, context, &[scope], required);
+}
+
+/// [`assert_tab_region`] for several scroll areas of one unchanged window:
+/// one walk, which must pass through every one of `scopes` both ways.
+pub(crate) fn assert_tab_regions(
+    visual: &mut VisualTestContext,
+    context: &str,
+    scopes: &[&str],
+    required: &[&str],
+) {
+    walk_tab_cycle(visual, context, scopes, required, &mut |_| {});
 }
 
 /// [`assert_tab_region`], with `before` run before each direction's cycle:
@@ -237,7 +248,7 @@ pub(crate) fn assert_tab_region_after(
     required: &[&str],
     mut before: impl FnMut(&mut VisualTestContext),
 ) {
-    walk_tab_cycle(visual, context, Some(scope), required, &mut before);
+    walk_tab_cycle(visual, context, &[scope], required, &mut before);
 }
 
 /// [`assert_tab_region`] for a surface whose controls all sit outside any
@@ -245,7 +256,7 @@ pub(crate) fn assert_tab_region_after(
 /// stop is checked the same way and every `required` label must be reached,
 /// but no stop has to be inside a scroll area.
 pub(crate) fn assert_tab_stops(visual: &mut VisualTestContext, context: &str, required: &[&str]) {
-    walk_tab_cycle(visual, context, None, required, &mut |_| {});
+    walk_tab_cycle(visual, context, &[], required, &mut |_| {});
 }
 
 /// Scroll a GPUI list with the mouse wheel, as a person does, about a
@@ -297,7 +308,7 @@ pub(crate) fn wheel_to_edge(
 fn walk_tab_cycle(
     visual: &mut VisualTestContext,
     context: &str,
-    scope: Option<&str>,
+    scopes: &[&str],
     required: &[&str],
     before: &mut dyn FnMut(&mut VisualTestContext),
 ) {
@@ -337,8 +348,8 @@ fn walk_tab_cycle(
         // Each stop by its node and name: two stops can share a name (two
         // rows' "Edit"), and a redrawn list item can get a new handle.
         let mut stops = BTreeSet::new();
-        let mut in_scope = 0;
-        let mut last_tree_nodes: Option<serde_json::Value> = None;
+        let mut unreached = scopes.to_vec();
+        let mut last_tree = None;
         let mut step = |visual: &mut VisualTestContext| {
             trace::clear();
             visual.simulate_keystrokes(key);
@@ -354,17 +365,10 @@ fn walk_tab_cycle(
                     window.focused(cx)
                 })
                 .unwrap_or_else(|| panic!("{context}: {key} left nothing focused"));
-            let (label, inside, node, role) = visual.update(|window, cx| {
-                check_stop(
-                    window,
-                    cx.theme().ring,
-                    &context,
-                    key,
-                    scope,
-                    &mut last_tree_nodes,
-                )
+            let (label, areas, node, role) = visual.update(|window, cx| {
+                check_stop(window, cx.theme().ring, &context, key, &mut last_tree)
             });
-            (focus, label, inside, node, role)
+            (focus, label, areas, node, role)
         };
         // The first lap: until a stop comes round again. A control that
         // moves among its own parts on Tab ([`SEGMENTED`]: a time field's
@@ -373,7 +377,7 @@ fn walk_tab_cycle(
         let mut presses = 0usize;
         let mut previous: Option<FocusHandle> = None;
         let lap_start = loop {
-            let (focus, label, inside, node, role) = step(visual);
+            let (focus, label, areas, node, role) = step(visual);
             presses += 1;
             assert!(presses < 400, "{context}: the {key} cycle did not close");
             if previous.as_ref() == Some(&focus) && SEGMENTED.contains(&role.as_str()) {
@@ -384,7 +388,7 @@ fn walk_tab_cycle(
                 break (node, label);
             }
             handles.push(focus);
-            in_scope += usize::from(inside);
+            unreached.retain(|scope| !areas.iter().any(|area| is_region(area, scope)));
             labels.insert(label.clone());
             stops.insert((node, label));
         };
@@ -420,12 +424,10 @@ fn walk_tab_cycle(
             missed.is_empty(),
             "{context}: the second {key} lap never came back to {missed:?}"
         );
-        if let Some(scope) = scope {
-            assert!(
-                in_scope > 0,
-                "{context}: {key} never focused anything inside scroll area {scope:?}; stops: {labels:?}"
-            );
-        }
+        assert!(
+            unreached.is_empty(),
+            "{context}: {key} never focused anything inside scroll area {unreached:?}; stops: {labels:?}"
+        );
         for label in required {
             assert!(
                 labels.iter().any(|name| name.starts_with(label)),
@@ -880,25 +882,33 @@ fn has_missed_binding(snapshot: &impl std::fmt::Debug) -> bool {
     detector.matched
 }
 
-/// Check the focused stop; return its accessible name, whether it is
-/// inside the scroll area `scope`, its node (which stop it is, when two
-/// share a name), and its role.
+/// Check the focused stop; return its accessible name, the scroll areas
+/// around it, its node (which stop it is, when two share a name), and its
+/// role.
 fn check_stop(
     window: &mut Window,
     ring_colour: gpui::Hsla,
     context: &str,
     key: &str,
-    scope: Option<&str>,
-    last_tree_nodes: &mut Option<serde_json::Value>,
-) -> (String, bool, String, String) {
-    let tree: serde_json::Value = serde_json::from_str(
-        &window
-            .debug_a11y_tree_json()
-            .expect("the harness activates the accessibility tree"),
-    )
-    .unwrap();
-    let Some(node) = tree["gpui_focus"]
-        .as_str()
+    last_tree: &mut Option<(String, serde_json::Value)>,
+) -> (String, Vec<String>, String, String) {
+    let json = window
+        .debug_a11y_tree_json()
+        .expect("the harness activates the accessibility tree");
+    // Most presses change only the focus, which the dump writes before its
+    // nodes: parse and check the nodes again only when their text changed.
+    let (head, nodes) = json
+        .split_once("\n  \"nodes\": ")
+        .expect("the tree dump has its nodes");
+    if last_tree.as_ref().is_none_or(|(text, _)| text != nodes) {
+        let tree = serde_json::from_str(&json).unwrap();
+        assert_named_tree(&tree, &format!("{context}, {key}"));
+        *last_tree = Some((nodes.to_owned(), tree));
+    }
+    let tree = &last_tree.as_ref().unwrap().1;
+    let Some(node) = head
+        .split_once("\n  \"gpui_focus\": \"")
+        .and_then(|(_, rest)| rest.split('"').next())
         .map(|focused| &tree["nodes"][focused])
     else {
         panic!(
@@ -906,10 +916,6 @@ fn check_stop(
              (give it a role and a name)"
         );
     };
-    if last_tree_nodes.as_ref() != Some(&tree["nodes"]) {
-        assert_named_tree(&tree, &format!("{context}, {key}"));
-        *last_tree_nodes = Some(tree["nodes"].clone());
-    }
     // The node's AccessKit ID, which its element keeps from frame to frame
     // (the dump's own keys do not).
     let focused = node["accesskit_id"].as_str().unwrap_or_default().to_owned();
@@ -920,10 +926,10 @@ fn check_stop(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let element = node["element_id"].as_str().unwrap_or_default().to_owned();
+    let element = node["element_id"].as_str().unwrap_or_default();
     let stop = format!("{role} {label:?} ({element})");
     if SKIPPED.iter().any(|(skipped, _)| *skipped == role) || label == OUTSIDE {
-        return (label, false, focused, role);
+        return (label, Vec::new(), focused, role);
     }
     assert!(
         !label.trim().is_empty(),
@@ -1031,9 +1037,7 @@ fn check_stop(
              (scroll areas: {areas:?})"
         );
     }
-    let inside =
-        scope.is_some_and(|scope| visits.iter().any(|visit| is_region(&visit.name, scope)));
-    (label, inside, focused, role)
+    (label, areas, focused, role)
 }
 
 /// Nothing in the focus colour fills the focused container, region or

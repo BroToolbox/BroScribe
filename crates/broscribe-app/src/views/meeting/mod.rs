@@ -8775,26 +8775,27 @@ mod tests {
     /// at both sizes: the transcript rows, the export dialog,
     /// the line-naming popover, the speaker-naming popover and
     /// a voice's details popover. Tab and Shift+Tab reveal every control.
-    #[gpui::test]
-    fn r13_meeting_dialogs_and_popovers_tab_reveal_their_controls(cx: &mut TestAppContext) {
-        use broscribe_core::config::ReadingSize;
+    fn r13_meeting_dialogs_and_popovers_tab_reveal_their_controls(
+        cx: &mut TestAppContext,
+        size: broscribe_core::config::ReadingSize,
+    ) {
         let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |_, _| {});
         crate::ui::kit::resize(visual, 960., 560.);
-        crate::ui::kit::assert_tab_region_at_both_sizes(
+        crate::ui::kit::use_text_size(visual, size);
+        crate::ui::kit::assert_tab_region(
             visual,
-            "Transcript",
+            &format!("Transcript at {size:?}"),
             "transcript-rows",
             &[],
         );
         view.update_in(visual, |view, window, cx| view.present_export(window, cx));
-        crate::ui::kit::assert_tab_region_at_both_sizes(
+        crate::ui::kit::assert_tab_region(
             visual,
-            "Export dialog",
+            &format!("Export dialog at {size:?}"),
             "export-dialog-body",
             &["Cancel", "Export…"],
         );
         crate::ui::kit::resize(visual, 880., 720.);
-        crate::ui::kit::use_text_size(visual, ReadingSize::Largest);
         for locale in i18n::Locale::ALL {
             let tree = visual.update(|window, cx| {
                 i18n::apply_locale(locale, cx);
@@ -8817,61 +8818,78 @@ mod tests {
         // A popover anchored to a row closes when a new text size moves the
         // row; open each one at each size, with its row in view.
         crate::ui::kit::resize(visual, 1920., 1080.);
-        for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            crate::ui::kit::use_text_size(visual, size);
-            view.update(visual, |view, cx| {
-                // The popover hangs from its row, which a person names from.
-                let item = view.transcript_item(0);
-                view.transcript_list.scroll_to_reveal_item(item);
-                cx.notify();
-            });
-            visual.run_until_parked();
-            view.update_in(visual, |view, window, cx| {
-                view.start_line_naming(0, window, cx)
-            });
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("Line naming at {size:?}"),
-                "line-naming-content",
-                &[],
-            );
-            visual.simulate_keystrokes("escape");
-            visual.run_until_parked();
-            view.update_in(visual, |view, window, cx| {
-                view.start_naming(sid(1), window, cx)
-            });
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("Speaker naming at {size:?}"),
-                "speaker-naming",
-                &[],
-            );
-            // The picker's candidates move with the arrow keys from its
-            // search field.
-            crate::ui::kit::assert_owned_region(
-                visual,
-                &format!("Picker list at {size:?}"),
-                "person-picker-list",
-                "Name for",
-                &["down"; 12],
-                &["up"; 12],
-            );
-            visual.simulate_keystrokes("escape");
-            visual.run_until_parked();
-            view.update_in(visual, |view, window, cx| {
-                view.toggle_speaker_details(sid(1), window, cx)
-            });
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("Voice details at {size:?}"),
-                "speaker-details-popover",
-                &[],
-            );
-            view.update_in(visual, |view, window, cx| {
-                view.toggle_speaker_details(sid(1), window, cx)
-            });
-            visual.run_until_parked();
-        }
+        view.update(visual, |view, cx| {
+            // The popover hangs from its row, which a person names from.
+            let item = view.transcript_item(0);
+            view.transcript_list.scroll_to_reveal_item(item);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        view.update_in(visual, |view, window, cx| {
+            view.start_line_naming(0, window, cx)
+        });
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Line naming at {size:?}"),
+            "line-naming-content",
+            &[],
+        );
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        view.update_in(visual, |view, window, cx| {
+            view.start_naming(sid(1), window, cx)
+        });
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Speaker naming at {size:?}"),
+            "speaker-naming",
+            &[],
+        );
+        // The picker's candidates move with the arrow keys from its
+        // search field.
+        crate::ui::kit::assert_owned_region(
+            visual,
+            &format!("Picker list at {size:?}"),
+            "person-picker-list",
+            "Name for",
+            &["down"; 12],
+            &["up"; 12],
+        );
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        view.update_in(visual, |view, window, cx| {
+            view.toggle_speaker_details(sid(1), window, cx)
+        });
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Voice details at {size:?}"),
+            "speaker-details-popover",
+            &[],
+        );
+        view.update_in(visual, |view, window, cx| {
+            view.toggle_speaker_details(sid(1), window, cx)
+        });
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn r13_meeting_dialogs_and_popovers_tab_reveal_their_controls_at_standard(
+        cx: &mut TestAppContext,
+    ) {
+        r13_meeting_dialogs_and_popovers_tab_reveal_their_controls(
+            cx,
+            broscribe_core::config::ReadingSize::Standard,
+        );
+    }
+
+    #[gpui::test]
+    fn r13_meeting_dialogs_and_popovers_tab_reveal_their_controls_at_largest(
+        cx: &mut TestAppContext,
+    ) {
+        r13_meeting_dialogs_and_popovers_tab_reveal_their_controls(
+            cx,
+            broscribe_core::config::ReadingSize::Largest,
+        );
     }
 
     /// Forty more lines, voices 1 to 3 in turn, so the transcript scrolls
@@ -8894,56 +8912,105 @@ mod tests {
     /// The inline panel must stay reachable when focus leaves the virtual
     /// list and the row scrolls away. Exercise short and long meetings in
     /// both directions, with and without a stacked header.
-    #[gpui::test]
-    fn r14_inline_line_naming_keeps_its_tab_stops_in_every_layout(cx: &mut TestAppContext) {
-        use broscribe_core::config::ReadingSize;
-        let layouts = [
-            (ReadingSize::Largest, 1440., 900., true),
-            (ReadingSize::Standard, 800., 600., true),
-            (ReadingSize::Standard, 1440., 900., false),
-            (ReadingSize::Largest, 1920., 1080., true),
-            (ReadingSize::Largest, 2560., 1440., false),
-        ];
+    fn r14_inline_line_naming_keeps_its_tab_stops(
+        cx: &mut TestAppContext,
+        long: bool,
+        stacked: bool,
+        layouts: &[(broscribe_core::config::ReadingSize, f32, f32)],
+    ) {
         let short = |_: &mut Meeting, _: &Synthetic| {};
-        for (fixture, edit, row) in [
-            ("short", &short as &dyn Fn(&mut Meeting, &Synthetic), 0),
-            ("long", &long_transcript, 20),
-        ] {
-            let (view, visual, app, _dir) = open_edited_in_shell(cx, edit);
-            for (size, width, height, stacked) in layouts {
-                // The long meeting needs only the layouts that differ.
-                if fixture == "long" && (size, stacked) != (ReadingSize::Largest, true) && stacked {
-                    continue;
-                }
-                crate::ui::kit::resize(visual, width, height);
-                shell_text_size(&app, visual, size);
-                assert_eq!(
-                    view.read_with(visual, |view, _| view.stacked),
-                    stacked,
-                    "{size:?} at {width}×{height}"
-                );
-                view.update_in(visual, |view, window, cx| {
-                    view.select_transcript_row(row, window, cx);
-                    view.start_line_naming(row, window, cx);
-                });
-                // The scope group uses one Tab stop. Its arrows change the choice.
-                // Navigation must return to the panel after the page toolbar.
-                crate::ui::kit::assert_tab_region(
-                    visual,
-                    &format!("Line naming, {fixture} meeting, {size:?}, {width}×{height}"),
-                    "line-naming-content",
-                    &[
-                        "All of Voice",
-                        "Name for the line at",
-                        "Undo",
-                        "Transcript",
-                        "Back to Meetings",
-                    ],
-                );
-                visual.simulate_keystrokes("escape");
-                visual.run_until_parked();
-            }
+        let (fixture, edit, row) = if long {
+            (
+                "long",
+                &long_transcript as &dyn Fn(&mut Meeting, &Synthetic),
+                20,
+            )
+        } else {
+            ("short", &short as _, 0)
+        };
+        let (view, visual, app, _dir) = open_edited_in_shell(cx, edit);
+        for &(size, width, height) in layouts {
+            crate::ui::kit::resize(visual, width, height);
+            shell_text_size(&app, visual, size);
+            assert_eq!(
+                view.read_with(visual, |view, _| view.stacked),
+                stacked,
+                "{size:?} at {width}×{height}"
+            );
+            view.update_in(visual, |view, window, cx| {
+                view.select_transcript_row(row, window, cx);
+                view.start_line_naming(row, window, cx);
+            });
+            // The scope group uses one Tab stop. Its arrows change the choice.
+            // Navigation must return to the panel after the page toolbar.
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("Line naming, {fixture} meeting, {size:?}, {width}×{height}"),
+                "line-naming-content",
+                &[
+                    "All of Voice",
+                    "Name for the line at",
+                    "Undo",
+                    "Transcript",
+                    "Back to Meetings",
+                ],
+            );
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn r14_inline_line_naming_keeps_its_tab_stops_short_stacked(cx: &mut TestAppContext) {
+        r14_inline_line_naming_keeps_its_tab_stops(
+            cx,
+            false,
+            true,
+            &[
+                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
+                (broscribe_core::config::ReadingSize::Standard, 800., 600.),
+                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn r14_inline_line_naming_keeps_its_tab_stops_short_wide(cx: &mut TestAppContext) {
+        r14_inline_line_naming_keeps_its_tab_stops(
+            cx,
+            false,
+            false,
+            &[
+                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
+                (broscribe_core::config::ReadingSize::Largest, 2560., 1440.),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn r14_inline_line_naming_keeps_its_tab_stops_long_stacked(cx: &mut TestAppContext) {
+        r14_inline_line_naming_keeps_its_tab_stops(
+            cx,
+            true,
+            true,
+            &[
+                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
+                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn r14_inline_line_naming_keeps_its_tab_stops_long_wide(cx: &mut TestAppContext) {
+        r14_inline_line_naming_keeps_its_tab_stops(
+            cx,
+            true,
+            false,
+            &[
+                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
+                (broscribe_core::config::ReadingSize::Largest, 2560., 1440.),
+            ],
+        );
     }
 
     /// Round 14, council (Fable #2): in the stacked meeting at Largest the
@@ -9066,15 +9133,11 @@ mod tests {
     /// scrolled half out of view left it clipped. Both ways, at both sizes,
     /// wide and stacked: Tab reveals the row whole; a place the view sets in
     /// the same frame as a focus change, or restores on reopening, stays.
-    #[gpui::test]
-    fn r14_transcript_reveal_and_restore_share_one_owner(cx: &mut TestAppContext) {
-        use broscribe_core::config::ReadingSize;
-        for (size, width, height) in [
-            (ReadingSize::Standard, 1440., 900.),
-            (ReadingSize::Largest, 1920., 1080.),
-            (ReadingSize::Standard, 800., 600.),
-            (ReadingSize::Largest, 1440., 900.),
-        ] {
+    fn r14_transcript_reveal_and_restore_share_one_owner(
+        cx: &mut TestAppContext,
+        layouts: [(broscribe_core::config::ReadingSize, f32, f32); 2],
+    ) {
+        for (size, width, height) in layouts {
             let (view, visual, app, _, s, _dir) = open_edited_rooted(cx, long_transcript);
             crate::ui::kit::resize(visual, width, height);
             crate::ui::kit::use_text_size(visual, size);
@@ -9167,6 +9230,28 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn r14_transcript_reveal_and_restore_share_one_owner_wide(cx: &mut TestAppContext) {
+        r14_transcript_reveal_and_restore_share_one_owner(
+            cx,
+            [
+                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
+                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn r14_transcript_reveal_and_restore_share_one_owner_stacked(cx: &mut TestAppContext) {
+        r14_transcript_reveal_and_restore_share_one_owner(
+            cx,
+            [
+                (broscribe_core::config::ReadingSize::Standard, 800., 600.),
+                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
+            ],
+        );
     }
 
     /// [`open_edited`] under gpui-component's Root, as the app opens the

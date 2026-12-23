@@ -2388,63 +2388,74 @@ mod tests {
             ("List", "Action items list")
         );
     }
-    #[gpui::test]
     fn about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport(
         cx: &mut TestAppContext,
+        size: broscribe_core::config::ReadingSize,
     ) {
         use super::super::about::Section;
-        use broscribe_core::config::ReadingSize;
 
-        for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            let (view, visual, _, _, _, _dir) = super::super::tests::open_edited_rooted(
-                cx,
-                |meeting, _| {
-                    let mut enrichment = result();
-                    enrichment.stale = false;
-                    enrichment.summary = (0..20)
+        let (view, visual, _, _, _, _dir) = super::super::tests::open_edited_rooted(
+            cx,
+            |meeting, _| {
+                let mut enrichment = result();
+                enrichment.stale = false;
+                enrichment.summary = (0..20)
                         .map(|n| format!("Paragraph {n}. The synthetic team agreed on the next steps for the observatory volunteers and telescope stations."))
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    // Instructions long enough to scroll their popover.
-                    enrichment.instructions = Some(
+                // Instructions long enough to scroll their popover.
+                enrichment.instructions = Some(
                         (0..12)
                             .map(|n| format!("Synthetic instruction {n}: keep the observatory rota in plain words."))
                             .collect::<Vec<_>>()
                             .join(" "),
                     );
-                    meeting.enrichment = Some(enrichment);
-                },
-            );
-            crate::ui::kit::use_text_size(visual, size);
-            view.update_in(visual, |view, window, cx| {
-                view.about_expansion.expand_all();
-                view.focus_about(Section::Summary, window, cx);
-            });
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("About at {size:?}"),
-                "enrichment-content",
-                &["custom instructions"],
-            );
-            // The templates section is laid out in the card, not scrolled.
-            crate::ui::kit::assert_tab_region(
-                visual,
-                &format!("Templates in About at {size:?}"),
-                "templates-content",
-                &["Edit templates"],
-            );
-            // The credit's instructions open in a popover whose text scrolls.
-            assert!(crate::ui::kit::tab_to(visual, "custom instructions"));
-            visual.simulate_keystrokes("enter");
-            visual.run_until_parked();
-            assert!(crate::ui::kit::assert_text_region(
-                visual,
-                &format!("Credit instructions at {size:?}"),
-                "credit-instructions-text",
-                "Custom instructions",
-            ));
-            visual.simulate_keystrokes("escape");
-            visual.run_until_parked();
-        }
+                meeting.enrichment = Some(enrichment);
+            },
+        );
+        crate::ui::kit::use_text_size(visual, size);
+        view.update_in(visual, |view, window, cx| {
+            view.about_expansion.expand_all();
+            view.focus_about(Section::Summary, window, cx);
+        });
+        // The templates section is laid out in the card, not scrolled.
+        crate::ui::kit::assert_tab_regions(
+            visual,
+            &format!("About at {size:?}"),
+            &["enrichment-content", "templates-content"],
+            &["custom instructions", "Edit templates"],
+        );
+        // The credit's instructions open in a popover whose text scrolls.
+        assert!(crate::ui::kit::tab_to(visual, "custom instructions"));
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(crate::ui::kit::assert_text_region(
+            visual,
+            &format!("Credit instructions at {size:?}"),
+            "credit-instructions-text",
+            "Custom instructions",
+        ));
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport_at_standard(
+        cx: &mut TestAppContext,
+    ) {
+        about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport(
+            cx,
+            broscribe_core::config::ReadingSize::Standard,
+        );
+    }
+
+    #[gpui::test]
+    fn about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport_at_largest(
+        cx: &mut TestAppContext,
+    ) {
+        about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport(
+            cx,
+            broscribe_core::config::ReadingSize::Largest,
+        );
     }
 }
