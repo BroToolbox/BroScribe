@@ -548,7 +548,7 @@ mod tests {
         settle(vcx);
         vcx.update(|window, cx| {
             let (_, page) = view.read(cx).page_focus_for_test();
-            assert_eq!(page, Some(SettingsPage::About));
+            assert_eq!(page, SettingsPage::About);
             assert!(main.read(cx).settings_list_focus().is_focused(window));
         });
         vcx.simulate_keystrokes("enter");
@@ -589,7 +589,7 @@ mod tests {
         settle(vcx);
         vcx.update(|window, cx| {
             let (_, page) = view.read(cx).page_focus_for_test();
-            assert_ne!(page, Some(SettingsPage::Storage));
+            assert_ne!(page, SettingsPage::Storage);
             assert!(main.read(cx).settings_list_focus().is_focused(window));
         });
     }

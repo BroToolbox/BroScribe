@@ -13,8 +13,8 @@
 //! children. The setup assistant opens inside this
 //! view (see [`SettingsView::open_setup`]).
 //!
-//! Mounting: `cx.new(|cx| SettingsView::new(state, deps, window, cx))` and
-//! render in the standalone Settings window.
+//! Mounting: the main window creates [`SettingsView::new_embedded`] on a page
+//! and calls [`SettingsView::on_enter_embedded`] each time Settings opens.
 
 pub mod agents;
 pub mod integrations;
@@ -1605,7 +1605,7 @@ pub struct SettingsView {
     setting_notices: BTreeMap<&'static str, SettingNotice>,
     saving: std::collections::BTreeSet<&'static str>,
     summary_section_focus: [FocusHandle; 3],
-    window_page: Option<SettingsPage>,
+    window_page: SettingsPage,
     page_scroll: gpui::ScrollHandle,
     retention_result_scroll: gpui::ScrollHandle,
     retention_receipt_anchor: gpui::ScrollAnchor,
@@ -1684,21 +1684,10 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(
+    pub(crate) fn new_embedded(
         state: Entity<AppState>,
         deps: SetupDeps,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut this = Self::new_inner(state, deps, true, window, cx);
-        this.entered_settings(cx);
-        this
-    }
-
-    fn new_inner(
-        state: Entity<AppState>,
-        deps: SetupDeps,
-        active: bool,
+        page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1744,15 +1733,15 @@ impl SettingsView {
                 view.setup = None;
                 view.load_models(cx);
                 view.load_enrollment(cx);
-                if view.window_page == Some(SettingsPage::Recording) {
+                if view.window_page == SettingsPage::Recording {
                     view.load_permissions(cx);
-                } else if view.window_page == Some(SettingsPage::Notifications) {
+                } else if view.window_page == SettingsPage::Notifications {
                     view.load_notifications_permission(cx);
                 }
                 view.providers
                     .update(cx, |providers, cx| providers.reload(cx));
                 view.agents.update(cx, |agents, cx| agents.reload(cx));
-                if view.window_page == Some(SettingsPage::Privacy) {
+                if view.window_page == SettingsPage::Privacy {
                     view.search_providers
                         .update(cx, |providers, cx| providers.reload(cx));
                     view.integrations
@@ -1775,21 +1764,21 @@ impl SettingsView {
                 if this.active && window.is_window_active() {
                     this.maybe_switch_library(cx);
                     reload_config(&this.state, cx).detach();
-                    if this.window_page == Some(SettingsPage::General) {
+                    if this.window_page == SettingsPage::General {
                         this.reload_agent_status(cx);
                         this.load_login(cx);
                     }
-                    if this.window_page == Some(SettingsPage::Recording) {
+                    if this.window_page == SettingsPage::Recording {
                         this.load_permissions(cx);
                         this.load_meeting_apps(cx);
                     }
-                    if this.window_page == Some(SettingsPage::Notifications) {
+                    if this.window_page == SettingsPage::Notifications {
                         this.load_notifications_permission(cx);
                     }
                     let page_uses_models = matches!(
                         this.window_page,
-                        Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
-                    ) || (this.window_page == Some(SettingsPage::Recording)
+                        SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels
+                    ) || (this.window_page == SettingsPage::Recording
                         && broscribe_platform_native::NativePlatform::host_platform()
                             == broscribe_platform::HostPlatform::Linux);
                     if page_uses_models && !this.model_actions_busy(cx) {
@@ -1802,22 +1791,22 @@ impl SettingsView {
                             catalog.update(cx, |c, cx| c.schedule_refresh(cx));
                         }
                     }
-                    if this.window_page == Some(SettingsPage::Calendars) {
+                    if this.window_page == SettingsPage::Calendars {
                         this.integrations.update(cx, |view, cx| view.reload(cx));
                     }
                     if matches!(
                         this.window_page,
-                        Some(SettingsPage::SummariesAndAi | SettingsPage::SummaryTemplates)
+                        SettingsPage::SummariesAndAi | SettingsPage::SummaryTemplates
                     ) {
                         this.providers.update(cx, |view, cx| view.reload(cx));
                     }
                     if matches!(
                         this.window_page,
-                        Some(SettingsPage::AiTools | SettingsPage::Privacy)
+                        SettingsPage::AiTools | SettingsPage::Privacy
                     ) {
                         this.agents.update(cx, |view, cx| view.reload(cx));
                     }
-                    if this.window_page == Some(SettingsPage::Privacy) {
+                    if this.window_page == SettingsPage::Privacy {
                         this.providers.update(cx, |view, cx| view.reload(cx));
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
                         this.integrations.update(cx, |view, cx| view.reload(cx));
@@ -1857,7 +1846,7 @@ impl SettingsView {
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
                     if this.active
-                        && this.window_page == Some(SettingsPage::SpeechModels)
+                        && this.window_page == SettingsPage::SpeechModels
                         && !broscribe_core::config::is_text_embedding_off(&text_embedding)
                     {
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
@@ -1882,7 +1871,7 @@ impl SettingsView {
                         this.clear_batch(cx);
                     }
                 }
-                if this.active && this.window_page.is_some() {
+                if this.active {
                     cx.notify();
                 }
             }),
@@ -1890,7 +1879,7 @@ impl SettingsView {
                 if this.active
                     && matches!(
                         this.window_page,
-                        Some(SettingsPage::About | SettingsPage::Storage)
+                        SettingsPage::About | SettingsPage::Storage
                     )
                 {
                     cx.notify();
@@ -1899,7 +1888,7 @@ impl SettingsView {
             // A deferred library switch also waits for the sheet's imports.
             cx.observe(&imports, |this, _, cx| {
                 this.maybe_switch_library(cx);
-                if this.active && this.window_page.is_some() {
+                if this.active {
                     cx.notify();
                 }
             }),
@@ -1948,7 +1937,7 @@ impl SettingsView {
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let mut this = Self {
-            active,
+            active: false,
             state: state.clone(),
             imports,
             deps,
@@ -1962,7 +1951,7 @@ impl SettingsView {
             setting_notices: BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
-            window_page: None,
+            window_page: page,
             retention_receipt_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             about_licences_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             retention_result_scroll: gpui::ScrollHandle::new(),
@@ -2039,7 +2028,7 @@ impl SettingsView {
         if let Some(controller) = state.read(cx).dictation().cloned() {
             this._subscriptions
                 .push(cx.observe(&controller, |this, _, cx| {
-                    if this.window_page == Some(SettingsPage::Dictation) {
+                    if this.window_page == SettingsPage::Dictation {
                         cx.notify();
                     }
                 }));
@@ -2058,8 +2047,8 @@ impl SettingsView {
             .push(cx.observe(&downloads, |this, _, cx| {
                 let page_uses_models = matches!(
                     this.window_page,
-                    Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
-                ) || (this.window_page == Some(SettingsPage::Recording)
+                    SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels
+                ) || (this.window_page == SettingsPage::Recording
                     && broscribe_platform_native::NativePlatform::host_platform()
                         == broscribe_platform::HostPlatform::Linux);
                 if page_uses_models {
@@ -2208,7 +2197,7 @@ impl SettingsView {
             |this, _, event: &crate::state::AppEvent, cx| {
                 if matches!(event, crate::state::AppEvent::DaemonAttached) {
                     this.ensure_daemon_subscriptions(cx);
-                    if this.window_page == Some(SettingsPage::About) {
+                    if this.window_page == SettingsPage::About {
                         cx.notify();
                     }
                 }
@@ -2383,26 +2372,28 @@ impl SettingsView {
         .detach();
     }
 
-    /// The page anchor and the page shown.
+    /// Settings on `page`, mounted and entered as the main window does it.
     #[cfg(test)]
-    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, Option<SettingsPage>) {
-        (self.pane_focus.clone(), self.window_page)
-    }
-
-    pub(crate) fn new_embedded(
+    pub(crate) fn open_for_test(
         state: Entity<AppState>,
         deps: SetupDeps,
         page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::new_inner(state, deps, false, window, cx);
-        this.window_page = Some(page);
+        let mut this = Self::new_embedded(state, deps, page, window, cx);
+        this.on_enter_embedded(Some(page), SettingsPageFollowUp::None, false, window, cx);
         this
     }
 
+    /// The page anchor and the page shown.
+    #[cfg(test)]
+    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, SettingsPage) {
+        (self.pane_focus.clone(), self.window_page)
+    }
+
     pub(crate) fn current_page(&self) -> SettingsPage {
-        self.window_page.unwrap_or(SettingsPage::General)
+        self.window_page
     }
 
     pub(crate) fn pane_focus(&self) -> &FocusHandle {
@@ -2500,7 +2491,7 @@ impl SettingsView {
             p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
         });
         self.entered_settings(cx);
-        if self.window_page == Some(target) {
+        if self.window_page == target {
             self.refresh_page_data(target, cx);
             crate::ui_state::remember_settings_page(target, cx);
             cx.notify();
@@ -2520,33 +2511,31 @@ impl SettingsView {
 
     fn reset_page_transient_state(
         &mut self,
-        page: Option<SettingsPage>,
+        page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.your_voice_pending = false;
         self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
         match page {
-            Some(SettingsPage::SpeechAndVoices) => {
+            SettingsPage::SpeechAndVoices => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
                 self.discard_speaker_grouping_failure_and_draft(window, cx);
             }
-            Some(SettingsPage::SummariesAndAi) => {
+            SettingsPage::SummariesAndAi => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
             }
-            Some(SettingsPage::SpeechModels) => self
+            SettingsPage::SpeechModels => self
                 .search_providers
                 .update(cx, |view, cx| view.reset_drafts(cx)),
-            Some(SettingsPage::Calendars) => {
-                self.integrations.update(cx, |view, cx| view.deactivate(cx))
-            }
-            Some(SettingsPage::Dictation) => self.stop_recording(cx),
-            Some(SettingsPage::Storage) => {
+            SettingsPage::Calendars => self.integrations.update(cx, |view, cx| view.deactivate(cx)),
+            SettingsPage::Dictation => self.stop_recording(cx),
+            SettingsPage::Storage => {
                 self.retention.invalidate();
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
                 self.disk_use = None;
             }
-            Some(SettingsPage::AiTools) => {
+            SettingsPage::AiTools => {
                 self.agents.update(cx, |view, cx| view.reset_subview(cx));
             }
             _ => {}
@@ -2694,7 +2683,7 @@ impl SettingsView {
         if self.has_blocking_guard_or_dialog(window, cx) {
             return false;
         }
-        if self.window_page == Some(page) {
+        if self.window_page == page {
             clear_pending_page(cx);
             self.apply_page_follow_up(follow_up, focus_content, window, cx);
             return true;
@@ -2723,7 +2712,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_page == Some(page) {
+        if self.window_page == page {
             return;
         }
         self.reset_page_transient_state(self.window_page, window, cx);
@@ -2731,7 +2720,7 @@ impl SettingsView {
             p.set_default_models_enabled(page == SettingsPage::SummariesAndAi, cx);
         });
         self.refresh_page_data(page, cx);
-        self.window_page = Some(page);
+        self.window_page = page;
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         crate::ui_state::remember_settings_page(page, cx);
         cx.notify();
@@ -3039,7 +3028,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let (permissions, audio, notifications, accessibility) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.window_page == Some(SettingsPage::Recording)
+                if this.window_page == SettingsPage::Recording
                     && this.permission_generation == generation
                     && (this.permissions.as_ref() != Some(&permissions)
                         || this.audio_check_names != audio
@@ -3069,7 +3058,7 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| {
                 if matches!(
                     this.window_page,
-                    Some(SettingsPage::Recording | SettingsPage::Notifications)
+                    SettingsPage::Recording | SettingsPage::Notifications
                 ) && this.permission_generation == generation
                     && this.notifications_permission != notifications
                 {
@@ -3092,7 +3081,7 @@ impl SettingsView {
         if let Some(daemon) = daemon {
             self.daemon_subscriptions
                 .push(cx.observe(&daemon, |this, _, cx| {
-                    if this.active && this.window_page == Some(SettingsPage::About) {
+                    if this.active && this.window_page == SettingsPage::About {
                         cx.notify();
                     }
                 }));
@@ -3139,7 +3128,7 @@ impl SettingsView {
     ) {
         self.about_reader = reader;
         self.about_facts = None;
-        if self.window_page == Some(SettingsPage::About) {
+        if self.window_page == SettingsPage::About {
             self.load_about_facts(cx);
         } else {
             cx.notify();
@@ -3476,9 +3465,6 @@ impl SettingsView {
         self.providers
             .update(cx, |providers, cx| providers.reload(cx));
         self.agents.update(cx, |agents, cx| agents.reload(cx));
-        if self.window_page.is_none() {
-            self.load_login(cx);
-        }
     }
 
     /// Reads the open-at-login setting with `app open-at-login status`.
@@ -5266,7 +5252,7 @@ fn summary_section_target(section: SummarySettingsSection) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::render::settings_landmark;
+    use super::render::settings_landmark_in;
     use super::*;
     use gpui::component::WindowExt as _;
     use std::cell::{Cell, RefCell};
@@ -5645,7 +5631,9 @@ mod tests {
             system: Arc::new(FakeSystemInfo::default()),
         };
         cx.update(gpui::init);
-        let window = cx.add_window(|window, cx| SettingsView::new(state.clone(), deps, window, cx));
+        let window = cx.add_window(|window, cx| {
+            SettingsView::open_for_test(state.clone(), deps, SettingsPage::General, window, cx)
+        });
         cx.run_until_parked();
         (state, window)
     }
@@ -5825,7 +5813,8 @@ mod tests {
     fn the_settings_landmark_is_not_named_like_its_title() {
         use crate::ui::a11y_name;
         let (landmark_id, landmark_role, landmark) =
-            a11y_name(&settings_landmark()).expect("the landmark is a node");
+            a11y_name(&settings_landmark_in(crate::i18n::Locale::EnUs))
+                .expect("the landmark is a node");
         let page_title =
             crate::i18n::t_in(crate::i18n::Locale::EnUs, crate::i18n::Key::SettingsTitle);
         assert_eq!(
@@ -6398,18 +6387,46 @@ mod tests {
     /// lines (`Alert`), never colour alone.
     #[gpui::test]
     fn settings_texts_are_named_nodes_with_waits_and_failures_by_role(cx: &mut TestAppContext) {
-        use crate::ui::spoken_log::{self, assert_distinct, node};
+        use crate::ui::spoken_log::{self, node};
 
         let dir = tempfile::tempdir().unwrap();
         let (_state, window) =
             settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let pages = [
+            SettingsPage::General,
+            SettingsPage::Recording,
+            SettingsPage::Storage,
+            SettingsPage::SpeechAndVoices,
+            SettingsPage::SpeechModels,
+            SettingsPage::SummariesAndAi,
+        ];
+        for page in pages {
+            window
+                .update(cx, |this, window, cx| {
+                    this.models.advanced = true;
+                    this.set_page(page, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
         let named =
             |cx: &mut TestAppContext,
              change: &dyn Fn(&mut SettingsView, &mut Context<SettingsView>)| {
                 window
                     .update(cx, |this, window, cx| {
                         change(this, cx);
-                        spoken_log::while_building(|| Render::render(this, window, cx)).1
+                        let mut all = Vec::new();
+                        for page in pages {
+                            this.window_page = page;
+                            let (_, named) =
+                                spoken_log::while_building(|| Render::render(this, window, cx));
+                            let ids: std::collections::BTreeSet<_> =
+                                named.iter().map(|(id, ..)| id.as_str()).collect();
+                            assert!(!ids.contains(""), "{page:?}: {named:?}");
+                            assert_eq!(ids.len(), named.len(), "{page:?}: {named:?}");
+                            all.extend(named);
+                        }
+                        all
                     })
                     .unwrap()
             };
@@ -6417,12 +6434,8 @@ mod tests {
         // Loaded: titles, headings and values are named; the synthetic CLI's
         // open-at-login answer is unexpected, so that line is an alert.
         let loaded = named(cx, &|_, _| {});
-        assert_distinct(&loaded, &[]);
         for (id, role, text) in [
-            ("settings-title", Role::Heading, "Settings"),
-            ("settings-general", Role::Heading, "General"),
-            ("settings-storage", Role::Heading, "Storage & retention"),
-            ("settings-privacy", Role::Heading, "Privacy"),
+            ("settings-page-title", Role::Heading, "General"),
             ("settings-summaries", Role::Heading, "Summaries"),
             ("settings-mic-title", Role::Heading, "Microphone"),
             ("settings-language-title", Role::Label, "Meeting language"),
@@ -6464,7 +6477,6 @@ mod tests {
                 Role::Label,
                 "What should summaries focus on?",
             ),
-            ("settings-templates-heading", Role::Heading, "Templates"),
         ] {
             assert_eq!(node(&loaded, id), (role, text), "{id}");
         }
@@ -6490,7 +6502,6 @@ mod tests {
                     .insert("synthetic-asr".into(), PullState::Cancelling);
             });
         });
-        assert_distinct(&waiting, &[]);
         for (id, text) in [
             ("settings-mic-loading", "Looking for microphones…"),
             ("settings-models-loading", "Checking models…"),
@@ -6547,7 +6558,6 @@ mod tests {
             );
             this.instructions_notice = Some(Err(crate::jobs::cancelled_error()));
         });
-        assert_distinct(&failed, &[]);
         for (id, text) in [
             (
                 "settings-mic-error",
@@ -9580,8 +9590,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "\"recordings\":0,\"recordings_left_in_place\":1",
         );
         let cli = retention_cli(dir.path(), &reply, false);
-        let (state, view, visual) =
-            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, visual) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data = state.read_with(visual, |s, _| s.paths().data_dir.clone());
         choose(visual, &view, PROCESSED, RetentionTrigger::Immediate);
         visual.run_until_parked();
@@ -10187,6 +10196,26 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         settings_root_window_on(cx, dir, initial, cli, library, false)
     }
 
+    /// [`settings_root_window_with`], then the Storage page.
+    fn storage_window_with<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+        initial: Config,
+        cli: impl Into<TestCli>,
+    ) -> (
+        Entity<AppState>,
+        Entity<SettingsView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let (state, view, vcx) = settings_root_window_with(cx, dir, initial, cli);
+        view.update_in(vcx, |view, window, cx| {
+            view.set_page(SettingsPage::Storage, window, cx)
+        });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+        (state, view, vcx)
+    }
+
     /// [`settings_root_window_with`] with the app started on `library`
     /// whatever `initial` names (as `--library` does, or
     /// `BROSCRIBE_LIBRARY` when `from_env`).
@@ -10221,7 +10250,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let slot = view_slot.clone();
         let state_for_win = state.clone();
         let (_, vcx) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(state_for_win, deps, window, cx));
+            let view = cx.new(|cx| {
+                SettingsView::open_for_test(state_for_win, deps, SettingsPage::General, window, cx)
+            });
             *slot.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -10529,7 +10560,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         reply["recording_files"] = 3.into();
         reply["recordings_left_in_place"] = 2.into();
         let cli = retention_cli(dir.path(), &reply.to_string(), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data = state.read_with(vcx, |state, _| state.paths().data_dir.clone());
         choose(vcx, &view, PROCESSED_AND_NAMED, RetentionTrigger::Named);
         vcx.run_until_parked();
@@ -10736,7 +10767,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let mut initial = Config::default();
         initial.retention = PROCESSED;
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(99, 9999), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial, cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // Equal policy (`processed` -> `processed`), then looser
@@ -10772,7 +10803,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let mut initial = Config::default();
             initial.retention = PROCESSED;
             let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
-            let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial, cli);
+            let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
             let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
             let config = Config::path(&data_dir);
             let cause = if malformed {
@@ -10906,7 +10937,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // Immediately after clicking a stricter option, nothing is saved yet,
@@ -10962,7 +10993,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cause: Key,
     ) -> String {
         let cli = retention_cli(dir, reply, fail);
-        let (state, view, vcx) = settings_root_window_with(cx, dir, Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir, Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         choose(vcx, &view, PROCESSED_AND_NAMED, RetentionTrigger::Named);
         vcx.run_until_parked();
@@ -11048,7 +11079,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let reply = dry_run_reply(deletes(0, 0), 0);
         let reply = format!("{}{waiting}", reply.strip_suffix('}').unwrap());
         let cli = retention_cli(dir.path(), &reply, false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         choose(vcx, &view, PROCESSED_AND_NAMED, RetentionTrigger::Named);
         vcx.run_until_parked();
@@ -11135,7 +11166,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             0,
         );
         let cli = retention_cli(dir.path(), &reply, false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         for (policy, trigger) in [
@@ -11202,7 +11233,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             0,
         );
         let cli = retention_cli(dir.path(), &reply, false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         choose(vcx, &view, PROCESSED, RetentionTrigger::Immediate);
@@ -11264,7 +11295,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             0,
         );
         let cli = retention_cli(dir.path(), &reply, false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // 1. `processed` (Until transcribed) opens the AlertDialog.
@@ -11511,7 +11542,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_singular_recording_copy_and_stale_dry_run_guard(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(1, 512_000), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // Start a stricter dry run, then immediately supersede with KeepForever:
@@ -11554,7 +11585,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
         let mut initial = Config::default();
         initial.retention = PROCESSED;
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial, cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // A terminal (or another window) saves `keep`; this view still shows
@@ -11605,7 +11636,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_library_changed_elsewhere_saves_nothing(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         choose(vcx, &view, PROCESSED, RetentionTrigger::Immediate);
@@ -11637,7 +11668,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_deferred_library_switch_voids_the_check(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         // A running worker defers the switch.
         state.update(vcx, |s, _| s.set_worker_state(WorkerState::Running));
@@ -11679,7 +11710,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn opening_setup_voids_a_pending_settings_check(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // Setup opens before the Settings check answers.
@@ -11700,7 +11731,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_delete_in_an_outlived_confirmation_saves_nothing(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         choose(vcx, &view, PROCESSED, RetentionTrigger::Immediate);
@@ -11743,6 +11774,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             dir.path().join("override-lib"),
             from_env,
         );
+        view.update_in(vcx, |view, window, cx| {
+            view.set_page(SettingsPage::Storage, window, cx)
+        });
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         let (other, line) = if from_env {
             (OtherLibrary::LaunchEnv, LAUNCH_OVERRIDE)
@@ -11869,7 +11903,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
         let mut initial = Config::default();
         initial.retention = PROCESSED_AND_NAMED;
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial, cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         let open = state.read_with(vcx, |s, _| s.library().root().to_path_buf());
         let daemon = agent_on(vcx, &state, &dir.path().join("agent-lib"));
@@ -11938,7 +11972,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         let open = state.read_with(vcx, |s, _| s.library().root().to_path_buf());
         let daemon = agent_on(vcx, &state, &open);
@@ -11970,7 +12004,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(2, 18), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         let open = state.read_with(vcx, |s, _| s.library().root().to_path_buf());
         let daemon = agent_on(vcx, &state, &open);
@@ -12025,7 +12059,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
         // Started on the default library with no `library` setting.
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // The setting now names the same folder explicitly (as setup saves
@@ -12047,7 +12081,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
         let mut initial = Config::default();
         initial.library = Some(FakePaths::new(dir.path()).default_library_dir());
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial, cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
         assert_eq!(
             state.read_with(vcx, |s, _| s.settings_library_mismatch()),
@@ -12063,7 +12097,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn retention_a_newer_choice_wins_over_an_older_save_still_waiting(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = storage_window_with(cx, dir.path(), Config::default(), cli);
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
 
         // `processed` finds nothing to delete, so it saves at once; its write
@@ -12785,8 +12819,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             mic: Arc::new(FakeMicCapture::new(16_000)),
             system: Arc::new(broscribe_platform::fakes::FakeSystemInfo::default()),
         };
-        let reopened =
-            cx.add_window(|window, cx| SettingsView::new(state.clone(), deps, window, cx));
+        let reopened = cx.add_window(|window, cx| {
+            SettingsView::open_for_test(state.clone(), deps, SettingsPage::General, window, cx)
+        });
         reopened
             .update(cx, |this, window, cx| {
                 this.set_page(SettingsPage::SpeechModels, window, cx);
@@ -13104,7 +13139,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             Role::Button,
         );
         visual.update(|_, cx| {
-            assert_eq!(view.read(cx).window_page, Some(SettingsPage::Notifications));
+            assert_eq!(view.read(cx).window_page, SettingsPage::Notifications);
         });
 
         // Setup embeds IntegrationsView::in_setup(), which must not show the In meetings card.

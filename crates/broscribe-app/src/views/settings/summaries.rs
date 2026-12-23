@@ -424,7 +424,9 @@ mod tests {
         let slot = view_slot.clone();
         let view_state = state.clone();
         let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(view_state, deps, window, cx));
+            let view = cx.new(|cx| {
+                SettingsView::open_for_test(view_state, deps, SettingsPage::General, window, cx)
+            });
             *slot.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -528,7 +530,9 @@ mod tests {
         let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
         let slot = view_slot.clone();
         let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(state, deps, window, cx));
+            let view = cx.new(|cx| {
+                SettingsView::open_for_test(state, deps, SettingsPage::General, window, cx)
+            });
             *slot.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });

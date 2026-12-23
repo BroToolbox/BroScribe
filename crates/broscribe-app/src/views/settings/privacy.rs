@@ -171,17 +171,6 @@ impl SettingsView {
             ))
     }
 
-    #[cfg(test)]
-    pub(super) fn render_privacy_sections(&self, cx: &mut Context<Self>) -> Div {
-        let locale = i18n::locale(cx);
-        kit::stack()
-            .items_stretch()
-            .gap(kit::SPACE_6)
-            .child(self.render_privacy_local_section(locale, cx))
-            .child(self.render_privacy_optional_section(locale, cx))
-            .child(self.render_privacy_people_section(locale, cx))
-    }
-
     fn render_privacy_local_section(&self, locale: Locale, cx: &App) -> Div {
         let card = settings_card(cx)
             .child(privacy_local_row(

@@ -1451,23 +1451,6 @@ fn secret_input(window: &mut Window, cx: &mut Context<IntegrationsView>) -> Enti
     })
 }
 
-#[cfg(test)]
-pub(crate) fn calendar_settings_hint() -> &'static str {
-    calendar_settings_hint_for(NativePlatform::host_platform())
-}
-
-#[cfg(test)]
-fn calendar_settings_hint_for(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => {
-            "Use the calendars macOS already syncs. Direct provider sign-in with your own OAuth app is under Advanced."
-        }
-        HostPlatform::Windows | HostPlatform::Linux => {
-            "Connect a Microsoft 365 or Google calendar under Advanced."
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum AccountAction {
     Choose,
@@ -4329,20 +4312,6 @@ mod tests {
             "calendar-delegated-body",
             &["Mailbox", "Add calendar"],
         );
-    }
-
-    #[test]
-    fn calendar_instructions_follow_the_host() {
-        assert!(
-            calendar_settings_hint_for(HostPlatform::MacOs)
-                .contains("calendars macOS already syncs")
-        );
-        for host in [HostPlatform::Windows, HostPlatform::Linux] {
-            assert_eq!(
-                calendar_settings_hint_for(host),
-                "Connect a Microsoft 365 or Google calendar under Advanced."
-            );
-        }
     }
 
     #[test]

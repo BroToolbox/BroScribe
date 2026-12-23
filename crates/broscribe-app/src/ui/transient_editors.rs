@@ -148,7 +148,7 @@ const SURFACES: &[Surface] = &[
     ("views/settings/mod.rs", "confirm_enrollment_delete", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "confirm_library", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "confirm_model_removal", Confirm, 1, SharedConfirmation),
-    ("views/settings/mod.rs", "new_inner", Field, 4, Persistent),
+    ("views/settings/mod.rs", "new_embedded", Field, 4, Persistent),
     ("views/settings/mod.rs", "open_retention_confirm_dialog", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "request_model", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "resolve_exit_draft", AlertDialog, 1, Component),
