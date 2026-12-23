@@ -1862,7 +1862,7 @@ impl GeneratePanel {
             let found = read_job(&lib, &read, &meeting, &target, expected.as_deref())?;
             let current = match &found {
                 JobRead::Finished(created) => *created,
-                _ => target.result_created(&lib.load_meeting_without_words(&meeting)?),
+                _ => target.result_created(&lib.load_meeting_without_segments(&meeting)?),
             };
             Ok::<_, Error>((found, current))
         });
