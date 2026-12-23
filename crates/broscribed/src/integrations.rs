@@ -1944,9 +1944,11 @@ mod tests {
     #[derive(Default)]
     struct SyncFails {
         keeps: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
     }
     impl IntegrationMaintenance for SyncFails {
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Vec::new())
         }
         fn remote_authority(&self, _: &AccountRef) -> Result<Option<AccountAuthority>, IpcError> {
@@ -2020,6 +2022,33 @@ mod tests {
         .unwrap();
         daemon.trigger_shutdown();
         task.await.unwrap();
+    }
+
+    /// The minute pass reads the accounts for its sign-in prompts only while one waits.
+    #[test]
+    fn accounts_are_read_for_prompts_only_while_one_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(remote_fixture(chrono::Utc::now()));
+        let daemon = calendar_policy_daemon(tmp.path(), accounts, "ask");
+        let maintenance = Arc::new(SyncFails::default());
+        daemon.set_integrations(maintenance.clone());
+        let lists = || {
+            daemon.shared.reconcile_integration_prompts();
+            maintenance.lists.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(lists(), 0);
+        daemon
+            .shared
+            .notify(sign_in_notice(broscribe_integrations::ReauthNotification {
+                integration: IntegrationId::MicrosoftGraph,
+                account: Some(remote_ref('a')),
+                message: "Synthetic".into(),
+            }));
+        assert_eq!(daemon.state().pending_notifications.len(), 1);
+        // That account is gone: its prompt leaves with the first pass.
+        assert_eq!(lists(), 1);
+        assert!(daemon.state().pending_notifications.is_empty());
+        assert_eq!(lists(), 1);
     }
 
     /// Native events enter the session snapshot only stamped with their provider's live

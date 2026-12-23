@@ -912,6 +912,13 @@ impl Shared {
     }
 
     pub(crate) fn reconcile_integration_prompts(&self) {
+        // Usually none waits: then the accounts are not read either.
+        if !lock(&self.pending)
+            .values()
+            .any(|p| matches!(p, Pending::OpenIntegration(..)))
+        {
+            return;
+        }
         let accounts = lock(&self.integrations)
             .clone()
             .and_then(|service| service.list_accounts().ok());
