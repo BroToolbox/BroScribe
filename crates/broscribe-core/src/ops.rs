@@ -5218,42 +5218,7 @@ fn plan_forget(
             Ok(None)
         }
     };
-    let workers = if meeting_dirs.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 8)
-    } else {
-        1
-    };
-    type ScanOutcome = std::result::Result<Option<Meeting>, Error>;
-    let scanned: Vec<ScanOutcome> = if workers <= 1 {
-        meeting_dirs.iter().map(|d| scan_one(d)).collect()
-    } else {
-        let chunk_size = meeting_dirs.len().div_ceil(workers);
-        let chunks: Vec<&[PathBuf]> = meeting_dirs.chunks(chunk_size).collect();
-        let mut results: Vec<(Vec<ScanOutcome>, usize)> =
-            (0..chunks.len()).map(|_| (Vec::new(), 0)).collect();
-        std::thread::scope(|s| {
-            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
-                s.spawn(move || {
-                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-                    let reads_before = crate::library::meeting_reads();
-                    slot.0 = chunk.iter().map(|d| scan_one(d)).collect();
-                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-                    {
-                        slot.1 = crate::library::meeting_reads() - reads_before;
-                    }
-                });
-            }
-        });
-        let mut flat = Vec::with_capacity(meeting_dirs.len());
-        for (chunk_res, _reads) in results {
-            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-            crate::library::add_meeting_reads(_reads);
-            flat.extend(chunk_res);
-        }
-        flat
-    };
+    let scanned = crate::library::read_each(&meeting_dirs, scan_one);
     let mut preflight: Option<crate::library::MeetingUpdatePreflight> = None;
     let mut meetings = Vec::new();
     let mut copies = Vec::new();

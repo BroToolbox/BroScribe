@@ -470,23 +470,20 @@ pub fn meetings_to_refresh<'a>(
     if people.is_empty() {
         return Ok(ids);
     }
-    for home in tx
-        .library()
-        .meeting_homes(Library::load_meeting_without_segments_at)?
-    {
-        let meeting = match home {
-            Ok((_, meeting)) => meeting,
-            Err(error) => {
-                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
-                continue;
-            }
-        };
-        if people
+    for home in tx.library().pick_meeting_homes(|meeting| {
+        people
             .iter()
             .any(|id| meeting_references_person(&meeting, id))
-        {
-            tx.find_meeting_without_segments(&meeting.id)?;
-            ids.push(meeting.id);
+            .then_some(meeting.id)
+    })? {
+        match home {
+            Ok(id) => {
+                tx.find_meeting_without_segments(&id)?;
+                ids.push(id);
+            }
+            Err(error) => {
+                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
+            }
         }
     }
     Ok(ids)

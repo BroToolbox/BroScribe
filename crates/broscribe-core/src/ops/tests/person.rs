@@ -1060,3 +1060,40 @@ fn a_conflicting_folder_stops_a_merge_replay_before_its_first_change() {
         merge.replay(&lib, redo).unwrap();
     }
 }
+
+#[test]
+fn a_suggested_merge_reads_only_its_two_profiles() {
+    let people = [
+        (ANA, "Ana Example"),
+        (BIA, "Bia Example"),
+        (CAI, "Cai Example"),
+    ];
+    let (_tmp, lib) = setup(
+        people
+            .map(|(id, name)| (Person::new(pid(id), name), vec![basis(0)]))
+            .into(),
+        vec![ana_named(MA, 1)],
+    );
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let shown = person_duplicates(&lib, MODEL, None).unwrap();
+    let shown = shown.iter().find(|row| row.pair == pair).unwrap();
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: shown.revision.clone(),
+    };
+    // An unrelated damaged profile no longer stands in the way.
+    let voice = lib.person_dir(&pid(CAI)).join(paths::VOICEPRINTS_JSON);
+    fs::write(voice, "{ not json").unwrap();
+    let merge = |request: &MergePeople| {
+        with_index(&lib, |tx, index| {
+            merge_people(tx, index, request, MODEL, None)
+        })
+    };
+    let stale = MergePeople {
+        revision: "another".into(),
+        ..request.clone()
+    };
+    assert_eq!(merge(&stale).unwrap_err().code(), "invalid_input");
+    assert_eq!(merge(&request).unwrap().meetings_changed, 1);
+}

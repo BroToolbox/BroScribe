@@ -2190,14 +2190,21 @@ fn preserve_accepted_profiles(
     if pending.is_empty() {
         return Ok(());
     }
-    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-        let (_, original) = home?;
+    let confirmed = lib.pick_meeting_homes(|original| {
         let meeting = meetings.get(&original.id).unwrap_or(&original);
-        for speaker in &meeting.speakers {
-            if speaker.assignment == Assignment::Confirmed
-                && let Some(id) = speaker.named_person()
-                && let Some(flag) = pending.remove(id)
-            {
+        let people: Vec<_> = meeting
+            .speakers
+            .iter()
+            .filter(|speaker| speaker.assignment == Assignment::Confirmed)
+            .filter_map(|speaker| speaker.named_person())
+            .filter(|id| pending.contains_key(*id))
+            .cloned()
+            .collect();
+        (!people.is_empty()).then_some(people)
+    })?;
+    for people in confirmed {
+        for id in people? {
+            if let Some(flag) = pending.remove(&id) {
                 *flag = false;
             }
         }
@@ -3009,17 +3016,18 @@ impl ReviewEdit {
         if let Some(merge) = &self.merge
             && redo
         {
-            for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-                let (_, original) = home?;
+            let linked = lib.pick_meeting_homes(|original| {
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
-                if meeting_references_person(meeting, &merge.source)
+                (meeting_references_person(meeting, &merge.source)
                     || meeting
                         .live_attributions
                         .iter()
-                        .any(|turn| turn.person_id.as_ref() == Some(&merge.source))
-                {
-                    return Err(changed());
-                }
+                        .any(|turn| turn.person_id.as_ref() == Some(&merge.source)))
+                .then_some(())
+            })?;
+            if let Some(found) = linked.into_iter().next() {
+                found?;
+                return Err(changed());
             }
             for session in live_identity::list_sidecars(lib.root())? {
                 if !self.sidecars.contains_key(&session)

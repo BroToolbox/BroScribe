@@ -103,6 +103,43 @@ pub(crate) fn person_reads() -> usize {
     PERSON_READS.get()
 }
 
+/// Runs `read` over `dirs` on up to 8 threads. The results keep their order.
+pub(crate) fn read_each<T: Send>(dirs: &[PathBuf], read: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    let workers = if dirs.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    if workers == 1 {
+        return dirs.iter().map(|dir| read(dir)).collect();
+    }
+    let read = &read;
+    let chunks = dirs.chunks(dirs.len().div_ceil(workers));
+    let mut results: Vec<(Vec<T>, usize)> = chunks.clone().map(|_| (Vec::new(), 0)).collect();
+    std::thread::scope(|s| {
+        for (chunk, slot) in chunks.zip(&mut results) {
+            s.spawn(move || {
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                let reads_before = meeting_reads();
+                slot.0 = chunk.iter().map(|dir| read(dir)).collect();
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                {
+                    slot.1 = meeting_reads() - reads_before;
+                }
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(dirs.len());
+    for (items, _reads) in results {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        add_meeting_reads(_reads);
+        out.extend(items);
+    }
+    out
+}
+
 /// A file that could not be read and was left out of a listing.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SkippedFile {
@@ -555,6 +592,44 @@ impl Library {
         &'a self,
         load: impl Fn(&Self, &Path) -> Result<Meeting> + 'a,
     ) -> Result<impl Iterator<Item = Result<(PathBuf, Meeting)>> + 'a> {
+        let (skipped, dirs) = self.home_dirs()?;
+        let homes = dirs.into_iter().filter_map(move |dir| {
+            let home = Self::load_home(&dir, |dir| load(self, dir)).transpose()?;
+            Some(home.map(|meeting| (dir, meeting)))
+        });
+        Ok(skipped.into_iter().map(Err).chain(homes))
+    }
+
+    /// What `pick` keeps of each meeting [`Self::meeting_homes`] lists, in
+    /// the same order. Read in parallel, without their segments.
+    pub(crate) fn pick_meeting_homes<T: Send>(
+        &self,
+        pick: impl Fn(Meeting) -> Option<T> + Sync,
+    ) -> Result<Vec<Result<T>>> {
+        let (skipped, dirs) = self.home_dirs()?;
+        let picked = read_each(&dirs, |dir| {
+            Self::load_home(dir, |dir| self.load_meeting_without_segments_at(dir))
+                .map(|home| home.and_then(&pick))
+                .transpose()
+        });
+        Ok(skipped
+            .into_iter()
+            .map(Err)
+            .chain(picked.into_iter().flatten())
+            .collect())
+    }
+
+    fn load_home(
+        dir: &Path,
+        load: impl FnOnce(&Path) -> Result<Meeting>,
+    ) -> Result<Option<Meeting>> {
+        let found = Self::load_meeting_candidate_with(dir, load)?;
+        Ok(found.filter(|meeting| is_meeting_home(dir, &meeting.id)))
+    }
+
+    /// The branches that cannot be read, and every folder named after a
+    /// meeting ID, in ID order.
+    fn home_dirs(&self) -> Result<(Vec<Error>, Vec<PathBuf>)> {
         let mut skipped = Vec::new();
         let mut dirs = self.scan_meeting_folders(&mut skipped)?;
         dirs.retain(|dir| {
@@ -565,16 +640,7 @@ impl Library {
             named
         });
         dirs.sort_by_cached_key(|dir| crate::lifecycle::meeting_id_of_folder(dir));
-        let homes = dirs.into_iter().filter_map(move |dir| {
-            Self::load_meeting_candidate_with(&dir, |dir| load(self, dir))
-                .map(|found| {
-                    found
-                        .filter(|meeting| is_meeting_home(&dir, &meeting.id))
-                        .map(|meeting| (dir, meeting))
-                })
-                .transpose()
-        });
-        Ok(skipped.into_iter().map(Err).chain(homes))
+        Ok((skipped, dirs))
     }
 
     /// The folders that keep a save of one of `ids` from choosing its own, by
@@ -2868,6 +2934,21 @@ mod tests {
         Assignment, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource, encode_vector,
         voiceprint_id,
     };
+
+    #[test]
+    fn parallel_reads_keep_the_order_and_count_every_read() {
+        let dirs: Vec<PathBuf> = (0..41).map(|n| PathBuf::from(n.to_string())).collect();
+        let before = meeting_reads();
+        let read = read_each(&dirs, |dir| {
+            add_meeting_reads(1);
+            (dir.to_owned(), std::thread::current().id())
+        });
+        assert_eq!(meeting_reads() - before, 41);
+        assert!(read.iter().map(|(dir, _)| dir).eq(&dirs));
+        let threads: std::collections::HashSet<_> = read.iter().map(|(_, id)| *id).collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(threads.len() > 1, cores > 1);
+    }
 
     #[test]
     fn r65_template_save_preserves_unlisted_and_changed_markdown() {
