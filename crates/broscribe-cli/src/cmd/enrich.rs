@@ -1022,25 +1022,17 @@ pub(super) fn queue_after_import(
     if revisions.is_empty() {
         return Value::Null;
     }
-    let automatic;
     let confirmation = match approval {
-        Approval::Requested(confirmed) => confirmed,
-        Approval::Settings | Approval::AtSave(_) => {
-            let confirmation = match approval {
-                Approval::AtSave(approval) => approval.still_in_force(),
-                _ => automatic_confirmation(ctx.data_dir(), Source::Import),
-            };
-            match confirmation {
-                Ok(Some(confirmed)) => {
-                    automatic = confirmed;
-                    &automatic
-                }
-                Ok(None) => return Value::Null,
-                Err(e) => {
-                    ctx.note(format!("note: enrichment not queued: {e}"));
-                    return Value::Null;
-                }
-            }
+        Approval::Requested(confirmed) => Ok(Some(confirmed.to_owned())),
+        Approval::Settings => automatic_confirmation(ctx.data_dir(), Source::Import),
+        Approval::AtSave(approval) => approval.still_in_force(),
+    };
+    let confirmation = match confirmation {
+        Ok(Some(confirmed)) => confirmed,
+        Ok(None) => return Value::Null,
+        Err(e) => {
+            ctx.note(format!("note: enrichment not queued: {e}"));
+            return Value::Null;
         }
     };
     // Queue writes are durable files: one refused meeting cannot roll back
@@ -1065,9 +1057,9 @@ pub(super) fn queue_after_import(
                         return Ok(None);
                     }
                     if matches!(approval, Approval::Requested(_)) {
-                        enqueue_requested_enrich(tx, revision, Some(confirmation)).map(Some)
+                        enqueue_requested_enrich(tx, revision, Some(&confirmation)).map(Some)
                     } else {
-                        enqueue_enrich(tx, revision, Some(confirmation)).map(Some)
+                        enqueue_enrich(tx, revision, Some(&confirmation)).map(Some)
                     }
                 })();
                 match result {

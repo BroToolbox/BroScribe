@@ -284,7 +284,8 @@ pub(super) fn follow_up_completed_moves(
         .filter(|r| !r.folder && r.enrichment_allowed)
         .filter_map(|r| r.publication.clone())
         .collect();
-    super::enrich::queue_after_import(ctx, lib, &single, None.into(), false)
+    let approval = super::enrich::Approval::Settings;
+    super::enrich::queue_after_import(ctx, lib, &single, approval, false)
 }
 
 pub(super) fn refresh_import_search(
