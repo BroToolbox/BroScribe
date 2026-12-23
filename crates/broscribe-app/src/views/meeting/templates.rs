@@ -3,7 +3,7 @@
 //! Stored results keep their own attribution and survive deletion of the
 //! template. Summary and template Markdown share the selectable result blocks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -75,6 +75,7 @@ impl TemplateRow {
 /// The current definitions in their order, then results whose definition
 /// is gone.
 fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) -> Vec<TemplateRow> {
+    let staleness = ops::Staleness::new(meeting);
     let result = |id: &str| {
         meeting
             .template_results
@@ -90,7 +91,7 @@ fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) ->
                 name: TemplateName::from(t),
                 description: display_description_in(locale, t).to_owned(),
                 defined: true,
-                stale: stored.is_some_and(|r| ops::template_is_stale(meeting, r)),
+                stale: stored.is_some_and(|r| staleness.is_stale(r)),
                 result: stored.cloned(),
             }
         })
@@ -102,7 +103,7 @@ fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) ->
                 name: TemplateName::Literal(stored.template_name.clone()),
                 description: String::new(),
                 defined: false,
-                stale: ops::template_is_stale(meeting, stored),
+                stale: staleness.is_stale(stored),
                 result: Some(stored.clone()),
             });
         }
@@ -142,6 +143,9 @@ pub struct TemplatesTab {
     meeting: Option<(std::sync::Arc<Meeting>, PeopleLookup)>,
     definitions: Option<broscribe_core::Result<Vec<Template>>>,
     jobs: HashMap<String, Option<JobState>>,
+    /// The rows in this language, until the meeting or the definitions
+    /// change: staleness hashes the whole transcript.
+    rows: Option<(Locale, Rc<Vec<TemplateRow>>)>,
     load_generation: u64,
     open: HashMap<String, bool>,
     panels: HashMap<String, TemplatePanel>,
@@ -169,6 +173,7 @@ impl TemplatesTab {
             meeting: None,
             definitions: None,
             jobs: HashMap::new(),
+            rows: None,
             load_generation: 0,
             open: HashMap::new(),
             panels: HashMap::new(),
@@ -206,6 +211,7 @@ impl TemplatesTab {
         cx: &mut Context<Self>,
     ) {
         self.meeting = Some((meeting.into(), people));
+        self.rows = None;
         self.reload(cx);
     }
 
@@ -220,18 +226,14 @@ impl TemplatesTab {
             (s.library().clone(), s.paths().data_dir.clone())
         };
         let meeting_id = self.meeting_id.clone();
-        let stored: Vec<String> = meeting
+        let mut ids: BTreeSet<String> = meeting
             .template_results
             .iter()
             .map(|r| r.template_id.clone())
             .collect();
         let task = cx.background_executor().spawn(async move {
             let definitions = list_templates(&data_dir);
-            let mut ids: Vec<String> = definitions
-                .as_ref()
-                .map(|d| d.iter().map(|t| t.id.clone()).collect())
-                .unwrap_or_default();
-            ids.extend(stored);
+            ids.extend(definitions.iter().flatten().map(|t| t.id.clone()));
             let queue = broscribe_core::queue::Queue::open_existing(lib.root())
                 .ok()
                 .flatten();
@@ -259,6 +261,7 @@ impl TemplatesTab {
                     return;
                 }
                 this.definitions = Some(load.definitions);
+                this.rows = None;
                 this.jobs = load.jobs;
                 this.sync_panels(cx);
                 cx.notify();
@@ -269,15 +272,22 @@ impl TemplatesTab {
     }
 
     /// The rows shown: definitions and stored results.
-    fn rows(&self, cx: &App) -> Vec<TemplateRow> {
-        let Some((meeting, _)) = &self.meeting else {
-            return Vec::new();
-        };
+    fn rows(&mut self, cx: &App) -> Rc<Vec<TemplateRow>> {
+        let locale = i18n::locale(cx);
+        if let Some((built_in, rows)) = &self.rows
+            && *built_in == locale
+        {
+            return rows.clone();
+        }
         let definitions = match &self.definitions {
             Some(Ok(d)) => d.as_slice(),
             _ => &[],
         };
-        template_rows(i18n::locale(cx), definitions, meeting)
+        let rows = Rc::new(self.meeting.as_ref().map_or_else(Vec::new, |(meeting, _)| {
+            template_rows(locale, definitions, meeting)
+        }));
+        self.rows = Some((locale, rows.clone()));
+        rows
     }
 
     #[cfg(test)]
@@ -368,11 +378,11 @@ impl TemplatesTab {
     }
 
     fn sync_panels(&mut self, cx: &mut Context<Self>) {
-        for row in self.rows(cx) {
+        for row in self.rows(cx).iter() {
             if let Some(panel) = self.panels.get(&row.id) {
                 Self::sync_panel(
                     &panel.entity,
-                    &row,
+                    row,
                     self.jobs.get(&row.id).copied().flatten(),
                     self.meeting.as_ref().is_some_and(|(meeting, _)| {
                         meeting.previous_template_results.contains_key(&row.id)
@@ -2719,7 +2729,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
+        let rows = window.update(cx, |tab, _, cx| tab.rows(cx)).unwrap();
         let outline = rows.iter().position(|r| r.id == "meeting-outline").unwrap();
         let notes = rows.iter().position(|r| r.id == "meeting-notes").unwrap();
 
@@ -2910,7 +2920,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
+        let rows = window.update(cx, |tab, _, cx| tab.rows(cx)).unwrap();
         let n = rows.iter().position(|r| r.id == "meeting-notes").unwrap();
 
         let tree = cx
@@ -3122,7 +3132,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let n = tab
-            .read_with(&cx, |tab, cx| tab.rows(cx))
+            .update(&mut cx, |tab, cx| tab.rows(cx))
             .iter()
             .position(|r| r.id == "meeting-notes")
             .unwrap();
@@ -3291,6 +3301,8 @@ mod tests {
     #[gpui::test]
     fn a_result_is_parsed_again_only_when_its_markdown_changes(cx: &mut TestAppContext) {
         use crate::ui::spoken_log;
+        #[cfg(debug_assertions)]
+        use broscribe_core::index::windows::window_revisions;
 
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
@@ -3301,6 +3313,10 @@ mod tests {
             "Meeting notes",
             "# Plan\n\nShip ~~Friday~~ Monday.",
         ));
+        let revision = broscribe_core::index::meeting_window_revision(&meeting);
+        for result in &mut meeting.template_results {
+            result.revision = revision.clone();
+        }
         lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
         let window = cx.add_window({
             let app = app.clone();
@@ -3333,10 +3349,14 @@ mod tests {
         draw(cx);
         let opened = parse_count();
         assert_eq!(opened, closed + 1);
+        #[cfg(debug_assertions)]
+        let hashed = window_revisions();
         for _ in 0..4 {
             draw(cx);
         }
         assert_eq!(parse_count(), opened, "redraws parse nothing");
+        #[cfg(debug_assertions)]
+        assert_eq!(window_revisions(), hashed, "redraws hash no transcript");
 
         meeting.template_results.last_mut().unwrap().markdown = "# Plan\n\nShip Tuesday.".into();
         window
@@ -3429,7 +3449,7 @@ mod tests {
         // same text, except for credits and AI captions in separate rows.
         assert_distinct(&named, &["template-credit-*", "template-ai-note-*"]);
         assert_eq!(node(&named, "templates-intro").0, Role::Label);
-        let rows = window.read_with(cx, |tab, cx| tab.rows(cx)).unwrap();
+        let rows = window.update(cx, |tab, _, cx| tab.rows(cx)).unwrap();
         for (ix, row) in rows.iter().enumerate() {
             if !row.description.is_empty() {
                 assert_eq!(
@@ -4188,7 +4208,7 @@ mod tests {
             tree.read(tree.find("template-result-0")),
             ("Article", "Meeting notes result")
         );
-        let gone = tab.read_with(&visual, |tab, cx| {
+        let gone = tab.update(&mut visual, |tab, cx| {
             tab.rows(cx)
                 .iter()
                 .position(|row| row.id == "synthetic-gone")

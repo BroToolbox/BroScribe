@@ -207,7 +207,7 @@ pub(super) fn write_rows(
                 id,
                 r.template_id,
                 r.template_name,
-                crate::ops::generated_is_stale_with(r, window_rev, attr),
+                crate::ops::generated_is_stale(r, || window_rev, || attr),
                 r.revision,
                 shown_speakers(m, &line_tokens(&r.line_people, &r.markdown)),
             ])
@@ -238,7 +238,7 @@ pub(super) fn write_rows(
             e.provider,
             e.model,
             e.created_at.to_rfc3339(),
-            crate::ops::generated_is_stale_with(e, window_rev, attr),
+            crate::ops::generated_is_stale(e, || window_rev, || attr),
             e.revision,
             summary,
             e.requested_model,

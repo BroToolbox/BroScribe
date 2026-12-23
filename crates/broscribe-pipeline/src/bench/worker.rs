@@ -363,7 +363,7 @@ impl AudioCache {
 fn meetings_with_audio(lib: &Library, sha256: &str) -> Result<Vec<MeetingId>> {
     let mut out = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
+        let m = lib.load_meeting_without_segments_at(&dir)?;
         if m.recording.as_ref().is_some_and(|r| {
             r.sha256 == sha256
                 || r.source_sha256.as_deref() == Some(sha256)

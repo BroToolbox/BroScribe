@@ -2717,7 +2717,19 @@ pub(super) fn rows_from(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn rows_built() -> usize {
+    ROWS_BUILT.get()
+}
+
 pub(super) fn rows(view: &ActivityController, cx: &App) -> Vec<Row> {
+    #[cfg(test)]
+    ROWS_BUILT.set(ROWS_BUILT.get() + 1);
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
