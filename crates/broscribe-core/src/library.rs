@@ -2146,25 +2146,19 @@ impl WriteTx<'_> {
         kept: &mut Vec<crate::cleanup::LeftItem>,
     ) -> Result<Meeting> {
         let (dir, mut meeting) = self.find_to_render(id)?;
-        self.write_again(&mut meeting, dir, Some(kept))?;
-        Ok(meeting)
-    }
-
-    fn write_again(
-        &self,
-        meeting: &mut Meeting,
-        dir: PathBuf,
-        kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
-    ) -> Result<()> {
-        let people = self.people_lookup()?;
         let mut policy = MeetingWrite::RenderedOnly;
-        if crate::live_identity::rename_in_review_notes(meeting, &people) {
-            // Saving the record needs its word timings.
-            *meeting = self.lib.load_meeting_at(&dir)?;
-            crate::live_identity::rename_in_review_notes(meeting, &people);
-            policy = MeetingWrite::KeepAll;
+        let mut notes = meeting.review_notes.iter();
+        if notes.any(|n| n.source == schema::ReviewSource::LivePreview) {
+            let people = self.people_lookup()?;
+            if crate::live_identity::rename_in_review_notes(&mut meeting, &people) {
+                // Saving the record needs its word timings.
+                meeting = self.lib.load_meeting_at(&dir)?;
+                crate::live_identity::rename_in_review_notes(&mut meeting, &people);
+                policy = MeetingWrite::KeepAll;
+            }
         }
-        self.write_meeting_at(meeting, dir, policy, kept, &mut false)
+        self.write_meeting_at(&meeting, dir, policy, Some(kept), &mut false)?;
+        Ok(meeting)
     }
 
     /// Finishes the save of a meeting listed for repair: it may have stopped
@@ -2172,7 +2166,7 @@ impl WriteTx<'_> {
     /// template file. Refused while the profile of someone it names cannot be
     /// read: a fallback name would stay once the mark is gone.
     pub(crate) fn finish_listed_save(&self, id: &MeetingId) -> Result<()> {
-        let (dir, mut meeting) = self.find_to_render(id)?;
+        let (dir, meeting) = self.find_to_render(id)?;
         for person in Library::referenced_person_ids(&meeting) {
             match self.lib.load_person(&person) {
                 Ok(_) | Err(Error::NotFound(_)) => {}
@@ -2184,7 +2178,7 @@ impl WriteTx<'_> {
                 Err(error) => return Err(error),
             }
         }
-        self.write_again(&mut meeting, dir, None)
+        self.write_meeting_at(&meeting, dir, MeetingWrite::RenderedOnly, None, &mut false)
     }
 
     /// [`Self::finish_listed_save`] of each `listed` meeting. Returns the

@@ -1013,6 +1013,14 @@ fn a_person_with_only_an_open_live_decision_shows_it_until_settled() {
     assert!(view(&lib).meetings.is_empty());
 }
 
+fn rename_bia(lib: &Library) -> crate::ops::PersonEditOutcome {
+    let spec = PersonEditSpec {
+        name: Some("Bia Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    with_index(lib, |tx, index| edit_person(tx, index, &pid(BIA), &spec)).unwrap()
+}
+
 #[test]
 fn a_rename_and_its_undo_reach_the_notes_about_recording_time_names() {
     let (_tmp, lib, _fp) = jointly_supported();
@@ -1042,16 +1050,9 @@ fn a_rename_and_its_undo_reach_the_notes_about_recording_time_names() {
     assert!(before[0].text.contains(BIA_NAME) && before[1].text.contains(ANA_NAME));
     let mut renamed = before.clone();
     renamed[0].text = renamed[0].text.replace(BIA_NAME, "Bia Silva");
-    let rename = || {
-        let spec = PersonEditSpec {
-            name: Some("Bia Silva".into()),
-            ..PersonEditSpec::default()
-        };
-        with_index(&lib, |tx, index| edit_person(tx, index, &pid(BIA), &spec))
-    };
 
     // Bia is named only by the open decisions.
-    let saved = rename().unwrap();
+    let saved = rename_bia(&lib);
     assert_eq!(saved.meetings_rerendered, 1);
     assert_eq!(notes(), renamed);
     let undo_id = saved.undo_id.unwrap();
@@ -1060,13 +1061,6 @@ fn a_rename_and_its_undo_reach_the_notes_about_recording_time_names() {
     })
     .unwrap();
     assert_eq!(notes(), before);
-
-    // A repair finishes a rename that stopped after the profile.
-    fsutil::FAIL_DIR_SYNC_FOR.set(Some(paths::PERSON_MD));
-    rename().unwrap_err();
-    assert_eq!(notes(), before);
-    lib.write(Index::repair_pending).unwrap();
-    assert_eq!(notes(), renamed);
 }
 
 #[test]
@@ -1087,6 +1081,15 @@ fn a_note_about_the_same_lines_never_takes_another_persons_name() {
         crate::live_identity::rename_in_review_notes(&mut m, &people);
         assert_eq!(m.review_notes, bias_note);
     }
+
+    // The old name that stays there goes when Bia is forgotten.
+    let (_tmp, lib) = setup(live_people(), vec![m]);
+    rename_bia(&lib);
+    let record = lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_JSON);
+    assert!(fs::read_to_string(&record).unwrap().contains(BIA_NAME));
+    with_index(&lib, |tx, index| forget_person(tx, index, BIA)).unwrap();
+    let left = fs::read_to_string(record).unwrap();
+    assert!(!left.contains(BIA_NAME) && !left.contains("Bia Silva"));
 }
 
 #[test]
