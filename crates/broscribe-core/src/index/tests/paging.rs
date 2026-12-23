@@ -740,11 +740,12 @@ fn identities_are_given_to_older_indexes_and_renewed_by_upgrades() {
 
 /// A person's limited listing and its pages are the start of the full one,
 /// whichever plan reads them: someone frequent, someone frequent only in the
-/// oldest meeting, someone rare with a corrected line, and nobody.
+/// oldest meeting, someone rare with a corrected line, nobody, and everyone.
 #[test]
 fn limited_person_listings_are_prefixes_of_the_full_listing() {
     let (_tmp, lib) = paging_library();
     let mut old = Meeting::new(mid("m-000009"), Source::Import, ts("2020-01-01T09:00:00Z"));
+    old.app = Some("Team Calls".into());
     old.speakers = vec![
         speaker(1, Some(CAIO), Assignment::Confirmed, 10.0, None),
         speaker(2, Some(ANA), Assignment::Auto, 10.0, None),
@@ -769,29 +770,49 @@ fn limited_person_listings_are_prefixes_of_the_full_listing() {
     .unwrap();
     rebuild(&lib);
     let r = reader(&lib);
-    for (who, all, recent) in [
-        (ANA, 313, 13),
-        ("aninha", 313, 13),
-        (CAIO, 299, 0),
-        (BRUNO, 3, 2),
-        ("nobody", 0, 0),
+    let filters = [
+        SearchQuery::default(),
+        SearchQuery {
+            since: Some(ts("2026-01-01T00:00:00Z")),
+            ..Default::default()
+        },
+        SearchQuery {
+            source: Some(Source::Import),
+            ..Default::default()
+        },
+        SearchQuery {
+            source: Some(Source::Recording),
+            ..Default::default()
+        },
+        SearchQuery {
+            app: Some("team calls".into()),
+            ..Default::default()
+        },
+    ];
+    for (who, counts) in [
+        (Some(ANA), [313, 13, 301, 12, 300]),
+        (Some("aninha"), [313, 13, 301, 12, 300]),
+        (Some(CAIO), [299, 0, 299, 0, 299]),
+        (Some(BRUNO), [3, 2, 2, 1, 1]),
+        (Some("nobody"), [0; 5]),
+        (None, [618, 18, 604, 14, 600]),
     ] {
-        for (since, count) in [(None, all), (Some(ts("2026-01-01T00:00:00Z")), recent)] {
+        for (filter, count) in filters.iter().zip(counts) {
             let q = SearchQuery {
-                since,
-                ..person(who)
+                person: who.map(Into::into),
+                ..filter.clone()
             };
             let full = r.search(&q).unwrap();
-            assert_eq!(full.len(), count, "{who} {since:?}");
+            assert_eq!(full.len(), count, "{q:?}");
             for limit in [1, 14, 1000] {
                 let limited = SearchQuery {
                     limit: Some(limit),
                     ..q.clone()
                 };
                 let hits = r.search(&limited).unwrap();
-                assert_eq!(hits, full[..limit.min(count)], "{who} {since:?} {limit}");
+                assert_eq!(hits, full[..limit.min(count)], "{limited:?}");
             }
-            assert_eq!(all_pages(150, |p| r.search_page(&q, p)), full, "{who}");
+            assert_eq!(all_pages(150, |p| r.search_page(&q, p)), full, "{q:?}");
         }
     }
 }

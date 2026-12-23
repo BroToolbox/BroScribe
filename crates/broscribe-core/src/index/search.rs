@@ -16,7 +16,7 @@ use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
     PageKind, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
 };
-use super::schema::{PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
+use super::schema::{INDEX_V18_VERSION, PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
 use super::{Index, db, enum_str, fold, projection_json, text_hashes};
@@ -664,9 +664,10 @@ pub(super) fn people_texts(
     Ok(out)
 }
 
-/// The person whose indexed text holds most of the matches marked in
-/// `people` ([`MATCHED_PEOPLE`]); `None` when the texts are not the indexed
-/// ones or every match spans two people.
+/// The person whose indexed text holds most of the words marked in `people`
+/// ([`MATCHED_PEOPLE`]), each counted once: an address may repeat a name.
+/// `None` when the texts are not the indexed ones or every match spans two
+/// people.
 fn matched_person(people: &str, texts: Vec<(String, String)>) -> Option<String> {
     let mut plain = String::with_capacity(people.len());
     let mut matches = Vec::new();
@@ -685,10 +686,13 @@ fn matched_person(people: &str, texts: Vec<(String, String)>) -> Option<String> 
         if plain.get(start..end) != Some(text.as_str()) {
             return None;
         }
-        let score = matches
+        let marked: Vec<String> = matches
             .iter()
             .filter(|(from, to)| start <= *from && *to <= end)
-            .count();
+            .map(|&(from, to)| fold_search_text(&plain[from..to]))
+            .collect();
+        let words: HashSet<&str> = marked.iter().flat_map(|text| search_words(text)).collect();
+        let score = words.len();
         if score > best_score && !name.is_empty() {
             best_score = score;
             best = Some(name);
@@ -1249,8 +1253,15 @@ impl Index {
             };
             let mut sql = Sql::new(hit_columns(labels));
             if drive_from_meetings {
+                // Else a source or app filter picks its own index, and every
+                // line it leaves is sorted before the first is returned.
+                let by_date = if q.meeting.is_none() && self.version >= INDEX_V18_VERSION {
+                    "INDEXED BY meetings_started"
+                } else {
+                    ""
+                };
                 sql.push(&format!(
-                    "u.text, m.started_unix, u.id FROM {} m CROSS JOIN utterances u ON u.meeting_id = m.id{}",
+                    "u.text, m.started_unix, u.id FROM {} m {by_date} CROSS JOIN utterances u ON u.meeting_id = m.id{}",
                     self.dated_meetings(),
                     hit_joins_from_meetings(labels),
                 ));

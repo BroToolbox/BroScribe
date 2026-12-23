@@ -222,17 +222,41 @@ fn person_queries_answer_alike_from_relations_and_source_rows() {
     rename("Related");
 }
 
+fn guest(name: &str, email: Option<&str>) -> Participant {
+    Participant {
+        name: Some(name.into()),
+        email: email.map(Into::into),
+        ..Default::default()
+    }
+}
+
+/// An address that repeats a first name does not outweigh a full name.
+#[test]
+fn a_full_name_outweighs_a_repeated_first_name() {
+    let (_tmp, lib) = setup();
+    let mut idx = index_incrementally(&lib);
+    let mut m = meetings().remove(0);
+    let q = text("ann green");
+    for email in ["ann.brown@example.net", "ann@ann.example"] {
+        m.participants = vec![guest("Ann Brown", Some(email)), guest("Ann Green", None)];
+        for order in ["first", "last"] {
+            lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
+            let page = idx.search_meetings_page(&q, &CursorRequest::first(9));
+            for hits in [idx.search_meetings(&q).unwrap(), page.unwrap().items] {
+                let named = hits[0].matched_person.as_deref();
+                assert_eq!(named, Some("Ann Green"), "{email} listed {order}");
+            }
+            m.participants.reverse();
+        }
+    }
+}
+
 /// A people match names the person whose text matched, never someone whose
 /// name only contains the words.
 #[test]
 fn a_people_match_names_the_person_it_highlights() {
     let (_tmp, lib) = setup();
     let mut idx = index_incrementally(&lib);
-    let guest = |name: &str, email: Option<&str>| Participant {
-        name: Some(name.into()),
-        email: email.map(Into::into),
-        ..Default::default()
-    };
     let mut m = meetings().remove(0);
     m.participants = vec![
         guest("Joanne Red", None),
