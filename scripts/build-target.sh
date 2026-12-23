@@ -72,4 +72,10 @@ fi
 cd "$root"
 require_cargo_1_100
 export SHERPA_ONNX_LIB_DIR="$lib_dir"
+if [[ "$subcommand" == clippy ]]; then
+  # Clippy only warns about a clippy.toml path it cannot find, and then bans nothing.
+  cargo clippy --target "$triple" "$@" 2>&1 |
+    awk '{ print } /does not refer to a reachable/ { lost = 1 } END { exit lost }'
+  exit
+fi
 exec cargo "$subcommand" --target "$triple" "$@"

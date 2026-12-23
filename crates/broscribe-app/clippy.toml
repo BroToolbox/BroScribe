@@ -1,7 +1,8 @@
 # Calls the app makes in one place only, or never. Clippy resolves each path, so an import, an
-# alias, a glob or a macro cannot hide one; a path that no longer exists fails the build. The one
-# place that may make a call says so with `#[expect(clippy::disallowed_methods)]`, which fails in
-# turn when the call is gone. Tests may use all of them (`lib.rs`).
+# alias, a glob or a macro cannot hide one. Clippy only warns about a path that no longer exists;
+# `scripts/build-target.sh` fails on that warning in CI. The one place that may make a call says so
+# with `#[expect(clippy::disallowed_methods)]` on that one statement, which fails in turn when the
+# call is gone. Tests may use all of them (`lib.rs`).
 
 disallowed-types = [
   # Redraw budget (docs/design.md §4.2): a wait is a status line with words.
