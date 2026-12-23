@@ -165,6 +165,10 @@ fn search_pages_equal_keyword_listing_and_fused_rankings() {
             tag: Some(PAGED.into()),
             ..budget(SearchMode::Keyword)
         },
+        SearchQuery {
+            person: Some("ana example".into()),
+            ..budget(SearchMode::Keyword)
+        },
         person("ana example"),
         budget(SearchMode::Semantic),
         budget(SearchMode::Hybrid),
@@ -186,6 +190,11 @@ fn search_pages_equal_keyword_listing_and_fused_rankings() {
                 all,
                 "{q:?} by {size}"
             );
+            let limited = r.search(&SearchQuery {
+                limit: Some(size),
+                ..q.clone()
+            });
+            assert_eq!(limited.unwrap(), all[..size.min(all.len())], "{q:?} {size}");
         }
     }
 }
