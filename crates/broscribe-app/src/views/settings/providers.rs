@@ -1783,8 +1783,12 @@ impl ProvidersView {
         .detach();
     }
 
-    /// Lists the providers again (detection, consent and key state).
+    /// Lists the providers again (detection, consent and key state). A hidden
+    /// view starts nothing: the page that shows it lists them when it is entered.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.hidden {
+            return;
+        }
         let start_key_revision = self.state.read(cx).provider_key_revision();
         self.last_reloaded_key_revision = start_key_revision;
         self.generation += 1;

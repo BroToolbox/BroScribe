@@ -8840,15 +8840,34 @@ mod tests {
                 voices,
             )
         };
-        window
-            .update(cx, |this, window, cx| this.on_leave_embedded(window, cx))
-            .unwrap();
         let before = reads(cx);
+        window
+            .update(cx, |this, window, cx| {
+                this.providers
+                    .update(cx, |providers, cx| providers.disable("remote".into(), cx));
+                this.on_leave_embedded(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before, "a change that ends after closing");
         state.update(cx, |state, cx| {
             state.invalidate_model_lists_for_provider("remote", cx);
         });
         cx.run_until_parked();
         assert_eq!(reads(cx), before, "a saved key");
+
+        // A key saved while a closed page's list is still running lists nothing again.
+        window
+            .update(cx, |this, window, cx| {
+                this.on_enter_embedded(None, SettingsPageFollowUp::None, false, window, cx);
+                this.on_leave_embedded(window, cx);
+            })
+            .unwrap();
+        state.update(cx, |state, cx| {
+            state.invalidate_model_lists_for_provider("remote", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reads(cx).0, before.0 + 1, "a key saved during the list");
 
         window
             .update(cx, |this, window, cx| this.open_setup(window, cx))
