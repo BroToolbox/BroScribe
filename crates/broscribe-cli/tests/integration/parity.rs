@@ -4194,6 +4194,7 @@ fn a_saved_translation_exports_the_same_on_cli_and_mcp_or_says_what_changed() {
         let translation = TranscriptTranslation {
             target_lang: "pt-BR".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(m),
@@ -4838,6 +4839,7 @@ fn transcript_pages_and_compact_text_match_between_cli_and_mcp() {
         let translation = TranscriptTranslation {
             target_lang: "es".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: broscribe_core::schema::now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
