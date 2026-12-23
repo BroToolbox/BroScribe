@@ -17753,7 +17753,30 @@ mod lane_tests {
         meeting.update_in(visual, |view, window, cx| {
             view.replace_input.focus_handle(cx).focus(window, cx)
         });
+        // The CLI corrects another line after the count: nothing is written.
+        meeting.update_in(visual, |view, window, cx| {
+            let input = view.find_input.clone();
+            input.update(cx, |input, cx| input.set_value("acrons", window, cx));
+            view.update_find(cx);
+        });
+        assert_eq!(counted(visual), (1, 0));
+        let first = &lib.load_meeting(&s.meeting).unwrap().segments[0];
+        let edit = ops::SegmentTextEdit {
+            fingerprint: ops::segment_fingerprint(first),
+            text: "Acron sails.".into(),
+        };
+        ops::with_index(&lib, |tx, index| {
+            ops::edit_transcript_text(tx, index, &s.meeting, &[edit], None, None)
+        })
+        .unwrap();
+        fixture::click_meeting_control(visual, "replace-all");
+        visual.run_until_parked();
+        assert!(saved().eq(["Acron sails.", said[1], said[2]]));
+        assert_eq!(counted(visual), (1, 0));
+
         meeting.update(visual, |view, cx| {
+            let changed = Notice::Failure(Key::MeetingReplaceChanged);
+            assert_eq!(view.edit_status[&EditTarget::Replace], changed);
             assert_eq!(view.replace_reason(cx), Key::MeetingReplaceNone);
             view.find_query = "acron,".into();
             assert_eq!(view.replace_reason(cx), Key::MeetingReplaceRule);

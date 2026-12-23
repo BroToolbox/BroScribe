@@ -551,14 +551,15 @@ pub fn plan_text_replacement<'a>(
 ) -> Result<TextReplacement> {
     let with = validate_replacement(query, with)?;
     // An edit finds its segment by its track, times and words.
-    fn place(s: &Segment) -> (&str, u64, u64, &str) {
-        (&s.track, s.start.to_bits(), s.end.to_bits(), &s.text)
+    fn place<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
+        (&s.track, s.start.to_bits(), s.end.to_bits(), text)
     }
+    let mut planned = Vec::new();
     let mut segments = std::collections::HashMap::new();
     let mut twins = std::collections::HashMap::<_, usize>::new();
     for segment in &meeting.segments {
         segments.insert(segment.id, segment);
-        *twins.entry(place(segment)).or_default() += 1;
+        *twins.entry(place(segment, &segment.text)).or_default() += 1;
     }
     let mut plan = TextReplacement::default();
     for line in lines {
@@ -594,7 +595,7 @@ pub fn plan_text_replacement<'a>(
             }
             edited.push_str(&line.text[copied..end]);
             start = end + 1;
-            if count == 0 || twins[&place(segment)] > 1 {
+            if count == 0 || twins[&place(segment, &segment.text)] > 1 {
                 continue;
             }
             let Ok(text) = validate_transcript_text(&edited) else {
@@ -602,13 +603,24 @@ pub fn plan_text_replacement<'a>(
             };
             plan.skipped -= count;
             if text != segment.text {
-                plan.replaced += count;
-                plan.edits.push(SegmentTextEdit {
-                    fingerprint: segment_fingerprint(segment),
-                    text,
-                });
+                planned.push((segment, text, count));
             }
         }
+    }
+    // Nor may an edit make its segment read like another one, edited or not.
+    for (segment, text, _) in &planned {
+        *twins.entry(place(segment, text)).or_default() += 1;
+    }
+    for (segment, text, count) in &planned {
+        if twins[&place(segment, text)] > 1 {
+            plan.skipped += count;
+            continue;
+        }
+        plan.replaced += count;
+        plan.edits.push(SegmentTextEdit {
+            fingerprint: segment_fingerprint(segment),
+            text: text.clone(),
+        });
     }
     Ok(plan)
 }
@@ -3676,6 +3688,14 @@ mod tests {
             (twins.edits.len(), twins.replaced, twins.skipped),
             (1, 1, 6)
         );
+        // Nor is a segment corrected into the twin of another.
+        for (one, other, skipped) in [("Acorn", "Acron", 1), ("ACRON", "Acron", 2)] {
+            odd.segments[1].text = one.into();
+            odd.segments[2].text = other.into();
+            let twins = plan_meeting_replacement(&odd, "acron", "Acorn", true).unwrap();
+            assert!(twins.edits.is_empty(), "{one} and {other} stay");
+            assert_eq!((twins.replaced, twins.skipped), (0, skipped));
+        }
         for refused in ["´Jose", ".", "Jose,", &"a".repeat(201)] {
             assert!(plan_meeting_replacement(&odd, refused, "x", true).is_err());
         }

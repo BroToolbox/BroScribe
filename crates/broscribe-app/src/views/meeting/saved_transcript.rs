@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
+use broscribe_core::confirmation;
 use broscribe_core::names::fold_search_text;
 use futures::channel::oneshot;
 use gpui::assets::IconName;
@@ -138,16 +139,13 @@ const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
 const SPLIT_PREVIEW_FIRST_KEY: &str = "split-preview-first";
 const SPLIT_PREVIEW_SECOND_KEY: &str = "split-preview-second";
 
-/// What a saved text edit left unfinished.
-fn unfinished_edit(outcome: &ops::EditTextOutcome) -> Option<Key> {
-    if outcome
-        .followup_warnings
-        .contains(&"meeting_save_incomplete")
-    {
+/// What a saved edit left unfinished.
+fn unfinished(followup_warnings: &[&str]) -> Option<Key> {
+    if followup_warnings.contains(&"meeting_save_incomplete") {
         Some(Key::MeetingVoiceIncomplete)
-    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
+    } else if followup_warnings.contains(&"index_refresh_failed") {
         Some(Key::MeetingVoiceIndexFailed)
-    } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
+    } else if followup_warnings.contains(&"voice_refresh_pending") {
         Some(Key::MeetingVoiceRetry)
     } else {
         None
@@ -1039,7 +1037,8 @@ impl MeetingView {
                         view.finish_vector_refresh(
                             vector_err,
                             SavedEdit::Message(
-                                unfinished_edit(&outcome).unwrap_or(Key::MeetingEditTextSaved),
+                                unfinished(&outcome.followup_warnings)
+                                    .unwrap_or(Key::MeetingEditTextSaved),
                             ),
                             cx,
                         )
@@ -1153,7 +1152,8 @@ impl MeetingView {
                         view.finish_vector_refresh(
                             vector_err,
                             SavedEdit::Message(
-                                unfinished_edit(&outcome).unwrap_or(Key::MeetingEditTextRestored),
+                                unfinished(&outcome.followup_warnings)
+                                    .unwrap_or(Key::MeetingEditTextRestored),
                             ),
                             cx,
                         )
@@ -1351,18 +1351,8 @@ impl MeetingView {
                     view.pending_focus_segment = ids.first().copied().map(|id| (id, true));
                     view.remember_identity(EditTarget::Merge, MeetingEditKind::MergeLines, receipt);
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
-                    let status = if outcome
-                        .followup_warnings
-                        .contains(&"meeting_save_incomplete")
-                    {
-                        Key::MeetingVoiceIncomplete
-                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
-                        Key::MeetingVoiceIndexFailed
-                    } else if !outcome.followup_warnings.is_empty() {
-                        Key::MeetingVoiceRetry
-                    } else {
-                        Key::MeetingMergeSaved
-                    };
+                    let status =
+                        unfinished(&outcome.followup_warnings).unwrap_or(Key::MeetingMergeSaved);
                     view.finish_vector_refresh(refresh, SavedEdit::Message(status), cx)
                 }
                 Err(err) => Notice::failed(Key::MeetingMergeFailed, &err),
@@ -1666,20 +1656,8 @@ impl MeetingView {
                         edit_receipt,
                     );
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
-                    let suffix = if outcome
-                        .followup_warnings
-                        .contains(&"meeting_save_incomplete")
-                    {
-                        Some(Key::MeetingVoiceIncomplete)
-                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
-                        Some(Key::MeetingVoiceIndexFailed)
-                    } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
-                        Some(Key::MeetingVoiceRetry)
-                    } else if outcome.reembed_queued {
-                        Some(Key::MeetingVoiceUpdating)
-                    } else {
-                        None
-                    };
+                    let suffix = unfinished(&outcome.followup_warnings)
+                        .or(outcome.reembed_queued.then_some(Key::MeetingVoiceUpdating));
                     view.finish_vector_refresh(
                         vector_err,
                         SavedEdit::Split {
@@ -2473,15 +2451,13 @@ impl MeetingView {
         // words now typed, show the new one and write nothing.
         let shown = self.replacement.clone();
         self.update_find(cx);
-        let Some(fence) = self.shown_fence() else {
+        let Some(meeting) = self.data.as_ref().map(|data| data.meeting.clone()) else {
             return;
         };
         if shown.edits.is_empty() || shown != self.replacement {
             return;
         }
-        let ops::TextReplacement {
-            edits, replaced, ..
-        } = shown;
+        let count = shown.replaced as u64;
         let typed = self.replace_input.read(cx).value();
         let Ok(word) = ops::validate_replacement(&self.find_query, &typed) else {
             return;
@@ -2495,15 +2471,18 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    // Each edit names the words it was counted on, so a line
-                    // changed since refuses them all.
+                    // The edits were counted on this transcript, not a later one.
+                    if shown.revision(&meeting)? != shown.revision(&tx.load_meeting(&id)?)? {
+                        return Err(confirmation::changed());
+                    }
+                    let fence = SpeakerFence::of(&meeting);
                     let (outcome, receipt) =
                         ops::record_review_edit(tx, index, &model, |tx, index| {
                             ops::edit_transcript_text(
                                 tx,
                                 index,
                                 &id,
-                                &edits,
+                                &shown.edits,
                                 Some(&fence),
                                 Some(&model),
                             )
@@ -2520,11 +2499,14 @@ impl MeetingView {
                         receipt,
                     );
                     let edit = SavedEdit::Replaced {
-                        count: replaced as u64,
+                        count,
                         word,
-                        suffix: unfinished_edit(&outcome),
+                        suffix: unfinished(&outcome.followup_warnings),
                     };
                     view.finish_vector_refresh(refresh, edit, cx)
+                }
+                Err(e) if e.code() == confirmation::CHANGED_CODE => {
+                    Notice::Failure(Key::MeetingReplaceChanged)
                 }
                 Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
             },

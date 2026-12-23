@@ -58,6 +58,7 @@
   "meeting.replace.all": "Replace all ({count})",
   "meeting.replace.rule": "Type a word or phrase to find and its correction, up to 200 characters each. What you find must start and end with a letter or digit.",
   "meeting.replace.none": "Nothing to replace. With Whole words on, parts of longer words are left alone.",
+  "meeting.replace.changed": "Nothing was replaced. The transcript changed, so the matches were counted again.",
   "meeting.replace.saved": {
     "one": "Replaced {n} match.",
     "other": "Replaced {n} matches."
