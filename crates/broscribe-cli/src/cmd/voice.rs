@@ -1613,7 +1613,13 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         };
         let mut completed = Vec::new();
         let result = if ctx.request_library.is_some() {
-            broscribe_pipeline::import::import_media_without_moves(&env, &mut models, &path, &opts)
+            broscribe_pipeline::import::import_media_without_moves(
+                &env,
+                &mut models,
+                &path,
+                &opts,
+                &|| ctx.check_request_cancelled(),
+            )
         } else {
             import_file_with_recoveries(&env, &mut models, &path, &opts, &mut completed)
         };

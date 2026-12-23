@@ -498,6 +498,9 @@ pub(crate) struct Ctx<'a> {
     pub(crate) request_library: Option<PathBuf>,
     /// Cancellation belongs to a single MCP invocation.
     pub(crate) request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// That request's own cancellation, seen before its dropped handler
+    /// raises `request_cancel`.
+    pub(crate) request_token: Option<mcp::Cancel>,
     pub(crate) request_progress: Option<tokio::sync::watch::Sender<Option<(f64, f64)>>>,
     pub(crate) request_edit_history:
         Option<std::sync::Arc<std::sync::Mutex<cmd::identity_review::EditHistory>>>,
@@ -551,6 +554,7 @@ impl Ctx<'_> {
                 request_input: None,
                 request_library: None,
                 request_cancel: None,
+                request_token: None,
                 request_progress: None,
                 request_edit_history: None,
                 capture_json: false,
@@ -573,12 +577,11 @@ impl Ctx<'_> {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
         {
-            return Err(Error::Service {
-                code: "cancelled",
-                message: "the client cancelled the request".into(),
-            });
+            return Err(mcp::cancelled());
         }
-        Ok(())
+        self.request_token
+            .as_ref()
+            .map_or(Ok(()), mcp::Cancel::check)
     }
 
     pub(crate) fn input_json<T: serde::de::DeserializeOwned>(&self, command: &str) -> Result<T> {

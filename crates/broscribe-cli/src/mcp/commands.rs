@@ -66,8 +66,9 @@ impl CommandJob {
                     ctx.request_cancel = Some(cancel_flag);
                     ctx.request_progress = Some(progress);
                     ctx.request_edit_history = Some(edit_history);
+                    ctx.request_token = Some(cancel);
                     ctx.capture_json = true;
-                    cancel.check()?;
+                    ctx.check_request_cancelled()?;
                     crate::cmd::dispatch(ctx, command)?;
                     Ok::<_, Error>(ctx.captured_json.take())
                 })?;
@@ -438,6 +439,190 @@ mod tests {
             };
             assert!(check_command(&cli.command).is_err(), "{args:?}");
         }
+    }
+
+    /// Runs `command` for a request cancelled while it waits for its lock:
+    /// its token reads as cancelled only while the library or the settings
+    /// are locked, and its handler is never dropped.
+    fn run_cancelled_at_its_lock(deps: &Deps, root: &Path, command: Command) -> Result<Value> {
+        let locks = [
+            root.join("library").join(broscribe_core::paths::LOCK_FILE),
+            root.join("data")
+                .join(broscribe_core::config::CONFIG_LOCK_FILE),
+        ];
+        let held = |path: &PathBuf| {
+            std::fs::File::open(path)
+                .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        };
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (tx, mut rx) = oneshot::channel();
+        let job = CommandJob {
+            library: root.join("library"),
+            command,
+            input: None,
+            cancel: Cancel(Arc::new(move || locks.iter().any(held))),
+            cancel_flag: Arc::default(),
+            progress: tokio::sync::watch::channel(None).0,
+            edit_history: Arc::default(),
+            reply: None,
+            _permit: slots.try_acquire_owned().unwrap(),
+        };
+        let paths = ServerRuntime::Test.resolve_paths(deps, &root.join("data"))?;
+        let reply = Arc::new(Mutex::new(Some(tx)));
+        job.run_with_reply(deps, paths, ServerRuntime::Test, reply);
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn a_setup_or_model_change_cancelled_at_its_lock_saves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (data, library) = (root.join("data"), root.join("library"));
+        let mut deps = super::super::tests::deps(root);
+        deps.decoder = broscribe_platform::DecoderChain::new(vec![Box::new(
+            broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
+        )]);
+        let meeting = super::super::tests::seed(&library);
+        Config::update(&data, |config| {
+            config.mcp.enabled = Some(true);
+            Ok(())
+        })
+        .unwrap();
+        install_active_models(&data);
+
+        let setup = |args| Command::Setup { action: None, args };
+        let step = |action| Command::Setup {
+            action: Some(Box::new(action)),
+            args: SetupArgs::default(),
+        };
+        let use_model = |role: &str, id: &str| Command::Models {
+            action: ModelsCmd::Use {
+                role: role.into(),
+                id: id.into(),
+                allow_unverified_license: false,
+                require_installed: false,
+                expect_search: None,
+                preselect_asr_from: None,
+                preselect_languages: Vec::new(),
+            },
+        };
+        let mut saved = Vec::new();
+        for (tool, command) in [
+            (
+                "import_contacts",
+                setup(SetupArgs {
+                    contacts: Some(vec![SetupContact {
+                        name: Some("Ana Example".into()),
+                        emails: Vec::new(),
+                    }]),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "set_self_person",
+                setup(SetupArgs {
+                    name: Some("Pia Invented".into()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "add_words",
+                setup(SetupArgs {
+                    words: Some(vec!["Synthetic".into()]),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "configure_model_profile",
+                setup(SetupArgs {
+                    pull_models: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "enroll_voice",
+                step(SetupCmd::Voice(VoiceArgs {
+                    from: Some(meeting.to_string()),
+                    speaker: Some("S1".into()),
+                    name: Some("Pia Invented".into()),
+                    ..Default::default()
+                })),
+            ),
+            (
+                "try_setup_transcription",
+                step(SetupCmd::Try(TryArgs {
+                    model_example: false,
+                    asr_only: false,
+                    seconds: 1.0,
+                    from_file: None,
+                    device: None,
+                    lang: None,
+                    save_as_meeting: true,
+                    session: None,
+                })),
+            ),
+            (
+                "use_model: speaker_embedding",
+                use_model("speaker_embedding", "wespeaker-resnet34-lm"),
+            ),
+            (
+                "use_model: text_embedding",
+                use_model("text_embedding", "off"),
+            ),
+        ] {
+            let state = || {
+                (
+                    super::super::tests::library_files(&library),
+                    std::fs::read(Config::path(&data)).unwrap(),
+                )
+            };
+            let before = state();
+            let result = run_cancelled_at_its_lock(&deps, root, command);
+            let code = result.as_ref().err().map(Error::code);
+            if code != Some(CANCELLED) || state() != before {
+                saved.push((tool, result));
+            }
+        }
+        assert!(
+            saved.is_empty(),
+            "went on after its cancellation: {saved:?}"
+        );
+    }
+
+    /// Lists the active profile's models as installed, as tiny synthetic files.
+    fn install_active_models(data: &Path) {
+        let body = b"synthetic model bytes";
+        let sha256 = broscribe_core::schema::sha256_hex(body);
+        let profile = Config::default().profile;
+        let mut registry = String::new();
+        for (id, roles) in [
+            (&profile.vad, "\"vad\""),
+            (&profile.asr, "\"asr\", \"live\""),
+            (&profile.diarization, "\"diarization\""),
+            (&profile.speaker_embedding, "\"speaker_embedding\""),
+        ] {
+            registry.push_str(&format!(
+                "[[model]]\nid = \"{id}\"\nroles = [{roles}]\nruntime = \"onnx\"\n\
+                 languages = [\"*\"]\nlicense = \"MIT\"\nlicense_verified = true\n\
+                 accepts_hotwords = false\n[[model.files]]\n\
+                 url = \"https://models.example.invalid/{id}.onnx\"\nsha256 = \"{sha256}\"\n\
+                 bytes = {}\narchive = false\n\n",
+                body.len()
+            ));
+            let store = broscribe_models::ModelStore::new(data);
+            let file = format!("{id}.onnx");
+            let marker = json!({
+                "id": id,
+                "sources": [{ "file": file, "sha256": sha256 }],
+                "files": [{ "path": file, "bytes": body.len(), "sha256": sha256 }],
+            });
+            store
+                .mark_verified(&serde_json::from_value(marker).unwrap())
+                .unwrap();
+            std::fs::write(store.model_dir(id).unwrap().join(file), body).unwrap();
+        }
+        let registry_file = broscribe_models::registry::USER_REGISTRY_FILE;
+        std::fs::write(data.join(registry_file), registry).unwrap();
     }
 
     #[test]

@@ -1004,7 +1004,12 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
 
     // 3. Models: download (done above).
     if let Some(pulled) = pulled {
+        // A profile saved or a model installed above still owes its step.
+        let owed = profile.is_some() || pulled.iter().any(|m| m["outcome"] == "installed");
         config = Config::update(&data_dir, |c| {
+            if !owed {
+                ctx.check_request_cancelled()?;
+            }
             mark(c, "models");
             Ok(())
         })?
