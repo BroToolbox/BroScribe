@@ -503,10 +503,53 @@ mod cases {
             visual.read_from_clipboard().and_then(|item| item.text()),
             Some("First note\nSecond note".into())
         );
+        assert_eq!(text(visual, "old-note-copy"), "Copied");
         click(visual, "old-note-clear");
         assert!(!unsaved(visual));
         assert!(!shown(visual, "old-note"));
+        assert!(visual.update(|window, cx| {
+            let note = panel.read(cx).drafts.note.read(cx).focus_handle(cx);
+            note.is_focused(window)
+        }));
         assert!(h.agent.calls().is_empty(), "{:?}", h.agent.calls());
+    }
+
+    /// Discarding a recording discards the note typed for it and no other,
+    /// also when another recording has started since.
+    #[gpui::test]
+    fn a_discarded_recording_takes_its_unsent_note_with_it(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.agent
+            .answer(|_| Ok(json!({ "status": "discarded", "cleanup": "complete" })));
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let note = |visual: &mut VisualTestContext, note: &'static str| {
+            visual.update(|window, cx| {
+                let input = panel.read(cx).drafts.note.clone();
+                input.update(cx, |input, cx| input.set_value(note, window, cx));
+            })
+        };
+        let discard = |visual: &mut VisualTestContext, session: &str| {
+            visual.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_discard(session.into(), cx);
+                    panel.confirm_discard(window, cx);
+                })
+            });
+            visual.run_until_parked();
+        };
+        note(visual, "First note");
+        h.event(visual, recording("s2"));
+        note(visual, "Second note");
+        discard(visual, "s2");
+        let left = json!([stopped_entry("s1", None)]);
+        h.event(visual, daemon_state(Some("s3"), left, json!([])));
+        assert_eq!(
+            text(visual, "old-note"),
+            "Unsent note from an earlier recording: First note"
+        );
+        discard(visual, "s1");
+        assert!(!shown(visual, "old-note"));
     }
 
     /// Escape in an untitled recording's title field never focuses Discard.

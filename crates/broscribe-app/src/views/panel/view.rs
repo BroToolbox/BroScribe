@@ -400,7 +400,8 @@ impl RecordingPanel {
             details_focus: cx.focus_handle(),
             details_back_focus: cx.focus_handle(),
             last_shown_session: None,
-            old_note: String::new(),
+            old_notes: Vec::new(),
+            old_notes_copied: false,
             urgent_control: cx.focus_handle(),
             following_visible: true,
             start_refusal: None,
@@ -806,6 +807,7 @@ impl RecordingPanel {
 
     pub(crate) fn has_unsaved_edits(&self, cx: &App) -> bool {
         self.has_unsent_drafts(cx)
+            || !self.old_notes.is_empty()
             || self.titles.values().any(|editor| {
                 editor.input.read(cx).value().trim() != editor.seen.as_deref().unwrap_or("")
             })
@@ -852,7 +854,6 @@ impl RecordingPanel {
         !self.drafts.note.read(cx).value().trim().is_empty()
             || !self.drafts.tag.read(cx).value().trim().is_empty()
             || !self.participant_query(cx).trim().is_empty()
-            || !self.old_note.is_empty()
     }
 
     fn participant_query<'a>(&self, cx: &'a App) -> &'a str {
@@ -882,7 +883,7 @@ impl RecordingPanel {
             });
         }
         self.reset_live_title(window, cx);
-        self.old_note.clear();
+        self.old_notes.clear();
         self.clear_unsent_drafts(window, cx);
     }
 
@@ -2030,7 +2031,14 @@ impl RecordingPanel {
             call,
             window,
             cx,
-            move |this, value, _, _, cx| {
+            move |this, value, _, window, cx| {
+                if value["status"] != "already_saved" {
+                    this.old_notes.retain(|(old, _)| *old != session);
+                    if this.last_shown_session.as_ref() == Some(&session) {
+                        let note = this.drafts.note.clone();
+                        note.update(cx, |note, cx| note.set_value("", window, cx));
+                    }
+                }
                 let mut status = discard_outcome(&value);
                 if !this.library_link_is_current(library, cx) {
                     Self::remove_unverified_meeting_link(&mut status);
@@ -3151,10 +3159,12 @@ impl RecordingPanel {
             self.start_refusal = None;
             if let Some(session) = &active {
                 let note = self.drafts.note.read(cx).value().trim().to_owned();
-                if !self.old_note.is_empty() && !note.is_empty() {
-                    self.old_note.push('\n');
+                if let Some(old) = self.last_shown_session.take()
+                    && !note.is_empty()
+                {
+                    self.old_notes.push((old, note));
+                    self.old_notes_copied = false;
                 }
-                self.old_note.push_str(&note);
                 self.drafts = DraftInputs::new(Some(session), window, cx);
                 self.picker = None;
                 self.watching_stop = None;

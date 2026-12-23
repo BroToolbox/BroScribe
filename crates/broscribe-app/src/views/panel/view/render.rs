@@ -1125,7 +1125,9 @@ impl RecordingPanel {
         {
             attention.extend(self.stop_reason_row(stopped, true, cx));
         }
-        attention.extend(self.old_note_notice(cx).filter(|_| !compact));
+        if !compact {
+            attention.extend(self.old_notes_notice(cx));
+        }
         let mut urgent_action = self.grace_pending(cx);
         let mut asks = Vec::new();
         let mut informational = Vec::new();
@@ -4878,20 +4880,39 @@ impl Render for TranscriptView {
 }
 
 impl RecordingPanel {
-    /// The note an earlier recording's end left unsent, once another recording
-    /// has taken the note field.
-    fn old_note_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.old_note.is_empty() {
+    /// The notes earlier recordings left unsent, once another recording has
+    /// taken the note field.
+    fn old_notes_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.old_notes.is_empty() {
             return None;
         }
         let locale = i18n::locale(cx);
+        let notes: Vec<&str> = self
+            .old_notes
+            .iter()
+            .map(|(_, note)| note.as_str())
+            .collect();
+        let notes = notes.join("\n");
+        let status = kit::status_line(
+            "old-note",
+            kit::StatusKind::Attention,
+            i18n::fmt_in(locale, Key::PanelControlsOldNote, &[("note", &notes)]),
+            cx,
+        );
+        let copy = if self.old_notes_copied {
+            Key::ActivityCopied
+        } else {
+            Key::ImportCopy
+        };
         let copy = kit::design_button(
             "old-note-copy",
-            i18n::t_in(locale, Key::ImportCopy),
+            i18n::t_in(locale, copy),
             kit::ActionStyle::default(),
             cx,
-            |this, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.old_note.clone()));
+            move |this, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(notes.clone()));
+                this.old_notes_copied = true;
+                cx.notify();
             },
         );
         let clear = kit::design_button(
@@ -4900,23 +4921,17 @@ impl RecordingPanel {
             kit::ActionStyle::default(),
             cx,
             |this, window, cx| {
-                this.old_note.clear();
+                this.old_notes.clear();
+                if this.model(cx).recording.is_some() {
+                    this.drafts.note.read(cx).focus_handle(cx).focus(window, cx);
+                }
                 this.close_if_capture_ended(window, cx);
                 cx.notify();
             },
         );
         Some(
             kit::stack()
-                .child(kit::status_line(
-                    "old-note",
-                    kit::StatusKind::Attention,
-                    i18n::fmt_in(
-                        locale,
-                        Key::PanelControlsOldNote,
-                        &[("note", &self.old_note)],
-                    ),
-                    cx,
-                ))
+                .child(status)
                 .child(
                     div()
                         .flex()
@@ -4932,13 +4947,13 @@ impl RecordingPanel {
     /// Drafts typed for a recording that ended before they were sent, with
     /// Clear; nothing when there are none.
     pub(super) fn unsent_drafts(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        if !self.has_unsent_drafts(cx) {
+            return Vec::new();
+        }
         let locale = i18n::locale(cx);
         let note = self.drafts.note.read(cx).value().trim().to_owned();
         let tags = self.drafts.tag.read(cx).value().trim().to_owned();
         let participant = self.participant_query(cx).trim();
-        if note.is_empty() && tags.is_empty() && participant.is_empty() {
-            return Vec::new();
-        }
         let mut items = vec![
             crate::ui::heading(
                 "unsent-drafts",
@@ -5035,7 +5050,6 @@ impl Render for RecordingPanel {
         // Keep the active controls and earlier recordings in the same scroll
         // area so the active recording's facts aren't cut at a pane boundary.
         let countdown = recording
-            .as_ref()
             .filter(|_| connected && !compact)
             .and_then(|recording| self.stop_countdown_bar(recording, cx));
         let stopping = countdown.is_some();
