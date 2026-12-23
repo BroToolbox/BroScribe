@@ -1306,19 +1306,27 @@ mod tests {
     fn record_live_sender_reports_each_lost_range_once() {
         let tmp = tempfile::tempdir().unwrap();
         let fixture = TimingWorker::new();
-        let feed = |args: &[&str], dead: bool, queue: &LiveQueue, bus: &EventBus| {
+        let feed = |received: &std::path::Path, dead: bool, queue: &LiveQueue, bus: &EventBus| {
             let mut child = fixture
-                .command(args)
+                .command(&["save-stdin", "0", received.to_str().unwrap()])
                 .std_command(tmp.path(), &[])
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let stdin = child.stdin.take().unwrap();
+            // Set up while the child lives: Windows may refuse a pipe whose
+            // reader is gone.
+            let mut stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
             if dead {
+                child.kill().unwrap();
                 child.wait().unwrap();
+                // A process another test is just starting may hold a copy of
+                // the pipe until its own program runs.
+                while stdin.write(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             send_frames(
-                NonBlockingStdin::new(stdin).unwrap(),
+                stdin,
                 "synthetic-live",
                 queue,
                 bus,
@@ -1338,11 +1346,10 @@ mod tests {
             queue.close();
             let bus = EventBus::new(16);
             let sub = bus.subscribe();
-            feed(&["warm-up"], true, &queue, &bus);
-            feed(&["warm-up"], true, &queue, &bus);
             let path = tmp.path().join(format!("received-{language}"));
-            let args = ["save-stdin", "0", path.to_str().unwrap()];
-            feed(&args, false, &queue, &bus);
+            feed(&path, true, &queue, &bus);
+            feed(&path, true, &queue, &bus);
+            feed(&path, false, &queue, &bus);
             let mut gaps = Vec::new();
             while let Some(event) = sub.try_next() {
                 if let Event::PreviewGap { from_s, to_s, .. } = event {
@@ -1396,13 +1403,16 @@ mod tests {
     #[tokio::test]
     async fn record_live_worker_exit_is_noticed_at_once() {
         let tmp = tempfile::tempdir().unwrap();
+        let received = tmp.path().join("received");
         let run = live_run(
             tmp.path(),
-            TimingWorker::new().command(&["warm-up"]),
+            TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]),
             LiveSettings::default(),
             Arc::new(|_: &str, _| {}),
         );
         let worker = spawn_worker(&run).unwrap();
+        // It exits at the end of its input, once its pipes are set up.
+        run.queue.close();
         let mut tick = Duration::from_secs(3600);
         let look = worker.life.next_look(&mut tick, &run.stop);
         tokio::time::timeout(Duration::from_secs(20), look)
