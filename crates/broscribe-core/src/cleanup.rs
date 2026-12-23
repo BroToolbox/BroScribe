@@ -480,6 +480,7 @@ pub const NOT_A_MEETING_RECORDING: &[(&str, &str)] = &[
     // The encoders themselves: each caller is checked where it writes.
     ("broscribe-pipeline/src/worker.rs", "pub fn wav_16k_bytes("),
     ("broscribe-pipeline/src/worker.rs", "pub fn write_wav_16k("),
+    ("broscribe-pipeline/src/audio.rs", "pub fn playback_clip("),
     ("broscribed/src/sample.rs", "fn publish("),
     ("broscribe-pipeline/src/import.rs", "fn restore_staged("),
     ("broscribe-pipeline/src/import.rs", "fn copy_back("),
@@ -499,6 +500,7 @@ const RECORDING_WRITES: &[&str] = &[
     "write_wav(",
     "write_wav_16k(",
     "wav_16k_bytes(",
+    "playback_clip(",
     "WavWriter::",
 ];
 

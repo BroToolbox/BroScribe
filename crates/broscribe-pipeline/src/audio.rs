@@ -206,6 +206,54 @@ pub fn playback_mix(
     Ok(mix)
 }
 
+/// Samples `clip` of [`playback_mix`] as a WAV file, `None` outside the
+/// recording: cut from `copy`, the verified playback copy, when it is usable.
+/// Without one, a single track is decoded keeping only the clip; several are
+/// mixed whole, because the peak of the whole mix sets the level.
+pub fn playback_clip(
+    lib: &broscribe_core::Library,
+    decoders: &DecoderChain,
+    meeting: &broscribe_core::schema::Meeting,
+    copy: Option<&broscribe_core::cleanup::OpenPlaybackCache>,
+    clip: Part<usize>,
+) -> Result<Option<Vec<u8>>> {
+    if clip.is_empty() {
+        return Ok(None);
+    }
+    let tracks = meeting_tracks(meeting);
+    let mut checked = CheckedFiles::default();
+    if let Some(copy) = copy {
+        for source in &tracks {
+            checked.check_track(source)?;
+        }
+        if let Some(wav) = copy
+            .clone_if_current()
+            .and_then(|mut file| crate::worker::cut_wav_16k(&mut file, &clip))
+            .filter(|_| copy.is_current())
+        {
+            return Ok(Some(wav));
+        }
+    }
+    if let [source] = tracks.as_slice()
+        && crate::multitrack::offset_frames(source.offset_s)? == 0
+    {
+        let kept = read_track(lib, meeting, source, &mut checked, |path| {
+            let clip = std::slice::from_ref(&clip);
+            decode_parts(decoders, path, Some(source.track_index), clip)
+        })?;
+        if clip.end > kept.total() {
+            return Ok(None);
+        }
+        let peak = kept.peak.max(1.0);
+        let samples: Vec<f32> = kept.part(clip)?.iter().map(|x| x / peak).collect();
+        return crate::worker::wav_16k_bytes(&samples).map(Some);
+    }
+    playback_mix(lib, decoders, meeting)?
+        .get(clip)
+        .map(crate::worker::wav_16k_bytes)
+        .transpose()
+}
+
 /// 16 kHz mono samples addressed by their place in the whole track.
 pub trait Samples {
     /// Samples in the whole track.
@@ -227,6 +275,8 @@ impl<T: AsRef<[f32]> + ?Sized> Samples for T {
 /// never silence.
 pub struct KeptSamples {
     total: usize,
+    /// Largest magnitude in the whole track.
+    peak: f32,
     /// In track order, each with its samples.
     parts: Vec<(Part<usize>, Vec<f32>)>,
 }
@@ -235,6 +285,7 @@ impl KeptSamples {
     fn keep(&mut self, samples: &[f32]) {
         let (from, to) = (self.total, self.total + samples.len());
         self.total = to;
+        self.peak = samples.iter().fold(self.peak, |a, b| a.max(b.abs()));
         let first = self.parts.partition_point(|(part, _)| part.end <= from);
         for (part, kept) in &mut self.parts[first..] {
             if part.start >= to {
@@ -296,6 +347,7 @@ impl RangeSink {
             resample: Resample16k::new(),
             kept: KeptSamples {
                 total: 0,
+                peak: 0.0,
                 parts: parts.iter().map(|p| (p.clone(), Vec::new())).collect(),
             },
         }
@@ -681,6 +733,7 @@ mod tests {
             }
             let (full, kept) = (full.finish(), kept.finish());
             assert_eq!(kept.total(), full.len());
+            assert_eq!(kept.peak, full.iter().fold(0.0, |a, b| b.abs().max(a)));
             for (a, b) in ranges {
                 let cut = |s: f64| ((s * 16_000.0) as usize).min(full.len());
                 for part in [part_s(full.len(), a, b), cut(a)..cut(b)] {

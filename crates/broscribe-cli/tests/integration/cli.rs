@@ -10947,7 +10947,7 @@ fn audit_folder_import_refuses_a_title_in_preview_and_apply() {
 
 #[test]
 fn parity_recording_checks_restore_only_matching_audio_and_clips_keep_existing_files() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let original = f.wav("synthetic-parity-recording.wav");
     let input = original.to_str().unwrap();
     let result = f.json(&["import", input, "--handling", "reference"]);
@@ -10999,6 +10999,14 @@ fn parity_recording_checks_restore_only_matching_audio_and_clips_keep_existing_f
     assert_ne!(f.run(&args).0, 0);
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(std::fs::read(&original).unwrap(), backup);
+    // With a playback copy, the same clip needs no decoding.
+    assert_eq!(f.run(&["queue", "work"]).0, 0);
+    f.deps.decoder = DecoderChain::default();
+    let copied = f.tmp.path().join("synthetic-copy-cut.wav");
+    let mut args = args;
+    args[8] = copied.to_str().unwrap();
+    f.json(&args);
+    assert_eq!(std::fs::read(&copied).unwrap(), saved);
 }
 
 #[test]

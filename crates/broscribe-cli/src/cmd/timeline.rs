@@ -10,7 +10,7 @@ use broscribe_core::ops::{
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
-use broscribe_pipeline::audio::TARGET_RATE;
+use broscribe_pipeline::audio::{TARGET_RATE, decode_16k, playback_clip};
 use broscribe_pipeline::worker::wav_16k_bytes;
 use serde::Serialize;
 use serde_json::json;
@@ -114,10 +114,12 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
         .parent()
         .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?;
     let files = locate_clip(lib, &ctx.paths.cache_dir, &clip.source)?;
-    let ClipFiles::Found { audio, .. } = files else {
+    let ClipFiles::Found { audio, cache, .. } = files else {
         return Err(Error::NotFound("source audio for this clip".into()));
     };
-    let samples = match &clip.source {
+    let start = (from * f64::from(TARGET_RATE)).round() as usize;
+    let end = (to * f64::from(TARGET_RATE)).round() as usize;
+    let bytes = match &clip.source {
         ClipSource::Meeting { meeting_id, sha256 } => {
             let m = lib.load_meeting_without_words(meeting_id)?;
             if sha256
@@ -128,20 +130,22 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
                     "the recording this sample came from".into(),
                 ));
             }
-            available(m.recording.as_ref())?;
-            broscribe_pipeline::audio::playback_mix(lib, &ctx.deps.decoder, &m)?
+            let rec = available(m.recording.as_ref())?;
+            let copy = cache.filter(|copy| copy.exists).and_then(|copy| {
+                let cache_dir = &ctx.paths.cache_dir;
+                ops::open_ready_playback_cache(lib, cache_dir, meeting_id, &rec.sha256, &copy.path)
+                    .ok()?
+            });
+            playback_clip(lib, &ctx.deps.decoder, &m, copy.as_ref(), start..end)?
         }
-        ClipSource::Enrollment { .. } => {
-            broscribe_pipeline::audio::decode_16k(&ctx.deps.decoder, &audio)?.samples
-        }
-    };
-    let start = (from * f64::from(TARGET_RATE)).round() as usize;
-    let end = (to * f64::from(TARGET_RATE)).round() as usize;
-    let slice = samples
-        .get(start..end)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidInput("clip range falls outside the recording".into()))?;
-    let bytes = wav_16k_bytes(slice)?;
+        ClipSource::Enrollment { .. } => decode_16k(&ctx.deps.decoder, &audio)?
+            .samples
+            .get(start..end)
+            .filter(|s| !s.is_empty())
+            .map(wav_16k_bytes)
+            .transpose()?,
+    }
+    .ok_or_else(|| Error::InvalidInput("clip range falls outside the recording".into()))?;
     ctx.check_request_cancelled()?;
     super::write_new_private_file(parent, &destination, &bytes)?;
     ctx.emit(
