@@ -3387,7 +3387,7 @@
   "startup.stage.cli.location": "Outil en ligne de commande",
   "startup.stage.paths.guidance": "Vérifiez tout dossier de données ou de bibliothèque personnalisé, puis cliquez sur Réessayer. Rien n’a été ouvert ni modifié.",
   "startup.stage.admission.guidance": "Fermez les autres fenêtres ou commandes BroScribe, puis cliquez sur Réessayer. Rien n’a été modifié.",
-  "startup.stage.instance.guidance": "Vérifiez que le dossier de données existe et est accessible en écriture, puis cliquez sur Réessayer.",
+  "startup.stage.instance.guidance": "Vérifiez que le dossier de données existe et est accessible en écriture, et que le dossier « run » qu’il contient éventuellement est un vrai dossier, et non un lien. Cliquez ensuite sur Réessayer.",
   "startup.stage.config.guidance": "Corrigez le fichier de réglages ci-dessous ou déplacez-le ailleurs, puis cliquez sur Réessayer. BroScribe ne l’a pas modifié.",
   "startup.stage.library.guidance": "Vérifiez que le dossier de la bibliothèque ci-dessous est disponible (par exemple que son disque est connecté) et accessible en écriture, puis cliquez sur Réessayer. Rien n’y a été modifié.",
   "startup.stage.cli.guidance": "Réinstallez BroScribe, puis rouvrez-le.",

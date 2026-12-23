@@ -2433,8 +2433,14 @@ mod tests {
         fs::set_permissions(&disk, fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&disk, &root).unwrap();
         assert!(writer(&root).dir().join(MANIFEST_FILE).is_file());
-        let mode = fs::metadata(&disk).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        let mode = || fs::metadata(&disk).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o700);
+
+        // A folder its owner made read-only stays so.
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = JournalWriter::create(&root, "s2", SessionMeta::default(), 1.0, 42);
+        assert_eq!(mode(), 0o500);
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A manifest write that fails leaves no unwritten attendance or tag in

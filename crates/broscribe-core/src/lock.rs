@@ -270,7 +270,8 @@ mod tests {
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&shared, data.join(RUN_DIR)).unwrap();
 
-        assert!(AppInstanceLock::try_acquire(&data).is_err());
+        let refused = AppInstanceLock::try_acquire(&data).err().unwrap();
+        assert!(refused.to_string().ends_with("is not a plain folder"));
         let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);

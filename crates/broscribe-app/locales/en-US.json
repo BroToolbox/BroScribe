@@ -3450,7 +3450,7 @@
   "startup.stage.cli.location": "Command-line tool",
   "startup.stage.paths.guidance": "Check any custom data or library folder you set, then choose Try again. Nothing was opened or changed.",
   "startup.stage.admission.guidance": "Close other BroScribe windows or commands, then choose Try again. Nothing was changed.",
-  "startup.stage.instance.guidance": "Check that the data folder exists and that you can write to it, then choose Try again.",
+  "startup.stage.instance.guidance": "Check that the data folder exists, that you can write to it, and that a “run” folder in it is a real folder, not a link. Then choose Try again.",
   "startup.stage.config.guidance": "Fix the settings file below or move it elsewhere, then choose Try again. BroScribe hasn't changed it.",
   "startup.stage.library.guidance": "Check that the library folder below is available, for example that its drive is connected, and that you can write to it. Then choose Try again. Nothing in it was changed.",
   "startup.stage.cli.guidance": "Reinstall BroScribe, then open it again.",

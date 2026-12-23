@@ -228,7 +228,12 @@ pub fn single_instance(
                 Startup::AlreadyRunning(place())
             }
         },
-        Err(_) => Startup::Failed(StartupFailure::new(StartupStage::Instance, None)),
+        Err(error) => {
+            // The cause alone: the rest of the text names the person's folders.
+            let cause = std::error::Error::source(&error).map(ToString::to_string);
+            tracing::warn!(code = error.code(), cause, "can't lock the data folder");
+            Startup::Failed(StartupFailure::new(StartupStage::Instance, None))
+        }
     }
 }
 
@@ -993,7 +998,7 @@ mod tests {
                 StartupStage::Instance,
                 "Couldn't lock BroScribe's data folder",
                 "BroScribe couldn't get exclusive access to the data folder.",
-                "Check that the data folder exists and that you can write to it, then choose Try again.",
+                "Check that the data folder exists, that you can write to it, and that a “run” folder in it is a real folder, not a link. Then choose Try again.",
             ),
             (
                 StartupStage::Config,

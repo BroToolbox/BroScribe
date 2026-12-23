@@ -365,8 +365,8 @@ pub fn sync_file_data(file: &File) -> io::Result<()> {
 }
 
 /// Creates `dir` and its missing parents for this user only (0700 on Unix),
-/// and makes `dir` itself private when it was already there. On Unix a link in
-/// its place is refused.
+/// and closes `dir` itself to others when it was already there. On Unix a link
+/// in its place is refused.
 pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -380,17 +380,24 @@ pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
-/// Sets the existing folder `dir` to 0700 through its own handle, so that a
-/// link is refused and the folder it names keeps its mode.
+/// Takes the rights of others on the existing folder `dir` away and gives none,
+/// through its own handle: a link is refused and what it names keeps its mode.
 #[cfg(unix)]
 pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    if dir.metadata()?.permissions().mode() & 0o777 != 0o700 {
-        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTDIR | libc::ELOOP) => {
+                io::Error::new(ErrorKind::PermissionDenied, "is not a plain folder")
+            }
+            _ => e,
+        })?;
+    let mode = dir.metadata()?.permissions().mode();
+    if mode & 0o077 != 0 {
+        dir.set_permissions(fs::Permissions::from_mode(mode & 0o700))?;
     }
     Ok(())
 }

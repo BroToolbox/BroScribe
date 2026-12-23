@@ -125,8 +125,8 @@ impl VisualTileReader for LinuxVisualTileReader {
 /// Resolves the detection and recognition `.onnx` files listed in `.verified`
 /// (ensuring the marker matches `LINUX_OCR_MODEL_ID` and contains valid
 /// relative file paths). The marker names them by the registry's `detection`
-/// and `recognition` parameters, two different files; one written before it
-/// did is read by the file names, as up to v0.6.0.
+/// and `recognition` parameters. One it does not name, as in an older install,
+/// is found by its file name. Both are never the same file.
 fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = std::fs::read_to_string(marker_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -144,16 +144,16 @@ fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf
                 && dir.join(rel).is_file()
         })
         .collect();
-    let role = |name: &str| value["params"][name].as_str();
-    let (det, rec) = if let (Some(det), Some(rec)) = (role("detection"), role("recognition")) {
-        (det != rec && files.contains(&det) && files.contains(&rec)).then_some((det, rec))?
-    } else {
-        let named = |rel: &str, part: &str| rel.to_ascii_lowercase().contains(part);
-        let det = files.iter().find(|rel| named(rel, "det"))?;
-        let rec = files.iter().find(|rel| *rel != det && named(rel, "rec"))?;
-        (*det, *rec)
+    let named = |role: &str| value["params"][role].as_str();
+    let guess = |part: &str, other: Option<&str>| {
+        let mut files = files.iter().copied();
+        files.find(|rel| Some(*rel) != other && rel.to_ascii_lowercase().contains(part))
     };
-    Some((dir.join(det), dir.join(rec)))
+    let rec = named("recognition");
+    let det = named("detection").or_else(|| guess("det", rec))?;
+    let rec = rec.or_else(|| guess("rec", Some(det)))?;
+    (det != rec && files.contains(&det) && files.contains(&rec))
+        .then(|| (dir.join(det), dir.join(rec)))
 }
 
 fn load_ocr_engine(det_path: &Path, rec_path: &Path) -> Option<OcrEngine> {
@@ -499,8 +499,6 @@ mod tests {
 
         let dir = tmp.path().join(LINUX_OCR_MODEL_ID);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("custom-det.onnx"), b"det").unwrap();
-        std::fs::write(dir.join("custom-rec.onnx"), b"rec").unwrap();
         // Empty marker fails closed.
         std::fs::write(dir.join(VERIFIED_MARKER), b"{}").unwrap();
         assert!(reader.verified_ocr_models().is_none());
@@ -514,6 +512,19 @@ mod tests {
                 "custom-rec.onnx",
                 "custom-det.onnx",
                 r#","params":{"detection":"custom-rec.onnx","recognition":"custom-det.onnx"}"#,
+                true,
+            ),
+            // With one role named, only the other is found by name.
+            (
+                "recording-layout.onnx",
+                "text-rec.onnx",
+                r#","params":{"detection":"recording-layout.onnx"}"#,
+                true,
+            ),
+            (
+                "text-det.onnx",
+                "reader.onnx",
+                r#","params":{"recognition":"reader.onnx"}"#,
                 true,
             ),
             // One file for both roles, or one that is not verified.
