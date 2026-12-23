@@ -858,15 +858,14 @@ pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     out
 }
 
-/// A stored speaker's clean turns from precomputed [`segment_runs`].
-pub(crate) fn stored_clean_turns_from(runs: &[Turn], speaker: SpeakerId) -> Vec<Range> {
-    ranges::longest(speaker_ranges(runs, speaker), MIN_CLEAN_S, MAX_CLEAN_TURNS)
-}
-
 /// A stored speaker's clean turns from its segment runs: runs of at least
 /// [`MIN_CLEAN_S`], the [`MAX_CLEAN_TURNS`] longest.
 pub fn stored_clean_turns(meeting: &Meeting, speaker: SpeakerId) -> Vec<Range> {
-    stored_clean_turns_from(&segment_runs(meeting), speaker)
+    ranges::longest(
+        speaker_ranges(&segment_runs(meeting), speaker),
+        MIN_CLEAN_S,
+        MAX_CLEAN_TURNS,
+    )
 }
 
 #[cfg(test)]

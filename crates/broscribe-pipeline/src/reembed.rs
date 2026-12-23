@@ -1,7 +1,8 @@
 //! Re-embedding after a speaker-embedding model switch (plan §13.9, §16.6).
 //!
 //! - Never runs diarization again: clean turns come from the stored segments
-//!   (each speaker's runs of consecutive segments ≥ 1.5 s, the 20 longest);
+//!   (each speaker's runs of consecutive segments ≥ 1.5 s, the 20 longest,
+//!   without speech corrected to someone else or removed from the voice);
 //!   speaker IDs stay.
 //! - Only speakers whose `centroid` is `Some` and from another model are
 //!   recomputed; a `None` centroid (a forgotten voice) is never filled.
@@ -22,6 +23,7 @@ use serde::Serialize;
 
 use crate::analyze::centroid_of;
 use crate::audio::{decode_16k, decode_meeting_track, meeting_tracks};
+use crate::confirm::speaker_centroid_turns;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ReembedReport {
@@ -234,8 +236,6 @@ fn reembed_in(
         }
         // Decode one audio track at a time and release its PCM before moving
         // to the next, avoiding holding every track in RAM simultaneously.
-        let snapshot_runs =
-            (!speakers_by_track.is_empty()).then(|| crate::analyze::segment_runs(&meeting));
         let mut centroids = Vec::new();
         let mut new_prints: BTreeMap<PersonId, Vec<(Voiceprint, Voiceprint)>> = BTreeMap::new();
         for source in &available_tracks {
@@ -248,20 +248,20 @@ fn reembed_in(
                 continue;
             }
             let samples = decode_meeting_track(lib, decoders, &meeting, source)?;
-            let runs = snapshot_runs.as_deref().unwrap_or(&[]);
             for &id in track_speakers {
-                let turns: Vec<_> = crate::analyze::stored_clean_turns_from(runs, id)
-                    .into_iter()
+                let turns = speaker_centroid_turns(lib, &meeting, id)?;
+                let local: Vec<_> = turns
+                    .iter()
                     .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
                     .filter(|(a, b)| b > a)
                     .collect();
-                match centroid_of(&samples, &turns, embedder)? {
+                match centroid_of(&samples, &local, embedder)? {
                     Some(mut c) => {
                         // Provenance is meeting time, as `multitrack::append` keeps it.
                         for range in &mut c.ranges {
                             *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
                         }
-                        centroids.push((id, c));
+                        centroids.push((id, turns, c));
                     }
                     None => report.speakers_kept += 1,
                 }
@@ -321,17 +321,12 @@ fn reembed_in(
             let same_analysis = meeting.speaker_namespace == snapshot.speaker_namespace
                 && meeting.recording.as_ref().map(|r| &r.sha256)
                     == snapshot.recording.as_ref().map(|r| &r.sha256);
-            let current_runs = (same_analysis && !centroids.is_empty())
-                .then(|| crate::analyze::segment_runs(&meeting));
-            let snap_runs = snapshot_runs.as_deref().unwrap_or(&[]);
-            let cur_runs = current_runs.as_deref().unwrap_or(&[]);
-            for (id, c) in centroids.iter().filter(|_| same_analysis) {
+            for (id, turns, c) in centroids.iter().filter(|_| same_analysis) {
                 // Re-read under the lock: a voice forgotten (or recomputed, or
-                // whose turns changed) meanwhile keeps what it has now.
+                // whose usable turns changed) meanwhile keeps what it has now.
                 let unchanged = meeting.speaker(*id).map(|s| &s.centroid)
                     == snapshot.speaker(*id).map(|s| &s.centroid)
-                    && crate::analyze::stored_clean_turns_from(cur_runs, *id)
-                        == crate::analyze::stored_clean_turns_from(snap_runs, *id);
+                    && speaker_centroid_turns(tx.library(), &meeting, *id)? == *turns;
                 if let Some(s) = meeting.speaker_mut(*id)
                     && unchanged
                     && s.centroid.as_ref().is_some_and(|old| old.model != model)
@@ -918,6 +913,98 @@ mod tests {
         fx.lib.write(|tx| tx.save_meeting(&single)).unwrap();
         let r = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
         assert_eq!(r.voiceprints_added, 2);
+    }
+
+    /// The new model's centroid follows the same edits as the normal one:
+    /// no line corrected to someone else, no sample removed in People, even
+    /// when the removal lands during inference.
+    #[test]
+    fn reembedded_centroids_leave_out_corrected_and_removed_speech() {
+        let fx = crate::testutil::Fixture::new();
+        let file = fx.wav(
+            "edited.wav",
+            &[
+                (Some(0), 7.0),
+                (Some(1), 2.0),
+                (Some(0), 3.0),
+                (Some(1), 2.0),
+                (Some(0), 4.0),
+            ],
+        );
+        let mut set = models();
+        let out = import_file(&fx.env(), &mut set, &file, &ImportOptions::default()).unwrap();
+        let id = &out.meeting_id;
+        let old_model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        ops::with_index(&fx.lib, |tx, index| {
+            let meeting = tx.update_meeting(id, |m| {
+                let template = m.segments[0].clone();
+                m.segments = [
+                    (1, 0., 7.),
+                    (2, 7., 9.),
+                    (1, 9., 12.),
+                    (2, 12., 14.),
+                    (1, 14., 18.),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (voice, start, end))| schema::Segment {
+                    id: i as u32,
+                    speaker: SpeakerId::new(voice).ok(),
+                    start,
+                    end,
+                    text: format!("Synthetic {i}"),
+                    words: Vec::new(),
+                    ..template.clone()
+                })
+                .collect();
+                Ok(())
+            })?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let samples =
+            crate::confirmation_samples(&fx.lib, &fx.chain, set.embedder.as_ref(), id, speaker)
+                .unwrap();
+        assert_eq!(samples.len(), 3);
+        let person = ops::with_index(&fx.lib, |tx, index| {
+            let named =
+                ops::name_speaker(tx, index, id, speaker, "Ana Example", samples, old_model)?;
+            let line = ops::segment_fingerprint(&tx.load_meeting(id)?.segments[0]);
+            ops::set_utterance_people(tx, index, id, &[line], Some("Bea Example"), old_model)?;
+            Ok(named.person_id)
+        })
+        .unwrap();
+        let centroid = || {
+            let meeting = fx.lib.load_meeting(id).unwrap();
+            meeting.speaker(speaker).unwrap().centroid.clone().unwrap()
+        };
+        assert_eq!(&centroid().model, old_model);
+
+        let embedder = Hooked {
+            inner: ToneEmbedder::new("new", 8),
+            hook: std::cell::Cell::new(Some(Box::new(|| {
+                let prints = fx.lib.load_voiceprints(&person).unwrap().embeddings;
+                let last = prints
+                    .iter()
+                    .find(|p| p.model == *old_model && p.source.start > 13.0)
+                    .unwrap();
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &person, &last.id))
+                    .unwrap();
+            }))),
+        };
+        reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+        assert_eq!(&centroid().model, old_model);
+
+        reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+        let new = centroid();
+        assert_eq!(new.model, "new");
+        assert!(
+            new.ranges.iter().all(|&[a, b]| a > 8.5 && b < 12.5),
+            "{:?}",
+            new.ranges
+        );
     }
 
     #[test]
