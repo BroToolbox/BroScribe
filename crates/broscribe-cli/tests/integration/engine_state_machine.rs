@@ -37,7 +37,7 @@ use broscribe_models::{ExecutionContext, ModelProvider};
 use broscribe_pipeline::Env;
 use broscribe_pipeline::import::{ImportOptions, import_file};
 use broscribe_pipeline::retention::{self, Locations, RecordingOutcome, RetentionOptions};
-use broscribe_pipeline::worker::{WorkerOptions, work_queue};
+use broscribe_pipeline::worker::{WorkerOptions, wav_16k_bytes, work_queue};
 use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
 use broscribe_platform::fakes::{
     FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
@@ -125,38 +125,16 @@ impl CaptureEngine for RecoveryCaptureEngine {
     }
 }
 
-fn write_wav(path: &Path, rate: u32, samples: &[f32]) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    let data_len = u32::try_from(samples.len() * 2).unwrap();
-    let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for &x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    fs::write(path, b).unwrap();
-}
-
 fn write_fast_wav(path: &Path, seed: usize) {
     let freqs = [220.0f32, 330.0, 440.0, 660.0];
     let f = freqs[seed % freqs.len()];
     let samples: Vec<f32> = (0..4_800)
         .map(|i| 0.35 * (2.0 * std::f32::consts::PI * f * (i as f32) / 16_000.0).sin())
         .collect();
-    write_wav(path, 16_000, &samples);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, wav_16k_bytes(&samples).unwrap()).unwrap();
 }
 
 fn sha256_file(path: &Path) -> Option<(String, u64)> {

@@ -12,6 +12,7 @@ use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, MeetingId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
+use broscribe_pipeline::worker::wav_16k_bytes;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
@@ -31,33 +32,9 @@ fn resolve_paths(
 #[path = "cli/forget_cleanup.rs"]
 mod forget_cleanup;
 
-/// Encodes 16-bit PCM mono WAV bytes at 16 kHz.
-fn wav_bytes(samples: &[f32]) -> Vec<u8> {
-    let rate: u32 = 16_000;
-    let data_len = u32::try_from(samples.len() * 2).unwrap();
-    let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for &x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    b
-}
-
 /// Writes 16-bit PCM mono WAV at 16 kHz.
 fn write_wav(path: &Path, samples: &[f32]) {
-    std::fs::write(path, wav_bytes(samples)).unwrap();
+    std::fs::write(path, wav_16k_bytes(samples).unwrap()).unwrap();
 }
 
 fn silence(seconds: f64) -> Vec<f32> {
@@ -76,7 +53,7 @@ fn conversation() -> Vec<f32> {
 
 pub(super) fn conversation_wav_bytes() -> &'static [u8] {
     static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    WAV.get_or_init(|| wav_bytes(&conversation()))
+    WAV.get_or_init(|| wav_16k_bytes(&conversation()).unwrap())
 }
 
 type ToneWavCache =
@@ -92,7 +69,7 @@ fn cached_tone_wav(
     if let Some(bytes) = map.lock().unwrap().get(&key) {
         return std::sync::Arc::clone(bytes);
     }
-    let bytes = std::sync::Arc::new(wav_bytes(&build()));
+    let bytes = std::sync::Arc::new(wav_16k_bytes(&build()).unwrap());
     let mut guard = map.lock().unwrap();
     std::sync::Arc::clone(guard.entry(key).or_insert(bytes))
 }
