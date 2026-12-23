@@ -1589,7 +1589,7 @@ impl LibraryView {
         if more {
             self.load_more(cx);
         } else {
-            self.search_now(cx);
+            self.retry_search(cx);
         }
     }
 
@@ -5071,6 +5071,21 @@ mod tests {
         let retried: Vec<&str> = log_entries.iter().skip(calls).map(String::as_str).collect();
         assert_eq!(retried.len(), 1, "{retried:?}");
         assert!(retried[0].contains("--cursor c6"), "{retried:?}");
+        drop(log_entries);
+
+        // A refresh that fails keeps its pages for the next try.
+        fail.store(true, Ordering::SeqCst);
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        vcx.run_until_parked();
+        assert_eq!(listed(&mut vcx), [ids[0].to_string()]);
+        fail.store(false, Ordering::SeqCst);
+        view.update(&mut vcx, |view, cx| {
+            view.retry_transcripts(cx);
+            let search = view.state.read(cx).search();
+            assert_eq!(search.loading(), Some(Load::Refresh));
+        });
+        vcx.run_until_parked();
+        assert_eq!(listed(&mut vcx).len(), 3);
     }
 
     #[gpui::test]
