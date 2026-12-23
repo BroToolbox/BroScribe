@@ -2579,9 +2579,10 @@ impl SettingsView {
                 self.templates.update(cx, |view, cx| view.load(cx));
             }
             SettingsPage::AiTools => self.agents.update(cx, |view, cx| view.reload(cx)),
-            SettingsPage::Calendars => self
-                .integrations
-                .update(cx, |view, cx| view.set_window_target(None, cx)),
+            SettingsPage::Calendars => self.integrations.update(cx, |view, cx| {
+                view.set_window_target(None, cx);
+                view.reload(cx);
+            }),
             SettingsPage::Notifications => self.load_notifications_permission(cx),
             SettingsPage::Privacy => {
                 self.providers.update(cx, |view, cx| view.reload(cx));
@@ -2667,6 +2668,9 @@ impl SettingsView {
         }
         if self.window_page == page {
             clear_pending_page(cx);
+            if matches!(follow_up, SettingsPageFollowUp::CalendarProvider(_)) {
+                self.integrations.update(cx, |view, cx| view.reload(cx));
+            }
             self.apply_page_follow_up(follow_up, focus_content, window, cx);
             return true;
         }
@@ -5734,6 +5738,30 @@ mod tests {
             ),
             (vec!["integrations status".to_owned()], 0, 0)
         );
+        // A provider asked for on the open page reads again; and a read that
+        // Privacy started doesn't stand in for the one of Calendars.
+        let calendar_reads = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            let (commands, ..) = counts(visual);
+            commands
+                .iter()
+                .filter(|command| *command == "integrations status")
+                .count()
+        };
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let google = SettingsPageFollowUp::CalendarProvider("google".into());
+                view.request_page_with_follow_up(Calendars, false, google, window, cx)
+            })
+        });
+        assert_eq!(calendar_reads(visual), 1);
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(Privacy, window, cx);
+                view.set_page(Calendars, window, cx);
+            })
+        });
+        assert_eq!(calendar_reads(visual), 2);
     }
 
     /// Settings covers Meetings without changing the route: its text search

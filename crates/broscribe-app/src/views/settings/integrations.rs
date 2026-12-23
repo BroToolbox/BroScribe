@@ -2237,10 +2237,6 @@ impl IntegrationsView {
             self.advanced = is_direct(provider.as_deref());
             self.target = provider;
         }
-        // Opening the page at a provider sets the target twice; one read serves both.
-        if !self.model.status_loading {
-            self.reload(cx);
-        }
         cx.notify();
     }
 
