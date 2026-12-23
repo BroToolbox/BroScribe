@@ -113,6 +113,7 @@ fn on_button_press<V: 'static>(
 /// in light (none in dark). Disabled, it is muted: the muted fill and the
 /// secondary ink at full opacity, without the shadow, never a faded violet.
 /// Pass the same `disabled` the button is given.
+#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub fn primary(button: Button, disabled: bool, cx: &App) -> Button {
     let theme = cx.theme();
     let (muted, label) = (theme.muted, theme.muted_foreground);
@@ -545,6 +546,7 @@ fn choice_radio(
     let choose = option.choose.clone();
     let allow_reselect = option.allow_reselect && checked && !disabled;
     let reselect_click = choose.clone();
+    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
     let radio = gpui::base::Radio::new(id)
         .accessibility_label(
             option
@@ -627,6 +629,7 @@ fn segmented_choice(
     let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
     let choose = option.choose;
     let reselect_click = choose.clone();
+    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
     let radio = gpui::base::Radio::new(option.id)
         .accessibility_label(
             option
@@ -760,6 +763,7 @@ pub(crate) fn on_keyboard_focus<V: 'static>(
 /// size from the container, not the item: give the container
 /// [`SetSize::set_size`] too.
 pub(crate) trait InSet: gpui::StatefulInteractiveElement + Sized {
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
     fn in_set(self, index: usize, count: usize) -> Self {
         self.aria_position_in_set(index).aria_size_of_set(count)
     }
@@ -770,6 +774,7 @@ impl<E: gpui::StatefulInteractiveElement + Sized> InSet for E {}
 /// The number of items in the list, group or tab list this container owns
 /// (see [`InSet`]).
 pub(crate) trait SetSize: gpui::StatefulInteractiveElement + Sized {
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
     fn set_size(self, count: usize) -> Self {
         self.aria_size_of_set(count)
     }

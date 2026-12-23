@@ -45,6 +45,10 @@ const DISPLAY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// always-visible scroll bars) and installs the BroScribe theme in the
 /// system's current appearance. Call once, before the first window opens; each
 /// window then follows appearance changes through [`follow_appearance`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that sets GPUI and its motion up"
+)]
 pub fn init(cx: &mut App) {
     gpui::init(cx);
     super::kit::bind_text_keys(cx);

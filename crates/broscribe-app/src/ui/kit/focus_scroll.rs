@@ -223,9 +223,10 @@ pub(crate) fn focus_list_item(
 /// measured on its first frame: the wheel could not go further.
 pub(crate) const LIST_OVERDRAW: Pixels = px(200.);
 
-/// The state of a kit virtual list (a source check holds every list to it):
+/// The state of a kit virtual list (clippy.toml holds every list to it):
 /// it lays out at least [`LIST_OVERDRAW`] past its viewport, so the wheel
 /// reaches every row.
+#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn list_state(alignment: gpui::ListAlignment, overdraw: Pixels) -> ListState {
     ListState::new(0, alignment, overdraw.max(LIST_OVERDRAW))
 }
@@ -271,6 +272,7 @@ pub(super) fn out_of_sight<R>(window: &mut Window, f: impl FnOnce(&mut Window) -
 /// The list as a whole is a reveal target for any scroll area around it.
 /// Tab and Shift+Tab move through its items whether they are drawn or not
 /// (see `list_tab`).
+#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn virtual_list(
     id: impl Into<ElementId>,
     state: &ListState,
@@ -396,6 +398,7 @@ fn ring_room(style: &mut StyleRefinement, vertical: bool) {
 
 /// gpui-component's uniform-height virtual rows as a reveal scope over the
 /// rows' scroll handle.
+#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn virtual_rows<R: IntoElement, V: gpui::Render>(
     view: gpui::Entity<V>,
     id: impl Into<ElementId>,
@@ -667,6 +670,7 @@ impl Element for ScrollArea {
         None
     }
 
+    #[expect(clippy::disallowed_methods, reason = "the kit's scroll area")]
     fn request_layout(
         &mut self,
         id: Option<&GlobalElementId>,

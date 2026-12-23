@@ -1,5 +1,7 @@
 //! BroScribe's text styles, expressed in rems so they follow reading size.
 
+#![expect(clippy::disallowed_methods, reason = "the type scale itself")]
+
 use std::sync::{Arc, LazyLock};
 
 use gpui::{FontFeatures, FontWeight, Styled, rems};

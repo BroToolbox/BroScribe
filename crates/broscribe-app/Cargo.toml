@@ -71,11 +71,12 @@ broscribe-pipeline.workspace = true
 # Real CLI JSON replies for desktop recovery and refusal tests.
 broscribe-cli = { path = "../broscribe-cli", features = ["test-support"] }
 
-# The motion source test (ui.rs) parses the app's sources to leave out
-# test-only code and match on the rest's syntax tree; the versions GPUI's proc
-# macros already lock (no new crate). Span locations give each finding its line.
+# The source tests (ui/scroll_regions.rs, ui/tests/copy_gates.rs) parse the
+# app's sources to leave out test-only code and match on the rest's syntax
+# tree; the versions GPUI's proc macros already lock (no new crate). Span
+# locations give each finding its line.
 proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
-syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "visit", "visit-mut"] }
+syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 
 [lints]
 workspace = true

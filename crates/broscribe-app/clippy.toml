@@ -1,0 +1,71 @@
+# Calls the app makes in one place only, or never. Clippy resolves each path, so an import, an
+# alias, a glob or a macro cannot hide one; a path that no longer exists fails the build. The one
+# place that may make a call says so with `#[expect(clippy::disallowed_methods)]`, which fails in
+# turn when the call is gone. Tests may use all of them (`lib.rs`).
+
+disallowed-types = [
+  # Redraw budget (docs/design.md §4.2): a wait is a status line with words.
+  { path = "gpui_component::spinner::Spinner", reason = "it requests frames while it shows; show a wait as a status line with words" },
+  { path = "gpui_component::skeleton::Skeleton", reason = "it requests frames while it shows; show a wait as a status line with words" },
+  { path = "gpui_component::shimmer::ShimmerText", reason = "it requests frames while it shows; show a wait as a status line with words" },
+  { path = "gpui_component::shimmer::ShimmerStyle", reason = "it requests frames while it shows; show a wait as a status line with words" },
+  { path = "gpui::Animation", reason = "states swap at once; nothing animates" },
+  { path = "gpui::SpringAnimation", reason = "states swap at once; nothing animates" },
+]
+
+disallowed-methods = [
+  # Redraw budget: nothing animates or asks for frames.
+  { path = "gpui::AnimationExt::with_animation", reason = "states swap at once; nothing animates" },
+  { path = "gpui::AnimationExt::with_animations", reason = "states swap at once; nothing animates" },
+  { path = "gpui::AnimationExt::with_spring", reason = "states swap at once; nothing animates" },
+  { path = "gpui::Window::request_animation_frame", reason = "repaint only when state changes" },
+  { path = "gpui_base::Transition::reduced_motion", reason = "it can bypass ui::theme::init, which turns motion off" },
+  { path = "gpui_component::button::Button::loading", reason = "it shows a spinner; show a wait as a status line with words" },
+  { path = "gpui_component::input::InputGroupButton::loading", reason = "it shows a spinner; show a wait as a status line with words" },
+  { path = "gpui_component::marker::Marker::loading", reason = "it shimmers; show a wait as a status line with words" },
+  { path = "gpui_component::progress::Progress::loading", reason = "it animates; show a wait as a status line with words" },
+  { path = "gpui_component::progress::ProgressCircle::loading", reason = "it animates; show a wait as a status line with words" },
+  { path = "gpui_kit::init", reason = "every entry point goes through ui::theme::init" },
+  { path = "gpui_base::set_reduce_motion_preference", reason = "ui::theme::init sets it" },
+  { path = "gpui::App::set_reduce_motion", reason = "ui::theme::init sets it" },
+
+  # Windows and messages.
+  { path = "gpui::Window::remove_window", reason = "close through ui::windows::close_window_checked, which asks about unsaved work" },
+  { path = "gpui::Window::prompt", reason = "use a kit notice or dialog" },
+  { path = "gpui::AsyncWindowContext::prompt", reason = "use a kit notice or dialog" },
+
+  # Kit components.
+  { path = "gpui::Styled::cursor_pointer", reason = "only links use a hand cursor" },
+  { path = "gpui_component::button::ButtonVariants::primary", reason = "use kit::primary, which mutes a disabled action and gives the rest its shadow" },
+  { path = "gpui::StatefulInteractiveElement::aria_position_in_set", reason = "use kit::InSet::in_set, which counts from 0" },
+  { path = "gpui::StatefulInteractiveElement::aria_size_of_set", reason = "use kit::InSet::in_set on an item and kit::SetSize::set_size on its list" },
+  { path = "gpui_base::Radio::set_position", reason = "it counts from 1, unlike kit::InSet; use the kit's radios" },
+  { path = "gpui_base::Tab::set_position", reason = "it counts from 1, unlike kit::InSet; use the kit's tabs" },
+
+  # Type scale (docs/design.md §4.2): a view picks a role, not a size.
+  { path = "gpui::Styled::text_size", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_xs", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_sm", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_base", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_lg", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_xl", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_2xl", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::text_3xl", reason = "use a shared TextRole" },
+  { path = "gpui::Styled::line_height", reason = "use a shared TextRole" },
+
+  # Keyboard focus in scroll areas (docs/design.md): the kit reveals the focused control.
+  { path = "gpui::StatefulInteractiveElement::overflow_scroll", reason = "scroll through kit::scroll_y" },
+  { path = "gpui::StatefulInteractiveElement::overflow_x_scroll", reason = "scroll through kit::scroll_y" },
+  { path = "gpui::StatefulInteractiveElement::overflow_y_scroll", reason = "scroll through kit::scroll_y" },
+  { path = "gpui_component::scroll::ScrollableElement::overflow_scrollbar", reason = "scroll through kit::scroll_y" },
+  { path = "gpui_component::scroll::ScrollableElement::overflow_x_scrollbar", reason = "scroll through kit::scroll_y" },
+  { path = "gpui_component::scroll::ScrollableElement::overflow_y_scrollbar", reason = "scroll through kit::scroll_y" },
+  { path = "gpui_component::scroll::ScrollableElement::scrollbar", reason = "it also scrolls on Tab; use kit::vertical_scrollbar" },
+  { path = "gpui_component::scroll::ScrollableElement::vertical_scrollbar", reason = "it also scrolls on Tab; use kit::vertical_scrollbar" },
+  { path = "gpui_component::scroll::ScrollableElement::horizontal_scrollbar", reason = "it also scrolls on Tab; use kit::vertical_scrollbar" },
+  { path = "gpui::list", reason = "use kit::virtual_list" },
+  { path = "gpui::uniform_list", reason = "use kit::virtual_rows" },
+  { path = "gpui_base::v_virtual_list", reason = "use kit::virtual_rows" },
+  { path = "gpui_base::h_virtual_list", reason = "use kit::virtual_rows" },
+  { path = "gpui::ListState::new", reason = "use kit::list_state, which lays out rows past the viewport so the wheel reaches every row" },
+]

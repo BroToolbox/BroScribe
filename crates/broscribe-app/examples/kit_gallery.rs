@@ -549,6 +549,10 @@ impl Gallery {
 }
 
 impl Render for Gallery {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a local preview, never shipped; the kit's scroll area is private"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reading = if self.largest {
             ReadingSize::Largest

@@ -454,6 +454,7 @@ fn link_elements(
                     .id(SharedString::from(format!("{}-{i}-row-{k}", links.id)))
                     .debug_selector(move || format!("{id}-{i}-row-{k}"))
             };
+            #[expect(clippy::disallowed_methods, reason = "a link")]
             let el = el
                 .w(row.size.width)
                 .h(row.size.height)
