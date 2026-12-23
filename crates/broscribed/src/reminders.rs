@@ -639,8 +639,8 @@ fn mark_digest(s: &Shared, mark: impl FnOnce(&mut Watermarks)) {
     reminders.save();
 }
 
-/// Open actions owned by Me (the owner speaker named as the person marked
-/// `is_self`) due `today`, from the index. No Me, or no index yet: none.
+/// Open actions assigned to Me (the person marked `is_self`) due `today`, from
+/// the index. No Me, or no index yet: none.
 fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_core::Result<usize> {
     let Some(me) = lib.self_person()? else {
         return Ok(0);
@@ -655,12 +655,7 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
     Ok(index
         .open_actions_due_on(today)?
         .iter()
-        .filter(|item| {
-            item.due == Some(today)
-                && (item.owner_speaker.is_some()
-                    || item.source == broscribe_core::index::ActionSource::Manual)
-                && item.owner_person_id.as_ref() == Some(&me.id)
-        })
+        .filter(|item| item.owner_person_id.as_ref() == Some(&me.id))
         .count())
 }
 
@@ -921,5 +916,47 @@ mod tests {
         assert_eq!(Reminders::load(dir.path()).marks, reminders.marks);
         std::fs::write(dir.path().join(STATE_FILE), b"{not json").unwrap();
         assert_eq!(Reminders::load(dir.path()).marks, Watermarks::default());
+    }
+
+    #[test]
+    fn the_actions_digest_counts_only_actions_assigned_to_me() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path()).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+        let id = |id| broscribe_core::PersonId::parse(id).unwrap();
+        let mut me = broscribe_core::schema::Person::new(id("p-0a0a0a"), "Robin Sample");
+        me.is_self = true;
+        let other = broscribe_core::schema::Person::new(id("p-0b0b0b"), "Kim Sample");
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            broscribe_core::MeetingId::parse("m-0c0c0c").unwrap(),
+            broscribe_core::schema::Source::Import,
+            at(10, 0, 0).fixed_offset(),
+        );
+        let action = |id: &str, owner: &str| {
+            serde_json::json!({"id": id, "text": "Send the plan", "owner_name": owner, "due": today})
+        };
+        meeting.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "fake", "created_at": "2026-03-01T12:00:00Z",
+                // The owner picker stores a person label, never a speaker.
+                "line_people": {"P1": me.id, "P2": other.id},
+                "actions": [
+                    action("a-mine", "P1"),
+                    action("a-other", "P2"),
+                    // A written name is not an assignment.
+                    action("a-written", &me.name),
+                ],
+            }))
+            .unwrap(),
+        );
+        lib.write(|tx| {
+            tx.save_person(&me)?;
+            tx.save_person(&other)?;
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            broscribe_core::index::Index::rebuild(tx)
+        })
+        .unwrap();
+        assert_eq!(actions_due(&lib, today).unwrap(), 1);
     }
 }
