@@ -565,23 +565,97 @@ pub fn reader_for_app<'a>(rules: &'a [ReaderRule], native_id: &str) -> Option<&'
     rules.iter().find(|rule| rule.matches_app(native_id))
 }
 
+/// The browsers `meet.toml` is read in, in match order: rule ID, native app
+/// identities as in `detect.toml`, `manual_accessibility` (Chromium only) and
+/// whether the rule was verified in that browser.
+const MEET_BROWSERS: [(&str, &[&str], bool, bool); 6] = [
+    (
+        "meet-chrome",
+        &[
+            "com.google.Chrome",
+            "com.google.Chrome.app.*",
+            "chrome",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "org.chromium.Chromium",
+            "chrome.exe",
+        ],
+        true,
+        false,
+    ),
+    (
+        "meet-edge",
+        &[
+            "com.microsoft.edgemac",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "msedge",
+            "com.microsoft.Edge",
+            "msedge.exe",
+        ],
+        true,
+        false,
+    ),
+    ("meet-safari", &["com.apple.Safari"], false, false),
+    (
+        "meet-brave",
+        &[
+            "com.brave.Browser",
+            "brave-browser",
+            "brave-browser-stable",
+            "brave",
+            "brave.exe",
+        ],
+        true,
+        false,
+    ),
+    (
+        "meet-arc",
+        &["company.thebrowser.Browser", "arc.exe"],
+        true,
+        false,
+    ),
+    (
+        "meet-vivaldi",
+        &[
+            "com.vivaldi.Vivaldi",
+            "vivaldi",
+            "vivaldi-stable",
+            "vivaldi-bin",
+            "vivaldi.exe",
+        ],
+        true,
+        false,
+    ),
+];
+
 fn parse_builtin_rules() -> Result<Vec<Arc<ReaderRule>>> {
-    [
-        include_str!("../readers/teams.toml"),
-        include_str!("../readers/zoom.toml"),
-        include_str!("../readers/meet-chrome.toml"),
-        include_str!("../readers/meet-edge.toml"),
-        include_str!("../readers/meet-safari.toml"),
-        include_str!("../readers/meet-brave.toml"),
-        include_str!("../readers/meet-arc.toml"),
-        include_str!("../readers/meet-vivaldi.toml"),
+    let meet = ReaderRule::parse(include_str!("../readers/meet.toml"))?;
+    let mut rules = vec![
+        ReaderRule::parse(include_str!("../readers/teams.toml"))?,
+        ReaderRule::parse(include_str!("../readers/zoom.toml"))?,
+    ];
+    rules.extend(
+        MEET_BROWSERS.map(
+            |(id, bundle_ids, manual_accessibility, verified)| ReaderRule {
+                id: id.into(),
+                bundle_ids: bundle_ids.iter().map(|&b| b.into()).collect(),
+                verified,
+                manual_accessibility,
+                ..meet.clone()
+            },
+        ),
+    );
+    for raw in [
         include_str!("../readers/slack.toml"),
         include_str!("../readers/discord.toml"),
         include_str!("../readers/webex.toml"),
-    ]
-    .into_iter()
-    .map(|raw| ReaderRule::parse(raw).map(Arc::new))
-    .collect()
+    ] {
+        rules.push(ReaderRule::parse(raw)?);
+    }
+    Ok(rules.into_iter().map(Arc::new).collect())
 }
 
 /// Shared, process-wide memoized built-in reader rules so attaching a reader
