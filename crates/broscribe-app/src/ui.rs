@@ -15177,62 +15177,70 @@ mod tests {
         assert!(draw(cx).is_empty());
     }
 
-    /// Every Rust source file that can contain shipping UI, with its path under `src`.
-    fn interface_sources() -> &'static [(String, String)] {
-        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-        SOURCES.get_or_init(|| rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")))
+    /// A source file as the text checks below read it, each form with
+    /// `#[cfg(test)]` items and log calls blanked.
+    struct Source {
+        /// Its path under the app's `src`, or `<crate>/<path>`.
+        name: String,
+        /// Without comments, offsets and lines as in the original.
+        text: String,
+        /// Without comments and strings.
+        code: String,
+        /// `code` without whitespace.
+        compact: String,
+        /// Each string literal with its line.
+        literals: Vec<(usize, String)>,
     }
 
-    fn rust_sources(src: &Path) -> Vec<(String, String)> {
-        fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, found);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    found.push(path);
-                }
+    impl Source {
+        fn new(name: String, source: &str) -> Self {
+            let (text, code) = shipping_text(source);
+            Self {
+                name,
+                compact: code.chars().filter(|ch| !ch.is_whitespace()).collect(),
+                literals: shipping_literals(&text),
+                text,
+                code,
             }
         }
-        let mut files = Vec::new();
-        collect(src, &mut files);
-        files.sort();
-        files
-            .into_iter()
-            .filter_map(|path| {
-                let name = path
-                    .strip_prefix(src)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if matches!(
-                    name.as_str(),
-                    "test_support.rs"
-                        | "ui/tests/copy_gates.rs"
-                        | "ui/transient_editors.rs"
-                        | "ui/scroll_regions.rs"
-                        | "ui/tab_stop_rules.rs"
-                        | "ui/kit/focus_harness.rs"
-                        | "ui/kit/focus_probe_tests.rs"
-                        | "ui/u56_tests.rs"
-                ) {
-                    return None;
+    }
+
+    /// The shipping sources of the app, then of the agent and the platform
+    /// crates, whose English texts the app can show.
+    fn sources() -> &'static [Source] {
+        static SOURCES: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
+        SOURCES.get_or_init(|| {
+            let mut sources: Vec<_> = scroll_regions::shipping()
+                .map(|(name, source)| Source::new(name.clone(), source))
+                .collect();
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            for entry in std::fs::read_dir(crates).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "broscribed" || name.starts_with("broscribe-platform-") {
+                    sources.extend(
+                        scroll_regions::rust_sources(&entry.path().join("src"))
+                            .iter()
+                            .filter(|(path, _)| scroll_regions::ships(path))
+                            .map(|(path, source)| Source::new(format!("{name}/{path}"), source)),
+                    );
                 }
-                Some((name, std::fs::read_to_string(&path).unwrap()))
-            })
-            .collect()
+            }
+            sources
+        })
+    }
+
+    fn app_sources() -> impl Iterator<Item = &'static Source> {
+        sources()
+            .iter()
+            .filter(|source| !source.name.starts_with("broscribe"))
     }
 
     #[test]
     fn choice_labels_do_not_draw_radio_or_checkbox_glyphs() {
         let forbidden = ['\u{2611}', '\u{2610}', '\u{25c9}', '\u{25cb}'];
-        for (path, source) in interface_sources() {
-            assert!(
-                !source
-                    .chars()
-                    .any(|character| forbidden.contains(&character)),
-                "{path}"
-            );
+        for Source { name, text, .. } in app_sources() {
+            assert!(!text.contains(forbidden), "{name}");
         }
     }
 
@@ -15268,8 +15276,7 @@ mod tests {
             // walks the dialog, and the harness fails on an unnamed one).
             ("views/generate.rs", "options_content"),
         ];
-        for (name, source) in interface_sources() {
-            let code = strip_comments_and_strings(&shipping_text(source));
+        for Source { name, code, .. } in app_sources() {
             for method in [".open_dialog(", ".open_alert_dialog("] {
                 for (start, _) in code.match_indices(method) {
                     let call = balanced(&code[start + method.len() - 1..], '(', ')');
@@ -15293,11 +15300,12 @@ mod tests {
     /// row, places it from 0 and names and sizes its list.
     #[test]
     fn every_dropdown_row_is_drawn_by_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for (start, _) in code.match_indices("implSearchableListDelegatefor") {
                 let body = balanced(&code[start..], '{', '}');
                 assert!(
@@ -15316,11 +15324,12 @@ mod tests {
     /// keeps it inside the window).
     #[test]
     fn every_dialog_takes_its_width_in_rems() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for method in [".open_dialog(", ".open_alert_dialog("] {
                 for (start, _) in code.match_indices(method) {
                     let call = balanced(&code[start + method.len() - 1..], '(', ')');
@@ -15367,11 +15376,12 @@ mod tests {
             "Role::MenuBar",
             "Role::MenuListPopup",
         ];
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for toolkit in TOOLKIT {
                 assert!(
                     !code.contains(toolkit),
@@ -15399,11 +15409,10 @@ mod tests {
     #[test]
     fn selection_reveals_on_focus_wait_for_the_keyboard() {
         const REVEALS: &[&str] = &["scroll_to", "reveal", "show_selection", "show_list_item"];
-        for (name, source) in interface_sources() {
+        for Source { name, code, .. } in app_sources() {
             if name == "ui/kit.rs" {
                 continue;
             }
-            let code = strip_comments_and_strings(&shipping_text(source));
             for (start, _) in code.match_indices(".on_focus(") {
                 let call = balanced(&code[start + ".on_focus".len()..], '(', ')');
                 assert!(
@@ -15421,11 +15430,12 @@ mod tests {
     /// clearly wider than a radio's own.
     #[test]
     fn radio_rows_space_their_options_through_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for (start, _) in code.match_indices("ChoiceGroup::new(") {
                 let call = balanced(&code[start..], '(', ')');
                 let after = &code[start + code[start..].find('(').unwrap_or(0) + call.len()..];
@@ -15458,11 +15468,12 @@ mod tests {
 
     #[test]
     fn custom_focus_styles_come_from_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for method in [".focus(", ".focus_visible(", ".focus_within("] {
                 for tail in code.split(method).skip(1) {
                     // FocusHandle::focus moves focus. Builder calls style it.
@@ -15489,11 +15500,12 @@ mod tests {
     /// button the kit fills.
     #[test]
     fn destructive_openers_use_outline() {
-        for (name, source) in interface_sources() {
-            let production: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: production,
+            ..
+        } in app_sources()
+        {
             if name != "ui/kit.rs" {
                 assert!(
                     production
@@ -15843,10 +15855,9 @@ mod tests {
         bytes.len()
     }
 
-    /// Byte ranges of `source` taken by items gated under `#[cfg(test)]`
-    /// (or `#[cfg(all(test, ...))]`).
-    fn test_item_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
-        let clean = strip_comments_and_strings(source);
+    /// Byte ranges of `clean` (a source without comments and strings) taken by
+    /// items gated under `#[cfg(test)]` (or `#[cfg(all(test, ...))]`).
+    fn test_item_ranges(clean: &str) -> Vec<std::ops::Range<usize>> {
         let bytes = clean.as_bytes();
         let mut ranges = Vec::new();
         let mut i = 0;
@@ -15865,10 +15876,9 @@ mod tests {
         ranges
     }
 
-    /// Byte ranges of `source` taken by `tracing::…!(…)` calls: the log may
+    /// Byte ranges of `clean` taken by `tracing::…!(…)` calls: the log may
     /// carry an error's code (WRT-04), visible text may not.
-    fn log_call_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
-        let clean = strip_comments_and_strings(source);
+    fn log_call_ranges(clean: &str) -> Vec<std::ops::Range<usize>> {
         let bytes = clean.as_bytes();
         let mut ranges = Vec::new();
         for (at, _) in clean.match_indices("tracing::") {
@@ -15895,70 +15905,36 @@ mod tests {
         ranges
     }
 
-    /// `source` as it ships, with its words: comments, `#[cfg(test)]` items
-    /// and log calls blanked, string literals kept, offsets and lines as in
+    /// `source` as it ships, without comments, `#[cfg(test)]` items and log
+    /// calls, then the same without strings. Offsets and lines are those of
     /// the original.
-    fn shipping_text(source: &str) -> String {
+    fn shipping_text(source: &str) -> (String, String) {
         let mut text = strip_comments(source);
-        for range in test_item_ranges(source)
+        let mut code = strip_comments_and_strings(source);
+        for range in test_item_ranges(&code)
             .into_iter()
-            .chain(log_call_ranges(source))
+            .chain(log_call_ranges(&code))
         {
             let mut blank = String::with_capacity(range.len());
             push_blanked(&mut blank, &text[range.clone()]);
-            text.replace_range(range, &blank);
+            text.replace_range(range.clone(), &blank);
+            code.replace_range(range, &blank);
         }
-        text
+        (text, code)
     }
 
-    fn shipping_literals(source: &str) -> Vec<(usize, String)> {
-        let shipping = shipping_text(source);
+    /// The string literals of `text`, each with its line and its whitespace
+    /// folded.
+    fn shipping_literals(text: &str) -> Vec<(usize, String)> {
         let mut literals = Vec::new();
-        // Preserve the original line number before normalising multiline copy.
-        strip_source(&shipping, true, |range| {
-            let line = shipping[..range.start]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            let words = shipping[range].replace("\\\n", " ");
+        let (mut line, mut counted) = (1, 0);
+        strip_source(text, true, |range| {
+            line += text[counted..range.start].matches('\n').count();
+            counted = range.start;
+            let words = text[range].replace("\\\n", " ");
             literals.push((line, words.split_whitespace().collect::<Vec<_>>().join(" ")));
         });
         literals
-    }
-
-    fn copy_sources() -> &'static [(String, String)] {
-        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-        SOURCES.get_or_init(|| {
-            let mut sources = interface_sources().to_vec();
-            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-            for entry in std::fs::read_dir(crates).unwrap() {
-                let entry = entry.unwrap();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == "broscribed" || name.starts_with("broscribe-platform-") {
-                    sources.extend(
-                        rust_sources(&entry.path().join("src"))
-                            .into_iter()
-                            .filter(|(path, _)| !path.ends_with("/tests.rs"))
-                            .map(|(path, source)| (format!("{name}/{path}"), source)),
-                    );
-                }
-            }
-            sources
-        })
-    }
-
-    type ShippingLiteralsEntry = (String, Vec<(usize, String)>);
-
-    fn copy_shipping_literals() -> &'static [ShippingLiteralsEntry] {
-        static LITERALS: std::sync::OnceLock<Vec<ShippingLiteralsEntry>> =
-            std::sync::OnceLock::new();
-        LITERALS.get_or_init(|| {
-            copy_sources()
-                .iter()
-                .map(|(path, source)| (path.clone(), shipping_literals(source)))
-                .collect()
-        })
     }
 
     fn retired_words(words: &str) -> Option<&'static str> {
@@ -16024,7 +16000,8 @@ mod tests {
             let email = "email";
             let wrong_case = "BroScribe agent";
         "#;
-        let findings: Vec<_> = shipping_literals(source)
+        let findings: Vec<_> = Source::new("probe.rs".into(), source)
+            .literals
             .into_iter()
             .filter_map(|(line, words)| retired_words(&words).map(|word| (line, word)))
             .collect();
@@ -16034,11 +16011,12 @@ mod tests {
     #[test]
     fn visible_units_use_the_shared_formatters() {
         let mut findings = Vec::new();
-        for (path, literals) in copy_shipping_literals() {
+        for source in sources() {
+            let path = &source.name;
             if path == "ui/format.rs" {
                 continue;
             }
-            for (line, words) in literals {
+            for (line, words) in &source.literals {
                 if words.contains("}%")
                     || words.contains("} %")
                     || words.contains("(s)")
@@ -16064,8 +16042,9 @@ mod tests {
     #[test]
     fn no_debug_format_in_views() {
         let mut findings = Vec::new();
-        for (path, source) in interface_sources() {
-            for (line, words) in shipping_literals(source) {
+        for source in app_sources() {
+            let path = &source.name;
+            for (line, words) in &source.literals {
                 // These are element IDs. Their names are stable for snapshots.
                 if matches!(
                     (path.as_str(), words.as_str()),
@@ -16120,9 +16099,9 @@ mod tests {
     #[test]
     fn text_containers_follow_rem_height_and_use_bundled_inter_weights() {
         let mut findings = Vec::new();
-        for (path, source) in interface_sources() {
-            let shipping = strip_comments_and_strings(&shipping_text(source));
-            let mut code: String = shipping.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for source in app_sources() {
+            let path = &source.name;
+            let mut code = source.compact.clone();
             if path == "ui/kit.rs" {
                 // The decorative visor face and meter segments pack art, not text.
                 code = code
@@ -16285,9 +16264,9 @@ mod tests {
         arguments
     }
 
-    /// [`raw_errors_in`] of `source` as it ships, but the lines marked
+    /// [`raw_errors_in`] of `text` (`source` as it ships), but the lines marked
     /// [`RAW_TEXT_ALLOWED`] (on the line, or alone on the line above).
-    fn raw_errors(source: &str) -> Vec<(usize, &'static str)> {
+    fn raw_errors(source: &str, text: &str) -> Vec<(usize, &'static str)> {
         let lines: Vec<&str> = source.lines().collect();
         let allowed = |line: usize| {
             let marked = |n: usize| {
@@ -16298,7 +16277,7 @@ mod tests {
             };
             marked(line) || (marked(line - 1) && lines[line - 2].trim_start().starts_with("//"))
         };
-        raw_errors_in(&shipping_text(source))
+        raw_errors_in(text)
             .into_iter()
             .filter(|&(line, _)| !allowed(line))
             .collect()
@@ -16310,26 +16289,11 @@ mod tests {
     /// the log, Copy details and Diagnostics.
     #[test]
     fn views_show_no_raw_error_or_code() {
-        let sources = interface_sources();
-        let views: Vec<_> = sources
-            .iter()
-            .filter(|(name, _)| name.starts_with("views/") || name == "state.rs")
-            .collect();
-        for scanned in [
-            "views/setup/mod.rs",
-            "views/meeting/mod.rs",
-            "views/panel/mod.rs",
-            "state.rs",
-        ] {
-            assert!(
-                views.iter().any(|(name, _)| name == scanned),
-                "{scanned} was not read"
-            );
-        }
-        let found: Vec<String> = views
-            .iter()
-            .flat_map(|(name, source)| {
-                raw_errors(source)
+        let found: Vec<String> = scroll_regions::shipping()
+            .zip(app_sources())
+            .filter(|((name, _), _)| name.starts_with("views/") || name == "state.rs")
+            .flat_map(|((name, raw), source)| {
+                raw_errors(raw, &source.text)
                     .into_iter()
                     .map(move |(line, what)| format!("{name}:{line} shows {what}"))
             })
@@ -16344,6 +16308,8 @@ mod tests {
 
     #[test]
     fn the_raw_error_scan_finds_interpolations_and_spares_logs_and_tests() {
+        let shipped = |code: &str| shipping_text(code).0;
+        let marked = |code: &str| raw_errors(code, &shipped(code));
         for (code, what) in [
             ("format!(\"Cannot read people: {e}\")", "{e}"),
             ("format!(\"Search failed: {error}\")", "{error}"),
@@ -16384,11 +16350,11 @@ mod tests {
             ("format!(\"Couldn't read it: {error:?}\")", "{error:"),
             ("format!(\"Couldn't read it: {err:#?}\")", "{err:"),
         ] {
-            assert_eq!(raw_errors_in(&shipping_text(code)), [(1, what)], "{code}");
+            assert_eq!(raw_errors_in(&shipped(code)), [(1, what)], "{code}");
         }
         // Debug of an error is found once, as before.
         assert_eq!(
-            raw_errors_in(&shipping_text("format!(\"Group catalog: {:?}\", error)")),
+            raw_errors_in(&shipped("format!(\"Group catalog: {:?}\", error)")),
             [(1, "an error as a format argument"), (1, "{:?}")]
         );
         // A reviewed use is marked on its line or alone on the line above.
@@ -16396,15 +16362,15 @@ mod tests {
             "SharedString::from(format!(\"x-{kind:?}\")) // raw-text-allowed: an element id",
             "// raw-text-allowed: SYS-63 (U20) words it.\nformat!(\"Google \u{b7} {:?}\", s)",
         ] {
-            assert!(raw_errors(code).is_empty(), "{code}");
+            assert!(marked(code).is_empty(), "{code}");
         }
         // A marker covers its own line and the next one only.
         assert_eq!(
-            raw_errors("// raw-text-allowed: x\nfine()\nformat!(\"{:?}\", s)"),
+            marked("// raw-text-allowed: x\nfine()\nformat!(\"{:?}\", s)"),
             [(3, "{:?}")]
         );
         assert_eq!(
-            raw_errors("let a = 1; // raw-text-allowed: x\nformat!(\"{:?}\", s)"),
+            marked("let a = 1; // raw-text-allowed: x\nformat!(\"{:?}\", s)"),
             [(2, "{:?}")]
         );
         for code in [
@@ -16424,7 +16390,7 @@ mod tests {
             "format!(\"{{literal}}\")",
             "if let Some(x) = y.ok()? {}",
         ] {
-            assert!(raw_errors_in(&shipping_text(code)).is_empty(), "{code}");
+            assert!(raw_errors_in(&shipped(code)).is_empty(), "{code}");
         }
         let source = "\
 fn shown() -> String { failure_text(\"Couldn\u{2019}t\", &cause, \"\") }\n\
@@ -16439,7 +16405,7 @@ struct S {\n\
     fake: u8,\n\
 }\n\
 fn late() -> String { format!(\"{error}\") }\n";
-        assert_eq!(raw_errors_in(&shipping_text(source)), [(12, "{error}")]);
+        assert_eq!(raw_errors_in(&shipped(source)), [(12, "{error}")]);
     }
 
     #[gpui::test]

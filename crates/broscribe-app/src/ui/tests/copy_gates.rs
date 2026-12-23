@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use super::{copy_shipping_literals, retired_words};
+use super::{retired_words, sources};
 use crate::i18n::{ALL_ENTRIES, Locale};
-use crate::ui::scroll_regions::{shipping, test_only};
+use crate::ui::scroll_regions::{rust_sources, shipping, test_only};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -214,11 +214,12 @@ fn troubleshooting_syntax(text: &str) -> bool {
 #[test]
 fn agent_and_platform_texts_follow_the_copy_rules() {
     let mut findings = Vec::new();
-    for (path, literals) in copy_shipping_literals() {
+    for source in sources() {
+        let path = &source.name;
         if !path.starts_with("broscribe") {
             continue;
         }
-        for (line, words) in literals {
+        for (line, words) in &source.literals {
             // A session purpose and two flags on disk and on the command line.
             let protocol = path == "broscribed/sample.rs"
                 && matches!(
@@ -676,7 +677,7 @@ fn agent_notices_include_display_data() {
     }
     let mut notices = Notices::default();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../broscribed/src");
-    for (name, source) in super::rust_sources(&src) {
+    for (name, source) in rust_sources(&src) {
         if !source.contains("NotificationRequest") {
             continue;
         }
@@ -1155,9 +1156,11 @@ impl<'ast> Visit<'ast> for ControlKeys<'_> {
 type Found = Vec<(usize, String)>;
 
 /// Per app source: the literals and the control keys [`AppCopy`] finds.
-fn app_copy(sources: &[(String, String)]) -> Vec<(String, Found, Found)> {
+fn app_copy<'a>(
+    sources: impl IntoIterator<Item = &'a (String, String)>,
+) -> Vec<(String, Found, Found)> {
     let files: Vec<_> = sources
-        .iter()
+        .into_iter()
         .map(|(path, source)| {
             let file = syn::parse_file(source).unwrap_or_else(|err| panic!("{path}: {err}"));
             (path, file)

@@ -337,66 +337,61 @@ impl<'ast> Visit<'ast> for Scan {
     }
 }
 
-/// The app's sources relative to `src/`.
-pub(super) fn all_sources() -> &'static [(String, String)] {
-    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, found);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    found.push(path);
-                }
+/// Every Rust source under `src`, by its path there.
+pub(super) fn rust_sources(src: &Path) -> Vec<(String, String)> {
+    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
             }
         }
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect(&src, &mut files);
-        files.sort();
-        files
-            .into_iter()
-            .map(|path| {
-                let name = path
-                    .strip_prefix(&src)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                (name, std::fs::read_to_string(&path).unwrap())
-            })
-            .collect()
-    })
+    }
+    let mut files = Vec::new();
+    collect(src, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(src).unwrap().to_string_lossy();
+            let source = std::fs::read_to_string(&path).unwrap();
+            (name.replace('\\', "/"), source)
+        })
+        .collect()
 }
 
-/// Shipping sources: test-only files left out; test items are skipped by
-/// the visitor.
-pub(super) fn shipping() -> &'static [(String, String)] {
-    static SHIPPING: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    SHIPPING.get_or_init(|| {
-        all_sources()
-            .iter()
-            .filter(|(name, _)| {
-                !name.ends_with("_tests.rs")
-                    && !name.ends_with("/tests.rs")
-                    && !name.contains("/tests/")
-                    && name != "test_support.rs"
-                    && name != "ui/scroll_regions.rs"
-                    && name != "ui/tab_stop_rules.rs"
-                    && name != "ui/transient_editors.rs"
-                    && name != "ui/kit/focus_harness.rs"
-                    && name != "ui/kit/redesign_tests.rs"
-            })
-            .cloned()
-            .collect()
-    })
+/// The app's sources, read once for every source test.
+pub(super) fn all_sources() -> &'static [(String, String)] {
+    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ALL.get_or_init(|| rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")))
+}
+
+/// Whether the source `name` can hold shipping code: test-only files are left
+/// out here, test-only items by each check.
+pub(super) fn ships(name: &str) -> bool {
+    !name.ends_with("_tests.rs")
+        && !name.ends_with("/tests.rs")
+        && !name.contains("/tests/")
+        && !matches!(
+            name,
+            "test_support.rs"
+                | "ui/scroll_regions.rs"
+                | "ui/tab_stop_rules.rs"
+                | "ui/transient_editors.rs"
+                | "ui/kit/focus_harness.rs"
+        )
+}
+
+pub(super) fn shipping() -> impl Iterator<Item = &'static (String, String)> {
+    all_sources().iter().filter(|(name, _)| ships(name))
 }
 
 fn scans() -> &'static [(String, Scan)] {
     static SCANS: OnceLock<Vec<(String, Scan)>> = OnceLock::new();
     SCANS.get_or_init(|| {
         shipping()
-            .iter()
             .map(|(name, source)| {
                 let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let mut scan = Scan::default();
@@ -549,10 +544,8 @@ fn every_scroll_area_has_a_tab_through_test() {
 /// every text region is listed as text-only.
 #[test]
 fn text_only_areas_are_named_keyboard_scrollable_regions() {
-    let sources = shipping();
     let source_of = |file: &str| {
-        sources
-            .iter()
+        shipping()
             .find(|(name, _)| name == file)
             .map(|(_, source)| source.as_str())
             .unwrap_or_else(|| panic!("{file} not found"))
