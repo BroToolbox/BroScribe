@@ -1629,6 +1629,8 @@ pub enum Left {
     NotEmpty,
     /// An item whose contents couldn’t be checked.
     Unreadable,
+    /// A copy of a meeting folder, found while forgetting a person or voice.
+    MeetingCopy,
 }
 
 /// One item a completed removal left where it is, with why.
@@ -1667,6 +1669,9 @@ impl Left {
             Self::OtherProfile => "belongs to another BroScribe profile",
             Self::NotEmpty => "the folder isn’t empty",
             Self::Unreadable => "couldn’t check its contents",
+            Self::MeetingCopy => {
+                "a copy of a meeting folder that may still hold this person’s data"
+            }
         }
         .into()
     }
