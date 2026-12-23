@@ -9,7 +9,10 @@ use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
 use broscribe_detect::{DetectEvent, Detector};
 use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
 use broscribe_platform_native::NativePlatform;
-use std::{cell::OnceCell, sync::Arc};
+use std::{
+    cell::OnceCell,
+    sync::{Arc, atomic::Ordering},
+};
 
 impl Daemon {
     /// Install the platform-backed detector before serving; tests may omit it.
@@ -110,12 +113,16 @@ pub(crate) fn poll(
         // Silent when unsure: no readable config, or not every calendar read.
         static CONFIG: ConfigCache = ConfigCache::new();
         let config = || CONFIG.load(&s.cfg.data_dir);
-        let on = || config().is_ok_and(|c| c.detect.browser_calls_enabled());
+        // `checking_audio` stays set until a stopping recorder has stopped.
+        let busy = || s.checking_audio.load(Ordering::Acquire);
+        let on = || !busy() && config().is_ok_and(|c| c.detect.browser_calls_enabled());
         let now = detector.reading().wall.into();
-        let call = detector.browser_call(on).filter(|(app, _)| {
-            let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
-            !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
-        });
+        let call = detector
+            .browser_call(s.is_recording(), on)
+            .filter(|(app, _)| {
+                let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
+                !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
+            });
         let notice = call.and_then(|(app, browser)| {
             let app = detector.rules().app(app)?.name.clone();
             Some(browser_call_notice(app, browser.into()))

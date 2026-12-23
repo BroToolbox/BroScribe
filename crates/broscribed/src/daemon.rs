@@ -11043,6 +11043,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// While a recorder is still stopping, the notice waits: it reads nothing
+    /// that Stop would wait for, and the call is told about afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_in_a_browser_waits_for_a_stopping_recorder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        calls.on_mic(&["chrome"]);
+        calls.on_screen(&["chrome"]);
+        lock(&calls.windows)[0].title = Some("Sync | Microsoft Teams".into());
+        for (stopping, told) in [(true, 0), (false, 1)] {
+            let marker = &d.shared.checking_audio;
+            marker.store(stopping, Ordering::Release);
+            calls.tick(&d).await;
+            assert_eq!(notices(&sub).len(), told, "{stopping}");
+        }
+        d.finish().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn auto_stop_ignores_other_apps_brief_releases_and_poll_failures() {
         let tmp = tempfile::tempdir().unwrap();

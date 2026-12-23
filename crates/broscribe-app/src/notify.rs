@@ -203,11 +203,13 @@ impl FallbackState {
             false
         }
     }
-    /// Drops the card about a browser call, which the next one or a recording ends.
+    /// Drops the one card about a browser call, which the next one or a recording ends.
     fn drop_browser_calls(&mut self) -> bool {
-        let mut cards: Vec<_> = self.fallbacks.keys().cloned().collect();
-        cards.retain(|id| id.starts_with(BROWSER_CALL_PREFIX));
-        cards.iter().any(|id| self.dismiss(id))
+        let mut cards = self.fallbacks.keys();
+        let card = cards
+            .find(|id| id.starts_with(BROWSER_CALL_PREFIX))
+            .cloned();
+        card.is_some_and(|id| self.dismiss(&id))
     }
     pub fn dismiss(&mut self, id: &str) -> bool {
         self.pending.remove(id);
