@@ -682,3 +682,36 @@ fn company_and_role_validate_edit_clear_and_undo() {
     assert_eq!(legacy_undone.person.company.as_deref(), Some("Beta Inc"));
     assert_eq!(legacy_undone.person.role, None);
 }
+
+#[test]
+fn meetings_follow_the_first_email_and_ignore_aliases() {
+    let (_tmp, lib) = library();
+    let alias = edit(
+        &lib,
+        &PersonEditSpec {
+            add_aliases: vec!["Ani".into()],
+            add_emails: vec!["ana.second@example.com".into()],
+            ..PersonEditSpec::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(alias.fields, [PersonField::Aliases, PersonField::Emails]);
+    assert_eq!(alias.meetings_rerendered, 0, "meeting.md prints neither");
+
+    let primary = edit(
+        &lib,
+        &PersonEditSpec {
+            remove_emails: vec!["ana@example.com".into()],
+            ..PersonEditSpec::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(primary.meetings_rerendered, 1);
+    let text = md(&lib, MA);
+    assert!(text.contains("ana.second@example.com"), "{text}");
+    assert!(!text.contains("ana@example.com"), "{text}");
+
+    let undone = undo(&lib, &primary.undo_id.unwrap()).unwrap();
+    assert_eq!(undone.meetings_rerendered, 1);
+    assert!(md(&lib, MA).contains("ana@example.com"));
+}

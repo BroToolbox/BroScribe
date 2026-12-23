@@ -106,7 +106,7 @@ pub use meeting_edits::{
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
     PersonEditOutcome, PersonEditSpec, PersonField, PersonRevision, PersonState, add_person,
-    edit_person, person_state, rerender_meetings_of, undo_person_edit,
+    changes_meeting_text, edit_person, person_state, rerender_meetings_of, undo_person_edit,
 };
 pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,

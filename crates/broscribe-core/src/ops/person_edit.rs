@@ -271,7 +271,8 @@ pub fn add_person(tx: &mut WriteTx<'_>, index: &mut Index, spec: &NewPersonSpec)
 /// new one must look like an address and belong to nobody else), company,
 /// role and notes.
 /// Voice evidence, "Me" and review flags are never touched. A changed
-/// name or alias re-renders every meeting that refers to the person.
+/// name or first e-mail re-renders every meeting that refers to the person
+/// ([`changes_meeting_text`]).
 ///
 /// Refused, with nothing written: `not_found` (forgotten or unknown),
 /// `invalid_input` (a bad value, or a list both replaced and changed), and
@@ -375,7 +376,7 @@ pub fn edit_person(
     history.entries.drain(..excess);
     write_history(&lib, id, &history)?;
 
-    let meetings_rerendered = save(tx, index, &next, &notes, &fields)?;
+    let meetings_rerendered = save(tx, index, before, &next, &notes)?;
     Ok(PersonEditOutcome {
         person: next,
         revision: after,
@@ -436,7 +437,7 @@ pub fn undo_person_edit(
         0
     } else {
         next.hue = Some(state.person.hue());
-        save(tx, index, &next, &notes, &fields)?
+        save(tx, index, &state.person, &next, &notes)?
     };
     let revision = PersonRevision::of(&next, &notes)?;
     Ok(PersonEditOutcome {
@@ -450,19 +451,22 @@ pub fn undo_person_edit(
 }
 
 /// Re-renders `meeting.md` (and the index rows) of every meeting that
-/// refers to person `id` ([`meeting_references_person`]), e.g. after a
+/// refers to one of `people` ([`meeting_references_person`]), e.g. after a
 /// rename; returns how many.
 pub fn rerender_meetings_of(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
-    id: &PersonId,
+    people: &[PersonId],
 ) -> Result<usize> {
     let lib = tx.library().clone();
     let mut n = 0;
     let mut kept_templates = Vec::new();
     for dir in lib.list_meeting_dirs()? {
         let probe = lib.load_meeting_without_segments_at(&dir)?;
-        if meeting_references_person(&probe, id) {
+        if people
+            .iter()
+            .any(|id| meeting_references_person(&probe, id))
+        {
             let m = lib.load_meeting_at(&dir)?;
             tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;
             index.upsert_meeting(tx, &m)?;
@@ -473,20 +477,23 @@ pub fn rerender_meetings_of(
     Ok(n)
 }
 
+/// Whether `meeting.md` reads differently after this change: it prints a
+/// person's name and first e-mail, never their aliases or other e-mails.
+pub fn changes_meeting_text(before: &Person, after: &Person) -> bool {
+    before.name != after.name || before.emails.first() != after.emails.first()
+}
+
 fn save(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
+    before: &Person,
     person: &Person,
     notes: &str,
-    fields: &[PersonField],
 ) -> Result<usize> {
     tx.save_person_with_notes(person, notes)?;
     index.upsert_person(tx, person)?;
-    if fields
-        .iter()
-        .any(|f| matches!(f, PersonField::Name | PersonField::Aliases))
-    {
-        rerender_meetings_of(tx, index, &person.id)
+    if changes_meeting_text(before, person) {
+        rerender_meetings_of(tx, index, std::slice::from_ref(&person.id))
     } else {
         Ok(0)
     }

@@ -340,28 +340,6 @@ fn add_emails(person: &mut Person, emails: &[String]) -> bool {
     changed
 }
 
-/// Re-renders `meeting.md` of every meeting that references `person`
-/// (speakers, participants, line corrections or an enrichment's line
-/// people; after a rename); returns how many.
-pub(super) fn rerender_meetings_of(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    person: &Person,
-) -> Result<usize> {
-    let lib = tx.library().clone();
-    let mut n = 0;
-    for dir in lib.list_meeting_dirs()? {
-        let summary = lib.load_meeting_without_segments_at(&dir)?;
-        if ops::meeting_references_person(&summary, &person.id) {
-            let m = lib.load_meeting_at(&dir)?;
-            tx.save_meeting(&m)?;
-            index.upsert_meeting(tx, &m)?;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
 /// Creates or updates the Me person: the existing self person, else the
 /// person matching one of the e-mails or the name, else a new one. A name
 /// [`admit_me_name`] refuses changes nothing.
@@ -391,19 +369,15 @@ pub(super) fn upsert_me(
     let mut me = found.unwrap_or_else(|| Person::new(lib.new_person_id(), name.unwrap_or("")));
     let before = me.clone();
     me.is_self = true;
-    let renamed = match name {
-        Some(n) if n != me.name => {
-            me.name = n.to_owned();
-            true
-        }
-        _ => false,
-    };
+    if let Some(n) = name {
+        n.clone_into(&mut me.name);
+    }
     add_emails(&mut me, emails);
     if created || me != before {
         tx.save_person(&me)?;
         index.upsert_person(tx, &me)?;
-        if renamed && !created {
-            rerender_meetings_of(tx, index, &me)?;
+        if !created && ops::changes_meeting_text(&before, &me) {
+            ops::rerender_meetings_of(tx, index, std::slice::from_ref(&me.id))?;
         }
     }
     Ok((me, created))
@@ -456,6 +430,8 @@ fn seed_people(
 
     let (mut created, mut updated) = (0, 0);
     let mut dirty = BTreeSet::new();
+    // Known people whose first e-mail, the one meetings show, is new.
+    let mut addressed = Vec::new();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
@@ -477,7 +453,11 @@ fn seed_people(
         }
         match found {
             Some(idx) => {
+                let first = people[idx].emails.is_empty();
                 if add_emails(&mut people[idx], &c.emails) {
+                    if first && idx < existing_count {
+                        addressed.push(people[idx].id.clone());
+                    }
                     let added_keys: Vec<String> =
                         people[idx].emails.iter().map(|e| fold(e)).collect();
                     for k in added_keys {
@@ -529,6 +509,9 @@ fn seed_people(
             .collect();
         let saved = tx.save_people_batch_returning(&batch)?;
         index.upsert_saved_people(tx, &saved)?;
+        if !addressed.is_empty() {
+            ops::rerender_meetings_of(tx, index, &addressed)?;
+        }
     }
     Ok((created, updated))
 }
@@ -1337,5 +1320,91 @@ mod seed_tests {
         assert!(loaded_a.emails.contains(&"b@example.test".to_owned()));
         assert!(loaded_a.emails.contains(&"c@example.test".to_owned()));
         assert!(!loaded_b.emails.contains(&"c@example.test".to_owned()));
+    }
+
+    #[test]
+    fn setup_me_refreshes_every_meeting_and_lists_every_kept_template() {
+        use broscribe_core::schema::{Assignment, Meeting, Source, Speaker};
+        use broscribe_core::{SpeakerId, paths};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library"))
+            .unwrap()
+            .with_cleanup_profile(tmp.path());
+        let mut me = Person::new(PersonId::parse("p-000001").unwrap(), "Alpha Example");
+        me.is_self = true;
+        let guest = Person::new(PersonId::parse("p-000002").unwrap(), "Beta Example");
+        let meetings = ["m-0000a1", "m-0000b2"].map(|id| {
+            let mut m = Meeting::new(MeetingId::parse(id).unwrap(), Source::Import, now());
+            for (n, person) in [(1, &me), (2, &guest)] {
+                let mut speaker = Speaker::new(SpeakerId::new(n).unwrap(), "t0");
+                speaker.assignment = Assignment::Confirmed;
+                speaker.person_id = Some(person.id.clone());
+                m.speakers.push(speaker);
+            }
+            m.template_results.push(
+                serde_json::from_value(json!({
+                    "template_id": "notes", "template_name": "Notes", "instructions_sha256": "",
+                    "provider": "synthetic", "created_at": m.started_at, "markdown": "Rendered",
+                }))
+                .unwrap(),
+            );
+            m
+        });
+        let dirs = ops::with_index(&lib, |tx, index| {
+            for person in [&me, &guest] {
+                tx.save_person(person)?;
+                index.upsert_person(tx, person)?;
+            }
+            let mut dirs = Vec::new();
+            for m in &meetings {
+                dirs.push(tx.create_meeting_dir(m)?);
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(dirs)
+        })
+        .unwrap();
+        let templates: Vec<_> = dirs
+            .iter()
+            .map(|dir| dir.join(paths::MEETING_TEMPLATES_DIR).join("notes.md"))
+            .collect();
+        for file in &templates {
+            std::fs::write(file, "Edited by hand").unwrap();
+        }
+        let shows = |text: &str| {
+            dirs.iter().all(|dir| {
+                std::fs::read_to_string(dir.join(paths::MEETING_MD))
+                    .unwrap()
+                    .contains(text)
+            })
+        };
+
+        let emails = ["alpha@example.test".to_owned()];
+        ops::with_index(&lib, |tx, index| upsert_me(tx, index, None, &emails)).unwrap();
+        assert!(shows("alpha@example.test"), "a first e-mail, same name");
+
+        let contacts = [Contact {
+            name: Some("Beta Example".into()),
+            emails: vec!["beta@example.test".into()],
+        }];
+        ops::with_index(&lib, |tx, index| seed_people(tx, index, &contacts)).unwrap();
+        assert!(shows("beta@example.test"), "an imported first e-mail");
+
+        ops::with_index(&lib, |tx, index| {
+            upsert_me(tx, index, Some("Alpha Renamed"), &[])
+        })
+        .unwrap();
+        assert!(shows("Alpha Renamed"));
+        let activity = broscribe_core::activity::snapshot(
+            &lib,
+            &broscribe_platform::fakes::FakeProcessProbe::new(1),
+            now(),
+        )
+        .unwrap();
+        let kept = &activity.cleanup_details["template-files"].text;
+        for file in &templates {
+            assert!(kept.contains(&file.display().to_string()), "{kept}");
+        }
     }
 }
