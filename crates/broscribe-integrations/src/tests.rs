@@ -1760,90 +1760,74 @@ fn changing_the_configured_client_retires_the_sign_in_but_equal_edits_preserve_i
 
 #[test]
 fn unbound_legacy_credentials_require_sign_in_without_network_or_cached_calendar_access() {
-    for id in [IntegrationId::MicrosoftGraph, IntegrationId::Google] {
-        let tmp = tempfile::tempdir().unwrap();
-        let server = Server::new(|_| reply(500, json!({"error":"unexpected_request"})));
-        let secrets = Arc::new(FakeSecretStore::default());
-        let browser = Arc::new(FakeBrowserLauncher::default());
-        seed(
-            tmp.path(),
-            id,
-            secrets.as_ref(),
-            Utc::now().timestamp() + 3600,
-        );
-        let service = facade(
-            tmp.path(),
-            id,
-            &server,
-            secrets.clone(),
-            browser.clone(),
-            Arc::new(|_| {}),
-        );
-        let mut state = service.account_state(id).unwrap();
-        state.client_id = None;
-        let dir = account_dir(tmp.path(), id);
-        write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        let now = Utc::now();
-        write_json_private(
-            &dir.join(CALENDAR_FILE),
-            &CalendarCache {
-                events: vec![CalendarEvent {
-                    id: "synthetic-legacy-event".into(),
-                    integration: id,
-                    title: Some("Synthetic calendar event".into()),
-                    start: now,
-                    end: now + Delta::hours(1),
-                    join_links: Vec::new(),
-                    app: None,
-                    attendees: Vec::new(),
-                    account_generation: None,
-                    remote: None,
-                    google: None,
-                    ical_uid: None,
-                    occurrence_id: None,
-                }],
-            },
-        )
-        .unwrap();
-        let credential = secrets.get(&tokens_secret_key(id)).unwrap();
-        assert_eq!(
-            service.status(id).unwrap().state.status,
-            AccountStatus::ReauthRequired
-        );
-        if id == IntegrationId::Google {
-            assert_eq!(
-                service
-                    .sync_calendar(id, now, now + Delta::days(1))
-                    .unwrap_err()
-                    .code(),
-                "reauth_required"
-            );
-            assert!(
-                served_copy(&service, tmp.path(), id)
-                    .unwrap()
-                    .events
-                    .is_empty()
-            );
-        } else {
-            assert_eq!(
-                service.legacy_microsoft_status(id).unwrap(),
-                LegacyMicrosoftStatus::Quarantined
-            );
-            assert!(service.list_accounts(Some(id)).unwrap().is_empty());
-            assert_eq!(
-                service
-                    .sync_calendar(id, now, now + Delta::days(1))
-                    .unwrap_err()
-                    .code(),
-                "account_required"
-            );
-        }
-        assert!(server.requests.lock().unwrap().is_empty());
-        assert!(browser.opened.lock().unwrap().is_empty());
-        assert_eq!(secrets.get(&tokens_secret_key(id)).unwrap(), credential);
-        // Read-only status neither destroys the old sign-in nor pretends it is bound.
-        assert_eq!(service.account_state(id).unwrap(), state);
-    }
+    let id = IntegrationId::Google;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_| reply(500, json!({"error":"unexpected_request"})));
+    let secrets = Arc::new(FakeSecretStore::default());
+    let browser = Arc::new(FakeBrowserLauncher::default());
+    seed(
+        tmp.path(),
+        id,
+        secrets.as_ref(),
+        Utc::now().timestamp() + 3600,
+    );
+    let service = facade(
+        tmp.path(),
+        id,
+        &server,
+        secrets.clone(),
+        browser.clone(),
+        Arc::new(|_| {}),
+    );
+    let mut state = service.account_state(id).unwrap();
+    state.client_id = None;
+    let dir = account_dir(tmp.path(), id);
+    write_json_private(&dir.join(STATE_FILE), &state).unwrap();
+    let now = Utc::now();
+    write_json_private(
+        &dir.join(CALENDAR_FILE),
+        &CalendarCache {
+            events: vec![CalendarEvent {
+                id: "synthetic-legacy-event".into(),
+                integration: id,
+                title: Some("Synthetic calendar event".into()),
+                start: now,
+                end: now + Delta::hours(1),
+                join_links: Vec::new(),
+                app: None,
+                attendees: Vec::new(),
+                account_generation: None,
+                remote: None,
+                google: None,
+                ical_uid: None,
+                occurrence_id: None,
+            }],
+        },
+    )
+    .unwrap();
+    let credential = secrets.get(&tokens_secret_key(id)).unwrap();
+    assert_eq!(
+        service.status(id).unwrap().state.status,
+        AccountStatus::ReauthRequired
+    );
+    assert_eq!(
+        service
+            .sync_calendar(id, now, now + Delta::days(1))
+            .unwrap_err()
+            .code(),
+        "reauth_required"
+    );
+    assert!(
+        served_copy(&service, tmp.path(), id)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(browser.opened.lock().unwrap().is_empty());
+    assert_eq!(secrets.get(&tokens_secret_key(id)).unwrap(), credential);
+    // Read-only status neither destroys the old sign-in nor pretends it is bound.
+    assert_eq!(service.account_state(id).unwrap(), state);
 }
 
 #[test]
@@ -2012,9 +1996,6 @@ fn google_stamp(generation: u64, selection_generation: u64) -> GoogleCalendarSta
         selection_generation,
     }
 }
-
-#[path = "legacy_discard_tests.rs"]
-mod legacy_discard_tests;
 
 #[path = "tenant_authority_tests.rs"]
 mod tenant_authority_tests;

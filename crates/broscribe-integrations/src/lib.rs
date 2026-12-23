@@ -53,7 +53,7 @@ pub use service::{
     AccountSyncOutcome, CalendarDescriptor, CalendarListError, CalendarRouteRead,
     CalendarSyncFailure, CalendarTargetOutcome, CalendarTargetRemoval, CalendarTargetResult,
     ClientChange, GoogleCalendarCatalog, GoogleSignOut, IntegrationStatus, Integrations,
-    LegacyMicrosoftStatus, LoginAttemptId, LoginAttemptState, LoginAttemptStatus, MicrosoftAccount,
+    LoginAttemptId, LoginAttemptState, LoginAttemptStatus, MicrosoftAccount,
     MicrosoftCalendarCatalog, ReauthNotification, RevocationOutcome, RouteCopy, SetupInstructions,
     SystemCalendarStatus, VerifiedMicrosoftIdentity, integration_id, setup,
 };

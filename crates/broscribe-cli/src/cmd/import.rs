@@ -642,6 +642,7 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
         auto_language: a.auto_language,
         title: a.title.clone(),
         started_at: a.date.as_deref().map(parse_start).transpose()?,
+        started_at_guessed: false,
         participants: participants.clone(),
         setup_session: None,
     };

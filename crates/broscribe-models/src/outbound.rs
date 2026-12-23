@@ -346,6 +346,7 @@ pub fn transcript_changed(snapshot: &Meeting, current: &Meeting) -> bool {
         || current.bookmarks != snapshot.bookmarks
         || current.grouping_revision() != snapshot.grouping_revision()
         || current.languages != snapshot.languages
+        || current.known_start_and_offset() != snapshot.known_start_and_offset()
 }
 
 /// One gate for every provider dispatch. Wait on source/approval locks

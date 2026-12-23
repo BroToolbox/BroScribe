@@ -1408,10 +1408,7 @@ fn voice_from_meeting(
     ctx.emit(value, |out| {
         writeln!(out, "Named {mid} {sid} as you ({}).", me.id)?;
         if !outcome.voiceprint_added {
-            writeln!(
-                out,
-                "No voiceprint added: the speaker has no audio or centroid."
-            )?;
+            writeln!(out, "No voiceprint added: no usable speech.")?;
         }
         writeln!(
             out,
@@ -1605,6 +1602,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
             language: a.lang.clone(),
             title,
             started_at: None,
+            started_at_guessed: false,
             participants: Vec::new(),
             auto_language: false,
             setup_session: a

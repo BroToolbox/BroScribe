@@ -213,6 +213,7 @@ fn timeline_rate(decoded: Option<u32>, declared: u32, path: &Path) -> Result<u32
 /// Sends `frames` zero samples to `sink` in bounded chunks, reusing `scratch`.
 fn emit_silence(sink: &mut dyn PcmSink, frames: u64, scratch: &mut Vec<f32>) -> Result<u64> {
     const CHUNK: u64 = 8_192;
+    sink.lost(frames);
     let mut left = frames;
     while left > 0 {
         let n = left.min(CHUNK) as usize;

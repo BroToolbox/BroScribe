@@ -5026,163 +5026,18 @@ fn integrations_sync_all_continues_after_failing_account() {
     }
     let result = f.json(&["integrations", "sync"]);
     let results = result["synced"].as_array().unwrap();
-    // Legacy Microsoft credentials are quarantined, never guessed into an account.
+    // A provider-wide Microsoft state is never guessed into an account.
     assert_eq!(results.len(), 1, "{result}");
     assert_eq!(results[0]["integration"], "google");
     assert!(results[0]["error"]["code"].is_string(), "{result}");
     let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
+    assert_eq!(status["state"]["status"], "signed_out");
     assert_eq!(
         f.json(&["integrations", "accounts", "microsoft-graph"]),
         serde_json::json!([])
     );
     let (code, _, _) = f.run(&["integrations", "sync", "google"]);
     assert_ne!(code, 0);
-}
-
-#[test]
-fn discard_legacy_requires_confirmation_and_preserves_verified_accounts() {
-    use broscribe_integrations::{AccountState, AccountStatus, IntegrationId, account_dir};
-    use std::sync::Arc;
-    let mut f = Fixture::new();
-    let browser = Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default());
-    f.deps.browser = browser.clone();
-    let provider = IntegrationId::MicrosoftGraph;
-    let dir = account_dir(&f.data_dir(), provider);
-    let handle = "11111111111111111111111111111111";
-    let account_key = format!(
-        "integration/microsoft-graph/accounts/{handle}/tokens/22222222222222222222222222222222"
-    );
-    let legacy_key = "integration/microsoft-graph/tokens";
-    let target = serde_json::json!({"kind":"own","calendar_id":"synthetic-calendar"});
-    let mut config = Config::load(&f.data_dir()).unwrap();
-    config.integration.insert(
-        "microsoft-graph".into(),
-        toml::Value::Table(toml::Table::from_iter([(
-            "client_id".into(),
-            toml::Value::String("synthetic-client".into()),
-        )])),
-    );
-    config.save(&f.data_dir()).unwrap();
-    std::fs::create_dir_all(dir.join("accounts").join(handle)).unwrap();
-    broscribe_core::fsutil::write_json_atomic(&dir.join("accounts.json"), &serde_json::json!({
-        "version":1,"accounts":[{"view":{
-            "account":{"integration":"microsoft-graph","account_id":handle},
-            "identity":{"authority_host":"login.microsoftonline.com","resource_tenant_id":"synthetic-tenant",
-                "object_id":"synthetic-object","client_id":"synthetic-client","verified_addresses":[]},
-            "generation":3,"selection_generation":2,"status":"active",
-            "granted_scopes":["User.Read","Calendars.Read"],"selected_calendars":[target],
-            "calendar":"available","directory":"not_requested","shared_calendars":"not_requested",
-            "microsoft365_groups":"not_requested","target_results":[]
-        },"secret_key":account_key,"readable_targets":[target],"authorized_scopes":["User.Read","Calendars.Read"]}],
-        "pending_secrets":[],"attempts":[],"legacy_quarantined":false,"legacy_checked":false
-    })).unwrap();
-    broscribe_core::fsutil::write_json_atomic(
-        &dir.join("state.json"),
-        &AccountState {
-            status: AccountStatus::Active,
-            generation: 9,
-            client_id: Some("synthetic-client".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.deps
-        .secrets
-        .set(legacy_key, "synthetic-legacy-secret")
-        .unwrap();
-    f.deps
-        .secrets
-        .set(&account_key, "synthetic-account-secret")
-        .unwrap();
-    std::fs::write(dir.join("calendar.json"), "{\"events\":[]}").unwrap();
-    std::fs::create_dir_all(dir.join("photos")).unwrap();
-    std::fs::write(dir.join("photos").join("synthetic.jpg"), b"synthetic").unwrap();
-    let accounts = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(accounts.as_array().unwrap().len(), 1);
-    let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
-    let generation = status["state"]["generation"].as_u64().unwrap().to_string();
-    for (args, expected) in [
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                &generation,
-            ],
-            "invalid_input",
-        ),
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                "8",
-                "--yes",
-            ],
-            "superseded",
-        ),
-        (
-            vec!["discard-legacy", "google", "--generation", "9", "--yes"],
-            "account_required",
-        ),
-    ] {
-        let mut command = vec!["--json", "integrations"];
-        command.extend(args);
-        let (code, out, _) = f.run(&command);
-        assert_ne!(code, 0);
-        assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
-            expected
-        );
-        assert_eq!(
-            f.json(&["integrations", "status", "microsoft-graph"])["legacy_microsoft"],
-            "quarantined"
-        );
-        assert_eq!(
-            f.deps.secrets.get(legacy_key).unwrap().as_deref(),
-            Some("synthetic-legacy-secret")
-        );
-    }
-    let result = f.json(&[
-        "integrations",
-        "discard-legacy",
-        "microsoft-graph",
-        "--generation",
-        &generation,
-        "--yes",
-    ]);
-    assert_eq!(result["integration"], "microsoft-graph");
-    assert_eq!(result["legacy_microsoft"], "none");
-    assert!(result.get("deleted").is_none());
-    assert!(f.deps.secrets.get(legacy_key).unwrap().is_none());
-    assert_eq!(
-        f.deps.secrets.get(&account_key).unwrap().as_deref(),
-        Some("synthetic-account-secret")
-    );
-    let retained = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(retained.as_array().unwrap().len(), 1);
-    assert_eq!(retained[0]["account"]["account_id"], handle);
-    assert_eq!(retained[0]["generation"], 3);
-    assert_eq!(retained[0]["selection_generation"], 2);
-    assert_eq!(retained[0]["status"], "active");
-    assert_eq!(
-        retained[0]["selected_calendars"][0]["calendar_id"],
-        "synthetic-calendar"
-    );
-    assert_eq!(
-        f.json(&[
-            "integrations",
-            "discard-legacy",
-            "microsoft-graph",
-            "--generation",
-            &generation,
-            "--yes"
-        ])["legacy_microsoft"],
-        "none"
-    );
-    assert!(browser.opened.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -6739,6 +6594,72 @@ fn import_enrich_refuses_a_transcript_changed_before_summary_reservation() {
 }
 
 #[test]
+fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
+    let f = Fixture::new();
+    let wav = f.wav("undated.wav");
+    let id = f.json(&["import", wav.to_str().unwrap()])["meeting_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let summarise = || {
+        broscribe_core::ops::with_index(&f.library(), |tx, index| {
+            let mut m = tx.load_meeting(&MeetingId::parse(&id).unwrap())?;
+            m.enrichment = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider": "synthetic", "created_at": broscribe_core::schema::now(),
+                    "revision": broscribe_core::index::meeting_window_revision(&m),
+                    "summary": "Synthetic summary."
+                }))
+                .unwrap(),
+            );
+            tx.save_meeting(&m)?;
+            index.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+    };
+    let stale = || f.json(&["show", &id])["enrichment"]["stale"].clone();
+    summarise();
+    assert_eq!(stale(), false);
+    enable_http(&f, "openai-http", 9);
+    let manifest = f.tmp.path().join("dated.json");
+    let import = |start: &str| {
+        let content = serde_json::json!({
+            "format": "broscribe-import-manifest", "version": 1,
+            "meetings": [{"audio_path": wav, "started_at": start}],
+        });
+        std::fs::write(&manifest, content.to_string()).unwrap();
+        let args = [
+            "import",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--enrich",
+        ];
+        f.json(&args)["enrichment"]["queued"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let tuesday = "2026-11-24T22:30:00-03:00";
+    assert_eq!((import(tuesday), stale()), (1, serde_json::json!(true)));
+    let (_, refused) = json_fail(&f, &["enrich", "--all"]);
+    assert!(
+        refused
+            .to_string()
+            .contains("send the dates and transcripts of 1 meeting(s)"),
+        "{refused}"
+    );
+    // The same date again changes nothing for a summary written with it.
+    summarise();
+    assert_eq!((import(tuesday), stale()), (0, serde_json::json!(false)));
+    // Only the offset is corrected: the same instant, but a Wednesday.
+    let wednesday = "2026-11-25T02:30:00+01:00";
+    assert_eq!((import(wednesday), stale()), (1, serde_json::json!(true)));
+    assert_eq!(f.json(&["show", &id])["started_at"], wednesday);
+    summarise();
+    assert_eq!((import(wednesday), stale()), (0, serde_json::json!(false)));
+}
+
+#[test]
 fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
     use broscribe_core::config::{AutoEnrich, ProviderConfig};
     use broscribe_core::queue::{ENRICH_KIND, JobId, JobState};
@@ -7084,6 +7005,37 @@ fn setup_profile_switching_the_speaker_model_reembeds_the_library() {
             .speaker_embedding,
         "nemo-titanet-large"
     );
+}
+
+/// A profile the re-embedding cannot read is reported after the other steps.
+#[test]
+fn setup_does_its_other_steps_before_reporting_a_bad_profile() {
+    let f = Fixture::new();
+    let mut c = Config::default();
+    c.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+    c.save(&f.data_dir()).unwrap();
+    import_one(&f, "talk.wav");
+    let id = broscribe_core::PersonId::parse("p-00000a").unwrap();
+    let profile = f.library().person_dir(&id);
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("person.md"), "---\nnot: [valid\n").unwrap();
+    let args = [
+        "--json",
+        "setup",
+        "--non-interactive",
+        "--profile",
+        "default",
+        "--name",
+        "Robin Example",
+    ];
+    let (code, out, err) = f.run(&args);
+    assert_eq!(code, 1, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], "io", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("did its other steps"), "{v}");
+    let me = f.library().self_person().unwrap().unwrap();
+    assert_eq!(me.name, "Robin Example");
 }
 
 /// Loads a speaker-embedding model only once it is installed in `data_dir`,
