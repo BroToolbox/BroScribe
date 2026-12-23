@@ -1041,6 +1041,9 @@ pub(crate) struct ExportArgs {
     /// Opt out of timed bookmarks/notes even when `notes` is included (supplied on stdin by the app).
     #[arg(skip)]
     pub include_timed_notes: Option<bool>,
+    /// Saved Notes the app showed (supplied on stdin by the app).
+    #[arg(skip)]
+    pub saved_notes_revision: Option<String>,
 }
 
 /// `export --spec-stdin` input.
@@ -1055,6 +1058,10 @@ pub(crate) struct ExportSpec {
     /// Opt out of timed bookmarks/notes even when `notes` is included.
     #[serde(default)]
     pub include_timed_notes: Option<bool>,
+    /// The `notes_revision` the user agreed to include. Different Saved Notes
+    /// are refused as `notes_changed`, before anything is written.
+    #[serde(default)]
+    pub saved_notes_revision: Option<String>,
 }
 
 /// Keyset paging of `meetings`, `search` and `actions`, the same pages MCP
@@ -3231,10 +3238,10 @@ pub(crate) struct VoiceArgs {
     #[arg(long)]
     pub show_passage: bool,
     /// Input device ID (--mic); with --from-file, recorded on the voiceprints.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", conflicts_with = "from")]
     pub device: Option<String>,
     /// Seconds to record with --mic (at most 45).
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(long, default_value_t = 30.0, conflicts_with = "from")]
     pub seconds: f64,
     /// Only this part of --from-file: start-end seconds.
     #[arg(long, requires = "from_file")]
@@ -3292,7 +3299,7 @@ pub(crate) struct VoiceArgs {
     )]
     pub check_recording: bool,
     /// Keep the passage as `people/<me>/enrollment/<sha256>.wav`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from")]
     pub keep_as_enrollment: bool,
     /// Passage language (BCP 47; default: the configured language).
     #[arg(long)]
@@ -5289,17 +5296,19 @@ mod recording_args_tests {
                 out: "-".into(),
                 include_saved_notes: None,
                 include_timed_notes: None,
+                saved_notes_revision: None,
             }
         );
         assert_eq!(
             serde_json::from_str::<ExportSpec>(
-                r#"{"out":"-","include_saved_notes":false,"include_timed_notes":true}"#
+                r#"{"out":"-","include_saved_notes":false,"include_timed_notes":true,"saved_notes_revision":"r"}"#
             )
             .unwrap(),
             ExportSpec {
                 out: "-".into(),
                 include_saved_notes: Some(false),
                 include_timed_notes: Some(true),
+                saved_notes_revision: Some("r".into()),
             }
         );
         assert!(serde_json::from_str::<ExportSpec>(r#"{"out":"-","format":"md"}"#).is_err());

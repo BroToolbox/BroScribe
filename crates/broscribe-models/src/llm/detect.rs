@@ -577,14 +577,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_failed_feature_probe_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
         let reg = ProviderRegistry::builtin().unwrap();
         let codex = reg.get("codex-cli").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join(codex.binary.as_deref().unwrap());
         let flags: String = codex.args.iter().map(|a| format!("{} ", a.flag)).collect();
-        std::fs::write(&binary, format!("#!/bin/sh\ncase \"$*\" in\n*features*) exit 1;;\n*) echo '{flags} --disable --model';;\nesac\n")).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(
+            &binary,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*features*) exit 1;;\n*) echo '{flags} --disable --model';;\nesac\n"
+            ),
+        );
         let (_, execution) = crate::execution::test_context();
         let detection = detect(
             codex,
@@ -646,7 +649,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn usable_detection_is_reused_until_the_cli_changes() {
-        use std::os::unix::fs::PermissionsExt;
         let reg = ProviderRegistry::builtin().unwrap();
         let claude = reg.get("claude-cli").unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -654,15 +656,13 @@ mod tests {
         let runs = dir.path().join("runs");
         let flags: String = claude.args.iter().map(|a| format!("{} ", a.flag)).collect();
         let write = |extra: &str| {
-            std::fs::write(
+            broscribe_platform::fakes::write_script(
                 &binary,
                 format!(
                     "#!/bin/sh\necho run >> {}\necho '{flags} --model 1.0'\n{extra}\n",
                     runs.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            );
         };
         let probes = || {
             std::fs::read_to_string(&runs)
@@ -698,12 +698,10 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let refusing = other.path().join(claude.binary.as_deref().unwrap());
         let refusals = other.path().join("runs");
-        std::fs::write(
+        broscribe_platform::fakes::write_script(
             &refusing,
             format!("#!/bin/sh\necho run >> {}\nexit 1\n", refusals.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let search = SearchPaths::new(vec![other.path().to_owned()]);
         assert!(!detect(claude, &search, &execution).status.usable());
         let once = std::fs::read_to_string(&refusals).unwrap().lines().count();

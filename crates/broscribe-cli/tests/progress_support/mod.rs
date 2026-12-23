@@ -11,6 +11,7 @@ use broscribe_models::fakes::{FakeModelProvider, sine};
 use broscribe_models::{
     Asr, AsrOutput, DiarSegment, ModelProvider, ModelSet, SpeakerEmbedder, Vad,
 };
+use broscribe_pipeline::worker::wav_16k_bytes;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
@@ -26,26 +27,7 @@ pub fn write_conversation(path: &Path) {
     samples.extend(vec![0.0; 16_000]);
     samples.extend(sine(440.0, 4.0, 0.5));
     samples.extend(vec![0.0; 8_000]);
-    let rate: u32 = 16_000;
-    let data_len = u32::try_from(samples.len() * 2).unwrap();
-    let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    std::fs::write(path, b).unwrap();
+    std::fs::write(path, wav_16k_bytes(&samples).unwrap()).unwrap();
 }
 
 /// Fake models whose diarization matches [`write_conversation`].

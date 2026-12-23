@@ -114,6 +114,8 @@ pub struct AgentEnv {
     /// Directory links of agent skill folders (symlinks; junctions on
     /// Windows).
     pub links: std::sync::Arc<dyn broscribe_platform::DirLink>,
+    /// How long `app permissions` waits for the running desktop app.
+    pub handoff_timeout: std::time::Duration,
 }
 
 impl AgentEnv {
@@ -131,6 +133,7 @@ impl AgentEnv {
             vars: std::env::vars_os().collect(),
             uninstall: std::sync::Arc::new(broscribe_platform_native::uninstall::NativeUninstall),
             links: broscribe_platform_native::NativePlatform::dir_link(),
+            handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
             about: broscribe_platform_native::NativePlatform::about_reader(env!(
                 "CARGO_PKG_VERSION"
             )),
@@ -154,6 +157,7 @@ impl AgentEnv {
                 broscribe_platform::uninstall::FakeDesktopUninstall::default(),
             ),
             links: std::sync::Arc::new(broscribe_platform::fakes::FakeDirLink::default()),
+            handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
             about: std::sync::Arc::new(FakeAboutReader::new(collect_about(
                 env!("CARGO_PKG_VERSION"),
                 InspectedInstallation {

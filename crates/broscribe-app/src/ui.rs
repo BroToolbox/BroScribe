@@ -2059,17 +2059,20 @@ impl MainWindow {
         }
         let current = self.history_entry(&self.shown.route, cx);
         let library = self.state.read(cx).library();
+        // One scan serves every entry. Without one, no meeting counts as deleted.
+        let lookup = std::cell::LazyCell::new(|| library.meeting_lookup_tolerant().ok());
         let (source, destination) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
             (&mut self.back, &mut self.forward)
         };
         while let Some(entry) = source.pop_back() {
-            if entry
-                .route
-                .selected_meeting()
-                .is_some_and(|id| matches!(library.meeting_exists(id), Ok(false)))
-                || entry.route == current.route
+            if entry.route == current.route
+                || entry.route.selected_meeting().is_some_and(|id| {
+                    lookup
+                        .as_ref()
+                        .is_some_and(|lookup| matches!(lookup.exists(id), Ok(false)))
+                })
             {
                 continue;
             }
@@ -7715,6 +7718,44 @@ mod tests {
             state.read_with(visual, |state, _| state.route().clone()),
             Route::Meetings
         );
+    }
+
+    #[gpui::test]
+    fn back_scans_the_library_at_most_once(cx: &mut TestAppContext) {
+        use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let kept = split_meeting(&state, "Synthetic planning", cx);
+        let (main, visual) = split_shell(&state, cx);
+        let meeting = |id: MeetingId| HistoryEntry {
+            route: Route::Meeting { id },
+            review_tab: None,
+            list: None,
+        };
+        let back = |visual: &mut gpui::VisualTestContext, entries: Vec<HistoryEntry>| {
+            let scans = visual.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    main.back = entries.into();
+                    reset_read_counters();
+                    main.navigate_history(false, window, cx);
+                    scan_meeting_folders_count()
+                })
+            });
+            visual.run_until_parked();
+            (
+                scans,
+                state.read_with(visual, |state, _| state.route().clone()),
+            )
+        };
+        let deleted = || meeting(MeetingId::random());
+        let entries = vec![meeting(kept.clone()), deleted(), deleted(), deleted()];
+        assert_eq!(
+            back(visual, entries),
+            (1, Route::Meeting { id: kept.clone() })
+        );
+        // The page already open is skipped without a look at the library.
+        assert_eq!(back(visual, vec![meeting(kept)]), (0, Route::Meetings));
     }
 
     #[gpui::test]

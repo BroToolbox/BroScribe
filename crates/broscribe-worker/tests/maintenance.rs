@@ -13,7 +13,7 @@ impl Drop for ChildGuard {
 }
 
 #[test]
-fn every_worker_command_refuses_before_config_library_models_or_replay_files() {
+fn every_worker_command_refuses_before_config_library_or_models() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     ModeChange::acquire(&data)
@@ -26,7 +26,6 @@ fn every_worker_command_refuses_before_config_library_models_or_replay_files() {
         vec!["run-one", "synthetic-job"],
         vec!["live", "synthetic-session"],
         vec!["live-speakers", "synthetic-session"],
-        vec!["live-speakers-replay", "--pcm", "must-not-read.pcm"],
         vec!["retention"],
         vec!["retention-publications", "{}"],
     ] {

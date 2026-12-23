@@ -8,7 +8,7 @@ use broscribe_ipc::*;
 use broscribed::{Daemon, DaemonConfig, WorkerCommand};
 use std::{path::Path, sync::Arc, time::Duration};
 
-#[path = "fixtures/compile_live_timing_worker.rs"]
+#[path = "fixtures/live_timing_worker.rs"]
 mod timing_fixture;
 
 struct Engine;
@@ -2426,7 +2426,6 @@ fn both_child_builders_write_only_the_explicit_profile_or_native_default() {
     use std::process::Command;
 
     let tmp = tempfile::tempdir().unwrap();
-    let program = timing_fixture::compiled_live_timing_worker();
     let cwd = tmp.path().join("unrelated-cwd");
     std::fs::create_dir(&cwd).unwrap();
     for asynchronous in [false, true] {
@@ -2445,7 +2444,6 @@ fn both_child_builders_write_only_the_explicit_profile_or_native_default() {
                     "--nocapture",
                 ])
                 .env("BROSCRIBE_DATA_DIR", &inherited)
-                .env("PROFILE_FIXTURE", program)
                 .env("PROFILE_NATIVE", &native)
                 .env("PROFILE_EXPLICIT", &explicit)
                 .env("PROFILE_LIBRARY", &library)
@@ -2480,12 +2478,11 @@ fn both_child_builders_write_only_the_explicit_profile_or_native_default() {
 fn profile_builder_subprocess() {
     let path =
         |key| std::path::PathBuf::from(std::env::var_os(key).expect("subprocess fixture setting"));
+    let (program, prefix) =
+        timing_fixture::fake_worker(&["profile-effect", path("PROFILE_NATIVE").to_str().unwrap()]);
     let worker = WorkerCommand {
-        program: path("PROFILE_FIXTURE"),
-        prefix: vec![
-            "profile-effect".into(),
-            path("PROFILE_NATIVE").into_os_string(),
-        ],
+        program,
+        prefix,
         data_dir_override: (std::env::var("PROFILE_OVERRIDE").unwrap() == "1")
             .then(|| path("PROFILE_EXPLICIT")),
     };

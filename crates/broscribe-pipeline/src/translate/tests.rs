@@ -13,6 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::reprocess::{ReprocessJobInput, reserve_in};
 use crate::testutil::Fixture;
+use broscribe_platform::fakes::wait_for_queued_writer;
 
 fn sid(n: u32) -> SpeakerId {
     SpeakerId::new(n).unwrap()
@@ -725,7 +726,6 @@ fn cancelling_before_and_after_publication() {
 fn interruption_while_waiting_to_publish_keeps_the_previous_translation() {
     use broscribe_core::lock::{LibraryLock, LockGuard};
     use std::sync::mpsc::{self, Sender};
-    use std::time::Instant;
 
     struct HoldAfterReply<'a> {
         root: &'a Path,
@@ -770,33 +770,16 @@ fn interruption_while_waiting_to_publish_keeps_the_previous_translation() {
     let input = parse_job_input(&lease.claimed_job().input).unwrap();
     let cancelled = &AtomicBool::new(false);
     let (sender, receiver) = mpsc::channel();
+    let root = fx.lib.root();
     let provider = HoldAfterReply {
-        root: fx.lib.root(),
+        root,
         held: sender,
         inner: Echo::new(),
     };
-    let waiters_path = fx.lib.root().join(".lock-waiters");
     let result = std::thread::scope(|scope| {
         scope.spawn(move || {
             let held = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
-            let gate = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(waiters_path)
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match gate.try_lock() {
-                    Ok(()) => gate.unlock().unwrap(),
-                    Err(std::fs::TryLockError::WouldBlock) => break,
-                    Err(err) => panic!("checking the publication waiter: {err}"),
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "publication never waited for the lock"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_for_queued_writer(root);
             cancelled.store(true, Ordering::SeqCst);
             drop(held);
         });

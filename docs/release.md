@@ -26,6 +26,10 @@ validate permissions, device capture and the signed packages.
 | `windows-release` | `windows-2025` | runs on pushes to `main` and manual dispatches (skipped on PRs; run `workflow_dispatch` on a branch for a pre-merge release check, and releases also build Windows in `release.yml`). Uses the same MSVC/Ninja/`rust-lld.exe` setup, shared cross-OS Cargo registry cache, and separate release-keyed target cache (pruning workspace crates and C/C++ native build intermediates and saving on `main` pushes only), runs release `cargo build --workspace` (`CARGO_PROFILE_RELEASE_DEBUG=0` in CI) and the shipping feature check, and fails if `Cargo.lock` changed |
 | `merge-gate` (**BroScribe CI**) | `ubuntu-24.04` | succeeds only when `supply-chain`, `macos`, `linux` and `windows` succeeded, plus `windows-release` succeeded on non-PR runs (or was skipped on PRs); this is the required status check |
 
+`ci.yml`, `release.yml` and `refresh-update.yml` install the pinned toolchain
+with `scripts/install-rust.sh`; every Windows job loads the MSVC environment
+with `scripts/windows-msvc-env.ps1`.
+
 On every system `cargo test` links `broscribe-app`, because the package has an
 integration test, with the same native libraries as the shipping build but with
 test features on. With the shipping features, a pull request links the six

@@ -903,105 +903,70 @@ mod tests {
         assert_span_erle("second_half", &mic, &out.mic, 2300, 3500);
     }
 
-    #[test]
-    fn mid_call_delay_jump_with_default_config_keeps_adaptive_aec_across_1_2_and_3_window_tracks() {
-        // Production-default 30 s windows across 1-, 2-, and 3-window tracks with
-        // upward (25 -> 205 ms) and downward (205 -> 25 ms) mid-call delay jumps.
-        let delay1 = (0.025 * f64::from(RATE)) as usize;
-        let delay2 = (0.205 * f64::from(RATE)) as usize;
+    /// One track with the default 30 s windows whose delay jumps from `before_s`
+    /// to `after_s` seconds at `jump_s`: the echo is cancelled on both sides.
+    fn check_default_config_delay_jump(
+        total_s: usize,
+        jump_s: usize,
+        (before_s, after_s): (f64, f64),
+        seed: u64,
+        want_wins: usize,
+    ) {
+        let delay = |s: f64| (s * f64::from(RATE)) as usize;
         let cfg = EchoConfig::default();
-
-        for (label, total_s, jump_s, d1, d2, seed, want_wins, span1, span2, check_6k_ppm) in [
-            (
-                "36s_1win_up",
-                36,
-                18,
-                delay1,
-                delay2,
-                111u64,
-                1,
-                (300, 1700),
-                (2300, 3500),
-                false,
-            ),
-            (
-                "60s_2win_up",
-                60,
-                30,
-                delay1,
-                delay2,
-                121,
-                2,
-                (300, 2900),
-                (3500, 5900),
-                true,
-            ),
-            (
-                "60s_2win_down",
-                60,
-                30,
-                delay2,
-                delay1,
-                125,
-                2,
-                (300, 2900),
-                (3500, 5900),
-                true,
-            ),
-            (
-                "90s_3win_up",
-                90,
-                60,
-                delay1,
-                delay2,
-                131,
-                3,
-                (300, 5900),
-                (6500, 8900),
-                false,
-            ),
-            (
-                "90s_3win_down",
-                90,
-                60,
-                delay2,
-                delay1,
-                135,
-                3,
-                (300, 5900),
-                (6500, 8900),
-                false,
-            ),
-        ] {
-            let (system, mic) = make_delay_jump(total_s, jump_s, d1, d2, seed);
-            let out = process_echo(&mic, &system, RATE, EchoHandling::FullAec, &cfg).unwrap();
-            assert_eq!(out.report.alignment.windows.len(), want_wins, "{label}");
-            if check_6k_ppm {
-                assert!(
-                    out.report.alignment.windows.iter().all(|w| w.used),
-                    "{label}"
-                );
-                assert!(
-                    out.report.alignment.drift_ppm.abs() > 5_000.0,
-                    "{label}: {:?}",
-                    out.report.alignment
-                );
-            }
+        let (system, mic) = make_delay_jump(total_s, jump_s, delay(before_s), delay(after_s), seed);
+        let out = process_echo(&mic, &system, RATE, EchoHandling::FullAec, &cfg).unwrap();
+        assert_eq!(out.report.alignment.windows.len(), want_wins);
+        // Two windows always fit a line; here it is far too steep for a clock.
+        if want_wins == 2 {
+            assert!(out.report.alignment.windows.iter().all(|w| w.used));
             assert!(
-                !out.report
-                    .alignment
-                    .is_consistent_linear_fit(total_s as f64, cfg.align.window_s),
-                "{label}: must not bypass adaptive delay estimator: {:?}",
+                out.report.alignment.drift_ppm.abs() > 5_000.0,
+                "{:?}",
                 out.report.alignment
             );
-            assert_eq!(
-                out.report.applied,
-                EchoHandling::FullAec,
-                "{label}: {:?}",
-                out.report
-            );
-            assert_span_erle(&format!("{label} before"), &mic, &out.mic, span1.0, span1.1);
-            assert_span_erle(&format!("{label} after"), &mic, &out.mic, span2.0, span2.1);
         }
+        assert!(
+            !out.report
+                .alignment
+                .is_consistent_linear_fit(total_s as f64, cfg.align.window_s),
+            "must not bypass adaptive delay estimator: {:?}",
+            out.report.alignment
+        );
+        assert_eq!(
+            out.report.applied,
+            EchoHandling::FullAec,
+            "{:?}",
+            out.report
+        );
+        // 10 ms frames, away from the ends and from the filter's readaptation.
+        let (jump, end) = (jump_s * 100, total_s * 100);
+        assert_span_erle("before", &mic, &out.mic, 300, jump - 100);
+        assert_span_erle("after", &mic, &out.mic, jump + 500, end - 100);
+    }
+
+    #[test]
+    fn default_config_cancels_across_an_upward_delay_jump_in_1_window() {
+        check_default_config_delay_jump(36, 18, (0.025, 0.205), 111, 1);
+    }
+
+    #[test]
+    fn default_config_cancels_across_an_upward_delay_jump_in_2_windows() {
+        check_default_config_delay_jump(60, 30, (0.025, 0.205), 121, 2);
+    }
+
+    #[test]
+    fn default_config_cancels_across_a_downward_delay_jump_in_2_windows() {
+        check_default_config_delay_jump(60, 30, (0.205, 0.025), 125, 2);
+    }
+
+    #[test]
+    fn default_config_cancels_across_an_upward_delay_jump_in_3_windows() {
+        check_default_config_delay_jump(90, 60, (0.025, 0.205), 131, 3);
+    }
+
+    #[test]
+    fn default_config_cancels_across_a_downward_delay_jump_in_3_windows() {
+        check_default_config_delay_jump(90, 60, (0.205, 0.025), 135, 3);
     }
 }
