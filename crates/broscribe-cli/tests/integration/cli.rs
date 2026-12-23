@@ -7055,6 +7055,35 @@ fn setup_profile_switching_the_speaker_model_reembeds_the_library() {
     );
 }
 
+/// A profile the re-embedding cannot read is reported after the other steps.
+#[test]
+fn setup_does_its_other_steps_before_reporting_a_bad_profile() {
+    let f = Fixture::new();
+    let mut c = Config::default();
+    c.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+    c.save(&f.data_dir()).unwrap();
+    import_one(&f, "talk.wav");
+    let id = broscribe_core::PersonId::parse("p-00000a").unwrap();
+    let profile = f.library().person_dir(&id);
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("person.md"), "---\nnot: [valid\n").unwrap();
+    let args = [
+        "--json",
+        "setup",
+        "--non-interactive",
+        "--profile",
+        "default",
+        "--name",
+        "Robin Example",
+    ];
+    let (code, out, err) = f.run(&args);
+    assert_eq!(code, 1, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], "io", "{v}");
+    let me = f.library().self_person().unwrap().unwrap();
+    assert_eq!(me.name, "Robin Example");
+}
+
 /// Loads a speaker-embedding model only once it is installed in `data_dir`,
 /// as the real provider does.
 struct InstalledOnlyProvider {

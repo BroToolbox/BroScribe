@@ -988,12 +988,17 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     if let Some(p) = &profile {
         report.insert("profile".into(), json!(p.id));
     }
+    let mut reembed_error = None;
     if let Some(embedder) = reembed_with {
-        let r = super::models::reembed_library(ctx, &config, embedder.as_ref())?;
-        report.insert(
-            "reembed".into(),
-            serde_json::to_value(r).map_err(|e| Error::Internal(e.to_string()))?,
-        );
+        match super::models::reembed_library(ctx, &config, embedder.as_ref()) {
+            Ok(r) => {
+                report.insert(
+                    "reembed".into(),
+                    serde_json::to_value(r).map_err(|e| Error::Internal(e.to_string()))?,
+                );
+            }
+            Err(e) => reembed_error = Some(e),
+        }
     }
     if words.is_some() {
         report.insert("words_added".into(), json!(words_added));
@@ -1054,6 +1059,10 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         .0
         .into_effective(&data_dir);
         report.insert("enrollment".into(), enrolled);
+    }
+    // One bad file must not keep the other steps from running.
+    if let Some(error) = reembed_error {
+        return Err(error);
     }
 
     let mut missing = Vec::new();
