@@ -418,7 +418,7 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
     (changed, next_wake)
 }
 
-/// Applies a scan's counts and stopped states; whether anything changed.
+/// Applies a scan's counts and stopped states; whether to publish the state.
 fn apply(s: &Shared, scan: &Scan) -> bool {
     let jobs_changed = {
         let mut state = lock(&s.jobs);
@@ -429,7 +429,9 @@ fn apply(s: &Shared, scan: &Scan) -> bool {
     };
     let restored = crate::daemon::restore_final_verifications(s, &scan.stopped, scan.retry_gen);
     let stopped_changed = crate::daemon::set_stopped_states(s, &scan.stopped, scan.retry_gen);
-    jobs_changed || restored || stopped_changed
+    // A worker outside the agent sends no events, but its percent may have moved.
+    let elsewhere = |state| matches!(state, &StoppedRecordingState::Running { .. });
+    jobs_changed || restored || stopped_changed || scan.stopped.values().any(elsewhere)
 }
 
 pub(crate) fn restore_stopped(s: &Shared) {
@@ -522,7 +524,7 @@ fn progress_with_session(
     }
     event.fraction = fraction;
     s.bus.publish(Event::JobProgress(event));
-    if fraction.is_some() {
+    if phase == "progress" && fraction.is_some() {
         s.publish_state();
     }
 }
@@ -1221,8 +1223,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_replaced_workers_event_never_sets_the_percent() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn published_states_show_the_percent_of_the_current_lease() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path());
         let lib = &d.shared.lib;
@@ -1253,7 +1255,8 @@ mod tests {
                 frozen_journal_folder: None,
                 state: StoppedRecordingState::Queued { ahead: 0 },
             });
-        // Another process holds the job now and stored 5 %.
+        // Another process holds the job now and stored 5 %. The event comes
+        // from the worker it replaced.
         let probe = d.shared.probe.as_ref();
         let lease = queue.claim(lib, &id, probe).unwrap().unwrap();
         let (sender, stored) = std::sync::mpsc::channel();
@@ -1288,9 +1291,37 @@ mod tests {
             assert_eq!(state.jobs.running.unwrap().fraction, Some(0.05));
             assert_eq!(state.stopped[0].state, expected);
         }
+        let done = Some(1.0);
+        progress_with_session(&d.shared, &job, Some(session), "done", done, None, None);
+        let state = |event| matches!(event, Event::State(_));
+        assert!(!std::iter::from_fn(|| events.try_next()).any(state));
+
+        // Without the agent's own worker no event comes: each scan publishes.
+        lock(&d.shared.jobs).running = None;
+        let scans = tokio::spawn(run(d.shared.clone()));
+        for percent in [5, 60] {
+            if lease.advance(percent) {
+                stored.recv_timeout(Duration::from_secs(10)).unwrap();
+                d.shared.kick.notify_one();
+            }
+            let expected = StoppedRecordingState::Running {
+                fraction: Some(f64::from(percent) / 100.0),
+            };
+            let shown = async {
+                while !matches!(events.try_next(), Some(Event::State(s)) if s.stopped[0].state == expected)
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), shown)
+                .await
+                .unwrap_or_else(|_| panic!("{percent} % was never published"));
+        }
+        scans.abort();
         // Nobody holds it any more: no percent.
         lease.release(lib).unwrap();
-        assert_eq!(d.shared.state().jobs.running.unwrap().fraction, None);
+        let expected = StoppedRecordingState::Running { fraction: None };
+        assert_eq!(d.shared.state().stopped[0].state, expected);
     }
 
     /// A synthetic worker with equivalent bodies for each platform.

@@ -652,7 +652,8 @@ impl Shared {
         for entry in &mut stopped {
             if let StoppedRecordingState::Running { fraction } = &mut entry.state {
                 let id = JobId::for_key(RECORD_FINAL_KIND, &entry.session_id);
-                *fraction = self.stored_percent(&id);
+                let own = jobs.running.as_ref().filter(|r| r.job_id == id.as_str());
+                *fraction = own.map_or_else(|| self.stored_percent(&id), |r| r.fraction);
             }
         }
         DaemonState {
