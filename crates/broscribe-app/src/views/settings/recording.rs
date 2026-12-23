@@ -41,6 +41,7 @@ impl SettingsView {
         content
             .child(recording_card)
             .child(self.render_meeting_apps(cx))
+            .child(settings_card(cx).child(self.render_browser_calls(cx)))
             .child(self.render_system_checks(cx))
     }
 
@@ -72,6 +73,31 @@ impl SettingsView {
             cx,
         )
         .children(self.setting_notice("consent-reminder", cx))
+    }
+
+    /// `[detect] browser_calls`, read by the recording agent.
+    fn render_browser_calls(&self, cx: &Context<Self>) -> Div {
+        let on = self.state.read(cx).config().detect.browser_calls_enabled();
+        let control = Switch::new("browser-calls")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains("browser-calls"))
+            .on_change(cx.listener(|this, checked, _, cx| {
+                let on = Some(*checked);
+                this.apply_setting("browser-calls", move |c| c.detect.browser_calls = on, cx);
+            }));
+        let note = i18n::t(Key::SettingsRecordingBrowserCallsNote, cx);
+        let setting = switch_setting(
+            "browser-calls-label",
+            "browser-calls-state",
+            i18n::t(Key::SettingsRecordingBrowserCallsTitle, cx),
+            ("browser-calls-help", note),
+            on,
+            control,
+            cx,
+        );
+        settings_card_row(false, cx)
+            .child(setting.children(self.setting_notice("browser-calls", cx)))
     }
 
     /// `[live] identity`, read by the recording agent while it records.

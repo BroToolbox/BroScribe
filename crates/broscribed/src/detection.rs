@@ -3,8 +3,10 @@ use crate::{
     Daemon,
     daemon::{AutoStart, lock},
 };
-use broscribe_detect::{DetectEvent, Detector};
-use broscribe_ipc::RecordStartParams;
+use broscribe_detect::PolicyChoice::{Cap, Override};
+use broscribe_detect::{DetectEvent, Detector, Policy};
+use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
+use broscribe_platform_native::NativePlatform;
 use std::{cell::OnceCell, sync::Arc};
 
 impl Daemon {
@@ -92,6 +94,7 @@ pub(crate) fn poll(
     let watched = lock(&s.session)
         .as_ref()
         .and_then(|a| a.auto_stop.watched_app().map(str::to_owned));
+    let recording = s.capturing();
     let (events, on_mic, candidates_changed) = {
         let mut detector = lock(&s.detector);
         let Some(detector) = detector.as_mut() else {
@@ -111,6 +114,16 @@ pub(crate) fn poll(
         let mut slot = lock(&s.auto_stop_candidates);
         let candidates_changed = *slot != candidates;
         *slot = candidates;
+        let call = detector.browser_call.filter(|(app, _)| {
+            let config = crate::daemon::config_or_default_shared(&s.cfg.data_dir);
+            let now = detector.reading().wall.into();
+            let event = || crate::calendar::detection_policy(s, &cache, app, now).0;
+            let told = !recording && config.detect.browser_calls_enabled();
+            told && !matches!(event(), Cap(Policy::Off) | Override(Policy::Off))
+        });
+        if let Some((app, browser)) = call.and_then(|c| Some((detector.rules().app(c.0)?, c.1))) {
+            s.notify(browser_call_notice(app.name.clone(), browser.into()));
+        }
         (events, detector.meeting_app_on_mic(), candidates_changed)
     };
     if on_mic {
@@ -120,6 +133,20 @@ pub(crate) fn poll(
         s.publish_state();
     }
     Ok(Some(events))
+}
+
+fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
+    NotificationRequest {
+        // Of its own, so that a later call is not taken for a repeat.
+        id: format!("browser-call-{}", chrono::Utc::now().timestamp_millis()),
+        title: NativePlatform::notification_title("Meeting Detected", "Meeting detected"),
+        body: format!(
+            "{app} seems to be open in {browser}. Start the recording yourself if you want it."
+        ),
+        notice: Some(NoticeKind::BrowserCall { app, browser }),
+        actions: Vec::new(),
+        meeting_id: None,
+    }
 }
 
 fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {

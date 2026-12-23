@@ -347,6 +347,23 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "Meeting-app visual/OCR fallback is {state}.")
             })
         }
+        SettingsCmd::BrowserCalls { value } => {
+            let config = if let Some(value) = value {
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.detect.browser_calls = Some(matches!(value, OnOff::On));
+                    Ok(())
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let on = config.detect.browser_calls_enabled();
+            let state = if on { "on" } else { "off" };
+            ctx.emit(json!({"browser_calls": on}), |out| {
+                writeln!(out, "The notice about calls in a browser is {state}.")
+            })
+        }
         SettingsCmd::Notifications { action } => notifications(ctx, action),
         SettingsCmd::Calendar { action } => calendar(ctx, action),
     }

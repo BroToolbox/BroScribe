@@ -10814,6 +10814,7 @@ pub(crate) mod tests {
         match app {
             "zoom" => (7, "us.zoom.xos", "Zoom"),
             "standup" => (11, "test.standup", "Stand-up"),
+            "chrome" => (13, "com.google.Chrome", "Google Chrome"),
             _ => (9, "com.microsoft.teams2", "Microsoft Teams"),
         }
     }
@@ -10980,6 +10981,60 @@ pub(crate) mod tests {
         }
         assert_eq!(final_jobs(tmp.path()), 1);
         d.finish().await;
+    }
+
+    /// The agent tells the user about a call in a browser: a notice without
+    /// buttons, which detection, prompts and automatic stop know nothing about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_in_a_browser_is_a_notice_unless_switched_off_or_recorded() {
+        for (switch, by_hand, told) in [
+            (None, false, true),
+            (Some(true), false, true),
+            (Some(false), false, false),
+            // Started by hand, the recording is of this call, also after Stop.
+            (None, true, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = daemon(tmp.path(), Arc::new(Engine::default()));
+            Config::update(&d.shared.cfg.data_dir, |config| {
+                config.detect.browser_calls = switch;
+                Ok(())
+            })
+            .unwrap();
+            if by_hand {
+                start(&d).await;
+            }
+            let sub = d.subscribe();
+            let calls = Calls::install(&d);
+            calls.on_mic(&["chrome"]);
+            calls.on_screen(&["chrome"]);
+            lock(&calls.windows)[0].title = Some("Sync | Microsoft Teams".into());
+            calls.tick(&d).await;
+            if by_hand {
+                d.handle(stop_active(&d)).await.outcome.unwrap();
+            }
+            calls.tick(&d).await;
+            let shown = notices(&sub);
+            let shown: Vec<_> = (shown.iter())
+                .filter(|n| n.id.starts_with("browser-call-"))
+                .collect();
+            assert_eq!(
+                shown.len(),
+                usize::from(told),
+                "{switch:?} {by_hand}: {shown:?}"
+            );
+            if let [notice] = shown[..] {
+                assert_eq!(
+                    notice.body,
+                    "Microsoft Teams seems to be open in Google Chrome. Start the recording \
+                     yourself if you want it."
+                );
+                assert!(notice.actions.is_empty());
+            }
+            assert!(d.state().pending_notifications.is_empty());
+            assert!(!d.shared.is_recording());
+            d.finish().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

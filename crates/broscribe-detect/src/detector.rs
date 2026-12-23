@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use broscribe_platform::{MicUsageMonitor, Result, WindowInspector};
 
+use crate::browser;
 use crate::machine::{
     Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicyChoice, PolicySample,
     Rearm,
@@ -109,6 +110,11 @@ pub struct Detector {
     /// Apps whose windows are read on every poll even when no detection is
     /// open (a recording bound to them watches for its call's end).
     watched: BTreeSet<String>,
+    /// The browsers told about, and when each last held the mic.
+    told: BTreeMap<&'static str, Instant>,
+    /// The call to tell the user about after this poll: its app and the
+    /// browser's name. Once until that browser is off the mic for the debounce.
+    pub browser_call: Option<(&'static str, &'static str)>,
     /// The last successful poll; cleared by a failed one.
     last: Option<Observation>,
 }
@@ -131,6 +137,8 @@ impl Detector {
             clock,
             meeting_app_on_mic: false,
             watched: BTreeSet::new(),
+            told: BTreeMap::new(),
+            browser_call: None,
             last: None,
         }
     }
@@ -318,16 +326,24 @@ impl Detector {
         mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Vec<String>),
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
+        self.browser_call = None;
         let users = self.mic.mic_users()?;
         let mic_sampled_at = self.clock.now();
+        let debounce = self.rules.timing().mic_release_debounce;
+        let since = |held: &Instant| mic_sampled_at.saturating_duration_since(*held);
+        self.told.retain(|_, held| since(held) < debounce);
+        let browser = |user| Some((browser::browser(&self.rules, user)?, user));
+        let mut untold: Vec<_> = users.iter().filter_map(browser).collect();
+        let seen = |held: &mut Instant| *held = mic_sampled_at;
+        untold.retain(|(browser, _)| self.told.get_mut(browser).map(seen).is_none());
         let any_app_on_mic = users.iter().any(|u| {
             self.rules
                 .resolve_app_bundle(u)
                 .is_some_and(|b| self.rules.app_for_bundle(&b).is_some())
         });
         self.meeting_app_on_mic = any_app_on_mic;
-        let windows = if any_app_on_mic || self.machine.has_open_apps() || !self.watched.is_empty()
-        {
+        let on_mic = any_app_on_mic || !untold.is_empty();
+        let windows = if on_mic || self.machine.has_open_apps() || !self.watched.is_empty() {
             match self.windows.windows() {
                 Ok(windows) => windows,
                 // Wayland and other explicitly unavailable inspectors still
@@ -354,6 +370,17 @@ impl Detector {
                 })
             },
         );
+        // The `meet` rule keeps its calls. During a recording bound to a call
+        // nothing is told, and nothing is used up.
+        let meet = self.machine.state("meet") != DetectState::Idle || self.is_off_held("meet");
+        let wanted = |app: &str| self.configured_policy(app) != Some(Policy::Off);
+        if !meet && self.watched.is_empty() {
+            self.browser_call = untold
+                .into_iter()
+                .find_map(|held| Some((browser::call(held, &windows, wanted)?, held.0)));
+            self.told
+                .extend(self.browser_call.map(|(_, name)| (name, mic_sampled_at)));
+        }
         self.last = Some(Observation {
             at,
             mic_sampled_at,
@@ -708,5 +735,180 @@ mod tests {
         // Cache miss defers to blocking poll.
         cached_idle.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(detector.try_poll_idle().is_none());
+    }
+
+    const CHROME: (u32, &str) = (20, "com.google.Chrome");
+    const FIREFOX: (u32, &str) = (40, "org.mozilla.firefox");
+
+    /// One poll `secs` after the last one, with these microphone users and windows.
+    fn browser_call(
+        (detector, clock): &mut (Detector, Arc<FakeClock>),
+        secs: u64,
+        held: &[(u32, &str)],
+        windows: &[((u32, &str), &str)],
+    ) -> Option<(&'static str, &'static str)> {
+        clock.advance(Duration::from_secs(secs));
+        let user = |&(pid, id): &(u32, &str)| MicUser {
+            // A browser records through a helper process.
+            pid: pid + 1,
+            bundle_id: Some(id.into()),
+            responsible_pid: Some(pid),
+            responsible_bundle_id: Some(id.into()),
+        };
+        detector.mic = Box::new(FakeMicUsageMonitor::new(held.iter().map(user).collect()));
+        let window = |&((pid, id), title): &((u32, &str), &str)| WindowInfo {
+            pid,
+            app: "App".into(),
+            bundle_id: Some(id.into()),
+            title: (!title.is_empty()).then(|| title.into()),
+        };
+        detector.windows = Box::new(FakeWindowInspector {
+            windows: windows.iter().map(window).collect(),
+        });
+        detector.poll().unwrap();
+        detector.browser_call
+    }
+
+    fn browser_detector(rules: &str, policies: &[(&str, Policy)]) -> (Detector, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new());
+        let mut table = DetectRules::builtin().unwrap();
+        table.apply_override(rules, "test").unwrap();
+        let mut detector = Detector::new(
+            table,
+            Box::new(FakeMicUsageMonitor::default()),
+            Box::new(FakeWindowInspector::default()),
+            Box::new(SharedClock(clock.clone())),
+        );
+        let policies = policies.iter().map(|(app, p)| (app.to_string(), *p));
+        let _ = detector.set_policies(policies.collect(), None, false);
+        (detector, clock)
+    }
+
+    #[test]
+    fn a_call_in_a_browser_is_named_only_for_its_own_window_and_when_no_rule_has_it() {
+        const OWN: &str = "[[apps]]\nid = 'own'\nname = 'Own'\npolicy = 'off'\n\
+                           bundle_ids = ['org.mozilla.firefox', 'com.google.Chrome']";
+        let teams = "Sync | Microsoft Teams - Google Chrome";
+        let off = &[("teams", Policy::Off)][..];
+        let other_firefox = (50, FIREFOX.1);
+        for (held, windows, policies, rules, expected) in [
+            (
+                CHROME,
+                vec![(CHROME, teams)],
+                &[][..],
+                "",
+                Some(("teams", "Google Chrome")),
+            ),
+            (
+                CHROME,
+                vec![(CHROME, "Zoom Meeting")],
+                &[],
+                "",
+                Some(("zoom", "Google Chrome")),
+            ),
+            (
+                CHROME,
+                vec![(CHROME, "Webex")],
+                &[],
+                "",
+                Some(("webex", "Google Chrome")),
+            ),
+            (
+                CHROME,
+                vec![(CHROME, "Huddle - Slack")],
+                &[],
+                "",
+                Some(("slack", "Google Chrome")),
+            ),
+            (
+                FIREFOX,
+                vec![(FIREFOX, "Meet - Sync")],
+                &[],
+                "",
+                Some(("meet", "Firefox")),
+            ),
+            // The browser's window by its program, when none has its process.
+            (
+                CHROME,
+                vec![((9, CHROME.1), teams)],
+                &[],
+                "",
+                Some(("teams", "Google Chrome")),
+            ),
+            // Not a call, or not readable.
+            (CHROME, vec![(CHROME, "Zoom lens review")], &[], "", None),
+            (CHROME, vec![(CHROME, "")], &[], "", None),
+            // Another browser's window, or another process of the same one.
+            (FIREFOX, vec![(CHROME, teams)], &[], "", None),
+            (
+                CHROME,
+                vec![(FIREFOX, teams), (CHROME, "Inbox")],
+                &[],
+                "",
+                None,
+            ),
+            (
+                FIREFOX,
+                vec![(other_firefox, teams), (FIREFOX, "Inbox")],
+                &[],
+                "",
+                None,
+            ),
+            // Meet is its own rule's, also when that is off, and next to another title.
+            (CHROME, vec![(CHROME, "Meet - Sync")], &[], "", None),
+            (
+                CHROME,
+                vec![(CHROME, teams), (CHROME, "Meet - Sync")],
+                &[("meet", Policy::Off)],
+                "",
+                None,
+            ),
+            // The desktop app is off: only another app's window counts.
+            (CHROME, vec![(CHROME, teams)], off, "", None),
+            (
+                CHROME,
+                vec![(CHROME, teams), (CHROME, "Zoom Meeting")],
+                off,
+                "",
+                Some(("zoom", "Google Chrome")),
+            ),
+            // A rule of the user's own has the browser.
+            (FIREFOX, vec![(FIREFOX, teams)], &[], OWN, None),
+            (CHROME, vec![(CHROME, teams)], &[], OWN, None),
+        ] {
+            let mut detector = browser_detector(rules, policies);
+            let call = browser_call(&mut detector, 0, &[held], &windows);
+            assert_eq!(call, expected, "{windows:?} {policies:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_in_a_browser_is_named_once_per_microphone_hold() {
+        let (teams, zoom) = ("Sync | Microsoft Teams", "Zoom Meeting");
+        let mut detector = browser_detector("", &[]);
+        let mut poll = |secs, held: &[_], windows: &[_], watched: &[&str]| {
+            detector
+                .0
+                .set_watched(watched.iter().map(|app| app.to_string()));
+            browser_call(&mut detector, secs, held, windows)
+        };
+        // A recording bound to another call leaves it for later.
+        assert_eq!(poll(0, &[CHROME], &[(CHROME, teams)], &["discord"]), None);
+        let first = Some(("teams", "Google Chrome"));
+        assert_eq!(poll(1, &[CHROME], &[(CHROME, teams)], &[]), first);
+        // Whatever it shows next, also across a short release.
+        assert_eq!(poll(1, &[CHROME], &[(CHROME, zoom)], &[]), None);
+        assert_eq!(poll(19, &[], &[(CHROME, zoom)], &[]), None);
+        assert_eq!(poll(0, &[CHROME], &[(CHROME, zoom)], &[]), None);
+        // Another browser has a microphone hold of its own.
+        let both = [(CHROME, zoom), (FIREFOX, teams)];
+        let second = Some(("teams", "Firefox"));
+        assert_eq!(poll(1, &[CHROME, FIREFOX], &both, &[]), second);
+        assert_eq!(poll(1, &[CHROME, FIREFOX], &both, &[]), None);
+        // 20 seconds off the microphone end the hold.
+        assert_eq!(
+            poll(20, &[CHROME], &both, &[]),
+            Some(("zoom", "Google Chrome"))
+        );
     }
 }

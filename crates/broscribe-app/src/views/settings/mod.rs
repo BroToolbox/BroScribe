@@ -2277,6 +2277,7 @@ impl SettingsView {
                 control,
                 "language"
                     | "consent-reminder"
+                    | "browser-calls"
                     | "live-identity"
                     | "reading-size"
                     | "summary-mode"
@@ -6697,7 +6698,7 @@ mod tests {
         }).unwrap();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            for id in ["live-identity", "consent-reminder"] {
+            for id in ["live-identity", "consent-reminder", "browser-calls"] {
                 assert_eq!(tree.read(tree.find(id)).0, "Switch");
             }
             for id in [

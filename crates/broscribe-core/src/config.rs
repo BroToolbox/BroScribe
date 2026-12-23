@@ -1042,6 +1042,15 @@ impl Config {
 pub struct DetectConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub policies: BTreeMap<String, String>,
+    /// Tell the user about calls in a browser; unset is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_calls: Option<bool>,
+}
+
+impl DetectConfig {
+    pub fn browser_calls_enabled(&self) -> bool {
+        self.browser_calls.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

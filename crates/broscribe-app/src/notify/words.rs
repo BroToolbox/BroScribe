@@ -213,6 +213,10 @@ fn agent_words(request: &NotificationRequest, locale: Locale) -> Option<(MenuKey
             MenuKey::NotifyAutoFailedTitle,
             t(Key::NotifyAutoFailed).into(),
         ),
+        NoticeKind::BrowserCall { app, browser } => (
+            MenuKey::NotifyDetectedTitle,
+            fmt(Key::NotifyBrowser, &[("app", app), ("browser", browser)]),
+        ),
         NoticeKind::CallEnded { app } => (
             MenuKey::NotifyCallTitle,
             match app {
@@ -403,6 +407,10 @@ mod tests {
                 mic_held: false,
             },
             AutoStopFailed,
+            BrowserCall {
+                app: "Orbit".into(),
+                browser: "Synthetic".into(),
+            },
             CallEnded { app: None },
             AutoRecordFailed {
                 app: None,
