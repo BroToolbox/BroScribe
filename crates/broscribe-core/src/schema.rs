@@ -330,6 +330,18 @@ impl Meeting {
         true
     }
 
+    /// Names a meeting that has no title after its summary. The source stays
+    /// unset, the lowest rank: a calendar, manifest or user title still
+    /// replaces it. A title the user cleared stays empty.
+    pub fn suggest_title(&mut self, title: &str) {
+        if self.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            && self.title_source != Some(TitleSource::User)
+        {
+            self.title = Some(title.to_owned());
+            self.title_source = None;
+        }
+    }
+
     /// Keeps the stronger of this meeting's title and `other`'s (a newer
     /// analysis pass reconciling with the one it replaces): user over
     /// calendar over file, the later explicit user edit between two user

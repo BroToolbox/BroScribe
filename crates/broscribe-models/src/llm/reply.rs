@@ -7,6 +7,7 @@
 //! never speaker IDs.
 
 use broscribe_core::SpeakerId;
+use broscribe_core::names::is_name_control;
 use broscribe_core::render::is_line_label;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +20,8 @@ const MAX_LABELS: usize = 50;
 const MAX_TEXT: usize = 2_000;
 const MAX_SUMMARY: usize = 20_000;
 const MAX_LABEL: usize = 100;
+/// Longest title a reply may suggest, in characters.
+const MAX_TITLE: usize = 80;
 /// Longest template reply (`markdown`), in characters.
 pub const MAX_TEMPLATE_MARKDOWN: usize = 50_000;
 
@@ -54,6 +57,8 @@ pub struct ReplyAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrichmentReply {
+    /// A name for the meeting, `None` unless it can be shown as written.
+    pub title: Option<String>,
     pub summary: String,
     pub topics: Vec<String>,
     pub keywords: Vec<String>,
@@ -91,8 +96,11 @@ pub fn enrichment_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "topics", "keywords", "tags", "decisions", "actions"],
+        "required": ["title", "summary", "topics", "keywords", "tags", "decisions", "actions"],
         "properties": {
+            // Without its length limit: an unusable title is dropped, never a
+            // reason to refuse the reply and ask again.
+            "title": nullable("string"),
             "summary": {"type": "string", "maxLength": MAX_SUMMARY},
             "topics": labels,
             "keywords": labels,
@@ -232,6 +240,23 @@ fn clear_unknown_placeholders(text: &mut String, ctx: &ReplyContext<'_>) -> usiz
     replaced
 }
 
+/// A suggested title that can be shown as written: one short line without
+/// control characters, placeholders or the labels of this prompt, which
+/// nothing would turn into names. Any other is dropped without an issue.
+fn usable_title(title: &str, ctx: &ReplyContext<'_>) -> Option<String> {
+    let title = title.trim();
+    let label = |word: &str| {
+        ctx.line_labels.iter().any(|label| label == word)
+            || SpeakerId::parse(word).is_ok_and(|id| ctx.speakers.contains(&id))
+    };
+    let usable = !title.is_empty()
+        && title.chars().count() <= MAX_TITLE
+        && !title.chars().any(is_name_control)
+        && !title.contains("{{")
+        && !title.split(|c: char| !c.is_alphanumeric()).any(label);
+    usable.then(|| title.to_owned())
+}
+
 /// Checks a schema-valid reply. Malformed replies (wrong shape, empty texts,
 /// timestamps outside the meeting, invalid dates) are rejected; references to
 /// speakers absent from the meeting (a line label used as a speaker counts
@@ -280,6 +305,7 @@ pub fn check_enrichment(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Enrich
         }
     }
 
+    reply.title = reply.title.and_then(|title| usable_title(&title, ctx));
     let mut issues = Vec::new();
     let n = clear_unknown_placeholders(&mut reply.summary, ctx);
     if n > 0 {
@@ -484,6 +510,7 @@ mod tests {
 
     fn sample() -> Value {
         json!({
+            "title": "Release planning",
             "summary": "{{S1}} and {{S2}} planned the release.",
             "topics": ["release"],
             "keywords": ["launch"],
@@ -519,6 +546,44 @@ mod tests {
         };
         assert_eq!(r.actions[0].status, ReplyStatus::Open);
         assert_eq!(r.summary, "{{S1}} and {{S2}} planned the release.");
+        assert_eq!(r.title.as_deref(), Some("Release planning"));
+    }
+
+    /// An unusable title is dropped and the reply still accepted: a flawed or
+    /// refused one would send the transcript again.
+    #[test]
+    fn an_unusable_title_is_dropped_without_asking_again() {
+        let s = speakers();
+        let ctx = ReplyContext {
+            speakers: &s,
+            line_labels: &["P1".into()],
+            duration_s: 60.0,
+        };
+        let long = "x".repeat(MAX_TITLE + 1);
+        for (title, kept) in [
+            (json!("  S3 bucket move "), Some("S3 bucket move")),
+            (json!("x".repeat(MAX_TITLE)), Some(&long[..MAX_TITLE])),
+            (json!(long), None),
+            (json!("Plan with {{S1}}"), None),
+            (json!("S1, S2: planning"), None),
+            (json!("P1 reviews the plan"), None),
+            (json!("Two\nlines"), None),
+            (json!("Plan \u{202e}txet"), None),
+            (json!("  "), None),
+            (Value::Null, None),
+        ] {
+            let mut v = sample();
+            v["title"] = title;
+            assert!(check_schema(&v, &enrichment_schema()).is_ok(), "{v}");
+            let Verdict::Accept(reply) = check_enrichment(&v, &ctx) else {
+                panic!("asked again: {v}");
+            };
+            assert_eq!(reply.title.as_deref(), kept);
+        }
+        let mut none = sample();
+        none.as_object_mut().unwrap().remove("title");
+        assert!(check_schema(&none, &enrichment_schema()).is_ok());
+        assert!(matches!(check_enrichment(&none, &ctx), Verdict::Accept(_)));
     }
 
     #[test]
