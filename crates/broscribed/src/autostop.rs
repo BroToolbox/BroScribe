@@ -329,12 +329,8 @@ impl AutoStop {
             return None;
         }
         let now = at.mono;
-        self.expire_reader(now);
+        self.recheck(now, sighting);
         let mic_held = sighting.is_some_and(|s| s.mic_held);
-        let released = sighting.filter(|s| !s.mic_held);
-        if released.is_none() {
-            self.clear_mic_release();
-        }
         match self.reader.map(|(state, _)| state) {
             Some(ReaderState::Active) => self.veto(),
             Some(ReaderState::Ended) => {
@@ -346,7 +342,7 @@ impl AutoStop {
                 }
             }
             None => {
-                if let Some(sighting) = released {
+                if let Some(sighting) = sighting.filter(|s| !s.mic_held) {
                     self.fallback(now, sighting, timing);
                 }
             }
@@ -361,8 +357,18 @@ impl AutoStop {
         None
     }
 
+    /// Cancels what no longer has valid evidence at `now`: reader evidence that
+    /// ran out, and a microphone release the detector cannot confirm.
+    pub fn recheck(&mut self, now: Instant, sighting: Option<&Sighting>) {
+        self.expire_reader(now);
+        if sighting.is_none_or(|s| s.mic_held) {
+            self.clear_mic_release();
+        }
+    }
+
     /// Whether `decision` is still this session's current, due decision:
-    /// checked under the session mutex that then takes the recording.
+    /// checked, after a [`Self::recheck`], under the session mutex that then
+    /// takes the recording.
     pub fn confirms(&self, decision: &StopDecision) -> bool {
         self.enabled
             && self.generation == decision.generation

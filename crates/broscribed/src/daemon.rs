@@ -2690,7 +2690,11 @@ impl Daemon {
         let fenced = decision.clone();
         let outcome = blocking(
             move || match stop_selected(&s, Select::Decision(&fenced), false) {
-                None => Ok(Value::Null),
+                None => {
+                    // Its countdown may have been cancelled just now.
+                    s.publish_state();
+                    Ok(Value::Null)
+                }
                 Some(outcome) => {
                     resume_detections(&s);
                     outcome
@@ -5483,6 +5487,15 @@ fn stop_selected(
 ) -> Option<Result<Value, IpcError>> {
     let active = {
         let mut session = lock(&s.session);
+        // Time passed and rules may have changed since the decision.
+        if let (Some(active), Select::Decision(_)) = (session.as_mut(), select)
+            && let Some(detector) = lock(&s.detector).as_ref()
+        {
+            let app = active.auto_stop.watched_app();
+            let sighting = app.and_then(|app| detector.sighting(app));
+            let now = detector.reading().mono;
+            active.auto_stop.recheck(now, sighting.as_ref());
+        }
         match (session.as_ref(), select) {
             (None, _) => None,
             (Some(a), Select::Session(want) | Select::Interrupted(want, _))
@@ -10773,6 +10786,7 @@ pub(crate) mod tests {
     fn app_identity(app: &str) -> (u32, &'static str, &'static str) {
         match app {
             "zoom" => (7, "us.zoom.xos", "Zoom"),
+            "standup" => (11, "test.standup", "Stand-up"),
             _ => (9, "com.microsoft.teams2", "Microsoft Teams"),
         }
     }
@@ -10827,6 +10841,22 @@ pub(crate) mod tests {
         async fn tick(&self, d: &Daemon) {
             self.clock.advance(Detector::POLL_INTERVAL);
             crate::detection::tick(d).await;
+        }
+        /// Drives the evaluator without its own stop, `each` before every
+        /// poll, to hold a due decision.
+        fn due_decision(
+            &self,
+            d: &Daemon,
+            mut each: impl FnMut(),
+        ) -> crate::autostop::StopDecision {
+            (0..40)
+                .find_map(|_| {
+                    self.clock.advance(Detector::POLL_INTERVAL);
+                    each();
+                    crate::detection::poll(&d.shared).unwrap();
+                    evaluate_auto_stop(&d.shared)
+                })
+                .unwrap()
         }
         /// Ticks until the recording stops (`Some(tick)`) or `n` passed.
         async fn ticks_until_stopped(&self, d: &Daemon, n: u32) -> Option<u32> {
@@ -11130,17 +11160,7 @@ pub(crate) mod tests {
         detected_zoom(&d, &calls).await;
         calls.on_mic(&[]);
         calls.on_screen(&[]);
-        // Drive the evaluator without its own stop, to hold a due decision.
-        let mut decision = None;
-        for _ in 0..40 {
-            calls.clock.advance(Detector::POLL_INTERVAL);
-            crate::detection::poll(&d.shared).unwrap();
-            if let Some(found) = evaluate_auto_stop(&d.shared) {
-                decision = Some(found);
-                break;
-            }
-        }
-        let old = decision.unwrap();
+        let old = calls.due_decision(&d, || ());
         // The user stops it and a new Zoom call is recorded and linked.
         d.handle(stop_active(&d)).await.outcome.unwrap();
         let replacement = start(&d).await;
@@ -11162,6 +11182,77 @@ pub(crate) mod tests {
         d.auto_stop(forged).await;
         assert!(d.shared.is_recording());
         assert_eq!(final_jobs(tmp.path()), 1, "only the user's stop saved");
+        d.finish().await;
+    }
+
+    /// A due decision waits for the stop worker and the session. What made it
+    /// must still hold then: its rule, and a call end not older than 5 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_stop_checks_its_evidence_again_when_it_stops() {
+        use broscribe_readers::{CallObservation, CallState};
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        write_config(tmp.path(), "");
+        let rules = broscribe_detect::DetectRules::user_path(&tmp.path().join("data"));
+        let rule = "[[apps]]\nid = \"standup\"\nname = \"Stand-up\"\n\
+                    bundle_ids = [\"test.standup\"]\npolicy = \"off\"\n";
+        std::fs::write(&rules, rule).unwrap();
+        crate::detection::reload(&d.shared).unwrap();
+        let session = start(&d).await;
+        calls.on_mic(&["standup"]);
+        calls.tick(&d).await;
+        let generation = auto_status(&d).generation;
+        d.handle(auto_stop(&session, generation, true, Some("standup")))
+            .await
+            .outcome
+            .unwrap();
+        let cancelled = |what: &str| {
+            assert!(d.shared.is_recording(), "{what}");
+            let mut shown = None;
+            while let Some(event) = sub.try_next() {
+                if let Event::State(state) = event {
+                    shown = state.recording.unwrap().auto_stop;
+                }
+            }
+            assert!(shown.unwrap().pending.is_none(), "{what}: published");
+        };
+
+        calls.on_mic(&[]);
+        let released = calls.due_decision(&d, || ());
+        std::fs::remove_file(&rules).unwrap();
+        crate::detection::reload(&d.shared).unwrap();
+        d.auto_stop(released).await;
+        cancelled("the rule was removed");
+
+        // The reader's evidence needs no rule, only to be recent.
+        let mut sequence = 0;
+        let mut observe = |state| {
+            sequence += 1;
+            let at = lock(&d.shared.detector).as_ref().unwrap().reading();
+            let wall = at.wall.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let observation = CallObservation {
+                sequence,
+                snapshot_started_at_ms: wall.as_millis() as u64,
+                state,
+                complete: true,
+            };
+            let mut session = lock(&d.shared.session);
+            session.as_mut().unwrap().auto_stop.accept(observation, at);
+        };
+        observe(CallState::Active);
+        let ended = calls.due_decision(&d, || observe(CallState::Ended));
+        calls.clock.advance(Duration::from_millis(5_100));
+        d.auto_stop(ended).await;
+        cancelled("the call end ran out");
+
+        // The poll after that gap starts from fresh evidence.
+        calls.tick(&d).await;
+        observe(CallState::Active);
+        let ended = calls.due_decision(&d, || observe(CallState::Ended));
+        d.auto_stop(ended).await;
+        assert!(!d.shared.is_recording(), "valid evidence still stops it");
         d.finish().await;
     }
 
