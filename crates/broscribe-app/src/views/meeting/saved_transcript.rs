@@ -305,8 +305,22 @@ fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> S
     line.speaker_display_name(NameStyle::Plain)
 }
 
+/// The line's label where no badge beside it marks a corrected overlap.
+fn qualified_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> String {
+    let label = line_label_in(locale, data, line);
+    let overlap = i18n::t_in(locale, Key::MeetingVoiceOverlap);
+    if line.overlapping_speech && label != overlap {
+        format!("{label} ({overlap})")
+    } else {
+        label
+    }
+}
+
 pub(super) fn line_speaker_key(line: &TranscriptLine) -> String {
-    if let Some(person) = &line.person_id {
+    if line.overlapping_speech && line.line_person.is_none() {
+        // Nobody can tell whose words these are, so no speaker's filter has them.
+        transcript::OVERLAP_LABEL.to_owned()
+    } else if let Some(person) = &line.person_id {
         person.to_string()
     } else if let Some(speaker) = line.speaker {
         speaker.to_string()
@@ -2262,9 +2276,23 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(row) = self.transcript_row(ix) {
+        if let Some(row) = self.unhidden_row(ix, window, cx) {
             self.select_entry(row, window, cx);
         }
+    }
+
+    /// The row of a line the user asked for, without a speaker filter that
+    /// hides it.
+    pub(super) fn unhidden_row(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.transcript_row(ix).is_none() {
+            self.set_transcript_speaker("", window, cx);
+        }
+        self.transcript_row(ix)
     }
 
     pub(super) fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2646,7 +2674,7 @@ impl MeetingView {
         if let Some(data) = self.data.as_ref()
             && let Some(line) = data.lines.get(ix)
         {
-            let name = line_label_in(i18n::locale(cx), data, line);
+            let name = qualified_label_in(i18n::locale(cx), data, line);
             let words = self.translation.text(ix, &line.text);
             let text = if name.is_empty() {
                 format!("{} {}", format_clock(line.start), words)
@@ -2669,7 +2697,7 @@ impl MeetingView {
                     .map(|(ix, line)| {
                         transcript::format_line(
                             line.start,
-                            &line_label_in(i18n::locale(cx), data, line),
+                            &qualified_label_in(i18n::locale(cx), data, line),
                             self.translation.text(ix, &line.text),
                             NameStyle::Raw,
                         )
@@ -3656,7 +3684,7 @@ impl MeetingView {
         let can_play = !matches!(self.playable(), Playable::Nothing);
         if self.translation.active() {
             let words = self.translation.text(ix, &line.text);
-            let name = line_label_in(i18n::locale(cx), data, line);
+            let name = qualified_label_in(i18n::locale(cx), data, line);
             let label = format!("{} {name}", format_clock(line.start));
             let row = kit::list_row(
                 ("line-item", ix),
