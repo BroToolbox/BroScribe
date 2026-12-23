@@ -123,24 +123,8 @@ pub fn analyze_speech(
 }
 
 /// A temporary meeting transcript keeps the turns for a possible later
-/// save. No voice centroids are computed until the user chooses to save.
-pub fn analyze_ephemeral(
-    samples: &[f32],
-    models: &mut ModelSet,
-    languages: &[LanguageSpan],
-) -> Result<Analysis> {
-    let (regions, diar) = run_asr_and_diarization(
-        samples,
-        models.vad.as_mut(),
-        models.asr.as_ref(),
-        models.diarizer.as_mut(),
-        languages,
-    );
-    assemble(samples, regions?, label_turns(&diar?), None)
-}
-
-/// Same as [`analyze_ephemeral`], using [`broscribe_models::EphemeralModels`]
-/// without loading an unused speaker embedding runtime.
+/// save. No voice centroids are computed until the user chooses to save, so
+/// the speaker embedding model is not loaded.
 pub fn analyze_ephemeral_models(
     samples: &[f32],
     models: &mut broscribe_models::EphemeralModels,
@@ -1171,27 +1155,17 @@ mod tests {
 
     #[test]
     fn temporary_meeting_keeps_clean_turns_and_other_audio_keeps_only_timed_text() {
-        struct NoVoice;
-        impl SpeakerEmbedder for NoVoice {
-            fn model_id(&self) -> &str {
-                panic!("temporary transcription must not use the voice model")
-            }
-            fn dim(&self) -> usize {
-                unreachable!()
-            }
-            fn embed(&self, _: &[f32]) -> Result<Option<Vec<f32>>> {
-                unreachable!()
-            }
-        }
         let samples = crate::testutil::conversation(&[(Some(0), 3.0), (Some(1), 3.0)]);
         let languages = [LanguageSpan {
             lang: "fr".into(),
             from_s: 3.0,
             to_s: 6.0,
         }];
-        let mut models = crate::testutil::models();
-        models.embedder = Box::new(NoVoice);
-        let meeting = analyze_ephemeral(&samples, &mut models, &languages).unwrap();
+        let mut models = FakeModelProvider::default()
+            .load_ephemeral(&Profile::default())
+            .unwrap();
+        models.diarizer = Box::new(crate::testutil::ToneDiarizer);
+        let meeting = analyze_ephemeral_models(&samples, &mut models, &languages).unwrap();
         assert_eq!(
             meeting.diar_segments,
             [turn(0.0, 3.0, 1), turn(3.0, 6.0, 2)]
