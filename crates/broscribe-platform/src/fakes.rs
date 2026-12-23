@@ -49,6 +49,7 @@ pub struct FakeDecoder {
     sample_rate: u32,
     samples: Vec<f32>,
     fail_after_chunks: Option<usize>,
+    lost: u64,
 }
 
 impl FakeDecoder {
@@ -61,6 +62,15 @@ impl FakeDecoder {
             sample_rate,
             samples,
             fail_after_chunks: None,
+            lost: 0,
+        }
+    }
+
+    /// Reports `frames` of its samples as lost audio.
+    pub fn losing(self, frames: u64) -> Self {
+        Self {
+            lost: frames,
+            ..self
         }
     }
 
@@ -72,6 +82,7 @@ impl FakeDecoder {
             sample_rate: 16_000,
             samples: vec![0.0; chunks * Self::CHUNK],
             fail_after_chunks: Some(chunks),
+            lost: 0,
         }
     }
 
@@ -121,6 +132,7 @@ impl MediaDecoder for FakeDecoder {
             return fail(0);
         }
         sink.format(self.sample_rate)?;
+        sink.lost(self.lost);
         for chunk in self.samples.chunks(Self::CHUNK) {
             sink.samples(chunk)?;
         }
@@ -137,6 +149,7 @@ pub struct CollectSink {
     pub sample_rate: Option<u32>,
     pub format_calls: u32,
     pub samples: Vec<f32>,
+    pub lost: u64,
 }
 
 impl PcmSink for CollectSink {
@@ -144,6 +157,10 @@ impl PcmSink for CollectSink {
         self.format_calls += 1;
         self.sample_rate = Some(sample_rate);
         Ok(())
+    }
+
+    fn lost(&mut self, frames: u64) {
+        self.lost += frames;
     }
 
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
