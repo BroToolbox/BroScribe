@@ -947,12 +947,8 @@ impl Index {
     /// requested model (`None`: the provider's default), the model reported
     /// by the newest enrichment with a reported model. Records without one
     /// (requested model only, or written before models were reported) are
-    /// ignored. Empty when a read-only open kept a layout older than 5
-    /// (before the reported-model columns).
+    /// ignored.
     pub fn resolved_models(&self, provider: &str) -> Result<BTreeMap<Option<String>, String>> {
-        if self.version < 5 {
-            return Ok(BTreeMap::new());
-        }
         let mut out: BTreeMap<Option<String>, (DateTime<FixedOffset>, String)> = BTreeMap::new();
         let mut stmt = self
             .conn
@@ -1022,9 +1018,6 @@ impl Index {
         after: Option<&CatalogKey>,
         limit: Option<usize>,
     ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
-        if self.version < 6 {
-            return Ok(Vec::new());
-        }
         let Some(q) = label_fts_query(text, prefix) else {
             return Ok(Vec::new());
         };

@@ -754,7 +754,7 @@ fn identities_are_given_to_older_indexes_and_renewed_by_upgrades() {
             .unwrap(),
         2,
     );
-    downgrade_to_v6(&lib);
+    downgrade_to_v9(&lib);
     let upgraded = reader(&lib);
     assert_ne!(upgraded.read_revision().unwrap().instance, given.instance);
     assert_stale(upgraded.search_page(&q, &next));

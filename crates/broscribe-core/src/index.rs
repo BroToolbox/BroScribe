@@ -246,7 +246,7 @@ pub enum IndexDatabase {
     Incompatible,
     /// An older layout (4 to 7) still to upgrade, or one upgraded in place
     /// and not rebuilt since: its older rows lack what this layout holds
-    /// (e.g. unnamed speaker labels, person relations).
+    /// (e.g. Review evidence).
     Outdated,
 }
 
@@ -513,12 +513,9 @@ impl Index {
     /// Opens an existing index for reading only (`query_only`). Meant to be
     /// short-lived: one per request. The vector cache, when present and
     /// readable, is attached read-only for semantic search; without it
-    /// keyword search works the same. An older migratable layout (4 to 7) is
-    /// upgraded in place first; when the database cannot be written it is
-    /// read as it is, and the queries that need a newer layout return
-    /// nothing (e.g. [`Index::resolved_models`] below 5, template results
-    /// and [`Index::search_generated`] below 6) or less (unnamed speakers
-    /// show as `Voice N` below 7).
+    /// keyword search works the same. An older migratable layout is upgraded
+    /// in place first; when the database cannot be written it is read as it
+    /// is, without what a newer layout added.
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
         Self::open_read(lib_root, true)
     }
@@ -1956,7 +1953,7 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                     IndexDatabase::Incomplete,
                     schema::PendingBackfill::default(),
                 )
-            } else if schema::rebuild_required(&conn)? {
+            } else if schema::review_rebuild_required(&conn)? {
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
@@ -3062,7 +3059,7 @@ fn write_meeting_rows(
             .map_err(db)?;
         }
         // This meeting's relations were written above.
-        WriteMode::Incremental => refresh_meeting_fts(conn, id, false, true)?,
+        WriteMode::Incremental => refresh_meeting_fts(conn, id, false)?,
     }
 
     enrichment::write_rows(conn, m, &data.window_rev, data.attr_rev.as_deref())?;
@@ -3075,13 +3072,7 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 
 /// Rewrites the meeting's `meetings_fts` row from the other tables: title,
 /// tags, participants (names, e-mails, linked people) and named speakers.
-/// `relations`: `person_meetings` holds this meeting's people.
-fn refresh_meeting_fts(
-    conn: &Connection,
-    id: &str,
-    delete_existing: bool,
-    relations: bool,
-) -> Result<()> {
+fn refresh_meeting_fts(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
         delete_meeting_fts_rows(conn, id)?;
     }
@@ -3101,7 +3092,7 @@ fn refresh_meeting_fts(
     )?;
     // Fixed order (participants as listed, then people by name), so the
     // text is the same however the rows were written.
-    let participants: Vec<String> = search::people_texts(conn, id, relations)?
+    let participants: Vec<String> = search::people_texts(conn, id)?
         .into_iter()
         .map(|(.., text)| text)
         .collect();
@@ -3151,19 +3142,14 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     if people.is_empty() {
         return Ok(());
     }
-    let relations = !schema::relations_rebuild_required(conn)?;
-    // A line's person is its correction's, else its named speaker's.
-    let lines = if relations {
-        "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'"
-    } else {
-        "SELECT meeting_id FROM utterances WHERE person_id = ?1"
-    };
     let mut unique = BTreeSet::new();
     for &person in people {
-        unique.extend(collect_strings(conn, lines, person)?);
         for id in collect_strings(
             conn,
-            "SELECT meeting_id FROM speakers WHERE person_id = ?1
+            // A line's person is its correction's, else its named speaker's.
+            "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'
+             UNION
+             SELECT meeting_id FROM speakers WHERE person_id = ?1
              UNION
              SELECT meeting_id FROM participants WHERE person_id = ?1
              UNION
@@ -3186,7 +3172,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     }
     let ids: Vec<String> = unique.into_iter().collect();
     if ids.len() == 1 {
-        refresh_meeting_fts(conn, &ids[0], true, relations)?;
+        refresh_meeting_fts(conn, &ids[0], true)?;
         enrichment::refresh_fts(conn, &ids[0])?;
         return Ok(());
     }
@@ -3218,7 +3204,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     )
     .map_err(db)?;
     for id in &ids {
-        refresh_meeting_fts(conn, id, false, relations)?;
+        refresh_meeting_fts(conn, id, false)?;
         enrichment::refresh_fts_inner(conn, id, false)?;
     }
     Ok(())

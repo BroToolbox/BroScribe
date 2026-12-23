@@ -132,51 +132,9 @@ fn person_relations_name_every_related_meeting_newest_first() {
     assert!(relations(&reader(&lib), CAIO).is_empty());
 }
 
+/// Person reads use the relations, never the transcript's rows.
 #[test]
-fn upgraded_indexes_refuse_person_relations_until_rebuilt() {
-    let (_tmp, lib) = setup();
-    save(&lib, &related_meetings());
-    rebuild(&lib);
-    let before = reader(&lib).read_revision().unwrap();
-    downgrade_to_v7(&lib);
-    assert!(pending(&lib).rebuild, "an older layout needs a rebuild");
-
-    // A reader upgrades it in place: the new table is empty, and saying so
-    // would pass missing relations off as none.
-    let idx = reader(&lib);
-    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    assert_ne!(idx.read_revision().unwrap().instance, before.instance);
-    let err = idx.person_meeting_candidates(&pid(ANA)).unwrap_err();
-    assert_eq!(err.code(), "schema");
-    assert!(err.to_string().contains("broscribe index rebuild"));
-    drop(idx);
-    assert!(pending(&lib).rebuild);
-
-    // Indexing one meeting does not backfill the others.
-    let mut idx = Index::open(lib.root()).unwrap();
-    lib.write(|tx| idx.upsert_meeting(tx, &related_meetings()[0]))
-        .unwrap();
-    assert_eq!(
-        reader(&lib)
-            .person_meeting_candidates(&pid(ANA))
-            .unwrap_err()
-            .code(),
-        "schema"
-    );
-    assert!(pending(&lib).rebuild);
-
-    // The repair rebuilds and every relation is back.
-    let report = lib.write(Index::repair_pending).unwrap();
-    assert!(report.rebuilt.is_some());
-    assert!(pending(&lib).is_current());
-    assert_eq!(relations(&reader(&lib), ANA).len(), 2);
-    assert_eq!(relations(&reader(&lib), CAIO).len(), 1);
-}
-
-/// Person reads use the relations, never the transcript's rows, and an
-/// index that still waits for its rebuild answers the same without them.
-#[test]
-fn person_queries_answer_alike_from_relations_and_source_rows() {
+fn person_queries_answer_from_relations() {
     let (_tmp, lib) = setup();
     save(&lib, &related_meetings());
     rebuild(&lib);
@@ -210,12 +168,6 @@ fn person_queries_answer_alike_from_relations_and_source_rows() {
             assert_eq!(meeting_keys(&page.unwrap().items), expected, "{who}");
         }
     };
-    conn.execute("INSERT INTO meta VALUES ('rebuild_required', 'test')", [])
-        .unwrap();
-    check();
-    rename("Unrelated");
-    conn.execute("DELETE FROM meta WHERE key = 'rebuild_required'", [])
-        .unwrap();
     conn.execute("UPDATE utterances SET person_id = NULL", [])
         .unwrap();
     check();
