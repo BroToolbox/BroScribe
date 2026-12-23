@@ -115,6 +115,76 @@ fn batch_checks_current_decisions_and_the_selected_profile_before_writing() {
 }
 
 #[test]
+fn naming_a_recurring_voice_reads_no_other_waiting_meeting() {
+    let reads = |others: u32| {
+        let waiting = (0..others).map(|n| {
+            let voice = spk(1, Some(basis(1 + n as usize % 3)));
+            meeting(&format!("m-0f000{n}"), 3 + n, vec![voice])
+        });
+        let same = [MA, MB].map(|id| meeting(id, 1, vec![spk(1, Some(basis(0)))]));
+        let (_tmp, lib) = setup(
+            vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+            same.into_iter().chain(waiting).collect(),
+        );
+        let batch = IdentifyBatch {
+            person: ANA.into(),
+            occurrences: groups(&lib)
+                .into_iter()
+                .map(|group| group.occurrences)
+                .find(|voices| voices[0].meeting_id == mid(MA))
+                .unwrap(),
+        };
+        let before = crate::library::meeting_reads();
+        let out = with_index(&lib, |tx, index| {
+            identify_batch(tx, index, &batch, MODEL, None)
+        })
+        .unwrap();
+        assert_eq!(out.named.len(), 2);
+        crate::library::meeting_reads() - before
+    };
+    assert_eq!(reads(6), reads(0));
+}
+
+#[test]
+fn an_index_that_is_behind_never_refuses_the_group_on_screen() {
+    let mut auto = spk(1, Some(basis(0)));
+    auto.assignment = Assignment::Auto;
+    auto.person_id = Some(pid(BIA));
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.needs_review = true;
+    let (_tmp, lib) = setup(
+        vec![(bia.clone(), Vec::new())],
+        vec![
+            meeting(MA, 1, vec![spk(1, Some(basis(0)))]),
+            meeting(MB, 2, vec![spk(1, Some(basis(0)))]),
+            meeting(MC, 3, vec![auto]),
+        ],
+    );
+    // The profile is settled, so its automatic name leaves the group; the
+    // index still counts it.
+    bia.needs_review = false;
+    lib.write(|tx| tx.save_person(&bia)).unwrap();
+    let shown = groups(&lib).remove(0).occurrences;
+    assert_eq!(shown.len(), 2);
+    with_index(&lib, |_, index| {
+        let holds = |shown: &[IdentityOccurrence]| {
+            any_review_group(
+                &mut ReviewFiles::new(&lib),
+                index,
+                shown.iter().map(|voice| &voice.meeting_id),
+                MODEL,
+                None,
+                |group| group.occurrences == shown,
+            )
+        };
+        assert!(holds(&shown)?);
+        assert!(!holds(&shown[..1])?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn batch_skips_the_occurrence_with_a_different_saved_line_name() {
     let a = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
     let mut b = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);

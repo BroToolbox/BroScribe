@@ -331,9 +331,9 @@ fn apply_group(
     locale: Locale,
 ) -> Result<BatchResult> {
     ops::with_index(lib, |tx, index| {
-        // Check every selection against one canonical queue read under the
-        // writer lock before any occurrence can change.
-        group.validate(tx.library(), config, locale)?;
+        // Check every selection against the queue as it is under the writer
+        // lock before any occurrence can change.
+        group.validate(tx.library(), index, config, locale)?;
         let model = &config.profile.speaker_embedding;
         let thresholds = config.thresholds(model);
         let mut result = BatchResult {

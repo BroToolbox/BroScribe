@@ -95,7 +95,8 @@ pub use identity_conflict::{
     identity_conflict_labels, visible_identity_conflict, visible_review_notes,
 };
 pub use identity_review::{
-    IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
+    IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, any_review_group,
+    identify_batch,
 };
 pub use live_speaker::{
     carry_live_speaker_overrides, reconcile_live_speakers, retract_live_samples,
@@ -4281,6 +4282,30 @@ fn indexed_review_queue_tracked(
     used_disk_probe: &mut bool,
 ) -> Result<ReviewQueue> {
     let min = config.review_min_speech_s();
+    let (entries, grouping) =
+        indexed_review_entries(lib, index, min, pending, files, used_disk_probe)?;
+    let model = &config.profile.speaker_embedding;
+    let groups = if naming_only && !entries.iter().any(|entry| entry.too_short) {
+        Ok(Vec::new())
+    } else {
+        identity_review::indexed_groups(grouping, model, config.thresholds(model).as_ref())
+    };
+    Ok(finish_review_queue(entries, groups, min))
+}
+
+/// Group evidence with the seconds each voice spoke.
+type Grouping = Vec<(GroupEvidence, f64)>;
+
+/// The queue's entries and what groups them, from the index. The `pending`
+/// meetings are read from their files.
+fn indexed_review_entries(
+    lib: &Library,
+    index: &Index,
+    min: f64,
+    pending: &BTreeSet<MeetingId>,
+    files: &mut ReviewFiles<'_>,
+    used_disk_probe: &mut bool,
+) -> Result<(Vec<ReviewEntry>, Grouping)> {
     let mut entries = Vec::new();
     let mut grouping = Vec::new();
     let mut audio_presence = HashMap::new();
@@ -4341,13 +4366,7 @@ fn indexed_review_queue_tracked(
             conflict_names: BTreeMap::new(),
         });
     }
-    let model = &config.profile.speaker_embedding;
-    let groups = if naming_only && !entries.iter().any(|entry| entry.too_short) {
-        Ok(Vec::new())
-    } else {
-        identity_review::indexed_groups(grouping, model, config.thresholds(model).as_ref())
-    };
-    Ok(finish_review_queue(entries, groups, min))
+    Ok((entries, grouping))
 }
 
 /// Counts the cards that have a decision waiting. A recurring voice counts

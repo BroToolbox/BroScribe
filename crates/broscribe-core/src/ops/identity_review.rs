@@ -413,6 +413,37 @@ fn group_candidates(
     Ok(groups)
 }
 
+/// Whether one of Review's groups, as the library is now, passes `check`. The
+/// `shown` meetings are read from their files, the rest of the queue from the
+/// index. Only the files say no: an index that is behind costs a read of the
+/// whole queue, never a wrong refusal.
+pub fn any_review_group<'a>(
+    files: &mut ReviewFiles<'_>,
+    index: &Index,
+    shown: impl Iterator<Item = &'a MeetingId>,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    check: impl Fn(&IdentityGroup) -> bool,
+) -> Result<bool> {
+    let lib = files.lib;
+    let pending = Index::pending_review_state(lib.root())?;
+    if !pending.rebuild && index.review_evidence_ready()? {
+        let mut from_files = pending.meetings;
+        from_files.extend(shown.cloned());
+        let (_, evidence) =
+            super::indexed_review_entries(lib, index, 0.0, &from_files, files, &mut false)?;
+        if indexed_groups(evidence, model, thresholds)?
+            .iter()
+            .any(&check)
+        {
+            return Ok(true);
+        }
+    }
+    let entries = super::read_review_entries(lib, 0.0, files)?;
+    let groups = identity_groups_using(lib, &entries, model, thresholds, files)?;
+    Ok(groups.iter().any(check))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IdentifyBatch {
     pub person: String,
@@ -452,24 +483,30 @@ pub fn identify_batch(
     let lib = tx.library().clone();
     let (mut person, created) = resolve_or_new_person(&lib, &batch.person)?;
     let mut files = ReviewFiles::new(&lib);
-    let entries = super::read_review_entries(&lib, 0.0, &mut files)?;
-    let groups = identity_groups_using(&lib, &entries, model, thresholds, &mut files)?;
     let selection: HashSet<_> = batch
         .occurrences
         .iter()
         .map(IdentityOccurrence::key)
         .collect();
-    if selection.len() != batch.occurrences.len()
-        || !groups.iter().any(|group| {
-            group.occurrences.len() >= 2
-                && batch.occurrences.iter().all(|shown| {
-                    group.occurrences.iter().any(|current| {
-                        current.key() == shown.key()
-                            && current.revision == shown.revision
-                            && !current.rejected.contains(&person.id)
-                    })
+    let selected = |group: &IdentityGroup| {
+        group.occurrences.len() >= 2
+            && batch.occurrences.iter().all(|shown| {
+                group.occurrences.iter().any(|current| {
+                    current.key() == shown.key()
+                        && current.revision == shown.revision
+                        && !current.rejected.contains(&person.id)
                 })
-        })
+            })
+    };
+    if selection.len() != batch.occurrences.len()
+        || !any_review_group(
+            &mut files,
+            index,
+            batch.occurrences.iter().map(|shown| &shown.meeting_id),
+            model,
+            thresholds,
+            selected,
+        )?
     {
         return Err(Error::InvalidInput(
             "The matching speakers changed or rejected this person. Review the selection again."
