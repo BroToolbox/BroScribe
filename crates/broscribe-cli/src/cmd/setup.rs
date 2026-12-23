@@ -2,6 +2,7 @@
 //! on a terminal (prompts on stderr), flag-driven otherwise; `--json` implies
 //! `--non-interactive`. Completed steps are saved in the config.
 
+use std::cmp::Reverse;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
@@ -164,10 +165,12 @@ fn interview(ctx: &mut Ctx<'_>, a: &mut SetupArgs, config: &Config, lib: &Librar
 /// naming its position, so no contact of it is seeded.
 fn parse_people_file(path: &Path) -> Result<Vec<Contact>> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
+    // The byte order mark of Excel's "CSV UTF-8".
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let contacts = if text.to_ascii_uppercase().contains("BEGIN:VCARD") {
-        parse_vcard(&text)
+        parse_vcard(text)
     } else {
-        parse_csv(&text)
+        parse_csv(text)
     };
     admit_contacts(contacts, "of the people file")
 }
@@ -263,8 +266,8 @@ fn parse_vcard(text: &str) -> Vec<Contact> {
     out
 }
 
-/// Splits one CSV record (double-quoted fields, `""` escapes).
-fn csv_fields(line: &str) -> Vec<String> {
+/// Splits one CSV record at `separator` (double-quoted fields, `""` escapes).
+fn csv_fields(line: &str, separator: char) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -276,7 +279,9 @@ fn csv_fields(line: &str) -> Vec<String> {
                 chars.next();
             }
             '"' => quoted = !quoted,
-            ',' | ';' if !quoted => fields.push(std::mem::take(&mut cur).trim().to_owned()),
+            c if c == separator && !quoted => {
+                fields.push(std::mem::take(&mut cur).trim().to_owned());
+            }
             _ => cur.push(c),
         }
     }
@@ -284,47 +289,134 @@ fn csv_fields(line: &str) -> Vec<String> {
     fields
 }
 
+/// The words of a cell; an e-mail address is one.
+fn words(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(|c: char| c.is_whitespace() || ";,:<>".contains(c))
+        .filter(|word| !word.is_empty())
+}
+
+/// The address a cell starts with.
+fn leading_address(cell: &str) -> Option<&str> {
+    words(cell).next().filter(|word| names::is_email(word))
+}
+
 /// CSV with a header naming a `name` and an `e-mail` column, or headerless
-/// `name,email` rows.
+/// `name,email` rows. One e-mail column serves the whole file and gives each
+/// row one address: any other can hold a manager's or a shared mailbox.
 fn parse_csv(text: &str) -> Vec<Contact> {
-    let mut rows = text
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty())
-        .map(csv_fields);
-    let Some(first) = rows.next() else {
+    // One separator per file, since the others can be part of a name: the one
+    // that leaves an address joined to other text in the fewest rows, then the
+    // one that splits the first row most, then the comma.
+    let rows = [';', '\t', ',']
+        .into_iter()
+        .map(|separator| -> Vec<Vec<String>> {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| csv_fields(line, separator))
+                .collect()
+        })
+        .max_by_key(|rows| {
+            let joined = |cell: &String| cell.contains('@') && !words(cell).all(names::is_email);
+            let joined_rows = rows.iter().filter(|row| row.iter().any(joined)).count();
+            (Reverse(joined_rows), rows.first().map_or(0, Vec::len))
+        })
+        .unwrap_or_default();
+    let Some(first) = rows.first() else {
         return Vec::new();
     };
-    let header: Vec<String> = first.iter().map(|h| fold(h)).collect();
-    let email_col = header.iter().position(|h| h.contains("mail"));
-    let name_col = header
+    // A word is looked for in the whole cell ("Ana Mendes" has no "name"), a
+    // label of the lists below by its letters alone.
+    let cells: Vec<String> = first.iter().map(|cell| fold(cell)).collect();
+    let letters = |cell: &String| cell.chars().filter(|c| c.is_alphabetic()).collect();
+    let labels: Vec<String> = cells.iter().map(letters).collect();
+    let labelled = |known: &[&str]| labels.iter().position(|l| known.contains(&l.as_str()));
+    let containing = |word: &str| cells.iter().position(|cell| cell.contains(word));
+    let is_mail = |cell: &String| {
+        let words = ["mail", "courriel", "messagerie", "correio"];
+        words.iter().any(|word| cell.contains(word))
+    };
+    let known = cells.iter().any(is_mail) || containing("name").is_some();
+    // "Nome" and "Nom" as words of their own: Nomura is a name.
+    let nome = |cell: &String| words(cell).any(|word| ["nome", "nom"].contains(&word));
+    let has_header = first.iter().all(|cell| leading_address(cell).is_none())
+        && (known || cells.iter().any(nome));
+    if !has_header {
+        return rows
+            .iter()
+            .map(|row| {
+                let name = row.first().filter(|cell| leading_address(cell).is_none());
+                // After a blank cell an address is no longer surely their own.
+                let address = row
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, cell)| *i == 0 || !cell.is_empty())
+                    .find_map(|(_, cell)| leading_address(cell));
+                Contact {
+                    name: name.cloned(),
+                    emails: address.map(str::to_owned).into_iter().collect(),
+                }
+            })
+            .collect();
+    }
+    // Chosen by its label alone, whatever it holds: the next one can be a
+    // manager's. Google puts a label or type column before each address.
+    let email = (0..cells.len())
+        .find(|&i| is_mail(&cells[i]) && !["emaillabel", "emailtype"].contains(&labels[i].as_str()))
+        // "Nom;Adresse électronique": the second column, as without a header.
+        .or((!known).then_some(1));
+    let mut full = &[
+        "name",
+        "fullname",
+        "displayname",
+        "nomecompleto",
+        "nomcomplet",
+    ][..];
+    let other = match labelled(full) {
+        Some(_) => None,
+        None => containing("name").or_else(|| containing("nom")),
+    };
+    let family = labelled(&[
+        "lastname",
+        "familyname",
+        "surname",
+        "sobrenome",
+        "últimonome",
+        "apelido",
+        "nom",
+    ]);
+    let mut given = labelled(&["firstname", "givenname", "primeironome", "prénom", "nome"]);
+    // "Name" beside a last name alone is the first name.
+    if given.is_none() && family.is_some() {
+        given = labelled(&["name"]);
+        full = &full[1..];
+    }
+    rows[1..]
         .iter()
-        .position(|h| h == "name" || h == "full name" || h == "display name")
-        .or_else(|| header.iter().position(|h| h.contains("name")));
-    let has_header = email_col.is_some() || name_col.is_some();
-    let (name_col, email_col) = if has_header {
-        (name_col, email_col)
-    } else {
-        (Some(0), Some(1))
-    };
-    let pick = |row: &[String], col: Option<usize>| {
-        col.and_then(|i| row.get(i))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let data: Vec<Vec<String>> = if has_header {
-        rows.collect()
-    } else {
-        std::iter::once(first).chain(rows).collect()
-    };
-    data.iter()
-        .filter_map(|row| {
-            let name = pick(row.as_slice(), name_col);
-            let emails: Vec<String> = pick(row.as_slice(), email_col)
-                .filter(|e| e.contains('@'))
-                .into_iter()
-                .collect();
-            (name.is_some() || !emails.is_empty()).then_some(Contact { name, emails })
+        .map(|row| {
+            let cell = |i: Option<usize>| i.and_then(|i| row.get(i)).map_or("", String::as_str);
+            let mut fulls = labels
+                .iter()
+                .zip(row)
+                .filter(|(l, _)| full.contains(&l.as_str()));
+            let (given, family) = (cell(given), cell(family));
+            let name = if let Some((_, full)) = fulls.find(|(_, cell)| !cell.is_empty()) {
+                full.clone()
+            } else if given.is_empty() || family.is_empty() {
+                let mut cells = [cell(other), given, family].into_iter();
+                cells.find(|c| !c.is_empty()).unwrap_or_default().to_owned()
+            } else if given.ends_with(family) {
+                given.to_owned()
+            } else {
+                format!("{given} {family}")
+            };
+            // Alone or as in "Ana <ana@…>"; "c/o cy@…" is someone else's, and so
+            // is what follows a second "<".
+            let mut parts = cell(email).split('<').take(2);
+            let address = parts.find_map(leading_address);
+            Contact {
+                name: Some(name),
+                emails: address.map(str::to_owned).into_iter().collect(),
+            }
         })
         .collect()
 }
@@ -390,7 +482,9 @@ pub(super) fn upsert_me(
     Ok((me, created))
 }
 
-/// Seeds people from contacts; returns (created, updated).
+/// Seeds people from contacts; returns (created, updated). A contact is the
+/// person with one of its addresses, else the one with its name, unless that
+/// one belongs to another contact with an address: people share names.
 fn seed_people(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -437,6 +531,10 @@ fn seed_people(
 
     let (mut created, mut updated) = (0, 0);
     let mut dirty = BTreeSet::new();
+    let addresses = contacts.iter().flat_map(|c| &c.emails);
+    let mut taken: HashSet<usize> = addresses
+        .filter_map(|e| by_email.get(&fold(e)).copied())
+        .collect();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
@@ -453,8 +551,12 @@ fn seed_people(
         {
             let k = fold(n);
             if !k.is_empty() {
-                found = by_name.get(&k).copied();
+                let free = |idx: &usize| c.emails.is_empty() || !taken.contains(idx);
+                found = by_name.get(&k).copied().filter(free);
             }
+        }
+        if !c.emails.is_empty() {
+            taken.insert(found.unwrap_or(people.len()));
         }
         match found {
             Some(idx) => {

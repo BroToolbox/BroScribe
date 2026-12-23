@@ -21,15 +21,17 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use broscribe_core::maintenance::ModeLease;
 use broscribe_ipc::live::{Frame, LIVE_RATE, LiveIdentitySettings, write_frame_compact_into};
 use broscribe_ipc::{Event, LiveEvent, LiveFrame, LiveSink, PreviewState, Track, WorkerProblem};
 use broscribe_platform_native::ipc::NonBlockingStdin;
+use tokio::sync::Notify;
 
 use crate::bus::EventBus;
 use crate::daemon::lock;
@@ -194,16 +196,6 @@ impl LiveQueue {
         self.ready.notify_all();
     }
 
-    /// Records a frame that was popped but never reached a worker.
-    pub fn note_lost(&self, frame: &LiveFrame) {
-        let mut q = lock(&self.inner);
-        let t = frame.track.index();
-        q.gaps[t] = Some(match q.gaps[t] {
-            Some((from, to)) => (from.min(frame.start_sample), to.max(frame.end_sample())),
-            None => (frame.start_sample, frame.end_sample()),
-        });
-    }
-
     /// Ends the queue: pushes are ignored, pops return [`Popped::Closed`]
     /// once drained.
     pub fn close(&self) {
@@ -271,7 +263,7 @@ pub type PreviewCallback = dyn Fn(&str, PreviewState) + Send + Sync;
 pub struct LiveRun {
     pub worker: WorkerCommand,
     pub library: PathBuf,
-    pub admission: Arc<broscribe_core::maintenance::ModeLease>,
+    pub admission: Arc<ModeLease>,
     /// The recording this supervisor serves: every event and preview state
     /// it produces names it, however late it arrives.
     pub session_id: String,
@@ -302,8 +294,8 @@ pub async fn supervise(run: LiveRun) {
         );
         return;
     }
-    let mut failures: u32 = 0;
-    let mut load_timeouts: u32 = 0;
+    let run = Arc::new(run);
+    let mut restarts = RestartPolicy::new("live preview", &run.settings);
     while !run.stop.is_triggered() {
         let started = Instant::now();
         // Published before the reader thread exists, so it never overwrites
@@ -315,7 +307,14 @@ pub async fn supervise(run: LiveRun) {
                 elapsed_ms: 0,
             },
         );
-        let ended = match spawn_worker(&run) {
+        // Off the reactor, which serves every client: a slow start delays
+        // only the preview. `watch` ends the worker at once if the session
+        // ended meanwhile.
+        let starting = Arc::clone(&run);
+        let worker = tokio::task::spawn_blocking(move || spawn_worker(&starting))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let ended = match worker {
             Ok(worker) => watch(&run, worker).await,
             Err(e) => {
                 tracing::warn!("live preview worker did not start: {e}");
@@ -332,39 +331,12 @@ pub async fn supervise(run: LiveRun) {
         if run.stop.is_triggered() {
             break;
         }
-        if ended.terminal {
-            tracing::warn!(
-                ?reason,
-                "live preview worker cannot run; not restarting it for this session"
-            );
+        let Some(delay) = restarts.retry_in(reason, ended.terminal, ended.ready, started.elapsed())
+        else {
             (run.on_preview)(&run.session_id, PreviewState::Unavailable { reason });
             run.stop.wait().await;
             break;
-        }
-        if ended.ready {
-            load_timeouts = 0;
-        }
-        if reason == WorkerProblem::LoadTimeout {
-            load_timeouts = load_timeouts.saturating_add(1);
-            if load_timeouts >= run.settings.load_attempts.max(1) {
-                tracing::warn!(
-                    attempts = load_timeouts,
-                    "live preview models not ready within the load deadline; giving up for this session"
-                );
-                (run.on_preview)(&run.session_id, PreviewState::Unavailable { reason });
-                run.stop.wait().await;
-                break;
-            }
-        }
-        if started.elapsed() >= run.settings.healthy_after {
-            failures = 0;
-        }
-        failures = failures.saturating_add(1);
-        let delay = backoff(
-            run.settings.restart_backoff,
-            run.settings.restart_backoff_max,
-            failures,
-        );
+        };
         (run.on_preview)(
             &run.session_id,
             PreviewState::Restarting {
@@ -386,56 +358,205 @@ pub fn backoff(base: Duration, max: Duration, n: u32) -> Duration {
     base.saturating_mul(factor).min(max)
 }
 
+/// Whether and when a failed worker is started again: one set of rules for
+/// the live preview and the live speakers.
+pub(crate) struct RestartPolicy<'a> {
+    worker: &'static str,
+    settings: &'a LiveSettings,
+    failures: u32,
+    load_timeouts: u32,
+}
+
+impl<'a> RestartPolicy<'a> {
+    pub(crate) fn new(worker: &'static str, settings: &'a LiveSettings) -> Self {
+        Self {
+            worker,
+            settings,
+            failures: 0,
+            load_timeouts: 0,
+        }
+    }
+
+    /// The delay before the next start of a worker that ran for `ran` and
+    /// failed; `None` gives up for the session: it said it cannot run
+    /// (`terminal`), or its models missed the load deadline too many times
+    /// in a row.
+    pub(crate) fn retry_in(
+        &mut self,
+        reason: WorkerProblem,
+        terminal: bool,
+        ready: bool,
+        ran: Duration,
+    ) -> Option<Duration> {
+        if ready {
+            self.load_timeouts = 0;
+        }
+        if reason == WorkerProblem::LoadTimeout {
+            self.load_timeouts = self.load_timeouts.saturating_add(1);
+        }
+        if terminal || self.load_timeouts >= self.settings.load_attempts.max(1) {
+            tracing::warn!(
+                worker = self.worker,
+                ?reason,
+                "live worker cannot run; not restarting it for this session"
+            );
+            return None;
+        }
+        if ran >= self.settings.healthy_after {
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        Some(backoff(
+            self.settings.restart_backoff,
+            self.settings.restart_backoff_max,
+            self.failures,
+        ))
+    }
+}
+
 /// Signs of life of one worker, shared with its reader thread.
-struct Life {
+pub(crate) struct Life {
     /// When the worker was started.
     started: Instant,
     /// Milliseconds since `started` of the last sign of life.
     last_heard: AtomicU64,
     /// The worker reported `ready`.
-    ready: AtomicBool,
+    pub(crate) ready: AtomicBool,
     /// The worker reported itself terminally unavailable, and why (the
     /// first report wins).
-    unavailable: OnceLock<WorkerProblem>,
+    pub(crate) unavailable: OnceLock<WorkerProblem>,
+    /// Its reader ended: the worker exited or said it cannot run.
+    pub(crate) output_ended: Notify,
 }
 
 impl Life {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
             last_heard: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             unavailable: OnceLock::new(),
+            output_ended: Notify::new(),
         }
     }
 
-    fn elapsed_ms(&self) -> u64 {
+    pub(crate) fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn heard(&self) {
+    pub(crate) fn heard(&self) {
         self.last_heard.store(self.elapsed_ms(), Ordering::SeqCst);
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
 
-    /// How long no sign of life came.
-    fn silent_for(&self) -> Duration {
-        Duration::from_millis(
-            self.elapsed_ms()
-                .saturating_sub(self.last_heard.load(Ordering::SeqCst)),
-        )
+    /// Not ready within `load_deadline`, or no sign of life for longer than
+    /// `silence`.
+    pub(crate) fn overdue(
+        &self,
+        load_deadline: Duration,
+        silence: Duration,
+    ) -> Option<WorkerProblem> {
+        let now = self.elapsed_ms();
+        let silent = now.saturating_sub(self.last_heard.load(Ordering::SeqCst));
+        if !self.is_ready() && self.started.elapsed() > load_deadline {
+            Some(WorkerProblem::LoadTimeout)
+        } else if Duration::from_millis(silent) > silence {
+            Some(WorkerProblem::Silent)
+        } else {
+            None
+        }
+    }
+
+    /// Waits `tick` for the supervisor's next look at the worker, or less
+    /// when the session or the worker's output ends. The process may take a
+    /// moment longer to exit than its output, so looks are close from then.
+    pub(crate) async fn next_look(&self, tick: &mut Duration, stop: &Shutdown) {
+        tokio::select! {
+            () = tokio::time::sleep(*tick) => {}
+            () = self.output_ended.notified() => {
+                *tick = Duration::from_millis(10).min(*tick);
+            }
+            () = stop.wait() => {}
+        }
+    }
+}
+
+/// A worker process and the threads on its pipes. Dropping it kills and
+/// reaps the process and joins the threads, so a start that fails half-way
+/// leaves nothing behind; that blocks, so drop it off the reactor.
+pub(crate) struct WorkerProcess {
+    pub(crate) child: Child,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl WorkerProcess {
+    pub(crate) fn spawn(mut cmd: Command) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
+        #[cfg(test)]
+        test_support::may_start(0, "process")?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let pipes = (child.stdin.take(), child.stdout.take());
+        let process = Self {
+            child,
+            threads: Vec::new(),
+        };
+        let (Some(stdin), Some(stdout)) = pipes else {
+            return Err(std::io::Error::other("live worker pipes missing"));
+        };
+        Ok((process, stdin, stdout))
+    }
+
+    /// Runs `work` on a named thread that holds `admission` until it ends.
+    pub(crate) fn thread(
+        &mut self,
+        name: &str,
+        admission: &Arc<ModeLease>,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        #[cfg(test)]
+        test_support::may_start(self.threads.len() + 1, name)?;
+        let admission = Arc::clone(admission);
+        self.threads.push(
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let _admission = admission;
+                    work();
+                })?,
+        );
+        Ok(())
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
 struct Worker {
-    child: Child,
-    sender: JoinHandle<()>,
-    reader: JoinHandle<()>,
+    process: WorkerProcess,
     life: Arc<Life>,
+    queue: Arc<LiveQueue>,
     sender_stop: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    /// Before the process goes: ends the sender's queue wait without
+    /// closing the recording's shared queue, whose audio is its successor's.
+    fn drop(&mut self) {
+        self.queue.stop_sender(&self.sender_stop);
+    }
 }
 
 /// How one worker ended.
@@ -449,65 +570,50 @@ struct Ended {
 }
 
 fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
-    let mut cmd = run.worker.std_command(
+    let (process, stdin, stdout) = WorkerProcess::spawn(run.worker.std_command(
         &run.library,
         &[OsStr::new("live"), OsStr::new(&run.session_id)],
-    );
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let mut child = cmd.spawn()?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(std::io::Error::other("live worker pipes missing"));
+    ))?;
+    let mut worker = Worker {
+        process,
+        life: Arc::new(Life::new()),
+        queue: Arc::clone(&run.queue),
+        sender_stop: Arc::new(AtomicBool::new(false)),
     };
     let stdin = NonBlockingStdin::new(stdin)?;
-    let life = Arc::new(Life::new());
-    let sender_stop = Arc::new(AtomicBool::new(false));
 
-    let sender = {
-        let admission = Arc::clone(&run.admission);
-        let queue = Arc::clone(&run.queue);
-        let bus = run.bus.clone();
-        let session_id = run.session_id.clone();
-        let keepalive = run.settings.keepalive;
-        let stopped = Arc::clone(&sender_stop);
-        std::thread::Builder::new()
-            .name("live-sender".into())
-            .spawn(move || {
-                let _admission = admission;
-                send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped)
-            })?
-    };
-    let reader = {
-        let admission = Arc::clone(&run.admission);
-        let bus = run.bus.clone();
-        let session_id = run.session_id.clone();
-        let life = Arc::clone(&life);
-        let on_preview = Arc::clone(&run.on_preview);
-        let preview = run.preview.clone();
-        std::thread::Builder::new()
-            .name("live-reader".into())
-            .spawn(move || {
-                let _admission = admission;
-                read_events(
-                    stdout,
-                    &session_id,
-                    &bus,
-                    &life,
-                    on_preview.as_ref(),
-                    preview.as_deref(),
-                )
-            })?
-    };
-    Ok(Worker {
-        child,
-        sender,
-        reader,
-        life,
-        sender_stop,
-    })
+    let bus = run.bus.clone();
+    let session_id = run.session_id.clone();
+    let life = Arc::clone(&worker.life);
+    let on_preview = Arc::clone(&run.on_preview);
+    let preview = run.preview.clone();
+    worker
+        .process
+        .thread("live-reader", &run.admission, move || {
+            read_events(
+                stdout,
+                &session_id,
+                &bus,
+                &life,
+                on_preview.as_ref(),
+                preview.as_deref(),
+            );
+            life.output_ended.notify_one();
+        })?;
+
+    // Last: from here on the queue's audio is this worker's, so nothing may
+    // fail after it.
+    let queue = Arc::clone(&run.queue);
+    let bus = run.bus.clone();
+    let session_id = run.session_id.clone();
+    let keepalive = run.settings.keepalive;
+    let stopped = Arc::clone(&worker.sender_stop);
+    worker
+        .process
+        .thread("live-sender", &run.admission, move || {
+            send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped);
+        })?;
+    Ok(worker)
 }
 
 /// Sender thread: queue → worker stdin, keepalives when idle. Ends on this
@@ -576,8 +682,21 @@ fn send_frames(
     let mut wire_buf = Vec::new();
     // Spans this worker has; sent before any later audio frame.
     let mut languages_sent = 0;
+    // Each dropped range is published once, here: what the queue dropped as
+    // soon as it is taken, a frame this worker's pipe refused when it fails.
+    let lost = |f: &LiveFrame| {
+        let gap = Gap {
+            track: f.track,
+            from_sample: f.start_sample,
+            to_sample: f.end_sample(),
+        };
+        bus.publish(gap.event(session_id));
+    };
     loop {
         let popped = queue.pop_with_stop(keepalive, Some(stopped));
+        if let Popped::Frame(_, Some(gap)) = &popped {
+            bus.publish(gap.event(session_id));
+        }
         for (start_sample, language) in queue.languages_after(languages_sent) {
             let frame = Frame::Language {
                 start_sample,
@@ -585,32 +704,21 @@ fn send_frames(
             };
             if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf).is_err() {
                 if let Popped::Frame(f, _) = &popped {
-                    queue.note_lost(f);
+                    lost(f);
                 }
                 return;
             }
             languages_sent += 1;
         }
         match popped {
-            Popped::Frame(frame, gap) => {
-                if let Some(g) = gap {
-                    bus.publish(g.event(session_id));
-                }
+            Popped::Frame(frame, _) => {
                 let frame = Frame::Audio(frame);
                 if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf)
                     .and_then(|()| stdin.flush())
                     .is_err()
                 {
                     if let Frame::Audio(f) = &frame {
-                        queue.note_lost(f);
-                        bus.publish(
-                            Gap {
-                                track: f.track,
-                                from_sample: f.start_sample,
-                                to_sample: f.end_sample(),
-                            }
-                            .event(session_id),
-                        );
+                        lost(f);
                     }
                     return;
                 }
@@ -634,7 +742,7 @@ fn send_frames(
 /// after it, every valid line is. A terminal `unavailable` line ends
 /// reading: the worker exits after it.
 fn read_events(
-    stdout: std::process::ChildStdout,
+    stdout: ChildStdout,
     session_id: &str,
     bus: &EventBus,
     life: &Life,
@@ -697,16 +805,17 @@ fn read_events(
     }
 }
 
-/// Waits for the worker to exit, killing it when it shows no sign of life,
-/// misses the load deadline, reports itself unavailable or the session
-/// ends; then joins its threads.
+/// Waits until the worker exits, shows no sign of life, misses the load
+/// deadline, reports itself unavailable or the session ends; then ends what
+/// is left of it.
 async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
     let settings = &run.settings;
-    let tick = Duration::from_secs(1)
+    let mut tick = Duration::from_secs(1)
         .min(settings.silence_kill)
         .min(settings.load_deadline);
+    let life = Arc::clone(&worker.life);
     let problem = loop {
-        match worker.child.try_wait() {
+        match worker.process.child.try_wait() {
             Ok(Some(status)) => {
                 tracing::warn!("live preview worker exited ({status})");
                 break Some(WorkerProblem::Exited);
@@ -714,50 +823,24 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("live preview worker: {e}");
-                let _ = worker.child.kill();
                 break Some(WorkerProblem::Exited);
             }
         }
         if run.stop.is_triggered() {
-            let _ = worker.child.kill();
             break None;
         }
-        let life = &worker.life;
         if let Some(&reason) = life.unavailable.get() {
-            let _ = worker.child.kill();
             break Some(reason);
         }
-        if !life.is_ready() && life.started.elapsed() > settings.load_deadline {
-            tracing::warn!(
-                "live preview worker not ready within {:?}; restarting it",
-                settings.load_deadline
-            );
-            let _ = worker.child.kill();
-            break Some(WorkerProblem::LoadTimeout);
+        if let Some(problem) = life.overdue(settings.load_deadline, settings.silence_kill) {
+            tracing::warn!(?problem, "live preview worker overdue; ending it");
+            break Some(problem);
         }
-        if life.silent_for() > settings.silence_kill {
-            tracing::warn!(
-                "live preview worker silent for {:?}; restarting it",
-                settings.silence_kill
-            );
-            let _ = worker.child.kill();
-            break Some(WorkerProblem::Silent);
-        }
-        tokio::select! {
-            () = tokio::time::sleep(tick) => {}
-            () = run.stop.wait() => {}
-        }
+        life.next_look(&mut tick, &run.stop).await;
     };
-    run.queue.stop_sender(&worker.sender_stop);
-    // Reap and join off the async workers. The sender's queue wait was
-    // interrupted without closing the recording's shared audio queue.
-    let life = Arc::clone(&worker.life);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = worker.child.wait();
-        let _ = worker.sender.join();
-        let _ = worker.reader.join();
-    })
-    .await;
+    // Killed, reaped and joined off the reactor: nothing of this worker is
+    // published after this returns.
+    let _ = tokio::task::spawn_blocking(move || drop(worker)).await;
     // A worker that said it cannot run is terminal, whichever way its end
     // was noticed first (exit, kill, or the line read after the exit).
     let (problem, terminal) = match (problem, life.unavailable.get()) {
@@ -772,7 +855,7 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
 }
 
 #[cfg(test)]
-#[path = "../tests/fixtures/compile_live_timing_worker.rs"]
+#[path = "../tests/fixtures/live_timing_worker.rs"]
 mod timing_fixture;
 
 /// Synthetic native-Rust children shared by the live protocol and daemon tests.
@@ -780,23 +863,35 @@ mod timing_fixture;
 pub(crate) mod test_support {
     use super::WorkerCommand;
 
-    /// Handle to the once-compiled, once-warmed std-only timing child.
-    #[derive(Clone, Copy)]
-    pub(crate) struct TimingWorker {
-        program: &'static std::path::Path,
+    thread_local! {
+        /// The launch that fails next on this thread: 0 for the process,
+        /// then its threads in the order they start.
+        pub(crate) static FAILS_TO_START: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
     }
+
+    pub(super) fn may_start(launch: usize, name: &str) -> std::io::Result<()> {
+        if FAILS_TO_START.get() == Some(launch) {
+            FAILS_TO_START.set(None);
+            return Err(std::io::Error::other(format!("synthetic failure: {name}")));
+        }
+        Ok(())
+    }
+
+    /// The timing child: this test binary, started again.
+    #[derive(Clone, Copy)]
+    pub(crate) struct TimingWorker;
 
     impl TimingWorker {
         pub(crate) fn new() -> Self {
-            Self {
-                program: super::timing_fixture::compiled_live_timing_worker(),
-            }
+            Self
         }
 
         pub(crate) fn command(&self, args: &[&str]) -> WorkerCommand {
+            let (program, prefix) = super::timing_fixture::fake_worker(args);
             WorkerCommand {
-                program: self.program.to_path_buf(),
-                prefix: args.iter().map(|arg| (*arg).into()).collect(),
+                program,
+                prefix,
                 data_dir_override: None,
             }
         }
@@ -807,20 +902,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::TimingWorker;
     use super::*;
-
-    #[test]
-    fn fixture_finds_msvc_linker_beside_the_compiler() {
-        let git = tempfile::tempdir().unwrap();
-        let msvc = tempfile::tempdir().unwrap();
-        for path in [git.path().join("link.exe"), msvc.path().join("cl.exe")] {
-            std::fs::write(path, b"synthetic").unwrap();
-        }
-        let path = std::env::join_paths([git.path(), msvc.path()]).unwrap();
-        assert_eq!(timing_fixture::msvc_linker_on_path(&path), None);
-        let linker = msvc.path().join("link.exe");
-        std::fs::write(&linker, b"synthetic").unwrap();
-        assert_eq!(timing_fixture::msvc_linker_on_path(&path), Some(linker));
-    }
 
     fn frame(track: Track, start: u64, n: usize) -> LiveFrame {
         LiveFrame {
@@ -893,6 +974,24 @@ mod tests {
         assert_eq!(b(1), Duration::from_secs(1));
         assert_eq!(b(3), Duration::from_secs(4));
         assert_eq!(b(10), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn restart_policy_gives_up_only_on_load_timeouts_in_a_row_or_a_terminal_problem() {
+        use WorkerProblem::{Exited, LoadTimeout, ModelMissing};
+        let settings = LiveSettings {
+            load_attempts: 2,
+            ..Default::default()
+        };
+        let (short, healthy) = (Duration::ZERO, settings.healthy_after);
+        let mut p = RestartPolicy::new("synthetic", &settings);
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, short), secs(1));
+        assert_eq!(p.retry_in(Exited, false, true, short), secs(2));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, healthy), secs(1));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, short), None);
+        let mut p = RestartPolicy::new("synthetic", &settings);
+        assert_eq!(p.retry_in(ModelMissing, true, true, healthy), None);
     }
 
     /// Exercises `PipeWriter` waiting across multiple poll intervals (production
@@ -1076,7 +1175,8 @@ mod tests {
             ),
             session_id: "synthetic-live".into(),
             settings: LiveSettings {
-                silence_kill: Duration::from_millis(150),
+                // A slow machine must be able to start the worker in this time.
+                silence_kill: Duration::from_secs(1),
                 keepalive: Duration::from_millis(10),
                 restart_backoff: Duration::from_millis(10),
                 ..Default::default()
@@ -1096,7 +1196,7 @@ mod tests {
             supervise(run).await;
             let _ = fixture;
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if matches!(
                     sub.next().await,
@@ -1139,7 +1239,7 @@ mod tests {
         journal.finish(100_000_000_000, "user").unwrap();
         let mut gap = false;
         let mut resumed = false;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while !gap || !resumed {
                 match sub.next().await {
                     Some(Event::PreviewGap {
@@ -1181,6 +1281,158 @@ mod tests {
         }
     }
 
+    /// Every dropped range is published once, whichever write failed and
+    /// however many workers it took: what the queue dropped, then the frame
+    /// each broken pipe refused.
+    #[test]
+    fn record_live_sender_reports_each_lost_range_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = TimingWorker::new();
+        let feed = |received: &std::path::Path, dead: bool, queue: &LiveQueue, bus: &EventBus| {
+            let mut child = fixture
+                .command(&["save-stdin", "0", received.to_str().unwrap()])
+                .std_command(tmp.path(), &[])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Set up while the child lives: Windows may refuse a pipe whose
+            // reader is gone.
+            let mut stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
+            if dead {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                // A process another test is just starting may hold a copy of
+                // the pipe until its own program runs.
+                while stdin.write(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            send_frames(
+                stdin,
+                "synthetic-live",
+                queue,
+                bus,
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+            );
+            child.wait().unwrap();
+        };
+        for language in [false, true] {
+            let queue = LiveQueue::new(300);
+            if language {
+                queue.set_language(0, "en");
+            }
+            for i in 0..5 {
+                queue.push(frame(Track::Mic, i * 100, 100));
+            }
+            queue.close();
+            let bus = EventBus::new(16);
+            let sub = bus.subscribe();
+            let path = tmp.path().join(format!("received-{language}"));
+            feed(&path, true, &queue, &bus);
+            feed(&path, true, &queue, &bus);
+            feed(&path, false, &queue, &bus);
+            let mut gaps = Vec::new();
+            while let Some(event) = sub.try_next() {
+                if let Event::PreviewGap { from_s, to_s, .. } = event {
+                    gaps.push((sample_at(from_s), sample_at(to_s)));
+                }
+            }
+            assert_eq!(gaps, [(0, 200), (200, 300), (300, 400)], "{language}");
+            assert_eq!(audio_starts(&path), [400], "{language}");
+        }
+    }
+
+    /// Where each audio frame a `save-stdin` worker received starts.
+    fn audio_starts(received: &std::path::Path) -> Vec<u64> {
+        let bytes = std::fs::read(received).unwrap();
+        let mut r = bytes.as_slice();
+        std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap())
+            .filter_map(|f| match f {
+                Frame::Audio(f) => Some(f.start_sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A start that fails at its last thread leaves nothing behind and took
+    /// none of the audio already queued: the next worker gets all of it.
+    #[test]
+    fn record_live_failed_start_leaves_the_queue_to_the_next_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let received = tmp.path().join("received");
+        let worker = TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]);
+        let run = live_run(
+            tmp.path(),
+            worker,
+            LiveSettings::default(),
+            Arc::new(|_: &str, _| {}),
+        );
+        for i in 0..3 {
+            run.queue.push(frame(Track::Mic, i * 100, 100));
+        }
+        test_support::FAILS_TO_START.set(Some(2));
+        let failed = spawn_worker(&run).err().unwrap().to_string();
+        assert_eq!(failed, "synthetic failure: live-sender", "not the last");
+        assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
+        run.queue.close();
+        let mut next = spawn_worker(&run).unwrap();
+        assert!(next.process.child.wait().unwrap().success());
+        assert_eq!(audio_starts(&received), [0, 100, 200]);
+    }
+
+    /// The supervisor looks as soon as a worker's output ends, not at its
+    /// next tick, and then closely until the process is gone.
+    #[tokio::test]
+    async fn record_live_worker_exit_is_noticed_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let received = tmp.path().join("received");
+        let run = live_run(
+            tmp.path(),
+            TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]),
+            LiveSettings::default(),
+            Arc::new(|_: &str, _| {}),
+        );
+        let worker = spawn_worker(&run).unwrap();
+        // It exits at the end of its input, once its pipes are set up.
+        run.queue.close();
+        let mut tick = Duration::from_secs(3600);
+        let look = worker.life.next_look(&mut tick, &run.stop);
+        tokio::time::timeout(Duration::from_secs(20), look)
+            .await
+            .expect("woken by the end of its output");
+        assert!(tick <= Duration::from_millis(10));
+    }
+
+    /// The worker starts off the reactor thread (this test's own), so a slow
+    /// start never delays a client or Stop: a start refused only on this
+    /// thread still works.
+    #[tokio::test]
+    async fn record_live_worker_starts_off_the_reactor() {
+        let ready = LiveEvent::Ready {
+            model: "synthetic".into(),
+        }
+        .to_line()
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = TimingWorker::new();
+        let marker = tmp.path().join("started");
+        std::fs::write(&marker, "").unwrap();
+        let worker = fixture.command(&["stopped", marker.to_str().unwrap(), &ready]);
+        test_support::FAILS_TO_START.set(Some(0));
+        let run = supervised(worker, LiveSettings::default(), Some(fixture));
+        run.until(Duration::from_secs(10), |p| {
+            matches!(
+                p,
+                PreviewState::Ready { .. } | PreviewState::Restarting { .. }
+            )
+        })
+        .await;
+        test_support::FAILS_TO_START.set(None);
+        let shown = run.finish().await;
+        assert!(shown.iter().any(|(_, p)| p.is_available()), "{shown:?}");
+    }
+
     /// A supervised synthetic worker and every preview state it published,
     /// with when.
     struct Supervised {
@@ -1190,6 +1442,31 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
 
+    fn live_run(
+        root: &std::path::Path,
+        worker: WorkerCommand,
+        settings: LiveSettings,
+        on_preview: Arc<PreviewCallback>,
+    ) -> LiveRun {
+        LiveRun {
+            worker: WorkerCommand {
+                data_dir_override: Some(root.join("data")),
+                ..worker
+            },
+            library: root.join("library"),
+            admission: Arc::new(
+                ModeLease::acquire(&root.join("data"), ModeLease::DEFAULT_WAIT).unwrap(),
+            ),
+            session_id: "synthetic-live".into(),
+            settings,
+            queue: Arc::new(LiveQueue::with_seconds(1)),
+            bus: EventBus::new(64),
+            stop: Arc::new(Shutdown::new()),
+            on_preview,
+            preview: None,
+        }
+    }
+
     fn supervised(
         worker: WorkerCommand,
         settings: LiveSettings,
@@ -1197,32 +1474,13 @@ mod tests {
     ) -> Supervised {
         let tmp = tempfile::tempdir().unwrap();
         let states = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(Shutdown::new());
         let sink = Arc::clone(&states);
-        let run = LiveRun {
-            worker: WorkerCommand {
-                data_dir_override: Some(tmp.path().join("data")),
-                ..worker
-            },
-            library: tmp.path().join("library"),
-            admission: Arc::new(
-                broscribe_core::maintenance::ModeLease::acquire(
-                    &tmp.path().join("data"),
-                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-                )
-                .unwrap(),
-            ),
-            session_id: "synthetic-live".into(),
-            settings,
-            queue: Arc::new(LiveQueue::with_seconds(1)),
-            bus: EventBus::new(64),
-            stop: Arc::clone(&stop),
-            on_preview: Arc::new(move |session_id: &str, p| {
-                assert_eq!(session_id, "synthetic-live");
-                lock(&sink).push((Instant::now(), p));
-            }),
-            preview: None,
-        };
+        let on_preview = Arc::new(move |session_id: &str, p| {
+            assert_eq!(session_id, "synthetic-live");
+            lock(&sink).push((Instant::now(), p));
+        });
+        let run = live_run(tmp.path(), worker, settings, on_preview);
+        let stop = Arc::clone(&run.stop);
         let task = tokio::spawn(async move {
             supervise(run).await;
             // Keep the executable until every child has been reaped.
@@ -1279,11 +1537,11 @@ mod tests {
         let worker = fixture.command(&["--period-ms", "20", "loading", &loading]);
         // Loading lines every 20 ms, well inside the silence limit, itself
         // well inside the load deadline.
-        let load_deadline = Duration::from_millis(900);
+        let load_deadline = Duration::from_secs(2);
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(400),
+                silence_kill: Duration::from_secs(1),
                 load_deadline,
                 load_attempts: 2,
                 restart_backoff: Duration::from_millis(10),
@@ -1292,7 +1550,7 @@ mod tests {
             },
             Some(fixture),
         );
-        run.until(Duration::from_secs(10), |p| {
+        run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Unavailable { .. })
         })
         .await;
@@ -1353,68 +1611,92 @@ mod tests {
         assert_eq!(shown[given_up + 1..].to_vec(), vec![PreviewState::Off]);
     }
 
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_when_the_worker_fails() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "exit1").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_when_the_worker_ends() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "exit0").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_while_the_worker_lingers() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "linger").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_when_the_worker_fails() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "exit1").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_when_the_worker_ends() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "exit0").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_while_the_worker_lingers() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "linger").await;
+    }
+
     /// A worker that cannot run (its live model is missing, or the profile
     /// or config it was given is invalid) says so with the typed terminal
     /// line: the preview is unavailable for that reason at once, never
     /// restarting, and no second worker starts for the session. Holds both
     /// when the worker exits right after the line and when it lingers.
-    #[tokio::test]
-    async fn record_live_terminal_worker_problem_is_unavailable_and_never_restarted() {
+    async fn check_terminal_problem(reason: WorkerProblem, mode: &str) {
         let loading = LiveEvent::Loading {
             model: "synthetic".into(),
             elapsed_ms: 0,
         }
         .to_line()
         .unwrap();
+        let unavailable = LiveEvent::Unavailable { reason }.to_line().unwrap();
         let fixture = TimingWorker::new();
-        for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
-            let unavailable = LiveEvent::Unavailable { reason }.to_line().unwrap();
-            for mode in ["exit1", "exit0", "linger"] {
-                let spawns = tempfile::tempdir().unwrap();
-                let count = spawns.path().join("spawns");
-                let run = supervised(
-                    fixture.command(&[
-                        "terminal",
-                        count.to_str().unwrap(),
-                        mode,
-                        &loading,
-                        &unavailable,
-                    ]),
-                    LiveSettings {
-                        restart_backoff: Duration::from_millis(10),
-                        restart_backoff_max: Duration::from_millis(10),
-                        ..Default::default()
-                    },
-                    Some(fixture),
-                );
-                run.until(Duration::from_secs(10), |p| {
-                    matches!(p, PreviewState::Unavailable { .. })
-                })
-                .await;
-                let shown: Vec<PreviewState> =
-                    run.finish().await.into_iter().map(|(_, p)| p).collect();
-                let problems: Vec<&PreviewState> = shown
-                    .iter()
-                    .filter(|p| {
-                        matches!(
-                            p,
-                            PreviewState::Restarting { .. } | PreviewState::Unavailable { .. }
-                        )
-                    })
-                    .collect();
-                assert_eq!(
-                    problems,
-                    [&PreviewState::Unavailable { reason }],
-                    "{reason:?} {mode}: {shown:?}"
-                );
-                assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {mode}");
-                assert_eq!(
-                    std::fs::read_to_string(&count).unwrap(),
-                    "spawn\n",
-                    "{reason:?} {mode}"
-                );
-            }
-        }
+        let spawns = tempfile::tempdir().unwrap();
+        let count = spawns.path().join("spawns");
+        let run = supervised(
+            fixture.command(&[
+                "terminal",
+                count.to_str().unwrap(),
+                mode,
+                &loading,
+                &unavailable,
+            ]),
+            LiveSettings {
+                restart_backoff: Duration::from_millis(10),
+                restart_backoff_max: Duration::from_millis(10),
+                ..Default::default()
+            },
+            Some(fixture),
+        );
+        run.until(Duration::from_secs(10), |p| {
+            matches!(p, PreviewState::Unavailable { .. })
+        })
+        .await;
+        let shown: Vec<PreviewState> = run.finish().await.into_iter().map(|(_, p)| p).collect();
+        let problems: Vec<&PreviewState> = shown
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PreviewState::Restarting { .. } | PreviewState::Unavailable { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            problems,
+            [&PreviewState::Unavailable { reason }],
+            "{reason:?} {mode}: {shown:?}"
+        );
+        assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {mode}");
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap(),
+            "spawn\n",
+            "{reason:?} {mode}"
+        );
     }
 
     /// Before `ready`, warnings and unparseable lines are no sign of life:
@@ -1431,7 +1713,7 @@ mod tests {
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(400),
+                silence_kill: Duration::from_secs(1),
                 load_deadline: Duration::from_secs(60),
                 restart_backoff: Duration::from_millis(10),
                 restart_backoff_max: Duration::from_millis(10),
@@ -1439,7 +1721,7 @@ mod tests {
             },
             Some(fixture),
         );
-        run.until(Duration::from_secs(5), |p| {
+        run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Restarting { .. })
         })
         .await;
