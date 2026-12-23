@@ -2421,6 +2421,7 @@ pub(super) fn rows_from(
         imports_by_id.insert(run.id, run);
         imports_by_path.entry(run.path.as_path()).or_insert(run);
     }
+    let import_progress = imports.progress();
     items
         .into_iter()
         .map(|mut item| {
@@ -2608,7 +2609,7 @@ pub(super) fn rows_from(
                     .as_deref()
                     .and_then(|path| imports_by_path.get(path).copied())
             };
-            let detail = if let Some((position, total, run)) = imports.progress()
+            let detail = if let Some((position, total, run)) = import_progress
                 && import.is_some_and(|import| import.id == run.id)
                 && item.state == ActivityState::Running
             {

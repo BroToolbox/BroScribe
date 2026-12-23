@@ -968,9 +968,8 @@ impl LibraryView {
                                 .into_any_element(),
                         )
                     }
-                    meetings => {
+                    _ => {
                         let view = cx.weak_entity();
-                        let meetings = meetings.to_vec();
                         Some(
                             Button::new(("import-open-many", id))
                                 .label(i18n::t(Key::FeedbackImportChoose, cx))
