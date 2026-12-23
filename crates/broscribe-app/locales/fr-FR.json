@@ -61,8 +61,8 @@
     "other": "{n} occurrences remplacées."
   },
   "meeting.replace.skipped": {
-    "one": "{n} occurrence ignorée. Elle se trouve dans une traduction, dans une ligne avec du texte non enregistré ou entre deux parties d’une ligne.",
-    "other": "{n} occurrences ignorées. Elles se trouvent dans une traduction, dans une ligne avec du texte non enregistré ou entre deux parties d’une ligne."
+    "one": "{n} occurrence ignorée. Elle se trouve dans une traduction ou dans une ligne avec du texte non enregistré, ou la ligne doit être modifiée.",
+    "other": "{n} occurrences ignorées. Elles se trouvent dans une traduction ou dans des lignes avec du texte non enregistré, ou les lignes doivent être modifiées."
   },
   "meeting.replace.add_word": "Ajouter « {word} » à la liste de mots",
   "meeting.rail.title": "Voix et signets",

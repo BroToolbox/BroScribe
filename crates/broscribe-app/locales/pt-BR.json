@@ -61,8 +61,8 @@
     "other": "{n} ocorrências substituídas."
   },
   "meeting.replace.skipped": {
-    "one": "{n} ocorrência ignorada. Está em uma tradução, em uma linha com texto não salvo ou dividida entre duas partes de uma linha.",
-    "other": "{n} ocorrências ignoradas. Estão em uma tradução, em uma linha com texto não salvo ou divididas entre duas partes de uma linha."
+    "one": "{n} ocorrência ignorada. Está em uma tradução ou em uma linha com texto não salvo, ou é preciso editar a linha.",
+    "other": "{n} ocorrências ignoradas. Estão em uma tradução ou em linhas com texto não salvo, ou é preciso editar as linhas."
   },
   "meeting.replace.add_word": "Adicionar “{word}” à lista de palavras",
   "meeting.rail.title": "Vozes e marcadores",

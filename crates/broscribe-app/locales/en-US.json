@@ -61,8 +61,8 @@
     "other": "Replaced {n} matches."
   },
   "meeting.replace.skipped": {
-    "one": "{n} match skipped. It is in a translation, in a line with unsaved text or split between two parts of a line.",
-    "other": "{n} matches skipped. They are in a translation, in a line with unsaved text or split between two parts of a line."
+    "one": "{n} match skipped. It is in a translation or in a line with unsaved text, or it needs a line edit.",
+    "other": "{n} matches skipped. They are in a translation or in lines with unsaved text, or they need a line edit."
   },
   "meeting.replace.add_word": "Add “{word}” to the word list",
   "meeting.rail.title": "Speakers and bookmarks",

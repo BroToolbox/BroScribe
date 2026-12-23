@@ -151,7 +151,7 @@ pub use transcript_edits::{
     plan_line_merge, plan_line_split, plan_line_text_edits, plan_meeting_replacement,
     plan_text_replacement, realign_words, reconfirm_job_key, replace_transcript_text,
     replacement_matches, restore_transcript_text, speaker_voice_is_forgotten,
-    split_transcript_line, validate_transcript_text,
+    split_transcript_line, validate_replacement, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.

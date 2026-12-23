@@ -2396,20 +2396,24 @@ impl MeetingView {
     /// matches there are only counted.
     pub(super) fn update_replacement(&mut self, cx: &App) {
         self.replacement = Default::default();
+        let (find, whole_words) = (&self.find_query, self.replace_whole_words);
         let with = self.replace_input.read(cx).value();
-        let Some(data) = self.data.as_ref().filter(|data| {
-            !with.trim().is_empty() && data.meeting.processing.status == ProcessingStatus::Done
-        }) else {
+        let Ok(with) = ops::validate_replacement(find, &with) else {
             return;
         };
-        let (find, whole_words) = (&self.find_query, self.replace_whole_words);
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|data| data.meeting.processing.status == ProcessingStatus::Done)
+        else {
+            return;
+        };
+        let count = |text: &str| ops::replacement_matches(text, find, &with, whole_words).len();
         let hits = self.find_hits.iter().map(|&ix| (ix, &data.lines[ix]));
         if self.translation.active() {
-            let matches = hits.map(|(ix, line)| {
-                let shown = self.translation.text(ix, &line.text);
-                ops::replacement_matches(shown, find, with.trim(), whole_words).len()
-            });
-            self.replacement.skipped = matches.sum();
+            self.replacement.skipped = hits
+                .map(|(ix, line)| count(self.translation.text(ix, &line.text)))
+                .sum();
             return;
         }
         let editor = self.transcript_text_edit.as_ref();
@@ -2422,13 +2426,10 @@ impl MeetingView {
         let (unsaved, free): (Vec<_>, Vec<_>) = hits
             .map(|(_, line)| line)
             .partition(|line| line.segment_ids.iter().any(|id| typed.contains(id)));
-        let plan = |lines| {
-            ops::plan_text_replacement(&data.meeting, lines, find, &with, whole_words)
-                .unwrap_or_default()
-        };
-        let unsaved: ops::TextReplacement = plan(unsaved);
-        self.replacement = plan(free);
-        self.replacement.skipped += unsaved.replaced + unsaved.skipped;
+        self.replacement =
+            ops::plan_text_replacement(&data.meeting, free, find, &with, whole_words)
+                .unwrap_or_default();
+        self.replacement.skipped += unsaved.iter().map(|line| count(&line.text)).sum::<usize>();
     }
 
     /// Writes the counted edits at once, as one Undo step.

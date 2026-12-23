@@ -475,64 +475,90 @@ pub struct TextReplacement {
     pub edits: Vec<SegmentTextEdit>,
     /// Matches the edits correct.
     pub replaced: usize,
-    /// Matches left alone: they cross two segments, or their segment can't
-    /// take the new text.
+    /// Matches left alone, because no edit of one segment corrects just them.
     pub skipped: usize,
 }
 
-/// Where `find` occurs in `text`, matched as Find does. Text that already
-/// reads `with` is left out.
+/// Longest word or phrase to find, and longest correction, in characters.
+const MAX_REPLACE_CHARS: usize = 200;
+
+/// Checks a word or phrase to find, folded as Find does ([`fold_search_text`]),
+/// and returns its correction as it will be written.
+pub fn validate_replacement(query: &str, with: &str) -> Result<String> {
+    let fits = |text: &str| text.chars().count() <= MAX_REPLACE_CHARS;
+    let edge = |c: char| c.is_alphanumeric();
+    if !fits(query) || !query.starts_with(edge) || !query.ends_with(edge) {
+        return Err(Error::InvalidInput(format!(
+            "Find a word or phrase that starts and ends with a letter or digit (at most {MAX_REPLACE_CHARS} characters)."
+        )));
+    }
+    let with = validate_transcript_text(with)?;
+    if !fits(&with) {
+        return Err(Error::InvalidInput(format!(
+            "The replacement is too long (at most {MAX_REPLACE_CHARS} characters)."
+        )));
+    }
+    Ok(with)
+}
+
+/// Where the folded `query` occurs in `text`, as Find shows it. Text that
+/// already reads `with` is left out.
 pub fn replacement_matches(
     text: &str,
-    find: &str,
+    query: &str,
     with: &str,
     whole_words: bool,
 ) -> Vec<std::ops::Range<usize>> {
     let whole = |range: &std::ops::Range<usize>| !whole_words || is_whole_word(text, range);
-    let corrected: Vec<_> = text
+    let mut corrected = text
         .match_indices(with)
         .map(|(at, found)| at..at + found.len())
         .filter(whole)
-        .collect();
-    folded_match_ranges(text, &fold_search_text(find.trim()))
-        .into_iter()
-        .filter(|range| {
-            whole(range)
-                && !corrected
-                    .iter()
-                    .any(|done| done.start <= range.start && range.end <= done.end)
-        })
-        .collect()
+        .peekable();
+    let mut matches = folded_match_ranges(text, query);
+    matches.retain(|range| {
+        while corrected.next_if(|done| done.end < range.end).is_some() {}
+        let done = corrected
+            .peek()
+            .is_some_and(|done| done.start <= range.start);
+        whole(range) && !done && text[range.clone()] != *with
+    });
+    matches
 }
 
-/// Plans correcting `find` to `with` in `lines`, the displayed lines of
-/// `meeting`. A segment has its own times and voice, so a match that crosses
-/// two of them is counted and left alone.
+/// Plans correcting the folded `query` to `with` in `lines`, the displayed
+/// lines of `meeting`. Only a match that is one piece of one segment is
+/// corrected. The others are counted and left alone.
 pub fn plan_text_replacement<'a>(
     meeting: &Meeting,
     lines: impl IntoIterator<Item = &'a TranscriptLine>,
-    find: &str,
+    query: &str,
     with: &str,
     whole_words: bool,
 ) -> Result<TextReplacement> {
-    if find.trim().is_empty() {
-        return Err(Error::InvalidInput("Give the words to find.".into()));
+    let with = validate_replacement(query, with)?;
+    // An edit finds its segment by its track, times and words.
+    fn place(s: &Segment) -> (&str, u64, u64, &str) {
+        (&s.track, s.start.to_bits(), s.end.to_bits(), &s.text)
     }
-    let with = validate_transcript_text(with)?;
-    let segments: std::collections::HashMap<u32, &Segment> =
-        meeting.segments.iter().map(|s| (s.id, s)).collect();
+    let mut segments = std::collections::HashMap::new();
+    let mut twins = std::collections::HashMap::<_, usize>::new();
+    for segment in &meeting.segments {
+        segments.insert(segment.id, segment);
+        *twins.entry(place(segment)).or_default() += 1;
+    }
     let mut plan = TextReplacement::default();
     for line in lines {
-        let mut matches = replacement_matches(&line.text, find, &with, whole_words)
-            .into_iter()
-            .peekable();
+        let matches = replacement_matches(&line.text, query, &with, whole_words);
+        plan.skipped += matches.len();
+        let mut matches = matches.into_iter().peekable();
         // Where the segment starts in the line: its segments' words, joined by spaces.
         let mut start = 0;
         for id in &line.segment_ids {
             if matches.peek().is_none() {
                 break;
             }
-            let segment = segments
+            let segment = *segments
                 .get(id)
                 .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
             let text = segment.text.trim();
@@ -540,30 +566,35 @@ pub fn plan_text_replacement<'a>(
                 continue;
             }
             let end = start + text.len();
-            let (mut edited, mut copied, mut count) = (String::new(), 0, 0);
+            let (mut edited, mut copied, mut count) = (String::new(), start, 0);
             while let Some(found) = matches.next_if(|found| found.start < end) {
-                if found.end > end {
-                    plan.skipped += 1;
-                    continue;
-                }
-                edited.push_str(&text[copied..found.start - start]);
-                edited.push_str(&with);
-                copied = found.end - start;
-                count += 1;
-            }
-            if count > 0 {
-                edited.push_str(&text[copied..]);
-                if let Ok(text) = validate_transcript_text(&edited) {
-                    plan.edits.push(SegmentTextEdit {
-                        fingerprint: segment_fingerprint(segment),
-                        text,
-                    });
-                    plan.replaced += count;
-                } else {
-                    plan.skipped += count;
+                // "1" is also found in "½", which holds more than a 1.
+                let piece = found.start >= start
+                    && found.end <= end
+                    && fold_search_text(&line.text[found.clone()]) == query;
+                if piece {
+                    edited.push_str(&line.text[copied..found.start]);
+                    edited.push_str(&with);
+                    copied = found.end;
+                    count += 1;
                 }
             }
+            edited.push_str(&line.text[copied..end]);
             start = end + 1;
+            if count == 0 || twins[&place(segment)] > 1 {
+                continue;
+            }
+            let Ok(text) = validate_transcript_text(&edited) else {
+                continue;
+            };
+            plan.skipped -= count;
+            if text != segment.text {
+                plan.replaced += count;
+                plan.edits.push(SegmentTextEdit {
+                    fingerprint: segment_fingerprint(segment),
+                    text,
+                });
+            }
         }
     }
     Ok(plan)
@@ -581,7 +612,8 @@ pub fn plan_meeting_replacement(
         &PeopleLookup::default(),
         &TranscriptFilter::default(),
     ));
-    plan_text_replacement(meeting, &lines, find, with, whole_words)
+    let query = fold_search_text(find.trim());
+    plan_text_replacement(meeting, &lines, &query, with, whole_words)
 }
 
 /// Corrects `find` to `with` in the whole transcript in one write, refused
@@ -3570,6 +3602,31 @@ mod tests {
             assert_eq!(now.words.len(), was.words.len());
         }
         assert_eq!(after.segments[2], before.segments[2]);
+
+        // A piece of a character, twins that no edit can tell apart, and text
+        // that already reads right are left alone.
+        let mut odd = before.clone();
+        odd.segments[0].text = "½ and 1, ﬁle go".into();
+        odd.segments[1].text = "Go Go Go".into();
+        let one = plan_meeting_replacement(&odd, "1", "2", true).unwrap();
+        assert_eq!((one.replaced, one.skipped), (1, 1));
+        assert_eq!(one.edits[0].text, "½ and 2, ﬁle go");
+        let ligature = plan_meeting_replacement(&odd, "file", "note", true).unwrap();
+        assert_eq!(ligature.edits[0].text, "½ and 1, note go");
+        let same = plan_meeting_replacement(&odd, "go go", "Go Go", true).unwrap();
+        assert_eq!((same.edits.len(), same.replaced, same.skipped), (0, 0, 1));
+        odd.segments[2].text = "Go Go Go".into();
+        odd.segments[2].start = odd.segments[1].start;
+        odd.segments[2].end = odd.segments[1].end;
+        let twins = plan_meeting_replacement(&odd, "go", "Stop", true).unwrap();
+        assert_eq!(
+            (twins.edits.len(), twins.replaced, twins.skipped),
+            (1, 1, 6)
+        );
+        for refused in ["´Jose", ".", "Jose,", &"a".repeat(201)] {
+            assert!(plan_meeting_replacement(&odd, refused, "x", true).is_err());
+        }
+        assert!(plan_meeting_replacement(&odd, "go", &"a".repeat(201), true).is_err());
 
         // The transcript is no longer the one that was read.
         assert!(replace(&revision).is_err());

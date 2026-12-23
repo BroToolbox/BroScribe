@@ -2378,9 +2378,11 @@ pub(crate) enum TranscriptCmd {
         spec_stdin: bool,
     },
     /// Correct a word everywhere in the saved transcript, in one write.
+    /// The word or phrase to find starts and ends with a letter or digit.
     /// Matches ignore case and accents and are whole words by default. One
-    /// that crosses two segments is skipped and counted. To help the next
-    /// transcription, add the word to the Word list (`setup --words-file`).
+    /// that no edit of one segment corrects alone is skipped and counted. To
+    /// help the next transcription, add the word to the Word list
+    /// (`setup --words-file`).
     Replace {
         /// Meeting ID (m-…).
         meeting: String,
