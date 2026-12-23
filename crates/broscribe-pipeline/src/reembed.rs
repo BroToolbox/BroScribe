@@ -23,7 +23,9 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::centroid_of;
-use crate::audio::{CheckedFiles, TrackSource, decode_16k, decode_meeting_ranges, meeting_tracks};
+use crate::audio::{
+    CheckedFiles, TrackSource, decode_meeting_ranges, decode_ranges_16k, meeting_tracks,
+};
 use crate::confirm::speaker_centroid_turns;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -426,10 +428,15 @@ fn reembed_in(
             }
             None => continue,
         }
-        let Some(decoded) = attempt(&mut failed, decode_16k(decoders, &path)) else {
+        let wanted: Vec<_> = clip_vps
+            .iter()
+            .flat_map(|vp| vp.source.audio_ranges())
+            .map(|[a, b]| (a.into(), b.into()))
+            .collect();
+        let decoded = decode_ranges_16k(decoders, &path, &wanted);
+        let Some(samples) = attempt(&mut failed, decoded) else {
             continue;
         };
-        let samples = decoded.samples;
         let mut produced: Vec<(Voiceprint, Voiceprint)> = Vec::with_capacity(clip_vps.len());
         for vp in clip_vps {
             let turns: Vec<_> = vp
@@ -1238,7 +1245,7 @@ mod tests {
         write_wav(
             &dir.join(format!("{sha}.wav")),
             16_000,
-            &conversation(&[(Some(0), 3.0), (Some(1), 3.0)]),
+            &conversation(&[(Some(0), 3.0), (None, 6.0), (Some(1), 3.0)]),
         );
         let vp = Voiceprint {
             id: "passage".into(),
@@ -1261,11 +1268,14 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: schema::now(),
         };
+        let mut later = vp.clone();
+        later.id = "later".into();
+        (later.source.start, later.source.end) = (9.0, 12.0);
         fx.lib
             .write(|tx| {
                 tx.save_person(&person)?;
                 let mut vps = Voiceprints::empty(person.id.clone());
-                vps.upsert(vec![vp]);
+                vps.upsert(vec![vp, later]);
                 tx.save_voiceprints(&vps)
             })
             .unwrap();
@@ -1274,15 +1284,18 @@ mod tests {
             reembed(&fx.lib, &fx.chain, &small)
                 .unwrap()
                 .voiceprints_added,
-            1
+            2
         );
         let vps = fx.lib.load_voiceprints(&person.id).unwrap();
-        let new = vps.embeddings.iter().find(|v| v.model == "new").unwrap();
-        let expected = small
-            .embed(&conversation(&[(Some(0), 3.0)]))
-            .unwrap()
-            .unwrap();
-        assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
+        for (voice, start) in [(0, 0.0), (1, 9.0)] {
+            let mut new = vps.embeddings.iter().filter(|v| v.model == "new");
+            let new = new.find(|v| v.source.start == start).unwrap();
+            let expected = small
+                .embed(&conversation(&[(Some(voice), 3.0)]))
+                .unwrap()
+                .unwrap();
+            assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
+        }
         assert_eq!(
             reembed(&fx.lib, &fx.chain, &small)
                 .unwrap()
