@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::audio_ring::{
     CAPACITY, ClockAnchor, Mixer, RATE, TimedRing, deliver_timed, scaled_ticks,
 };
+use crate::default_nodes::DefaultNodes;
 use broscribe_platform::devices::{collect_devices, default_device_id, is_default_stand_in};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
@@ -92,13 +93,7 @@ fn default_ids(host: &cpal::Host) -> (Option<String>, Option<String>) {
     if host.id() != cpal::HostId::PipeWire {
         return (input, output);
     }
-    let (source, sink) = read_graph(|graph| {
-        (
-            graph.default_source.borrow().clone(),
-            graph.default_sink.borrow().name.clone(),
-        )
-    })
-    .unwrap_or_default();
+    let nodes = read_graph(|graph| graph.defaults.borrow().clone()).unwrap_or_default();
     let listed: Vec<String> = host
         .devices()
         .into_iter()
@@ -106,8 +101,8 @@ fn default_ids(host: &cpal::Host) -> (Option<String>, Option<String>) {
         .filter_map(|device| id(Some(device)))
         .collect();
     (
-        default_device_id(&listed, source.as_deref(), input),
-        default_device_id(&listed, sink.as_deref(), output),
+        default_device_id(&listed, nodes.source.as_deref(), input),
+        default_device_id(&listed, nodes.sink.as_deref(), output),
     )
 }
 #[derive(Default)]
@@ -396,31 +391,13 @@ struct MetadataBinding {
     _listener: pw::metadata::MetadataListener,
     _metadata: pw::metadata::Metadata,
 }
-// Several metadata callbacks can run before the worker gets control again.
-// Remember a route change even if the old sink is restored in the same batch.
-#[derive(Clone, Default)]
-struct DefaultSink {
-    name: Option<String>,
-    revision: u64,
-}
-
-impl DefaultSink {
-    fn update(&mut self, name: Option<String>) {
-        if self.name != name {
-            self.name = name;
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-}
-
 struct Graph {
     revision: Rc<Cell<u64>>,
     nodes: Rc<RefCell<HashMap<u32, Node>>>,
     clients: Rc<RefCell<HashMap<u32, HashMap<String, String>>>>,
     _client_bindings: Rc<RefCell<HashMap<u32, ClientBinding>>>,
     links: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
-    default_sink: Rc<RefCell<DefaultSink>>,
-    default_source: Rc<RefCell<Option<String>>>,
+    defaults: Rc<RefCell<DefaultNodes>>,
     _bindings: Rc<RefCell<HashMap<u32, NodeBinding>>>,
     _metadata: Rc<RefCell<HashMap<u32, MetadataBinding>>>,
     _listener: pw::registry::Listener,
@@ -438,16 +415,13 @@ impl Graph {
         let cr = clients.clone();
         let cbr = client_bindings.clone();
         let links = Rc::new(RefCell::new(HashMap::new()));
-        let default_sink = Rc::new(RefCell::new(DefaultSink::default()));
-        let default_source = Rc::new(RefCell::new(None));
+        let defaults = Rc::new(RefCell::new(DefaultNodes::default()));
         let bindings = Rc::new(RefCell::new(HashMap::new()));
         let metadata = Rc::new(RefCell::new(HashMap::new()));
         let n = nodes.clone();
         let l = links.clone();
-        let d = default_sink.clone();
-        let removed_sink = default_sink.clone();
-        let s = default_source.clone();
-        let removed_source = default_source.clone();
+        let d = defaults.clone();
+        let removed_defaults = defaults.clone();
         let b = bindings.clone();
         let m = metadata.clone();
         let r = registry.clone();
@@ -572,19 +546,11 @@ impl Graph {
                         if properties.get("metadata.name") == Some("default") =>
                     {
                         if let Ok(metadata) = r.bind::<pw::metadata::Metadata, _>(global) {
-                            let default_sink = d.clone();
-                            let default_source = s.clone();
+                            let defaults = d.clone();
                             let listener = metadata
                                 .add_listener_local()
                                 .property(move |subject, key, _, value| {
-                                    if key == Some("default.audio.sink") {
-                                        default_sink.borrow_mut().update(node_name(value));
-                                    } else if key == Some("default.audio.source") {
-                                        *default_source.borrow_mut() = node_name(value);
-                                    } else if subject == 0 && key.is_none() {
-                                        default_sink.borrow_mut().update(None);
-                                        *default_source.borrow_mut() = None;
-                                    }
+                                    defaults.borrow_mut().set(subject, key, value);
                                     0
                                 })
                                 .register();
@@ -606,8 +572,7 @@ impl Graph {
                 lr.borrow_mut().remove(&id);
                 br.borrow_mut().remove(&id);
                 if mr.borrow_mut().remove(&id).is_some() {
-                    removed_sink.borrow_mut().update(None);
-                    *removed_source.borrow_mut() = None;
+                    removed_defaults.borrow_mut().clear();
                 }
                 cr.borrow_mut().remove(&id);
                 cbr.borrow_mut().remove(&id);
@@ -620,18 +585,12 @@ impl Graph {
             clients,
             _client_bindings: client_bindings,
             links,
-            default_sink,
-            default_source,
+            defaults,
             _bindings: bindings,
             _metadata: metadata,
             _listener: listener,
         }
     }
-}
-/// The node a `default.audio.*` metadata value names (`{"name": "…"}`).
-fn node_name(value: Option<&str>) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(value?).ok()?;
-    Some(value.get("name")?.as_str()?.to_owned())
 }
 fn process_property<'a>(
     node: &'a Node,
@@ -1169,7 +1128,7 @@ fn system_worker(
     let graph = Graph::new(&registry);
     roundtrip(loop_.loop_(), &core, &error)?;
     roundtrip(loop_.loop_(), &core, &error)?;
-    let initial_sink = graph.default_sink.borrow().clone();
+    let initial = graph.defaults.borrow().clone();
     let mut monitors = HashMap::<u32, Monitor>::new();
     // A stream may disconnect normally when its target exits or we stop it.
     // Rejected audio, even from a monitor already reaped, is session-wide.
@@ -1181,13 +1140,7 @@ fn system_worker(
     // leave out BroScribe's own playback and the excluded processes.
     monitors.insert(
         CLOCK_MONITOR,
-        Monitor::new(
-            &core,
-            initial_sink.name.as_deref(),
-            false,
-            true,
-            &invalid_audio,
-        )?,
+        Monitor::new(&core, initial.sink.as_deref(), false, true, &invalid_audio)?,
     );
     let clock = monitors[&CLOCK_MONITOR].ring.clone();
     let mut ended_rings = Vec::new();
@@ -1266,7 +1219,7 @@ fn system_worker(
             if let Some(error) = error.borrow().as_ref() {
                 return Err(crate::platform_error("capturing PipeWire graph", error));
             }
-            if graph.default_sink.borrow().revision != initial_sink.revision {
+            if graph.defaults.borrow().sink_revision != initial.sink_revision {
                 return Err(crate::platform_error(
                     "capturing system audio",
                     "default output route changed; start a fresh capture segment",
@@ -1391,15 +1344,6 @@ fn reap(monitor: Monitor, ended: &mut Vec<Arc<TimedRing>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_metadata_names_a_node() {
-        let name = |value| node_name(Some(value));
-        assert_eq!(name(r#"{"name":"usb-mic"}"#).as_deref(), Some("usb-mic"));
-        assert_eq!(name(r#"{"name":null}"#), None);
-        assert_eq!(name("not json"), None);
-        assert_eq!(node_name(None), None);
-    }
 
     #[test]
     fn anonymous_capture_stream_does_not_hide_identified_mic_users() {
