@@ -1065,6 +1065,352 @@ fn setup_flags_create_me_and_doctor_reports() {
 }
 
 #[test]
+fn setup_people_file_saves_every_contact_under_their_own_name() {
+    // The people in the library after importing `text`, as "Name <address>".
+    let import = |f: &Fixture, text: &str| -> Vec<String> {
+        let file = f.tmp.path().join("people.csv");
+        std::fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        f.json(&["setup", "--non-interactive", "--people-file", file]);
+        let people = f.library().list_people().unwrap();
+        let mut saved: Vec<String> = people
+            .iter()
+            .map(|p| match p.emails.join(" ") {
+                none if none.is_empty() => p.name.clone(),
+                emails => format!("{} <{emails}>", p.name),
+            })
+            .collect();
+        saved.sort();
+        saved
+    };
+    let cases: &[(&str, &[&str])] = &[
+        // No header, with and without names.
+        (
+            "Ana Example,ana@gmail.com\nBo Test,bo@example.com\n",
+            &["Ana Example <ana@gmail.com>", "Bo Test <bo@example.com>"],
+        ),
+        (
+            "ana@hotmail.com\nbo@company.test\n",
+            &[
+                "ana@hotmail.com <ana@hotmail.com>",
+                "bo@company.test <bo@company.test>",
+            ],
+        ),
+        (
+            "ana@x.test; bo@x.test; cy@x.test\n",
+            &["ana@x.test <ana@x.test>"],
+        ),
+        // Google: split names, a label column, two addresses in one cell.
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value\n\
+             Ana,,Example,* Work,ana.e@x.test ::: ana@y.test,\nAna,,Sample,,,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample"],
+        ),
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Type,E-mail 1 - Value\n\
+             Ana,Luz,Silva,,luz@x.test\nAna,Sol,Silva,,sol@x.test\n",
+            &["Ana Silva <luz@x.test>", "Ana Silva <sol@x.test>"],
+        ),
+        // Outlook in Portuguese and French.
+        (
+            "Título;Nome;Sobrenome;Endereço de e-mail\n\
+             Sra.;Ana;Exemplo;ana.e@x.test\n;Ana;Amostra;ana.a@x.test\n",
+            &["Ana Amostra <ana.a@x.test>", "Ana Exemplo <ana.e@x.test>"],
+        ),
+        (
+            "Titre;Prénom;Nom;Adresse de messagerie\n\
+             Mme;Ana;Exemple;ana.e@x.test\n;;Modèle;modele@x.test\n",
+            &["Ana Exemple <ana.e@x.test>", "Modèle <modele@x.test>"],
+        ),
+        // Someone else's address, or a shared one, joins nobody.
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Business Email,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Nome;E-mail corporativo;E-mail do gestor\nAna Exemplo;ana@x.test;cy@x.test\n\
+             Bo Teste;bo@x.test;cy@x.test\nCy Amostra;cy@x.test;\n",
+            &[
+                "Ana Exemplo <ana@x.test>",
+                "Bo Teste <bo@x.test>",
+                "Cy Amostra <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example;ana@x.test;cy@x.test\nBo Test;bo@x.test;cy@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,E-mail Address,E-mail 2 Address\n\
+             Ana Example,ana@x.test,desk@x.test\nBo Test,bo@x.test,desk@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Business Email,Manager e-mail\nAna Example,,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example,,cy@x.test\nBo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,N/A,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Name,Primary Email,Email 2\nAna Example,ana@x.test,desk@x.test\n\
+             Bo Test,bo@x.test,desk@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Work Email,Email 2\nAna Example,ana@x.test,\nBo Test,bo@x.test,desk@x.test\n\
+             Cy Sample,cy@x.test,desk@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Manager,Work Email\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\nCy Sample,,cy@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Owner,Contact Name,Contact Email\nrep@y.test,Ana Example,ana@x.test\n\
+             rep@y.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Login,Full Name,Work Email\na1@sso.test,Ana Example,ana@x.test\n\
+             b2@sso.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Phone,Added By\nAna Example,555-0100,cy@x.test\nBo Test,555-0101,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Nom;Adresse électronique\nAna Exemple;ana@x.test\n",
+            &["Ana Exemple <ana@x.test>"],
+        ),
+        (
+            "Nome completo;Telefone;Gestor\nAna Exemplo;555-0100;cy@x.test\n\
+             Bo Teste;555-0101;cy@x.test\n",
+            &["Ana Exemplo", "Bo Teste"],
+        ),
+        (
+            "Ana Mendes,\nBo Test,bo@x.test\n",
+            &["Ana Mendes", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Nomura,\nBo Test,bo@x.test\n",
+            &["Bo Test <bo@x.test>", "Nomura"],
+        ),
+        // Notes and phones are never names.
+        (
+            "Email,Name,Notes\nana@x.test,Ana Example,Copy bo@x.test\n\
+             bo@x.test,Bo Test,Call after five\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example,ana@x.test,555-0100\n,bo@x.test,555-0101\n",
+            &["Ana Example <ana@x.test>", "bo@x.test <bo@x.test>"],
+        ),
+        // Labels as programs write them.
+        (
+            "Employee Name,Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Employee Name,Work Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nome do funcionário;E-mail corporativo\nAna Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
+        ),
+        (
+            "first_name,last_name,email\nAna,Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nom et prénom;Courriel\nExemple Ana;ana@x.test\n",
+            &["Exemple Ana <ana@x.test>"],
+        ),
+        (
+            "DisplayName,Mail\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name (Original Name),User Email,Guest\nAna Example,ana@x.test,No\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "userPrincipalName,displayName,surname,mail,givenName\n\
+             a@y.test,Ana Silva,Silva,ana@x.test,Ana\nb@y.test,Bo Silva,Silva,bo@x.test,Bo\n",
+            &["Ana Silva <ana@x.test>", "Bo Silva <bo@x.test>"],
+        ),
+        (
+            "Name,Surname,Email\nAna,Example,ana.e@x.test\nAna,Sample,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
+        ),
+        (
+            "ID,EmployeeName,WorkEmail\n1,Ana Example,ana@x.test\n2,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "employeeId,employeeName,workEmail\nstaff-101,Ana Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Display Name,Email\nAna Example,,ana@x.test\nBo Test,,\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Email,Surname,Name\nana@x.test,Example,Ana Example\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Email\nAna Example,Ana Example <ana@x.test>\nBo Test,c/o ana@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Name;Email\nAna Example;ana@x.test, Cy Sample <cy@x.test>\nCy Sample;cy@x.test\n\
+             Bo Test;Bo Test <pending>, Cy Sample <cy@x.test>\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Primeiro nome;Último nome;E-mail\nAna;Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
+        ),
+        // Two people with one name, by file format.
+        (
+            "Ana;Example;ana.e@x.test\nAna;Sample;ana.s@x.test\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
+        ),
+        (
+            "BEGIN:VCARD\nFN:Ana\nEMAIL:ana.e@x.test\nEND:VCARD\n\
+             BEGIN:VCARD\nFN:Ana\nEMAIL:ana.s@x.test\nEND:VCARD\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
+        ),
+        // Excel "CSV UTF-8", without and with a header; a comma in a name.
+        (
+            "\u{feff}Ana Example;ana@x.test\r\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "\u{feff}Nome;E-mail\r\nExemplo, Ana;ana@x.test\r\n",
+            &["Exemplo, Ana <ana@x.test>"],
+        ),
+        (
+            "\u{feff}BEGIN:VCARD\r\nFN:Ana Example\r\nEND:VCARD\r\n",
+            &["Ana Example"],
+        ),
+        // The separator is the file's, not the first row's or a cell's.
+        (
+            "Ana Example,ana@x.test;ana@y.test\nBo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example;ana@x.test,ana@y.test\nBo Test;bo@x.test,bo@y.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example,ana@x.test;ana@y.test;ana@z.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Email;Name (Last, First)\nana@x.test;Exemplo, Ana\nbo@x.test;Bo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
+        (
+            "Email\tName (Last, First)\nana@x.test\tExemplo, Ana\nbo@x.test\tBo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
+        ("Ari\nBo;bo@x.test\n", &["Ari", "Bo <bo@x.test>"]),
+        // A header alone, or with rows that name nobody.
+        ("E-mail\n", &[]),
+        ("Email,Notes\n,Call after five\n", &[]),
+        // Known limits, as before: the first e-mail column is the one read, a
+        // label with more words is no first or last name, and a first row with
+        // "mail" or "name" in it and no address is a header.
+        (
+            "Name,Manager e-mail,E-mail 1 - Value\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\n",
+            &["Ana Example <cy@x.test>"],
+        ),
+        (
+            "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
+            &["Bo Test", "ana@x.test <ana@x.test>"],
+        ),
+        (
+            "First Name [Required],Last Name [Required],Email Address [Required],Manager Email\n\
+             Ana,Example,ana@x.test,cy@x.test\nBo,Test,bo@x.test,cy@x.test\n",
+            &["Ana <ana@x.test>", "Bo <bo@x.test>"],
+        ),
+        ("Maillard\nana@x.test\n", &["ana@x.test <ana@x.test>"]),
+        ("McNamee,\nBo Test,bo@x.test\n", &["Bo Test"]),
+    ];
+    for (text, expected) in cases {
+        let f = Fixture::new();
+        assert_eq!(import(&f, text), *expected, "{text}");
+        assert_eq!(import(&f, text), *expected, "again: {text}");
+    }
+
+    // A name alone finds someone from before, unless their address is in the
+    // file too: then the two rows are two people, in either order.
+    let f = Fixture::new();
+    import(&f, "Ana Example,ana@x.test\nBo Test,\n");
+    assert_eq!(
+        import(
+            &f,
+            "Ana Example,ana@y.test\nAna Example,ana@x.test\nBo Test,bo@x.test\n"
+        ),
+        [
+            "Ana Example <ana@x.test>",
+            "Ana Example <ana@y.test>",
+            "Bo Test <bo@x.test>"
+        ]
+    );
+}
+
+#[test]
 fn setup_profile_switches_the_asr_and_keeps_the_embedder() {
     let f = Fixture::new();
     let active = |v: &Value| -> Vec<String> {
@@ -2414,12 +2760,9 @@ struct RecordingVadProvider(VadInputs);
 impl broscribe_models::ModelProvider for RecordingVadProvider {
     fn load(
         &self,
-        profile: &broscribe_core::config::Profile,
+        _: &broscribe_core::config::Profile,
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
-        let mut set =
-            broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)?;
-        set.vad = Box::new(RecordingVad(self.0.clone(), Default::default()));
-        Ok(set)
+        panic!("an enrollment must not load speech recognition or diarization")
     }
     fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         Ok(Box::new(RecordingVad(self.0.clone(), Default::default())))
@@ -2462,6 +2805,157 @@ fn setup_voice_mic_analyses_the_first_recording_once() {
         *inputs.lock().unwrap(),
         [22 * 16_000, CONFIRM_MAX_CAPTURE_S as usize * 16_000]
     );
+}
+
+#[test]
+fn setup_voice_mic_needs_the_voice_model_before_the_reading() {
+    let mut f = Fixture::new();
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    let mic = std::sync::Arc::new(fake_mic());
+    f.deps.mic = Box::new(SharedMic(mic.clone()));
+    let (code, out, _) = f.run(&[
+        "--json",
+        "setup",
+        "voice",
+        "--mic",
+        "--name",
+        "Robin Example",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let e: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(e["error"]["code"], "model_missing", "{e}");
+    assert!(mic.started.lock().unwrap().is_empty());
+}
+
+/// Saves its meeting once, while the speaker model embeds the first turn: what
+/// another process can do to a meeting being sampled. The model then returns
+/// its vector.
+#[derive(Clone)]
+struct ChangeWhileEmbedding(
+    std::sync::Arc<std::sync::Mutex<Option<(Library, broscribe_core::schema::Meeting)>>>,
+    Option<Vec<f32>>,
+);
+impl broscribe_models::ModelProvider for ChangeWhileEmbedding {
+    fn load(
+        &self,
+        _: &broscribe_core::config::Profile,
+    ) -> broscribe_core::Result<broscribe_models::ModelSet> {
+        unreachable!()
+    }
+    fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
+        unreachable!()
+    }
+    fn load_asr(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        unreachable!()
+    }
+    fn load_embedder(
+        &self,
+        _: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+impl broscribe_models::SpeakerEmbedder for ChangeWhileEmbedding {
+    fn model_id(&self) -> &str {
+        "synthetic"
+    }
+    fn dim(&self) -> usize {
+        16
+    }
+    fn embed(&self, _: &[f32]) -> broscribe_core::Result<Option<Vec<f32>>> {
+        if let Some((lib, changed)) = self.0.lock().unwrap().take() {
+            lib.write(|tx| tx.save_meeting(&changed))?;
+        }
+        Ok(self.1.clone())
+    }
+}
+
+#[test]
+fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
+    use broscribe_core::SpeakerId;
+    let mut f = Fixture::new();
+    f.json(&["setup", "--non-interactive", "--name", "Robin Example"]);
+    // Me on disk, in the index and in the config.
+    let state = |f: &Fixture| {
+        (
+            f.library().self_person().unwrap().unwrap(),
+            f.json(&["people"]),
+            Config::load(&f.data_dir()).unwrap(),
+        )
+    };
+    let me = state(&f);
+    let [s1, s2] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
+    let refused = |f: &Fixture, id: &str, speaker: &str| {
+        let (code, out, _) = f.run(&[
+            "--json",
+            "setup",
+            "voice",
+            "--from",
+            id,
+            "--speaker",
+            speaker,
+            "--name",
+            "New Example",
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(state(f), me);
+        let e: Value = serde_json::from_str(&out).unwrap();
+        e["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    // Without the voice model there are no samples, so only the meeting
+    // itself can refuse the speaker.
+    let id = import_one(&f, "sampled.wav");
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    assert_eq!(refused(&f, &id, "S9"), "not_found");
+
+    // The speakers are grouped, or the speaker's turns move, while sampled.
+    let mid = MeetingId::parse(&id).unwrap();
+    let original = f.library().load_meeting(&mid).unwrap();
+    let mut grouped = original.clone();
+    grouped
+        .speaker_groups
+        .push(broscribe_core::schema::SpeakerGroup::new(
+            s1,
+            [s2],
+            broscribe_core::schema::GroupOrigin::User,
+        ));
+    let mut moved = original.clone();
+    for s in &mut moved.segments {
+        s.speaker = Some(s1);
+    }
+    // Merging a speaker's last line removes them; no turn left, no sample.
+    let mut removed = moved.clone();
+    removed.speakers.retain(|s| s.id != s2);
+    let vector = Some(vec![0.25; 16]);
+    for (expected, changed, vector) in [
+        ("speakers_regrouped", grouped, vector.clone()),
+        ("invalid_input", moved, vector),
+        ("not_found", removed, None),
+    ] {
+        let lib = f.library();
+        lib.write(|tx| tx.save_meeting(&original)).unwrap();
+        f.deps.models = Box::new(ChangeWhileEmbedding(
+            std::sync::Arc::new(std::sync::Mutex::new(Some((lib, changed)))),
+            vector,
+        ));
+        assert_eq!(refused(&f, &id, "S2"), expected);
+    }
+
+    // What only a reading has is refused, not ignored.
+    for reading in [
+        &["--keep-as-enrollment"][..],
+        &["--device", "desk"],
+        &["--seconds", "20"],
+    ] {
+        let from = ["setup", "voice", "--from", &id, "--speaker", "S2"];
+        let (code, _, _) = f.run(&[&from[..], reading].concat());
+        assert_eq!(code, 2, "{reading:?}");
+    }
 }
 
 /// The confirmation voice of the probe tests: quieter than the 0.5 reading,
@@ -6312,7 +6806,7 @@ fn setup_voice_session_changed_during_inference_commits_nothing() {
     let child = std::thread::spawn(move || {
         let mut child = Fixture::new();
         child.deps.paths = Box::new(FakePaths::new(root));
-        child.deps.models = Box::new(PausedProvider {
+        child.deps.models = Box::new(PausedEmbedderProvider {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
         });
@@ -7630,7 +8124,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
 }
 
 /// Pauses in `load_embedder` until released, to interleave another
-/// process's config write while `models use` loads the new model.
+/// process's config write while a command loads the voice model.
 struct PausedEmbedderProvider {
     entered: std::sync::mpsc::SyncSender<()>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,

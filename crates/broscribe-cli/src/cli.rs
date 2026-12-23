@@ -3220,10 +3220,10 @@ pub(crate) struct VoiceArgs {
     #[arg(long)]
     pub show_passage: bool,
     /// Input device ID (--mic); with --from-file, recorded on the voiceprints.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", conflicts_with = "from")]
     pub device: Option<String>,
     /// Seconds to record with --mic (at most 45).
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(long, default_value_t = 30.0, conflicts_with = "from")]
     pub seconds: f64,
     /// Only this part of --from-file: start-end seconds.
     #[arg(long, requires = "from_file")]
@@ -3281,7 +3281,7 @@ pub(crate) struct VoiceArgs {
     )]
     pub check_recording: bool,
     /// Keep the passage as `people/<me>/enrollment/<sha256>.wav`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from")]
     pub keep_as_enrollment: bool,
     /// Passage language (BCP 47; default: the configured language).
     #[arg(long)]

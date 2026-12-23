@@ -1885,32 +1885,7 @@ pub(super) fn name_speaker_with_revision(
     let Some(speaker) = meeting.speaker(speaker_id) else {
         return Err(speaker_not_found(meeting_id, speaker_id));
     };
-    validate_samples(&samples)?;
-    // Samples taken before a reanalysis may come from another voice now
-    // carrying this speaker ID: refuse before changing anything.
-    if samples.iter().any(|s| {
-        s.namespace
-            .as_deref()
-            .is_some_and(|ns| ns != meeting.speaker_namespace)
-    }) {
-        return Err(Error::InvalidInput(format!(
-            "meeting {meeting_id} was reanalysed while speaker {speaker_id} was being sampled; retry"
-        )));
-    }
-
-    // A split or merge can move audio during extraction without changing
-    // the speaker namespace or group. Validate under the naming write lock.
-    if samples.iter().any(|s| s.namespace.is_some()) {
-        let runs = speaker_runs(&meeting, speaker_id, true);
-        if samples
-            .iter()
-            .any(|s| s.namespace.is_some() && !sample_in_runs(&runs, s.start, s.end))
-        {
-            return Err(Error::InvalidInput(format!(
-                "speaker {speaker_id}'s turns changed during sampling in meeting {meeting_id}. Retry naming the speaker."
-            )));
-        }
-    }
+    check_confirmation_samples(&meeting, speaker_id, &samples)?;
 
     let (mut person, created) = resolve_or_new_person(&lib, person_ref)?;
     if let Some(edit) = &mut tx.review_edit {
@@ -6137,6 +6112,44 @@ fn save_and_index(tx: &mut WriteTx<'_>, index: &mut Index, meeting: &mut Meeting
     meeting.updated_at = schema::now();
     tx.save_meeting(meeting)?;
     index.upsert_meeting(tx, meeting)
+}
+
+/// Refuses `samples` that no longer come from `speaker` (a kept speaker) of
+/// `meeting` as stored now. [`name_speaker`] runs it before changing
+/// anything; a caller that changes something first runs it itself.
+pub fn check_confirmation_samples(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    samples: &[ConfirmationSample],
+) -> Result<()> {
+    validate_samples(samples)?;
+    // Samples taken before a reanalysis may come from another voice now
+    // carrying this speaker ID.
+    if samples.iter().any(|s| {
+        s.namespace
+            .as_deref()
+            .is_some_and(|ns| ns != meeting.speaker_namespace)
+    }) {
+        return Err(Error::InvalidInput(format!(
+            "meeting {} was reanalysed while speaker {speaker} was being sampled; retry",
+            meeting.id
+        )));
+    }
+    // A split or merge can move audio during extraction without changing
+    // the speaker namespace or group.
+    if samples.iter().any(|s| s.namespace.is_some()) {
+        let runs = speaker_runs(meeting, speaker, true);
+        if samples
+            .iter()
+            .any(|s| s.namespace.is_some() && !sample_in_runs(&runs, s.start, s.end))
+        {
+            return Err(Error::InvalidInput(format!(
+                "speaker {speaker}'s turns changed during sampling in meeting {}. Retry naming the speaker.",
+                meeting.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_samples(samples: &[ConfirmationSample]) -> Result<()> {
