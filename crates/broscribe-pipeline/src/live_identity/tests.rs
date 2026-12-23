@@ -1045,14 +1045,58 @@ fn record_live_tail_reads_closed_chunks_only_and_caps_memory() {
     // Two closed 5 s chunks; the open third is not durable yet.
     assert_eq!(placed.len(), 2);
     let mut tail = TrackTail::new(CaptureTrack::System, sample(6.0) as usize);
-    let polled = tail.poll(&dir, &placed, 0).unwrap();
-    assert_eq!(polled.missing, 0);
+    let chunks = &manifest.system.chunks;
+    let polled = tail.poll(&dir, chunks, &placed, 0).unwrap();
+    assert_eq!(polled.missing, []);
     assert!(tail.retained() <= sample(6.0) as usize);
     assert!(tail.end() <= sample(10.0) && tail.end() >= sample(10.0) - 64);
     assert!(tail.slice(sample(0.0), sample(1.0)).is_none(), "trimmed");
     assert!(tail.caught_up(&placed));
     // Nothing new: a second poll reads nothing.
-    assert_eq!(tail.poll(&dir, &placed, 0).unwrap().appended, 0);
+    assert_eq!(tail.poll(&dir, chunks, &placed, 0).unwrap().appended, 0);
+}
+
+/// A closed chunk replaced before the worker reads it is a reported gap:
+/// no voice comes from it, and the chunks after it keep their place.
+#[test]
+fn record_live_driver_reports_a_replaced_chunk_as_a_gap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = journal(tmp.path());
+    let dir = j.dir().to_owned();
+    append(&mut j, 0.0, &[(200.0, 15.0)]);
+    j.finish(15_000_000_000, "user").unwrap();
+    // The second chunk becomes another voice of the same length.
+    let path = broscribe_capture::journal::chunk_path(&dir, CaptureTrack::System, 1);
+    let len = std::fs::metadata(&path).unwrap().len() as usize;
+    let other = tone(400.0, 5.0);
+    let bytes: Vec<u8> = other.iter().flat_map(|s| s.to_le_bytes()).collect();
+    std::fs::write(&path, &bytes[..len]).unwrap();
+    let person = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .new_person_id();
+    let mut ev = evidence(std::slice::from_ref(&person), None);
+    let mut driver = Driver::new(&start(&dir)).unwrap();
+    let (events, last) = drain(&mut driver, &mut ev, &ToneEmbedder::new("tone", 16));
+    let gaps: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            SpeakersEvent::Gap {
+                from_sample,
+                to_sample,
+                ..
+            } => Some((*from_sample, *to_sample)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gaps, [(sample(5.0), sample(10.0))]);
+    let seen = windows(&events);
+    assert_eq!(
+        voice_at(&seen, 7.5),
+        None,
+        "nothing from the replaced chunk"
+    );
+    assert!(voice_at(&seen, 2.0).is_some() && voice_at(&seen, 12.5).is_some());
+    assert!(last.finished);
 }
 
 #[test]

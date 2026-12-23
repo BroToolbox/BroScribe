@@ -275,10 +275,23 @@ impl Driver {
                 state.analysed_to = Some(end - hop);
                 state.behind = true;
             }
-            let polled = state.tail.poll(&self.journal_dir, &all, skip_before)?;
-            if polled.missing > 0 {
+            let chunks = &manifest.track(capture_track(track)).chunks;
+            let polled = state
+                .tail
+                .poll(&self.journal_dir, chunks, &all, skip_before)?;
+            if !polled.missing.is_empty() {
                 emit(SpeakersEvent::Warning {
-                    message: format!("{} closed journal chunk(s) were unreadable", polled.missing),
+                    message: format!(
+                        "{} closed journal chunk(s) were unreadable",
+                        polled.missing.len()
+                    ),
+                })?;
+            }
+            for (from_sample, to_sample) in polled.missing {
+                emit(SpeakersEvent::Gap {
+                    track,
+                    from_sample,
+                    to_sample,
                 })?;
             }
             let caught_up = state.tail.caught_up(&all);

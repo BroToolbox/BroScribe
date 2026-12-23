@@ -15,12 +15,13 @@ use broscribe_core::{Error, Result};
 use super::RATE;
 
 /// What one [`TrackTail::poll`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Polled {
     /// Live samples added.
     pub appended: u64,
-    /// Closed chunks whose file could not be found.
-    pub missing: usize,
+    /// Live ranges of closed chunks whose file is gone or is no longer the
+    /// one recorded.
+    pub missing: Vec<(u64, u64)>,
 }
 
 /// The last `cap` live samples of one track's closed chunks.
@@ -103,35 +104,34 @@ impl TrackTail {
         journal_point(&self.placed, sample)
     }
 
-    /// Reads the chunks of `all` not consumed yet, in order. Chunks ending
-    /// at or before `skip_before` are skipped unread (the caller reports
-    /// that backlog as a gap); a missing chunk file is counted and breaks
-    /// continuity.
-    pub fn poll(&mut self, dir: &Path, all: &[Placement], skip_before: u64) -> Result<Polled> {
+    /// Reads the chunks of `all` not consumed yet, in order, each verified
+    /// against its entry in `chunks` (both in the journal's ascending `seq`
+    /// order). Chunks ending at or before `skip_before` are skipped unread
+    /// (the caller reports that backlog as a gap); a missing or changed
+    /// chunk file is reported and breaks continuity.
+    pub fn poll(
+        &mut self,
+        dir: &Path,
+        chunks: &[ChunkEntry],
+        all: &[Placement],
+        skip_before: u64,
+    ) -> Result<Polled> {
         let mut polled = Polled::default();
-        for p in all {
-            if self.consumed.is_some_and(|consumed| p.seq <= consumed) {
-                continue;
-            }
+        let consumed = self.consumed;
+        let fresh = all.partition_point(|p| consumed.is_some_and(|c| p.seq <= c));
+        for p in &all[fresh..] {
             self.consumed = Some(p.seq);
             if p.len == 0 || p.end() <= skip_before {
                 continue;
             }
-            let entry = ChunkEntry {
-                seq: p.seq,
-                segment: p.segment,
-                host_start_ns: 0,
-                frames: Some(p.frames),
-                after_gap: false,
-                recovered: false,
-                owned: false,
-                file_id: None,
-                mark: None,
-            };
-            let samples = match read_chunk(dir, self.track, &entry) {
+            let samples = match chunks
+                .binary_search_by_key(&p.seq, |c| c.seq)
+                .map_err(|_| Error::NotFound(format!("journal chunk {}", p.seq)))
+                .and_then(|i| read_chunk(dir, self.track, &chunks[i]))
+            {
                 Ok(s) => s,
-                Err(Error::Io { .. } | Error::NotFound(_)) => {
-                    polled.missing += 1;
+                Err(Error::Io { .. } | Error::NotFound(_) | Error::InvalidInput(_)) => {
+                    polled.missing.push((p.start, p.end()));
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -310,26 +310,16 @@ mod tests {
         let all = placements(&manifest, track);
         assert!(all.iter().any(|p| p.rate == 48_000) && all.iter().any(|p| p.rate == 44_100));
         let mut tail = TrackTail::new(track, RATE as usize * 60);
-        tail.poll(&dir, &all, 0).unwrap();
+        let chunks = &manifest.track(track).chunks;
+        tail.poll(&dir, chunks, &all, 0).unwrap();
         assert_eq!(
             tail.resampler.as_ref().map(|(rate, _)| *rate),
             Some(44_100),
             "rebuilt only for the new rate"
         );
         let mut end = all[0].start;
-        for p in &all {
-            let entry = ChunkEntry {
-                seq: p.seq,
-                segment: p.segment,
-                host_start_ns: 0,
-                frames: Some(p.frames),
-                after_gap: false,
-                recovered: false,
-                owned: false,
-                file_id: None,
-                mark: None,
-            };
-            let device = read_chunk(&dir, track, &entry).unwrap();
+        for (p, entry) in all.iter().zip(chunks) {
+            let device = read_chunk(&dir, track, entry).unwrap();
             let fresh = resample(&device, f64::from(p.rate), f64::from(RATE));
             assert_eq!(fresh.len() as u64, p.len, "anchored length");
             // Samples before the end so far were dropped as jitter.
