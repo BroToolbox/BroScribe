@@ -304,7 +304,12 @@ fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
             return Ok(true);
         }
     }
-    for p in lib.list_people()? {
+    let (people, skipped) = lib.list_people_with_skipped()?;
+    // Whoever cannot be read may hold one: the pass runs and reports the file.
+    if !skipped.is_empty() {
+        return Ok(true);
+    }
+    for p in people {
         if lib
             .load_voiceprints(&p.id)?
             .embeddings
@@ -1255,6 +1260,21 @@ mod tests {
             let store = ModelStore::new(&data);
             live_doctor(ctx, registry, &store, &data, "active", profile).unwrap()
         })
+    }
+
+    /// A profile that cannot be read may hold voices of the previous model,
+    /// so choosing the same model again runs the pass, which names the file.
+    #[test]
+    fn an_unreadable_profile_keeps_the_voice_switch_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        assert!(!has_other_embeddings(&lib, "new").unwrap());
+        let id = broscribe_core::PersonId::parse("p-00000a").unwrap();
+        let profile = lib.person_dir(&id);
+        std::fs::create_dir_all(&profile).unwrap();
+        let file = profile.join(broscribe_core::paths::PERSON_MD);
+        std::fs::write(file, "---\nnot: [valid\n").unwrap();
+        assert!(has_other_embeddings(&lib, "new").unwrap());
     }
 
     #[test]

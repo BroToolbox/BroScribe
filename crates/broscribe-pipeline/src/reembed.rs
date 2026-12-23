@@ -10,13 +10,14 @@
 //!   (legacy samples fall back to their envelope), including SHA-addressed
 //!   enrollment WAVs. Old-model data stays; matching remains per model.
 //!
-//! Inference runs outside the lock; each meeting is committed on its own.
+//! Inference runs outside the lock; each meeting is committed on its own. A
+//! file that cannot be read is an error at the end, after everything else.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use broscribe_core::index::Index;
 use broscribe_core::schema::{self, Meeting, Voiceprint, VoiceprintOrigin};
-use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, cleanup, ops, paths};
+use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, cleanup, ops};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
@@ -70,12 +71,8 @@ pub fn reembed_meetings(
 pub fn audio_to_reembed(lib: &Library, meeting: &Meeting) -> Result<bool> {
     let dir = lib.meeting_dir(&meeting.id)?;
     for source in meeting_tracks(meeting) {
-        let path = if source.path.is_absolute() {
-            source.path.clone()
-        } else {
-            dir.join(&source.path)
-        };
-        if cleanup::openable_file(&path)? {
+        // `join` keeps an absolute path as it is.
+        if cleanup::openable_file(&dir.join(&source.path))? {
             return Ok(true);
         }
     }
@@ -97,11 +94,18 @@ fn reembed_in(
     // Old-model prints of people with a voiceprints file, by source meeting.
     let mut prints: BTreeMap<MeetingId, Vec<(PersonId, Voiceprint)>> = BTreeMap::new();
     let mut enrollments = Vec::new();
-    for person in lib.list_people()? {
-        if !cleanup::is_file(&lib.person_dir(&person.id).join(paths::VOICEPRINTS_JSON))? {
+    // One file that cannot be read must not hold back the others, nor let the
+    // pass end as complete: its error is returned once the rest is done.
+    let mut failed = None;
+    let (people, skipped) = lib.list_people_with_skipped()?;
+    for file in skipped {
+        let error = std::io::Error::other(file.error);
+        attempt::<()>(&mut failed, Err(Error::io_at(&file.path, error)));
+    }
+    for person in people {
+        let Some(vps) = attempt(&mut failed, lib.load_voiceprints(&person.id)) else {
             continue;
-        }
-        let vps = lib.load_voiceprints(&person.id)?;
+        };
         let have: BTreeSet<&str> = vps
             .embeddings
             .iter()
@@ -141,7 +145,9 @@ fn reembed_in(
         prints.retain(|meeting, _| ids.contains(meeting));
     }
     for dir in dirs {
-        let meeting = lib.load_meeting_without_words_at(&dir)?;
+        let Some(meeting) = attempt(&mut failed, lib.load_meeting_without_words_at(&dir)) else {
+            continue;
+        };
         let speakers: Vec<SpeakerId> = meeting
             .speakers
             .iter()
@@ -155,8 +161,8 @@ fn reembed_in(
         let tracks = meeting_tracks(&meeting);
         let mut available_tracks = Vec::new();
         for source in &tracks {
-            // `join` keeps an absolute path as it is.
-            if cleanup::is_file(&dir.join(&source.path))? {
+            let there = cleanup::is_file(&dir.join(&source.path));
+            if attempt(&mut failed, there) == Some(true) {
                 available_tracks.push(source);
             }
         }
@@ -209,7 +215,10 @@ fn reembed_in(
             if track_speakers.is_empty() && track_prints.is_empty() {
                 continue;
             }
-            let samples = decode_meeting_track(lib, decoders, &meeting, source)?;
+            let decoded = decode_meeting_track(lib, decoders, &meeting, source);
+            let Some(samples) = attempt(&mut failed, decoded) else {
+                continue;
+            };
             for &id in track_speakers {
                 let turns = speaker_centroid_turns(lib, &meeting, id)?;
                 let local: Vec<_> = turns
@@ -306,9 +315,6 @@ fn reembed_in(
             let user = ops::UserSpeakerEvidence::of(&meeting);
             for (person, list) in new_prints.iter().filter(|_| same_analysis) {
                 let lib = tx.library().clone();
-                if !cleanup::is_file(&lib.person_dir(person).join(paths::VOICEPRINTS_JSON))? {
-                    continue;
-                }
                 let mut vps = lib.load_voiceprints(person)?;
                 let known: BTreeSet<String> = vps.embeddings.iter().map(|e| e.id.clone()).collect();
                 // A print corrected away (or changed) during inference must
@@ -362,11 +368,18 @@ fn reembed_in(
             .person_dir(&person)
             .join("enrollment")
             .join(format!("{sha}.wav"));
-        if !cleanup::is_file(&path)? {
-            report.voiceprints_kept += clip_vps.len();
-            continue;
+        match attempt(&mut failed, cleanup::is_file(&path)) {
+            Some(true) => {}
+            Some(false) => {
+                report.voiceprints_kept += clip_vps.len();
+                continue;
+            }
+            None => continue,
         }
-        let samples = decode_16k(decoders, &path)?.samples;
+        let Some(decoded) = attempt(&mut failed, decode_16k(decoders, &path)) else {
+            continue;
+        };
+        let samples = decoded.samples;
         let mut produced: Vec<(Voiceprint, Voiceprint)> = Vec::with_capacity(clip_vps.len());
         for vp in clip_vps {
             let turns: Vec<_> = vp
@@ -421,7 +434,19 @@ fn reembed_in(
             Ok(added)
         })?;
     }
-    Ok(report)
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(report),
+    }
+}
+
+/// The value, or `None` with the pass' first error kept in `failed`.
+fn attempt<T>(failed: &mut Option<Error>, result: Result<T>) -> Option<T> {
+    result
+        .map_err(|error| {
+            failed.get_or_insert(error);
+        })
+        .ok()
 }
 
 /// Lowest similarity at which a voice counts as the one in an old sample.
@@ -827,55 +852,69 @@ mod tests {
         person
     }
 
-    /// Audio that cannot be opened now is not missing: skipping it would
-    /// report a finished pass that left voices on the old model.
+    /// A recording, a clip or a profile that cannot be opened now is neither
+    /// missing nor a reason to stop: the pass does the rest, then fails, and
+    /// running it again finishes the work.
     #[test]
     #[cfg(unix)]
-    fn reembed_fails_on_audio_it_cannot_reach() {
+    fn a_file_reembed_cannot_reach_fails_the_pass_after_the_rest() {
         use std::os::unix::fs::PermissionsExt as _;
-        let unreachable = |fx: &crate::testutil::Fixture, folder: &std::path::Path| {
+        for blocked in ["recording", "clip", "profile"] {
+            let fx = crate::testutil::Fixture::new();
+            let file = fx.wav("m.wav", &[(Some(0), 4.0)]);
+            let out =
+                import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+            fx.lib
+                .write(|tx| {
+                    tx.update_meeting(&out.meeting_id, |m| {
+                        let recording = m.recording.as_mut().unwrap();
+                        recording.sources = vec![schema::RecordingSource {
+                            path: file.clone(),
+                            track_index: 0,
+                            offset_s: 0.0,
+                            sha256: recording.sha256.clone(),
+                        }];
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            let sha = "a".repeat(64);
+            let clip = source(VoiceprintKind::Enrollment, None, Some(sha.clone()));
+            let person = save_prints(&fx, vec![old_print("clip", "old", &[1.0, 0.0], clip)]);
+            let profile = fx.lib.person_dir(&person.id);
+            let clips = profile.join("enrollment");
+            std::fs::create_dir_all(&clips).unwrap();
+            write_wav(
+                &clips.join(format!("{sha}.wav")),
+                16_000,
+                &conversation(&[(Some(0), 3.0)]),
+            );
+            let folder = match blocked {
+                "recording" => &fx.input,
+                "clip" => &clips,
+                _ => &profile,
+            };
             let mode = |mode| {
                 std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
             };
             let embedder = ToneEmbedder::new("new", 8);
+            let done = || {
+                let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let prints = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+                (
+                    meeting.speakers[0].centroid.as_ref().unwrap().model == "new",
+                    prints.iter().any(|p| p.model == "new"),
+                )
+            };
             mode(0o000);
-            let blocked = reembed(&fx.lib, &fx.chain, &embedder);
+            let result = reembed(&fx.lib, &fx.chain, &embedder);
             mode(0o700);
-            assert_eq!(blocked.map_err(|e| e.code()).unwrap_err(), "io");
-            reembed(&fx.lib, &fx.chain, &embedder).unwrap()
-        };
-
-        let fx = crate::testutil::Fixture::new();
-        let file = fx.wav("m.wav", &[(Some(0), 4.0)]);
-        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&out.meeting_id, |m| {
-                    let recording = m.recording.as_mut().unwrap();
-                    recording.sources = vec![schema::RecordingSource {
-                        path: file.clone(),
-                        track_index: 0,
-                        offset_s: 0.0,
-                        sha256: recording.sha256.clone(),
-                    }];
-                    Ok(())
-                })
-            })
-            .unwrap();
-        assert_eq!(unreachable(&fx, &fx.input).speakers_recomputed, 1);
-
-        let fx = crate::testutil::Fixture::new();
-        let sha = "a".repeat(64);
-        let clip = source(VoiceprintKind::Enrollment, None, Some(sha.clone()));
-        let person = save_prints(&fx, vec![old_print("clip", "old", &[1.0, 0.0], clip)]);
-        let dir = fx.lib.person_dir(&person.id).join("enrollment");
-        std::fs::create_dir_all(&dir).unwrap();
-        write_wav(
-            &dir.join(format!("{sha}.wav")),
-            16_000,
-            &conversation(&[(Some(0), 3.0)]),
-        );
-        assert_eq!(unreachable(&fx, &dir).voiceprints_added, 1);
+            assert_eq!(result.map_err(|e| e.code()).unwrap_err(), "io", "{blocked}");
+            let recording = blocked == "recording";
+            assert_eq!(done(), (!recording, recording), "{blocked}");
+            reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+            assert_eq!(done(), (true, true), "{blocked}");
+        }
     }
 
     /// Two people talk at once, one on the microphone, one on the system
