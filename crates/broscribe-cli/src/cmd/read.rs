@@ -725,11 +725,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     } else {
         lib.load_meeting_without_words(&id)?
     };
-    let people = if a.speaker.is_some() {
-        lib.people_lookup()?
-    } else {
-        lib.people_lookup_for_meeting(&m)?
-    };
+    let people = lib.people_lookup_for_meeting(&m)?;
     let filter = TranscriptFilter {
         who: a
             .speaker

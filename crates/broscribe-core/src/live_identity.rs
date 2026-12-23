@@ -405,6 +405,14 @@ pub fn forget_fence(lib: &Library, person_id: &str) -> Result<String> {
 /// [`NEVER_FORGOTTEN`]).
 pub fn forget_fences(lib: &Library) -> Result<std::collections::BTreeMap<PersonId, String>> {
     let mut out = std::collections::BTreeMap::new();
+    // Nobody was ever forgotten: no profile to read.
+    let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
+    match fs::read_dir(&dir).map(|mut entries| entries.next().is_none()) {
+        Ok(false) => {}
+        Ok(true) => return Ok(out),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(Error::io_at(&dir, e)),
+    }
     for person in lib.list_people()? {
         let fence = forget_fence(lib, person.id.as_str())?;
         if fence != NEVER_FORGOTTEN {
