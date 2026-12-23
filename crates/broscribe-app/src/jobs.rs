@@ -2774,7 +2774,6 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "add-account",
             "reconnect-account",
             "remove-account",
-            "discard-legacy",
             "calendars",
             "select-calendars",
             "remove-calendar",

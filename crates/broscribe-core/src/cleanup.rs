@@ -85,7 +85,7 @@ fn journal_proof_bytes(proof: &Path, mark: &crate::ledger::Mark) -> Result<Vec<u
         .parent()
         .ok_or_else(|| Error::InvalidInput("journal metadata outside a journal".into()))?;
     let mut capture = crate::ledger::capture_mark(dir)?;
-    // Session and start name the capture; adopting a journal sets its library.
+    // Session and start name the capture; proofs on disk leave out its library.
     if let crate::ledger::Mark::Capture { library, .. } = &mut capture {
         *library = None;
     }
