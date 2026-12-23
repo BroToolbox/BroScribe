@@ -2131,6 +2131,11 @@ impl WriteTx<'_> {
         self.index_changed_batch(&items).map(drop)
     }
 
+    /// No rendered file and no index row shows a word timing.
+    fn find_to_render(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
+    }
+
     /// Writes `meeting.md` and the template files again from the saved
     /// record, which stays as it is. The meeting must be listed for repair
     /// ([`Self::mark_meetings`]) until its index update.
@@ -2139,7 +2144,7 @@ impl WriteTx<'_> {
         id: &MeetingId,
         kept: &mut Vec<crate::cleanup::LeftItem>,
     ) -> Result<Meeting> {
-        let (dir, meeting) = self.find_meeting(id)?;
+        let (dir, meeting) = self.find_to_render(id)?;
         self.write_meeting_at(
             &meeting,
             dir,
@@ -2155,7 +2160,7 @@ impl WriteTx<'_> {
     /// template file. Refused while the profile of someone it names cannot be
     /// read: a fallback name would stay once the mark is gone.
     pub(crate) fn finish_listed_save(&self, id: &MeetingId) -> Result<()> {
-        let (dir, meeting) = self.find_meeting(id)?;
+        let (dir, meeting) = self.find_to_render(id)?;
         for person in Library::referenced_person_ids(&meeting) {
             match self.lib.load_person(&person) {
                 Ok(_) | Err(Error::NotFound(_)) => {}
@@ -2293,7 +2298,8 @@ impl WriteTx<'_> {
         out_kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
         published: &mut bool,
     ) -> Result<()> {
-        if meeting.words_stripped {
+        let rendered_only = policy == MeetingWrite::RenderedOnly;
+        if meeting.words_stripped && !rendered_only {
             return Err(Error::Internal(format!(
                 "{}: cannot save a meeting loaded without words",
                 meeting.id
@@ -2303,7 +2309,6 @@ impl WriteTx<'_> {
         crate::ops::check_overlay(meeting, None).map_err(|e| {
             Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
         })?;
-        let rendered_only = policy == MeetingWrite::RenderedOnly;
         let fixed;
         let meeting = if meeting.schema_version == SCHEMA_VERSION {
             meeting

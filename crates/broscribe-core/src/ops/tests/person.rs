@@ -1277,6 +1277,58 @@ fn a_rename_leaves_the_meeting_records_alone() {
     }
 }
 
+#[test]
+fn a_rename_and_a_repair_render_the_same_files_without_the_word_timings() {
+    let mut spoken = ana_named(MA, 1);
+    spoken.segments[0].words = vec![schema::Word {
+        text: "words".into(),
+        start: 0.0,
+        end: 0.5,
+    }];
+    spoken.template_results.push(
+        serde_json::from_value(serde_json::json!({
+            "template_id": "notes", "template_name": "Notes", "instructions_sha256": "",
+            "provider": "synthetic", "created_at": spoken.started_at, "markdown": "By {{S1}}",
+        }))
+        .unwrap(),
+    );
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(vec![(ana, vec![])], vec![spoken]);
+    let dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let files = || {
+        let template = dir.join(paths::MEETING_TEMPLATES_DIR).join("notes.md");
+        [dir.join(paths::MEETING_MD), template].map(|file| fs::read_to_string(file).unwrap())
+    };
+    let words = |work: &dyn Fn()| {
+        crate::library::reset_read_counters();
+        work();
+        crate::library::transcript_reads().1
+    };
+    let rename = || {
+        let spec = PersonEditSpec {
+            name: Some("Ana Silva".into()),
+            ..PersonEditSpec::default()
+        };
+        assert_eq!(edit(&lib, &spec).unwrap().meetings_rerendered, 1);
+    };
+    assert_eq!(words(&rename), 0);
+    let renamed = files();
+    assert!(renamed.iter().all(|text| text.contains("Ana Silva")));
+    let repair = || {
+        lib.write(|tx| tx.mark_meetings(&[mid(MA)])).unwrap();
+        lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+    };
+    assert_eq!(words(&repair), 0);
+    assert_eq!(files(), renamed);
+
+    // A complete save writes the same bytes and still has the timings.
+    lib.write(|tx| tx.save_meeting(&tx.load_meeting(&mid(MA))?))
+        .unwrap();
+    assert_eq!(files(), renamed);
+    let saved = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(saved.segments[0].words.len(), 1);
+}
+
 fn index_db(lib: &Library) -> rusqlite::Connection {
     rusqlite::Connection::open(Index::path(lib.root())).unwrap()
 }

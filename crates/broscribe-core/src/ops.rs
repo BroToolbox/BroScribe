@@ -5393,7 +5393,10 @@ fn forget(
                     continue;
                 }
                 match tx.meeting_dir(id) {
-                    Ok(dir) => Index::repair_meeting(tx, &lib.load_meeting_at(&dir)?, &dir)?,
+                    Ok(dir) => {
+                        let meeting = lib.load_meeting_without_words_at(&dir)?;
+                        Index::repair_meeting(tx, &meeting, &dir)?;
+                    }
                     Err(Error::NotFound(_)) => drop(index.remove_meeting(tx, id)?),
                     Err(error) => return Err(error),
                 }
