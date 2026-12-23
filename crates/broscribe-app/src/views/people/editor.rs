@@ -18,8 +18,33 @@ pub struct PersonForm {
 }
 
 impl PersonForm {
-    fn aliases(&self) -> Vec<String> {
-        split_list(&self.aliases, &[',', '\n'])
+    /// The other names in the field. A `stored` name can contain a comma, for
+    /// example from a directory: it stays whole while it is still there.
+    fn aliases(&self, stored: &[String]) -> Vec<String> {
+        let words = |text: &str| -> Vec<String> {
+            let words = text.split([',', '\n']).map(|word| word.trim().to_owned());
+            words.filter(|word| !word.is_empty()).collect()
+        };
+        let key = |words: &[String]| words.join(",").to_lowercase();
+        let typed = words(&self.aliases);
+        let mut rest = &typed[..];
+        let mut out = Vec::new();
+        while let Some(first) = rest.first() {
+            let starts_here = |name: &&String| {
+                let name = words(name);
+                let typed = rest.get(..name.len());
+                !name.is_empty() && typed.is_some_and(|typed| key(typed) == key(&name))
+            };
+            let longest = stored.iter().filter(starts_here);
+            let name = longest.max_by_key(|name| words(name).len());
+            let name = name.unwrap_or(first);
+            let seen = |o: &String| o.to_lowercase() == name.to_lowercase();
+            if !out.iter().any(seen) {
+                out.push(name.clone());
+            }
+            rest = &rest[words(name).len()..];
+        }
+        out
     }
 
     fn emails(&self) -> Vec<String> {
@@ -58,7 +83,7 @@ impl PersonForm {
         self.validate(None)?;
         Ok(ops::NewPersonSpec {
             name: self.name.trim().to_owned(),
-            aliases: self.aliases(),
+            aliases: self.aliases(&[]),
             emails: self.emails(),
             company: changed_value(&self.company, None),
             role: changed_value(&self.role, None),
@@ -111,7 +136,7 @@ fn changes(baseline: &PersonState, form: &PersonForm) -> PersonEditSpec {
     let (add_aliases, remove_aliases) = if form.aliases == person.aliases.join(", ") {
         Default::default()
     } else {
-        diff_lists(&person.aliases, &form.aliases())
+        diff_lists(&person.aliases, &form.aliases(&person.aliases))
     };
     let (add_emails, remove_emails) = if form.emails == person.emails.join(", ") {
         Default::default()

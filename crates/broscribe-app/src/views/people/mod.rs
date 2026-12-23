@@ -5085,6 +5085,21 @@ mod tests {
             ..unchanged
         };
         let spec = edit_spec(&state_of(&p, "same"), &only_role).unwrap();
+        // Other names change around a stored one with a comma.
+        p.aliases.push("Ana B".into());
+        for (typed, add, remove) in [
+            ("Ana, Lima, Ana, Ana B, Ivy", vec!["Ivy"], vec![]),
+            ("lima, ana, Ivy, Ana", vec!["Ivy"], vec!["Ana B"]),
+            ("Ana B, Lima", vec!["Lima"], vec!["Ana", "Lima, Ana"]),
+        ] {
+            let form = PersonForm {
+                aliases: typed.into(),
+                ..only_role.clone()
+            };
+            let spec = edit_spec(&state_of(&p, "same"), &form).unwrap();
+            assert_eq!(spec.add_aliases, add, "{typed}");
+            assert_eq!(spec.remove_aliases, remove, "{typed}");
+        }
         assert_eq!(
             spec.fields().into_iter().collect::<Vec<_>>(),
             [PersonField::Role]
