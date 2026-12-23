@@ -356,22 +356,11 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             })
             .collect();
     }
-    let data = &rows[1..];
-    let address = |row: &Vec<String>, i: usize| {
-        let cell = row.get(i)?;
-        words(cell)
-            .find(|word| names::is_email(word))
-            .map(str::to_owned)
-    };
-    // Text without any address is a column like "E-mail 1 - Label". A blank one
-    // stays: the next can hold someone else's addresses.
-    let used = |i: usize| data.iter().any(|row| address(row, i).is_some());
-    let blank = |i: usize| {
-        data.iter()
-            .all(|row| row.get(i).is_none_or(String::is_empty))
-    };
-    let email = (0..labels.len())
-        .find(|&i| is_mail(&labels[i]) && (used(i) || blank(i)))
+    // Chosen by its label alone, whatever it holds: the next one can be a
+    // manager's. Google puts a label or type column before each address.
+    let email = labels
+        .iter()
+        .position(|l| is_mail(l) && l != "emaillabel" && l != "emailtype")
         // "Nom;Adresse électronique": the second column, as without a header.
         .or((!known).then_some(1));
     let mut full = &[
@@ -399,7 +388,8 @@ fn parse_csv(text: &str) -> Vec<Contact> {
         given = labelled(&["name"]);
         full = &full[1..];
     }
-    data.iter()
+    rows[1..]
+        .iter()
         .map(|row| {
             let cell = |i: Option<usize>| i.and_then(|i| row.get(i)).map_or("", String::as_str);
             let mut fulls = labels
@@ -417,9 +407,10 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             } else {
                 format!("{given} {family}")
             };
+            let address = words(cell(email)).find(|word| names::is_email(word));
             Contact {
                 name: Some(name),
-                emails: email.and_then(|i| address(row, i)).into_iter().collect(),
+                emails: address.map(str::to_owned).into_iter().collect(),
             }
         })
         .collect()

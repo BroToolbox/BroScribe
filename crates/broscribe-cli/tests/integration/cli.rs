@@ -1108,7 +1108,7 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         ),
         (
             "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value\n\
-             Ana,Luz,Silva,Work,luz@x.test\nAna,Sol,Silva,Work,sol@x.test\n",
+             Ana,Luz,Silva,,luz@x.test\nAna,Sol,Silva,,sol@x.test\n",
             &["Ana Silva <luz@x.test>", "Ana Silva <sol@x.test>"],
         ),
         // Outlook in Portuguese and French.
@@ -1178,6 +1178,10 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         ),
         (
             "Name,E-mail,Manager e-mail\nAna Example,,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,N/A,cy@x.test\nBo Test,,cy@x.test\n",
             &["Ana Example", "Bo Test"],
         ),
         (
