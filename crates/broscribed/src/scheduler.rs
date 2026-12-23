@@ -402,12 +402,24 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
         Ok(Some(queue)) => queue,
         Ok(None) | Err(_) => return (false, None),
     };
+    match rerank(s, &queue) {
+        Ok((changed, next_wake, _)) => (changed, next_wake),
+        Err(_) => (false, None),
+    }
+}
+
+/// [`rerank_queued_stopped`], and the jobs waiting in the snapshot it read.
+pub(crate) fn rerank_and_pending(s: &Shared) -> Result<(bool, Vec<JobId>)> {
+    let queue = Queue::open(s.lib.root())?;
+    let (changed, _, snap) = rerank(s, &queue)?;
+    Ok((changed, pending(s, &queue, snap)))
+}
+
+fn rerank(s: &Shared, queue: &Queue) -> Result<(bool, Option<Duration>, QueueSnapshot)> {
     let rerank_gen = s.rerank_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let scan_retry_gen = s.retry_gen.load(Ordering::Acquire);
-    let Ok(snap) = own_jobs(s, &queue) else {
-        return (false, None);
-    };
-    let (classifier, next_wake) = StoppedJobClassifier::new_readonly_with_wake(s, &queue, &snap);
+    let snap = own_jobs(s, queue)?;
+    let (classifier, next_wake) = StoppedJobClassifier::new_readonly_with_wake(s, queue, &snap);
     let mut ranks = HashMap::new();
     for j in &snap.jobs {
         if j.kind != RECORD_FINAL_KIND || crate::daemon::final_job_is_finished(j) {
@@ -422,7 +434,7 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
     }
     let (changed, _applied) =
         crate::daemon::update_queued_stopped_ranks(s, rerank_gen, scan_retry_gen, &ranks);
-    (changed, next_wake)
+    Ok((changed, next_wake, snap))
 }
 
 /// Applies a scan's counts and stopped states; whether anything changed.
@@ -1044,13 +1056,10 @@ fn ready_notification(
     }
 }
 
-pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
-    let queue = Queue::open(shared.lib.root())?;
-    let snap = own_jobs(shared, &queue)?;
+fn pending(shared: &Shared, queue: &Queue, snap: QueueSnapshot) -> Vec<JobId> {
     let recoveries = queue.pending_move_recoveries(&snap, shared.probe.as_ref());
     let due_moves: HashSet<_> = recoveries.runnable.into_iter().collect();
-    Ok(snap
-        .jobs
+    snap.jobs
         .into_iter()
         .filter(|job| {
             due_moves.contains(&job.id)
@@ -1059,13 +1068,17 @@ pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
                     && job.attempts < shared.cfg.max_attempts)
         })
         .map(|job| job.id)
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use broscribe_platform::fakes::FakeProcessProbe;
+
+    fn pending(s: &Shared) -> Result<Vec<JobId>> {
+        rerank_and_pending(s).map(|(_, ids)| ids)
+    }
 
     struct Engine;
     impl broscribe_ipc::CaptureEngine for Engine {

@@ -1991,14 +1991,14 @@ impl Daemon {
                     // sweep holding `journal_ops` never delays an explicit kick.
                     kick_queue(&s);
                     let outcome = refresh_stopped_inner(&s);
-                    let (reranked, _) = scheduler::rerank_queued_stopped(&s);
-                    if outcome.changed || reranked {
+                    let ranked = scheduler::rerank_and_pending(&s);
+                    if outcome.changed || matches!(ranked, Ok((true, _))) {
                         s.publish_state();
                     }
                     if outcome.retry {
                         retry_journal_recovery(&s);
                     }
-                    let ids = scheduler::pending(&s).map_err(IpcError::from)?;
+                    let (_, ids) = ranked.map_err(IpcError::from)?;
                     kick_queue(&s);
                     Ok(json!({ "job_ids": ids }))
                 })
