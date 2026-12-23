@@ -390,10 +390,10 @@ impl Detector {
     pub fn resample(
         &mut self,
         judged: impl Fn(&str) -> bool,
-        saved: &[String],
+        answers: impl Fn(&str, &[String]) -> bool,
         read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) -> Vec<DetectEvent> {
-        self.machine.resample(&judged, saved, read);
+        self.machine.resample(&judged, answers, read);
         self.machine.reclassify(&self.rules, &self.policies, judged)
     }
 
@@ -404,7 +404,7 @@ impl Detector {
         read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) -> Vec<OpenDetection> {
         let mut machine = self.machine.clone();
-        machine.resample(&judged, &[], read);
+        machine.resample(&judged, |_, _| false, read);
         machine.reclassify(&self.rules, &self.policies, judged);
         machine.open_detections()
     }

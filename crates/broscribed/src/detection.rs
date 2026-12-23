@@ -170,17 +170,17 @@ fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
 }
 
 /// Judges the open calls that `judged` picks by the calendar and the choices of now, as a
-/// changed app rule is. `saved`: the meeting the user just set to Record automatically. The
-/// caller holds the session lock and read the calendar before it.
+/// changed app rule is. `answers`: whether the user just set the meeting of this call to Record
+/// automatically. The caller holds the session lock and read the calendar before it.
 pub(crate) fn rejudge(
     s: &Shared,
     detector: &mut Detector,
     read: Option<&CalendarRead>,
     judged: impl Fn(&str) -> bool,
-    saved: &[String],
+    answers: impl Fn(&str, &[String]) -> bool,
 ) -> Vec<DetectEvent> {
     let now = detector.reading().wall.into();
-    detector.resample(judged, saved, |app, call| {
+    detector.resample(judged, answers, |app, call| {
         call_policy(s, read, app, Some(call), now)
     })
 }

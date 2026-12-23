@@ -89,7 +89,7 @@ pub struct UpcomingEvent {
 #[serde(rename_all = "snake_case")]
 pub enum SavedChoice {
     Default,
-    /// The file can't be read, so nothing is recorded.
+    /// The file can't be read. Where it decides, nothing is recorded.
     Unreadable,
     #[serde(untagged)]
     Policy(EventRecordingPolicy),

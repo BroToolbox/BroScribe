@@ -5050,7 +5050,7 @@ impl Daemon {
 fn still_wanted(s: &Shared, params: &RecordStartParams, read: Option<&CalendarRead>) -> bool {
     if let (Some(detector), Some(app)) = (lock(&s.detector).as_mut(), params.app.as_deref()) {
         // A call that is to be asked about now is asked about by the refused start.
-        crate::detection::rejudge(s, detector, read, |judged| judged == app, &[]);
+        crate::detection::rejudge(s, detector, read, |judged| judged == app, |_, _| false);
     }
     detected_meeting_on(s, params)
 }
@@ -5388,6 +5388,10 @@ fn resume_detections(s: &Arc<Shared>) {
     if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
         return;
     }
+    let none = |detector: &broscribe_detect::Detector| detector.open_detections().is_empty();
+    if lock(&s.detector).as_ref().is_none_or(none) {
+        return;
+    }
     let read = read_calendars(s);
     let (events, open) = {
         let session = lock(&s.session);
@@ -5397,7 +5401,7 @@ fn resume_detections(s: &Arc<Shared>) {
         let Some(detector) = detector.as_mut() else {
             return;
         };
-        let events = crate::detection::rejudge(s, detector, read.as_ref(), judged, &[]);
+        let events = crate::detection::rejudge(s, detector, read.as_ref(), judged, |_, _| false);
         (events, detector.open_detections())
     };
     let daemon = Daemon {
@@ -8450,6 +8454,169 @@ pub(crate) mod tests {
                 "{what}"
             );
             d.finish().await;
+        }
+    }
+
+    /// Zoom's call was detected with a meeting that is in two calendars. Then only one of them
+    /// has synced a move, and the user saves something for one of the two rows. Each row still
+    /// speaks for the call, and the most careful one wins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_follows_every_copy_of_its_meeting_when_they_separate() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        let (auto, ask, never) = (Choice::Auto, Choice::Ask, Choice::Never);
+        let id =
+            |event: &broscribe_integrations::CalendarEvent| event.recording_policy_id().unwrap();
+        for rule in [Policy::Auto, Policy::Ask] {
+            for (moved, saved, choice, state) in [
+                ("mac", "web", never, DetectState::Ignored),
+                ("mac", "mac", never, DetectState::Ignored),
+                ("web", "mac", never, DetectState::Ignored),
+                ("web", "web", never, DetectState::Ignored),
+                // The other row still says to ask, or nothing.
+                ("mac, asked about", "mac", auto, DetectState::Asking),
+                ("mac", "mac", auto, DetectState::Active),
+                ("mac", "web", ask, DetectState::Asking),
+            ] {
+                let link = Some("https://zoom.us/j/1");
+                let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+                let mut mac = two_source_event(soon, "system-calendar", "local", None, link);
+                let mut web = two_source_event(soon, "google", "remote", Some("uid"), link);
+                let engine = Arc::new(Engine::default());
+                let tmp = tempfile::tempdir().unwrap();
+                let both = [&mac, &web];
+                let on_mic = zoom_on_mic();
+                let d = two_source_daemon_on(engine.clone(), tmp.path(), rule, on_mic, &both);
+                if moved == "mac, asked about" {
+                    choose(&d, &id(&web), ask).await;
+                }
+                // It waits behind another recording: started, or to be asked about.
+                let start = d.handle(call(Call::RecordStart(RecordStartParams {
+                    app: Some("teams".into()),
+                    ..Default::default()
+                })));
+                start.await.outcome.unwrap();
+                let session_id = d.state().recording.unwrap().session_id;
+                crate::detection::tick(&d).await;
+                let copy = if moved == "web" { &mut web } else { &mut mac };
+                copy.start += chrono::TimeDelta::minutes(20);
+                copy.end += chrono::TimeDelta::minutes(20);
+                let tomorrow = soon + chrono::TimeDelta::days(1);
+                let other = two_source_event(tomorrow, "google", "other", Some("other"), link);
+                store(&d, &[&mac, &web, &other]);
+                assert_eq!(agenda(&d).await.len(), 3, "two rows now");
+                // The call is judged once before, and still knows both.
+                choose(&d, &id(&other), ask).await;
+                let row = if saved == "web" { &web } else { &mac };
+                choose(&d, &id(row), choice).await;
+                d.handle(call(Call::RecordStop { session_id }))
+                    .await
+                    .outcome
+                    .unwrap();
+                let what = format!("{rule:?}: {moved} moved, {choice:?} for {saved}");
+                assert_eq!(zoom_state(&d), state, "{what}");
+                if state == DetectState::Active {
+                    until("the call is recorded", || d.state().recording.is_some()).await;
+                }
+                let asked = d.shared.has_detection_ask();
+                assert_eq!(asked, state == DetectState::Asking, "{what}");
+                let opened = 1 + usize::from(state == DetectState::Active);
+                assert_eq!(lock(&engine.started).len(), opened, "{what}");
+                d.finish().await;
+            }
+        }
+    }
+
+    /// Zoom's question is on screen for a meeting whose Mac copy has no link. The Mac copy
+    /// moves onto a Teams meeting of the same title and joins that one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_not_answered_by_another_apps_meeting() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let later = soon + chrono::TimeDelta::hours(2);
+        let link = Some("https://zoom.us/j/1");
+        let mut block = two_source_event(soon, "system-calendar", "block", None, None);
+        let zoom = two_source_event(soon, "google", "zoom", Some("zoom"), link);
+        let link = Some("https://teams.microsoft.com/meet/123");
+        let mut teams = two_source_event(later, "google", "teams", Some("teams"), link);
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let all = [&block, &zoom, &teams];
+        let d = two_source_daemon(tmp.path(), Policy::Ask, zoom_on_mic(), &all);
+        crate::detection::tick(&d).await;
+        until("the user is asked", || d.shared.has_detection_ask()).await;
+        (block.start, block.end) = (teams.start, teams.end);
+        store(&d, &[&block, &zoom, &teams]);
+        let rows = agenda(&d).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].event_id, block.recording_policy_id(), "joined");
+
+        choose(&d, &teams.recording_policy_id().unwrap(), Choice::Auto).await;
+        assert_eq!(zoom_state(&d), DetectState::Asking);
+        // Nor does saving it again once the call's own row says so too.
+        let own = zoom.recording_policy_id().unwrap();
+        let data = &d.shared.cfg.data_dir;
+        let policy = Choice::Auto;
+        broscribe_integrations::upcoming::set_event_policy(data, &own, policy, true).unwrap();
+        choose(&d, &teams.recording_policy_id().unwrap(), Choice::Auto).await;
+        assert_eq!(zoom_state(&d), DetectState::Asking);
+        assert!(d.shared.has_detection_ask());
+        // Saved for the call's own row, it is the answer.
+        choose(&d, &own, Choice::Auto).await;
+        until("the call is recorded", || d.state().recording.is_some()).await;
+
+        // A quiet hold is asked about, not started, when its app is raised to that.
+        let tmp = tempfile::tempdir().unwrap();
+        (block.start, block.end) = (zoom.start, zoom.end);
+        let all = [&block, &zoom, &teams];
+        let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &all);
+        crate::detection::poll(&d.shared).unwrap();
+        (block.start, block.end) = (teams.start, teams.end);
+        store(&d, &[&block, &zoom, &teams]);
+        choose(&d, &teams.recording_policy_id().unwrap(), Choice::Auto).await;
+        let ask = [("zoom".to_owned(), Policy::Ask)].into();
+        let _ = lock(&d.shared.detector)
+            .as_mut()
+            .unwrap()
+            .set_policies(ask, None, false);
+        crate::detection::poll(&d.shared).unwrap();
+        assert_eq!(zoom_state(&d), DetectState::Asking);
+    }
+
+    /// One calendar could not be read when the call began. "Don't record" for the row that can
+    /// be seen ends the question, and a call that comes after it is never asked about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_visible_exclusion_counts_while_another_calendar_cannot_be_read() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        use broscribe_integrations::{IntegrationId, account_dir};
+        for saved_before in [false, true] {
+            let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+            let link = Some("https://zoom.us/j/1");
+            let web = two_source_event(soon, "google", "remote", Some("uid"), link);
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Auto, zoom_on_mic(), &[&web]);
+            let mac = account_dir(&d.shared.cfg.data_dir, IntegrationId::SystemCalendar);
+            std::fs::write(mac.join("calendar.json"), "not json").unwrap();
+            let id = web.recording_policy_id().unwrap();
+            if saved_before {
+                choose(&d, &id, Choice::Never).await;
+                crate::detection::tick(&d).await;
+            } else {
+                crate::detection::tick(&d).await;
+                until("the user is asked", || d.shared.has_detection_ask()).await;
+                // Anything less than that is still a doubt.
+                choose(&d, &id, Choice::Auto).await;
+                assert_eq!(zoom_state(&d), DetectState::Asking);
+                choose(&d, &id, Choice::Never).await;
+            }
+            assert_eq!(
+                zoom_state(&d),
+                DetectState::Ignored,
+                "before: {saved_before}"
+            );
+            assert!(!d.shared.has_detection_ask());
         }
     }
 

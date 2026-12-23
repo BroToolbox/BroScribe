@@ -349,10 +349,16 @@ pub(crate) fn read_calendars(shared: &Shared) -> Option<CalendarRead> {
     read.ok().map(|(read, _)| read)
 }
 
+/// Whether a call of `app` can be this event's.
+fn suits(event: &CalendarEvent, app: &str) -> bool {
+    event.app.as_deref().is_none_or(|of| of == app)
+}
+
 /// What the calendar says now about a call of `app`. A call that already has its meeting
-/// (`known`) follows the choices of that meeting, whatever its time is now. `None`: there is
-/// nothing new, as the meeting is gone or can't be read. Any other call is matched by the time
-/// it was detected, or by `now` if it was in no meeting then.
+/// (`known`) follows the most careful choice of every row with one of its IDs, whatever its
+/// time is now: copies join and separate while it runs. `None`: there is nothing new, as the
+/// meeting is gone or can't be read. Any other call is matched by the time it was detected, or
+/// by `now` if it was in no meeting then.
 pub(crate) fn call_policy(
     shared: &Shared,
     read: Option<&CalendarRead>,
@@ -370,15 +376,22 @@ pub(crate) fn call_policy(
             found => found,
         });
     }
-    let read = read?;
-    let event = read.cache.events.iter().find(|event| {
+    let (read, ids) = (read?, &known.occurrence_ids);
+    let listed: Vec<_> = ids.iter().map(|id| read.ids(id).swap_remove(0)).collect();
+    let rows = read.cache.events.iter().filter(|event| {
         let id = event.recording_policy_id();
-        id.is_some_and(|id| same_occurrence(&read.ids(&id), &known.occurrence_ids))
-    })?;
-    let saved = Saved::read(shared, read, event);
-    let choice = sampled_choice(saved.rule());
+        id.is_some_and(|id| listed.contains(&id))
+    });
+    let mut rules = rows.map(|event| {
+        let rule = Saved::read(shared, read, event).rule();
+        // A copy can have joined another app's meeting. Its Auto is not for this call.
+        rule.map(|rule| rule.filter(|rule| suits(event, app) || rule.policy != EventPolicy::Auto))
+    });
+    let first = rules.next()?;
+    let chosen = rules.chain([first]).filter(|rule| *rule != Ok(None));
+    let choice = sampled_choice(chosen.collect::<Result<_, _>>().map(most_careful));
     // While another calendar can't be read, this one can only restrict.
-    (!read.incomplete || choice == choice.at_most_ask()).then_some((choice, saved.ids))
+    (!read.incomplete || choice == choice.at_most_ask()).then(|| (choice, ids.clone()))
 }
 
 /// [`policy_at`] for one poll, which reads the calendars only when an app holds the mic.
@@ -401,13 +414,17 @@ fn policy_at(
     app: &str,
     at: DateTime<Utc>,
 ) -> (PolicyChoice, Vec<String>) {
-    let Some(read) = read.filter(|read| !read.incomplete) else {
-        return (PolicyChoice::IncompleteCalendar, Vec::new());
+    let doubt = (PolicyChoice::IncompleteCalendar, Vec::new());
+    let Some(read) = read else {
+        return doubt;
     };
     let fitting = read.cache.events.iter();
     let mut fitting = fitting.filter(|event| event.is_detection_candidate(app, at));
     let clear = read.cache.detection_event_id(app, at).is_some();
-    let Some(event) = clear.then(|| fitting.next()).flatten() else {
+    let found = if clear && let Some(event) = fitting.next() {
+        let saved = Saved::read(shared, read, event);
+        (sampled_choice(saved.rule()), saved.ids)
+    } else {
         // Nothing fits, or it is unclear which event this is. Then the call may be
         // the restricted one: only silence it when every event says so, else ask.
         let limits: Vec<_> = fitting
@@ -421,10 +438,18 @@ fn policy_at(
             (_, Some(Policy::Off)) => Policy::Off,
             _ => Policy::Ask,
         };
-        return (PolicyChoice::Cap(cap), Vec::new());
+        (PolicyChoice::Cap(cap), Vec::new())
     };
-    let saved = Saved::read(shared, read, event);
-    (sampled_choice(saved.rule()), saved.ids)
+    // A Don't record that can be seen holds, whatever the calendar that can't be read says.
+    let off = matches!(
+        found.0,
+        PolicyChoice::Cap(Policy::Off) | PolicyChoice::Override(Policy::Off)
+    );
+    if read.incomplete && !off {
+        doubt
+    } else {
+        found
+    }
 }
 
 /// A saved explicit choice replaces the app rule. No file leaves it alone, a
@@ -598,8 +623,9 @@ pub(crate) fn set_policy(
     let auto = explicit_override && policy == Some(EventPolicy::Auto);
     let events = detector.as_mut().map(|detector| {
         let judged = |app: &str| Some(app) != recording;
-        let started = if auto { &ids[..] } else { &[] };
-        rejudge(shared, detector, Some(&read), judged, started)
+        let answers =
+            |app: &str, call: &[String]| auto && suits(event, app) && same_occurrence(call, &ids);
+        rejudge(shared, detector, Some(&read), judged, answers)
     });
     // Missing sources can hide another restriction. They must never prevent
     // silencing a matching hold, or authorize a more permissive change. A series

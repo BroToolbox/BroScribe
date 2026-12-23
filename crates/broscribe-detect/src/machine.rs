@@ -533,11 +533,12 @@ impl DetectionMachine {
     /// or for an answer; a Record already answered stays. `None` leaves a call as it is.
     ///
     /// The calendar never starts a call that waits for an answer. Only the user does, by
-    /// setting its meeting to Record automatically: `saved` has the IDs of that meeting.
+    /// setting its meeting to Record automatically: `answers` tells whether a call of this
+    /// app with these IDs just got that.
     pub fn resample(
         &mut self,
         judged: impl Fn(&str) -> bool,
-        saved: &[String],
+        answers: impl Fn(&str, &[String]) -> bool,
         read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) {
         for (app, state) in &mut self.states {
@@ -554,7 +555,7 @@ impl DetectionMachine {
             let Some((mut choice, ids)) = read(app, sample) else {
                 continue;
             };
-            if asking && choice != sample.choice && !same_occurrence(&ids, saved) {
+            if asking && choice != sample.choice && !answers(app, &ids) {
                 choice = choice.at_most_ask();
             }
             (sample.choice, sample.occurrence_ids) = (choice, ids);
