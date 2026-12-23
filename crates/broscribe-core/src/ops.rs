@@ -70,8 +70,8 @@ pub use identity_checks::{
 
 pub(crate) use attribution::generated_is_stale_with;
 pub use attribution::{
-    LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
-    SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
+    LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MAX_CLEAN_GAP_S, MIN_CLEAN_S,
+    STALE_REVIEW, SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
     dismiss_live_review, effective_attribution, enrichment_is_stale, forget_line_people,
     generated_is_stale, line_sample_supported, mark_generated_stale, meeting_references_person,
     reapply_utterance_people, relabel_actions, relabel_generated, segment_fingerprint,
@@ -6544,8 +6544,10 @@ fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
 }
 
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;
-/// another speaker's or an unassigned segment ends a run), as confirmation
-/// samples are cut.
+/// another speaker's or an unassigned segment ends a run). `clean_only` cuts
+/// them as confirmation samples are: overlapping speech or a silence over
+/// [`MAX_CLEAN_GAP_S`] ends a run too. Without it, silences are bridged so
+/// samples learned across one are still found.
 fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<(f64, f64)> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
@@ -6561,7 +6563,14 @@ fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<
         let mine = s.speaker == Some(speaker) && (!clean_only || s.speech_overlap.is_empty());
         let same_track = track == Some(s.track.as_str());
         match runs.last_mut() {
-            Some(last) if mine && open && same_track => last.1 = last.1.max(s.end),
+            Some(last)
+                if mine
+                    && open
+                    && same_track
+                    && (!clean_only || s.start - last.1 <= MAX_CLEAN_GAP_S) =>
+            {
+                last.1 = last.1.max(s.end)
+            }
             _ if mine => runs.push((s.start, s.end)),
             _ => {}
         }

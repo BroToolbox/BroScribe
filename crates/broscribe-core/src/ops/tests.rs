@@ -50,6 +50,20 @@ fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
     }
 }
 
+/// New samples stop at a long silence. Finding the samples a speaker already
+/// has still bridges it, so a removal misses none learned across one.
+#[test]
+fn only_clean_speaker_runs_end_at_a_long_silence() {
+    let mut m = meeting("m-0000a1", 1, vec![Speaker::new(sid(1), "t0")]);
+    m.segments = vec![
+        seg(0, 1, 0.0, "One"),
+        seg(1, 1, 2.5, "Two"),
+        seg(2, 1, 600.0, "Three"),
+    ];
+    assert_eq!(speaker_runs(&m, sid(1), true), [(0.0, 4.5), (600.0, 602.0)]);
+    assert_eq!(speaker_runs(&m, sid(1), false), [(0.0, 602.0)]);
+}
+
 fn meeting(id: &str, day: u32, speakers: Vec<Speaker>) -> Meeting {
     let started = DateTime::parse_from_rfc3339(&format!("2026-11-{day:02}T10:00:00Z")).unwrap();
     let mut m = Meeting::new(mid(id), Source::Import, started);

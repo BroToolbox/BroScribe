@@ -16,7 +16,7 @@ use crate::ranges::{self, Range};
 /// The single track of an imported file.
 pub const TRACK_ID: &str = "t0";
 /// Shortest clean turn embedded for a centroid or voiceprint.
-pub use broscribe_core::ops::MIN_CLEAN_S;
+pub use broscribe_core::ops::{MAX_CLEAN_GAP_S, MIN_CLEAN_S};
 /// Most clean source turns selected per speaker; model limits can subdivide them.
 pub const MAX_CLEAN_TURNS: usize = 20;
 /// A word with no overlapping turn goes to the nearest turn within this gap.
@@ -814,9 +814,10 @@ pub(crate) fn clusters(turns: &[Turn]) -> Vec<Speaker> {
 }
 
 /// A stored meeting's turns, one per run of consecutive segments of the same
-/// speaker on each track (time-ordered; unassigned or overlapping segments
-/// break that track's run). Used where diarization must not run again
-/// (re-embedding, confirmation samples, the embedding-only pass).
+/// speaker on each track (time-ordered; unassigned or overlapping segments and
+/// silences over [`MAX_CLEAN_GAP_S`] break that track's run). Used where
+/// diarization must not run again (re-embedding, confirmation samples, the
+/// embedding-only pass).
 pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
@@ -835,7 +836,11 @@ pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
             continue;
         }
         match (s.speaker, out.last_mut()) {
-            (Some(sp), Some(last)) if prev == Some(sp) && prev_track == Some(s.track.as_str()) => {
+            (Some(sp), Some(last))
+                if prev == Some(sp)
+                    && prev_track == Some(s.track.as_str())
+                    && s.start - last.end <= MAX_CLEAN_GAP_S =>
+            {
                 last.end = last.end.max(s.end)
             }
             (Some(sp), _) => out.push(Turn {
@@ -1268,6 +1273,39 @@ mod multitrack_turn_tests {
             stored_clean_turns(&meeting, SpeakerId::new(1).unwrap()),
             vec![(0.0, 1.6)]
         );
+    }
+
+    #[test]
+    fn a_long_silence_ends_a_stored_clean_turn() {
+        let mut meeting = Meeting::new(
+            broscribe_core::MeetingId::parse("m-000003").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        let s1 = SpeakerId::new(1).unwrap();
+        for (id, start, end) in [(0, 0.0, 1.0), (1, 1.5, 2.0), (2, 602.0, 604.0)] {
+            meeting.segments.push(Segment {
+                original_text: None,
+                speech_overlap: Vec::new(),
+                id,
+                track: "mic".into(),
+                speaker: Some(s1),
+                start,
+                end,
+                text: "Synthetic".into(),
+                words: Vec::new(),
+            });
+        }
+        assert_eq!(
+            stored_clean_turns(&meeting, s1),
+            vec![(0.0, 2.0), (602.0, 604.0)]
+        );
+        // Speech a new transcription finds inside the silence is nobody's.
+        let found = segments_from(
+            vec![((300.0, 301.0), Vec::new(), "New words".into())],
+            &segment_runs(&meeting),
+        );
+        assert_eq!(found[0].speaker, None);
     }
 
     #[test]
