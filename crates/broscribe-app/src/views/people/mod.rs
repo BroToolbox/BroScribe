@@ -968,9 +968,10 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
     let rows = summaries
         .into_iter()
         .map(|summary| {
-            let (voice_samples, enrolled) = match ops::voiceprint_summary(lib, &summary.id) {
-                Ok((owner, count, has_enrollment)) if owner == summary.id => {
-                    (count, summary.is_self && has_enrollment)
+            let voices = ops::voiceprint_summary(lib, &summary.id);
+            let (voice_samples, enrolled) = match voices.as_deref() {
+                Ok((owner, count, has_enrollment)) if *owner == summary.id => {
+                    (*count, summary.is_self && *has_enrollment)
                 }
                 Ok((owner, ..)) => {
                     tracing::warn!(
@@ -5101,7 +5102,6 @@ mod tests {
             assert_eq!(spec.add_aliases, add, "{typed}");
             assert_eq!(spec.remove_aliases, remove, "{typed}");
         }
-        let empty = PersonForm::default();
         // Both parts are stored next to the whole name too.
         p.aliases = ["Lima, Ana", "Lima", "Ana"].map(String::from).into();
         let form = PersonForm {
@@ -5111,6 +5111,7 @@ mod tests {
         let spec = edit_spec(&state_of(&p, "same"), &form).unwrap();
         assert_eq!(spec.add_aliases, ["Ivy"]);
         assert!(spec.remove_aliases.is_empty());
+        let empty = PersonForm::default();
         assert!(edit_spec(&baseline, &empty).is_err());
     }
 
