@@ -6498,7 +6498,7 @@ mod tests {
 
     #[gpui::test]
     fn r62_storage_shows_older_recordings_note_with_no_review_action(cx: &mut TestAppContext) {
-        use broscribe_core::ledger::{Kind, Owner, Store, older};
+        use broscribe_core::ledger::{Kind, Owner, Store};
 
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -6533,7 +6533,7 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("storage-older-note")).1,
-                older::STORAGE_NOTE
+                "Older recordings made before you updated stay on your disk."
             );
             assert!(tree.all("storage-older-review").is_empty());
             assert!(
@@ -8311,7 +8311,10 @@ mod tests {
             );
             assert_eq!(
                 tree.read(tree.find("reveal-library")).1,
-                NativePlatform::host_platform().reveal_label()
+                crate::i18n::reveal_label_in(
+                    crate::i18n::Locale::EnUs,
+                    NativePlatform::host_platform()
+                )
             );
             assert!(tree.nodes.iter().all(|node| node.name != "Save"));
             view.update(cx, |this, cx| {

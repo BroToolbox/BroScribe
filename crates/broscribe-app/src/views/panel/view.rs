@@ -2628,7 +2628,8 @@ impl RecordingPanel {
     }
 
     /// "Delete meeting" for a saved recording: the shared confirmation.
-    pub fn open_delete(
+    #[cfg(test)]
+    pub(crate) fn open_delete(
         &mut self,
         meeting_id: &str,
         title: Option<String>,

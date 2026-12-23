@@ -2339,7 +2339,13 @@ impl AppState {
 
     /// Remembers a generation job the user started, so its end is announced
     /// even after its meeting view is gone.
-    pub fn watch_generation(&mut self, job: JobId, watched: WatchedJob, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn watch_generation(
+        &mut self,
+        job: JobId,
+        watched: WatchedJob,
+        cx: &mut Context<Self>,
+    ) {
         self.generation.watch(job, watched);
         self.check_generations(cx);
     }

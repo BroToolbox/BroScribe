@@ -8093,7 +8093,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
     }
     fail(&["models", "remove", unused], "--yes");
     let entry = registry.require(unused).unwrap();
-    let lock = store.lock_for_removal(entry).unwrap().unwrap();
+    let lock = store.lock_for_id_removal(&entry.id).unwrap().unwrap();
     fail(
         &["--json", "models", "remove", unused, "--yes"],
         "model_busy",

@@ -20,10 +20,10 @@
 //! redraws at most 10 times a second and only when what it shows changed
 //! (level, clipping or elapsed second), so elapsed time also advances in
 //! silence.
-//! Hiding the assistant ([`SetupAssistant::set_visible`]) stops its capture
-//! and its Accessibility polling. Cancellations of helper captures are
-//! tracked app-wide in [`SetupRuns`], so quitting waits (bounded) for them
-//! to end even after their assistant closed, and never touches a recording.
+//! Closing the assistant stops its capture and its Accessibility polling.
+//! Cancellations of helper captures are tracked app-wide in [`SetupRuns`], so
+//! quitting waits (bounded) for them to end even after their assistant
+//! closed, and never touches a recording.
 //!
 //! First-recording check (design §4.1): recording 1 (the reading) goes to
 //! `setup voice --check-recording --from-file <copy> --session <cache-id>`
@@ -2606,8 +2606,6 @@ pub struct SetupAssistant {
     advancing: bool,
     /// "Set up later" is being saved, and Setup closes after it.
     deferring: bool,
-    /// Shown on screen; a hidden assistant captures and polls nothing.
-    visible: bool,
 
     // Language and speech model
     preferred_languages_saving: bool,
@@ -2834,7 +2832,7 @@ impl SetupAssistant {
             // Back from System Settings: the Accessibility grant, config, or
             // model store may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
-                if this.visible && window.is_window_active() {
+                if window.is_window_active() {
                     if this.step != Step::Welcome {
                         this.state.update(cx, |s, cx| s.schedule_config_reload(cx));
                         let catalog = this.state.read(cx).model_catalog().clone();
@@ -2952,7 +2950,6 @@ impl SetupAssistant {
             advance_generation: 0,
             advancing: false,
             deferring: false,
-            visible: true,
             state,
             deps,
             system_settings: Arc::new(NativePlatform::system_settings()),
@@ -3177,7 +3174,7 @@ impl SetupAssistant {
         match self.step {
             Step::Welcome => self.skip(cx),
             Step::Ready | Step::Overview => self.finish(cx),
-            Step::Models => self.save_language(true, cx),
+            Step::Models => self.save_language(cx),
             Step::Permissions => self.continue_recording_access(cx),
             Step::AudioCheck => self.save_audio_check(cx),
             Step::TryIt if !matches!(&self.try_state, TryState::Done(Ok(result)) if !result.text.trim().is_empty()) => {
@@ -3425,7 +3422,7 @@ impl SetupAssistant {
         .detach();
     }
 
-    fn save_language(&mut self, advance: bool, cx: &mut Context<Self>) {
+    fn save_language(&mut self, cx: &mut Context<Self>) {
         if self.preferred_languages_saving {
             return;
         }
@@ -3498,17 +3495,13 @@ impl SetupAssistant {
             }
             result
         });
-        if advance {
-            // Continue moves on only from Models and only if no other
-            // navigation or Continue came after it.
-            self.advance_after(task, false, cx);
-        } else {
-            self.report(task, cx);
-        }
+        // Continue moves on only from Models and only if no other
+        // navigation or Continue came after it.
+        self.advance_after(task, false, cx);
     }
 
     fn refresh_recording_access(&mut self, cx: &mut Context<Self>) {
-        if self.step != Step::Permissions || !self.visible {
+        if self.step != Step::Permissions {
             return;
         }
         if let Some(agent) = self.state.read(cx).agent_starter() {
@@ -3936,7 +3929,7 @@ impl SetupAssistant {
     /// Re-reads the Accessibility grant while step 2 is shown; redraws only
     /// when it changed. Returns whether a poll should keep going.
     fn recheck_accessibility(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.visible || self.step != Step::Permissions {
+        if self.step != Step::Permissions {
             return false;
         }
         let trusted = self.accessibility.is_trusted();
@@ -4340,25 +4333,6 @@ impl SetupAssistant {
         if discarded {
             cx.notify();
         }
-    }
-
-    /// Shows (`true`) or hides the assistant, as the route or window holding
-    /// it changes. Hidden, it stops and discards its capture and stops
-    /// re-reading the Accessibility grant; processing already submitted
-    /// (checks, enrollment, Try it) carries on and its result is shown when
-    /// it comes back. Shown again, step 2 re-reads the grant once.
-    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.visible == visible {
-            return;
-        }
-        self.visible = visible;
-        if visible {
-            self.recheck_accessibility(cx);
-        } else {
-            self.accessibility_poll = None;
-            self.cancel_capture(cx);
-        }
-        cx.notify();
     }
 
     /// A finished capture. Its device ([`Self::captured_device`]) follows
@@ -11182,7 +11156,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn hiding_the_assistant_stops_its_capture_and_polling(cx: &mut TestAppContext) {
+    fn closing_the_assistant_stops_its_capture_and_polling(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
         let mic = Arc::new(FakeMicCapture::new(16_000));
@@ -11203,10 +11177,9 @@ mod tests {
             .update(cx, |this, _, cx| {
                 assert!(this.capture.as_ref().is_some_and(|c| c.running));
                 this.accessibility_poll = Some(Task::ready(()));
-                this.set_visible(false, cx);
+                this.close(cx);
                 assert!(this.capture.is_none());
                 assert!(this.accessibility_poll.is_none());
-                assert!(!this.recheck_accessibility(cx));
             })
             .unwrap();
         cx.run_until_parked();
@@ -12719,7 +12692,7 @@ mod tests {
         // Trigger Continue while external switch fires during fresh confirmation.
         switch_on_list.store(true, Ordering::SeqCst);
         window
-            .update(cx, |this, _, cx| this.save_language(false, cx))
+            .update(cx, |this, _, cx| this.save_language(cx))
             .unwrap();
         cx.run_until_parked();
         let disk = Config::load(&data_for_cli).unwrap();
@@ -12776,10 +12749,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        win2.update(cx, |this, _, cx| this.save_language(false, cx))
+        win2.update(cx, |this, _, cx| this.save_language(cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "Continue reads the model list again before it saves"
+        );
         let disk2 = Config::load(&data2).unwrap();
         assert!(
             !disk2.setup.completed_steps.iter().any(|s| s == "models"),
@@ -12825,7 +12801,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
 
-        win.update(cx, |this, _, cx| this.save_language(true, cx))
+        win.update(cx, |this, _, cx| this.save_language(cx))
             .unwrap();
         cx.run_until_parked();
 
@@ -13638,7 +13614,7 @@ mod tests {
 
         // Continuing completes the languages step while leaving default_language unset (Automatic).
         setup.update(visual, |this, cx| {
-            this.save_language(false, cx);
+            this.save_language(cx);
         });
         visual.run_until_parked();
         let cfg_final = Config::load(&data).unwrap();

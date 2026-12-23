@@ -95,7 +95,7 @@ fn one_voice_turns(
 /// The transcript of a track known to hold one voice, every segment speaker
 /// 1, with no speaker record and no embedding: for a caller that builds the
 /// track's speakers itself from its own embeddings (the non-room mic of
-/// [`crate::record::analyze_tracks`]). Takes only `vad` and `asr` so callers
+/// [`crate::record::analyze_tracks_with`]). Takes only `vad` and `asr` so callers
 /// can run `models.diarizer` concurrently on another track.
 pub(crate) fn one_voice_transcript_with(
     samples: &[f32],
@@ -395,11 +395,11 @@ pub(crate) fn analyze_sources_with_setup(
 
 /// The role-aware analysis of [`analyze_sources_streaming`] on already
 /// decoded 16 kHz audio: `audio[i]` is `sources[i]`, whose path is not read.
-/// A mic + system pair goes through [`crate::record::analyze_tracks`]
+/// A mic + system pair goes through [`crate::record::analyze_tracks_with`]
 /// (ignoring Me samples derived from a `held_out` meeting), participant
 /// tracks through the single-person path, others through plain analysis.
 /// Track labels are `t<i>`.
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
+#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks_with`' explicit inputs.
 pub(crate) fn analyze_decoded(
     env: &crate::Env<'_>,
     sources: &[ManifestSource],

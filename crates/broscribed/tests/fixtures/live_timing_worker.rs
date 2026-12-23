@@ -201,22 +201,6 @@ fn play(raw_args: &[String]) -> io::Result<()> {
             }
             return Ok(());
         }
-        Some("dump-args") => {
-            let out = Path::new(&args[1]);
-            let lib_idx = args
-                .iter()
-                .position(|arg| arg == "--library")
-                .ok_or_else(|| io::Error::other("missing --library"))?;
-            let mut body = String::new();
-            for arg in args.get(lib_idx + 2..).unwrap_or(&[]) {
-                body.push_str(arg);
-                body.push('\n');
-            }
-            let tmp = PathBuf::from(format!("{}.tmp", out.display()));
-            std::fs::write(&tmp, body)?;
-            std::fs::rename(&tmp, out)?;
-            return Ok(());
-        }
         Some("gate-emit") => {
             let go = Path::new(&args[1]);
             let abort = Path::new(&args[2]);

@@ -181,10 +181,6 @@ pub(super) fn display_name(name: &str, is_self: bool, id: &PersonId) -> String {
 /// A [`PersonSummary`] meeting count as shown: meetings where the person
 /// names a whole speaker (confirmed or automatic). Corrected lines and
 /// attendance are not counted, so zero never claims "no meetings".
-pub fn speaker_meetings(meetings: u32) -> String {
-    speaker_meetings_in(meetings, Locale::EnUs)
-}
-
 fn speaker_meetings_in(meetings: u32, locale: Locale) -> String {
     if meetings == 0 {
         i18n::t_in(locale, Key::ReviewPickerUnseen).to_owned()
@@ -380,10 +376,6 @@ fn ranked(people: &PeopleIndex, query: &str, limit: usize) -> (usize, Vec<usize>
 /// an empty query, the first [`VOICE_ROWS`] of them that are registered
 /// people lead the list, followed by everyone else in search order (no one
 /// twice); with a query, plain search order.
-pub fn compose(people: &PeopleIndex, query: &str, voices: &[VoiceMatch]) -> Matches {
-    compose_with_limit(people, query, voices, VOICE_ROWS)
-}
-
 fn compose_with_limit(
     people: &PeopleIndex,
     query: &str,
@@ -2628,16 +2620,25 @@ mod tests {
             vm(&id(2), 0.7),
             vm(&id(1), 0.6),
         ];
-        let m = compose(&people, "", &voices);
+        let m = compose_with_limit(&people, "", &voices, VOICE_ROWS);
         assert_eq!(m.voice, VOICE_ROWS);
         assert_eq!(m.total, 4);
         let shown: Vec<PersonId> = m.shown.iter().map(|&i| id(i)).collect();
         // The three closest, then everyone else in search order, once.
         assert_eq!(shown, [id(3), id(0), id(2), id(1)]);
-        assert_eq!(compose(&people, " ", &voices).shown, m.shown);
+        assert_eq!(
+            compose_with_limit(&people, " ", &voices, VOICE_ROWS).shown,
+            m.shown
+        );
         // A query keeps search order and has no section.
-        assert_eq!(compose(&people, "a", &voices), search(&people, "a"));
-        assert_eq!(compose(&people, "", &[]), search(&people, ""));
+        assert_eq!(
+            compose_with_limit(&people, "a", &voices, VOICE_ROWS),
+            search(&people, "a")
+        );
+        assert_eq!(
+            compose_with_limit(&people, "", &[], VOICE_ROWS),
+            search(&people, "")
+        );
         assert_eq!(voice_score(0.874, Locale::EnUs), "voice 0.87");
     }
 

@@ -858,12 +858,12 @@ fn consented_http() -> ProviderConfig {
 fn the_default_provider_is_resolved_once_and_pinned() {
     let registry = ProviderRegistry::builtin().unwrap();
     let mut config = Config::default();
-    assert!(resolve_destination(&config, &registry).is_err());
+    assert!(resolve_destination_for(&config, &registry, None).is_err());
     config
         .providers
         .insert("openai-http".into(), consented_http());
     config.auto_enrich = AutoEnrich::Off;
-    let dest = resolve_destination(&config, &registry).unwrap();
+    let dest = resolve_destination_for(&config, &registry, None).unwrap();
     assert_eq!(dest.provider, "openai-http");
     assert_eq!(dest.model.as_deref(), Some("synthetic-model"));
     assert!(dest.label.contains("127.0.0.1"), "{}", dest.label);
@@ -1051,7 +1051,7 @@ fn seed_two_chunk_http(fx: &Fixture) -> (MeetingId, JobId, LeaseHandle) {
         .collect();
     let id = add_meeting(fx, segments);
     let registry = ProviderRegistry::builtin().unwrap();
-    let dest = resolve_destination(&Config::load(&fx.input).unwrap(), &registry).unwrap();
+    let dest = resolve_destination_for(&Config::load(&fx.input).unwrap(), &registry, None).unwrap();
     let job = fx
         .lib
         .write(|tx| enqueue_translate_request(tx, &id, "es", &dest))

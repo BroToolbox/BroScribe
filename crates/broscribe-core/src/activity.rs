@@ -1139,26 +1139,6 @@ pub fn snapshot(
     snapshot_with_recording_sessions(lib, probe, at, |_| RecordingSessionLookup::Unavailable)
 }
 
-/// Final-recording retries require the matching agent's stopped-session state.
-/// The caller may lazily consult that state when a failed queue record needs it.
-pub fn snapshot_with_recording_retries(
-    lib: &Library,
-    probe: &dyn ProcessProbe,
-    at: DateTime<FixedOffset>,
-    mut recording_retryable: impl FnMut(&str) -> bool,
-) -> Result<ActivitySnapshot> {
-    snapshot_with_recording_sessions(lib, probe, at, |session| {
-        if recording_retryable(session) {
-            RecordingSessionLookup::Stopped(RecordingSessionState {
-                retryable: true,
-                ..RecordingSessionState::default()
-            })
-        } else {
-            RecordingSessionLookup::Unavailable
-        }
-    })
-}
-
 /// Options controlling optional expensive checks in [`snapshot_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotOptions {
@@ -1168,7 +1148,7 @@ pub struct SnapshotOptions {
     pub skip_older_storage: bool,
 }
 
-/// Like [`snapshot_with_recording_retries`], also carrying the matching agent's
+/// Like [`snapshot`], also carrying the matching agent's
 /// connection state and stopped-recording metadata (title, discardability, and
 /// journal issues) for failed recording jobs. The callback is invoked lazily
 /// only when a failed final recording job needs it.
@@ -2482,17 +2462,24 @@ mod tests {
         assert_eq!(items[0].state, ActivityState::Failed);
         assert_eq!(items[0].actions, std::slice::from_ref(&dismiss));
 
-        let items =
-            snapshot_with_recording_retries(&lib, &probe, now(), |session| session == "s-other")
-                .unwrap()
-                .items;
+        let retryable_in = |wanted: &'static str| {
+            snapshot_with_recording_sessions(&lib, &probe, now(), |session| {
+                if session == wanted {
+                    RecordingSessionLookup::Stopped(RecordingSessionState {
+                        retryable: true,
+                        ..RecordingSessionState::default()
+                    })
+                } else {
+                    RecordingSessionLookup::Unavailable
+                }
+            })
+            .unwrap()
+            .items
+        };
+        let items = retryable_in("s-other");
         assert_eq!(items[0].actions, std::slice::from_ref(&dismiss));
 
-        let items = snapshot_with_recording_retries(&lib, &probe, now(), |session| {
-            session == "s-synthetic"
-        })
-        .unwrap()
-        .items;
+        let items = retryable_in("s-synthetic");
         assert_eq!(
             items[0].actions,
             [

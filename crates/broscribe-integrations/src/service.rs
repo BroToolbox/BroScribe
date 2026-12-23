@@ -768,16 +768,6 @@ impl Integrations {
         remove_cached_photos(&tx.dir.join(PHOTOS_DIR))
     }
 
-    pub fn set_client_secret(&self, id: IntegrationId, secret: &str) -> Result<()> {
-        if id != IntegrationId::Google {
-            return Err(IntegrationError::Service(
-                "only Google uses a configured client secret".into(),
-            ));
-        }
-        self.configure_google_client(None, Some(secret), false)?;
-        Ok(())
-    }
-
     /// Removes the stored Google client secret and reports whether one was stored;
     /// repeating it is harmless, and account tokens are untouched. Refused with
     /// `sign_out_first` unless signed out, so an account never loses the secret its

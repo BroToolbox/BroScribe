@@ -50,10 +50,6 @@ impl Recheck {
 
 /// Reads the recheck of `model` and the titles its report links to. Reads
 /// files only, takes no lock. Call it off the main thread.
-pub fn read_recheck(lib: &Library, model: &str) -> Result<Recheck> {
-    read_recheck_in(Locale::EnUs, lib, model)
-}
-
 pub(crate) fn read_recheck_in(locale: Locale, lib: &Library, model: &str) -> Result<Recheck> {
     let status = learning::status(lib, model)?;
     let mut titles = Vec::new();
@@ -102,7 +98,7 @@ pub struct Focus<'a> {
 }
 
 /// A recheck as a view shows it: how it ended ([`recheck_outcome`]),
-/// [`recheck_lines`] and the [`affected_links`] (meeting, label) a view
+/// [`recheck_lines_in`] and the [`affected_links_in`] (meeting, label) a view
 /// turns into buttons.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecheckText {
@@ -259,10 +255,6 @@ pub fn pending(status: &LearningStatus, since: Option<u64>) -> bool {
 
 /// A failed read of the speaker recheck, `cause` in words: with lines still
 /// shown (`stale_shown`), says they are its last known state.
-pub fn recheck_failure(cause: &str, stale_shown: bool) -> String {
-    recheck_failure_in(Locale::EnUs, cause, stale_shown)
-}
-
 pub(crate) fn recheck_failure_in(locale: Locale, cause: &str, stale_shown: bool) -> String {
     if stale_shown {
         crate::jobs::failure_text(
@@ -280,15 +272,6 @@ pub(crate) fn recheck_failure_in(locale: Locale, cause: &str, stale_shown: bool)
 /// of the meetings named in), then of the other meetings, then the
 /// meetings waiting because they are busy. Counts older than `since` (the
 /// generation of a request made here) are never shown as its result.
-pub fn recheck_lines(
-    status: &LearningStatus,
-    focus: Option<Focus<'_>>,
-    since: Option<u64>,
-    progress: Option<&str>,
-) -> Vec<String> {
-    recheck_lines_in(Locale::EnUs, status, focus, since, progress)
-}
-
 pub(crate) fn recheck_lines_in(
     locale: Locale,
     status: &LearningStatus,
@@ -435,10 +418,6 @@ fn counts_in(locale: Locale, totals: [usize; 5]) -> Option<String> {
 /// Links to the meetings a result changed, the ones named in first: the
 /// meeting, its title and its counts ("2 named automatically"). At most
 /// [`LINKED_MEETINGS`]; meetings without a read title are left out.
-pub fn affected_links(recheck: &Recheck, since: Option<u64>) -> Vec<(MeetingId, String)> {
-    affected_links_in(Locale::EnUs, recheck, since)
-}
-
 pub(crate) fn affected_links_in(
     locale: Locale,
     recheck: &Recheck,
@@ -567,11 +546,19 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let first = affected_links(&read_recheck(&lib, "synthetic-model").unwrap(), Some(1));
+        let first = affected_links_in(
+            Locale::EnUs,
+            &read_recheck_in(Locale::EnUs, &lib, "synthetic-model").unwrap(),
+            Some(1),
+        );
         meeting.started_at =
             chrono::DateTime::parse_from_rfc3339("2026-01-02T02:00:00+14:00").unwrap();
         lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-        let second = affected_links(&read_recheck(&lib, "synthetic-model").unwrap(), Some(1));
+        let second = affected_links_in(
+            Locale::EnUs,
+            &read_recheck_in(Locale::EnUs, &lib, "synthetic-model").unwrap(),
+            Some(1),
+        );
         assert_eq!(first.len(), 1);
         assert!(first[0].1.contains("Synthetic recheck"));
         assert_eq!(
@@ -680,14 +667,20 @@ mod tests {
             label: "This meeting",
         };
         assert_eq!(
-            recheck_lines(&old, Some(focus), Some(3), None),
+            recheck_lines_in(Locale::EnUs, &old, Some(focus), Some(3), None),
             vec!["Checking other speakers, this meeting first…".to_owned()]
         );
         // Read before the request reached the file: still pending for it.
         let stale = status(2, 2, Some((2, Vec::new())));
         assert!(pending(&stale, Some(3)));
         assert_eq!(
-            recheck_lines(&stale, Some(focus), Some(3), Some("1 of 4 meetings")),
+            recheck_lines_in(
+                Locale::EnUs,
+                &stale,
+                Some(focus),
+                Some(3),
+                Some("1 of 4 meetings")
+            ),
             vec!["Checking other speakers: 1 of 4 meetings".to_owned()]
         );
     }
@@ -711,7 +704,7 @@ mod tests {
             label: "This meeting",
         };
         assert_eq!(
-            recheck_lines(&s, Some(focus), Some(3), None),
+            recheck_lines_in(Locale::EnUs, &s, Some(focus), Some(3), None),
             vec![
                 "This meeting: 1 named automatically.".to_owned(),
                 "Other meetings: 1 named automatically, 1 returned to review.".to_owned(),
@@ -720,12 +713,12 @@ mod tests {
         );
         // Without a focus, the meetings named in come first.
         assert_eq!(
-            recheck_lines(&s, None, None, None)[0],
+            recheck_lines_in(Locale::EnUs, &s, None, None, None)[0],
             "Meetings named in: 1 named automatically."
         );
         let quiet = status(1, 1, Some((1, vec![affected(1, true, [0; 5])])));
         assert_eq!(
-            recheck_lines(&quiet, Some(focus), None, None),
+            recheck_lines_in(Locale::EnUs, &quiet, Some(focus), None, None),
             vec![
                 "This meeting: no other speaker changed.".to_owned(),
                 "Other meetings: nothing changed.".to_owned(),
@@ -740,7 +733,7 @@ mod tests {
             });
         }
         assert_eq!(
-            recheck_lines(&unreadable, None, None, None),
+            recheck_lines_in(Locale::EnUs, &unreadable, None, None, None),
             vec![
                 "Other meetings: nothing changed.".to_owned(),
                 "2 meetings couldn't be read. Their speakers didn't change.".to_owned(),
@@ -770,7 +763,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            affected_links(&recheck, Some(1)),
+            affected_links_in(Locale::EnUs, &recheck, Some(1)),
             vec![
                 (
                     id(1),
@@ -779,7 +772,7 @@ mod tests {
                 (id(2), "Synthetic review (2026-11-01): 1 replaced".into()),
             ]
         );
-        assert!(affected_links(&recheck, Some(2)).is_empty());
+        assert!(affected_links_in(Locale::EnUs, &recheck, Some(2)).is_empty());
     }
 
     /// The end is said in fixed words, only once the request asked here is

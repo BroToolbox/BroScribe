@@ -520,7 +520,7 @@ fn google_login_checks_pkce_and_state_then_preserves_calendar_when_directory_den
     )
     .unwrap()
     .with_endpoints(IntegrationId::Google, server.endpoints());
-    i.set_client_secret(IntegrationId::Google, "synthetic-desktop-secret")
+    i.configure_google_client(None, Some("synthetic-desktop-secret"), false)
         .unwrap();
     i.login(IntegrationId::Google, &LoginAttemptId::generate())
         .unwrap();
@@ -1594,7 +1594,6 @@ fn setup_is_offline() {
     let google = setup(IntegrationId::Google, &settings()).instructions;
     assert!(google.contains("--client-secret-stdin"));
     assert!(google.contains("Settings"));
-    assert!(!google.contains("set_client_secret"));
     assert!(browser.opened.lock().unwrap().is_empty());
     assert!(server.requests.lock().unwrap().is_empty());
 }

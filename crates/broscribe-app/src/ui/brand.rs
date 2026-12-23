@@ -2,7 +2,7 @@
 //! for: cards and inset boxes, the selected sidebar pill, active accent fills,
 //! the soft fills and edges of each state, what an AI provider wrote, people's
 //! hues, the recording mark and meters, find highlights, the visor, the Bro
-//! face tile and the shadows of cards, pills and the primary button.
+//! face tile and the shadows of cards and the primary button.
 //!
 //! The values come from `palette_gen.rs`, which
 //! `scripts/palette.py --theme-json` writes from the design
@@ -214,11 +214,6 @@ impl Brand {
     /// A card's shadow: soft and ink-tinted in light, a 1px dark line in dark.
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         shadow(self.palette.shadow_card)
-    }
-
-    /// The selected sidebar pill's hairline and lift.
-    pub fn pill_shadow(&self) -> Vec<BoxShadow> {
-        shadow(self.palette.shadow_pill)
     }
 
     /// The primary button's violet shadow (none in dark).

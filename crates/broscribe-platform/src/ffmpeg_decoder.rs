@@ -126,10 +126,6 @@ impl FfmpegDecoder {
         self.pair().0.as_deref()
     }
 
-    pub fn ffprobe_path(&self) -> Option<&Path> {
-        self.pair().1.as_deref()
-    }
-
     fn binaries(&self) -> Result<(&Path, &Path)> {
         match self.pair() {
             (Some(ffmpeg), Some(ffprobe)) => Ok((ffmpeg, ffprobe)),

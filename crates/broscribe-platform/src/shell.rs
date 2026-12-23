@@ -224,8 +224,8 @@ pub fn handoff_channel() -> (HandoffSender, HandoffReceiver) {
 }
 
 /// The next request, waiting for it on this thread; `None` once every
-/// sender is gone. For a thread that does nothing else (tests): the app
-/// drains its receiver on the UI loop.
+/// sender is gone. For tests: the app drains its receiver on the UI loop.
+#[cfg(any(test, feature = "test-support"))]
 pub fn next_handoff_blocking(requests: &mut HandoffReceiver) -> Option<Handoff> {
     loop {
         match requests.try_recv() {

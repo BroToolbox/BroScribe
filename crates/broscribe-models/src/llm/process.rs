@@ -261,16 +261,6 @@ pub fn run(spec: &RunSpec<'_>, execution: &ExecutionContext) -> Result<RunOutput
     run_inner(spec, None, execution, None)
 }
 
-/// [`run`], also stopped (tree killed and reaped, `Error::Inference`) as soon
-/// as `cancel` is set.
-pub fn run_cancellable(
-    spec: &RunSpec<'_>,
-    cancel: &AtomicBool,
-    execution: &ExecutionContext,
-) -> Result<RunOutput> {
-    run_inner(spec, Some(cancel), execution, None)
-}
-
 pub(super) struct PromptApproval<'a> {
     pub provider: Option<&'a crate::outbound::OutboundProvider>,
     pub model: Option<&'a str>,
@@ -856,7 +846,7 @@ mod tests {
                         cancel.store(true, Ordering::Release);
                     });
                 }
-                run_cancellable(&spec, &cancel, &execution)
+                run_inner(&spec, Some(&cancel), &execution, None)
                     .err()
                     .expect("stopped")
             });
@@ -889,7 +879,7 @@ mod tests {
             let started = Instant::now();
             let cancel = AtomicBool::new(false);
             let err = if watch_cancel {
-                run_cancellable(&spec, &cancel, &execution)
+                run_inner(&spec, Some(&cancel), &execution, None)
             } else {
                 run(&spec, &execution)
             }

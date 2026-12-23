@@ -601,7 +601,8 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     let file = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
     let saved = fs::read(&file).unwrap();
     fs::write(&file, b"{ torn").unwrap();
-    let preview = remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    let preview =
+        remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
     assert!(preview.pending.unwrap().preview_only);
     assert!(!manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
 
@@ -2368,7 +2369,6 @@ fn other_core_cleanup_paths_ask_only_through_the_cleanup_helpers() {
                 "pub fn recorded_meeting_id(",
                 "pub fn fail_exhausted(",
                 "pub fn fail_exhausted_jobs(",
-                "pub fn is_exhausted(",
                 "pub fn folder_keeps_only_copy(",
                 "pub fn folder_in_use(",
                 "pub fn holder_may_write(",
@@ -2377,15 +2377,10 @@ fn other_core_cleanup_paths_ask_only_through_the_cleanup_helpers() {
                 "pub fn only_copy_of(",
                 "pub fn claim_for_cleanup(",
                 "pub fn revoke(",
-                "pub fn remove_released(",
+                "pub fn remove_released_report(",
                 "pub fn remove_finished(",
                 "fn prune_decision(",
             ][..],
-        ),
-        (
-            "library.rs",
-            include_str!("../library.rs"),
-            &["pub fn delete_person_dir("][..],
         ),
         (
             "ledger/plan.rs",
@@ -3263,12 +3258,14 @@ fn r41_renamed_meeting_keeps_the_original_audio_mark() {
             fs::remove_file(fx.lib.root().join(ledger::LIBRARY_DIR).join(".migrated")).unwrap();
         }
         let preview = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
-        let result = confirm_delete_meeting(
+        let result = delete_meeting_with_actions(
             &fx.lib,
             &fx.probe,
             &fx.opts(),
             &m.id,
-            preview.preview_confirmation.as_ref().unwrap(),
+            Some(preview.preview_confirmation.as_ref().unwrap()),
+            DeleteActionChoice::default(),
+            || Ok(()),
         )
         .unwrap();
         assert_eq!(result.state, DeleteState::Deleted, "{result:?}");
@@ -4727,7 +4724,8 @@ fn r54_index_repair_deletes_nothing_and_publishes_receipt() {
     let damaged = store.file(&Owner::Meeting(m.id.clone()));
     fs::write(&damaged, b"{ damaged").unwrap();
 
-    let preview = remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    let preview =
+        remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
     assert_ledger_repair(&preview, &damaged);
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert_ledger_repair(&report, &damaged);
@@ -4826,7 +4824,7 @@ fn r55_foreign_manual_removal_does_not_drive_index_repair() {
     assert!(Index::health(fx.lib.root()).unwrap().is_current());
     let store = ledger::Store::library(fx.lib.root());
     fs::write(store.file(&Owner::Meeting(m.id.clone())), b"{ damaged").unwrap();
-    remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
     fs::remove_dir_all(fx.dir(&m.id)).unwrap();
 
     assert!(Index::repair_scope(&other).unwrap().health.is_current());
@@ -4847,7 +4845,7 @@ fn r55_index_repairs_readable_meetings_and_reports_unreadable_branch_once() {
     let (m, _) = populated(&fx, Handling::Copy);
     let store = ledger::Store::library(fx.lib.root());
     fs::write(store.file(&Owner::Meeting(m.id.clone())), b"{ damaged").unwrap();
-    remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
     fs::remove_dir_all(fx.dir(&m.id)).unwrap();
     let mut readable = meeting("m-000002", Handling::Copy, "audio.m4a");
     fx.save(&readable);
@@ -5430,7 +5428,9 @@ fn r57_retry_replaces_obsolete_folder_advice() {
     let broken = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(owner.id.clone()));
     let saved = fs::read(&broken).unwrap();
     fs::write(&broken, b"{").unwrap();
-    let first = remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &owner.id).unwrap();
+    let first =
+        remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &owner.id, || Ok(()))
+            .unwrap();
     assert_eq!(
         first.pending.unwrap().advice,
         cleanup::LEGACY_MEETING_LEDGER_ADVICE
@@ -5540,7 +5540,8 @@ fn r57_manual_removal_receipt_describes_kept_and_eligible_playback() {
         }
         let library_ledger = ledger::Store::library(lib.root()).file(&owner);
         fs::write(&library_ledger, b"{").unwrap();
-        remember_delete_refusal(&lib, &fx.probe, &fx.opts(), &meeting.id).unwrap();
+        remember_delete_refusal_checked(&lib, &fx.probe, &fx.opts(), &meeting.id, || Ok(()))
+            .unwrap();
         fs::remove_dir_all(fx.dir(&meeting.id)).unwrap();
         assert_eq!(lib.write(Index::repair_pending).unwrap().removed, 1);
         let feed = crate::activity::snapshot(&lib, &fx.probe, crate::schema::now()).unwrap();
@@ -5730,12 +5731,14 @@ fn r58_metadata_only_legacy_job_is_not_retained_audio() {
 }
 
 fn confirm_r58_plan(fx: &Fx, plan: &DeleteReport) -> Result<DeleteReport> {
-    confirm_delete_meeting(
+    delete_meeting_with_actions(
         &fx.lib,
         &fx.probe,
         &fx.opts(),
         &plan.meeting_id,
-        plan.preview_confirmation.as_deref().unwrap(),
+        Some(plan.preview_confirmation.as_deref().unwrap()),
+        DeleteActionChoice::default(),
+        || Ok(()),
     )
 }
 

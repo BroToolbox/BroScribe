@@ -960,14 +960,6 @@ pub fn template_result_md(
 
 /// `templates/<id>.md` beside `meeting.json`: a derived copy of one result
 /// with a short header, regenerated on every save.
-pub fn render_template_file(
-    meeting: &Meeting,
-    result: &TemplateResult,
-    people: &PeopleLookup,
-) -> String {
-    render_template_file_as(meeting, result, people, NameStyle::Markdown)
-}
-
 pub(crate) fn render_template_file_with_revisions(
     meeting: &Meeting,
     result: &TemplateResult,
@@ -1589,7 +1581,7 @@ mod tests {
 #[cfg(test)]
 mod name_safety_tests {
     use super::*;
-    use crate::export::{ExportFormat, actions_table_markdown, available_sections, render_export};
+    use crate::export::{ExportFormat, actions_table, available_sections, render_export};
     use crate::schema::Assignment;
     use crate::schema::tests::sample_meeting;
 
@@ -1738,7 +1730,7 @@ mod name_safety_tests {
             template_result_md(&m, r, &people),
             format!("## Lead\n\n{SHOWN} **owns** it.")
         );
-        let file = render_template_file(&m, r, &people);
+        let file = render_template_file_as(&m, r, &people, NameStyle::Markdown);
         assert_eq!(headings(&file), [r"# Notes \# Forged", "## Lead"]);
     }
 
@@ -1796,7 +1788,7 @@ mod name_safety_tests {
             PersonId::parse("p-a1a1a1").unwrap(),
             "Bo | Ops",
         )]);
-        let table = actions_table_markdown(&m, &people);
+        let table = actions_table(&m, &people, true);
         assert!(
             table.contains(r"| Open | Bo \| Ops sends the notes | Bo \| Ops |  | 00:00:03 |"),
             "{table}"

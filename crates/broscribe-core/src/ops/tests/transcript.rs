@@ -1,13 +1,12 @@
 //! The one transcript projection (CL06): order, labels, provenance, merged
-//! lines and filters exactly as the CLI, MCP and the app read them, and the
-//! prompt projection that cannot carry a name.
+//! lines and filters exactly as the CLI, MCP and the app read them.
 
 use super::*;
 use crate::render::{NameStyle, PeopleLookup, format_hms};
 use crate::schema::{GroupOrigin, SpeakerGroup, UtterancePerson};
 use crate::transcript::{
     AttributionSource, TranscriptFilter, Who, format_line, line_fingerprints, merge_lines,
-    prompt_transcript, resolve_who, transcript,
+    resolve_who, transcript,
 };
 
 fn at(id: u32, track: &str, speaker: Option<u32>, start: f64, text: &str) -> Segment {
@@ -285,18 +284,4 @@ fn an_uncertain_overlap_is_in_nobodys_lines() {
         (&uncertain.person_id, &uncertain.person_name),
         (&None, &None)
     );
-}
-
-#[test]
-fn prompt_transcript_has_no_names_only_opaque_labels() {
-    let m = sample();
-    let prompt = prompt_transcript(&m);
-    let labels: Vec<&str> = prompt.segments.iter().map(|s| s.label.as_str()).collect();
-    assert_eq!(labels, vec!["S1", "S1", "S2", "S2", "S3", "P1", "S?"]);
-    assert_eq!(prompt.line_people.len(), 1);
-    assert_eq!(prompt.line_people["P1"], pid(BIA));
-    let everything = format!("{prompt:?}");
-    for name in ["Ana Example", "Bia", "Admin"] {
-        assert!(!everything.contains(name), "{name} reached the prompt");
-    }
 }

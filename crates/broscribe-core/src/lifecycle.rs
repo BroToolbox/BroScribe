@@ -2930,15 +2930,6 @@ fn meeting_folders(
     Ok(found)
 }
 
-/// How a record that cannot be read counts: damaged when it reads but does
-/// not parse, else unreadable.
-pub fn unreadable_doubt(error: &Error) -> Doubt {
-    match error {
-        Error::Schema(_) | Error::Decode(_) | Error::InvalidInput(_) => Doubt::Damaged,
-        _ => Doubt::Unreadable,
-    }
-}
-
 /// What the report says of the meeting's own audio.
 fn describe_audio(
     lib: &Library,
@@ -3188,18 +3179,9 @@ pub fn delete_plan(
     Ok(report)
 }
 
-/// Saves a damaged-ledger refusal or reconciles an earlier saved preview.
-pub fn remember_delete_refusal(
-    lib: &Library,
-    probe: &dyn ProcessProbe,
-    opts: &DeleteOptions,
-    id: &MeetingId,
-) -> Result<DeleteReport> {
-    remember_delete_refusal_checked(lib, probe, opts, id, || Ok(()))
-}
-
-/// [`remember_delete_refusal`] with a caller-supplied admission check evaluated
-/// under the writer lock before reconciling any saved refusal record.
+/// Saves a damaged-ledger refusal or reconciles an earlier saved preview, with
+/// a caller-supplied admission check evaluated under the writer lock before
+/// reconciling any saved refusal record.
 pub fn remember_delete_refusal_checked(
     lib: &Library,
     probe: &dyn ProcessProbe,
@@ -3297,37 +3279,6 @@ pub fn delete_meeting_checked(
         opts,
         id,
         None,
-        DeleteActionChoice::default(),
-        check,
-    )
-}
-
-/// Confirms the plan disclosed by `delete_plan`, under both writer locks.
-pub fn confirm_delete_meeting(
-    lib: &Library,
-    probe: &dyn ProcessProbe,
-    opts: &DeleteOptions,
-    id: &MeetingId,
-    expected: &str,
-) -> Result<DeleteReport> {
-    confirm_delete_meeting_checked(lib, probe, opts, id, expected, || Ok(()))
-}
-
-/// [`confirm_delete_meeting`] with an admission check run under the writer lock.
-pub fn confirm_delete_meeting_checked(
-    lib: &Library,
-    probe: &dyn ProcessProbe,
-    opts: &DeleteOptions,
-    id: &MeetingId,
-    expected: &str,
-    check: impl FnOnce() -> Result<()>,
-) -> Result<DeleteReport> {
-    delete_meeting_with_actions(
-        lib,
-        probe,
-        opts,
-        id,
-        Some(expected),
         DeleteActionChoice::default(),
         check,
     )

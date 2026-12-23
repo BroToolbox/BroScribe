@@ -780,7 +780,7 @@ fn repair_interrupted(tx: &mut WriteTx<'_>) -> Result<Option<MeetingPlan>> {
 
 /// Plans re-resolving every `done` meeting ([`plan_meeting`]) and writes
 /// nothing, not even queue folders or lock files
-/// ([`Queue::check_meeting_idle_readonly`]): what `identity re-resolve
+/// ([`Queue::active_jobs_readonly`]): what `identity re-resolve
 /// --dry-run` shows. Meetings a job works on are listed as `skipped_busy`;
 /// meetings with nothing to change are left out. Every meeting is planned
 /// against the saved samples and a catalog that includes the people

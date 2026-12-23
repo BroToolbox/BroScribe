@@ -377,17 +377,6 @@ pub enum Outcome<T = String> {
 /// A finished (done or removed) job: ready when the result's `created_at`
 /// moved since `baseline`; else failed, with the failure reported since the
 /// run started if any.
-pub fn finished_outcome(
-    target: &GenerationTarget,
-    baseline: Option<DateTime<FixedOffset>>,
-    created: Option<DateTime<FixedOffset>>,
-    failure: Option<String>,
-) -> Outcome {
-    finished_result(baseline, created, || {
-        failure.unwrap_or_else(|| missing_result_in(Locale::EnUs, target))
-    })
-}
-
 pub(crate) fn finished_result<T>(
     baseline: Option<DateTime<FixedOffset>>,
     created: Option<DateTime<FixedOffset>>,
@@ -1077,6 +1066,17 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(run_summary(5, false, &app, &lib, &s, &posted, cx).len(), 1);
+    }
+
+    fn finished_outcome(
+        target: &GenerationTarget,
+        baseline: Option<DateTime<FixedOffset>>,
+        created: Option<DateTime<FixedOffset>>,
+        failure: Option<String>,
+    ) -> Outcome {
+        finished_result(baseline, created, || {
+            failure.unwrap_or_else(|| missing_result_in(Locale::EnUs, target))
+        })
     }
 
     #[test]

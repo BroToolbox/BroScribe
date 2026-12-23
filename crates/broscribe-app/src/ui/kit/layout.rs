@@ -41,9 +41,6 @@ pub const CONTROL_MD: Rems = rems(2.);
 /// Minimum large control height.
 pub const CONTROL_LG: Rems = rems(2.75);
 
-/// Preferred width for a single-column form inside a pane.
-pub const FORM_WIDTH: Rems = rems(25.);
-
 /// Paint the dashed perimeter shared by unconfirmed avatars, chips and
 /// badges. A square is a circle and a wider element is a capsule.
 pub(super) fn dashed_pill(colour: Hsla, stroke: Rems) -> impl IntoElement {

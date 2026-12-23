@@ -65,6 +65,7 @@ impl ReleaseLayout {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn required_files(self) -> Vec<String> {
         self.history()
             .last()

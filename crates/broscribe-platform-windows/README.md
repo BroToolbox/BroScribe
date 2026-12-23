@@ -91,8 +91,7 @@ actual Windows installation separately.
   audio tracks and decodes selected tracks to mono float PCM. Container
   creation time and optional per-track language/title are not populated by
   MF. ffmpeg/ffprobe/ffplay must be installed/packaged for the corresponding
-  portable fallback. `FfmpegEncoder` and `FfplayPlayer` are re-exported, with
-  `WinAudioEncoder` / `WinAudioPlayer` type names as well.
+  portable fallback. `FfmpegEncoder` and `FfplayPlayer` are re-exported.
 - The library watcher (ReadDirectoryChangesW, notify 9) is shared with Linux:
   `NotifyLibraryWatcher` in `broscribe-platform-native`. Lost events request a
   full rescan.

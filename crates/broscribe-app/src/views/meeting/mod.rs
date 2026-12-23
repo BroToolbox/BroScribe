@@ -1381,7 +1381,12 @@ fn retention_plan(
 /// `missing` under the library lock (plan §8 item 12), and a `missing` one
 /// (referenced, copied or moved) whose files are back at their expected
 /// paths with matching hashes is restored under the same snapshot check.
-pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Result<MeetingData> {
+#[cfg(test)]
+pub(crate) fn load_meeting_data(
+    lib: &Library,
+    id: &MeetingId,
+    cache_dir: &Path,
+) -> Result<MeetingData> {
     load_meeting_data_inner(lib, id, cache_dir, true)
 }
 
@@ -1842,7 +1847,8 @@ impl Naming {
 /// merged member names its group's kept speaker. Refuses, before any
 /// mutation, a picker opened before the meeting was reanalysed or its
 /// speakers regrouped (`fence`, taken when it opened).
-pub fn name_speaker_and_queue(
+#[cfg(test)]
+fn name_speaker_and_queue(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
@@ -1858,7 +1864,8 @@ pub fn name_speaker_and_queue(
 
 /// Confirms the proposal shown for the speaker, refused (nothing changed)
 /// when it or the speakers' grouping (`fence`) changed since it was shown.
-pub fn accept_proposal_and_queue(
+#[cfg(test)]
+fn accept_proposal_and_queue(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
@@ -2324,10 +2331,6 @@ pub fn review_notice(meeting: &Meeting) -> Option<&[ReviewNote]> {
 /// One name given during the recording that waits for review, as shown:
 /// who was named (`name`: `None` for a person since forgotten), where, and
 /// why it was not applied; then its accessible name.
-pub fn live_review_text(item: &LiveReviewItem, name: Option<&str>) -> (String, String) {
-    live_review_text_in(item, name, crate::i18n::Locale::EnUs)
-}
-
 pub(crate) fn live_review_text_in(
     item: &LiveReviewItem,
     name: Option<&str>,
@@ -2807,7 +2810,7 @@ enum Playable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamingScope {
     /// Every line of the line's speaker: names the speaker
-    /// ([`name_speaker_and_queue`]).
+    /// ([`name_with_history`]).
     SpeakerLines,
     /// Only this line: an attribution overlay ([`attribute_line`]).
     ThisLine,
@@ -3900,7 +3903,8 @@ impl MeetingView {
     }
 
     /// The Export… form, while open.
-    pub fn export_form(&self) -> Option<&Entity<ExportForm>> {
+    #[cfg(test)]
+    pub(crate) fn export_form(&self) -> Option<&Entity<ExportForm>> {
         self.export.as_ref().map(|(form, _)| form)
     }
 
@@ -6954,7 +6958,8 @@ impl MeetingView {
 
     /// "Delete meeting": opens the confirmation, which first asks the CLI
     /// what deleting would remove.
-    pub fn open_delete(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn open_delete(&mut self, cx: &mut Context<Self>) {
         self.open_delete_with_title(self.saved_title().map(str::to_owned), cx);
     }
 
@@ -8715,7 +8720,8 @@ mod tests {
         let picker = start(&window, cx, 1);
         // Deleted (or merged away) after the picker cached it; another
         // registered person still has the same display name.
-        lib.write(|tx| tx.delete_person_dir(&s.ana)).unwrap();
+        lib.write(|tx| tx.delete_person_dir_listed(&s.ana, &[]))
+            .unwrap();
         let before = fixtures::people_count(&lib);
         click(&window, cx, &picker, "ana@example", &s.ana);
         assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
@@ -10835,10 +10841,18 @@ mod tests {
         // Naming the group Bia keeps it whole: no refresh.
         let (_dir, lib) = library_with(&m);
         lib.write(|tx| tx.save_person(&bia)).unwrap();
+        crate::views::retention_fixtures::due_recording(&lib, &m.id);
         let fence = SpeakerFence::of(&m);
         let naming =
             name_speaker_and_queue(&lib, &m.id, sid(3), bia.id.as_str(), MODEL, &fence).unwrap();
         assert_eq!(naming.speaker_id, sid(1), "the member names its group");
+        let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].key.split_once("/explicit/").unwrap().0,
+            format!("{}/S1/{}/{MODEL}", m.id, bia.id)
+        );
+        assert_eq!(jobs[0].input["speaker_id"], "S1");
         assert!(naming.separated.is_empty());
         assert!(refresh_jobs(&lib).is_empty());
         assert!(ops::is_grouped_member(
@@ -11725,6 +11739,9 @@ mod tests {
             assert!(!calendar(&mut visual), "closed from {place:?}");
             assert_eq!(view.read_with(&visual, |v, cx| v.date_value(cx)), picked);
         }
+        let mut primary = visual.update(kit::painted_primary_actions);
+        primary.retain(|id| id.starts_with("date-"));
+        assert_eq!(primary, ["date-save"]);
         visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
@@ -12000,7 +12017,7 @@ mod tests {
                 let seg = m.segments.iter().find(|seg| seg.id == 1).unwrap();
                 assert_eq!(item.lines, [ops::segment_fingerprint(seg)]);
                 let name = data.people.display_name(&s.ana);
-                let (text, aria) = live_review_text(item, name);
+                let (text, aria) = live_review_text_in(item, name, Locale::EnUs);
                 assert!(aria.contains("covers only part"), "{aria}");
                 assert!(text.contains(name.unwrap()), "{text}");
                 // The structured list replaces the decision's plain note.
@@ -14720,7 +14737,7 @@ mod tests {
         std::fs::rename(&path, &backup).unwrap();
         std::fs::write(&path, b"synthetic unreadable index").unwrap();
         let meeting = lib.load_meeting(&synthetic.meeting).unwrap();
-        assert!(ops::meeting_naming_voices(&lib, &Config::default(), &meeting).is_err());
+        assert!(ops::meeting_voice_review(&lib, &Config::default(), &meeting).is_err());
         window
             .update(cx, |view, window, cx| view.reload(window, cx))
             .unwrap();
@@ -15034,7 +15051,10 @@ mod tests {
                 .map(|node| node.name)
                 .collect::<Vec<_>>()
         };
-        let reveal = NativePlatform::host_platform().reveal_object_label("recording");
+        let reveal = crate::i18n::reveal_recording_in(
+            crate::i18n::Locale::EnUs,
+            NativePlatform::host_platform(),
+        );
         assert_eq!(
             menu(&mut visual),
             [
@@ -15043,7 +15063,7 @@ mod tests {
                 "Copy transcript",
                 "Transcribe again…",
                 "When the recording is deleted",
-                reveal.as_str(),
+                reveal,
                 "Keyboard shortcuts",
                 "Delete meeting"
             ]
@@ -15189,7 +15209,10 @@ mod tests {
             crate::ui::a11y_tree::draw_and_read(window, cx);
         });
         let trigger = view.read_with(&visual, |view, _| view.delete_focus.clone());
-        let reveal = NativePlatform::host_platform().reveal_object_label("recording");
+        let reveal = crate::i18n::reveal_recording_in(
+            crate::i18n::Locale::EnUs,
+            NativePlatform::host_platform(),
+        );
         let commands = [
             "Rename",
             "Change date…",
@@ -15197,7 +15220,7 @@ mod tests {
             "Copy summary",
             "Transcribe again…",
             "When the recording is deleted",
-            reveal.as_str(),
+            reveal,
             "Keyboard shortcuts",
             "Delete meeting",
         ];
@@ -15648,7 +15671,10 @@ mod tests {
         assert!(alert.contains("BroScribe expects it at ") && alert.contains("synthetic.m4a"));
         assert_eq!(
             tree.read(tree.find("recording-show-folder")).1,
-            NativePlatform::host_platform().reveal_object_label("folder")
+            crate::i18n::reveal_folder_in(
+                crate::i18n::Locale::EnUs,
+                NativePlatform::host_platform()
+            )
         );
         assert!(tree.all("playback-bar").is_empty());
         std::fs::write(&path, b"synthetic").unwrap();

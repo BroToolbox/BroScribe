@@ -605,7 +605,7 @@ pub(crate) enum RepairScopeArg {
     Temps,
     /// List earlier deletion markers as pending removals.
     Deletions,
-    /// Remove stored voice samples that do not decode (`ops::repair_identity`).
+    /// Remove stored voice samples that do not decode (`ops::repair_identity_with_search`).
     Identity,
 }
 

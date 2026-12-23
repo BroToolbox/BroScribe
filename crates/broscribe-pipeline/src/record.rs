@@ -106,8 +106,9 @@ impl MeEvidence {
 /// Me's confirmed voiceprints derived from a `held_out` meeting are ignored,
 /// so a benchmark never verifies Me with samples of the audio it evaluates;
 /// production passes `&[]`.
-#[allow(clippy::too_many_arguments)] // Explicit track inputs keep this public analysis boundary allocation-free.
-pub fn analyze_tracks(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks_with`.
+pub(crate) fn analyze_tracks(
     env: &Env<'_>,
     mic: &[f32],
     system: &[f32],
@@ -129,9 +130,10 @@ pub(crate) fn echo_report_json(echo: &EchoReport) -> Result<serde_json::Value> {
     serde_json::to_value(echo).map_err(|e| Error::Internal(format!("serialize echo report: {e}")))
 }
 
-/// [`analyze_tracks`] with Me evidence the caller snapshot before the
-/// analysis, so its publication can check it ([`MeEvidence::still_current`]).
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
+/// Analyzes already aligned common-rate tracks. No disk mutation or library lock.
+/// `me` is the evidence the caller snapshot before the analysis, so its
+/// publication can check it ([`MeEvidence::still_current`]).
+#[allow(clippy::too_many_arguments)] // Explicit track inputs keep the analysis boundary allocation-free.
 pub(crate) fn analyze_tracks_with(
     env: &Env<'_>,
     mic: &[f32],
@@ -5113,6 +5115,30 @@ mod tests {
             manifest.meta.library_root = None;
             journal::write_manifest(&input.journal_dir, &manifest).unwrap();
         }
+    }
+
+    #[test]
+    fn a_final_pass_refuses_a_journal_that_is_still_recording() {
+        let fixture = Fixture::new();
+        let mut writer = writer(&fixture);
+        writer
+            .append(CaptureTrack::System, 0, &speech(2.0, -18.0, 3))
+            .unwrap();
+        let input = final_input(writer.dir());
+        let lease = claim(&fixture, &input, false);
+        let error = run(
+            &fixture.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("still active"), "{error}");
+        assert!(capture_chunks_present(&input.journal_dir).unwrap());
+        assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
     }
 
     #[test]

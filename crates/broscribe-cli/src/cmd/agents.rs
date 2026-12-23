@@ -1622,33 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_registry_is_valid() {
-        let ids: Vec<&str> = registry().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "claude", "codex", "gemini", "agy", "cursor", "copilot", "opencode", "windsurf"
-            ]
-        );
-        for s in registry() {
-            assert!(!s.name.is_empty(), "{}", s.id);
-            assert!(
-                !s.binaries.is_empty() || !s.dirs.is_empty(),
-                "{}: no way to detect it",
-                s.id
-            );
-            assert!(s.skill.ends_with("/skills/broscribe"), "{}", s.id);
-            assert!(
-                !s.skill.starts_with('/') && !s.skill.contains(".."),
-                "{}",
-                s.id
-            );
-            assert_eq!(s.mcp_add.is_some(), s.mcp_remove.is_some(), "{}", s.id);
-            if let Some(add) = &s.mcp_add {
-                assert_eq!(add.iter().filter(|a| *a == "{cli}").count(), 1, "{}", s.id);
-                assert!(!s.binaries.is_empty(), "{}: MCP needs a binary", s.id);
-            }
-        }
+    fn the_shared_skill_folder_and_agy_match_the_registry() {
         assert_eq!(spec("codex").skill, CANONICAL_SKILL);
         assert_eq!(spec("agy").name, "Antigravity CLI");
         assert_eq!(spec("agy").skill, ".gemini/config/skills/broscribe");

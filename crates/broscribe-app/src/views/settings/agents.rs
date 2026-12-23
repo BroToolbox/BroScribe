@@ -1070,7 +1070,8 @@ impl AgentsView {
     }
 
     /// `agents install`: installs the Terminal command link and shared BroScribe skill.
-    pub fn install(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn install(&mut self, cx: &mut Context<Self>) {
         self.run_action(AgentsAction::Install, cx);
     }
 

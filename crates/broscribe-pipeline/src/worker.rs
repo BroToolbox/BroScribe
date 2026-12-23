@@ -2026,18 +2026,10 @@ impl ConfirmInput {
     }
 }
 
-/// Why the confirmation no longer applies, if it does not: another active
+/// The meeting, or why the confirmation no longer applies, if it does not: another active
 /// model, the person forgotten, the meeting or speaker gone, the speaker no
 /// longer confirmed as this person, or the person's voice forgotten
 /// (forget-voice clears the centroids of their speakers).
-pub fn confirm_stale_reason(
-    lib: &Library,
-    inp: &ConfirmInput,
-    active_model: &str,
-) -> Result<Option<&'static str>> {
-    Ok(confirmation_meeting(lib, inp, active_model, false)?.break_value())
-}
-
 fn confirmation_meeting(
     lib: &Library,
     inp: &ConfirmInput,
@@ -4098,15 +4090,16 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: model.clone(),
         };
-        assert_eq!(
-            confirm_stale_reason(&fx.lib, &confirm, &model).unwrap(),
-            None
+        assert!(
+            confirmation_meeting(&fx.lib, &confirm, &model, false)
+                .unwrap()
+                .is_continue()
         );
         let dir = fx.lib.person_dir(&named.person_id);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unknown = confirm_stale_reason(&fx.lib, &confirm, &model);
+        let unknown = confirmation_meeting(&fx.lib, &confirm, &model, false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
+        assert_eq!(unknown.unwrap_err().code(), "io");
     }
 
     /// The first analysis averages every clean stretch, also music on hold or
@@ -8397,7 +8390,7 @@ mod follow_up_tests {
             person_id: ana.person_id.clone(),
             model: model.clone(),
         };
-        // Temporarily restore a dummy centroid so confirm_stale_reason doesn't short-circuit first,
+        // Temporarily restore a dummy centroid so confirmation_meeting doesn't short-circuit first,
         // exercising the range-ownership filter directly.
         fx.lib
             .write(|tx| {

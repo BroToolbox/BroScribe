@@ -333,7 +333,8 @@ fn evidence_fingerprint_follows_every_voiceprint_change() {
         one,
         "same size, new strength"
     );
-    lib.write(|tx| tx.delete_person_dir(&pid(ANA))).unwrap();
+    lib.write(|tx| tx.delete_person_dir_listed(&pid(ANA), &[]))
+        .unwrap();
     assert_eq!(evidence_fingerprint(&lib).unwrap(), empty);
 }
 
@@ -355,7 +356,10 @@ fn reevaluation_ignores_confirmation_jobs_when_checking_busy_meetings() {
     queue
         .check_meeting_idle_except(&meeting, &[CONFIRM_KIND])
         .unwrap();
-    Queue::check_meeting_idle_readonly(lib.root(), &meeting, &[CONFIRM_KIND]).unwrap();
+    Queue::active_jobs_readonly(lib.root())
+        .unwrap()
+        .check_meeting_idle_except(&meeting, &[CONFIRM_KIND])
+        .unwrap();
     // Reevaluation's own job never makes a meeting busy.
     lib.write(|tx| request(tx, MODEL, Some(&mid(A)))).unwrap();
     queue

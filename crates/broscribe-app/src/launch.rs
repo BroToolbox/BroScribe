@@ -113,7 +113,7 @@ pub struct AppInstance {
 
 impl AppInstance {
     /// Later launches' requests, to drain on the UI loop
-    /// ([`serve_handoffs`]); `None` once taken.
+    /// ([`serve_app_control`]); `None` once taken.
     pub fn take_handoffs(&mut self) -> Option<HandoffReceiver> {
         self.handoffs.take()
     }
@@ -262,22 +262,6 @@ pub fn claim_instance(admission: &ModeLease, request: Option<HandoffRequest>) ->
     }
 }
 
-/// Answers later launches on the UI loop after handing the command to the shell.
-pub fn serve_handoffs(
-    requests: HandoffReceiver,
-    handle: impl Fn(HandoffRequest, &mut App) + 'static,
-    cx: &mut App,
-) -> Task<()> {
-    serve_app_control(
-        requests,
-        move |handoff, cx| {
-            handle(handoff.request, cx);
-            handoff.done();
-        },
-        cx,
-    )
-}
-
 /// Runs authenticated requests on the desktop's UI loop.
 pub fn serve_app_control(
     mut requests: HandoffReceiver,
@@ -390,11 +374,6 @@ impl StartupFailure {
         i18n::t_in(locale, key)
     }
 
-    /// The location's purpose is safe to share even when its path is private.
-    pub fn location_kind(&self) -> &'static str {
-        self.location_kind_in(Locale::EnUs)
-    }
-
     /// A shareable report in `locale`. The file path stays in the local window.
     pub(crate) fn support_report_in(&self, locale: Locale) -> String {
         let details = i18n::fmt_in(
@@ -441,11 +420,6 @@ impl StartupFailure {
             StartupStage::Cli => Key::StartupStageCliGuidance,
         };
         i18n::t_in(locale, key)
-    }
-
-    /// What the user can do about it. Nothing here was changed or replaced.
-    pub fn guidance(&self) -> &'static str {
-        self.guidance_in(Locale::EnUs)
     }
 }
 
@@ -1022,7 +996,7 @@ mod tests {
             let failure = StartupFailure::new(stage, Some("/synthetic/private".into()));
             assert_eq!(failure.title(), heading, "{stage:?}");
             assert_eq!(failure.detail(), cause, "{stage:?}");
-            assert_eq!(failure.guidance(), recovery, "{stage:?}");
+            assert_eq!(failure.guidance_in(Locale::EnUs), recovery, "{stage:?}");
             assert_eq!(failure.to_string(), format!("{heading}. {cause}"));
             let report = failure.support_report();
             assert!(report.contains(recovery));
@@ -1260,11 +1234,12 @@ mod tests {
         let main = std::rc::Rc::new(std::cell::RefCell::new(None));
         cx.update(|cx| {
             let main = main.clone();
-            serve_handoffs(
+            serve_app_control(
                 running.take_handoffs().unwrap(),
-                move |request, cx| {
-                    assert_eq!(request, HandoffRequest::Show);
+                move |handoff, cx| {
+                    assert_eq!(handoff.request, HandoffRequest::Show);
                     crate::ui::show_main_window(&mut main.borrow_mut(), &state, &deps, cx);
+                    handoff.done();
                 },
                 cx,
             )

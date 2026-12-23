@@ -18,7 +18,7 @@
 //!   Each request is tried twice by [`complete_with_fallback`]; the reply must
 //!   name every requested segment exactly once ([`check_translation`]).
 //! - **One destination.** The default provider is resolved once when the
-//!   job is requested ([`resolve_destination`]) and pinned in the job input
+//!   job is requested ([`resolve_destination_for`]) and pinned in the job input
 //!   with its consent binding: every request goes to that provider and model,
 //!   never to a fallback vendor, and the dispatch gate re-reads consent
 //!   before each of them.
@@ -118,13 +118,6 @@ pub fn resolve_destination_for(
         provider,
         confirmation,
     })
-}
-
-/// The first usable provider of the profile's `llm` list (or, without a
-/// list, of the consented ones) and its consent binding. Fails
-/// (`invalid_input` / `consent_required`) when none is enabled with consent.
-pub fn resolve_destination(config: &Config, registry: &ProviderRegistry) -> Result<Destination> {
-    resolve_destination_for(config, registry, None)
 }
 
 /// Input of a translation job:

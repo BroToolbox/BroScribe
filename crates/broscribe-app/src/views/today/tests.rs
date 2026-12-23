@@ -838,7 +838,10 @@ mod cases {
         );
         assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
         assert_eq!(
-            broscribe_core::ops::meeting_needs_names_count(&library, &saved, &meeting).unwrap(),
+            broscribe_core::ops::meeting_voice_review(&library, &saved, &meeting)
+                .unwrap()
+                .needs_names
+                .len(),
             2
         );
         let (width, height) = (pixels(1440.), pixels(900.));
@@ -3343,7 +3346,10 @@ mod cases {
         );
         assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
         assert_eq!(
-            ops::meeting_needs_names_count(&lib, &config, &meeting).unwrap(),
+            ops::meeting_voice_review(&lib, &config, &meeting)
+                .unwrap()
+                .needs_names
+                .len(),
             2
         );
     }

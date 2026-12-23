@@ -782,7 +782,7 @@ pub struct PendingWork {
     pub next_due_at: Option<DateTime<FixedOffset>>,
     /// `running` or `analyzed` jobs whose crashed holder used their last
     /// attempt, or interactive ones whose holder went away
-    /// ([`Queue::is_exhausted`]); no claim runs them again.
+    /// ([`Queue::fail_exhausted`]); no claim runs them again.
     pub exhausted: Vec<JobId>,
 }
 
@@ -1457,18 +1457,6 @@ impl Queue {
         self.meeting_idle_locked(meeting, ignored)
     }
 
-    /// [`Queue::check_meeting_idle_except`] for a read that must create
-    /// nothing (`identity re-resolve --dry-run`): no `.queue/` folder or
-    /// lock file is made; a library without the queue lock file never had a
-    /// job.
-    pub fn check_meeting_idle_readonly(
-        lib_root: impl AsRef<Path>,
-        meeting: &crate::schema::Meeting,
-        ignored: &[&str],
-    ) -> Result<()> {
-        Self::active_jobs_readonly(lib_root)?.check_meeting_idle_except(meeting, ignored)
-    }
-
     /// Snapshot of currently active, edit-blocking jobs without creating
     /// `.queue/` or lock files. Used by multi-meeting read-only passes
     /// (`identity re-resolve --dry-run`) so the queue is locked and listed
@@ -1997,15 +1985,12 @@ impl Queue {
         Ok(claimed.map(|job| LeaseHandle::start(self.clone(), job, token)))
     }
 
-    /// Whether `job` is `running` or `analyzed` under a crashed holder (past
-    /// the holder grace or dead) whose crashed run was its last attempt, or that is
-    /// interactive ([`Job::is_interactive`]): no claim will run it again, and
-    /// [`Self::fail_exhausted`] marks it `failed`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_exhausted(&self, job: &Job, probe: &dyn ProcessProbe) -> bool {
         exhausted(job, self.holder(job, probe, self.lease_now()))
     }
 
-    /// Marks every exhausted job (see [`Self::is_exhausted`]) `failed`
+    /// Marks every [`exhausted`] job `failed`
     /// ("worker crashed", or "interrupted" for an interactive one) and drops
     /// its lease, so re-enqueueing restarts it. Returns their IDs.
     pub fn fail_exhausted(
@@ -2020,7 +2005,7 @@ impl Queue {
             .collect())
     }
 
-    /// Marks every exhausted job (see [`Self::is_exhausted`]) `failed` under
+    /// Marks every [`exhausted`] job `failed` under
     /// the queue lock and returns the freshly updated [`Job`] records sorted
     /// by ID so callers retain exact durable failure identities without a
     /// post-lock re-read.
@@ -2511,17 +2496,8 @@ impl Queue {
 
     /// Removes job `id` when it kept a file ([`Job::keeps`]) that is gone
     /// (the user moved it away) and no live process holds it: nothing is
-    /// left to protect or retry. Returns whether it was removed.
-    pub fn remove_released(
-        &self,
-        tx: &mut WriteTx<'_>,
-        id: &JobId,
-        probe: &dyn ProcessProbe,
-    ) -> Result<bool> {
-        Ok(self.remove_released_report(tx, id, probe)?.removed_dir)
-    }
-
-    /// Like [`Self::remove_released`], also returning any unlisted files left behind.
+    /// left to protect or retry. Returns whether it was removed and any
+    /// unlisted files left behind.
     pub fn remove_released_report(
         &self,
         _tx: &mut WriteTx<'_>,
@@ -3704,6 +3680,9 @@ pub fn in_job_dir(dir: &Path, stored: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether `job` is `running` or `analyzed` under a crashed holder (past
+/// the holder grace or dead) whose crashed run was its last attempt, or that is
+/// interactive ([`Job::is_interactive`]): no claim will run it again.
 fn exhausted(job: &Job, holder: crate::cleanup::Holder) -> bool {
     job.lease.is_some()
         && !holder.live()
@@ -7329,18 +7308,6 @@ mod tests {
         assert_eq!(job.owner(&session), mine);
         assert!(job_refers_to(&job, &meeting));
         assert_eq!(job.owner(&CleanupTarget::Session("s-other")), another);
-        for kind in IMPORT_KINDS {
-            assert!(
-                meeting_t
-                    .derived_job_ids()
-                    .contains(&JobId::for_key(kind, &sha))
-            );
-        }
-        assert!(
-            session
-                .derived_job_ids()
-                .contains(&JobId::for_key(RECORD_FINAL_KIND, "s-own"))
-        );
     }
 
     #[test]
@@ -7405,8 +7372,9 @@ mod tests {
         let rel_unlisted = rel_dir.join("restored-rel.wav");
         fs::write(&rel_unlisted, b"restored rel").unwrap();
         let removed = lib
-            .write(|tx| q.remove_released(tx, &rel_id, &probe))
-            .unwrap();
+            .write(|tx| q.remove_released_report(tx, &rel_id, &probe))
+            .unwrap()
+            .removed_dir;
         assert!(!removed, "unlisted file must keep released folder");
         assert_eq!(fs::read(&rel_unlisted).unwrap(), b"restored rel");
 

@@ -398,6 +398,28 @@ mod tests {
     }
 
     #[test]
+    fn each_system_gets_its_own_names() {
+        use broscribe_platform::HostPlatform::{Linux, MacOs, Windows};
+        for (host, store, files) in [
+            (MacOs, "Keychain", "Finder"),
+            (Windows, "Windows Credential Manager", "File Explorer"),
+            (Linux, "system keyring", "file manager"),
+        ] {
+            let en = Locale::EnUs;
+            assert_eq!(secret_store_name_in(en, host), store);
+            assert_eq!(reveal_label_in(en, host), format!("Show in {files}"));
+            assert_eq!(
+                reveal_recording_in(en, host),
+                format!("Show recording in {files}")
+            );
+            assert_eq!(
+                reveal_folder_in(en, host),
+                format!("Show folder in {files}")
+            );
+        }
+    }
+
+    #[test]
     fn formatter_is_single_pass_and_handles_escaped_braces() {
         // A substituted value containing another placeholder token is never re-interpolated.
         let rendered = fmt_in(

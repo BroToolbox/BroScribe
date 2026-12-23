@@ -28,30 +28,6 @@ pub enum HostPlatform {
     Linux,
 }
 
-impl HostPlatform {
-    pub fn secret_store_name(self) -> &'static str {
-        match self {
-            Self::MacOs => "Keychain",
-            Self::Windows => "Windows Credential Manager",
-            Self::Linux => "system keyring",
-        }
-    }
-
-    pub fn reveal_label(self) -> &'static str {
-        match self {
-            Self::MacOs => "Show in Finder",
-            Self::Windows => "Show in File Explorer",
-            Self::Linux => "Show in file manager",
-        }
-    }
-
-    /// The reveal command with the object named, for use in contextual UI.
-    pub fn reveal_object_label(self, object: &str) -> String {
-        self.reveal_label()
-            .replacen("Show in ", &format!("Show {object} in "), 1)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsPane {
     Microphone,

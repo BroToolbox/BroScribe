@@ -2540,11 +2540,8 @@ impl WriteTx<'_> {
     /// canonical data loss. Once `.index/pending.json` is recorded, any failure
     /// mid-batch rolls back newly added marks for unwritten profiles while
     /// preserving marks for published profiles and pre-existing pending items.
-    pub fn save_people_batch(&mut self, batch: &[(&Person, &str)]) -> Result<()> {
-        self.save_people_batch_returning(batch).map(|_| ())
-    }
-
-    /// Saves a batch of person profiles and returns each persisted [`Person`]
+    ///
+    /// Returns each persisted [`Person`]
     /// with its finalized canonical `hue` populated so callers can pass them
     /// directly to [`crate::index::Index::upsert_saved_people`] without
     /// re-reading every `person.md` from disk.
@@ -2778,12 +2775,6 @@ impl WriteTx<'_> {
         self.state().people = None;
         removed?;
         Ok(left)
-    }
-
-    /// Removes `people/<id>/` with its notes and voiceprints; never removes
-    /// unlisted files or audio samples.
-    pub fn delete_person_dir(&mut self, id: &PersonId) -> Result<()> {
-        self.delete_person_dir_listed(id, &[]).map(|_| ())
     }
 
     /// Removes the temporary files interrupted atomic writes left in
@@ -3458,12 +3449,14 @@ mod tests {
         assert!(receipt.is_file());
         assert!(dir.is_dir());
         assert!(lib.write(|_| Ok(())).is_err());
-        let deleted = crate::lifecycle::confirm_delete_meeting(
+        let deleted = crate::lifecycle::delete_meeting_with_actions(
             &lib,
             &Probe(1),
             &opts,
             &meeting.id,
-            plan.preview_confirmation.as_deref().unwrap(),
+            Some(plan.preview_confirmation.as_deref().unwrap()),
+            crate::lifecycle::DeleteActionChoice::default(),
+            || Ok(()),
         )
         .unwrap();
         assert_eq!(deleted.state, crate::lifecycle::DeleteState::Deleted);
@@ -3666,7 +3659,8 @@ mod tests {
         assert_eq!(back, a);
         assert_eq!(notes, "Prefers mornings.\n");
 
-        lib.write(|tx| tx.delete_person_dir(&a.id)).unwrap();
+        lib.write(|tx| tx.delete_person_dir_listed(&a.id, &[]))
+            .unwrap();
         assert_eq!(lib.load_person(&a.id).unwrap_err().code(), "not_found");
         assert!(lib.load_voiceprints(&a.id).unwrap().embeddings.is_empty());
     }
@@ -4541,7 +4535,7 @@ mod tests {
         let p2 = Person::new(id2.clone(), "Two Unwritten");
         fsutil::fail_next_dir_sync_for(Some(paths::PERSON_MD));
         let err = lib
-            .write(|tx| tx.save_people_batch(&[(&p1, "notes one"), (&p2, "notes two")]))
+            .write(|tx| tx.save_people_batch_returning(&[(&p1, "notes one"), (&p2, "notes two")]))
             .unwrap_err();
         assert_eq!(err.code(), "io");
 
@@ -4568,8 +4562,10 @@ mod tests {
         assert!(!pending_people.contains(&id2.as_str()));
 
         // A clean retry saves p0 (preserving its hue & notes) and p2 (getting hue 3).
-        lib.write(|tx| tx.save_people_batch(&[(&p0, "keep zero notes"), (&p2, "notes two")]))
-            .unwrap();
+        lib.write(|tx| {
+            tx.save_people_batch_returning(&[(&p0, "keep zero notes"), (&p2, "notes two")])
+        })
+        .unwrap();
         let (loaded0, notes0) = lib.load_person_with_notes(&id0).unwrap();
         let (loaded2, notes2) = lib.load_person_with_notes(&id2).unwrap();
         assert_eq!(loaded0.hue, Some(1));

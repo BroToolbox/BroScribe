@@ -2183,12 +2183,6 @@ impl Config {
         edit(&Self::load(data_dir)?)
     }
 
-    /// Adds one recognition hint and reports whether the word list changed.
-    pub fn add_hotword(&mut self, word: &str) -> Result<bool> {
-        let trimmed = Self::hotword_text(word)?.ok_or_else(Self::invalid_hotword)?;
-        Ok(Self::insert_hotword(&mut self.hotwords, trimmed))
-    }
-
     /// Trim editor rows and keep the first occurrence of each exact hint.
     pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
         let mut normalized = Vec::new();
@@ -2218,18 +2212,6 @@ impl Config {
         Error::InvalidInput(
             "Supply a word or phrase on one line, without control characters.".into(),
         )
-    }
-
-    fn insert_hotword(words: &mut Vec<String>, trimmed: &str) -> bool {
-        let folded = trimmed.to_lowercase();
-        if words
-            .iter()
-            .any(|saved| saved.trim().to_lowercase() == folded)
-        {
-            return false;
-        }
-        words.push(trimmed.to_owned());
-        true
     }
 
     /// Removes a saved recognition hint by its exact text.

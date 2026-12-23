@@ -58,7 +58,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
 #[cfg(test)]
 use std::rc::Rc;
 use std::time::Duration;
@@ -131,11 +130,6 @@ pub fn job_state_in(
         Err(Error::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub fn job_state(lib_root: &Path, id: &JobId) -> Result<Option<(JobState, Option<String>)>> {
-    let queue = Queue::open_existing(lib_root)?;
-    job_state_in(queue.as_ref(), id)
 }
 
 /// `enrich <meeting> --queue --provider <id> [--model <m>]
@@ -212,10 +206,6 @@ pub fn elapsed_text(seconds: i64) -> String {
 }
 
 /// "Queued · N jobs ahead".
-pub fn queued_text(ahead: usize) -> String {
-    queued_text_in(Locale::EnUs, ahead)
-}
-
 fn queued_text_in(locale: Locale, ahead: usize) -> String {
     if ahead == 0 {
         i18n::t_in(locale, Key::FeedbackGenerationNext).to_owned()
@@ -226,24 +216,11 @@ fn queued_text_in(locale: Locale, ahead: usize) -> String {
 
 /// "Generating with <provider> · <model>" (live status, without the 1 Hz
 /// elapsed timer so screen readers are not interrupted every second).
-pub fn running_status_text(provider: &str, model: &str) -> String {
-    running_status_text_in(Locale::EnUs, provider, model)
-}
-
 fn running_status_text_in(locale: Locale, provider: &str, model: &str) -> String {
     i18n::fmt_in(
         locale,
         Key::FeedbackGenerationRunningWith,
         &[("provider", provider), ("model", model)],
-    )
-}
-
-/// "Generating with <provider> · <model> · m:ss".
-pub fn running_text(provider: &str, model: &str, elapsed_s: i64) -> String {
-    format!(
-        "{} · {}",
-        running_status_text(provider, model),
-        elapsed_text(elapsed_s)
     )
 }
 
@@ -471,9 +448,7 @@ pub enum GenerationFailure {
 impl GenerationFailure {
     fn text_in(&self, locale: Locale, target: &GenerationTarget) -> String {
         match self {
-            Self::Refused { error, provider } => {
-                refusal_text_in(locale, error, target, Some(provider))
-            }
+            Self::Refused { error, provider } => refusal_text_in(locale, error, target, provider),
             Self::Stored(stored) => generation_failure_in(
                 locale,
                 target,
@@ -500,11 +475,6 @@ impl Phase {
     }
 }
 
-/// What a refusal of the queueing command means to the user.
-pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
-    refusal_text_in(Locale::EnUs, e, target, None)
-}
-
 // Enrich uses the shared preview token. Template runs report a consent
 // refusal instead. Only interpret preview_changed in the submit context.
 fn approval_changed(error: &CliError, target: &GenerationTarget) -> bool {
@@ -513,11 +483,12 @@ fn approval_changed(error: &CliError, target: &GenerationTarget) -> bool {
             && error.code == broscribe_core::confirmation::CHANGED_CODE)
 }
 
+/// What a refusal of the queueing command means to the user.
 fn refusal_text_in(
     locale: Locale,
     e: &CliError,
     target: &GenerationTarget,
-    provider: Option<&str>,
+    provider: &str,
 ) -> String {
     match e.code.as_str() {
         "library_busy" => match target {
@@ -533,32 +504,24 @@ fn refusal_text_in(
         _ if approval_changed(e, target) => {
             i18n::t_in(locale, Key::FeedbackCauseProviderChanged).to_owned()
         }
-        "consent_required" => match provider {
-            Some(provider) => generation_failure_in(
+        "consent_required" => generation_failure_in(
+            locale,
+            target,
+            &i18n::fmt_in(
                 locale,
-                target,
-                &i18n::fmt_in(
-                    locale,
-                    Key::FeedbackGenerationProviderOff,
-                    &[("provider", provider)],
-                ),
+                Key::FeedbackGenerationProviderOff,
+                &[("provider", provider)],
             ),
-            None => i18n::t_in(locale, Key::FeedbackGenerationConsent).to_owned(),
-        },
+        ),
         _ => generation_failure_in(locale, target, &e.user_text_in(locale)),
     }
 }
 
-/// English compatibility helper for callers that already have a safe cause.
-pub fn generation_failure(target: &GenerationTarget, cause: &str) -> String {
-    generation_failure_in(
-        Locale::EnUs,
-        target,
-        crate::generation::generation_recovery(cause, target.kind()),
-    )
-}
-
-fn generation_failure_in(locale: Locale, target: &GenerationTarget, cause: &str) -> String {
+pub(super) fn generation_failure_in(
+    locale: Locale,
+    target: &GenerationTarget,
+    cause: &str,
+) -> String {
     let what = match target {
         GenerationTarget::Summary => {
             i18n::t_in(locale, Key::FeedbackGenerationSummaryFailed).to_owned()
@@ -3765,6 +3728,7 @@ mod tests {
     use broscribe_platform::fakes::FakeProcessProbe;
     use gpui::{TestAppContext, WindowHandle};
     use serde_json::json;
+    use std::path::Path;
 
     use super::*;
     use crate::jobs::{ProgressEvent, ProgressEventKind, WorkerBatch, WorkerMsg};
@@ -3884,7 +3848,8 @@ mod tests {
 
         let busy = CliError::answered("library_busy", "x");
         assert!(
-            refusal_text(&busy, &GenerationTarget::Summary).contains("already being generated")
+            refusal_text_in(Locale::EnUs, &busy, &GenerationTarget::Summary, "Synthetic")
+                .contains("already being generated")
         );
     }
 
@@ -3900,7 +3865,7 @@ mod tests {
         );
         for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
             assert_eq!(
-                refusal_text_in(locale, &approved, &template, Some("Synthetic")),
+                refusal_text_in(locale, &approved, &template, "Synthetic"),
                 i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
             );
             let changed = broscribe_core::Error::ConsentRequired(
@@ -3908,7 +3873,7 @@ mod tests {
             );
             let changed = CliError::answered(changed.code(), changed.to_string());
             assert_eq!(
-                refusal_text_in(locale, &changed, &template, Some("Synthetic")),
+                refusal_text_in(locale, &changed, &template, "Synthetic"),
                 i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
             );
             let stored = GenerationFailure::Stored(format!(
@@ -3940,12 +3905,12 @@ mod tests {
         assert_eq!(elapsed_text(83), "1:23");
         assert_eq!(elapsed_text(-5), "0:00");
         assert_eq!(elapsed_text(3_725), "1:02:05");
-        assert_eq!(queued_text(0), "Queued · next to run");
-        assert_eq!(queued_text(1), "Queued · 1 job ahead");
-        assert_eq!(queued_text(3), "Queued · 3 jobs ahead");
+        assert_eq!(queued_text_in(Locale::EnUs, 0), "Queued · next to run");
+        assert_eq!(queued_text_in(Locale::EnUs, 1), "Queued · 1 job ahead");
+        assert_eq!(queued_text_in(Locale::EnUs, 3), "Queued · 3 jobs ahead");
         assert_eq!(
-            running_text("Synthetic Agent", "alpha-1", 83),
-            "Generating with Synthetic Agent · alpha-1 · 1:23"
+            running_status_text_in(Locale::EnUs, "Synthetic Agent", "alpha-1"),
+            "Generating with Synthetic Agent · alpha-1"
         );
         let mut config = Config::default();
         assert_eq!(
@@ -4622,7 +4587,10 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(job_state(f.lib.root(), &f.job).unwrap(), None);
+        assert_eq!(
+            job_state_in(Queue::open_existing(f.lib.root()).unwrap().as_ref(), &f.job).unwrap(),
+            None
+        );
     }
 
     #[gpui::test]

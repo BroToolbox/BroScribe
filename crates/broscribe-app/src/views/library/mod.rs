@@ -4582,7 +4582,10 @@ mod tests {
                 .filter(|node| node.role == "MenuItem")
                 .map(|node| node.name.as_str())
                 .collect();
-            let reveal = broscribe_platform_native::NativePlatform::host_platform().reveal_label();
+            let reveal = crate::i18n::reveal_label_in(
+                crate::i18n::Locale::EnUs,
+                broscribe_platform_native::NativePlatform::host_platform(),
+            );
             for label in [
                 "Open",
                 "Rename",
@@ -4640,7 +4643,10 @@ mod tests {
                 crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
             cx.bind_keys(keys);
         });
-        let reveal = broscribe_platform_native::NativePlatform::host_platform().reveal_label();
+        let reveal = crate::i18n::reveal_label_in(
+            crate::i18n::Locale::EnUs,
+            broscribe_platform_native::NativePlatform::host_platform(),
+        );
         let commands = [
             "Open",
             "Rename",

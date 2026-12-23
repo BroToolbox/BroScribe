@@ -32,9 +32,46 @@ pub struct AgentSpec {
 pub fn registry() -> &'static [AgentSpec] {
     static REGISTRY: OnceLock<Vec<AgentSpec>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        // Embedded and checked by the CLI's `the_agent_registry_is_valid`.
+        // Embedded and checked by `the_agent_registry_is_valid`.
         toml::from_str::<Registry>(AGENTS_TOML)
             .map(|r| r.agent)
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agent_registry_is_valid() {
+        // A file that does not parse would leave `registry` empty.
+        let agents = toml::from_str::<Registry>(AGENTS_TOML).unwrap().agent;
+        let ids: Vec<&str> = agents.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude", "codex", "gemini", "agy", "cursor", "copilot", "opencode", "windsurf"
+            ]
+        );
+        for s in &agents {
+            assert!(!s.name.is_empty(), "{}", s.id);
+            assert!(
+                !s.binaries.is_empty() || !s.dirs.is_empty(),
+                "{}: no way to detect it",
+                s.id
+            );
+            assert!(s.skill.ends_with("/skills/broscribe"), "{}", s.id);
+            assert!(
+                !s.skill.starts_with('/') && !s.skill.contains(".."),
+                "{}",
+                s.id
+            );
+            assert_eq!(s.mcp_add.is_some(), s.mcp_remove.is_some(), "{}", s.id);
+            if let Some(add) = &s.mcp_add {
+                assert_eq!(add.iter().filter(|a| *a == "{cli}").count(), 1, "{}", s.id);
+                assert!(!s.binaries.is_empty(), "{}: MCP needs a binary", s.id);
+            }
+        }
+    }
 }
