@@ -2319,7 +2319,7 @@ fn copies_on_other_models(
         && sample.strength == Strength::Confirmed;
     let meeting = source.meeting_id.as_ref().filter(|_| unrecorded);
     let meeting = meeting.and_then(|id| lib.load_meeting_without_words(id).ok());
-    let track_of = |source| super::saved_voices::track_of(meeting.as_ref()?, source);
+    let track_of = |source| super::saved_voices::track_of(meeting.as_ref(), source);
     // A copy can lack the digest. Of unknown tracks it can be another voice.
     let copies = prints.embeddings.iter().filter(|e| {
         let (a, b) = (&e.source, source);
@@ -2393,14 +2393,8 @@ pub fn remove_voice_sample(
         && let Some(id) = &source.meeting_id
         && let Ok(meeting) = lib.load_meeting(id)
     {
-        source.speaker_track = match meeting.tracks.as_slice() {
-            [track] => Some(track.id.clone()),
-            _ if source.speaker_namespace == meeting.speaker_namespace => source
-                .speaker_id
-                .and_then(|id| meeting.speaker(id))
-                .map(|s| s.track.clone()),
-            _ => None,
-        };
+        let track = super::saved_voices::track_of(Some(&meeting), source);
+        source.speaker_track = track.map(str::to_owned);
     }
     vps.mark_removed(&removed);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {

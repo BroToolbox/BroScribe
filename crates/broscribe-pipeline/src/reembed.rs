@@ -1195,6 +1195,16 @@ mod tests {
             fx.lib
                 .write(|tx| tx.upsert_voiceprints(&person.id, vec![new.clone()]))
                 .unwrap();
+            // A later analysis found nobody. The track is still the only one.
+            fx.lib
+                .write(|tx| {
+                    tx.update_meeting(&out.meeting_id, |m| {
+                        m.speakers.clear();
+                        m.segments.clear();
+                        Ok(())
+                    })
+                })
+                .unwrap();
             let preview = ops::remove_voice_sample_preview(&fx.lib, &person.id, &new.id);
             assert_eq!(preview.unwrap().copies, 1);
             let (_, undo) = ops::with_index(&fx.lib, |tx, index| {

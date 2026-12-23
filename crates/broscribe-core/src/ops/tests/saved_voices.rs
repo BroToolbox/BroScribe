@@ -181,6 +181,10 @@ fn a_saved_voice_is_in_doubt_only_where_naming_would_refuse_it() {
     found_by_range.speaker_namespace = "earlier".into();
     let mut guessed = m.clone();
     guessed.speakers[2].assignment = Assignment::Auto;
+    let mut refused = m.clone();
+    refused.speakers[2].assignment = Assignment::None;
+    refused.speakers[2].person_id = None;
+    refused.speakers[2].rejected_person_ids = vec![pid(ANA)];
 
     let sample = |start, end| source(&m, Confirmation, start, end);
     let doubt = |doubt, start, end| Some((doubt, Some([start, end])));
@@ -223,7 +227,13 @@ fn a_saved_voice_is_in_doubt_only_where_naming_would_refuse_it() {
             &m,
             doubt(OtherVoice, 50.0, 52.0),
         ),
-        ("only guessed to be Bia", of_bia, &guessed, None),
+        ("only guessed to be Bia", of_bia.clone(), &guessed, None),
+        (
+            "said not to be Ana",
+            of_bia,
+            &refused,
+            doubt(OtherVoice, 50.0, 52.0),
+        ),
         (
             "long silence",
             sample(30.0, 42.0),
@@ -358,12 +368,38 @@ fn a_correction_anywhere_in_a_kept_sample_opens_it_again() {
     assert!(keep(&lib, &pause, MODEL).is_err());
 }
 
+/// A hint names no speaker, so its doubt says nothing of its owner's name.
+#[test]
+fn a_kept_hint_opens_again_when_its_owner_is_confirmed() {
+    let mut m = mixed_meeting();
+    m.segments = vec![
+        seg(0, 1, 0.0, "Line"),
+        seg(1, 1, 2.0, "Line"),
+        seg(2, 3, 4.0, "Line"),
+    ];
+    m.utterance_people.clear();
+    m.speakers.iter_mut().for_each(|s| s.clean_speech.clear());
+    let ana = std::mem::replace(&mut m.speakers[0], Speaker::new(sid(1), "t0"));
+    let (_tmp, lib) = library(&m, &[source(&m, VoiceprintKind::Hint, 0.0, 6.0)]);
+    let first = only_sample(&lib, MODEL);
+    keep(&lib, &first, MODEL).unwrap();
+    m.speakers[0].person_id = ana.person_id;
+    m.speakers[0].assignment = ana.assignment;
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let now = only_sample(&lib, MODEL);
+    assert_eq!((now.stretch, now.kept), (first.stretch, false));
+    assert!(keep(&lib, &first, MODEL).is_err());
+}
+
 /// Removing a hint takes along its copy on another voice model, but never a
 /// sample that can be another voice at the same seconds.
 #[test]
 fn only_the_same_audio_goes_with_a_removed_hint() {
     let m = mixed_meeting();
     let two = two_tracks(&m);
+    // One the hints do not name: theirs cannot be read.
+    let mut other = m.clone();
+    other.id = mid(MB);
     for (meeting, tracks, copies) in [
         (&m, [None, None], 1),
         (&m, [None, Some("t0")], 1),
@@ -371,6 +407,8 @@ fn only_the_same_audio_goes_with_a_removed_hint() {
         (&two, [Some("t0"), Some("t1")], 0),
         (&two, [None, Some("t0")], 0),
         (&two, [None, None], 0),
+        (&other, [Some("t0"), Some("t0")], 1),
+        (&other, [None, Some("t0")], 0),
     ] {
         let hint = |track: Option<&str>| VoiceprintSource {
             speaker_track: track.map(Into::into),

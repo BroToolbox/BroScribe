@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use super::{
     SampleOutlierDecision, SegmentAttribution, UserSpeakerEvidence, attribution::continues_turn,
-    effective_attribution, effective_speaker, has_saved_speech, identity_checks as checks,
-    identity_review::review_revision, is_own_speech, learnable_speech,
+    effective_attribution, effective_rejections, effective_speaker, has_saved_speech,
+    identity_checks as checks, identity_review::review_revision, is_own_speech, learnable_speech,
     review_voice_files::read_person_name, sample_of_speaker, transcript_edits as ranges,
 };
 use crate::{
@@ -127,15 +127,22 @@ pub fn check_saved_voices(
     Ok(out)
 }
 
-/// The track of a sample by its mark, its current speaker, or being the only.
-pub(super) fn track_of<'a>(meeting: &'a Meeting, source: &'a VoiceprintSource) -> Option<&'a str> {
+/// The track of a sample by its mark, else its speaker's or the only one of its
+/// meeting. Before tracks were listed there was one.
+pub(super) fn track_of<'a>(
+    meeting: Option<&'a Meeting>,
+    source: &'a VoiceprintSource,
+) -> Option<&'a str> {
+    if source.speaker_track.is_some() {
+        return source.speaker_track.as_deref();
+    }
+    let meeting = meeting?;
     let current = source.speaker_namespace == meeting.speaker_namespace;
     let speaker = source.speaker_id.filter(|_| current);
     let speaker = speaker.and_then(|id| meeting.speaker(id));
-    let one = meeting.tracks.len() <= 1;
-    let only = meeting.speakers.first().filter(|_| one);
-    let track = speaker.or(only).map(|s| &s.track);
-    source.speaker_track.as_ref().or(track).map(String::as_str)
+    let only = meeting.tracks.first().map_or("t0", |t| &t.id);
+    let only = (meeting.tracks.len() <= 1).then_some(only);
+    speaker.map(|s| s.track.as_str()).or(only)
 }
 
 /// A meeting with its lines, the user's names and each speaker's learnable
@@ -172,7 +179,7 @@ fn examine(
         stretch: None,
         kept: false,
     };
-    let track = scene.and_then(|s| track_of(&s.0, source));
+    let track = scene.and_then(|s| track_of(Some(&s.0), source));
     let Some(((meeting, lines, evidence, speech), track)) = scene.zip(track) else {
         return Ok(Some(found));
     };
@@ -192,14 +199,17 @@ fn examine(
     }
 
     let shown = owner.map(|s| effective_speaker(meeting, s.id));
-    // `None` for a voice of this person, else whom the user named it.
-    let other = |id: SpeakerId| {
-        let speaker = meeting.speaker(effective_speaker(meeting, id))?;
-        match speaker.named_person() {
-            Some(name) if name == person => None,
-            Some(name) if speaker.assignment == Assignment::Confirmed => Some(Some(name)),
-            _ => shown.is_some_and(|s| s != speaker.id).then_some(None),
-        }
+    // Whether a voice is someone else's, and the name the user gave it.
+    let voice = |id: SpeakerId| {
+        let speaker = meeting.speaker(effective_speaker(meeting, id));
+        let name = speaker.and_then(Speaker::named_person);
+        let named = speaker.is_some_and(|s| s.assignment == Assignment::Confirmed);
+        let stranger = shown.is_some_and(|shown| {
+            speaker.is_none_or(|s| s.id != shown)
+                || effective_rejections(meeting, shown).contains(person)
+        });
+        let other = name != Some(person) && (named || stranger);
+        (other, name.filter(|_| named))
     };
     let analysed = has_saved_speech(meeting, track);
     // What naming would refuse. An older analysis has only lines to go by.
@@ -207,7 +217,7 @@ fn examine(
     refused.retain(|&range| {
         let [start, end] = range.map(f64::from);
         owner.is_none_or(|s| {
-            other(s.id).is_some()
+            voice(s.id).0
                 || !(analysed && is_own_speech(&speech[&s.id], range))
                 || !evidence.allows_sample(s.id, person, start, end)
         })
@@ -215,31 +225,32 @@ fn examine(
     if refused.is_empty() {
         return Ok(None);
     }
-    // Speech with the person the user gave it to, and two voices at once.
-    let (mut own, mut named, mut both) = (Vec::new(), Vec::new(), Vec::new());
+    // Whose each stretch is: someone else's or not, or a line given to this
+    // person. With the user's name, and apart from two voices at once.
+    let (mut own, mut said, mut both) = (Vec::new(), Vec::new(), Vec::new());
     for s in speakers() {
-        match other(s.id) {
-            Some(who) => named.extend(s.clean_speech.iter().map(|&[a, b]| ((a, b), who))),
-            None => own.extend(&speech[&s.id]),
+        let (other, name) = voice(s.id);
+        for &[a, b] in &s.clean_speech {
+            said.push(((a, b), Some(other), name));
         }
+        own.extend(speech[&s.id].iter().filter(|_| !other));
     }
     for (segment, line) in meeting.segments.iter().zip(lines) {
         if segment.track == track {
-            let given = line.line_person().map(Some);
-            let who = given.or_else(|| segment.speaker.and_then(other));
-            named.extend(who.map(|who| ((segment.start, segment.end), who)));
+            let (other, name) = segment.speaker.map_or((false, None), voice);
+            let given = line.line_person();
+            let other = given.map_or(Some(other), |name| (name != person).then_some(true));
+            said.push(((segment.start, segment.end), other, given.or(name)));
             if owner.is_some() {
                 both.extend(segment.speech_overlap.iter().map(|&[a, b]| (a, b)));
             }
         }
     }
-    let of = |own: bool| -> Vec<_> {
-        let named = named
-            .iter()
-            .filter(|(_, who)| (*who == Some(person)) == own);
-        named.map(|&(range, _)| range).collect()
+    let of = |other| -> Vec<_> {
+        let said = said.iter().filter(|s| s.1 == other);
+        said.map(|s| s.0).collect()
     };
-    let (given, voices) = (of(true), of(false));
+    let (given, voices) = (of(None), of(Some(true)));
     own.extend(voices.iter().chain(&both));
     let (mut heard, mut quiet) = (Vec::new(), Vec::new());
     for stretch in refused {
@@ -263,9 +274,11 @@ fn examine(
     } else {
         return Ok(None);
     };
-    // A Keep accepts the names of all voices in the sample. Never shown.
-    named.retain(|&((a, b), _)| audio.iter().any(|&[from, to]| a < to && from < b));
-    let revision = review_revision(&(&print.id, track, &audio, &parts, named))?;
+    // A Keep accepts every name the user gave to a voice in the sample.
+    said.retain(|&((a, b), _, name)| {
+        name.is_some() && audio.iter().any(|&[from, to]| a < to && from < b)
+    });
+    let revision = review_revision(&(&print.id, track, &audio, &parts, said))?;
     let revision = format!("{REVISION}{revision}");
     let (key, value) = checks::saved_voice_entry(print, &revision);
     found.kept = kept.get(&key) == Some(&value);
