@@ -56,7 +56,8 @@ pub(crate) use header::RemoveMeetingTag;
 
 gpui::actions!(meeting_tabs, [NextMeetingTab, PreviousMeetingTab]);
 pub(crate) use saved_transcript::{
-    EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine, SplitTranscriptLine,
+    BookmarkTranscriptLine, EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine,
+    SplitTranscriptLine,
 };
 
 pub(crate) fn render(view: Option<&Entity<MeetingView>>) -> gpui::AnyElement {
@@ -984,8 +985,7 @@ pub(crate) enum MeetingEditKind {
     SplitLine,
     MergeLines,
     Notes,
-    AddBookmark,
-    RemoveBookmark,
+    Bookmark,
     KeepRecording,
     StopKeeping,
 }
@@ -1014,8 +1014,7 @@ impl MeetingEditKind {
             Self::SplitLine => Key::MeetingEditSplitLine,
             Self::MergeLines => Key::MeetingMergeTitle,
             Self::Notes => Key::MeetingNotesTitle,
-            Self::AddBookmark => Key::MeetingEditAddBookmark,
-            Self::RemoveBookmark => Key::MeetingEditRemoveBookmark,
+            Self::Bookmark => Key::MeetingLineBookmark,
             Self::KeepRecording => Key::MeetingEditKeepRecording,
             Self::StopKeeping => Key::MeetingEditStopKeeping,
         }
@@ -3136,6 +3135,7 @@ pub struct MeetingView {
     enrichment_scroll: ScrollHandle,
     translation: translation::Reading,
     follow_up_open: bool,
+    bookmark_dialog: Option<gpui::component::dialog::DialogId>,
     completed_reminders: Vec<broscribe_core::follow_up::TaskDraft>,
     notes: document::Notes,
     rail_scroll: ScrollHandle,
@@ -3513,6 +3513,7 @@ impl MeetingView {
             enrichment_scroll: ScrollHandle::new(),
             translation: translation::Reading::default(),
             follow_up_open: false,
+            bookmark_dialog: None,
             completed_reminders: Vec::new(),
             notes: document::Notes::new(window, cx),
             rail_scroll: ScrollHandle::new(),
@@ -3598,6 +3599,7 @@ impl MeetingView {
 
     pub(crate) fn dialog_open(&self) -> bool {
         self.follow_up_open
+            || self.bookmark_dialog.is_some()
             || self.export.is_some()
             || self.delete.is_some()
             || self.recording_options_open
@@ -17166,9 +17168,10 @@ mod lane_tests {
         let (meeting, visual, app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
             m.bookmarks = vec![mark(10., "First"), mark(40., "After the last line")];
         });
+        // A Mac has no key for the line menu, so the line has its own.
         visual.update(|_, cx| {
             let keys =
-                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::MacOs, cx);
             cx.bind_keys(keys);
         });
         let lib = app.read_with(visual, |state, _| state.library().clone());
@@ -17180,10 +17183,12 @@ mod lane_tests {
                 view.select_transcript_row(1, window, cx);
             });
             draw(visual);
-            visual.simulate_keystrokes("shift-f10");
-            let item = fixture::menu_item(visual, "Bookmark this line…").center();
-            visual.simulate_click(item, gpui::Modifiers::none());
+            visual.simulate_keystrokes("b");
             draw(visual);
+        };
+        let asking = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.has_active_dialog(cx))
         };
         open(visual);
         let required = ["Label (optional)", "Cancel", "Add bookmark"];
@@ -17192,14 +17197,28 @@ mod lane_tests {
         visual.run_until_parked();
         assert_eq!(saved().len(), 2);
 
+        // A refused label stays in the field, with the reason beside it.
         open(visual);
-        visual.simulate_input("Second");
+        visual.simulate_input(&"x".repeat(501));
         visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(asking(visual));
+        assert!(meeting.read_with(visual, |view, _| view.dialog_open()));
+        let tree = visual.update(draw_and_read);
+        let reason = tree.read(tree.find("bookmark-status")).1;
+        assert_eq!(
+            reason,
+            "Use at most 500 characters and no control characters."
+        );
+        assert_eq!(saved().len(), 2);
+        visual.simulate_keystrokes("backspace enter");
+        assert!(!asking(visual));
+        assert!(!meeting.read_with(visual, |view, _| view.dialog_open()));
+        meeting.update_in(visual, |view, window, _| {
+            assert_eq!(view.focused_transcript_row(window), Some(1));
+        });
         let all = [
             mark(10., "First"),
-            mark(10., "Second"),
+            mark(10., &"x".repeat(500)),
             mark(40., "After the last line"),
         ];
         assert_eq!(saved(), all);
@@ -17240,6 +17259,51 @@ mod lane_tests {
             visual.run_until_parked();
             assert_eq!(saved(), left);
         }
+
+        // Saved, but the index refused it: a warning, and Undo stays.
+        crate::test_support::reject_meeting_index_updates(&lib);
+        let undo = meeting.read_with(visual, |view, _| view.undo_edits.len());
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
+        kit::dialog_gate::click(visual, "marker-remove-0", gpui::Role::Button);
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(view.undo_edits.len(), undo + 1);
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Done(Key::MeetingVoiceIndexFailed));
+        });
+    }
+
+    #[gpui::test]
+    fn an_unfinished_meeting_shows_its_bookmarks_but_does_not_change_them(cx: &mut TestAppContext) {
+        let (meeting, visual, _app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.processing.status = ProcessingStatus::Provisional;
+            m.bookmarks = vec![broscribe_core::schema::Bookmark {
+                at_s: 10.,
+                label: None,
+            }];
+        });
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.focus_about(about::Section::Timeline, window, cx);
+        });
+        let tree = visual.update(draw_and_read);
+        let remove = &tree.nodes[tree.find("marker-remove-0")];
+        assert_eq!(
+            remove.description,
+            "Wait for this meeting to finish processing."
+        );
+        meeting.update_in(visual, |view, window, cx| {
+            view.select_transcript_row(1, window, cx);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("b");
+        draw(visual);
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     #[gpui::test]

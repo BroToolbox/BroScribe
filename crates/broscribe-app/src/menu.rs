@@ -502,9 +502,7 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                 TrayItem::Recording(RecordingOperation::Bookmark) => {
                     i18n::t_menu_in(locale, MenuKey::MenuRecordingAddBookmark, mac).into()
                 }
-                TrayItem::Recording(RecordingOperation::Note) => {
-                    unreachable!("a note needs its text field")
-                }
+                TrayItem::Recording(_) => unreachable!("a note needs its text field"),
                 TrayItem::StartAgent
                     if matches!(agent, None | Some(AgentStartStatus::Connecting)) =>
                 {
