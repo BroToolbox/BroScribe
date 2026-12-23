@@ -77,7 +77,6 @@
   "generate.needs_provider": "Les résumés nécessitent un fournisseur d’IA",
   "generate.providers_off": "Les fournisseurs d’IA sont désactivés par défaut. Activez-en un pour obtenir un résumé, les décisions et les actions. Aucun envoi avant la génération.",
   "generate.questions": "Lister les questions en suspens",
-  "generate.ready": "{provider} peut générer un résumé, les décisions et les actions à partir de cette transcription.",
   "generate.refresh_hint": "Obtenir la liste actuelle des modèles du fournisseur",
   "generate.regenerate": "Générer à nouveau",
   "generate.regenerate_title": "Générer à nouveau le résumé, les décisions et les actions",
@@ -2257,10 +2256,6 @@
   "meeting.identity.conflict": "Certains noms ne concordent pas.",
   "meeting.identity.conflict_help": "Vérifiez les voix concernées dans « Qui a parlé ».",
   "meeting.identity.landmark": "Réunion : {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voix à nommer.",
-    "other": "{n} voix à nommer."
-  },
   "meeting.line.already_original": "Le texte d’origine était déjà affiché.",
   "meeting.line.bookmark": "Signet",
   "meeting.line.control_click": "Contrôle + clic",
@@ -2408,7 +2403,6 @@
   "meeting.voice.name_at": "Nommer la ligne à {time}",
   "meeting.voice.name_for": "Nommer… {voice}",
   "meeting.voice.name_for_line": "Nom pour la ligne à {time}",
-  "meeting.voice.name_line": "Nommer cette ligne",
   "meeting.voice.new": "Nouvelle voix ({voice})",
   "meeting.voice.no_audio": "Aucun enregistrement à lire.",
   "meeting.voice.no_recording": "Impossible de lire les extraits vocaux. Cette réunion n’a pas d’enregistrement.",
@@ -3439,26 +3433,6 @@
   "nav.actions": "Actions",
   "nav.activity": "Activité",
   "nav.activity_with_status": "Activité, {status}",
-  "nav.activity.running": {
-    "one": "{n} en cours",
-    "other": "{n} en cours"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} en attente",
-    "other": "{n} en attente"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} attend votre confirmation",
-    "other": "{n} attendent votre confirmation"
-  },
-  "nav.activity.failed": {
-    "one": "{n} en échec",
-    "other": "{n} en échec"
-  },
-  "nav.activity.attention": {
-    "one": "{n} demande votre attention",
-    "other": "{n} demandent votre attention"
-  },
   "library.list.title": "Bibliothèque",
   "library.list.controls_aria": "Filtres et tri des réunions",
   "library.list.search": "Rechercher dans les filtres",
@@ -5296,7 +5270,6 @@
     "other": "Faible similarité vocale pour {below} des {n} enregistrements de référence."
   },
   "people.section.closer": "Voix plus proche de celle de {name} · similarité {score}.",
-  "people.section.voice_number": "Voix {number}",
   "people.section.source_title": "{kind} · « {title} »",
   "people.section.find_directory": "Chercher dans l’annuaire…",
   "people.section.directory_title": "Chercher dans l’annuaire",
@@ -5527,7 +5500,6 @@
   "review.choose": "Choisissez qui est {voice}",
   "review.dismiss_group": "Écartez les voix sélectionnées sans les nommer. Vous pourrez les restaurer dans Écartés.",
   "review.dismiss_help": "Écartez {voice} sans la nommer. Vous pourrez la restaurer dans Écartés.",
-  "review.more": "Plus",
   "review.more_for": "Autres options pour {speaker}",
   "review.more_actions": "Autres actions",
   "review.restore_help": "Remettre {label} dans la file de révision",
@@ -5764,7 +5736,6 @@
   "review.redo_dismiss_error": "Impossible de rétablir la mise à l’écart.",
   "review.undo_dismiss_error": "Impossible d’annuler la mise à l’écart.",
   "review.undid_live": "Attribution du nom pendant l’enregistrement annulée.",
-  "review.short_failed": "Impossible d’écarter les voix courtes.",
   "review.occurrences": {
     "one": "{n} occurrence",
     "other": "{n} occurrences"
