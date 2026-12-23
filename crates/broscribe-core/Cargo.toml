@@ -11,6 +11,9 @@ publish.workspace = true
 # Workspace dev-dependency speedup. With debug assertions off, the feature
 # leaves normal file and SQLite sync enabled, including in release benchmarks.
 test-no-fsync = []
+# Source checks of the deletion rules (`cleanup::source_checks`). Enabled only
+# through dev-dependencies; never active in shipping binaries.
+test-support = []
 
 [dependencies]
 base64.workspace = true

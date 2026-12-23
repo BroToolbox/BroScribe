@@ -54,6 +54,7 @@ serde_json.workspace = true
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribe-platform-native = { workspace = true, features = ["test-support"] }
+broscribe-updates = { workspace = true, features = ["test-support"] }
 # Inject index failures after a meeting write in isolated GPUI tests.
 rusqlite.workspace = true
 proptest = "=1.12.0"
