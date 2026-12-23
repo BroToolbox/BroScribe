@@ -217,22 +217,23 @@ impl LibraryRows {
         }
         // An interrupted manual write can be repaired on this read. If it
         // can't, leave recent meetings and review work available.
-        let (index, actions_current) = match Index::open_for_actions(lib) {
-            Ok(index) => (index, Ok(())),
-            Err(error) => (
+        let opened = Index::open_for_actions(lib);
+        // One read of the profiles says who "Me" is and names people below.
+        let profiles = lib.list_people();
+        let (index, actions) = match opened {
+            Ok(index) => {
+                let actions = profiles.as_ref().ok().and_then(|people| {
+                    let read = || read_actions(&index, people);
+                    index.read_snapshot_without_vectors(read).ok()
+                });
+                (index, actions)
+            }
+            Err(_) => (
                 Index::open_unmigrated(lib.root()).map_err(IndexProblem::unreadable)?,
-                Err(error),
+                None,
             ),
         };
         let index = index.with_review_config(config);
-        let profiles = index.list_people().map_err(IndexProblem::unreadable)?;
-        let me = profiles
-            .iter()
-            .filter(|person| person.is_self)
-            .min_by(|a, b| a.id.cmp(&b.id));
-        let actions = actions_current.and_then(|()| {
-            index.read_snapshot_without_vectors(|| read_actions(&index, me.map(|me| &me.id)))
-        });
         let day = crate::views::library::LibraryFilters {
             date: Some(crate::views::library::DateFilter::Today),
             ..Default::default()
@@ -256,18 +257,17 @@ impl LibraryRows {
         } else {
             recent_hits(&index).map_err(IndexProblem::unreadable)?
         };
+        let profiles = profiles.unwrap_or_default();
         let names = ReviewNames {
-            unnamed_self: me
-                .filter(|me| me.name.trim().is_empty())
-                .map(|me| me.id.clone()),
+            unnamed_self: profiles
+                .iter()
+                .find(|p| p.is_self && p.name.trim().is_empty())
+                .map(|p| p.id.clone()),
         };
-        let people = PeopleLookup::new(profiles.into_iter().map(|person| Person {
-            is_self: person.is_self,
-            ..Person::new(person.id, person.name)
-        }));
+        let people = PeopleLookup::new(profiles);
         // Read each card from its indexed folder. One folder scan serves the
-        // cards that moved. A missing or unreadable meeting still gets its
-        // indexed row, just without a preview.
+        // cards that are elsewhere. A missing or unreadable meeting still gets
+        // its indexed row, just without a preview.
         let mut lookup = None;
         let recent = hits
             .into_iter()
@@ -294,7 +294,7 @@ impl LibraryRows {
                 }
             })
             .collect();
-        let action_error = actions.is_err();
+        let action_error = actions.is_none();
         let (review, speakers_to_check) = if include_review {
             ops::review_work(lib, config)
                 .map(|work| {
@@ -352,10 +352,10 @@ fn preview(text: &str) -> String {
     )
 }
 
-fn read_actions(index: &Index, me: Option<&PersonId>) -> Result<ActionPreview> {
+fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
     let today = index.open_actions_due_on(chrono::Local::now().date_naive())?;
-    let (total, items) = match me {
-        Some(me) => index.open_action_preview(me.clone(), ACTION_PREVIEW_LIMIT)?,
+    let (total, items) = match people.iter().find(|person| person.is_self) {
+        Some(me) => index.open_action_preview(me.id.clone(), ACTION_PREVIEW_LIMIT)?,
         None => (0, Vec::new()),
     };
     Ok(ActionPreview {
