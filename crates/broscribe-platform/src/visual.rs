@@ -233,25 +233,30 @@ impl VisualCache {
     /// allows it: one never read, else the one read longest ago. A name still
     /// fresh is not read again. In a call with more unnamed tiles than fit in
     /// [`OCR_CACHE_TTL`], every tile gets its turn, up to [`CACHE_CAP`] tiles.
+    /// An error when `epoch` is stale: its frame is not read any more.
     fn next_ocr(
         &self,
+        epoch: u64,
         tiles: impl Iterator<Item = TileCacheKey>,
         now: Instant,
-    ) -> Option<TileCacheKey> {
+    ) -> std::result::Result<Option<TileCacheKey>, CaptureAbort> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cache_epoch != epoch {
+            return Err(CaptureAbort::Stale);
+        }
         if guard
             .last_ocr
             .is_some_and(|last| now.duration_since(last) < MIN_OCR_INTERVAL)
         {
-            return None;
+            return Ok(None);
         }
         let read_at = |key: &TileCacheKey| guard.ocr_cache.get(key).map(|(at, _)| *at);
-        tiles
+        Ok(tiles
             .filter(|key| read_at(key).is_none_or(|at| now.duration_since(at) > OCR_CACHE_TTL))
-            .min_by_key(read_at)
+            .min_by_key(read_at))
     }
 
     /// Records a fresh OCR observation for `key` if `epoch` is still current.
@@ -302,12 +307,13 @@ impl VisualCache {
             pixel_crop_bounds(window_frame, local, image_size)
         };
         let mut next_ocr = self.next_ocr(
+            epoch,
             queries
                 .iter()
                 .filter(|q| q.needs_name && bounds(nameplate_crop(q.frame)).is_some())
                 .map(|q| TileCacheKey::of(pid, q)),
             now,
-        );
+        )?;
         let mut results = Vec::new();
         for query in queries {
             let key = TileCacheKey::of(pid, query);
@@ -787,7 +793,8 @@ mod tests {
         let mut order = Vec::new();
         for step in 0..98 {
             let now = start + Duration::from_secs(2) * step;
-            let next = cache.next_ocr(tiles.iter().cloned(), now).unwrap();
+            let next = cache.next_ocr(0, tiles.iter().cloned(), now);
+            let next = next.unwrap().unwrap();
             order.push(next.clone());
             let mut state = cache.state.lock().unwrap();
             state.last_ocr = Some(now);
@@ -797,7 +804,7 @@ mod tests {
         assert_eq!(order[49..], tiles, "then each again, oldest first");
         // The rate limit holds whatever is due.
         let soon = start + Duration::from_secs(2) * 97 + MIN_OCR_INTERVAL / 2;
-        assert_eq!(cache.next_ocr(tiles.iter().cloned(), soon), None);
+        assert_eq!(cache.next_ocr(0, tiles.iter().cloned(), soon), Ok(None));
     }
 
     /// One pass reads one nameplate, and never a tile outside the window.
@@ -824,11 +831,11 @@ mod tests {
         };
         let queries = [tile("outside", 900.0), tile("a", 0.0), tile("b", 200.0)];
         let mut reads = 0;
-        let mut pass = || {
+        let mut pass = |queries: &[VisualTileQuery]| {
             cache
                 .inspect_frame(
                     7,
-                    &queries,
+                    queries,
                     Instant::now(),
                     0,
                     window,
@@ -840,14 +847,22 @@ mod tests {
                         Some(format!("Synthetic {x}"))
                     },
                 )
-                .unwrap()
-                .into_iter()
-                .map(|r| (r.tile_id, r.ocr_name.unwrap()))
-                .collect::<Vec<_>>()
+                .map(|results| {
+                    let names = results.into_iter();
+                    let names = names.map(|r| (r.tile_id, r.ocr_name.unwrap()));
+                    names.collect::<Vec<_>>()
+                })
         };
         let named = [("a".to_owned(), "Synthetic 0".to_owned())];
-        assert_eq!(pass(), named);
-        assert_eq!(pass(), named, "the name is kept, the next turn must wait");
+        assert_eq!(pass(&queries).unwrap(), named);
+        assert_eq!(
+            pass(&queries).unwrap(),
+            named,
+            "the name is kept, the next turn must wait"
+        );
+        // A frame from before a stop and restart is not read.
+        cache.clear(None);
+        assert_eq!(pass(&queries[1..]), Err(CaptureAbort::Stale));
         assert_eq!(reads, 1);
     }
 
