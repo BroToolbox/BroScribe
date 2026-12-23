@@ -257,34 +257,34 @@ impl VisualCache {
         true
     }
 
-    /// Inspects all `queries` against a single captured tightly-packed RGBA8
-    /// window image, cropping badge and nameplate regions purely in memory and
-    /// invoking `recognize_ocr` only on uncached nameplate crops when rate
-    /// limits allow.
+    /// Inspects all `queries` against a single captured window image of
+    /// `image_size` pixels, purely in memory. `crop` reads one region of it, so
+    /// only badges and nameplates are ever converted; `recognize_ocr` runs
+    /// only on uncached nameplate crops when rate limits allow.
     #[allow(clippy::too_many_arguments)]
-    pub fn inspect_rgba_frame(
+    pub fn inspect_frame<C>(
         &self,
         pid: u32,
         queries: &[VisualTileQuery],
         now: Instant,
         epoch: u64,
         window_frame: AxRect,
-        rgba: &[u8],
-        img_w: usize,
-        img_h: usize,
-        mut recognize_ocr: impl FnMut(&[u8], usize, usize) -> Option<String>,
+        image_size: (usize, usize),
+        crop: impl Fn(PixelRect) -> Option<C>,
+        is_speaking: impl Fn(&C) -> bool,
+        mut recognize_ocr: impl FnMut(&C) -> Option<String>,
     ) -> std::result::Result<Vec<VisualTileResult>, CaptureAbort> {
+        let crop = |screen: AxRect| {
+            let local = to_window_local(screen, window_frame)?;
+            crop(pixel_crop_bounds(window_frame, local, image_size)?)
+        };
         let mut results = Vec::new();
         for query in queries {
             let key = TileCacheKey::of(pid, query);
             let mut speaking = false;
             if query.needs_speaking {
-                let screen_badge = badge_crop(query.frame, query.badge_frame);
-                if let Some(local) = to_window_local(screen_badge, window_frame)
-                    && let Some((crop, cw, ch)) = crop_rgba(rgba, img_w, img_h, window_frame, local)
-                {
-                    speaking = detect_speaking_badge(&crop, cw, ch);
-                }
+                speaking = crop(badge_crop(query.frame, query.badge_frame))
+                    .is_some_and(|badge| is_speaking(&badge));
                 if !self.record_speaking(epoch, key.clone(), speaking) {
                     return Err(CaptureAbort::Stale);
                 }
@@ -295,10 +295,9 @@ impl VisualCache {
                 if let Some(cached) = self.cached_ocr(epoch, &key, now)? {
                     ocr_name = cached;
                 } else if self.allow_ocr()
-                    && let Some(local) = to_window_local(nameplate_crop(query.frame), window_frame)
-                    && let Some((crop, cw, ch)) = crop_rgba(rgba, img_w, img_h, window_frame, local)
+                    && let Some(nameplate) = crop(nameplate_crop(query.frame))
                 {
-                    let recognized = recognize_ocr(&crop, cw, ch);
+                    let recognized = recognize_ocr(&nameplate);
                     if !self.record_ocr(epoch, key, recognized.clone()) {
                         return Err(CaptureAbort::Stale);
                     }
@@ -403,14 +402,16 @@ pub fn to_window_local(screen_crop: AxRect, window_frame: AxRect) -> Option<AxRe
     }
 }
 
+/// A region of a window image in pixels: `(x, y, width, height)`.
+pub type PixelRect = (usize, usize, usize, usize);
+
 /// Converts a window-local rect in logical points to clamped pixel coordinates
-/// `(px, py, pw, ph)` inside an image of size `(img_w, img_h)`.
-pub fn pixel_crop_bounds(
+/// inside an image of size `(img_w, img_h)`.
+fn pixel_crop_bounds(
     window_frame: AxRect,
     local_rect: AxRect,
-    img_w: usize,
-    img_h: usize,
-) -> Option<(usize, usize, usize, usize)> {
+    (img_w, img_h): (usize, usize),
+) -> Option<PixelRect> {
     if !window_frame.is_valid() || img_w == 0 || img_h == 0 {
         return None;
     }
@@ -425,29 +426,14 @@ pub fn pixel_crop_bounds(
     (pw >= 4 && ph >= 4).then_some((px, py, pw, ph))
 }
 
-/// Crops `local_rect` from a tightly packed RGBA8 window image purely in memory.
-pub fn crop_rgba(
-    full_rgba: &[u8],
-    img_w: usize,
-    img_h: usize,
-    window_frame: AxRect,
-    local_rect: AxRect,
-) -> Option<(Vec<u8>, usize, usize)> {
-    let expected = img_w.checked_mul(img_h)?.checked_mul(4)?;
-    if full_rgba.len() < expected {
-        return None;
+/// Copies one region out of a 32-bit image whose rows are `stride` bytes.
+pub fn crop_rows(image: &[u8], stride: usize, (x, y, w, h): PixelRect) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for row in y..y + h {
+        let start = row * stride + x * 4;
+        out.extend_from_slice(image.get(start..start + w * 4)?);
     }
-    let (px, py, pw, ph) = pixel_crop_bounds(window_frame, local_rect, img_w, img_h)?;
-    let mut out = vec![0u8; pw.checked_mul(ph)?.checked_mul(4)?];
-    let src_stride = img_w * 4;
-    let dst_stride = pw * 4;
-    for row in 0..ph {
-        let src_off = (py + row) * src_stride + px * 4;
-        let dst_off = row * dst_stride;
-        out[dst_off..dst_off + dst_stride]
-            .copy_from_slice(&full_rgba[src_off..src_off + dst_stride]);
-    }
-    Some((out, pw, ph))
+    Some(out)
 }
 
 /// Picks the single candidate window that unambiguously best overlaps `queries`.
@@ -667,7 +653,8 @@ mod tests {
         assert_eq!(name.width, 225.0);
 
         // Paint the badge at window-local (312, 110) in an 800x600 frame and
-        // verify crop_rgba + detect_speaking_badge recover it intact.
+        // verify that the pixel bounds, crop_rows and detect_speaking_badge
+        // recover it intact.
         let mut frame = vec![0u8; 800 * 600 * 4];
         let disc = paint_disc_with_bars(true);
         for y in 0..28 {
@@ -677,9 +664,12 @@ mod tests {
                 frame[dst..dst + 4].copy_from_slice(&disc[src..src + 4]);
             }
         }
-        let (cropped, cw, ch) = crop_rgba(&frame, 800, 600, win, badge).unwrap();
-        assert_eq!((cw, ch), (28, 28));
-        assert!(detect_speaking_badge(&cropped, cw, ch));
+        let bounds = pixel_crop_bounds(win, badge, (800, 600)).unwrap();
+        assert_eq!(bounds, (312, 110, 28, 28));
+        let cropped = crop_rows(&frame, 800 * 4, bounds).unwrap();
+        assert!(detect_speaking_badge(&cropped, 28, 28));
+        // A region past the image is refused, not read.
+        assert!(crop_rows(&frame, 800 * 4, (0, 590, 28, 28)).is_none());
     }
 
     #[test]

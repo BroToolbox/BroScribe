@@ -19,7 +19,8 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use broscribe_platform::visual::{
-    CaptureAbort, LINUX_OCR_MODEL_ID, VisualCache, accept_ocr_candidate, select_unambiguous_window,
+    CaptureAbort, LINUX_OCR_MODEL_ID, PixelRect, VisualCache, accept_ocr_candidate, crop_rows,
+    detect_speaking_badge, select_unambiguous_window,
 };
 use broscribe_platform::{
     AxRect, Result, VisualInspectOutcome, VisualTileQuery, VisualTileReader, VisualTileResult,
@@ -210,18 +211,18 @@ fn capture_and_inspect(
     }
     let (window, window_frame) =
         find_x11_window(&conn, screen_num, pid, queries).ok_or(CaptureAbort::Failed)?;
-    let (rgba, img_w, img_h) =
+    let image =
         capture_x11_window(&conn, screen_num, window, window_frame).ok_or(CaptureAbort::Failed)?;
-    cache.inspect_rgba_frame(
+    cache.inspect_frame(
         pid,
         queries,
         now,
         epoch,
         window_frame,
-        &rgba,
-        img_w,
-        img_h,
-        |crop_rgba, cw, ch| reader.recognize_name(crop_rgba, cw, ch),
+        (image.width, image.height),
+        |rect| image.crop_rgba(rect),
+        |(rgba, w, h)| detect_speaking_badge(rgba, *w, *h),
+        |(rgba, w, h)| reader.recognize_name(rgba, *w, *h),
     )
 }
 
@@ -374,7 +375,7 @@ fn capture_x11_window<C: Connection>(
     screen_num: usize,
     window: Window,
     window_frame: AxRect,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> Option<X11Image> {
     let w_round = window_frame.width.round();
     let h_round = window_frame.height.round();
     if w_round <= 0.0
@@ -393,62 +394,66 @@ fn capture_x11_window<C: Connection>(
         .ok()?
         .reply()
         .ok()?;
-    let (r_mask, g_mask, b_mask) = visual_masks(conn, screen_num, reply.visual).unwrap_or((
+    let masks = visual_masks(conn, screen_num, reply.visual).unwrap_or((
         0x00FF_0000,
         0x0000_FF00,
         0x0000_00FF,
     ));
     let msb_first = conn.setup().image_byte_order == ImageOrder::MSB_FIRST;
-    decode_x11_pixmap(
-        &reply.data,
-        usize::from(w),
-        usize::from(h),
-        (r_mask, g_mask, b_mask),
-        msb_first,
-    )
+    X11Image::new(reply.data, usize::from(w), usize::from(h), masks, msb_first)
 }
 
-/// Decodes a 32-bpp X11 `Z_PIXMAP` buffer (honouring row stride and server
-/// byte order) into tightly packed RGBA8 pixels.
-fn decode_x11_pixmap(
-    data: &[u8],
-    w: usize,
-    h: usize,
-    (r_mask, g_mask, b_mask): (u32, u32, u32),
+/// One captured window: a 32-bpp X11 `Z_PIXMAP` as the server sent it, with
+/// its row stride and byte order.
+struct X11Image {
+    data: Vec<u8>,
+    stride: usize,
+    width: usize,
+    height: usize,
+    masks: (u32, u32, u32),
     msb_first: bool,
-) -> Option<(Vec<u8>, usize, usize)> {
-    if w == 0 || h == 0 || !data.len().is_multiple_of(h) {
-        return None;
-    }
-    let row_stride = data.len() / h;
-    let row_bytes = w.checked_mul(4)?;
-    // Support standard 32-bpp X11 Z_PIXMAP buffers (with optional row padding);
-    // reject non-32-bpp formats cleanly rather than shearing scanlines.
-    if row_stride < row_bytes {
-        return None;
-    }
-    let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
-    for row in 0..h {
-        let src_row = &data[row * row_stride..row * row_stride + row_bytes];
-        let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
-        for (src, dst) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let px = if msb_first {
-                u32::from_be_bytes(*src)
-            } else {
-                u32::from_le_bytes(*src)
-            };
-            dst[0] = extract_channel(px, r_mask);
-            dst[1] = extract_channel(px, g_mask);
-            dst[2] = extract_channel(px, b_mask);
-            dst[3] = 255;
+}
+
+impl X11Image {
+    /// Refuses any other pixel size rather than shearing scanlines.
+    fn new(
+        data: Vec<u8>,
+        width: usize,
+        height: usize,
+        masks: (u32, u32, u32),
+        msb_first: bool,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || !data.len().is_multiple_of(height) {
+            return None;
         }
+        let stride = data.len() / height;
+        (stride >= width.checked_mul(4)?).then_some(Self {
+            data,
+            stride,
+            width,
+            height,
+            masks,
+            msb_first,
+        })
     }
-    Some((rgba, w, h))
+
+    fn crop_rgba(&self, rect: PixelRect) -> Option<(Vec<u8>, usize, usize)> {
+        let mut pixels = crop_rows(&self.data, self.stride, rect)?;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let value = if self.msb_first {
+                u32::from_be_bytes(*px)
+            } else {
+                u32::from_le_bytes(*px)
+            };
+            *px = [
+                extract_channel(value, self.masks.0),
+                extract_channel(value, self.masks.1),
+                extract_channel(value, self.masks.2),
+                255,
+            ];
+        }
+        Some((pixels, rect.2, rect.3))
+    }
 }
 
 #[cfg(test)]
@@ -464,16 +469,30 @@ mod tests {
     }
 
     #[test]
-    fn decode_x11_pixmap_respects_stride_and_byte_order() {
+    fn x11_crops_respect_stride_masks_and_byte_order() {
         let masks = (0x00FF_0000, 0x0000_FF00, 0x0000_00FF);
-        // 2x1 little-endian BGRX with 4 extra trailing pad bytes on the row.
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&0x00AA_C8FDu32.to_le_bytes());
-        raw.extend_from_slice(&0x0011_2233u32.to_le_bytes());
-        raw.extend_from_slice(&[0u8; 4]);
-        let (rgba, w, h) = decode_x11_pixmap(&raw, 2, 1, masks, false).unwrap();
-        assert_eq!((w, h), (2, 1));
-        assert_eq!(&rgba[..8], &[0xAA, 0xC8, 0xFD, 255, 0x11, 0x22, 0x33, 255]);
+        // Two rows of 2 pixels, each with 4 trailing pad bytes; the crop is
+        // the right-hand column.
+        let rows = [[0u32, 0x00AA_C8FD, 0], [0, 0x0011_2233, 0]];
+        for msb_first in [false, true] {
+            let raw: Vec<u8> = rows
+                .iter()
+                .flatten()
+                .flat_map(|px| {
+                    if msb_first {
+                        px.to_be_bytes()
+                    } else {
+                        px.to_le_bytes()
+                    }
+                })
+                .collect();
+            let image = X11Image::new(raw, 2, 2, masks, msb_first).unwrap();
+            let (rgba, w, h) = image.crop_rgba((1, 0, 1, 2)).unwrap();
+            assert_eq!((w, h), (1, 2));
+            assert_eq!(rgba, [0xAA, 0xC8, 0xFD, 255, 0x11, 0x22, 0x33, 255]);
+        }
+        // 16 bits per pixel.
+        assert!(X11Image::new(vec![0; 8], 2, 2, masks, false).is_none());
     }
 
     #[test]

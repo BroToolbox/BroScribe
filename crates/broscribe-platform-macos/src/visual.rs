@@ -16,11 +16,8 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use broscribe_platform::visual::{
-    CaptureAbort, TileCacheKey, VisualCache, accept_ocr_candidate, pixel_crop_bounds,
+    CaptureAbort, VisualCache, accept_ocr_candidate, detect_speaking_badge,
     select_unambiguous_window,
-};
-pub use broscribe_platform::visual::{
-    badge_crop, detect_speaking_badge, nameplate_crop, to_window_local,
 };
 use broscribe_platform::{
     AxRect, Result, VisualInspectOutcome, VisualTileQuery, VisualTileReader, VisualTileResult,
@@ -83,22 +80,6 @@ impl VisualTileReader for MacVisualTileReader {
     }
 }
 
-/// Crops `local_rect` (in window-local points) from a full-window `CGImage`.
-fn crop_window_image(
-    full_image: &CGImage,
-    window_frame: AxRect,
-    local_rect: AxRect,
-) -> Option<CFRetained<CGImage>> {
-    let img_w = CGImage::width(Some(full_image));
-    let img_h = CGImage::height(Some(full_image));
-    let (px, py, pw, ph) = pixel_crop_bounds(window_frame, local_rect, img_w, img_h)?;
-    let rect = CGRect::new(
-        CGPoint::new(px as f64, py as f64),
-        CGSize::new(pw as f64, ph as f64),
-    );
-    CGImage::with_image_in_rect(Some(full_image), rect)
-}
-
 fn capture_and_inspect(
     cache: &VisualCache,
     pid: u32,
@@ -111,48 +92,29 @@ fn capture_and_inspect(
         // Capture the target window ONCE (single ScreenCaptureKit call), then
         // crop badge and nameplate regions cleanly in memory.
         let full_image = capture_window(&window, window_frame).ok_or(CaptureAbort::Failed)?;
-        let mut results = Vec::new();
-        for query in queries {
-            let key = TileCacheKey::of(pid, query);
-            let mut speaking = false;
-            if query.needs_speaking {
-                let screen_badge = badge_crop(query.frame, query.badge_frame);
-                if let Some(local) = to_window_local(screen_badge, window_frame)
-                    && let Some(cropped) = crop_window_image(&full_image, window_frame, local)
-                    && let Some((rgba, w, h)) = cgimage_to_rgba(&cropped)
-                {
-                    speaking = detect_speaking_badge(&rgba, w, h);
-                }
-                if !cache.record_speaking(epoch, key.clone(), speaking) {
-                    return Err(CaptureAbort::Stale);
-                }
-            }
-
-            let mut ocr_name = None;
-            if query.needs_name {
-                if let Some(cached) = cache.cached_ocr(epoch, &key, now)? {
-                    ocr_name = cached;
-                } else if cache.allow_ocr()
-                    && let Some(local) = to_window_local(nameplate_crop(query.frame), window_frame)
-                    && let Some(cropped) = crop_window_image(&full_image, window_frame, local)
-                {
-                    let recognized = recognize_name_vision(&cropped);
-                    if !cache.record_ocr(epoch, key, recognized.clone()) {
-                        return Err(CaptureAbort::Stale);
-                    }
-                    ocr_name = recognized;
-                }
-            }
-
-            if speaking || ocr_name.is_some() {
-                results.push(VisualTileResult {
-                    tile_id: query.tile_id.clone(),
-                    speaking,
-                    ocr_name,
-                });
-            }
-        }
-        Ok(results)
+        cache.inspect_frame(
+            pid,
+            queries,
+            now,
+            epoch,
+            window_frame,
+            (
+                CGImage::width(Some(&full_image)),
+                CGImage::height(Some(&full_image)),
+            ),
+            |(x, y, w, h)| {
+                let rect = CGRect::new(
+                    CGPoint::new(x as f64, y as f64),
+                    CGSize::new(w as f64, h as f64),
+                );
+                CGImage::with_image_in_rect(Some(&full_image), rect)
+            },
+            |badge| {
+                cgimage_to_rgba(badge)
+                    .is_some_and(|(rgba, w, h)| detect_speaking_badge(&rgba, w, h))
+            },
+            |nameplate| recognize_name_vision(nameplate),
+        )
     })
 }
 
