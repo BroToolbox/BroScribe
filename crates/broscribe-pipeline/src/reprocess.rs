@@ -557,26 +557,29 @@ fn transcribe_tracks(
     let mut tracks = Vec::with_capacity(sources.len());
     for source in sources {
         let samples = decode_meeting_track(env.lib, env.decoders, meeting, source, checked)?;
+        // As in the full analysis: speech from before the meeting is never
+        // recognised, since text without word times could not be cut later.
+        let offset = source.offset_s.max(0.0);
+        let frames = multitrack::offset_frames(source.offset_s)?;
+        let (skip, _) = multitrack::placement(frames, samples.len());
         let languages: Vec<_> = meeting
             .languages
             .iter()
             .map(|l| LanguageSpan {
                 lang: l.lang.clone(),
-                from_s: l.from_s - source.offset_s,
-                to_s: l.to_s - source.offset_s,
+                from_s: l.from_s - offset,
+                to_s: l.to_s - offset,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples, vad, asr, &languages)?;
+        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages)?;
         for (range, words, _) in &mut regions {
-            range.0 = (range.0 + source.offset_s).max(0.0);
-            range.1 += source.offset_s;
-            for word in words.iter_mut() {
-                word.start = (word.start + source.offset_s).max(0.0);
-                word.end += source.offset_s;
+            range.0 += offset;
+            range.1 += offset;
+            for word in words {
+                word.start += offset;
+                word.end += offset;
             }
-            words.retain(|word| word.end > word.start);
         }
-        regions.retain(|(range, _, _)| range.1 > range.0);
         tracks.push((source.track.clone(), regions));
     }
     Ok(tracks)
@@ -1590,6 +1593,8 @@ mod tests {
         Action, ActionStatus, Enrichment, Person, Segment, StatusSource, enrichment_item_id, now,
     };
     use broscribe_core::{SpeakerId, ops};
+    use broscribe_models::AsrOutput;
+    use broscribe_models::fakes::ToneEmbedder;
     use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
     use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
     use std::path::Path;
@@ -1654,6 +1659,74 @@ mod tests {
             std::fs::write(&file, &original).unwrap();
             run(&fx).unwrap();
         }
+    }
+
+    /// Hears one word per second, the language and the voice, without times.
+    struct UntimedAsr;
+    impl Asr for UntimedAsr {
+        fn accepts_hotwords(&self) -> bool {
+            false
+        }
+        fn transcribe(&self, audio: &[f32]) -> Result<AsrOutput> {
+            self.transcribe_with(audio, None)
+        }
+        fn transcribe_with(&self, audio: &[f32], lang: Option<&str>) -> Result<AsrOutput> {
+            let word = |second: &[f32]| {
+                let early = ToneEmbedder::dominant_frequency(second) < 300.0;
+                let voice = if early { "early" } else { "late" };
+                format!("{}-{voice}", lang.unwrap_or("none"))
+            };
+            Ok(AsrOutput {
+                text: audio.chunks(16_000).map(word).collect::<Vec<_>>().join(" "),
+                tokens: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn asr_only_never_restores_speech_from_before_the_meeting() {
+        let fx = Fixture::new();
+        // One stretch of speech: four seconds before the meeting, four in it.
+        let file = fx.wav("early.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let manifest = crate::manifest::parse(
+            &serde_json::json!({"format": crate::manifest::FORMAT, "version": 2, "meetings": [
+                {"sources": [{"path": file, "role": "participant", "offset_s": -4.0}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let options = crate::batch::BatchOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let mut set = models();
+        crate::batch::import_manifest(&fx.env(), &mut set, &manifest, &options).unwrap();
+        let dir = fx.lib.list_meeting_dirs().unwrap().remove(0);
+        let id = fx.lib.load_meeting_at(&dir).unwrap().id;
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.languages = vec![LanguageSpan {
+                        lang: "pt".into(),
+                        from_s: 2.0,
+                        to_s: 4.0,
+                    }];
+                    Ok(())
+                })
+            })
+            .unwrap();
+        set.asr = Box::new(UntimedAsr);
+        let options = ReprocessOptions { asr_only: true };
+        reprocess(&fx.env(), &mut set, &id, options).unwrap();
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let text: Vec<_> = meeting.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text.join(" "), "none-late none-late pt-late pt-late");
+        assert!(
+            meeting
+                .segments
+                .iter()
+                .all(|s| s.start >= 0.0 && s.end <= 4.0)
+        );
     }
 
     fn swap(s: SpeakerId) -> SpeakerId {

@@ -49,7 +49,7 @@ pub(crate) fn offset_frames(offset_s: f64) -> Result<i64> {
 
 /// Frames trimmed from the start of a track (negative offset) and the frame
 /// at which the rest starts on the meeting timeline (positive offset).
-fn placement(offset: i64, len: usize) -> (usize, usize) {
+pub(crate) fn placement(offset: i64, len: usize) -> (usize, usize) {
     let skip = usize::try_from(-offset).map_or(0, |skip| skip.min(len));
     let start = usize::try_from(offset).unwrap_or(0);
     (skip, start)
