@@ -624,11 +624,14 @@ fn check_emails_free(
     before: &Person,
     emails: &[String],
 ) -> Result<()> {
-    for e in emails {
-        if before.emails.iter().any(|b| fold(b) == fold(e)) {
-            continue;
-        }
-        if let Some(other) = lib.find_person_by_email(e)?
+    let has = |person: &Person, e: &str| person.emails.iter().any(|x| fold(x) == fold(e));
+    let added: Vec<_> = emails.iter().filter(|e| !has(before, e)).collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let people = lib.list_people()?;
+    for e in added {
+        if let Some(other) = people.iter().find(|p| has(p, e))
             && other.id != *id
         {
             return Err(Error::InvalidInput(format!(
