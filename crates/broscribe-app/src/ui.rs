@@ -544,10 +544,18 @@ impl MainWindow {
                     if let crate::state::AppEvent::OpenTodayActions { due_today } = event
                         && matches!(this.state.read(cx).route(), Route::Today)
                     {
+                        // Filters first: showing the page then reads once.
+                        this.actions.show_today(*due_today, window, cx);
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions.show_today(*due_today, window, cx);
+                    }
+                    if let crate::state::AppEvent::OpenLinkedActions { meeting, owner } = event {
+                        this.actions
+                            .show_linked(meeting.clone(), owner.clone(), window, cx);
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                        this.sync_route(window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
                         && matches!(this.state.read(cx).route(), Route::Actions | Route::Today)
@@ -1913,11 +1921,11 @@ impl MainWindow {
                     .review
                     .as_ref()
                     .is_some_and(|view| view.read(cx).can_undo_for_focus(window, cx)),
-            people_undo: matches!(self.shown.route, Route::People { .. })
-                && self
-                    .people
-                    .as_ref()
-                    .is_some_and(|people| people.read(cx).can_undo_for_focus(window, cx)),
+            people_undo: self
+                .people
+                .as_ref()
+                .filter(|_| matches!(self.shown.route, Route::People { .. }))
+                .and_then(|people| people.read(cx).undo_for_focus(window, cx)),
             actions_undo: self.actions.undo_generation(cx),
             find: meeting.is_some()
                 || matches!(

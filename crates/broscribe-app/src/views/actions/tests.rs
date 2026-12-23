@@ -10,7 +10,7 @@ use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
 use broscribe_platform::resolve_paths;
 use gpui::component::Root;
 use gpui::component::searchable_list::SearchableListItem as _;
-use gpui::{App, AppContext as _, TestAppContext, VisualTestContext, px, size};
+use gpui::{App, AppContext as _, Focusable as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
 use super::*;
@@ -1927,4 +1927,240 @@ fn the_exact_due_date_fits_and_is_reached_at_largest_in_every_language(cx: &mut 
         );
         crate::ui::kit::assert_tab_stops(visual, &name, &[&name]);
     }
+}
+
+#[gpui::test]
+fn a_meeting_without_a_summary_shows_its_manual_actions_and_opens_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (_, meeting, _) = seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        let mut plain = tx.library().load_meeting(&meeting)?;
+        plain.enrichment = None;
+        tx.save_meeting(&plain)?;
+        index.upsert_meeting(tx, &plain)
+    })
+    .unwrap();
+    let add = |text: &str, meeting_id: Option<MeetingId>| {
+        let fields = broscribe_core::manual_actions::Create {
+            text: text.into(),
+            meeting_id,
+            ..Default::default()
+        };
+        data::save_fields(&lib, None, fields, false).unwrap();
+    };
+    add("Print the map", Some(meeting.clone()));
+    add("Water the plants", None);
+    let app = state(cx, dir.path(), lib.clone());
+    app.update(cx, |s, cx| s.open_meeting(meeting.clone(), cx));
+    let (shell, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    let page = shell.read_with(visual, |shell, _| shell.meeting_view().unwrap().clone());
+    page.update(visual, |page, cx| {
+        page.set_tab(crate::views::meeting::MeetingTab::Overview, cx)
+    });
+    visual.run_until_parked();
+    let count = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            tree.read(tree.find("meeting-linked-actions")).1.to_owned()
+        })
+    };
+    assert_eq!(count(visual), "1 manual action");
+    // Added elsewhere: meeting.json is unchanged, the count still follows.
+    add("Fold the map", Some(meeting.clone()));
+    app.update(visual, |s, cx| {
+        let index = crate::watch::Changes {
+            index: true,
+            ..Default::default()
+        };
+        s.library_changed(&index, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(count(visual), "2 manual actions");
+    assert!(crate::ui::kit::tab_to(visual, "Open Actions"));
+    press(visual, "enter");
+    let view = shell.read_with(visual, |shell, _| shell.actions_surface().view().clone());
+    view.read_with(visual, |view, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        assert_eq!(view.filters.meeting.as_ref(), Some(&meeting));
+        let rows = &view.results.as_ref().unwrap().actions;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|a| a.meeting_id.as_ref() == Some(&meeting)));
+    });
+}
+
+#[gpui::test]
+fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, person) = seed(&lib, 1);
+    let app = state(cx, dir.path(), lib.clone());
+    let profile = Route::People {
+        person: Some(person.clone()),
+    };
+    app.update(cx, |s, cx| s.navigate(profile.clone(), cx));
+    cx.update(|cx| crate::menu::install_app_menu(Some(&app), |_, _| {}, cx));
+    let (shell, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    visual.run_until_parked();
+    let open = || {
+        items(&lib)
+            .iter()
+            .filter(|a| {
+                a.owner_person_id.as_ref() == Some(&person) && a.status == ActionStatus::Open
+            })
+            .count()
+    };
+    assert_eq!(open(), 2);
+    assert!(crate::ui::kit::tab_to(visual, "Done: Calibrate compass"));
+    press(visual, "space");
+    assert_eq!(open(), 1);
+    visual.update(|_, cx| {
+        let edit = cx
+            .get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name == "Edit")
+            .unwrap();
+        assert!(edit.items.iter().any(|item| matches!(
+            item,
+            gpui::OwnedMenuItem::Action { name, disabled: false, .. }
+                if name == "Undo Action Item Status Change"
+        )));
+    });
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(tree.all("person-action-done-0").len(), 1);
+        assert!(tree.all("person-action-done-1").is_empty());
+    });
+    assert!(crate::ui::kit::tab_to(visual, "Undo status change"));
+    press(visual, "enter");
+    assert_eq!(open(), 2);
+    assert!(crate::ui::kit::tab_to(visual, "Synthetic trial"));
+    press(visual, "enter");
+    app.read_with(visual, |s, _| {
+        assert_eq!(s.route(), &Route::meeting(first.clone()))
+    });
+    app.update(visual, |s, cx| s.navigate(profile, cx));
+    visual.run_until_parked();
+    click(visual, "person-all-actions", gpui::Role::Button);
+    let view = shell.read_with(visual, |shell, _| shell.actions_surface().view().clone());
+    view.read_with(visual, |view, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        assert_eq!(view.filters.owner.as_ref(), Some(&person));
+        assert_eq!(view.results.as_ref().unwrap().actions.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn a_profile_cannot_complete_an_action_reassigned_to_someone_else(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, person) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let profile = Route::People {
+        person: Some(person),
+    };
+    app.update(cx, |s, cx| s.navigate(profile, cx));
+    let (_, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    visual.run_until_parked();
+    // The page has not heard of the change: its first row still offers Done.
+    let refused = |visual: &mut VisualTestContext, meeting: &MeetingId| {
+        crate::ui::kit::dialog_gate::click(visual, "person-action-done-0", gpui::Role::CheckBox);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("person-action-status")).1,
+                i18n::t(CopyKey::ActionsChanged, cx)
+            );
+        });
+        let saved = lib.load_meeting(meeting).unwrap().enrichment.unwrap();
+        assert_eq!(saved.actions[0].status, ActionStatus::Open);
+    };
+
+    let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Kim Example");
+    ops::with_index(&lib, |tx, index| {
+        tx.save_person(&other)?;
+        index.upsert_person(tx, &other)?;
+        let change = ops::ActionEdit {
+            owner: Some(other.id.clone()),
+            ..Default::default()
+        };
+        ops::edit_action(tx, index, &first, "action-1", change)
+    })
+    .unwrap();
+    refused(visual, &first);
+
+    // Saved, but not indexed yet: the index still names the previous owner.
+    lib.write(|tx| {
+        let mut saved = tx.library().load_meeting(&second)?;
+        let result = saved.enrichment.as_mut().unwrap();
+        result.line_people.insert("P1".into(), other.id.clone());
+        tx.save_meeting(&saved)
+    })
+    .unwrap();
+    refused(visual, &second);
+}
+
+#[gpui::test]
+fn actions_opened_from_a_meeting_never_show_the_rows_of_the_one_before(cx: &mut TestAppContext) {
+    use crate::state::AppEvent;
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, _) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let open = |visual: &mut VisualTestContext, meeting: &MeetingId| {
+        app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
+        visual.run_until_parked();
+        app.update(visual, |_, cx| {
+            cx.emit(AppEvent::OpenLinkedActions {
+                meeting: Some(meeting.clone()),
+                owner: None,
+            })
+        });
+        visual.run_until_parked();
+    };
+    let shown = |visual: &VisualTestContext| {
+        view.read_with(visual, |view, _| {
+            view.results.as_ref().map(|results| {
+                results
+                    .actions
+                    .iter()
+                    .map(|a| a.meeting_id.clone().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    open(visual, &first);
+    assert_eq!(shown(visual), Some(vec![first.clone()]));
+    // The next read fails: its error stands alone.
+    std::fs::remove_dir_all(lib.root().join(".index")).unwrap();
+    open(visual, &second);
+    assert_eq!(shown(visual), None);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("actions-read-error");
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("Calibrate compass"))
+        );
+    });
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    click(visual, "actions-retry", gpui::Role::Button);
+    visual.run_until_parked();
+    assert_eq!(shown(visual), Some(vec![second]));
+    visual.update(|window, cx| {
+        let words = view.read(cx).words.clone();
+        assert!(words.read(cx).focus_handle(cx).contains_focused(window, cx));
+    });
 }

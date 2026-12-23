@@ -8138,7 +8138,7 @@ mod tests {
                         "New template…",
                     ],
                     SettingsPage::Notifications => &[
-                        "One of your actions is due today",
+                        "One of your actions is due or overdue",
                         "Play a sound with notifications",
                     ],
                     SettingsPage::Storage => &["Preview retention"],
@@ -13146,7 +13146,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             tree.find("notif-system-status");
             assert_eq!(
                 tree.read(tree.find("notif-actions-due-title")).1,
-                "One of your actions is due today"
+                "One of your actions is due or overdue"
             );
             assert_eq!(
                 tree.read(tree.find("notif-low-disk-state")).1,

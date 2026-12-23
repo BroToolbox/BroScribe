@@ -1734,10 +1734,10 @@
   },
   "setup.words_hint": "Nomes de produtos, termos técnicos, nomes de pessoas",
   "notify.actions.body": {
-    "one": "Você tem {n} ação para hoje.",
-    "other": "Você tem {n} ações para hoje."
+    "one": "Você tem {n} ação para hoje ou atrasada.",
+    "other": "Você tem {n} ações para hoje ou atrasadas."
   },
-  "notify.actions.title": "Ações para hoje",
+  "notify.actions.title": "Ações para hoje ou atrasadas",
   "notify.auto.app": "O app da reunião",
   "notify.auto.ended": "{app} indicou que a chamada terminou. O BroScribe está transcrevendo a gravação.",
   "notify.auto.failed": "A gravação parou, mas não foi possível começar a salvá-la. O BroScribe vai tentar recuperá-la.",
@@ -4774,7 +4774,7 @@
   "settings.notifications.voices_waiting_note": "No máximo uma vez por dia.",
   "settings.notifications.summary_ready_title": "Um resumo ficou pronto",
   "settings.notifications.summary_ready_note": "Mostrado quando a geração de um resumo ou modelo termina.",
-  "settings.notifications.actions_due_title": "Uma ação sua vence hoje",
+  "settings.notifications.actions_due_title": "Uma ação sua vence hoje ou está atrasada",
   "settings.notifications.actions_due_note": "A partir das 9:00, só para ações atribuídas a você.",
   "settings.notifications.recording_heading": "Durante a gravação",
   "settings.notifications.long_recording_title": "Lembrar se a gravação passar de 2 horas",

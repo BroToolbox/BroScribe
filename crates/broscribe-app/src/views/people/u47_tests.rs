@@ -2715,7 +2715,7 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             person: person.id.clone(),
             undo_id: "synthetic-undo-id".into(),
             running: false,
-            _expiry: Task::ready(()),
+            expiry: Task::ready(()),
         });
         view.message = Some(PeopleMessage::Saved(person_label(&person)));
         cx.notify();
@@ -2789,6 +2789,45 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             .any(|e| e.id == sample_id_0)
     );
 
+    // An action completed after a voice change is the newest one: keyboard
+    // Undo reopens it and never brings the removed sample back.
+    let action = ops::with_index(&lib, |tx, index| {
+        let fields = broscribe_core::manual_actions::Create {
+            text: "Send the plan".into(),
+            owner: Some(person.id.clone()),
+            ..Default::default()
+        };
+        broscribe_core::manual_actions::create(tx, index, fields)
+    })
+    .unwrap();
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    people.update(&mut visual, |view, cx| view.load_detail(cx));
+    visual.run_until_parked();
+    click(&mut visual, "person-action-done-0", Role::CheckBox);
+    visual.run_until_parked();
+    let status = || {
+        broscribe_core::manual_actions::get(&lib, &action.id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(), broscribe_core::schema::ActionStatus::Done);
+    people.update_in(&mut visual, |view, window, cx| {
+        assert!(view.identity_undo.is_none());
+        view.detail_focus.focus(window, cx);
+        assert!(view.can_undo_for_focus(window, cx));
+    });
+    visual.dispatch_action(gpui::component::input::Undo);
+    visual.run_until_parked();
+    assert_eq!(status(), broscribe_core::schema::ActionStatus::Open);
+    assert!(
+        !lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+
     // Unreadable unrelated profile surfaces in People Identifications.
     let corrupt_id = lib.new_person_id();
     let corrupt_person = Person::new(corrupt_id.clone(), "Synthetic Corrupt");
@@ -2804,4 +2843,116 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
     let notice = tree.find("person-identity-checks-incomplete-profiles");
     assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
+}
+
+#[gpui::test]
+fn an_action_receipt_keeps_its_undo_and_ends_with_the_visit(cx: &mut TestAppContext) {
+    use broscribe_core::manual_actions;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library"))
+        .unwrap()
+        .with_lock_wait(Duration::ZERO);
+    let person = Person::new(PersonId::random(), "Jo Fiction");
+    save_people(&lib, &[&person]);
+    ops::with_index(&lib, |tx, index| {
+        for n in 1..=3 {
+            let fields = manual_actions::Create {
+                text: format!("Check gallery {n}"),
+                owner: Some(person.id.clone()),
+                ..Default::default()
+            };
+            manual_actions::create(tx, index, fields)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let state = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let profile = Route::People {
+        person: Some(person.id.clone()),
+    };
+    state.update(cx, |state, cx| state.navigate(profile.clone(), cx));
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1040.)));
+    people.update(&mut visual, |view, _| view.embedded = true);
+    select(&people, &person, &mut visual);
+    let open = || {
+        manual_actions::load(&lib)
+            .unwrap()
+            .iter()
+            .filter(|a| a.status == broscribe_core::schema::ActionStatus::Open)
+            .count()
+    };
+    let undo = |visual: &VisualTestContext| {
+        people.read_with(visual, |view, _| {
+            view.action_undo().map(|edit| edit.text.clone())
+        })
+    };
+
+    // Completing ends the Undo of a contact edit, not the time of its "Saved".
+    people.update(&mut visual, |view, cx| {
+        view.undo = Some(PeopleView::offer_undo(
+            person.id.clone(),
+            "pu-older".into(),
+            cx,
+        ));
+        view.message = Some(PeopleMessage::Saved(person_label(&person)));
+    });
+    click(&mut visual, "person-action-done-0", Role::CheckBox);
+    visual.run_until_parked();
+    let first = undo(&visual).unwrap();
+    people.read_with(&visual, |view, _| {
+        assert!(view.undo.is_none() && view.message.is_some())
+    });
+    visual.executor().advance_clock(UNDO_WINDOW);
+    visual.run_until_parked();
+    people.read_with(&visual, |view, _| assert!(view.message.is_none()));
+    // A refused completion leaves the one before it undoable.
+    let lock = broscribe_core::lock::LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
+    click(&mut visual, "person-action-done-0", Role::CheckBox);
+    visual.run_until_parked();
+    drop(lock);
+    assert_eq!(open(), 2);
+    assert_eq!(undo(&visual), Some(first));
+
+    // The last row has no next one to take the focus: Undo takes it.
+    assert!(kit::tab_to(&mut visual, "Done: "));
+    assert!(kit::tab_to(&mut visual, "Done: "));
+    // Controls act when the key is released.
+    let keystroke = gpui::Keystroke::parse("space").unwrap();
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+    assert_eq!(open(), 1);
+    visual.update(|window, cx| {
+        draw_and_read(window, cx);
+        assert!(people.read(cx).action_undo_focus.is_focused(window));
+    });
+
+    // Leaving People ends the receipt.
+    state.update(&mut visual, |state, cx| state.navigate(Route::Today, cx));
+    visual.run_until_parked();
+    assert_eq!(undo(&visual), None);
+    state.update(&mut visual, |state, cx| state.navigate(profile, cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        people.update(cx, |view, cx| {
+            let detail = view.detail.as_ref().unwrap();
+            let edit = ActionEdit::toggle(&detail.open_actions.as_ref().unwrap()[0]);
+            view.save_action(edit, false, true, window, cx);
+            // Back to People keeps the person selected: the write that ends
+            // afterwards must not bring its receipt back.
+            assert!(view.show_single_detail(false, window, cx));
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(open(), 0);
+    people.read_with(&visual, |view, _| {
+        assert_eq!(view.selected_person(), Some(&person.id));
+        assert!(view.action_outcome.is_none());
+    });
 }

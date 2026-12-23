@@ -426,7 +426,11 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
         writeln!(out, "Transcript ready: {}", on(n.transcript_ready))?;
         writeln!(out, "Summary ready: {}", on(n.summary_ready))?;
         writeln!(out, "Voices waiting: {}", on(n.voices_waiting))?;
-        writeln!(out, "My actions due today: {}", on(n.actions_due_today))?;
+        writeln!(
+            out,
+            "My actions due or overdue: {}",
+            on(n.actions_due_today)
+        )?;
         writeln!(
             out,
             "Recording longer than 2 h: {}",

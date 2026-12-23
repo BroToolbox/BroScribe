@@ -448,6 +448,8 @@ pub(in crate::views) struct Edit {
     pub(super) key: Key,
     pub text: String,
     pub shown: StatusVersion,
+    /// Set on a profile: a summary action must still belong to this person.
+    pub owner: Option<PersonId>,
     revision: Option<String>,
     next: StatusChange,
 }
@@ -473,6 +475,7 @@ impl Edit {
             key: Key::from(item),
             text: item.text.clone(),
             shown: item.into(),
+            owner: None,
             revision: item.revision.clone(),
             next: StatusChange::Set(next),
         }
@@ -525,25 +528,43 @@ pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     let updated = ops::with_index_checked(
         lib,
         || edit.shown.check(lib, meeting, &key.id),
-        |tx, index| match edit.next {
-            StatusChange::Set(status) => {
-                ops::set_action_status(tx, index, meeting, &key.id, status)
+        |tx, index| {
+            // The owner comes from the index: a stale one proves nothing.
+            if edit.owner.is_some()
+                && (!Index::health(lib.root())?.meetings_and_people_current()
+                    || !index
+                        .list_actions(&ActionQuery {
+                            owner: edit.owner.clone(),
+                            meeting: Some(meeting.clone()),
+                            source: Some(ActionSource::Summary),
+                            ..Default::default()
+                        })?
+                        .iter()
+                        .any(|item| item.action_id == key.id))
+            {
+                return Err(changed());
             }
-            StatusChange::Restore(previous) => ops::restore_action_status(
-                tx,
-                index,
-                meeting,
-                &key.id,
-                previous.status,
-                previous.source,
-                previous.updated,
-            ),
+            match edit.next {
+                StatusChange::Set(status) => {
+                    ops::set_action_status(tx, index, meeting, &key.id, status)
+                }
+                StatusChange::Restore(previous) => ops::restore_action_status(
+                    tx,
+                    index,
+                    meeting,
+                    &key.id,
+                    previous.status,
+                    previous.source,
+                    previous.updated,
+                ),
+            }
         },
     )?;
     Ok(Edit {
         key: edit.key,
         text: edit.text,
         shown: (&updated).into(),
+        owner: edit.owner,
         revision: None,
         next: StatusChange::Restore(edit.shown),
     })

@@ -1069,7 +1069,7 @@ pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use broscribe_platform::fakes::FakeProcessProbe;
 
@@ -1116,7 +1116,7 @@ mod tests {
         .unwrap()
     }
 
-    fn daemon(tmp: &std::path::Path) -> crate::Daemon {
+    pub(crate) fn daemon(tmp: &std::path::Path) -> crate::Daemon {
         daemon_with(tmp, crate::WorkerCommand::new("/bin/false"))
     }
 

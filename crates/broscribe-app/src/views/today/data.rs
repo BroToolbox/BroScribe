@@ -344,7 +344,8 @@ fn preview(text: &str) -> String {
 }
 
 fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
-    let today = index.open_actions_due_on(chrono::Local::now().date_naive())?;
+    let day = chrono::Local::now().date_naive();
+    let today = index.open_actions_due_between(day, day)?;
     let (total, items) = match lib.self_person()? {
         Some(me) => index.open_action_preview(me.id, ACTION_PREVIEW_LIMIT)?,
         None => (0, Vec::new()),
