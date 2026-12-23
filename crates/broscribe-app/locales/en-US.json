@@ -1634,6 +1634,7 @@
   "setup.steps.summaries": "An AI provider can write summaries, decisions and action items. It receives the meeting date, transcript, timestamped notes and bookmarks. Audio and voice data stay on this computer. Providers stay off until you enable one and accept its terms.",
   "setup.steps.system_purpose": "Records what the other participants say, from your computer's sound, as the Others track. The two tracks are never mixed.",
   "setup.steps.taskbar": "Open taskbar settings",
+  "setup.steps.unknown_devices": "Check completed, but the system did not say which microphone or output was in use. Continue completes this step without saving calibration or changing echo handling.",
   "setup.steps.unmeasured": "Check completed, but the echo path was not measurable. Headphones or built-in echo cancellation can prevent measurement; an inaudible test sound or muted microphone can also do this. Continue completes this step without saving calibration or changing echo handling.",
   "setup.steps.waiting": "Waiting for BroScribe Agent",
   "setup.try_unverified": "Couldn't verify what the test saved. Check the Library.",

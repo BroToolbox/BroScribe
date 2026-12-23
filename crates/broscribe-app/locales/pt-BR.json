@@ -1634,6 +1634,7 @@
   "setup.steps.summaries": "Um provedor de IA pode redigir resumos, decisões e ações. Ele recebe a data da reunião, a transcrição, as notas com horário e os marcadores. O áudio e os dados de voz ficam neste computador. Para usar um provedor, você precisa ativá-lo e aceitar os termos de uso.",
   "setup.steps.system_purpose": "Grava as falas dos outros participantes na faixa Outros a partir do áudio do computador. As duas faixas nunca são misturadas.",
   "setup.steps.taskbar": "Abrir configurações da barra de tarefas",
+  "setup.steps.unknown_devices": "A verificação terminou, mas o sistema não informou qual microfone ou saída de áudio estava em uso. Selecione Continuar para concluir esta etapa sem salvar a calibração nem mudar o tratamento do eco.",
   "setup.steps.unmeasured": "A verificação terminou, mas não foi possível medir o eco. O uso de fones de ouvido ou do cancelamento de eco integrado pode impedir a medição. O mesmo ocorre se o som de teste estiver inaudível ou o microfone estiver desligado. Selecione Continuar para concluir esta etapa sem salvar a calibração nem mudar o tratamento do eco.",
   "setup.steps.waiting": "Aguardando o BroScribe Agent",
   "setup.try_unverified": "Não foi possível verificar o que o teste salvou. Confira a biblioteca.",

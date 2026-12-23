@@ -1634,6 +1634,7 @@
   "setup.steps.summaries": "Un fournisseur d’IA peut rédiger les résumés, les décisions et les actions à mener. Il reçoit la date de la réunion, la transcription, les notes horodatées et les signets. L’audio et les données vocales restent sur cet ordinateur. Pour utiliser un fournisseur, vous devez l’activer et accepter ses conditions.",
   "setup.steps.system_purpose": "Enregistre la voix des autres participants sur la piste Autres à partir du son de l’ordinateur. Les deux pistes ne sont jamais mélangées.",
   "setup.steps.taskbar": "Ouvrir les paramètres de la barre des tâches",
+  "setup.steps.unknown_devices": "La vérification est terminée, mais le système n’a pas indiqué quel micro ou quelle sortie audio était utilisé. Sélectionnez Continuer pour terminer cette étape sans enregistrer l’étalonnage ni modifier le traitement de l’écho.",
   "setup.steps.unmeasured": "La vérification est terminée, mais l’écho n’a pas pu être mesuré. Un casque ou l’annulation d’écho intégrée peuvent empêcher la mesure, tout comme un son de test inaudible ou un micro coupé. Sélectionnez Continuer pour terminer cette étape sans enregistrer l’étalonnage ni modifier le traitement de l’écho.",
   "setup.steps.waiting": "En attente de BroScribe Agent",
   "setup.try_unverified": "Impossible de vérifier ce que le test a enregistré. Consultez la bibliothèque.",

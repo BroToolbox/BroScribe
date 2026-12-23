@@ -17,7 +17,7 @@ use crate::audio_ring::{
     CAPACITY, ClockAnchor, Mixer, RATE, TimedRing, deliver_timed, scaled_ticks,
 };
 use crate::default_nodes::DefaultNodes;
-use broscribe_platform::devices::{collect_devices, default_device_id, is_default_stand_in};
+use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
     MicSink, MicUsageMonitor, MicUser, Result, SystemAudioCapture,
@@ -128,8 +128,7 @@ impl MicCapture for LinuxMicCapture {
             }
             let id = id.to_string();
             let is_default = default.as_ref() == Some(&id);
-            // A pin on a stand-in left out here records the default input.
-            if is_default_stand_in(&id) && !is_default {
+            if !lists_device(&id, is_default) {
                 return Ok(None);
             }
             let mut sample_rates = BTreeSet::new();
@@ -305,7 +304,7 @@ impl DeviceInfo for LinuxDeviceInfo {
                 .to_string();
             let is_default_input = input.as_ref() == Some(&id);
             let is_default_output = output.as_ref() == Some(&id);
-            if is_default_stand_in(&id) && !is_default_input && !is_default_output {
+            if !lists_device(&id, is_default_input || is_default_output) {
                 return Ok(None);
             }
             let description = device
