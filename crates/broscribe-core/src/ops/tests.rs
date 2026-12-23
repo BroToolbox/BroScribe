@@ -4871,6 +4871,31 @@ fn closer_person_respects_speaker_and_group_rejections_including_legacy_index() 
 }
 
 #[test]
+fn a_person_whose_voice_matches_is_checked_without_the_other_profiles() {
+    let ids = [MA, MB, MC, MD];
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![]),
+            (Person::new(pid(CAI), "Cai Example"), vec![basis(1)]),
+        ],
+        ids.map(|id| meeting(id, 2, vec![spk(1, Some(basis(0)))]))
+            .into(),
+    );
+    for id in ids {
+        with_index(&lib, |tx, index| {
+            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
+        })
+        .unwrap();
+    }
+    let voice = lib.person_dir(&pid(CAI)).join(paths::VOICEPRINTS_JSON);
+    std::fs::write(voice, "{broken").unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let checks = identity_checks_for_person_indexed(&lib, &pid(ANA), &config).unwrap();
+    assert_eq!((checks.compared, checks.unreadable_profiles), (4, 0));
+}
+
+#[test]
 fn identity_checks_fast_empty_person_and_skips_unreadable_unrelated_profile() {
     let ana = pid(ANA);
     let bia = pid(BIA);
