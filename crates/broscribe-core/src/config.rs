@@ -690,7 +690,7 @@ pub struct NotificationsSettings {
     pub summary_ready: bool,
     /// Daily digest of voices waiting for a name.
     pub voices_waiting: bool,
-    /// Daily digest, from 09:00 local time, of open actions owned by Me due today.
+    /// Daily digest, from 09:00 local time, of open actions owned by Me, due or overdue.
     pub actions_due_today: bool,
     /// Play the system notification sound.
     pub sound: bool,

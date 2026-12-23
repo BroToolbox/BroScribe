@@ -1730,10 +1730,10 @@
   },
   "setup.words_hint": "Noms de produits, jargon, noms de personnes",
   "notify.actions.body": {
-    "one": "Vous avez {n} action à terminer aujourd’hui.",
-    "other": "Vous avez {n} actions à terminer aujourd’hui."
+    "one": "Vous avez {n} action à terminer aujourd’hui ou en retard.",
+    "other": "Vous avez {n} actions à terminer aujourd’hui ou en retard."
   },
-  "notify.actions.title": "Actions à terminer aujourd’hui",
+  "notify.actions.title": "Actions à terminer ou en retard",
   "notify.auto.app": "L’application de réunion",
   "notify.auto.ended": "{app} a indiqué que l’appel était terminé. BroScribe transcrit l’enregistrement.",
   "notify.auto.failed": "L’enregistrement s’est arrêté, mais la sauvegarde n’a pas pu démarrer. BroScribe essaiera de le récupérer.",
@@ -4765,7 +4765,7 @@
   "settings.notifications.voices_waiting_note": "Au plus une fois par jour.",
   "settings.notifications.summary_ready_title": "Un résumé est prêt",
   "settings.notifications.summary_ready_note": "Affiché lorsqu’un résumé ou un modèle est terminé.",
-  "settings.notifications.actions_due_title": "Une de vos actions arrive à échéance aujourd’hui",
+  "settings.notifications.actions_due_title": "Une de vos actions arrive à échéance ou est en retard",
   "settings.notifications.actions_due_note": "À partir de 9\u00a0h, uniquement pour vos actions.",
   "settings.notifications.recording_heading": "Pendant l’enregistrement",
   "settings.notifications.long_recording_title": "Rappeler si l’enregistrement dépasse 2 heures",

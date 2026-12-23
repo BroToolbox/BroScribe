@@ -21,7 +21,7 @@ use broscribe_ipc::{
     Event, IpcError, NoticeKind, NotificationButton, NotificationRequest, RecordStartParams,
     RecordingStatus, SessionStatus,
 };
-use chrono::{DateTime, Local, NaiveDate, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Shared, config_or_default_shared, lock};
@@ -42,6 +42,8 @@ const LONG_RECORDINGS_KEPT: usize = 32;
 const DIGEST_HOUR: u32 = 9;
 /// A digest with nothing to report is checked again after this long.
 const DIGEST_RECHECK: Duration = Duration::from_secs(60 * 60);
+/// How far back the actions digest looks for days it missed.
+const ACTIONS_LOOKBACK: Days = Days::new(14);
 /// The low-disk warning re-arms once free space is this far above the
 /// capture warning threshold (hysteresis against flapping)...
 const DISK_REARM_BYTES: u64 = 256 * 1024 * 1024;
@@ -597,7 +599,7 @@ fn digest_due(fired_on: Option<NaiveDate>, checked: Option<Instant>, now: DateTi
 fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
     let settings = &config.notifications;
     let today = now.date_naive();
-    let (voices, actions) = {
+    let (voices, actions, actions_since) = {
         let mut reminders = lock(&s.reminders);
         let voices = settings.voices_waiting
             && digest_due(reminders.marks.voices_on, reminders.voices_checked, now);
@@ -609,7 +611,11 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
         if actions {
             reminders.actions_checked = Some(Instant::now());
         }
-        (voices, actions)
+        (
+            voices,
+            actions,
+            actions_since_day(reminders.marks.actions_on, today),
+        )
     };
     if voices {
         match broscribe_core::ops::voices_needing_names(&s.lib, config) {
@@ -622,7 +628,7 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
         }
     }
     if actions {
-        match actions_due(&s.lib, today) {
+        match actions_due(&s.lib, actions_since, today) {
             Ok(0) => {}
             Ok(count) => {
                 mark_digest(s, |marks| marks.actions_on = Some(today));
@@ -639,9 +645,23 @@ fn mark_digest(s: &Shared, mark: impl FnOnce(&mut Watermarks)) {
     reminders.save();
 }
 
-/// Open actions assigned to Me (the person marked `is_self`) due `today`, from
-/// the index. No Me, or no index yet: none.
-fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_core::Result<usize> {
+/// The first due date the actions digest counts: the day after it last fired,
+/// so days the computer was off are caught up, within [`ACTIONS_LOOKBACK`]. A
+/// mark in the future (the clock was set back) still counts today.
+fn actions_since_day(fired_on: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
+    let oldest = today - ACTIONS_LOOKBACK;
+    fired_on
+        .and_then(|day| day.succ_opt())
+        .map_or(oldest, |day| day.clamp(oldest, today))
+}
+
+/// Open actions assigned to Me (the person marked `is_self`) due from `since`
+/// to `today`, from the index. No Me, or no index yet: none.
+fn actions_due(
+    lib: &broscribe_core::Library,
+    since: NaiveDate,
+    today: NaiveDate,
+) -> broscribe_core::Result<usize> {
     let Some(me) = lib.self_person()? else {
         return Ok(0);
     };
@@ -650,10 +670,10 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
         Err(broscribe_core::Error::NotFound(_)) => return Ok(0),
         Err(error) => return Err(error),
     };
-    // Uses the composite `(status, due)` index to read only open actions due
-    // today rather than scanning every open action in the library.
+    // Uses the composite `(status, due)` index to read only these days
+    // rather than scanning every open action in the library.
     Ok(index
-        .open_actions_due_on(today)?
+        .open_actions_due_between(since, today)?
         .iter()
         .filter(|item| item.owner_person_id.as_ref() == Some(&me.id))
         .count())
@@ -681,12 +701,12 @@ fn actions_notice(today: NaiveDate, count: usize) -> NotificationRequest {
         id: format!("actions-due-{today}"),
         notice: Some(NoticeKind::ActionsDue { count }),
         title: broscribe_platform_native::NativePlatform::notification_title(
-            "Actions Due Today",
-            "Actions due today",
+            "Actions Due or Overdue",
+            "Actions due or overdue",
         ),
         body: match count {
-            1 => "1 of your action items is due today.".into(),
-            n => format!("{n} of your action items are due today."),
+            1 => "1 of your action items is due or overdue.".into(),
+            n => format!("{n} of your action items are due or overdue."),
         },
         actions: Vec::new(),
         meeting_id: None,
@@ -932,9 +952,7 @@ mod tests {
             broscribe_core::schema::Source::Import,
             at(10, 0, 0).fixed_offset(),
         );
-        let action = |id: &str, owner: &str| {
-            serde_json::json!({"id": id, "text": "Send the plan", "owner_name": owner, "due": today})
-        };
+        let action = |id: &str, owner: &str| serde_json::json!({"id": id, "text": "Send the plan", "owner_name": owner, "due": today});
         meeting.enrichment = Some(
             serde_json::from_value(serde_json::json!({
                 "provider": "fake", "created_at": "2026-03-01T12:00:00Z",
@@ -957,6 +975,21 @@ mod tests {
             broscribe_core::index::Index::rebuild(tx)
         })
         .unwrap();
-        assert_eq!(actions_due(&lib, today).unwrap(), 1);
+        assert_eq!(actions_due(&lib, today, today).unwrap(), 1);
+
+        // Off since Friday: Saturday's action is announced on Monday, once.
+        let monday = today + Days::new(2);
+        let friday = today.pred_opt().unwrap();
+        let count = |fired| actions_due(&lib, actions_since_day(fired, monday), monday).unwrap();
+        assert_eq!(count(Some(friday)), 1);
+        assert_eq!(count(Some(today)), 0);
+        assert_eq!(count(None), 1);
+        // Fourteen days back at most, and never past today.
+        let late = today + Days::new(15);
+        assert_eq!(
+            actions_since_day(Some(friday), late),
+            today.succ_opt().unwrap()
+        );
+        assert_eq!(actions_since_day(Some(late), today), today);
     }
 }

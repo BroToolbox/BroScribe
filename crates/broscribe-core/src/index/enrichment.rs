@@ -1014,8 +1014,13 @@ impl Index {
             .collect()
     }
 
-    /// Open actions for the entire day, including unassigned manual actions.
-    pub fn open_actions_due_on(&self, date: NaiveDate) -> Result<Vec<ActionItem>> {
+    /// Open actions due from `first` to `last`, both included, unassigned
+    /// manual actions too.
+    pub fn open_actions_due_between(
+        &self,
+        first: NaiveDate,
+        last: NaiveDate,
+    ) -> Result<Vec<ActionItem>> {
         self.read_snapshot_without_vectors(|| {
             let query = ActionQuery {
                 status: Some(ActionStatus::Open),
@@ -1024,9 +1029,9 @@ impl Index {
             let Some(mut sql) = action_sql(&query, self.version, self.dated_meetings())? else {
                 return Ok(Vec::new());
             };
-            let due = sql.bind(date.to_string());
+            let (first, last) = (sql.bind(first.to_string()), sql.bind(last.to_string()));
             sql.push(&format!(
-                " AND m.due = ?{due} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
+                " AND m.due BETWEEN ?{first} AND ?{last} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
             ));
             self.action_items(&sql)
         })

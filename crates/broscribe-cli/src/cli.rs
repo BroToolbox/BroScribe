@@ -1728,7 +1728,7 @@ pub(crate) struct NotificationsSetArgs {
     /// Daily digest of voices waiting for a name.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) voices_waiting: Option<bool>,
-    /// Daily digest, from 09:00, of your open actions due today.
+    /// Daily digest, from 09:00, of your open actions, due or overdue.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) actions_due_today: Option<bool>,
     /// Play the notification sound.

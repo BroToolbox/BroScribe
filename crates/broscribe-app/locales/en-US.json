@@ -1730,12 +1730,12 @@
   },
   "setup.words_hint": "Product names, jargon, people's names",
   "notify.actions.body": {
-    "one": "{n} of your action items is due today.",
-    "other": "{n} of your action items are due today."
+    "one": "{n} of your action items is due or overdue.",
+    "other": "{n} of your action items are due or overdue."
   },
   "notify.actions.title": {
-    "mac": "Actions Due Today",
-    "other": "Actions due today"
+    "mac": "Actions Due or Overdue",
+    "other": "Actions due or overdue"
   },
   "notify.auto.app": "The meeting app",
   "notify.auto.ended": "{app} showed the call ended. BroScribe is transcribing it.",
@@ -4969,7 +4969,7 @@
   "settings.notifications.voices_waiting_note": "At most once a day.",
   "settings.notifications.summary_ready_title": "A summary is ready",
   "settings.notifications.summary_ready_note": "Shown when a summary or template finishes generating.",
-  "settings.notifications.actions_due_title": "One of your actions is due today",
+  "settings.notifications.actions_due_title": "One of your actions is due or overdue",
   "settings.notifications.actions_due_note": "From 9:00 AM, only for actions assigned to you.",
   "settings.notifications.recording_heading": "While recording",
   "settings.notifications.long_recording_title": "Remind if recording passes 2 hours",

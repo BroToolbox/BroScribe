@@ -3237,9 +3237,8 @@ fn v18_to_v19_migration_backfills_fts_rowids_and_due_indexes() {
         .unwrap()
         .is_empty()
     );
-    let due = ro
-        .open_actions_due_on(chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap())
-        .unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+    let due = ro.open_actions_due_between(day, day).unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].action_id, "a-v18");
 }
