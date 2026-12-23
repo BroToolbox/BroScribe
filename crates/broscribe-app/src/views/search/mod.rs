@@ -19,7 +19,7 @@ use crate::i18n::Key;
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
-use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, Read, ReadError};
+use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, PAGE_SIZE, Read, ReadError};
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
 const PAGE_AHEAD: usize = 20;
@@ -157,6 +157,8 @@ enum Load {
     First,
     Refresh,
     More,
+    /// The transcript page that failed, alone.
+    Retry,
 }
 
 struct Running {
@@ -193,7 +195,11 @@ pub(crate) struct SearchView {
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
     cursors: Cursors,
+    /// Pages of meetings, people and tags presented.
     depth: usize,
+    /// Pages of Moments a refresh reads: the most presented for this query,
+    /// so neither a failed page nor a failed refresh changes it.
+    moment_pages: usize,
     running: Option<Running>,
     generation: u64,
     focus: FocusHandle,
@@ -271,6 +277,7 @@ impl SearchView {
             transcript_error: None,
             cursors: Cursors::default(),
             depth: 0,
+            moment_pages: 0,
             running: None,
             generation: 0,
             focus,
@@ -297,6 +304,7 @@ impl SearchView {
             self.focus_results = false;
             self.cursors = Cursors::default();
             self.depth = 0;
+            self.moment_pages = 0;
             self.running = None;
             self.dirty = false;
             self.list.reset(0);
@@ -375,8 +383,7 @@ impl SearchView {
 
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle().focus(window, cx);
-        let kind = self.error.as_ref().map_or(Load::More, |(load, _)| *load);
-        self.transcript_error = None;
+        let kind = self.error.as_ref().map_or(Load::Retry, |(load, _)| *load);
         self.read(kind, window, cx);
     }
 
@@ -385,18 +392,26 @@ impl SearchView {
         self.dirty = false;
         self.error = None;
         let skip_moments = kind == Load::More && self.transcript_error.is_some();
+        if kind == Load::Retry {
+            self.transcript_error = None;
+        }
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let state = self.state.read(cx);
         let library = state.library().clone();
         let cli = state.cli().clone();
-        let replace = kind != Load::More;
-        let depth = match kind {
-            Load::First => 1,
-            Load::Refresh => self.depth.max(1),
-            Load::More => self.depth + 1,
+        let replace = matches!(kind, Load::First | Load::Refresh);
+        let shown = self.results.line_by_id.len();
+        let known = self.moment_pages.max(1) * PAGE_SIZE;
+        let (pages, moments) = match kind {
+            Load::First | Load::Refresh => (self.depth.max(1), known),
+            Load::More if skip_moments => (1, 0),
+            Load::More => (1, PAGE_SIZE),
+            // After a failed refresh this also reads the pages it dropped.
+            Load::Retry => (0, known.saturating_sub(shown).max(PAGE_SIZE)),
         };
+        let depth = if replace { pages } else { self.depth + pages };
         let read = Read {
             query: self.query.clone(),
             cursors: if replace {
@@ -405,9 +420,11 @@ impl SearchView {
                 self.cursors.clone()
             },
             replace,
-            depth,
+            pages,
+            moments,
+            listed_pages: self.depth,
+            listed_moments: shown,
             cancel: cancel.clone(),
-            skip_moments,
         };
         let work = cx.background_spawn(async move { read.run(&library, &cli) });
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -429,6 +446,8 @@ impl SearchView {
                         }
                         view.cursors = batch.cursors.clone();
                         view.results.apply(&mut batch);
+                        let shown = view.results.line_by_id.len().div_ceil(PAGE_SIZE);
+                        view.moment_pages = view.moment_pages.max(shown);
                         view.rebuild_rows(cx);
                     }
                     Err(ReadError::Failed(error)) => view.error = Some((kind, error)),
@@ -748,5 +767,36 @@ mod tests {
         let shown = (600, vec![(0, 500), (500, 100)]);
         assert_eq!(read(&view, &fake, cx, refresh), shown);
         assert_eq!(read(&view, &fake, cx, refresh), shown);
+    }
+
+    #[gpui::test]
+    fn retrying_a_failed_transcript_page_reads_it_alone_and_adds_nothing_to_refreshes(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        let more = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.load_more(window, cx);
+        };
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        fake.lock().unwrap().failures = 4;
+        assert_eq!(read(&view, &fake, cx, more), (50, vec![(50, 50)]));
+        for _ in 0..3 {
+            let retry = read(&view, &fake, cx, SearchView::retry);
+            assert_eq!(retry, (50, vec![(50, 50)]));
+        }
+        let depth = view.read_with(cx, |view, _| view.depth);
+        assert_eq!(depth, 2, "one Load more of the other lists");
+        assert_eq!(read(&view, &fake, cx, refresh), (50, vec![(0, 50)]));
+        assert_eq!(read(&view, &fake, cx, more), (100, vec![(50, 50)]));
+
+        // A refresh that fails drops the Moments; trying again brings back
+        // every page that was shown.
+        fake.lock().unwrap().failures = 1;
+        assert_eq!(read(&view, &fake, cx, refresh), (0, vec![(0, 100)]));
+        let retry = read(&view, &fake, cx, SearchView::retry);
+        assert_eq!(retry, (100, vec![(0, 100)]));
     }
 }

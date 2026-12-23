@@ -221,7 +221,7 @@ impl SearchView {
         let locale = i18n::locale(cx);
         let mut status = div().flex().flex_col().gap(kit::SPACE_1);
         if let Some((load, error)) = &self.error {
-            let label = if *load == Load::More {
+            let label = if matches!(load, Load::More | Load::Retry) {
                 Key::SearchFailedMore
             } else {
                 Key::LibrarySearchFailed
@@ -267,7 +267,7 @@ impl SearchView {
         }
         if let Some(words) = match loading {
             Some(Load::First) => Some(Key::LibraryListSearching),
-            Some(Load::More) => Some(Key::SearchLoadingMore),
+            Some(Load::More | Load::Retry) => Some(Key::SearchLoadingMore),
             Some(Load::Refresh) if self.rows.is_empty() => Some(Key::LibraryListSearching),
             _ => None,
         } {

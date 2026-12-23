@@ -17,7 +17,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliRunner, core_user_text_in};
 use crate::views::library::pages::{SearchCause, transcript_command};
 
-const PAGE_SIZE: usize = 50;
+pub(super) const PAGE_SIZE: usize = 50;
 const STALE_RESTARTS: usize = 2;
 
 #[derive(Clone, Default)]
@@ -179,11 +179,14 @@ pub(super) struct Read {
     pub query: String,
     pub cursors: Cursors,
     pub replace: bool,
-    /// Number of pages to replay when rebuilding the currently presented list.
-    pub depth: usize,
+    /// Pages of meetings, people and tags to read, and Moments to read.
+    pub pages: usize,
+    pub moments: usize,
+    /// What the presented list already holds of each: a continuation whose
+    /// cursor went stale reads these again too.
+    pub listed_pages: usize,
+    pub listed_moments: usize,
     pub cancel: Arc<AtomicBool>,
-    /// Continue metadata paging after a failed transcript page.
-    pub skip_moments: bool,
 }
 
 impl Read {
@@ -212,8 +215,11 @@ impl Read {
                 }
                 Err(ReadError::Stale) => {
                     self.cursors = Cursors::default();
-                    self.replace = true;
-                    self.skip_moments = false;
+                    if !self.replace {
+                        self.replace = true;
+                        self.pages += self.listed_pages;
+                        self.moments = (self.moments + self.listed_moments).max(PAGE_SIZE);
+                    }
                 }
                 result => return result,
             }
@@ -242,14 +248,13 @@ impl Read {
             ..SearchQuery::default()
         };
         let mut batch = Batch::new(self.cursors.clone(), self.replace);
-        let count = if self.replace { self.depth } else { 1 };
-        batch.people = self.catalog_pages(&mut batch.cursors.people, count, |after| {
+        batch.people = self.catalog_pages(&mut batch.cursors.people, self.pages, |after| {
             index.search_people_page(&self.query, PAGE_SIZE, after)
         })?;
-        batch.tags = self.catalog_pages(&mut batch.cursors.tags, count, |after| {
+        batch.tags = self.catalog_pages(&mut batch.cursors.tags, self.pages, |after| {
             index.search_tags_page(&self.query, PAGE_SIZE, after)
         })?;
-        for _ in 0..count {
+        for _ in 0..self.pages {
             self.check_cancelled()?;
             let after = match &batch.cursors.meetings {
                 PageAfter::Done => break,
@@ -269,11 +274,7 @@ impl Read {
             batch.meetings.extend(page.items);
             batch.cursors.meetings = page.next_cursor.into();
         }
-        let mut left = if self.skip_moments {
-            0
-        } else {
-            count * PAGE_SIZE
-        };
+        let mut left = self.moments;
         while left > 0 {
             self.check_cancelled()?;
             let after = match &batch.cursors.moments {
@@ -368,9 +369,11 @@ mod tests {
                 query: "orbit".into(),
                 cursors,
                 replace,
-                depth: 1,
+                pages: 1,
+                moments: PAGE_SIZE,
+                listed_pages: 0,
+                listed_moments: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
-                skip_moments: false,
             }
             .run(&library, &cli)
         };
@@ -438,22 +441,24 @@ mod tests {
             add(number);
         }
         let cli = crate::test_support::runner(dir.path().join("no-cli"), library.root().into());
-        let read = |cursors, depth, replace| Read {
+        let read = |cursors, listed_pages, replace| Read {
             query: "orbit".into(),
             cursors,
-            depth,
             replace,
+            pages: 1,
+            moments: PAGE_SIZE,
+            listed_pages,
+            listed_moments: 0,
             cancel: Arc::new(AtomicBool::new(false)),
-            skip_moments: false,
         };
-        let first = read(Cursors::default(), 1, true)
+        let first = read(Cursors::default(), 0, true)
             .run(&library, &cli)
             .ok()
             .unwrap();
         assert_eq!(first.meetings.len(), PAGE_SIZE);
         assert!(first.transcript_error.is_some());
         add(PAGE_SIZE + 1);
-        let second = read(first.cursors, 2, false)
+        let second = read(first.cursors, 1, false)
             .run(&library, &cli)
             .ok()
             .unwrap();
@@ -484,15 +489,17 @@ mod tests {
             Ok(serde_json::json!({"unexpected": "/synthetic/private/path"}))
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        let read = |cursors, depth, replace, skip_moments| Read {
+        let read = |cursors, replace, moments| Read {
             query: "orbit".into(),
             cursors,
-            depth,
             replace,
+            pages: 1,
+            moments,
+            listed_pages: 0,
+            listed_moments: 0,
             cancel: cancel.clone(),
-            skip_moments,
         };
-        let first = read(Cursors::default(), 1, true, false)
+        let first = read(Cursors::default(), true, PAGE_SIZE)
             .run(&library, &cli)
             .ok()
             .unwrap();
@@ -506,7 +513,7 @@ mod tests {
             );
         }
         assert!(first.cursors.has_more(false));
-        let next = read(first.cursors, 2, false, true)
+        let next = read(first.cursors, false, 0)
             .run(&library, &cli)
             .ok()
             .unwrap();
@@ -519,7 +526,7 @@ mod tests {
         for page_people in [true, false] {
             cancel.store(false, Ordering::SeqCst);
             let mut calls = 0;
-            let stopped = read(Cursors::default(), 2, true, false).catalog_pages(
+            let stopped = read(Cursors::default(), true, PAGE_SIZE).catalog_pages(
                 &mut PageAfter::First,
                 2,
                 |after| {
