@@ -119,7 +119,7 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
             "if grep -E '^broscribe-app v' >/dev/null <<<\"$selected_packages\"; then",
             inner,
         )
-        self.assertIn("if true; then", inner)
+        self.assertIn('if true; then scripts/check-shipping-features.sh "aarch64-unknown-linux-gnu"; fi\n', inner)
 
     def test_package_selector_is_shell_quoted_and_keeps_container_expansion(self):
         calls, inner = self._run_with_stubs("-p", "broscribe-[^a]pp")
@@ -187,6 +187,22 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
         )
         self.assertNotEqual(0, proc.returncode)
         self.assertIn("must be an absolute path", proc.stderr)
+
+    def test_shipping_feature_check_rejects_test_features_and_cargo_errors(self):
+        def check(cargo_body: str) -> int:
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_executable(Path(tmp) / "cargo", f"#!/usr/bin/env bash\n{cargo_body}\n")
+                return subprocess.run(
+                    ["bash", str(REPO / "scripts/check-shipping-features.sh"), "aarch64-unknown-linux-gnu"],
+                    env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
+                    capture_output=True,
+                    check=False,
+                ).returncode
+
+        self.assertEqual(0, check("""echo '├── broscribe-core feature "default"'"""))
+        for feature in ("test-no-fsync", "test-support"):
+            self.assertEqual(1, check(f"""echo '├── broscribe-core feature "{feature}"'"""))
+        self.assertEqual(101, check("exit 101"))
 
 
 if __name__ == "__main__":

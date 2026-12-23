@@ -291,14 +291,7 @@ jobs:
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target aarch64-apple-darwin --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
       - name: Tests
         env:
@@ -606,14 +599,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       # cargo test compiles all test harnesses and examples. Linking and
       # fake/synthetic tests are distinct from Windows hardware, permissions,
@@ -813,14 +799,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc build --locked --workspace --release
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       - name: Lock file unchanged
         run: git diff --exit-code -- Cargo.lock

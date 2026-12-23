@@ -320,7 +320,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs: [supply-chain, macos, linux, windows, windows-release]", ci)
         self.assertEqual(4, ci.count("    needs: supply-chain\n"))
         self.assertIn("    if: success() && github.event_name != 'pull_request'\n", ci)
-        self.assertIn('feature "(test-no-fsync|test-support)"', ci)
+        for target, lanes in (("aarch64-apple-darwin", 1), ("x86_64-pc-windows-msvc", 2)):
+            self.assertEqual(lanes, ci.count(f"run: scripts/check-shipping-features.sh {target}\n"))
         self.assertIn("build --locked -p broscribe-app --bin broscribe-app", ci)
         docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
         self.assertIn("cargo build --locked -p broscribe-app --bin broscribe-app", docker_script)

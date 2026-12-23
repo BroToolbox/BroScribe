@@ -1106,12 +1106,7 @@ jobs:
             fi
           fi
           scripts/build-target.sh "$RELEASE_TARGET" clippy --locked --workspace --all-targets -- -D warnings
-          shipped="$(cargo tree --locked --offline --target "$RELEASE_TARGET" --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$shipped"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+          scripts/check-shipping-features.sh "$RELEASE_TARGET"
           scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --no-fail-fast
           if [[ "$RUNNER_OS" == macOS ]]; then
             scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored

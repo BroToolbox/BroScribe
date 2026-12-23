@@ -10,8 +10,9 @@
 # selected sherpa-onnx libraries as root, then drop to an unprivileged
 # user (the checkout owner's UID) for the rest so permission-based tests are enforced:
 # reject Metal in the workspace feature tree (except wgpu's own inert
-# "metal" feature, below), then warning-free Clippy, `cargo test` (which builds
-# and links workspace tests and examples with lld), a `broscribe-app` binary
+# "metal" feature, below), then warning-free Clippy, the dev-only feature check
+# of the shipping packages (full workspace), `cargo test` (which builds and
+# links workspace tests and examples with lld), a `broscribe-app` binary
 # link check (whenever `broscribe-app` is selected), and the third-party licence
 # inventory (full workspace). Linux builds the portable CPU baseline.
 #
@@ -143,6 +144,7 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
   exit 1
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
+if $full_workspace; then scripts/check-shipping-features.sh "$TRIPLE"; fi
 cargo test --locked --no-fail-fast ${packages}
 selected_packages="\$(cargo tree --locked --depth 0 ${packages})"
 if grep -E '^broscribe-app v' >/dev/null <<<"\$selected_packages"; then
