@@ -346,8 +346,8 @@ fn cell_address(cell: &str) -> Option<&str> {
 /// The contacts of a CSV file, each with one address: a second one can be a
 /// manager's or a shared mailbox. It is the first in a known e-mail column,
 /// or in any cell when the file has no such column. A header is a first row
-/// without an address and with a known label; without one the name is the
-/// first cell that holds no address.
+/// without an address and with a known label or a word such as "name"; without
+/// one the name is the first cell that holds no address.
 fn parse_csv(text: &str) -> Vec<Contact> {
     // One separator per file, the one that finds an address in the most rows,
     // then leaves the fewest joined to other text. The comma wins a full tie.
@@ -387,10 +387,23 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     };
     let [mut full, mut given, family, email] =
         [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
+    // Whole words only: Maillard and McNamee are people.
+    let has_word = |cell: &str, words: &[&str]| {
+        names::fold_search_text(cell)
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| words.contains(&word))
+    };
+    let named = |cell: &String| has_word(cell, &["name", "nome", "nom"]);
     let has_header = first.iter().all(|cell| cell_address(cell).is_none())
-        && [full, given, family, email].iter().any(Option::is_some);
+        && ([full, given, family, email].iter().any(Option::is_some)
+            || first
+                .iter()
+                .any(|cell| named(cell) || has_word(cell, &["email", "mail"])));
     if [full, given, family].iter().all(Option::is_none) {
-        full = labels.iter().position(|label| label.contains("name"));
+        full = first
+            .iter()
+            .zip(&labels)
+            .position(|(cell, label)| named(cell) || label.contains("name"));
     } else if family.is_some() && given.is_none() && full.is_some_and(|i| labels[i] == "name") {
         given = full.take();
     }

@@ -1179,6 +1179,14 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana@x.test>"],
         ),
         (
+            "Employee Name,Work Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nome do funcionário;E-mail corporativo\nAna Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
+        ),
+        (
             "first_name,last_name,email\nAna,Example,ana@x.test\n",
             &["Ana Example <ana@x.test>"],
         ),
