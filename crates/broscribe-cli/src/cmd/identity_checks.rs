@@ -349,9 +349,13 @@ pub(super) fn remove_sample(
     if dry_run {
         let preview = remove_sample_preview(&lib, person, sample_id)?;
         return ctx.emit(preview.clone(), |out| {
+            let copies = match preview["copies"].as_u64() {
+                Some(n) if n > 0 => format!(" and its copies for {n} other voice models"),
+                _ => String::new(),
+            };
             writeln!(
                 out,
-                "Would remove voice sample {} from {}. Pass --yes to confirm.",
+                "Would remove voice sample {} from {}{copies}. Pass --yes to confirm.",
                 preview["sample_id"].as_str().unwrap_or(sample_id),
                 preview["person_id"].as_str().unwrap_or(person),
             )

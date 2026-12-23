@@ -1176,7 +1176,8 @@ mod tests {
     }
 
     /// Hints and automatic samples leave no removal record, so the copy on
-    /// the earlier model used to bring a removed one back.
+    /// the earlier model used to bring a removed one back, also one from
+    /// before hints named their track.
     #[test]
     fn a_removed_hint_does_not_return_from_an_earlier_model() {
         let fx = crate::testutil::Fixture::new();
@@ -1189,7 +1190,13 @@ mod tests {
             let person = save_prints(&fx, vec![old_print("old", old_model, &[1.0, 0.0], source)]);
             let prints = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
             reembed(&fx.lib, &fx.chain, &embedder).unwrap();
-            let new = prints().into_iter().find(|p| p.model == "new").unwrap();
+            let mut new = prints().into_iter().find(|p| p.model == "new").unwrap();
+            new.source.speaker_track = Some("t0".into());
+            fx.lib
+                .write(|tx| tx.upsert_voiceprints(&person.id, vec![new.clone()]))
+                .unwrap();
+            let preview = ops::remove_voice_sample_preview(&fx.lib, &person.id, &new.id);
+            assert_eq!(preview.unwrap().copies, 1);
             let (_, undo) = ops::with_index(&fx.lib, |tx, index| {
                 ops::record_review_edit(tx, index, "new", |tx, _| {
                     ops::remove_voice_sample(tx, &person.id, &new.id)

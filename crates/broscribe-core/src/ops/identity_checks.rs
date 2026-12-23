@@ -142,6 +142,8 @@ pub struct RemoveSamplePreview {
     pub model: String,
     pub kind: VoiceprintKind,
     pub strength: Strength,
+    /// The same audio kept for other voice models, removed with it.
+    pub copies: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2305,6 +2307,36 @@ fn preflight_remove_voice_sample(
     Ok((vps, pos))
 }
 
+/// The same audio as `sample` on other voice models, for the kinds that leave
+/// no removal record: converting such a copy would bring the sample back.
+fn copies_on_other_models(
+    lib: &Library,
+    prints: &Voiceprints,
+    sample: &Voiceprint,
+) -> BTreeSet<String> {
+    let source = &sample.source;
+    if sample.strength != Strength::Confirmed
+        || !matches!(source.kind, VoiceprintKind::Hint | VoiceprintKind::Auto)
+    {
+        return BTreeSet::new();
+    }
+    let meeting = source.meeting_id.as_ref();
+    let meeting = meeting.and_then(|id| lib.load_meeting(id).ok());
+    let one_track = meeting.is_some_and(|m| m.tracks.len() <= 1);
+    // An older copy can lack the digest, or the mark of an only track.
+    let same = |a: &Option<String>, b: &Option<String>, unmarked: bool| {
+        a == b || unmarked && (a.is_none() || b.is_none())
+    };
+    let copies = prints.embeddings.iter().filter(|e| {
+        e.model != sample.model
+            && (e.source.kind, &e.source.meeting_id) == (source.kind, &source.meeting_id)
+            && same(&e.source.sha256, &source.sha256, true)
+            && same(&e.source.speaker_track, &source.speaker_track, one_track)
+            && e.source.audio_ranges().eq(source.audio_ranges())
+    });
+    copies.map(|e| e.id.clone()).collect()
+}
+
 /// Validates and previews removing a single stored voice sample from
 /// `person_id`, running the exact same ownership, profile-write and live-auto
 /// checks as [`remove_voice_sample`] without writing any files.
@@ -2322,6 +2354,7 @@ pub fn remove_voice_sample_preview(
         model: sample.model.clone(),
         kind: sample.source.kind,
         strength: sample.strength,
+        copies: copies_on_other_models(lib, &vps, sample).len(),
     })
 }
 
@@ -2351,24 +2384,11 @@ pub fn remove_voice_sample(
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let mut removed = vps.embeddings.remove(pos);
-    let mut sample_ids = BTreeSet::from([removed.id.clone()]);
-    // These kinds leave no removal record, so a copy kept for another voice
-    // model would bring the sample back the next time that model is converted.
-    if removed.strength == Strength::Confirmed
-        && matches!(
-            removed.source.kind,
-            VoiceprintKind::Hint | VoiceprintKind::Auto
-        )
-    {
-        for copy in vps.embeddings.extract_if(.., |e| {
-            let mut source = e.source.clone();
-            source.sha256.clone_from(&removed.source.sha256);
-            source == removed.source
-        }) {
-            learning::request(tx, &copy.model, copy.source.meeting_id.as_ref())?;
-            sample_ids.insert(copy.id);
-        }
+    let mut sample_ids = copies_on_other_models(&lib, &vps, &removed);
+    for copy in (vps.embeddings).extract_if(.., |e| sample_ids.contains(&e.id)) {
+        learning::request(tx, &copy.model, copy.source.meeting_id.as_ref())?;
     }
+    sample_ids.insert(removed.id.clone());
     // Older confirmations lack track provenance. Use the original speaker
     // only in its own namespace, or a recording's sole track. Otherwise
     // leave the removal unscoped so no automatic refresh can bypass it.
