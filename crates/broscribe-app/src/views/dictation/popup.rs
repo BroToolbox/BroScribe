@@ -366,6 +366,12 @@ impl DictationPopup {
         self.list_open && self.picker_focused
     }
 
+    /// Whether it is drawn as part of the camera notch.
+    #[cfg(test)]
+    pub(crate) fn in_notch(&self) -> bool {
+        self.notch
+    }
+
     fn overlay(&self, cx: &App) -> Rc<dyn RecordingOverlay> {
         self.controller.read(cx).overlay().clone()
     }
@@ -393,13 +399,17 @@ impl DictationPopup {
                 window.resize(size(wanted.width, wanted.height + clearance.max(px(0.))));
             }
             self.applied_position = position;
-            if let Err(error) = overlay.reposition_dictation_popup(&*window, placement(position)) {
-                tracing::debug!(code = error.code(), "repositioning the dictation popup");
+            match overlay.reposition_dictation_popup(&*window, placement(position)) {
+                // It moved to the pointer's display, which may have no notch.
+                Ok(()) => {
+                    self.notch = position == DictationPopupPosition::Notch
+                        && overlay.notch_geometry_at_pointer().is_some();
+                }
+                Err(error) => {
+                    tracing::debug!(code = error.code(), "repositioning the dictation popup");
+                }
             }
         }
-        // The popup follows the pointer's display, which may have no notch.
-        self.notch = position == DictationPopupPosition::Notch
-            && overlay.notch_geometry_at_pointer().is_some();
         if open && !self.list_open {
             self.list_open = true;
             self.selected = 0;

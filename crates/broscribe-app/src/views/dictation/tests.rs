@@ -645,3 +645,37 @@ fn an_unread_history_is_never_called_empty(cx: &mut TestAppContext) {
     click_id(vcx, retry);
     assert_eq!(shown(vcx), [true, true, false, false]);
 }
+
+#[gpui::test]
+fn the_popup_keeps_its_notch_look_until_it_moves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.position = broscribe_core::dictation_config::DictationPopupPosition::Notch;
+    });
+    let overlay = Rc::new(FakeOverlay::default());
+    overlay.notch.set(true);
+    let fakes = attach_dictation(&state, overlay.clone(), cx);
+    cx.update(crate::ui::theme::init);
+    fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
+    cx.run_until_parked();
+    let (view, vcx) = popup(&fakes, true, cx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    // The pointer goes to a display without a notch; the popup stays.
+    overlay.notch.set(false);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: DictationId::generate(),
+            level: 0.5,
+        }),
+        vcx,
+    );
+    assert!(view.read_with(vcx, |view, _| view.in_notch()));
+    // A new size places it again, now on the pointer's display.
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.set_languages_open(true, cx));
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |view, _| view.in_notch()));
+}
