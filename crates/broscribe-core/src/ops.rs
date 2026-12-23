@@ -5338,6 +5338,12 @@ fn plan_forget(
     {
         removal.doubt(&profile, Doubt::RestoreProfile);
     }
+    let mut keys = HintKeys::new(id, person);
+    // Their addresses, when an earlier attempt has removed the profile.
+    match pending_scrub(lib.root(), id) {
+        Ok((digests, _)) => keys.digests = digests,
+        Err(error) => removal.failed(&error, &lib.root().join(FORGOTTEN_DIR)),
+    }
     let meeting_dirs = lib.list_meeting_dirs()?;
     let scan_one = |meeting_dir: &Path| -> std::result::Result<Option<Meeting>, Error> {
         // Validate every segment and word in full while discarding segment heap
@@ -5345,10 +5351,10 @@ fn plan_forget(
         // in full when `load_full` is true.
         let m = lib.load_meeting_without_segments_at(meeting_dir)?;
         let has_anonymise_reference = anonymise
-            && (m
-                .live_attributions
-                .iter()
-                .any(|a| a.person_id.as_ref() == Some(id))
+            && (m.participants.iter().any(|p| keys.matches_row(p))
+                || m.live_attributions
+                    .iter()
+                    .any(|a| a.person_id.as_ref() == Some(id))
                 || m.review_notes
                     .iter()
                     .any(|note| note.source == schema::ReviewSource::SpeakerIdentity)
@@ -5684,9 +5690,11 @@ fn forget_records(
             }
         }
         if anonymise {
+            // The name stays as the calendar or meeting app gave it.
             for p in &mut meeting.participants {
-                if p.person_id.as_ref() == Some(id) {
+                if keys.matches_row(p) {
                     p.person_id = None;
+                    p.email = None;
                 }
             }
             // Their line corrections and line labels go; generated content
@@ -7005,6 +7013,14 @@ impl HintKeys {
             return self.known(n, &self.names);
         }
         self.known(&key, &self.emails) || self.known(&key, &self.names)
+    }
+
+    /// Whether `row` is linked to the person, or to nobody and has their address.
+    fn matches_row(&self, row: &schema::Participant) -> bool {
+        match &row.person_id {
+            Some(id) => id.as_str() == self.id,
+            None => (row.email.iter()).any(|email| self.known(email, &self.emails)),
+        }
     }
 
     fn entry_matches(&self, entry: &serde_json::Map<String, Value>) -> bool {

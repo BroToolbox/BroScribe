@@ -1724,6 +1724,65 @@ fn a_forget_names_what_keeps_its_own_meeting_unfinished() {
     assert_eq!(indexed(&lib), BTreeSet::new());
 }
 
+/// Also from a guest row that was never linked to them, and after an attempt
+/// that stopped once the profile was gone.
+#[test]
+fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
+    use crate::follow_up::FollowUp;
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails = vec!["ana@example.com".into()];
+    let guest = |name: &str, email: &str, id: Option<&str>| Participant {
+        name: Some(name.into()),
+        email: Some(email.into()),
+        is_self: false,
+        person_id: id.map(pid),
+        evidence: vec!["calendar".into()],
+    };
+    let mut linked = meeting(MA, 1, vec![]);
+    linked.participants = vec![
+        guest("Ana Example", "ana@work.example", Some(ANA)),
+        guest("Bia Example", "bia@example.com", None),
+    ];
+    let mut unlinked = meeting(MB, 2, vec![]);
+    unlinked.participants = vec![guest("A. Example", "Ana@example.com", None)];
+    for stopped in [false, true] {
+        let (_tmp, lib) = setup(
+            vec![(ana.clone(), vec![basis(0)])],
+            vec![linked.clone(), unlinked.clone()],
+        );
+        let offered = |id: &str| {
+            let meeting = lib.load_meeting(&mid(id)).unwrap();
+            FollowUp::participant_addresses(&lib, &meeting).unwrap()
+        };
+        assert_eq!(offered(MA), ["ana@work.example", "bia@example.com"]);
+        let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+        if stopped {
+            stop_after("meeting.json");
+            forget().unwrap_err();
+        }
+        forget().unwrap();
+        assert_eq!(offered(MA), ["bia@example.com"], "stopped {stopped}");
+        for id in [MA, MB] {
+            let row = lib.load_meeting(&mid(id)).unwrap().participants.remove(0);
+            assert_eq!(
+                (row.email, row.person_id),
+                (None, None),
+                "stopped {stopped}"
+            );
+            assert!(row.name.is_some(), "the calendar's name stays");
+        }
+        // An earlier version left the address: it is not offered either.
+        lib.write(|tx| {
+            tx.update_meeting(&mid(MB), |m| {
+                m.participants[0].email = Some("Ana@example.com".into());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(offered(MB).is_empty());
+    }
+}
+
 #[test]
 fn a_forget_removes_nothing_before_a_repair_list_it_cannot_read() {
     let ana = Person::new(pid(ANA), "Ana Example");
