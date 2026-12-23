@@ -8,11 +8,6 @@ use std::sync::{Arc, LazyLock};
 
 use gpui::{AssetSource, Result, SharedString, WindowOptions};
 
-/// The mascot drawings (full colour, through `img()`).
-pub const MASCOT_HERO: &str = "brand/mascot-hero.svg";
-pub const MASCOT_IDLE: &str = "brand/mascot-idle.svg";
-/// The app-icon tile (full colour).
-pub const TILE_HERO: &str = "brand/tile-hero.svg";
 /// Single-ink glyphs, painted in the text colour through `svg()`.
 pub const WAVEFORM: &str = "brand/waveform.svg";
 pub const STATUS_DONE: &str = "brand/status-done.svg";
@@ -23,19 +18,7 @@ pub const STATUS_PAUSED: &str = "brand/status-paused.svg";
 pub const VISOR_SMILE: &str = "brand/visor-smile.svg";
 pub const VISOR_SMILE_WIDE: &str = "brand/visor-smile-wide.svg";
 
-const BRAND: [(&str, &[u8]); 11] = [
-    (
-        MASCOT_HERO,
-        include_bytes!("../../assets/brand/mascot-hero.svg"),
-    ),
-    (
-        MASCOT_IDLE,
-        include_bytes!("../../assets/brand/mascot-idle.svg"),
-    ),
-    (
-        TILE_HERO,
-        include_bytes!("../../assets/brand/tile-hero.svg"),
-    ),
+const BRAND: [(&str, &[u8]); 8] = [
     (WAVEFORM, include_bytes!("../../assets/brand/waveform.svg")),
     (
         STATUS_DONE,
@@ -137,7 +120,6 @@ gpui::assets::icon_assets!(
         Terminal,
         Shield,
         Download,
-        CircleQuestionMark,
         Clock,
         Lock,
         LockOpen,
@@ -226,7 +208,6 @@ mod tests {
             "icons/terminal.svg",
             "icons/shield.svg",
             "icons/download.svg",
-            "icons/circle-question-mark.svg",
             "icons/clock.svg",
             "icons/lock.svg",
         ] {

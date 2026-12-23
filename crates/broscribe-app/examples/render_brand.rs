@@ -2,9 +2,7 @@
 //! from the editable sources in `assets/brand/src/` (from the BroScribe
 //! design system). One drawing per job, in each system's own format:
 //!
-//! - `assets/brand/*.svg`: each source as plain paths, the mascot's `Bro_`
-//!   set in the bundled Inter, so GPUI's renderer never depends on an
-//!   installed font;
+//! - `assets/brand/*.svg`: each glyph the app loads, as plain paths;
 //! - the app icon, after the brand guide's size rule (the waveform tile
 //!   below 24 pixels, the Bro face logo tile from 24 up):
 //!   - `AppIcon.iconset/`: macOS, on Apple's icon grid (824 of 1024);
@@ -77,15 +75,17 @@ fn main() -> Result<(), Error> {
     let mut trees = BTreeMap::new();
     for source in &sources {
         let tree = usvg::Tree::from_data(&std::fs::read(source)?, &options)?;
-        let name = source.file_name().ok_or("source without a name")?;
-        std::fs::write(
-            brand.join(name),
-            tree.to_string(&usvg::WriteOptions::default()),
-        )?;
         let stem = source
             .file_stem()
             .and_then(|stem| stem.to_str())
             .ok_or("source without a name")?;
+        // Icons are drawn from the tile and menu bar sources themselves.
+        if !stem.starts_with("tile-") && !stem.starts_with("menubar-") {
+            std::fs::write(
+                brand.join(format!("{stem}.svg")),
+                tree.to_string(&usvg::WriteOptions::default()),
+            )?;
+        }
         trees.insert(stem.to_owned(), tree);
     }
     let tree = |stem: &str| trees.get(stem).ok_or(format!("missing src/{stem}.svg"));

@@ -18,7 +18,7 @@ use gpui::{
     AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, RenderOnce, Role,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
-    Task, Window, div, img, linear_color_stop, linear_gradient, px, rems, svg,
+    Task, Window, div, linear_color_stop, linear_gradient, px, rems, svg,
 };
 
 use super::Spoken as _;
@@ -1267,7 +1267,6 @@ pub fn field_row<C: IntoElement>(
         )
 }
 
-pub const EMPTY_MASCOT_SIZE: f32 = 128.;
 pub const ABOUT_TILE_SIZE: f32 = 64.;
 
 /// The first action is the region's primary. A second action is an outline.
@@ -3305,16 +3304,6 @@ pub fn visor_status(
         })
 }
 
-/// The mascot drawing at `size` points (decorative: no node; the view's
-/// heading says what the screen is).
-pub fn mascot(path: &'static str, size: f32) -> impl IntoElement {
-    div()
-        .size(px(size))
-        .flex_none()
-        .debug_selector(move || path.into())
-        .child(img(path).size_full())
-}
-
 #[cfg(test)]
 type DeviceBounds = gpui::Bounds<gpui::ScaledPixels>;
 
@@ -4475,7 +4464,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_mascot_sizes_and_card_and_badge_surfaces_are_painted(cx: &mut TestAppContext) {
+    fn card_and_badge_surfaces_are_painted(cx: &mut TestAppContext) {
         struct Probe;
         impl Render for Probe {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4492,8 +4481,6 @@ mod tests {
                                 .debug_selector(|| "strong-badge".into()),
                         ),
                     )
-                    .child(mascot(assets::MASCOT_IDLE, EMPTY_MASCOT_SIZE))
-                    .child(mascot(assets::TILE_HERO, ABOUT_TILE_SIZE))
             }
         }
         cx.update(crate::ui::theme::init);
@@ -4504,14 +4491,6 @@ mod tests {
         });
         let card_bounds = visual.debug_bounds("card").unwrap();
         let badge_bounds = visual.debug_bounds("strong-badge").unwrap();
-        assert_eq!(
-            visual.debug_bounds(assets::MASCOT_IDLE).unwrap().size,
-            gpui::size(px(128.), px(128.))
-        );
-        assert_eq!(
-            visual.debug_bounds(assets::TILE_HERO).unwrap().size,
-            gpui::size(px(64.), px(64.))
-        );
         visual.update(|window, cx| {
             let theme = cx.theme();
             let scale = window.scale_factor();
