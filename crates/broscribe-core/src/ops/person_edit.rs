@@ -432,15 +432,19 @@ pub fn undo_person_edit(
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
     let refresh = meetings_to_refresh(tx, [(&state.person, &next)])?;
 
-    history.entries.remove(pos);
-    history.prune(now);
-    write_history(&lib, id, &history)?;
     let meetings_rerendered = if fields.is_empty() {
         0
     } else {
         next.hue = Some(state.person.hue());
         save(tx, index, &next, &notes, &refresh)?
     };
+    // Used up only now, so an Undo that could not be saved can be tried again.
+    history.entries.remove(pos);
+    history.prune(now);
+    if let Err(e) = write_history(&lib, id, &history) {
+        // The entry left behind is stale: the fields no longer match it.
+        tracing::warn!(code = e.code(), "could not remove a used Undo entry");
+    }
     let revision = PersonRevision::of(&next, &notes)?;
     Ok(PersonEditOutcome {
         person: next,

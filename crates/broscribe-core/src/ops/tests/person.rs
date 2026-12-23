@@ -85,6 +85,33 @@ fn an_edit_is_undone_to_the_exact_previous_values() {
 }
 
 #[test]
+fn an_undo_that_could_not_be_saved_can_be_tried_again() {
+    let (_tmp, lib) = library();
+    let spec = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    let undo_id = edit(&lib, &spec).unwrap().undo_id.unwrap();
+    let journal = lib
+        .root()
+        .join(paths::INDEX_DIR)
+        .join(crate::index::PENDING_REPAIR);
+    fs::create_dir(&journal).unwrap();
+    undo(&lib, &undo_id).unwrap_err();
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Silva");
+    fs::remove_dir(&journal).unwrap();
+    undo(&lib, &undo_id).unwrap();
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
+
+    // Once the profile is saved, a later failure never applies it twice.
+    let undo_id = edit(&lib, &spec).unwrap().undo_id.unwrap();
+    stop_after("person.md");
+    undo(&lib, &undo_id).unwrap_err();
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
+    assert_eq!(code(undo(&lib, &undo_id)), "stale_person");
+}
+
+#[test]
 fn concurrent_editors_conflict_only_on_the_same_field() {
     let (_tmp, lib) = library();
     let seen = person_state(&lib, &pid(ANA)).unwrap().revision;
