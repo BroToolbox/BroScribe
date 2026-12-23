@@ -1,10 +1,8 @@
 //! BroScribe's text styles, expressed in rems so they follow reading size.
 
-#![expect(clippy::disallowed_methods, reason = "the type scale itself")]
-
 use std::sync::{Arc, LazyLock};
 
-use gpui::{FontFeatures, FontWeight, Styled, rems};
+use gpui::{AbsoluteLength, DefiniteLength, FontFeatures, FontWeight, Styled, rems};
 
 use super::fonts;
 
@@ -52,10 +50,7 @@ impl TextRole {
 pub trait TextRoleExt: Styled + Sized {
     fn text_role(self, role: TextRole) -> Self {
         let (size, line_height, weight, family) = role.metrics();
-        let element = self
-            .text_size(rems(size))
-            .line_height(rems(line_height))
-            .font_weight(weight);
+        let element = sized(self, rems(size), rems(line_height)).font_weight(weight);
         match family {
             Some(family) => element.font_family(family),
             None => element,
@@ -65,40 +60,41 @@ pub trait TextRoleExt: Styled + Sized {
 
 impl<T: Styled> TextRoleExt for T {}
 
+#[expect(clippy::disallowed_methods, reason = "the type scale itself")]
+fn sized<T: Styled>(
+    element: T,
+    size: impl Into<AbsoluteLength>,
+    line_height: impl Into<DefiniteLength>,
+) -> T {
+    element.text_size(size).line_height(line_height)
+}
+
 /// Compact initials inside the design-system avatar sizes.
 pub(super) fn avatar_text<T: Styled>(element: T, size: gpui::Rems) -> T {
-    element
+    sized(element, size, size)
         .font_family(fonts::SANS)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(size)
-        .line_height(size)
 }
 
 /// The compact mouth of the visor artwork, scaled with its eyes.
 pub(super) fn visor_art_text<T: Styled>(element: T) -> T {
-    element
+    sized(element, rems(0.5625), rems(0.625))
         .font_family(fonts::SANS)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(rems(0.5625))
-        .line_height(rems(0.625))
 }
 
 /// The mouth glyph of the compact floating-pill visor face.
 pub(super) fn compact_visor_art_text<T: Styled>(element: T) -> T {
-    element
+    sized(element, rems(0.375), rems(0.4375))
         .font_family(fonts::SANS)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(rems(0.375))
-        .line_height(rems(0.4375))
 }
 
 /// The `"Bro_"` artwork text scaled cleanly inside `bro_face`.
 pub(super) fn bro_art_text<T: Styled>(element: T, size: gpui::Pixels) -> T {
-    element
+    sized(element, size, size)
         .font_family(fonts::SANS)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(size)
-        .line_height(size)
 }
 
 /// Align changing numbers without switching them to a different family.

@@ -113,17 +113,16 @@ fn on_button_press<V: 'static>(
 /// in light (none in dark). Disabled, it is muted: the muted fill and the
 /// secondary ink at full opacity, without the shadow, never a faded violet.
 /// Pass the same `disabled` the button is given.
-#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub fn primary(button: Button, disabled: bool, cx: &App) -> Button {
     let theme = cx.theme();
     let (muted, label) = (theme.muted, theme.muted_foreground);
-    button.primary().map(|button| {
-        if disabled {
-            button.bg(muted).border_color(muted).text_color(label)
-        } else {
-            button.shadow(brand(cx).primary_shadow())
-        }
-    })
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let button = button.primary();
+    if disabled {
+        button.bg(muted).border_color(muted).text_color(label)
+    } else {
+        button.shadow(brand(cx).primary_shadow())
+    }
 }
 
 // The solid danger style is for the action inside a confirmation.
@@ -546,8 +545,10 @@ fn choice_radio(
     let choose = option.choose.clone();
     let allow_reselect = option.allow_reselect && checked && !disabled;
     let reselect_click = choose.clone();
+    // Counted from 1, unlike `InSet`: the toolkit takes one off for AccessKit.
     #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
-    let radio = gpui::base::Radio::new(id)
+    let radio = gpui::base::Radio::new(id).set_position(index + 1, size);
+    let radio = radio
         .accessibility_label(
             option
                 .accessibility_label
@@ -558,8 +559,6 @@ fn choice_radio(
         .disabled(disabled)
         .track_focus(focus)
         .tab_stop(tab_stop)
-        // Counted from 1, unlike `InSet`: the toolkit takes one off for AccessKit.
-        .set_position(index + 1, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
             radio.on_click(move |_, window, cx| reselect_click(window, cx))
@@ -629,8 +628,10 @@ fn segmented_choice(
     let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
     let choose = option.choose;
     let reselect_click = choose.clone();
+    // Counted from 1, as in `choice_radio`.
     #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
-    let radio = gpui::base::Radio::new(option.id)
+    let radio = gpui::base::Radio::new(option.id).set_position(index + 1, size);
+    let radio = radio
         .accessibility_label(
             option
                 .accessibility_label
@@ -640,8 +641,6 @@ fn segmented_choice(
         .disabled(option.disabled)
         .track_focus(focus)
         .tab_stop(tab_stop == Some(index))
-        // Counted from 1, as in `choice_radio`.
-        .set_position(index + 1, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
             radio.on_click(move |_, window, cx| reselect_click(window, cx))

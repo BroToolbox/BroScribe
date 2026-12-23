@@ -272,7 +272,6 @@ pub(super) fn out_of_sight<R>(window: &mut Window, f: impl FnOnce(&mut Window) -
 /// The list as a whole is a reveal target for any scroll area around it.
 /// Tab and Shift+Tab move through its items whether they are drawn or not
 /// (see `list_tab`).
-#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn virtual_list(
     id: impl Into<ElementId>,
     state: &ListState,
@@ -302,11 +301,11 @@ pub(crate) fn virtual_list(
             None => item,
         }
     });
+    let draw = build.clone();
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let list = gpui::list(state.clone(), move |ix, window, cx| draw(ix, window, cx));
     VirtualList {
-        list: gpui::list(state.clone(), {
-            let build = build.clone();
-            move |ix, window, cx| build(ix, window, cx)
-        }),
+        list,
         build,
         id,
         slot,
@@ -398,7 +397,6 @@ fn ring_room(style: &mut StyleRefinement, vertical: bool) {
 
 /// gpui-component's uniform-height virtual rows as a reveal scope over the
 /// rows' scroll handle.
-#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn virtual_rows<R: IntoElement, V: gpui::Render>(
     view: gpui::Entity<V>,
     id: impl Into<ElementId>,
@@ -408,8 +406,10 @@ pub(crate) fn virtual_rows<R: IntoElement, V: gpui::Render>(
     + Fn(&mut V, std::ops::Range<usize>, &mut Window, &mut gpui::Context<V>) -> Vec<R>,
 ) -> VirtualRows {
     let id = id.into();
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let list = gpui::component::v_virtual_list(view, id.clone(), sizes, render);
     VirtualRows {
-        list: gpui::component::v_virtual_list(view, id.clone(), sizes, render).track_scroll(handle),
+        list: list.track_scroll(handle),
         id,
         scroll: handle.base_handle().clone(),
     }
@@ -670,7 +670,6 @@ impl Element for ScrollArea {
         None
     }
 
-    #[expect(clippy::disallowed_methods, reason = "the kit's scroll area")]
     fn request_layout(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -697,7 +696,9 @@ impl Element for ScrollArea {
         if self.scrolls {
             ring_room(area.style(), true);
             keep_capped_height(area.style());
-            area = area.overflow_y_scroll();
+            #[expect(clippy::disallowed_methods, reason = "the kit's scroll area")]
+            let scrolled = area.overflow_y_scroll();
+            area = scrolled;
         }
         // Whether the text overflowed is known from the last layout; a new
         // area becomes a stop on its second frame.
