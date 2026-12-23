@@ -1876,7 +1876,7 @@ impl ReviewCapture {
                     {
                         let speaker = named.id;
                         let evidence = UserSpeakerEvidence::of(&after);
-                        let turns = speaker_runs(&after, speaker, true)
+                        let turns = learnable_speech(&after, speaker)
                             .into_iter()
                             .filter(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
                         if let Some(speech) =
