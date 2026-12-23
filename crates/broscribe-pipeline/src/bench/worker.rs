@@ -24,8 +24,8 @@ use super::metrics::{HypIdentity, LabelledTurn};
 use super::{CandidateModels, Excerpt, candidate_profile, load_set};
 use crate::Env;
 use crate::audio::{
-    TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, file_sha256, meeting_tracks,
-    slice_s,
+    CheckedFiles, TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, file_sha256,
+    meeting_tracks, slice_s,
 };
 use crate::calibrate::{CalibrateOptions, CalibrationReport, calibrate};
 use crate::finish::apply_merge;
@@ -329,8 +329,10 @@ impl AudioCache {
             self.same_audio.clear();
             let t = Instant::now();
             if let Some(record) = record {
+                let mut checked = CheckedFiles::default();
                 for source in meeting_tracks(record) {
-                    let samples = decode_meeting_track(env.lib, env.decoders, record, &source)?;
+                    let samples =
+                        decode_meeting_track(env.lib, env.decoders, record, &source, &mut checked)?;
                     self.tracks.push((source, samples));
                 }
             } else if let Some(path) = &e.audio_path {

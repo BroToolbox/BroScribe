@@ -2657,6 +2657,7 @@
   "feedback.cause.prepare": "The preparation job failed.",
   "feedback.cause.provider_changed": "Provider approval changed. Review the provider before running again.",
   "feedback.cause.reauth": "You need to sign in again.",
+  "feedback.cause.recording_changed": "The recording file changed after it was imported. Put the original file back, then try again.",
   "feedback.cause.refusal": "BroScribe couldn't complete this request.",
   "feedback.cause.search_changed": "Search approval changed. Review Search settings and try again.",
   "feedback.cause.settings": "BroScribe's settings file can't be read. Fix or remove it, then try again.",

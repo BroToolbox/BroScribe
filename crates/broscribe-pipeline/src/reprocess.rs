@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
-use crate::audio::{TrackSource, meeting_tracks};
+use crate::audio::{CheckedFiles, TrackSource, decode_meeting_track, meeting_tracks};
 use crate::enrich::remap_speakers;
 use crate::finish::finish_meeting;
 use crate::import::ImportModels;
@@ -552,10 +552,11 @@ fn transcribe_tracks(
     asr: &dyn Asr,
     meeting: &Meeting,
     sources: &[TrackSource],
+    checked: &mut CheckedFiles,
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
     let mut tracks = Vec::with_capacity(sources.len());
     for source in sources {
-        let samples = crate::audio::decode_meeting_track(env.lib, env.decoders, meeting, source)?;
+        let samples = decode_meeting_track(env.lib, env.decoders, meeting, source, checked)?;
         let languages: Vec<_> = meeting
             .languages
             .iter()
@@ -652,6 +653,11 @@ fn reprocess_published(
         return Ok(out);
     }
     let sources = meeting_tracks(&meeting);
+    // Every file first: a replaced one is refused before any analysis.
+    let mut checked = CheckedFiles::default();
+    for source in &sources {
+        checked.check(source)?;
+    }
     let kind_changed = || Error::InvalidInput("Import kind changed during reprocessing".into());
     let read_current = |tx: &WriteTx<'_>| {
         let current = tx.library().load_meeting(meeting_id)?;
@@ -680,7 +686,14 @@ fn reprocess_published(
         "{meeting_id}: analyzing stored recording tracks"
     ));
     if opts.asr_only || speaker_model.is_none() {
-        let regions = transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources)?;
+        let regions = transcribe_tracks(
+            env,
+            vad.as_mut(),
+            asr.as_ref(),
+            &meeting,
+            &sources,
+            &mut checked,
+        )?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
@@ -842,6 +855,7 @@ fn reprocess_published(
             setup,
             handling,
             me.as_ref(),
+            |i, _| decode_meeting_track(env.lib, env.decoders, &meeting, &sources[i], &mut checked),
             |idx, samples, _, _| {
                 if has_captions {
                     staged[idx] = Some(multitrack::StagedTrackPcm::write(
@@ -1576,6 +1590,9 @@ mod tests {
         Action, ActionStatus, Enrichment, Person, Segment, StatusSource, enrichment_item_id, now,
     };
     use broscribe_core::{SpeakerId, ops};
+    use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
+    use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
+    use std::path::Path;
 
     use super::*;
     use crate::import::{ImportOptions, import_file};
@@ -1583,6 +1600,60 @@ mod tests {
 
     fn sid(n: u32) -> SpeakerId {
         SpeakerId::new(n).unwrap()
+    }
+
+    /// Another program saves `with` over the file as it is read.
+    struct ReplacedOnRead {
+        with: std::path::PathBuf,
+    }
+    impl MediaDecoder for ReplacedOnRead {
+        fn name(&self) -> &str {
+            "replaced-on-read"
+        }
+        fn probe(&self, path: &Path) -> Result<MediaInfo> {
+            SymphoniaDecoder::new().probe(path)
+        }
+        fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+            std::fs::copy(&self.with, path).unwrap();
+            SymphoniaDecoder::new().decode(path, sink)
+        }
+    }
+
+    #[test]
+    fn a_replaced_reference_file_is_never_transcribed_again() {
+        let mut fx = Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+        let original = std::fs::read(&file).unwrap();
+        let options = ImportOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &file, &options)
+            .unwrap()
+            .meeting_id;
+        for asr_only in [false, true] {
+            let run = |fx: &Fixture| {
+                let options = ReprocessOptions { asr_only };
+                reprocess(&fx.env(), &mut models(), &id, options)
+            };
+            let before = fx.lib.load_meeting(&id).unwrap();
+            std::fs::copy(&other, &file).unwrap();
+            let replaced = run(&fx).unwrap_err();
+            std::fs::write(&file, &original).unwrap();
+            let swapping = DecoderChain::new(vec![Box::new(ReplacedOnRead {
+                with: other.clone(),
+            })]);
+            let chain = std::mem::replace(&mut fx.chain, swapping);
+            let while_reading = run(&fx).unwrap_err();
+            fx.chain = chain;
+            for error in [replaced, while_reading] {
+                assert!(ops::is_recording_changed(&error), "{error}");
+            }
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+            std::fs::write(&file, &original).unwrap();
+            run(&fx).unwrap();
+        }
     }
 
     fn swap(s: SpeakerId) -> SpeakerId {

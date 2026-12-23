@@ -3,10 +3,11 @@
 
 use std::fs::File;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use broscribe_capture::resample::{Resample16k, TARGET_RATE};
-use broscribe_core::{Error, Result};
+use broscribe_core::cleanup::FileVersion;
+use broscribe_core::{Error, Result, ops};
 #[cfg(test)]
 use broscribe_platform::PcmSink;
 use broscribe_platform::ffmpeg_decoder::FfmpegDecoder;
@@ -73,27 +74,66 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
         .collect()
 }
 
+/// Referenced files one operation has verified, so each is hashed once. They
+/// belong to someone else and may hold another recording by now. The
+/// library's own copies (relative paths) are not checked.
+#[derive(Default)]
+pub struct CheckedFiles(Vec<(PathBuf, String, FileVersion)>);
+
+impl CheckedFiles {
+    /// The version of `source`'s file that holds the audio it was imported
+    /// with (`None` for the library's own copy); an error when it holds
+    /// anything else.
+    pub(crate) fn check(&mut self, source: &TrackSource) -> Result<Option<FileVersion>> {
+        let path = &source.path;
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let mut file = File::open(path).map_err(|e| Error::io_at(path, e))?;
+        let version = FileVersion::from_file(&file).map_err(|e| Error::io_at(path, e))?;
+        let known = |(p, sha, v): &(PathBuf, String, FileVersion)| {
+            p == path && *sha == source.sha256 && *v == version
+        };
+        if !self.0.iter().any(known) {
+            if hash_audio(&mut file, path)?.0 != source.sha256 {
+                return Err(ops::recording_changed(path));
+            }
+            self.0.push((path.clone(), source.sha256.clone(), version));
+        }
+        Ok(Some(version))
+    }
+}
+
+/// Decodes one stored track. A referenced file must hold the audio it was
+/// imported with, before and after the read.
 pub fn decode_meeting_track(
     lib: &broscribe_core::Library,
     decoders: &DecoderChain,
     meeting: &broscribe_core::schema::Meeting,
     source: &TrackSource,
+    checked: &mut CheckedFiles,
 ) -> Result<Vec<f32>> {
     let path = if source.path.is_absolute() {
         source.path.clone()
     } else {
         lib.meeting_dir(&meeting.id)?.join(&source.path)
     };
-    crate::multitrack::decode_source(
-        decoders,
-        &crate::manifest::ManifestSource {
-            path,
-            audio_track_index: Some(source.track_index),
-            role: broscribe_core::schema::TrackRole::Mixed,
-            person_hint: None,
-            offset_s: source.offset_s,
-        },
-    )
+    let input = crate::manifest::ManifestSource {
+        path,
+        audio_track_index: Some(source.track_index),
+        role: broscribe_core::schema::TrackRole::Mixed,
+        person_hint: None,
+        offset_s: source.offset_s,
+    };
+    // Twice: opening the file in another app can change its version alone.
+    for _ in 0..2 {
+        let version = checked.check(source)?;
+        let samples = crate::multitrack::decode_source(decoders, &input)?;
+        if version == checked.check(source)? {
+            return Ok(samples);
+        }
+    }
+    Err(ops::recording_changed(&source.path))
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -103,9 +143,10 @@ pub fn playback_mix(
     meeting: &broscribe_core::schema::Meeting,
 ) -> Result<Vec<f32>> {
     let mut mix = Vec::new();
+    let mut checked = CheckedFiles::default();
     for source in meeting_tracks(meeting) {
         let offset = crate::multitrack::offset_frames(source.offset_s)?;
-        let samples = decode_meeting_track(lib, decoders, meeting, &source)?;
+        let samples = decode_meeting_track(lib, decoders, meeting, &source, &mut checked)?;
         let skip = offset.saturating_neg().max(0) as usize;
         let start = offset.max(0) as usize;
         if mix.is_empty() && skip == 0 && start == 0 {
@@ -459,7 +500,7 @@ mod tests {
                     path: track_path.clone(),
                     track_index: 0,
                     offset_s: bad_offset,
-                    sha256: "0".repeat(64),
+                    sha256: file_sha256(&track_path).unwrap().0,
                 }],
                 retention_override: None,
                 delete_after: None,

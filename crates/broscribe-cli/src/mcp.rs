@@ -546,7 +546,20 @@ fn confirmation_samples(
         },
     };
     let embedder: &dyn SpeakerEmbedder = &**cache.insert(embedder);
-    broscribe_pipeline::confirmation_samples(lib, &deps.decoder, embedder, meeting_id, speaker)
+    match broscribe_pipeline::confirmation_samples(
+        lib,
+        &deps.decoder,
+        embedder,
+        meeting_id,
+        speaker,
+    ) {
+        // Like the CLI: the name is saved without learning from the file.
+        Err(e) if ops::is_recording_changed(&e) => {
+            tracing::warn!("{e}; naming with the speaker's stored centroid");
+            Ok(Vec::new())
+        }
+        samples => samples,
+    }
 }
 
 /// The query vector a semantic or hybrid page was ranked with, kept under

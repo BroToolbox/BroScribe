@@ -1364,15 +1364,13 @@ fn voice_from_meeting(
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
     let model = config.profile.speaker_embedding.clone();
-    let samples = match ctx.deps.models.load_embedder(&model) {
-        Ok(embedder) => broscribe_pipeline::confirmation_samples(
-            lib,
-            &ctx.deps.decoder,
-            embedder.as_ref(),
-            &mid,
-            sid,
-        )?,
-        Err(e @ Error::ModelMissing(_)) => {
+    let samples = ctx.deps.models.load_embedder(&model).and_then(|embedder| {
+        let decoder = &ctx.deps.decoder;
+        broscribe_pipeline::confirmation_samples(lib, decoder, embedder.as_ref(), &mid, sid)
+    });
+    let samples = match samples {
+        Ok(samples) => samples,
+        Err(e) if matches!(e, Error::ModelMissing(_)) || ops::is_recording_changed(&e) => {
             ctx.note(format!("note: {e}; using the speaker's stored centroid"));
             Vec::new()
         }

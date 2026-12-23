@@ -1169,6 +1169,27 @@ fn import_succeeds_with_a_damaged_pending_removal_list() {
     assert_eq!(std::fs::read(&list).unwrap(), b"damaged list");
 }
 
+/// Another recording saved over a referenced file teaches no voice; the name
+/// is still saved, with the voice the first analysis found.
+#[test]
+fn naming_a_speaker_ignores_a_replaced_reference_file() {
+    let f = Fixture::new();
+    let file = f.wav("call.wav");
+    let imported = f.json(&["import", file.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[44..].fill(0);
+    std::fs::write(&file, bytes).unwrap();
+    let (code, _, err) = f.run(&["speakers", "name", id, "S1", "Ana Example"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(broscribe_core::ops::RECORDING_CHANGED),
+        "{err}"
+    );
+    let meeting = f.library().load_meeting(&MeetingId::parse(id).unwrap());
+    assert!(meeting.unwrap().speakers[0].named_person().is_some());
+}
+
 #[test]
 fn queue_work_runs_jobs_with_json_progress_and_status() {
     let f = Fixture::new();

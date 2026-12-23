@@ -309,7 +309,7 @@ pub(crate) fn me_evidence(
 /// Analyze N independent sources while holding at most one independent track's
 /// decoded PCM buffer (or one mic + system pair) in memory at a time. Probes
 /// all sources up front so a missing or unreadable later track fails fast
-/// before spending CPU on earlier tracks, then calls
+/// before spending CPU on earlier tracks, reads each with `decode`, then calls
 /// `on_track(index, samples, &analysis, models)` right after each track is
 /// analyzed and appended to `analysis`, before its PCM buffer is dropped.
 #[allow(clippy::too_many_arguments)]
@@ -321,6 +321,7 @@ pub(crate) fn analyze_sources_streaming(
     setup: Option<broscribe_dsp::Setup>,
     handling: Option<broscribe_dsp::EchoHandling>,
     me: Option<&MeEvidence>,
+    mut decode: impl FnMut(usize, &ManifestSource) -> Result<Vec<f32>>,
     on_track: impl FnMut(usize, &[f32], &Analysis, &ModelSet) -> Result<()>,
 ) -> Result<Analysis> {
     if sources.is_empty() {
@@ -345,7 +346,7 @@ pub(crate) fn analyze_sources_streaming(
         env,
         sources,
         &offsets,
-        |_, source| decode_source(env.decoders, source).map(std::borrow::Cow::Owned),
+        |i, source| decode(i, source).map(std::borrow::Cow::Owned),
         models,
         languages,
         setup,
@@ -375,6 +376,7 @@ pub(crate) fn analyze_sources_with_setup(
         setup,
         handling,
         me.as_ref(),
+        |_, source| decode_source(env.decoders, source),
         |_, _, _, _| Ok(()),
     )
 }
@@ -1067,6 +1069,7 @@ mod import_tests {
                     &fixture.chain,
                     &meeting,
                     &sources[1],
+                    &mut Default::default(),
                 )
                 .unwrap();
                 assert!(second[..48000].iter().all(|s| *s == 0.0));
@@ -1666,6 +1669,7 @@ mod routing_tests {
                 None,
                 None,
                 None,
+                |_, source| decode_source(&fixture.chain, source),
                 |_, _, _, _| Ok(()),
             );
             (res, probe_calls.load(SeqCst), decode_calls.load(SeqCst))

@@ -17,6 +17,20 @@ use crate::schema::{
 };
 use crate::{Error, Library, MeetingId, PersonId, Result};
 
+/// Why a referenced recording is refused: its file no longer holds the audio
+/// the meeting was made from.
+pub const RECORDING_CHANGED: &str =
+    "this file changed since it was imported; put the original file back and try again";
+
+/// The [`RECORDING_CHANGED`] refusal of the file at `path`.
+pub fn recording_changed(path: &Path) -> Error {
+    Error::InvalidInput(format!("{}: {RECORDING_CHANGED}", path.display()))
+}
+
+pub fn is_recording_changed(error: &Error) -> bool {
+    matches!(error, Error::InvalidInput(message) if message.ends_with(RECORDING_CHANGED))
+}
+
 pub struct RecordingKeepEdit {
     pub recording: Recording,
     pub due_date_changed: bool,

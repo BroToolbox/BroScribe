@@ -480,7 +480,8 @@ pub(crate) fn decode_confirmation_track(
     if !broscribe_core::cleanup::is_file(&path)? {
         return Ok(None);
     }
-    crate::audio::decode_meeting_track(lib, decoders, meeting, source).map(Some)
+    let checked = &mut Default::default();
+    crate::audio::decode_meeting_track(lib, decoders, meeting, source, checked).map(Some)
 }
 
 pub(crate) fn embed_confirmation_turns(

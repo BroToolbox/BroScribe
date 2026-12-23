@@ -315,6 +315,8 @@ pub(crate) struct WorkerModels {
     /// jobs targeting the same track, bracketed by [`broscribe_core::cleanup::FileVersion`]
     /// so replaced or rewritten audio never hits a stale entry.
     decoded_track: Option<(DecodedTrackKey, Arc<Vec<f32>>)>,
+    /// Referenced files these jobs verified, each valid for its file version.
+    checked: crate::audio::CheckedFiles,
 }
 
 impl WorkerModels {
@@ -465,7 +467,11 @@ impl WorkerModels {
         // peak PCM memory never holds two full tracks concurrently.
         self.decoded_track = None;
         let samples = Arc::new(crate::audio::decode_meeting_track(
-            lib, decoders, meeting, source,
+            lib,
+            decoders,
+            meeting,
+            source,
+            &mut self.checked,
         )?);
         if let Some(version) = before
             && version_of(&path) == Some(version)
@@ -4222,6 +4228,17 @@ endpoint = "embeddings"
         assert_eq!(queue.list(CONFIRM_KIND).unwrap()[0].state, JobState::Failed);
         assert_eq!(direct.map_err(|e| e.code()).unwrap_err(), "io");
         assert_eq!(prints(), fallback);
+
+        // Another recording at the same path teaches nothing either.
+        let original = std::fs::read(&file).unwrap();
+        let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 6.0)]);
+        std::fs::copy(&other, &file).unwrap();
+        let (summary, _) = run(&fx, &cache);
+        assert_eq!(summary.failed, 1);
+        let failed = queue.list(CONFIRM_KIND).unwrap().remove(0).error.unwrap();
+        assert!(failed.ends_with(ops::RECORDING_CHANGED), "{failed}");
+        assert_eq!(prints(), fallback);
+        std::fs::write(&file, original).unwrap();
 
         let _ = run(&fx, &cache);
         assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());

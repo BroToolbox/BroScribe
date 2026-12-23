@@ -1376,6 +1376,7 @@ impl Run<'_, '_> {
                 None,
                 None,
                 me.as_ref(),
+                |_, source| crate::multitrack::decode_source(env.decoders, source),
                 |i, samples, analysis, models| {
                     let embedded = embed_one_source_hints(
                         entry,

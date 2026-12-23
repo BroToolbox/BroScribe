@@ -436,16 +436,16 @@ fn benchmark_analyzes_every_source_on_the_meeting_timeline() {
         delete_after: None,
         sources: vec![
             schema::RecordingSource {
+                sha256: crate::audio::file_sha256(&first).unwrap().0,
                 path: first,
                 track_index: 0,
                 offset_s: 2.0,
-                sha256: "first".into(),
             },
             schema::RecordingSource {
+                sha256: crate::audio::file_sha256(&second).unwrap().0,
                 path: second,
                 track_index: 0,
                 offset_s: 6.0,
-                sha256: "second".into(),
             },
         ],
     });
@@ -629,7 +629,7 @@ fn paired_meeting(
                 path: path.clone(),
                 track_index: 0,
                 offset_s,
-                sha256: path.display().to_string(),
+                sha256: crate::audio::file_sha256(path).unwrap().0,
             })
             .collect(),
     });
