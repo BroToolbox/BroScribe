@@ -3667,7 +3667,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver).as_deref() == Some("marker"))
             || (transcript
                 && method == "contains"
-                && matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "followup_warnings"))
+                && path_last(&call.receiver).as_deref() == Some("followup_warnings")
                 && matches!(
                     call.args.first().and_then(string_value).as_deref(),
                     Some(

@@ -94,7 +94,7 @@ const SURFACES: &[Surface] = &[
     ("views/library/mod.rs", "show_row_menu", Menu, 1, Component),
     ("views/library/mod.rs", "new", Field, 1, Persistent),
     ("views/meeting/document.rs", "new", Field, 1, In("Saved meeting notes")),
-    ("views/meeting/mod.rs", "new", Field, 2, In("Add tag and Find in transcript")),
+    ("views/meeting/mod.rs", "new", Field, 3, In("Add tag, Find in transcript and Replace with")),
     ("views/meeting/mod.rs", "new", Popover, 2, Component),
     ("views/meeting/document.rs", "confirm_pending_notes", Confirm, 1, SharedConfirmation),
     ("views/meeting/follow_up.rs", "present_follow_up", Dialog, 1, Component),

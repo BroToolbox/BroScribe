@@ -450,6 +450,14 @@ impl MeetingView {
                 })
                 .children(sections),
             )
+            // Outside the scrolled content: a layer whose own place is
+            // scrolled above the window is measured, and so placed, wrongly.
+            .children(
+                self.speaker_menu
+                    .as_ref()
+                    .filter(|_| rail)
+                    .map(|open| open.popup.render()),
+            )
     }
 
     fn meeting_details(&self, data: &MeetingData, cx: &Context<Self>) -> Div {

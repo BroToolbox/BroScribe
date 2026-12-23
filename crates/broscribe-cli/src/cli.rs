@@ -2385,6 +2385,25 @@ pub(crate) enum TranscriptCmd {
         #[arg(long)]
         spec_stdin: bool,
     },
+    /// Correct a word everywhere in the saved transcript, in one write.
+    /// The word or phrase to find starts and ends with a letter or digit.
+    /// Matches ignore case and accents and are whole words by default. One
+    /// that no edit of one segment corrects alone is skipped and counted. To
+    /// help the next transcription, add the word to the Word list
+    /// (`setup --words-file`).
+    Replace {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Read `{"find":"…","replace":"…","whole_words"?: true}` from stdin (never in argv).
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+        /// Count the matches and show their revision; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Make exactly the edits this `--dry-run` revision counted, or none.
+        #[arg(long, value_name = "REVISION", conflicts_with = "dry_run")]
+        expect: Option<String>,
+    },
     /// Translate the saved transcript into another language with the default
     /// AI provider. The provider receives segment text, including any names
     /// spoken aloud. Speaker identity metadata, notes and audio stay local.

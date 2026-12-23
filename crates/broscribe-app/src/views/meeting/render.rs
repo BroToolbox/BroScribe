@@ -925,7 +925,9 @@ impl MeetingView {
                 row.child(self.transcript_hint(data, cx))
             })
             .children(self.translation_status(cx))
+            .children(self.line_draft_rows(cx))
             .children(self.edit_line(&EditTarget::Merge, "meeting-merge-status", cx))
+            .children(self.replace_status(cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
                 let detail = error.message_in(i18n::locale(cx), None);
                 tools.child(
@@ -1139,6 +1141,7 @@ impl Render for MeetingView {
         let Some(data) = self.data.as_ref() else {
             return root
                 .child(self.load_status(cx))
+                .children(self.line_draft_rows(cx))
                 .when(self.notes.dirty(cx), |root| root.child(self.notes_card(cx)));
         };
         let rail_only = self.stacked && self.tab == MeetingTab::Speakers;

@@ -4452,7 +4452,7 @@ mod tests {
                     let variants = schema["$defs"]["SessionEdit"]["oneOf"]
                         .as_array()
                         .expect("edit_meeting_session SessionEdit oneOf variants");
-                    for action in ["unconfirm", "remove_sample"] {
+                    for action in ["unconfirm", "remove_sample", "replace_text"] {
                         let variant = variants
                             .iter()
                             .find(|v| v["properties"]["action"]["const"] == action)

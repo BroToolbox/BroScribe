@@ -729,6 +729,9 @@ pub struct AppState {
     /// Meeting views alive now (one per window at most).
     shown_meetings: Vec<ShownMeeting>,
     meeting_places: std::collections::VecDeque<(MeetingId, MeetingPlace)>,
+    /// Transcript line text that was typed but not saved. In memory only,
+    /// until it is saved or discarded.
+    line_drafts: Vec<(MeetingId, crate::views::meeting::LineDraft)>,
     meeting_deletion: Option<(Rc<MeetingDeletion>, Option<LeftInPlace>)>,
     shown_token: u64,
     _worker_pump: Task<()>,
@@ -890,6 +893,7 @@ impl AppState {
             recheck_request: None,
             shown_meetings: Vec::new(),
             meeting_places: std::collections::VecDeque::new(),
+            line_drafts: Vec::new(),
             meeting_deletion: None,
             shown_token: 0,
             _worker_pump: jobs::spawn_worker_pump(rx, cx),
@@ -2318,6 +2322,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
+        self.line_drafts.retain(|(meeting, _)| meeting != &id);
         self.shown_meetings.retain(|shown| shown.id != id);
         let receipt = Rc::new(MeetingDeletion {
             title: title.filter(|t| !t.trim().is_empty()).map(str::to_owned),
@@ -2363,8 +2368,8 @@ impl AppState {
         // Position history has a cap. Unsaved text must survive until an
         // explicit save/discard, even when many other meetings are opened.
         let mut clean = 0;
-        self.meeting_places.retain(|(_, place)| {
-            if place.notes_draft.is_some() {
+        self.meeting_places.retain(|(meeting, place)| {
+            if place.notes_draft.is_some() || self.line_drafts.iter().any(|(id, _)| id == meeting) {
                 return true;
             }
             clean += 1;
@@ -2375,13 +2380,21 @@ impl AppState {
     pub(crate) fn pending_notes(&self, active: Option<&MeetingId>) -> Option<MeetingId> {
         self.meeting_places
             .iter()
-            .find(|(id, place)| Some(id) != active && place.notes_draft.is_some())
-            .map(|(id, _)| id.clone())
+            .filter(|(_, place)| place.notes_draft.is_some())
+            .map(|(id, _)| id)
+            .chain(self.line_drafts.iter().map(|(id, _)| id))
+            .find(|id| Some(*id) != active)
+            .cloned()
     }
 
     pub(crate) fn review_notes(&mut self, id: &MeetingId) {
+        let tab = if self.line_drafts(id).next().is_some() {
+            crate::views::meeting::MeetingTab::Transcript
+        } else {
+            crate::views::meeting::MeetingTab::Notes
+        };
         if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
-            place.tab = crate::views::meeting::MeetingTab::Notes;
+            place.tab = tab;
         }
     }
 
@@ -2389,6 +2402,34 @@ impl AppState {
         if let Some((_, place)) = self.meeting_places.iter_mut().find(|(m, _)| m == id) {
             place.notes_draft = None;
         }
+    }
+
+    pub(crate) fn line_drafts(
+        &self,
+        id: &MeetingId,
+    ) -> impl Iterator<Item = &crate::views::meeting::LineDraft> {
+        self.line_drafts
+            .iter()
+            .filter(move |(meeting, _)| meeting == id)
+            .map(|(_, draft)| draft)
+    }
+
+    pub(crate) fn keep_line_draft(
+        &mut self,
+        id: MeetingId,
+        draft: crate::views::meeting::LineDraft,
+    ) {
+        self.line_drafts.push((id, draft));
+    }
+
+    /// Drops the meeting's line drafts that `keep` refuses.
+    pub(crate) fn retain_line_drafts(
+        &mut self,
+        id: &MeetingId,
+        keep: impl Fn(&crate::views::meeting::LineDraft) -> bool,
+    ) {
+        self.line_drafts
+            .retain(|(meeting, draft)| meeting != id || keep(draft));
     }
 
     pub(crate) fn cover_meeting(&mut self, window: AnyWindowHandle, covered: bool) {

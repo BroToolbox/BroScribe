@@ -3699,6 +3699,82 @@ fn session_merge_keeps_undo_when_search_is_busy_and_applies_retention() {
 }
 
 #[test]
+fn transcript_replace_previews_checks_the_revision_and_undoes_in_the_session() {
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let first = || f.cli_ok(&["transcript", id])["segments"][0]["text"].clone();
+    let replace = ["transcript", "replace", id, "--spec-stdin"];
+    let with = |flags: &[&'static str], revision: Option<&str>, find: &str, to: &str| {
+        let mut args = replace.to_vec();
+        args.extend(flags);
+        args.extend(revision);
+        f.cli_stdin(&args, &json!({ "find": find, "replace": to }).to_string())
+    };
+
+    let (code, seen) = with(&["--dry-run"], None, "PRÍCING", "planning");
+    assert_eq!((code, &seen["preview"]), (0, &json!(true)));
+    assert_eq!(first(), "We should ship the pricing memo number 0");
+    let revision = seen["revision"].as_str().unwrap();
+    let (code, saved) = with(&["--expect"], Some(revision), "pricing", "planning");
+    assert_eq!((code, &saved["matches"]), (0, &seen["matches"]));
+    assert_eq!(first(), "We should ship the planning memo number 0");
+    // The transcript is no longer the one that was previewed.
+    let (code, stale) = with(&["--expect"], Some(revision), "memo", "note");
+    assert_eq!(
+        (code, &stale["error"]["code"]),
+        (1, &json!("preview_changed"))
+    );
+
+    let edit = |find: &str, to: &str, whole_words: bool, revision: Option<&Value>| {
+        let edit = json!({
+            "action": "replace_text", "meeting": id, "find": find, "replace": to,
+            "whole_words": whole_words, "revision": revision, "confirm": revision.is_some(),
+        });
+        ("edit_meeting_session", json!({ "edit": edit }))
+    };
+    let call = |revision: Option<&Value>| edit("planning", "Acorn", true, revision);
+    // A preview confirms the edits it counted, not other words.
+    let [none, inside] = [("plann", true), ("plan", false)]
+        .map(|(find, whole)| f.mcp(vec![edit(find, "Acorn", whole, None)]).remove(0));
+    assert_eq!(none["result"]["matches"], 0);
+    let (none, inside) = (&none["result"]["revision"], &inside["result"]["revision"]);
+    for (find, to, whole_words, seen) in [
+        ("ship", "Acorn", true, none),
+        ("plan", "Acorn", true, inside),
+        ("plan", "Maple", false, inside),
+        ("memo", "Acorn", false, inside),
+    ] {
+        let (tool, other) = edit(find, to, whole_words, Some(seen));
+        assert_eq!(f.mcp_error(tool, other), "preview_changed", "{find}");
+    }
+    let preview = f.mcp(vec![call(None)]).remove(0);
+    assert_eq!(preview["result"]["preview"], true);
+    assert_eq!(preview["can_undo"], false);
+    assert_eq!(first(), "We should ship the planning memo number 0");
+    let (tool, mut unseen) = call(None);
+    unseen["edit"]["confirm"] = true.into();
+    assert_eq!(f.mcp_error(tool, unseen), "invalid_input");
+    let session = f.mcp(vec![
+        call(Some(&preview["result"]["revision"])),
+        ("get_transcript", json!({ "meeting_id": id })),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "undo" } }),
+        ),
+    ]);
+    assert_eq!(
+        session[0]["result"]["matches"],
+        preview["result"]["matches"]
+    );
+    assert_eq!(
+        session[1]["utterances"][0]["text"],
+        "We should ship the Acorn memo number 0"
+    );
+    assert_eq!(session[2]["result"], "undone");
+    assert_eq!(first(), "We should ship the planning memo number 0");
+}
+
+#[test]
 fn transcript_edit_restore_split_and_session_undo_parity() {
     let fixture = Fixture::new_small();
     let id = fixture.ids[0].as_str();
