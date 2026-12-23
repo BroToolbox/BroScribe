@@ -1010,13 +1010,13 @@ fn embedding_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
 
 /// Holds the first embedding request: `arrived` is signalled when it came
 /// in, and it is answered once `release` is.
-struct Gate {
-    arrived: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+pub(super) struct Gate {
+    pub(super) arrived: std::sync::mpsc::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
 }
 
 /// [`embedding_server`], its first request held by `gate`.
-fn embedding_server_gated(
+pub(super) fn embedding_server_gated(
     mut gate: Option<Gate>,
 ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1079,7 +1079,7 @@ const MERGED: &str = "We should ship the pricing memo Agreed the roadmap looks g
 
 /// Semantic search through the loopback embedding server at `base`, with
 /// the provider enabled and consented (synthetic settings).
-fn use_embedding_server(data: &Path, base: String) {
+pub(super) fn use_embedding_server(data: &Path, base: String) {
     Config::update(data, |config| {
         config.profile.text_embedding = "openai-embeddings".into();
         config.providers.insert(

@@ -30,15 +30,15 @@ use broscribe_core::config::{Config, validate_model_name};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::schema::{ImportKind, Meeting};
+use broscribe_core::schema::{ImportKind, Meeting, Source};
 use broscribe_core::templates;
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
-    EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, automatic_confirmation,
-    enqueue_enrich, enqueue_enrich_request, enqueue_requested_enrich, has_input,
-    run_enrich_interactive,
+    ApprovalAtSave, EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS,
+    automatic_confirmation, enqueue_enrich, enqueue_enrich_request, enqueue_requested_enrich,
+    has_input, run_enrich_interactive,
 };
 use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
@@ -989,34 +989,47 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
     })
 }
 
+/// Who approved the summary of meetings that were just saved.
+#[derive(Clone, Copy)]
+pub(super) enum Approval<'a> {
+    /// The user, for this command (`import --enrich`): never `auto`.
+    Requested(&'a str),
+    /// The settings of now, for imports.
+    Settings,
+    /// The settings when the transcript was saved, which must still approve.
+    AtSave(&'a ApprovalAtSave<'a>),
+}
+
+impl<'a> From<Option<&'a str>> for Approval<'a> {
+    fn from(requested: Option<&'a str>) -> Self {
+        requested.map_or(Self::Settings, Self::Requested)
+    }
+}
+
 /// Queue enrichment after import/reprocessing. Provider discovery happens
-/// before the library transaction; network/model work belongs to the worker.
-/// `requested` (`import --enrich`) queues a pass the user asked for, never
-/// `auto`; otherwise the pass is automatic (`auto_enrich`, or
-/// `auto_enrich_recorded_opt_in` for a recorded meeting) and the worker checks that
-/// policy again when it runs. `Null` when nothing was tried,
-/// else `{queued: [job ID], failed: [{meeting_id, code, message}], errors:
-/// [{code, message}]}`: `failed` holds the refused meetings and `errors`
-/// the queue transaction's failure, if it did not finish.
+/// before the library transaction; network/model work belongs to the worker,
+/// which checks an automatic pass again when it runs. `Null` when nothing was
+/// tried, else `{queued: [job ID], failed: [{meeting_id, code, message}],
+/// errors: [{code, message}]}`: `failed` holds the refused meetings and
+/// `errors` the queue transaction's failure, if it did not finish.
 pub(super) fn queue_after_import(
     ctx: &mut Ctx<'_>,
     lib: &Library,
     revisions: &[TranscriptRevision],
-    requested_confirmation: Option<&str>,
+    approval: Approval<'_>,
     missing_or_stale: bool,
 ) -> Value {
     if revisions.is_empty() {
         return Value::Null;
     }
     let automatic;
-    let confirmation = match requested_confirmation {
-        Some(confirmed) => confirmed,
-        None => {
-            // One command's meetings share a source: its imports, or the one
-            // it reprocessed. The settings may have changed meanwhile.
-            let confirmation = lib
-                .load_meeting(revisions[0].meeting())
-                .and_then(|meeting| automatic_confirmation(ctx.data_dir(), meeting.source));
+    let confirmation = match approval {
+        Approval::Requested(confirmed) => confirmed,
+        Approval::Settings | Approval::AtSave(_) => {
+            let confirmation = match approval {
+                Approval::AtSave(approval) => approval.still_in_force(),
+                _ => automatic_confirmation(ctx.data_dir(), Source::Import),
+            };
             match confirmation {
                 Ok(Some(confirmed)) => {
                     automatic = confirmed;
@@ -1051,7 +1064,7 @@ pub(super) fn queue_after_import(
                     {
                         return Ok(None);
                     }
-                    if requested_confirmation.is_some() {
+                    if matches!(approval, Approval::Requested(_)) {
                         enqueue_requested_enrich(tx, revision, Some(confirmation)).map(Some)
                     } else {
                         enqueue_enrich(tx, revision, Some(confirmation)).map(Some)

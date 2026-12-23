@@ -83,7 +83,7 @@ use crate::confirm::{
     confirmation_plan, embed_confirmation_plan, embed_confirmation_turns,
     resolve_confirmation_track_path, speaker_centroid_turns,
 };
-use crate::enrich::{ENRICH_KIND, QueuedRun};
+use crate::enrich::{ApprovalAtSave, ENRICH_KIND, QueuedRun, automatic_confirmation};
 use crate::import::{
     MoveOutcome, MoveRecovery, discard_abandoned_setup_imports, is_folder_import, is_setup_import,
     recover_due_moves, resume_import_job, setup_import_discarded,
@@ -906,6 +906,7 @@ fn record_job(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| (!provisional && !claimed.key.is_empty()).then(|| claimed.key.clone()));
+    let approval = ApprovalAtSave::new(&opts.data_dir, schema::Source::Recording);
     let result = input::<RecordInput>(claimed).and_then(|mut parsed| {
         parsed.journal_dir = env
             .lib
@@ -919,6 +920,7 @@ fn record_job(
             provisional,
             opts.encoder.as_ref(),
             opts.calendar_authority.as_ref(),
+            &|| approval.read(),
         )
     });
     match result {
@@ -945,12 +947,9 @@ fn record_job(
                 // Set only by the pass that saved the final transcript: a job
                 // run again for a finished meeting queues nothing.
                 if let Some(publication) = publication {
-                    match queue_auto_enrich(
-                        env,
-                        &opts.data_dir,
-                        &publication,
-                        schema::Source::Recording,
-                    ) {
+                    #[cfg(test)]
+                    AFTER_SAVE.take().into_iter().for_each(|switch| switch());
+                    match queue_auto_enrich(env, &publication, approval.still_in_force()) {
                         Ok(true) => note = "; enrichment queued".to_owned(),
                         Ok(false) => {}
                         Err(e) => note = format!("; enrichment not queued: {e}"),
@@ -1297,7 +1296,11 @@ fn import_job(
         if let Some(publication) = outcome.publication {
             let single = !is_folder_import(&job.input) && !is_setup_import(&job.input);
             if single && job.kind == IMPORT_KIND && outcome.enrichment_allowed {
-                match queue_auto_enrich(env, &opts.data_dir, &publication, schema::Source::Import) {
+                match queue_auto_enrich(
+                    env,
+                    &publication,
+                    automatic_confirmation(&opts.data_dir, schema::Source::Import),
+                ) {
                     Ok(true) => message.push_str("; enrichment queued"),
                     Ok(false) => {}
                     Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
@@ -1407,7 +1410,11 @@ fn follow_up_completed_moves(
         }
         if let Some(publication) = &r.publication {
             if !r.folder && r.enrichment_allowed {
-                match queue_auto_enrich(env, data_dir, publication, schema::Source::Import) {
+                match queue_auto_enrich(
+                    env,
+                    publication,
+                    automatic_confirmation(data_dir, schema::Source::Import),
+                ) {
                     Ok(true) => note.push_str(", enrichment queued"),
                     Ok(false) => {}
                     Err(e) => note.push_str(&format!(", enrichment not queued: {e}")),
@@ -1422,17 +1429,15 @@ fn follow_up_completed_moves(
 }
 
 /// Queues enrichment of a meeting just published, a single-file import or a
-/// recording's final transcript, when the setting for its `source` is on and
-/// an LLM provider is enabled with consent: now, not when the worker started,
-/// which can be many minutes ago. A meeting without any text is left alone.
-/// Returns whether a job was queued.
+/// recording's final transcript, under `approval`: what the settings of now
+/// allow, not those the worker started with, which can be many minutes old. A
+/// meeting without any text is left alone. Returns whether a job was queued.
 fn queue_auto_enrich(
     env: &Env<'_>,
-    data_dir: &Path,
     revision: &TranscriptRevision,
-    source: schema::Source,
+    approval: Result<Option<String>>,
 ) -> Result<bool> {
-    let Some(confirmation) = crate::enrich::automatic_confirmation(data_dir, source)? else {
+    let Some(confirmation) = approval? else {
         return Ok(false);
     };
     let meeting = env.lib.load_meeting(revision.meeting())?;
@@ -1442,6 +1447,12 @@ fn queue_auto_enrich(
     env.lib
         .write(|tx| crate::enrich::enqueue_enrich(tx, revision, Some(&confirmation)))?;
     Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between the save of a final transcript and its summary.
+    static AFTER_SAVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 // ---- manifest meetings ----
@@ -6164,8 +6175,10 @@ mod record_worker_tests {
 
         let id = &saved.imported[0];
         let revision = TranscriptRevision::capture(&fx.lib.load_meeting(id).unwrap()).unwrap();
-        let summarize =
-            || queue_auto_enrich(&fx.env(), dir, &revision, schema::Source::Recording).unwrap();
+        let summarize = || {
+            let approval = automatic_confirmation(dir, schema::Source::Recording);
+            queue_auto_enrich(&fx.env(), &revision, approval).unwrap()
+        };
         switch(true);
         assert!(summarize());
         switch(false);
@@ -6196,6 +6209,42 @@ mod record_worker_tests {
         assert_eq!(calls.load(SeqCst), 1, "the template was withdrawn");
         let meeting = fx.lib.load_meeting(id).unwrap();
         assert!(meeting.enrichment.is_some() && meeting.template_results.is_empty());
+    }
+
+    /// Switches summaries of recorded meetings in the settings on disk.
+    fn switch_recorded(dir: &Path, states: &[bool]) {
+        for on in states {
+            broscribe_core::config::Config::update(dir, |config| {
+                config.set_auto_enrich_recorded(*on);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    /// What counts is the approval while the transcript was saved. Switched on
+    /// before its summary is queued, also off and on again, is for later ones.
+    #[test]
+    fn a_switch_after_the_save_never_sends_that_recording() {
+        for (at_save, after) in [
+            (false, vec![true]),
+            (true, vec![false, true]),
+            (true, vec![]),
+        ] {
+            let (url, calls) = crate::enrich::tests::serve_chat_counted(&summary_reply());
+            let (mut fx, opts) = recorded_summaries(url);
+            fx.config.templates.auto.clear();
+            fx.config.set_auto_enrich_recorded(at_save);
+            fx.config.save(fx._tmp.path()).unwrap();
+            let [_, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
+            let dir = fx._tmp.path().to_owned();
+            let sent = usize::from(after.is_empty());
+            AFTER_SAVE.set(Some(Box::new(move || switch_recorded(&dir, &after))));
+            assert_eq!(run_one(&fx, &opts, &last).done, 1);
+            assert!(AFTER_SAVE.take().is_none(), "the pause was reached");
+            super::tests::run(&fx, &opts.cache_dir);
+            assert_eq!(calls.load(SeqCst), sent, "on at the save: {at_save}");
+        }
     }
 
     #[test]

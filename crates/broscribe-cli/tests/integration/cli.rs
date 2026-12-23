@@ -8707,13 +8707,9 @@ fn enrich_queue_returns_its_job_and_one_request_at_a_time() {
     assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
 }
 
-/// Reprocessing a recorded meeting follows the setting for recorded meetings,
-/// never the one for imports.
-#[test]
-fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
-    use broscribe_core::config::ProviderConfig;
-    let f = Fixture::new();
-    let id = imported_meeting(&f, "recorded.wav");
+/// A recorded meeting, and a consented provider at `base_url`.
+fn recorded_meeting(f: &Fixture, base_url: String) -> String {
+    let id = imported_meeting(f, "recorded.wav");
     f.library()
         .write(|tx| {
             let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
@@ -8721,22 +8717,76 @@ fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
             tx.save_meeting(&meeting)
         })
         .unwrap();
-    let mut config = Config::load(&f.data_dir()).unwrap();
-    config.providers.insert(
-        "openai-http".into(),
-        ProviderConfig {
-            enabled: true,
-            consented_at: Some(broscribe_core::schema::now()),
-            model: Some("synthetic-model".into()),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-        },
-    );
+    Config::update(&f.data_dir(), |config| {
+        config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base_url),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+fn switch_recorded_summaries(data: &Path, on: bool) {
+    Config::update(data, |config| {
+        config.set_auto_enrich_recorded(on);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Reprocessing a recorded meeting follows the setting for recorded meetings,
+/// never the one for imports.
+#[test]
+fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
+    let f = Fixture::new();
+    let id = recorded_meeting(&f, "http://127.0.0.1:9/v1".into());
     for recorded in [false, true] {
-        config.set_auto_enrich_recorded(recorded);
-        config.save(&f.data_dir()).unwrap();
+        switch_recorded_summaries(&f.data_dir(), recorded);
         let queued = &f.json(&["reprocess", &id])["enrichment"]["queued"];
         assert_eq!(queued.is_array(), recorded, "{queued}");
     }
+}
+
+/// What counts is the approval while the transcript was saved: one switched on
+/// while Search still embeds that transcript is for later ones.
+#[test]
+fn reprocess_never_sends_a_transcript_saved_while_that_was_off() {
+    use super::mcp::{Gate, embedding_server_gated, use_embedding_server};
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let f = Fixture::new();
+    let base = format!("http://{}/v1", provider.local_addr().unwrap());
+    let id = recorded_meeting(&f, base);
+    let (arrived_tx, arrived) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (search, _) = embedding_server_gated(Some(Gate {
+        arrived: arrived_tx,
+        release: release_rx,
+    }));
+    use_embedding_server(&f.data_dir(), search);
+    let data = f.data_dir();
+    let switch = std::thread::spawn(move || {
+        arrived
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("Search embeds the saved transcript");
+        switch_recorded_summaries(&data, true);
+        release.send(()).unwrap();
+    });
+    let answer = f.json(&["reprocess", &id]);
+    switch.join().unwrap();
+    assert!(answer["enrichment"].is_null(), "{answer}");
+    f.json(&["queue", "work"]);
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 /// CL03: `reprocess` runs through the meeting's leased `reprocess` job (a

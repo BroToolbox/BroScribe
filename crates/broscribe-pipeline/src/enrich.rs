@@ -873,6 +873,45 @@ pub fn automatic_confirmation(data_dir: &Path, source: Source) -> Result<Option<
     job_confirmation(&config, &registry, None, AutoApproval::Summary(source)).map(Some)
 }
 
+/// The approval in force while a transcript was saved. Other work comes before
+/// its summary is queued; one switched on only then is for later transcripts,
+/// so what this read must still be in force.
+pub struct ApprovalAtSave<'a> {
+    data_dir: &'a Path,
+    source: Source,
+    read: std::cell::RefCell<Option<String>>,
+}
+
+impl<'a> ApprovalAtSave<'a> {
+    pub fn new(data_dir: &'a Path, source: Source) -> Self {
+        Self {
+            data_dir,
+            source,
+            read: Default::default(),
+        }
+    }
+
+    /// Reads it. The save goes on whatever the settings say: unreadable ones
+    /// approve nothing.
+    pub fn read(&self) {
+        let now = automatic_confirmation(self.data_dir, self.source).unwrap_or_else(|e| {
+            tracing::warn!(code = e.code(), "automatic summary not approved");
+            None
+        });
+        self.read.replace(now);
+    }
+
+    /// What to queue the summary with; `None` when it was not approved at the
+    /// save or is not by the same approval now.
+    pub fn still_in_force(&self) -> Result<Option<String>> {
+        let Some(read) = self.read.take() else {
+            return Ok(None);
+        };
+        let now = automatic_confirmation(self.data_dir, self.source)?;
+        Ok(now.filter(|now| *now == read))
+    }
+}
+
 /// Whether the meeting holds any text a summary could use.
 pub fn has_input(meeting: &Meeting) -> bool {
     meeting.segments.iter().any(|s| !s.text.trim().is_empty())
