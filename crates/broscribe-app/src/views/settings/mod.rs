@@ -8005,13 +8005,10 @@ mod tests {
         );
     }
 
-    fn settings_tab_reveals_controls_in_every_pane(
-        cx: &mut TestAppContext,
-        size: ReadingSize,
-        rem: f32,
-    ) {
+    fn settings_tab_reveals_controls_in_every_pane(cx: &mut TestAppContext, size: ReadingSize) {
         use gpui::component::ActiveTheme as _;
 
+        let rem = 16. * size.scale();
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.appearance.reading_size = size;
@@ -8098,12 +8095,12 @@ mod tests {
 
     #[gpui::test]
     fn settings_tab_reveals_controls_in_every_pane_at_standard(cx: &mut TestAppContext) {
-        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Standard, 16.);
+        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Standard);
     }
 
     #[gpui::test]
     fn settings_tab_reveals_controls_in_every_pane_at_largest(cx: &mut TestAppContext) {
-        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Largest, 32.);
+        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Largest);
     }
 
     /// Round 13: the uninstall dialog's body and its list of steps scroll in

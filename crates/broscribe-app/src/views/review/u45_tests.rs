@@ -1029,38 +1029,36 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
 #[cfg(test)]
 fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
     cx: &mut TestAppContext,
-    tab: ReviewTab,
+    size: broscribe_core::config::ReadingSize,
 ) {
-    use broscribe_core::config::ReadingSize;
     let (view, visual, _s, _dir) = long_review_queue(cx, 11);
     let required = view.update(visual, |view, cx| {
         let required = fill_secondary_lists(view, 10);
         cx.notify();
         required
     });
-    let (page, lists) = view.update(visual, |view, cx| {
-        view.select_tab(tab, cx);
-        let lists = if tab == ReviewTab::Dismissed {
-            vec![view.dismissed_list.clone()]
-        } else {
-            vec![
-                view.short_list.clone(),
-                view.live_list.clone(),
-                view.coverage_list.clone(),
-            ]
-        };
-        (view.scroll.clone(), lists)
-    });
-    let required: Vec<_> = required
-        .iter()
-        .enumerate()
-        .filter(|(ix, _)| (*ix == 1) == (tab == ReviewTab::Dismissed))
-        .map(|(_, label)| label.as_str())
-        .collect();
-    for size in [ReadingSize::Standard, ReadingSize::Largest] {
+    for tab in [ReviewTab::Identify, ReviewTab::Dismissed] {
+        let (page, lists) = view.update(visual, |view, cx| {
+            view.select_tab(tab, cx);
+            let lists = if tab == ReviewTab::Dismissed {
+                vec![view.dismissed_list.clone()]
+            } else {
+                vec![
+                    view.short_list.clone(),
+                    view.live_list.clone(),
+                    view.coverage_list.clone(),
+                ]
+            };
+            (view.scroll.clone(), lists)
+        });
+        let required: Vec<_> = required
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| (*ix == 1) == (tab == ReviewTab::Dismissed))
+            .map(|(_, label)| label.as_str())
+            .collect();
         kit::use_text_size(visual, size);
         let mut forward = true;
-        let (page, lists) = (page.clone(), lists.clone());
         kit::assert_tab_region_after(
             visual,
             &format!("Review {tab:?} at {size:?}"),
@@ -1082,17 +1080,23 @@ fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
 }
 
 #[gpui::test]
-fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_in_identify(
+fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_at_standard(
     cx: &mut TestAppContext,
 ) {
-    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(cx, ReviewTab::Identify);
+    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
+        cx,
+        broscribe_core::config::ReadingSize::Standard,
+    );
 }
 
 #[gpui::test]
-fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_in_dismissed(
+fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_at_largest(
     cx: &mut TestAppContext,
 ) {
-    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(cx, ReviewTab::Dismissed);
+    r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
+        cx,
+        broscribe_core::config::ReadingSize::Largest,
+    );
 }
 
 #[cfg(test)]

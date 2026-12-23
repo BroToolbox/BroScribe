@@ -1491,7 +1491,7 @@ fn half_reachable(cx: &mut TestAppContext) -> &mut VisualTestContext {
                 div()
                     .child(area("probe-reached", button("reached", "Reached", cx)))
                     .child(area(
-                        "probe-missed",
+                        "probe",
                         button("missed", "Missed", cx).tab_stop(false),
                     ))
                     .into_any_element()
@@ -1501,15 +1501,16 @@ fn half_reachable(cx: &mut TestAppContext) -> &mut VisualTestContext {
     visual
 }
 
-/// One walk for several areas still needs a stop in each of them.
+/// One walk for several areas still needs a stop in each of them, also when
+/// the missed one's name starts the name of one it reached.
 #[gpui::test]
-#[should_panic(expected = r#"never focused anything inside scroll area ["probe-missed"]"#)]
+#[should_panic(expected = r#"never focused anything inside scroll area ["probe"]"#)]
 fn harness_fails_a_shared_walk_that_misses_one_area(cx: &mut TestAppContext) {
     let visual = half_reachable(cx);
     assert_tab_regions(
         visual,
         "Two areas",
-        &["probe-reached", "probe-missed"],
+        &["probe-reached", "probe"],
         &["Reached"],
     );
 }

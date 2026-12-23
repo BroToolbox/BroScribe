@@ -349,7 +349,7 @@ fn walk_tab_cycle(
         // rows' "Edit"), and a redrawn list item can get a new handle.
         let mut stops = BTreeSet::new();
         let mut unreached = scopes.to_vec();
-        let mut last_tree = None;
+        let mut last_nodes = None;
         let mut step = |visual: &mut VisualTestContext| {
             trace::clear();
             visual.simulate_keystrokes(key);
@@ -366,7 +366,7 @@ fn walk_tab_cycle(
                 })
                 .unwrap_or_else(|| panic!("{context}: {key} left nothing focused"));
             let (label, areas, node, role) = visual.update(|window, cx| {
-                check_stop(window, cx.theme().ring, &context, key, &mut last_tree)
+                check_stop(window, cx.theme().ring, &context, key, &mut last_nodes)
             });
             (focus, label, areas, node, role)
         };
@@ -388,7 +388,14 @@ fn walk_tab_cycle(
                 break (node, label);
             }
             handles.push(focus);
-            unreached.retain(|scope| !areas.iter().any(|area| is_region(area, scope)));
+            for area in &areas {
+                // Its closest scope only: `page-filters` is no stop in `page`.
+                let reached = scopes
+                    .iter()
+                    .filter(|scope| is_region(area, scope))
+                    .max_by_key(|scope| scope.len());
+                unreached.retain(|scope| Some(scope) != reached);
+            }
             labels.insert(label.clone());
             stops.insert((node, label));
         };
@@ -890,26 +897,26 @@ fn check_stop(
     ring_colour: gpui::Hsla,
     context: &str,
     key: &str,
-    last_tree: &mut Option<(String, serde_json::Value)>,
+    last_nodes: &mut Option<(String, serde_json::Value)>,
 ) -> (String, Vec<String>, String, String) {
     let json = window
         .debug_a11y_tree_json()
         .expect("the harness activates the accessibility tree");
     // Most presses change only the focus, which the dump writes before its
     // nodes: parse and check the nodes again only when their text changed.
-    let (head, nodes) = json
+    let (head, text) = json
         .split_once("\n  \"nodes\": ")
         .expect("the tree dump has its nodes");
-    if last_tree.as_ref().is_none_or(|(text, _)| text != nodes) {
-        let tree = serde_json::from_str(&json).unwrap();
+    if last_nodes.as_ref().is_none_or(|(last, _)| last != text) {
+        let mut tree: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_named_tree(&tree, &format!("{context}, {key}"));
-        *last_tree = Some((nodes.to_owned(), tree));
+        *last_nodes = Some((text.to_owned(), tree["nodes"].take()));
     }
-    let tree = &last_tree.as_ref().unwrap().1;
+    let nodes = &last_nodes.as_ref().unwrap().1;
     let Some(node) = head
         .split_once("\n  \"gpui_focus\": \"")
         .and_then(|(_, rest)| rest.split('"').next())
-        .map(|focused| &tree["nodes"][focused])
+        .map(|focused| &nodes[focused])
     else {
         panic!(
             "{context}, {key}: the focused element has no accessibility node \

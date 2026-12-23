@@ -8815,8 +8815,7 @@ mod tests {
         visual.update(|_, cx| i18n::apply_locale(i18n::Locale::EnUs, cx));
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        // A popover anchored to a row closes when a new text size moves the
-        // row; open each one at each size, with its row in view.
+        // Open each popover with its row in view.
         crate::ui::kit::resize(visual, 1920., 1080.);
         view.update(visual, |view, cx| {
             // The popover hangs from its row, which a person names from.
@@ -8916,8 +8915,15 @@ mod tests {
         cx: &mut TestAppContext,
         long: bool,
         stacked: bool,
-        layouts: &[(broscribe_core::config::ReadingSize, f32, f32)],
     ) {
+        use broscribe_core::config::ReadingSize;
+        let layouts = [
+            (ReadingSize::Largest, 1440., 900., true),
+            (ReadingSize::Standard, 800., 600., true),
+            (ReadingSize::Standard, 1440., 900., false),
+            (ReadingSize::Largest, 1920., 1080., true),
+            (ReadingSize::Largest, 2560., 1440., false),
+        ];
         let short = |_: &mut Meeting, _: &Synthetic| {};
         let (fixture, edit, row) = if long {
             (
@@ -8929,7 +8935,11 @@ mod tests {
             ("short", &short as _, 0)
         };
         let (view, visual, app, _dir) = open_edited_in_shell(cx, edit);
-        for &(size, width, height) in layouts {
+        for (size, width, height, stacks) in layouts {
+            // The long meeting needs only the layouts that differ.
+            if stacks != stacked || (long && stacked && size == ReadingSize::Standard) {
+                continue;
+            }
             crate::ui::kit::resize(visual, width, height);
             shell_text_size(&app, visual, size);
             assert_eq!(
@@ -8962,55 +8972,22 @@ mod tests {
 
     #[gpui::test]
     fn r14_inline_line_naming_keeps_its_tab_stops_short_stacked(cx: &mut TestAppContext) {
-        r14_inline_line_naming_keeps_its_tab_stops(
-            cx,
-            false,
-            true,
-            &[
-                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
-                (broscribe_core::config::ReadingSize::Standard, 800., 600.),
-                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
-            ],
-        );
+        r14_inline_line_naming_keeps_its_tab_stops(cx, false, true);
     }
 
     #[gpui::test]
     fn r14_inline_line_naming_keeps_its_tab_stops_short_wide(cx: &mut TestAppContext) {
-        r14_inline_line_naming_keeps_its_tab_stops(
-            cx,
-            false,
-            false,
-            &[
-                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
-                (broscribe_core::config::ReadingSize::Largest, 2560., 1440.),
-            ],
-        );
+        r14_inline_line_naming_keeps_its_tab_stops(cx, false, false);
     }
 
     #[gpui::test]
     fn r14_inline_line_naming_keeps_its_tab_stops_long_stacked(cx: &mut TestAppContext) {
-        r14_inline_line_naming_keeps_its_tab_stops(
-            cx,
-            true,
-            true,
-            &[
-                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
-                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
-            ],
-        );
+        r14_inline_line_naming_keeps_its_tab_stops(cx, true, true);
     }
 
     #[gpui::test]
     fn r14_inline_line_naming_keeps_its_tab_stops_long_wide(cx: &mut TestAppContext) {
-        r14_inline_line_naming_keeps_its_tab_stops(
-            cx,
-            true,
-            false,
-            &[
-                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
-                (broscribe_core::config::ReadingSize::Largest, 2560., 1440.),
-            ],
-        );
+        r14_inline_line_naming_keeps_its_tab_stops(cx, true, false);
     }
 
     /// Round 14, council (Fable #2): in the stacked meeting at Largest the
@@ -9135,9 +9112,18 @@ mod tests {
     /// the same frame as a focus change, or restores on reopening, stays.
     fn r14_transcript_reveal_and_restore_share_one_owner(
         cx: &mut TestAppContext,
-        layouts: [(broscribe_core::config::ReadingSize, f32, f32); 2],
+        reading: broscribe_core::config::ReadingSize,
     ) {
-        for (size, width, height) in layouts {
+        use broscribe_core::config::ReadingSize;
+        for (size, width, height) in [
+            (ReadingSize::Standard, 1440., 900.),
+            (ReadingSize::Largest, 1920., 1080.),
+            (ReadingSize::Standard, 800., 600.),
+            (ReadingSize::Largest, 1440., 900.),
+        ] {
+            if size != reading {
+                continue;
+            }
             let (view, visual, app, _, s, _dir) = open_edited_rooted(cx, long_transcript);
             crate::ui::kit::resize(visual, width, height);
             crate::ui::kit::use_text_size(visual, size);
@@ -9233,24 +9219,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn r14_transcript_reveal_and_restore_share_one_owner_wide(cx: &mut TestAppContext) {
+    fn r14_transcript_reveal_and_restore_share_one_owner_at_standard(cx: &mut TestAppContext) {
         r14_transcript_reveal_and_restore_share_one_owner(
             cx,
-            [
-                (broscribe_core::config::ReadingSize::Standard, 1440., 900.),
-                (broscribe_core::config::ReadingSize::Largest, 1920., 1080.),
-            ],
+            broscribe_core::config::ReadingSize::Standard,
         );
     }
 
     #[gpui::test]
-    fn r14_transcript_reveal_and_restore_share_one_owner_stacked(cx: &mut TestAppContext) {
+    fn r14_transcript_reveal_and_restore_share_one_owner_at_largest(cx: &mut TestAppContext) {
         r14_transcript_reveal_and_restore_share_one_owner(
             cx,
-            [
-                (broscribe_core::config::ReadingSize::Standard, 800., 600.),
-                (broscribe_core::config::ReadingSize::Largest, 1440., 900.),
-            ],
+            broscribe_core::config::ReadingSize::Largest,
         );
     }
 
