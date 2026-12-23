@@ -1581,6 +1581,21 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
     visual.run_until_parked();
     let tree = visual.update(draw_and_read);
     assert!(tree.read(tree.find("action-edit-line")).1.contains("6 s"));
+    // Cancel and Add stay on one row at every width.
+    for width in (640..1280).step_by(20) {
+        crate::ui::kit::resize(visual, width as f32, 900.);
+        let rows = visual.update(|window, cx| {
+            draw_and_read(window, cx);
+            let nodes = gpui::base::test_support::snapshots(window);
+            ["action-cancel", "action-save"].map(|name| {
+                let button = nodes
+                    .iter()
+                    .find(|node| node.path().last().is_some_and(|id| id.to_string() == name));
+                button.unwrap().bounds().center().y
+            })
+        });
+        assert_eq!(rows[0], rows[1], "at {width} px");
+    }
     click(visual, "action-save", gpui::Role::Button);
     let saved = broscribe_core::manual_actions::load(&lib)
         .unwrap()

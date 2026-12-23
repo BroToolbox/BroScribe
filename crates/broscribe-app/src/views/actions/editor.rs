@@ -591,35 +591,43 @@ impl ActionsView {
                                 .child(i18n::fmt(Key::ActionsFromLine, &[("time", &time)], cx)),
                         )
                     })
-                    .child(div().flex_1())
+                    // One child, so that they wrap together.
                     .child(
-                        kit::design_button(
-                            "action-cancel",
-                            t(Key::CommonCancel),
-                            kit::ActionStyle {
-                                variant: kit::ActionVariant::Ghost,
-                                ..Default::default()
-                            },
-                            cx,
-                            Self::cancel_editor,
-                        )
-                        .disabled(busy),
-                    )
-                    .child(kit::design_button(
-                        "action-save",
-                        t(if editing {
-                            Key::ActionsSave
-                        } else {
-                            Key::ActionsAdd
-                        }),
-                        kit::ActionStyle {
-                            variant: kit::ActionVariant::Primary,
-                            disabled_reason: reason.map(|key| t(key).into()),
-                            ..Default::default()
-                        },
-                        cx,
-                        Self::submit,
-                    )),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .ml_auto()
+                            .child(
+                                kit::design_button(
+                                    "action-cancel",
+                                    t(Key::CommonCancel),
+                                    kit::ActionStyle {
+                                        variant: kit::ActionVariant::Ghost,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                    Self::cancel_editor,
+                                )
+                                .disabled(busy),
+                            )
+                            .child(kit::design_button(
+                                "action-save",
+                                t(if editing {
+                                    Key::ActionsSave
+                                } else {
+                                    Key::ActionsAdd
+                                }),
+                                kit::ActionStyle {
+                                    variant: kit::ActionVariant::Primary,
+                                    disabled_reason: reason.map(|key| t(key).into()),
+                                    ..Default::default()
+                                },
+                                cx,
+                                Self::submit,
+                            )),
+                    ),
             )
     }
 }
