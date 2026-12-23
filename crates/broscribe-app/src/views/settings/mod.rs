@@ -6679,36 +6679,52 @@ mod tests {
             SettingsPage::SpeechAndVoices,
             SettingsPage::SpeechModels,
             SettingsPage::SummariesAndAi,
+            SettingsPage::Privacy,
         ];
-        for page in pages {
-            window
-                .update(cx, |this, window, cx| {
-                    this.models.advanced = true;
-                    this.set_page(page, window, cx);
-                })
-                .unwrap();
-            cx.run_until_parked();
-        }
+        window
+            .update(cx, |this, _, _| this.models.advanced = true)
+            .unwrap();
+        // Said twice on purpose: a row under a heading of the same name, and the
+        // models once more in the full list below their cards.
+        let repeats = [
+            "system-check-microphone",
+            "settings-language-title",
+            "settings-search-by-meaning",
+            "settings-models-error",
+            "model-asr-synthetic-asr-name",
+            "model-asr-synthetic-asr-size",
+            "model-asr-synthetic-asr-state",
+            "model-asr-synthetic-asr-pull-result",
+        ];
+        // Each page as a visit draws it: entered, settled, then changed.
         let named =
             |cx: &mut TestAppContext,
              change: &dyn Fn(&mut SettingsView, &mut Context<SettingsView>)| {
-                window
-                    .update(cx, |this, window, cx| {
-                        change(this, cx);
-                        let mut all = Vec::new();
-                        for page in pages {
-                            this.window_page = page;
-                            let (_, named) =
-                                spoken_log::while_building(|| Render::render(this, window, cx));
-                            let ids: std::collections::BTreeSet<_> =
-                                named.iter().map(|(id, ..)| id.as_str()).collect();
-                            assert!(!ids.contains(""), "{page:?}: {named:?}");
-                            assert_eq!(ids.len(), named.len(), "{page:?}: {named:?}");
-                            all.extend(named);
-                        }
-                        all
-                    })
-                    .unwrap()
+                let mut all = Vec::new();
+                for page in pages {
+                    window
+                        .update(cx, |this, window, cx| this.set_page(page, window, cx))
+                        .unwrap();
+                    cx.run_until_parked();
+                    let named = window
+                        .update(cx, |this, window, cx| {
+                            change(this, cx);
+                            let named =
+                                spoken_log::while_building(|| Render::render(this, window, cx)).1;
+                            // Settling the next page would restart on the library.
+                            this.library_switch = LibrarySwitch::Idle;
+                            named
+                        })
+                        .unwrap();
+                    let once: Vec<_> = named
+                        .iter()
+                        .filter(|(id, ..)| !repeats.contains(&id.as_str()))
+                        .cloned()
+                        .collect();
+                    spoken_log::assert_distinct(&once, &["system-check-*-state"]);
+                    all.extend(named);
+                }
+                all
             };
 
         // Loaded: titles, headings and values are named; the synthetic CLI's
