@@ -5493,7 +5493,6 @@
   "people.section.saving": "Saving your name…",
   "people.section.identified": "{voice} in “{title}” is now Me. Checking other speakers.",
   "people.section.voice_failed": "Couldn't use this voice.",
-  "people.section.undoing": "Undoing the voice identification…",
   "people.section.undone": "Voice identification undone.",
   "people.section.undo_failed": "Couldn't undo the voice identification.",
   "people.section.instructions": "Pick a meeting where you spoke and listen for your voice.",

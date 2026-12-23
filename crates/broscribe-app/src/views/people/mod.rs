@@ -1861,7 +1861,8 @@ struct PersonUndo {
     expiry: Task<()>,
 }
 
-/// Undo of a removed voice sample or reopened kept identification.
+/// Undo of a removed voice sample, a reopened kept identification or the
+/// user's own voice named from a meeting.
 pub(super) enum IdentityUndo {
     Ready {
         person: PersonId,
@@ -2044,7 +2045,6 @@ pub struct PeopleView {
     own_voice: Option<own_voice::VoiceFromMeeting>,
     own_voice_focus: FocusHandle,
     own_voice_serial: u64,
-    own_voice_undo: Option<own_voice::VoiceUndo>,
     show_kept_checks: bool,
     identity_action_busy: bool,
     identity_undo: Option<IdentityUndo>,
@@ -2390,7 +2390,6 @@ impl PeopleView {
                     if this.own_voice.is_some() && this.cancel_own_voice(cx) {
                         window.close_dialog(cx);
                     }
-                    this.own_voice_undo = None;
                     this.identity_undo = None;
                     this.action_outcome = None;
                     if this.undo.take().is_some()
@@ -2472,7 +2471,6 @@ impl PeopleView {
             own_voice: None,
             own_voice_focus: cx.focus_handle(),
             own_voice_serial: 0,
-            own_voice_undo: None,
             show_kept_checks: false,
             identity_action_busy: false,
             identity_undo: None,
@@ -3508,7 +3506,6 @@ impl PeopleView {
         if let Some(undo) = self.undo.take() {
             undo.expiry.detach();
         }
-        self.own_voice_undo = None;
         self.identity_undo = None;
         self.action_outcome = None;
     }
@@ -5085,6 +5082,10 @@ mod tests {
             ..unchanged
         };
         let spec = edit_spec(&state_of(&p, "same"), &only_role).unwrap();
+        assert_eq!(
+            spec.fields().into_iter().collect::<Vec<_>>(),
+            [PersonField::Role]
+        );
         // Other names change around a stored one with a comma.
         p.aliases.push("Ana B".into());
         for (typed, add, remove) in [
@@ -5100,10 +5101,6 @@ mod tests {
             assert_eq!(spec.add_aliases, add, "{typed}");
             assert_eq!(spec.remove_aliases, remove, "{typed}");
         }
-        assert_eq!(
-            spec.fields().into_iter().collect::<Vec<_>>(),
-            [PersonField::Role]
-        );
         let empty = PersonForm::default();
         assert!(edit_spec(&baseline, &empty).is_err());
     }

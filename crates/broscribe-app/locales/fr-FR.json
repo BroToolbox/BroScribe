@@ -5286,7 +5286,6 @@
   "people.section.saving": "Enregistrement de votre nom…",
   "people.section.identified": "{voice} dans « {title} » porte maintenant le nom « Moi ». Vérification des autres voix…",
   "people.section.voice_failed": "Impossible d’utiliser cette voix.",
-  "people.section.undoing": "Annulation de l’identification de la voix…",
   "people.section.undone": "Identification de la voix annulée.",
   "people.section.undo_failed": "Impossible d’annuler l’identification de la voix.",
   "people.section.instructions": "Choisissez une réunion où vous avez parlé et écoutez les extraits pour retrouver votre voix.",
