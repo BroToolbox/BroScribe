@@ -358,6 +358,41 @@ fn a_correction_anywhere_in_a_kept_sample_opens_it_again() {
     assert!(keep(&lib, &pause, MODEL).is_err());
 }
 
+/// Removing a hint takes along its copy on another voice model, but never a
+/// sample that can be another voice at the same seconds.
+#[test]
+fn only_the_same_audio_goes_with_a_removed_hint() {
+    let m = mixed_meeting();
+    let two = two_tracks(&m);
+    for (meeting, tracks, copies) in [
+        (&m, [None, None], 1),
+        (&m, [None, Some("t0")], 1),
+        (&two, [Some("t0"), Some("t0")], 1),
+        (&two, [Some("t0"), Some("t1")], 0),
+        (&two, [None, Some("t0")], 0),
+        (&two, [None, None], 0),
+    ] {
+        let hint = |track: Option<&str>| VoiceprintSource {
+            speaker_track: track.map(Into::into),
+            ..source(&m, VoiceprintKind::Hint, 10.0, 20.0)
+        };
+        let (_tmp, lib) = library(meeting, &tracks.map(hint));
+        let ana = pid(ANA);
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&ana)?;
+            prints.embeddings[0].model = "earlier".into();
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        let preview = remove_voice_sample_preview(&lib, &ana, "vp-01").unwrap();
+        assert_eq!(preview.copies, copies, "{tracks:?}");
+        lib.write(|tx| remove_voice_sample(tx, &ana, "vp-01"))
+            .unwrap();
+        let left = lib.load_voiceprints(&ana).unwrap().embeddings;
+        assert_eq!(left.len(), 1 - copies, "{tracks:?}");
+    }
+}
+
 #[test]
 fn reopening_a_kept_saved_voice_leaves_other_models_alone() {
     let m = mixed_meeting();

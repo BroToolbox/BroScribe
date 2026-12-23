@@ -2315,24 +2315,19 @@ fn copies_on_other_models(
     sample: &Voiceprint,
 ) -> BTreeSet<String> {
     let source = &sample.source;
-    if sample.strength != Strength::Confirmed
-        || !matches!(source.kind, VoiceprintKind::Hint | VoiceprintKind::Auto)
-    {
-        return BTreeSet::new();
-    }
-    let meeting = source.meeting_id.as_ref();
-    let meeting = meeting.and_then(|id| lib.load_meeting(id).ok());
-    let one_track = meeting.is_some_and(|m| m.tracks.len() <= 1);
-    // An older copy can lack the digest, or the mark of an only track.
-    let same = |a: &Option<String>, b: &Option<String>, unmarked: bool| {
-        a == b || unmarked && (a.is_none() || b.is_none())
-    };
+    let unrecorded = matches!(source.kind, VoiceprintKind::Hint | VoiceprintKind::Auto)
+        && sample.strength == Strength::Confirmed;
+    let meeting = source.meeting_id.as_ref().filter(|_| unrecorded);
+    let meeting = meeting.and_then(|id| lib.load_meeting_without_words(id).ok());
+    let track_of = |source| super::saved_voices::track_of(meeting.as_ref()?, source);
+    // A copy can lack the digest. Of unknown tracks it can be another voice.
     let copies = prints.embeddings.iter().filter(|e| {
+        let (a, b) = (&e.source, source);
         e.model != sample.model
-            && (e.source.kind, &e.source.meeting_id) == (source.kind, &source.meeting_id)
-            && same(&e.source.sha256, &source.sha256, true)
-            && same(&e.source.speaker_track, &source.speaker_track, one_track)
-            && e.source.audio_ranges().eq(source.audio_ranges())
+            && (a.kind, &a.meeting_id) == (b.kind, &b.meeting_id)
+            && (a.sha256 == b.sha256 || a.sha256.is_none() || b.sha256.is_none())
+            && track_of(a).is_some_and(|track| track_of(b) == Some(track))
+            && a.audio_ranges().eq(b.audio_ranges())
     });
     copies.map(|e| e.id.clone()).collect()
 }
