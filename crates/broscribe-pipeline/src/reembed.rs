@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use broscribe_core::index::Index;
 use broscribe_core::schema::{self, Meeting, Voiceprint, VoiceprintOrigin};
-use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, cleanup, ops};
+use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, cleanup, ops, paths};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
@@ -138,7 +138,18 @@ fn reembed_in(
             .iter()
             .map(|id| lib.meeting_dir(id))
             .collect::<Result<Vec<_>>>()?,
-        None => lib.list_meeting_dirs()?,
+        None => {
+            let mut unread = Vec::new();
+            let mut dirs = lib.scan_meeting_folders(&mut unread)?;
+            for error in unread {
+                attempt::<()>(&mut failed, Err(error));
+            }
+            dirs.retain(|dir| {
+                let record = cleanup::is_file(&dir.join(paths::MEETING_JSON));
+                attempt(&mut failed, record) == Some(true)
+            });
+            dirs
+        }
     };
     if let Some(ids) = only {
         enrollments.clear();
@@ -220,7 +231,10 @@ fn reembed_in(
                 continue;
             };
             for &id in track_speakers {
-                let turns = speaker_centroid_turns(lib, &meeting, id)?;
+                let turns = speaker_centroid_turns(lib, &meeting, id);
+                let Some(turns) = attempt(&mut failed, turns) else {
+                    continue;
+                };
                 let local: Vec<_> = turns
                     .iter()
                     .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
@@ -284,7 +298,10 @@ fn reembed_in(
         let (changed, recomputed, added) = ops::with_index(lib, |tx, index: &mut Index| {
             let mut recomputed = 0;
             let snapshot = &meeting;
-            let mut meeting = tx.library().load_meeting(&snapshot.id)?;
+            let current = tx.library().load_meeting(&snapshot.id);
+            let Some(mut meeting) = attempt(&mut failed, current) else {
+                return Ok((false, 0, 0));
+            };
             // Speaker IDs, turns and audio were read from `snapshot`: after a
             // reanalysis meanwhile (another speaker namespace or recording)
             // they belong to another analysis and nothing computed here
@@ -293,11 +310,12 @@ fn reembed_in(
                 && meeting.recording.as_ref().map(|r| &r.sha256)
                     == snapshot.recording.as_ref().map(|r| &r.sha256);
             for (id, turns, c) in centroids.iter().filter(|_| same_analysis) {
+                let now = speaker_centroid_turns(tx.library(), &meeting, *id);
                 // Re-read under the lock: a voice forgotten (or recomputed, or
                 // whose usable turns changed) meanwhile keeps what it has now.
                 let unchanged = meeting.speaker(*id).map(|s| &s.centroid)
                     == snapshot.speaker(*id).map(|s| &s.centroid)
-                    && speaker_centroid_turns(tx.library(), &meeting, *id)? == *turns;
+                    && attempt(&mut failed, now).as_ref() == Some(turns);
                 if let Some(s) = meeting.speaker_mut(*id)
                     && unchanged
                     && s.centroid.as_ref().is_some_and(|old| old.model != model)
@@ -315,7 +333,9 @@ fn reembed_in(
             let user = ops::UserSpeakerEvidence::of(&meeting);
             for (person, list) in new_prints.iter().filter(|_| same_analysis) {
                 let lib = tx.library().clone();
-                let mut vps = lib.load_voiceprints(person)?;
+                let Some(mut vps) = attempt(&mut failed, lib.load_voiceprints(person)) else {
+                    continue;
+                };
                 let known: BTreeSet<String> = vps.embeddings.iter().map(|e| e.id.clone()).collect();
                 // A print corrected away (or changed) during inference must
                 // not come back under the new model.
@@ -413,7 +433,10 @@ fn reembed_in(
             continue;
         }
         report.voiceprints_added += lib.write(|tx| {
-            let mut prints = tx.library().load_voiceprints(&person)?;
+            let prints = tx.library().load_voiceprints(&person);
+            let Some(mut prints) = attempt(&mut failed, prints) else {
+                return Ok(0);
+            };
             let mut to_upsert = Vec::new();
             for (vp, fresh) in produced {
                 // Redo/forget during inference must not resurrect the old passage.
@@ -852,21 +875,43 @@ mod tests {
         person
     }
 
-    /// A recording, a clip or a profile that cannot be opened now is neither
-    /// missing nor a reason to stop: the pass does the rest, then fails, and
-    /// running it again finishes the work.
+    /// A recording, a clip, a meeting or a profile that cannot be opened now is
+    /// neither missing nor a reason to stop: the pass does the rest, then
+    /// fails, and running it again finishes the work.
     #[test]
     #[cfg(unix)]
     fn a_file_reembed_cannot_reach_fails_the_pass_after_the_rest() {
         use std::os::unix::fs::PermissionsExt as _;
-        for blocked in ["recording", "clip", "profile"] {
+        // What is done in the blocked pass: the centroid of the speaker named
+        // as the person, the other speaker's, the person's clip and their
+        // sample from the meeting.
+        for (blocked, during, expected) in [
+            ("recording", false, [false, false, true, false]),
+            ("meeting", false, [false, false, true, false]),
+            ("clip", false, [true, true, false, true]),
+            ("profile", false, [false, true, false, false]),
+            ("profile", true, [false, true, false, false]),
+        ] {
             let fx = crate::testutil::Fixture::new();
-            let file = fx.wav("m.wav", &[(Some(0), 4.0)]);
+            let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
             let out =
                 import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+            let id = &out.meeting_id;
+            let sha = "a".repeat(64);
+            let clip = source(VoiceprintKind::Enrollment, None, Some(sha.clone()));
+            let sample = source(VoiceprintKind::Hint, Some(id.clone()), None);
+            let person = save_prints(
+                &fx,
+                vec![
+                    old_print("clip", "old", &[1.0, 0.0], clip),
+                    old_print("sample", "old", &[1.0, 0.0], sample),
+                ],
+            );
             fx.lib
                 .write(|tx| {
-                    tx.update_meeting(&out.meeting_id, |m| {
+                    tx.update_meeting(id, |m| {
+                        m.speakers[0].person_id = Some(person.id.clone());
+                        m.speakers[0].assignment = schema::Assignment::Confirmed;
                         let recording = m.recording.as_mut().unwrap();
                         recording.sources = vec![schema::RecordingSource {
                             path: file.clone(),
@@ -878,9 +923,6 @@ mod tests {
                     })
                 })
                 .unwrap();
-            let sha = "a".repeat(64);
-            let clip = source(VoiceprintKind::Enrollment, None, Some(sha.clone()));
-            let person = save_prints(&fx, vec![old_print("clip", "old", &[1.0, 0.0], clip)]);
             let profile = fx.lib.person_dir(&person.id);
             let clips = profile.join("enrollment");
             std::fs::create_dir_all(&clips).unwrap();
@@ -890,30 +932,48 @@ mod tests {
                 &conversation(&[(Some(0), 3.0)]),
             );
             let folder = match blocked {
-                "recording" => &fx.input,
-                "clip" => &clips,
-                _ => &profile,
+                "recording" => fx.input.clone(),
+                "meeting" => fx.lib.meeting_dir(id).unwrap(),
+                "clip" => clips,
+                _ => profile,
             };
             let mode = |mode| {
-                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
             };
-            let embedder = ToneEmbedder::new("new", 8);
             let done = || {
-                let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let meeting = fx.lib.load_meeting(id).unwrap();
                 let prints = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
-                (
-                    meeting.speakers[0].centroid.as_ref().unwrap().model == "new",
-                    prints.iter().any(|p| p.model == "new"),
-                )
+                let centroid =
+                    |i: usize| meeting.speakers[i].centroid.as_ref().unwrap().model == "new";
+                let print = |kind| {
+                    let mut new = prints.iter().filter(|p| p.model == "new");
+                    new.any(|p| p.source.kind == kind)
+                };
+                [
+                    centroid(0),
+                    centroid(1),
+                    print(VoiceprintKind::Enrollment),
+                    print(VoiceprintKind::Hint),
+                ]
             };
-            mode(0o000);
+            // The profile can also go between the inference and the save.
+            let hook: Option<Box<dyn FnOnce()>> = if during {
+                Some(Box::new(|| mode(0o000)))
+            } else {
+                mode(0o000);
+                None
+            };
+            let embedder = Hooked {
+                inner: ToneEmbedder::new("new", 8),
+                hook: std::cell::Cell::new(hook),
+            };
             let result = reembed(&fx.lib, &fx.chain, &embedder);
             mode(0o700);
-            assert_eq!(result.map_err(|e| e.code()).unwrap_err(), "io", "{blocked}");
-            let recording = blocked == "recording";
-            assert_eq!(done(), (!recording, recording), "{blocked}");
+            let case = format!("{blocked}, during inference: {during}");
+            assert_eq!(result.map_err(|e| e.code()).unwrap_err(), "io", "{case}");
+            assert_eq!(done(), expected, "{case}");
             reembed(&fx.lib, &fx.chain, &embedder).unwrap();
-            assert_eq!(done(), (true, true), "{blocked}");
+            assert_eq!(done(), [true; 4], "{case}");
         }
     }
 
