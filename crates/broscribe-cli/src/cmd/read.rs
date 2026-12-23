@@ -1684,7 +1684,6 @@ mod tests {
             admin_controlled_scopes: Vec::new(),
             system_calendar: None,
             microsoft_accounts: Vec::new(),
-            legacy_microsoft: None,
             client_secret_stored: None,
         }
     }

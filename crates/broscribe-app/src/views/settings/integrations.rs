@@ -108,8 +108,6 @@ pub struct IntegrationStatus {
     pub helper_error: Option<HelperError>,
     #[serde(default)]
     pub microsoft_accounts: Vec<MicrosoftAccount>,
-    #[serde(default)]
-    pub legacy_microsoft: Option<broscribe_integrations::LegacyMicrosoftStatus>,
     /// This integration's own settings did not parse: it reads as not configured,
     /// while the other integrations keep working.
     #[serde(default)]
@@ -376,7 +374,6 @@ pub enum Action {
     Disconnect,
     Sync,
     Catalog,
-    DiscardLegacy,
 }
 impl Action {
     fn native(self) -> bool {
@@ -410,7 +407,6 @@ impl Action {
             Self::Disconnect => Key::CalendarNoticeDisconnect,
             Self::Sync => Key::CalendarNoticeSync,
             Self::Catalog => Key::CalendarNoticeCatalog,
-            Self::DiscardLegacy => Key::CalendarNoticeDiscardLegacy,
         }
     }
 
@@ -427,7 +423,6 @@ impl Action {
             Self::Disconnect => Key::CalendarWaitDisconnect,
             Self::Sync => Key::CalendarWaitSync,
             Self::Catalog => Key::CalendarWaitCatalog,
-            Self::DiscardLegacy => Key::CalendarWaitDiscardLegacy,
         }
     }
 }
@@ -545,10 +540,6 @@ impl Operation {
     }
     pub fn signing_in(mut self, attempt: LoginAttemptId) -> Self {
         self.attempt = Some(attempt);
-        self
-    }
-    pub fn expecting(mut self, google: GoogleCalendarStamp) -> Self {
-        self.expected_google = Some(google);
         self
     }
 }
@@ -735,7 +726,6 @@ pub struct IntegrationsModel {
     pub status_error: Option<CliError>,
     status_loading: bool,
     status_loaded: bool,
-    pub instructions: BTreeSet<IntegrationId>,
     /// One draft per connected native source; they never share a selection.
     pub selection: BTreeMap<IntegrationId, NativeSelection>,
     /// Microsoft catalogs, each valid for its account generation; selection changes
@@ -744,79 +734,17 @@ pub struct IntegrationsModel {
     /// The Google catalog, valid for the account generation it names; a newer
     /// selection keeps it.
     pub google_catalog: Option<GoogleCalendarCatalog>,
-    /// The exact unidentified provider slot and epoch the user is confirming.
-    pub legacy_discard: Option<(IntegrationId, u64)>,
-    /// The user is confirming a Google sign-out that also revokes at Google.
-    pub google_revoke: bool,
+    /// The Google sign-in, by generation, that the open question to sign out and revoke
+    /// is about.
+    google_revoke: Option<u64>,
     generation: u64,
     ticket: u64,
 }
 impl IntegrationsModel {
-    pub fn prepare_legacy_discard(&mut self, id: IntegrationId) -> Result<(), Key> {
-        let status = self.statuses.get(&id).ok_or(Key::CalendarRequestRefresh)?;
-        if id != IntegrationId::MicrosoftGraph
-            || status.legacy_microsoft
-                != Some(broscribe_integrations::LegacyMicrosoftStatus::Quarantined)
-        {
-            return Err(Key::CalendarRequestLegacyGone);
-        }
-        self.legacy_discard = Some((id, status.state.generation));
-        Ok(())
-    }
-
-    pub fn cancel_legacy_discard(&mut self) {
-        self.legacy_discard = None;
-    }
-
-    pub fn confirm_legacy_discard_args(&mut self, id: IntegrationId) -> Result<Vec<OsString>, Key> {
-        let Some((provider, generation)) = self.legacy_discard else {
-            return Err(Key::CalendarRequestConfirmLegacy);
-        };
-        if provider != id {
-            return Err(Key::CalendarRequestDifferentProvider);
-        }
-        self.legacy_discard = None;
-        Ok(vec![
-            "integrations".into(),
-            "discard-legacy".into(),
-            id.as_str().into(),
-            "--generation".into(),
-            generation.to_string().into(),
-            "--yes".into(),
-        ])
-    }
-
-    /// Opens the confirmation of a revoking Google sign-out (only while signed in).
-    pub fn prepare_google_revoke(&mut self) -> Result<(), Key> {
-        let signed_in = self
-            .statuses
-            .get(&IntegrationId::Google)
-            .ok_or(Key::CalendarRequestRefresh)?
-            .state
-            .status
-            != AccountStatus::SignedOut;
-        if !signed_in {
-            return Err(Key::CalendarRequestGoogleOut);
-        }
-        self.google_revoke = true;
-        Ok(())
-    }
-
-    pub fn cancel_google_revoke(&mut self) {
-        self.google_revoke = false;
-    }
-
-    /// The confirmed revoking sign-out; refused unless the confirmation is open.
-    pub fn confirm_google_revoke_args(&mut self) -> Result<Vec<OsString>, Key> {
-        if !std::mem::take(&mut self.google_revoke) {
-            return Err(Key::CalendarRequestConfirmRevoke);
-        }
-        Ok(vec![
-            "integrations".into(),
-            "logout".into(),
-            IntegrationId::Google.as_str().into(),
-            "--revoke-at-google".into(),
-        ])
+    /// The generation of the current Google sign-in.
+    fn google_sign_in(&self) -> Option<u64> {
+        let state = &self.statuses.get(&IntegrationId::Google)?.state;
+        (state.status != AccountStatus::SignedOut).then_some(state.generation)
     }
 
     /// Saves the Google client secret for the configured client; the secret goes
@@ -906,14 +834,6 @@ impl IntegrationsModel {
             self.google_catalog = None;
         }
         self.refresh_selection();
-        // Nothing is left to revoke once Google reads signed out.
-        if self
-            .statuses
-            .get(&IntegrationId::Google)
-            .is_none_or(|status| status.state.status == AccountStatus::SignedOut)
-        {
-            self.google_revoke = false;
-        }
         self.status_loaded = true;
         Ok(())
     }
@@ -1086,9 +1006,6 @@ impl IntegrationsModel {
     /// failure is returned for its notice.
     fn apply_success(&mut self, operation: &Operation, value: &Value) -> Option<PublicError> {
         let id = operation.card.integration;
-        if value["instructions"].is_string() {
-            self.instructions.insert(id);
-        }
         match (operation.action, id) {
             (Action::Catalog, IntegrationId::Google) => {
                 // The next status read keeps it only while its generation is current.
@@ -1319,36 +1236,22 @@ impl IntegrationsModel {
         }
         args
     }
-    /// Replaces the account's whole selection under its current generations;
-    /// the targets travel on stdin, never in argv.
-    pub fn remote_selection(
+    /// `select-calendars` replaces the account's whole selection; `remove-calendar` stops
+    /// reading one route only. Both run under the account's current generations, and the
+    /// routes in `spec` travel on stdin, never in argv.
+    pub fn route_command(
         id: IntegrationId,
         account: &MicrosoftAccount,
-        targets: &[CalendarTarget],
+        command: &str,
+        spec: &Value,
     ) -> Result<(Vec<OsString>, Vec<u8>), Key> {
-        let mut args = Self::account_args(id, account, "select-calendars", true);
+        let mut args = Self::account_args(id, account, command, true);
         args.extend([
             "--selection-generation".into(),
             account.selection_generation.to_string().into(),
             "--spec-stdin".into(),
         ]);
-        let stdin = spec_body(&json!({ "targets": targets }))?;
-        Ok((args, stdin))
-    }
-    /// Stops reading one route only; the other routes and their caches stay.
-    pub fn remote_removal(
-        id: IntegrationId,
-        account: &MicrosoftAccount,
-        target: &CalendarTarget,
-    ) -> Result<(Vec<OsString>, Vec<u8>), Key> {
-        let mut args = Self::account_args(id, account, "remove-calendar", true);
-        args.extend([
-            "--selection-generation".into(),
-            account.selection_generation.to_string().into(),
-            "--spec-stdin".into(),
-        ]);
-        let stdin = spec_body(&json!({ "target": target }))?;
-        Ok((args, stdin))
+        Ok((args, spec_body(spec)?))
     }
     /// The Google catalog's selection with `calendar` checked or not, under both of the
     /// catalog's generations; never "primary" or "all" by default. A saved calendar the
@@ -1608,14 +1511,13 @@ impl IntegrationsView {
         self.advanced = false;
         self.drop_drafts();
     }
-    /// Typed credentials and pending confirmations never outlive the page being shown.
+    /// Typed credentials and the question to revoke never outlive the page being shown.
     fn drop_drafts(&mut self) {
         self.clients.clear();
         self.instructions_open.clear();
         self.details.clear();
         self.google_secret = None;
-        self.model.cancel_legacy_discard();
-        self.model.cancel_google_revoke();
+        self.model.google_revoke = None;
     }
     /// Direct-provider inputs, created only while their forms are shown.
     fn direct_open(&self) -> bool {
@@ -1638,7 +1540,6 @@ impl IntegrationsView {
         }
         for key in [
             "integration-revoke-open-google",
-            "discard-legacy-open-microsoft-graph",
             "integration-login-google",
             "integration-login-microsoft-graph",
         ] {
@@ -1735,6 +1636,21 @@ impl IntegrationsView {
         .detach();
         cx.notify();
     }
+    /// Runs a command that was built, or tells its card why it could not be.
+    fn run_built(
+        &mut self,
+        operation: Operation,
+        command: Result<(Vec<OsString>, impl Into<Option<Vec<u8>>>), Key>,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Ok((args, stdin)) => self.run(operation, args, stdin.into(), cx),
+            Err(error) => {
+                self.model.tell(operation.card, error, true);
+                cx.notify();
+            }
+        }
+    }
     /// A browser sign-in of `card` under a new attempt ID the view can cancel.
     fn sign_in(
         &mut self,
@@ -1790,33 +1706,6 @@ impl IntegrationsView {
         self.cancel_all_sign_ins(cx);
         self.drop_drafts();
         cx.notify();
-    }
-    fn instructions(&mut self, id: IntegrationId, cx: &mut Context<Self>) {
-        let task = self.state.read(cx).run_cli(
-            vec!["integrations".into(), "setup".into(), id.as_str().into()],
-            ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(value) => {
-                        if value["instructions"].is_string() {
-                            this.model.instructions.insert(id);
-                        }
-                    }
-                    Err(error) => this.model.tell(
-                        Card::provider(id),
-                        CardText::Failure(Key::FeedbackSettingsCalendarInstructions, error),
-                        true,
-                    ),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
     /// What `card` is doing and how its last action ended, with Cancel for a sign-in:
     /// a Pending line while it runs, then Done or Failed (an alert), in words and with
@@ -1889,20 +1778,12 @@ impl IntegrationsView {
         confirm: impl Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
     ) {
         let view = cx.weak_entity();
-        let cancel = view.clone();
         kit::confirm_dialog(
             opener,
             window,
             cx,
             move |cx| Some(spec(i18n::locale(cx))),
-            move |_, cx| {
-                let _ = cancel.update(cx, |this, cx| {
-                    this.model.cancel_legacy_discard();
-                    this.model.cancel_google_revoke();
-                    cx.notify();
-                });
-                true
-            },
+            |_, _| true,
             move |_, cx| {
                 let _ = view.update(cx, |this, cx| confirm(this, cx));
                 true
@@ -2183,18 +2064,12 @@ impl IntegrationsView {
                     })
                     .disabled(busy || !self.model.selection_changed(source))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        match this.model.native_selection(source) {
-                            Ok((args, stdin)) => this.run(
-                                Operation::new(Card::provider(source), Action::Configure),
-                                args,
-                                Some(stdin),
-                                cx,
-                            ),
-                            Err(error) => {
-                                this.model.tell(Card::provider(source), error, true);
-                                cx.notify();
-                            }
-                        }
+                        let command = this.model.native_selection(source);
+                        this.run_built(
+                            Operation::new(Card::provider(source), Action::Configure),
+                            command,
+                            cx,
+                        );
                     })),
             );
         }
@@ -2277,19 +2152,19 @@ impl IntegrationsView {
         targets: Vec<CalendarTarget>,
         cx: &mut Context<Self>,
     ) {
-        let card = Card::account(id, account.account.clone());
-        match IntegrationsModel::remote_selection(id, account, &targets) {
-            Ok((args, stdin)) => self.run(
-                Operation::new(card, Action::Configure),
-                args,
-                Some(stdin),
-                cx,
+        self.run_built(
+            Operation::new(
+                Card::account(id, account.account.clone()),
+                Action::Configure,
             ),
-            Err(error) => {
-                self.model.tell(card, error, true);
-                cx.notify();
-            }
-        }
+            IntegrationsModel::route_command(
+                id,
+                account,
+                "select-calendars",
+                &json!({ "targets": targets }),
+            ),
+            cx,
+        );
     }
 
     fn remove_remote(
@@ -2299,19 +2174,19 @@ impl IntegrationsView {
         target: &CalendarTarget,
         cx: &mut Context<Self>,
     ) {
-        let card = Card::account(id, account.account.clone());
-        match IntegrationsModel::remote_removal(id, account, target) {
-            Ok((args, stdin)) => self.run(
-                Operation::new(card, Action::RemoveRoute),
-                args,
-                Some(stdin),
-                cx,
+        self.run_built(
+            Operation::new(
+                Card::account(id, account.account.clone()),
+                Action::RemoveRoute,
             ),
-            Err(error) => {
-                self.model.tell(card, error, true);
-                cx.notify();
-            }
-        }
+            IntegrationsModel::route_command(
+                id,
+                account,
+                "remove-calendar",
+                &json!({ "target": target }),
+            ),
+            cx,
+        );
     }
 
     /// The account as last reported; clicks act on this view, never on an older copy.
@@ -3139,19 +3014,14 @@ impl IntegrationsView {
                     .checked(catalog.selected.contains(&calendar.id))
                     .disabled(busy)
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        match this.model.google_selection(&calendar_id, *checked) {
-                            Ok((args, stdin, authority)) => this.run(
-                                Operation::new(Card::provider(id), Action::Configure)
-                                    .expecting(authority),
-                                args,
-                                Some(stdin),
-                                cx,
-                            ),
-                            Err(error) => {
-                                this.model.tell(Card::provider(id), error, true);
-                                cx.notify();
-                            }
-                        }
+                        let mut operation = Operation::new(Card::provider(id), Action::Configure);
+                        let command = this.model.google_selection(&calendar_id, *checked).map(
+                            |(args, stdin, authority)| {
+                                operation.expected_google = Some(authority);
+                                (args, stdin)
+                            },
+                        );
+                        this.run_built(operation, command, cx);
                     })),
             );
         }
@@ -3209,22 +3079,16 @@ impl IntegrationsView {
                                 .as_ref()
                                 .map(|secret| secret.read(cx).value())
                                 .unwrap_or_default();
-                            match IntegrationsModel::save_secret_command(secret.as_str()) {
-                                Ok((args, stdin)) => {
-                                    // Replace the state as well as its text so undo cannot restore the secret.
-                                    this.google_secret = Some(secret_input(window, cx));
-                                    this.run(
-                                        Operation::new(Card::provider(id), Action::SaveSecret),
-                                        args,
-                                        Some(stdin),
-                                        cx,
-                                    );
-                                }
-                                Err(error) => {
-                                    this.model.tell(Card::provider(id), error, true);
-                                    cx.notify();
-                                }
+                            let command = IntegrationsModel::save_secret_command(secret.as_str());
+                            if command.is_ok() {
+                                // Replace the state as well as its text so undo cannot restore the secret.
+                                this.google_secret = Some(secret_input(window, cx));
                             }
+                            this.run_built(
+                                Operation::new(Card::provider(id), Action::SaveSecret),
+                                command,
+                                cx,
+                            );
                         })),
                 );
             }
@@ -3306,11 +3170,7 @@ impl IntegrationsView {
                 if window.has_active_dialog(cx) {
                     return;
                 }
-                if let Err(error) = this.model.prepare_google_revoke() {
-                    this.model.tell(Card::provider(id), error, true);
-                    cx.notify();
-                    return;
-                }
+                this.model.google_revoke = this.model.google_sign_in();
                 this.open_confirmation(
                     |locale| {
                         let mut spec = ConfirmSpec::new(
@@ -3336,110 +3196,23 @@ impl IntegrationsView {
                     opener.clone(),
                     window,
                     cx,
-                    move |this, cx| match this.model.confirm_google_revoke_args() {
-                        Ok(args) => this.run(
+                    move |this, cx| {
+                        // The dialog can outlive its page and its sign-in.
+                        let asked = this.model.google_revoke.take();
+                        if asked.is_none() || asked != this.model.google_sign_in() {
+                            return;
+                        }
+                        this.run(
                             Operation::new(Card::provider(id), Action::SignOutRevoke),
-                            args,
+                            ["integrations", "logout", id.as_str(), "--revoke-at-google"]
+                                .map(OsString::from)
+                                .into(),
                             None,
                             cx,
-                        ),
-                        Err(error) => {
-                            this.model.tell(Card::provider(id), error, true);
-                            cx.notify();
-                        }
+                        );
                     },
                 );
             }))
-    }
-
-    fn render_legacy_discard(&self, id: IntegrationId, cx: &Context<Self>) -> gpui::Div {
-        let key = "discard-legacy-open-microsoft-graph";
-        let opener = self.action_focus[key].clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(text_line(
-                node_id(id, "legacy-note"),
-                Role::Label,
-                i18n::t(Key::CalProvidersLegacy, cx),
-            ))
-            .child(
-                Button::new(key)
-                    .debug_selector(move || key.into())
-                    .map(|button| {
-                        kit::wrapping_action(
-                            button,
-                            i18n::t(Key::CalProvidersRemoveLegacy, cx),
-                            kit::CONTROL_MD,
-                        )
-                    })
-                    .track_focus(&opener)
-                    .disabled(self.model.busy(id))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        if let Err(error) = this.model.prepare_legacy_discard(id) {
-                            this.model.tell(Card::provider(id), error, true);
-                            cx.notify();
-                            return;
-                        }
-                        this.open_confirmation(
-                            |locale| {
-                                let mut spec = ConfirmSpec::new(
-                                    confirm_line(
-                                        "legacy-discard-title",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyTitle),
-                                    ),
-                                    "legacy-discard-dialog",
-                                    "legacy-discard-actions",
-                                    "discard-legacy-cancel-microsoft-graph",
-                                    confirm_line(
-                                        "discard-legacy-confirm-microsoft-graph",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyConfirm),
-                                    ),
-                                );
-                                spec.goes = vec![
-                                    confirm_line(
-                                        "legacy-sign-in",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyCredentials),
-                                    ),
-                                    confirm_line(
-                                        "legacy-cache",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyCache),
-                                    ),
-                                ];
-                                spec.stays = vec![
-                                    confirm_line(
-                                        "legacy-accounts",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyAccounts),
-                                    ),
-                                    confirm_line(
-                                        "legacy-meetings",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyMeetings),
-                                    ),
-                                ];
-                                spec
-                            },
-                            opener.clone(),
-                            window,
-                            cx,
-                            move |this, cx| match this.model.confirm_legacy_discard_args(id) {
-                                Ok(args) => this.run(
-                                    Operation::new(Card::provider(id), Action::DiscardLegacy),
-                                    args,
-                                    None,
-                                    cx,
-                                ),
-                                Err(error) => {
-                                    this.model.tell(Card::provider(id), error, true);
-                                    cx.notify();
-                                }
-                            },
-                        );
-                    })),
-            )
     }
 
     fn render_direct(&self, cx: &Context<Self>) -> gpui::Div {
@@ -3614,25 +3387,17 @@ impl IntegrationsView {
                             (Some(secret), IntegrationId::Google) => secret.read(cx).value(),
                             _ => SharedString::default(),
                         };
-                        match IntegrationsModel::setup_command(id, client.as_str(), secret.as_str())
-                        {
-                            Ok((args, stdin)) => {
-                                if id == IntegrationId::Google {
-                                    // Replace the state as well as its text so undo cannot restore the secret.
-                                    this.google_secret = Some(secret_input(window, cx));
-                                }
-                                this.run(
-                                    Operation::new(Card::provider(id), Action::SaveClient),
-                                    args,
-                                    stdin,
-                                    cx,
-                                );
-                            }
-                            Err(error) => {
-                                this.model.tell(Card::provider(id), error, true);
-                                cx.notify();
-                            }
+                        let command =
+                            IntegrationsModel::setup_command(id, client.as_str(), secret.as_str());
+                        if command.is_ok() && id == IntegrationId::Google {
+                            // Replace the state as well as its text so undo cannot restore the secret.
+                            this.google_secret = Some(secret_input(window, cx));
                         }
+                        this.run_built(
+                            Operation::new(Card::provider(id), Action::SaveClient),
+                            command,
+                            cx,
+                        );
                     })),
                 );
             }
@@ -3648,11 +3413,6 @@ impl IntegrationsView {
                     i18n::t(Key::CalProvidersSignInNote, cx),
                 ));
                 if let Some(status) = status {
-                    if status.legacy_microsoft
-                        == Some(broscribe_integrations::LegacyMicrosoftStatus::Quarantined)
-                    {
-                        row = row.child(self.render_legacy_discard(id, cx));
-                    }
                     for account in &status.microsoft_accounts {
                         row = row.child(self.render_account(id, account, cx));
                     }
@@ -3668,13 +3428,11 @@ impl IntegrationsView {
                         move |this, _, cx| {
                             if !this.instructions_open.remove(&id) {
                                 this.instructions_open.insert(id);
-                                if !this.model.instructions.contains(&id) {
-                                    this.instructions(id, cx);
-                                }
                             }
                             cx.notify();
                         },
                     )
+                    .debug_selector(move || format!("integration-help-{id}"))
                     .disabled(busy),
                 )
                 .child(
@@ -3738,7 +3496,7 @@ impl IntegrationsView {
             if id == IntegrationId::Google {
                 row = row.child(self.render_google_revoke(status, busy, cx));
             }
-            if self.instructions_open.contains(&id) && self.model.instructions.contains(&id) {
+            if self.instructions_open.contains(&id) {
                 // Mirror setup() in broscribe-integrations/src/service.rs, keeping the
                 // command and configuration names exactly as the CLI accepts them.
                 let instructions = if id == IntegrationId::Google {
@@ -3769,6 +3527,7 @@ impl IntegrationsView {
                 };
                 row = row.child(
                     text_line(node_id(id, "instructions"), Role::Code, instructions)
+                        .debug_selector(move || format!("integration-help-text-{id}"))
                         .text_role(TextRole::Mono)
                         .font_family(cx.theme().mono_font_family.clone())
                         .p_2()
@@ -3932,142 +3691,6 @@ impl Render for IntegrationsView {
 
 #[cfg(test)]
 mod tests {
-    #[gpui::test]
-    fn quarantined_slot_confirmation_cancels_without_child_and_keeps_its_original_fence(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::test_support::{app_init_fake, cli_result_raw};
-        use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
-
-        let dir = tempfile::tempdir().unwrap();
-        let handle = "11111111111111111111111111111111";
-        let account = serde_json::json!({
-            "account":{"integration":"microsoft-graph","account_id":handle},
-            "identity":{"authority_host":"login.microsoftonline.com","resource_tenant_id":"synthetic-tenant",
-                "object_id":handle,"client_id":"synthetic-client","verified_addresses":[]},
-            "generation":3,"selection_generation":2,"status":"active","granted_scopes":["User.Read"],
-            "selected_calendars":[{"kind":"own","calendar_id":"synthetic-calendar"}],
-            "calendar":"available","directory":"not_requested","shared_calendars":"not_requested",
-            "microsoft365_groups":"not_requested","target_results":[]
-        });
-        let status = serde_json::json!({"integrations":[{
-            "integration":"microsoft-graph","configured":true,"state":{"status":"signed_out","generation":9},
-            "legacy_microsoft":"quarantined","microsoft_accounts":[account]
-        }]});
-        let marker = dir.path().join("mutations");
-        let superseded = r#"{"error":{"code":"superseded","message":"Old sign-in generation changed. Refresh status before deciding again."}}"#;
-        let unexpected = r#"{"error":{"code":"unexpected_action","message":"Wrong command, generation or provider"}}"#;
-        let state = cx.new(|cx| {
-            let marker = marker.clone();
-            let status = status.clone();
-            AppState::new(
-                app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    move |req, _| {
-                        let full = req.full_joined();
-                        if full.contains("discard-legacy microsoft-graph --generation 9 --yes") {
-                            crate::test_support::append_log_line(&marker, "discard");
-                            cli_result_raw(1, superseded.as_bytes())
-                        } else if full.contains("integrations status") {
-                            Ok(status.clone())
-                        } else {
-                            crate::test_support::append_log_line(&marker, "unexpected");
-                            cli_result_raw(1, unexpected.as_bytes())
-                        }
-                    },
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let mut view = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let integration = cx.new(|cx| IntegrationsView::with_native_support(state, true, cx));
-            view = Some(integration.clone());
-            gpui::component::Root::new(integration, window, cx)
-        });
-        let view = view.unwrap();
-        cx.run_until_parked();
-        view.update(cx, |this, cx| {
-            this.advanced = true;
-            cx.notify();
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let open = cx
-            .debug_bounds("discard-legacy-open-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let cancel = cx
-            .debug_bounds("discard-legacy-cancel-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(cancel.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(
-            !marker.exists(),
-            "Cancel must not send a mutation or start authentication"
-        );
-        view.read_with(cx, |this, _| assert!(this.model.legacy_discard.is_none()));
-
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let open = cx
-            .debug_bounds("discard-legacy-open-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        view.update(cx, |this, cx| {
-            let mut newer = status.clone();
-            newer["integrations"][0]["state"]["generation"] = serde_json::json!(10);
-            this.model.apply_statuses(newer).unwrap();
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let confirm = cx
-            .debug_bounds("discard-legacy-confirm-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(confirm.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            "discard\n",
-            "exactly one fenced mutation, without retry"
-        );
-        view.read_with(cx, |this, _| {
-            assert!(this.model.legacy_discard.is_none());
-            let card = Card::provider(IntegrationId::MicrosoftGraph);
-            let message = this.model.message(&card).unwrap();
-            // The refusal's words, without its code (WRT-04).
-            assert!(
-                message.error
-                    && message
-                        .text_in(Locale::EnUs)
-                        .contains("Refresh status before deciding again."),
-                "{}",
-                message.text_in(Locale::EnUs)
-            );
-            assert!(
-                !message.text_in(Locale::EnUs).contains("(superseded)"),
-                "{}",
-                message.text_in(Locale::EnUs)
-            );
-            let accounts = &this.model.statuses[&IntegrationId::MicrosoftGraph].microsoft_accounts;
-            assert_eq!(accounts.len(), 1);
-            assert_eq!(accounts[0].account.account_id.as_str(), handle);
-            assert_eq!(accounts[0].generation, 3);
-            assert_eq!(
-                accounts[0].selected_calendars,
-                vec![CalendarTarget::Own {
-                    calendar_id: "synthetic-calendar".into()
-                }]
-            );
-        });
-    }
-
     use super::*;
 
     #[test]
@@ -5181,9 +4804,13 @@ mod tests {
         assert_eq!(current.selection_generation, 8);
         assert_eq!(model.catalogs[&account_ref()].selection_generation, 8);
         // The next selection names the new generation; targets travel on stdin.
-        let (args, stdin) =
-            IntegrationsModel::remote_selection(GRAPH, current, &current.selected_calendars)
-                .unwrap();
+        let (args, stdin) = IntegrationsModel::route_command(
+            GRAPH,
+            current,
+            "select-calendars",
+            &json!({ "targets": current.selected_calendars }),
+        )
+        .unwrap();
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -5266,7 +4893,10 @@ mod tests {
         // The saved selection advanced only the selection generation; the catalog
         // follows it and the account generation stays.
         model.apply_result(
-            &Operation::new(card.clone(), Action::Configure).expecting(stamp(3, 1)),
+            &Operation {
+                expected_google: Some(stamp(3, 1)),
+                ..Operation::new(card.clone(), Action::Configure)
+            },
             Ok(google_status(3, 2, &["work"])),
         );
         let catalog = model.google_catalog.as_ref().unwrap();
@@ -5286,7 +4916,10 @@ mod tests {
         // A result of a selection made from another catalog view leaves this one as it
         // is; the next status read brings the newer saved selection instead.
         model.apply_result(
-            &Operation::new(card.clone(), Action::Configure).expecting(stamp(3, 1)),
+            &Operation {
+                expected_google: Some(stamp(3, 1)),
+                ..Operation::new(card.clone(), Action::Configure)
+            },
             Ok(google_status(3, 3, &["primary-id"])),
         );
         assert_eq!(
@@ -5609,35 +5242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revoking_sign_out_needs_confirmation_and_reports_what_google_answered() {
-        let mut model = IntegrationsModel::default();
-        model
-            .apply_statuses(google_secret_status("signed_out", Some(true)))
-            .unwrap();
-        assert!(model.prepare_google_revoke().is_err());
-        assert!(model.confirm_google_revoke_args().is_err());
-        model
-            .apply_statuses(google_secret_status("reauth_required", Some(true)))
-            .unwrap();
-        model.prepare_google_revoke().unwrap();
-        model.cancel_google_revoke();
-        assert!(model.confirm_google_revoke_args().is_err());
-        model.prepare_google_revoke().unwrap();
-        assert_eq!(
-            model.confirm_google_revoke_args().unwrap(),
-            ["integrations", "logout", "google", "--revoke-at-google"]
-                .map(OsString::from)
-                .to_vec()
-        );
-        // Single use.
-        assert!(model.confirm_google_revoke_args().is_err());
-        // A status that reads signed out closes an open confirmation.
-        model.prepare_google_revoke().unwrap();
-        model
-            .apply_statuses(google_secret_status("signed_out", Some(true)))
-            .unwrap();
-        assert!(!model.google_revoke);
-
+    fn a_revoking_sign_out_reports_what_google_answered() {
         let operation =
             Operation::new(Card::provider(IntegrationId::Google), Action::SignOutRevoke);
         for (outcome, error, text) in [
@@ -5769,6 +5374,14 @@ mod tests {
         );
         assert!(cx.debug_bounds("integration-save-secret-google").is_none());
 
+        // The setup help is the app's own text: opening it runs nothing.
+        let help = cx.debug_bounds("integration-help-google").unwrap();
+        cx.simulate_click(help.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("integration-help-text-google").is_some());
+        assert!(!marker.exists(), "Setup help starts no process");
+
         let open = cx.debug_bounds("integration-revoke-open-google").unwrap();
         cx.simulate_click(open.center(), gpui::Modifiers::none());
         cx.run_until_parked();
@@ -5777,7 +5390,32 @@ mod tests {
         cx.simulate_click(cancel.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!marker.exists(), "Cancel sends nothing");
-        view.read_with(cx, |this, _| assert!(!this.model.google_revoke));
+
+        for replaced in [false, true] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let open = cx.debug_bounds("integration-revoke-open-google").unwrap();
+            cx.simulate_click(open.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            view.update(cx, |this, cx| {
+                if replaced {
+                    let mut status = google_secret_status("active", Some(true));
+                    status["integrations"][0]["state"]["generation"] = json!(4);
+                    this.model.apply_statuses(status).unwrap();
+                } else {
+                    this.deactivate(cx);
+                }
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let confirm = cx
+                .debug_bounds("integration-revoke-confirm-google")
+                .unwrap();
+            cx.simulate_click(confirm.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                !marker.exists(),
+                "A question about a hidden page or another sign-in sends nothing"
+            );
+        }
 
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let open = cx.debug_bounds("integration-revoke-open-google").unwrap();

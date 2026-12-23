@@ -1794,48 +1794,33 @@ impl RecordingPanel {
                 if unknown {
                     let enabled = self.can_resolve_journal_issue(&session, cx);
                     let library_revision = self.library_link_revision(cx);
-                    let actions = [
-                        (JournalResolution::Adopt, Key::PanelJournalSave),
-                        (JournalResolution::Discard, Key::ActivityDiscardConfirm),
-                    ]
-                    .map(|(resolution, label)| {
-                        let session = session.clone();
-                        let id = SharedString::from(match resolution {
-                            JournalResolution::Adopt => format!("legacy-journal-save-{session}"),
-                            JournalResolution::Discard => {
-                                format!("legacy-journal-discard-{session}")
-                            }
-                        });
-                        let opener = window
-                            .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle())
-                            .read(cx)
-                            .clone();
-                        let focus = opener.clone();
-                        kit::wrapping_action(
-                            Button::new(id).small(),
-                            i18n::t_in(locale, label),
-                            kit::CONTROL_SM,
-                        )
-                        .when(resolution == JournalResolution::Discard, |button| {
-                            button.danger().outline()
-                        })
-                        .track_focus(&opener)
-                        .map(|button| kit::disable_action(button, !enabled, cx))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.present_journal_resolution(
-                                    session.clone(),
-                                    library_revision,
-                                    resolution,
-                                    focus.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
-                    });
+                    let id = SharedString::from(format!("legacy-journal-discard-{session}"));
+                    let opener = window
+                        .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle())
+                        .read(cx)
+                        .clone();
+                    let focus = opener.clone();
+                    let target = session.clone();
+                    let discard = kit::wrapping_action(
+                        Button::new(id).small(),
+                        i18n::t_in(locale, Key::ActivityDiscardConfirm),
+                        kit::CONTROL_SM,
+                    )
+                    .danger()
+                    .outline()
+                    .track_focus(&opener)
+                    .map(|button| kit::disable_action(button, !enabled, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.present_journal_resolution(
+                            target.clone(),
+                            library_revision,
+                            focus.clone(),
+                            window,
+                            cx,
+                        );
+                    }));
                     row = row
-                        .child(div().flex().flex_wrap().gap_2().children(actions))
+                        .child(div().flex().flex_wrap().gap_2().child(discard))
                         .children(self.status_for(Control::ResolveJournal, &session, cx));
                 }
                 row.into_any_element()
@@ -4499,7 +4484,6 @@ impl RecordingPanel {
                 Control::Title,
                 Control::Retry,
                 Control::Discard,
-                Control::ResolveJournal,
             ] {
                 row = row.children(self.status_for(control, session, cx));
             }
