@@ -1767,7 +1767,7 @@ mod tests {
         inspect(
             cx,
             "main-disk-warning",
-            crate::views::panel::disk_alert_text(DiskLevel::Warning).unwrap(),
+            crate::views::panel::disk_alert_text_in(Locale::EnUs, DiskLevel::Warning).unwrap(),
         );
         let after_capture = observed.get();
 

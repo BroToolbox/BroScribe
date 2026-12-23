@@ -157,7 +157,8 @@ pub struct MeetingSearch {
 }
 
 impl MeetingSearch {
-    pub fn with_page_sizes(sizes: PageSizes) -> Self {
+    #[cfg(test)]
+    fn with_page_sizes(sizes: PageSizes) -> Self {
         Self {
             sizes,
             ..Self::default()
@@ -551,10 +552,6 @@ impl PageBatch {
             matched: BTreeSet::new(),
             transcript_error: None,
         }
-    }
-
-    pub fn replaces(&self) -> bool {
-        self.replace
     }
 
     pub fn transcript_error(&self) -> Option<&TranscriptError> {
@@ -1260,7 +1257,7 @@ mod tests {
         let job = search.more().unwrap();
         let generation = job.generation();
         let batch = job.run(lib.root(), &cli, &Default::default()).unwrap();
-        assert!(batch.replaces(), "a restart replaces the list");
+        assert!(batch.replace, "a restart replaces the list");
         assert!(search.apply(generation, Ok(batch)));
         let listed = ids(&search);
         assert_eq!(

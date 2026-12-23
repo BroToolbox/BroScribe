@@ -1208,12 +1208,10 @@
   "panel.discard_title": "Discard unsaved recording edits?",
   "panel.discarded": "Recording discarded. Nothing was saved.",
   "panel.disk.low": "Disk · {free} free",
-  "panel.disk.low_detail": "Disk space is too low ({free} free). The recording is stopping and saving what it has.",
   "panel.disk.ok": "Disk · {free} free · {left} of recording",
   "panel.disk.stop": "The recording stops and saves itself below {free} free or {left} of recording left.",
   "panel.disk.thresholds": "Disk space is low: {free} free, about {left} of recording. The recording stops and saves itself below {size} or {time} of recording left.",
   "panel.disk.warning": "Disk · {free} free · {left} of recording left",
-  "panel.disk.warning_detail": "Disk space is low: {free} free, {left} of recording left. The recording stops and saves itself before the disk fills. Free some space to keep going.",
   "panel.dock.accept_at": "Accepts the suggestion on the turn at {time}",
   "panel.dock.accept_suggested": {
     "one": "Accept {n} suggested",

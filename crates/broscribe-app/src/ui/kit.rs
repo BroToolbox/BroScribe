@@ -1116,10 +1116,6 @@ pub fn list_row(
     )
 }
 
-pub fn row_leading(width: Rems, content: impl IntoElement) -> Div {
-    div().w(width).flex_none().overflow_hidden().child(content)
-}
-
 pub fn row_body(
     title: impl Into<SharedString>,
     detail: Option<impl Into<SharedString>>,
@@ -1150,15 +1146,6 @@ pub fn row_body(
                         .child(detail.into()),
                 )
         })
-}
-
-pub fn row_trailing(content: impl IntoElement) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .justify_end()
-        .text_right()
-        .child(content)
 }
 
 pub fn row_metadata_colour(selected: bool, cx: &App) -> Hsla {
@@ -4085,17 +4072,20 @@ mod tests {
                             .aria_label("Synthetic meeting")
                             .debug_selector(|| "entry".into())
                             .tooltip(title_tooltip(TITLE))
-                            .child(row_leading(
-                                rems(3.),
-                                div().debug_selector(|| "leading".into()).child("12:00"),
-                            ))
+                            .child(
+                                div().w(rems(3.)).flex_none().child(
+                                    div().debug_selector(|| "leading".into()).child("12:00"),
+                                ),
+                            )
                             .child(row_body(TITLE, Some("Synthetic facts"), true, cx))
-                            .child(row_trailing(
-                                div()
-                                    .w(rems(3.5))
-                                    .debug_selector(|| "trailing".into())
-                                    .child("1 min"),
-                            )),
+                            .child(
+                                div().flex_none().child(
+                                    div()
+                                        .w(rems(3.5))
+                                        .debug_selector(|| "trailing".into())
+                                        .child("1 min"),
+                                ),
+                            ),
                     )
                     .child(
                         section(

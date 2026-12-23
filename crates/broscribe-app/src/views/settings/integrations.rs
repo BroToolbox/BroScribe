@@ -81,7 +81,7 @@ pub struct HelperError {
 
 impl HelperError {
     /// The agent's words as a sentence, never its code (WRT-04): read as
-    /// [`crate::daemon::agent_error_text`] reads the agent's refusals, so a
+    /// [`crate::daemon::agent_error_text_in`] reads the agent's refusals, so a
     /// code whose message names a file is a fixed sentence and no path
     /// stays in the words.
     pub fn user_text_in(&self, locale: Locale) -> String {

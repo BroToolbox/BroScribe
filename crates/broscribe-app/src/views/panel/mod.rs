@@ -82,7 +82,7 @@ use broscribe_ipc::protocol::{
 use broscribe_ipc::{
     AutoStopApp, AutoStopReason, AutoStopStatus, Call, CaptureWarning, DiskHealth, DiskLevel,
     Event, IpcError, JournalIssue, LiveSpeaker, PreviewState, RecordAutoStopParams, RecordingState,
-    RecordingStatus, RequestId, TrackHealth, TrackState,
+    RecordingStatus, RequestId, TrackState,
 };
 use broscribe_platform::overlay::{
     CaptureExclusion, OVERLAY_INSET, OverlayCapability, OverlayFocus, OverlayPlacement,
@@ -1452,7 +1452,9 @@ fn track_capture_text_in(locale: Locale, track: Track, state: TrackCaptureState)
 }
 
 /// Live alert text in `locale` when the journal disk changes to `Warning` or
-/// `Low`; `None` while `Ok`.
+/// `Low`; `None` while `Ok`. Free bytes and headroom stay in
+/// [`disk_space_text_in`] (`Role::Label`), so the alert announces only when the
+/// level changes (ACC-18).
 pub(crate) fn disk_alert_text_in(
     locale: crate::i18n::Locale,
     level: DiskLevel,
@@ -1463,13 +1465,6 @@ pub(crate) fn disk_alert_text_in(
         DiskLevel::Low => crate::i18n::Key::RecordDiskLow,
     };
     Some(crate::i18n::t_in(locale, key))
-}
-
-/// Live alert text when the journal disk changes to `Warning` or `Low`; `None`
-/// while `Ok`. Free bytes and headroom stay in [`disk_space_text_in`] (`Role::Label`)
-/// so the alert announces only when the level changes (ACC-18).
-pub fn disk_alert_text(level: DiskLevel) -> Option<&'static str> {
-    disk_alert_text_in(crate::i18n::Locale::EnUs, level)
 }
 
 /// Non-live disk free-space and headroom label (`Role::Label`, ACC-18).
@@ -1534,41 +1529,6 @@ fn disk_stop_text_in(
 /// Seconds remaining until the next automatic retry attempt.
 pub fn retry_countdown_remaining(retry_in_s: u64, since_state: Duration) -> u64 {
     retry_in_s.saturating_sub(since_state.as_secs())
-}
-
-/// One track's capture health; `true` with it when it needs attention.
-pub fn track_health_in(locale: Locale, health: &TrackHealth) -> (String, bool) {
-    let (mut text, attention) = track_capture_text_in(locale, health.track, health.state.into());
-    if health.dropped_frames > 0 {
-        text.push_str(" · ");
-        text.push_str(&i18n::plural_in(
-            locale,
-            i18n::PluralKey::PanelLiveDroppedFrames,
-            health.dropped_frames,
-        ));
-    }
-    (text, attention || health.dropped_frames > 0)
-}
-
-/// The journal disk's headroom; also signals a warning or protective stop.
-pub fn disk_health_in(locale: Locale, disk: &DiskHealth) -> (String, bool) {
-    let free = crate::ui::format::bytes_in(locale, disk.free_bytes);
-    let words = match disk.level {
-        DiskLevel::Ok => return (disk_space_text_in(locale, disk), false),
-        DiskLevel::Warning => i18n::fmt_in(
-            locale,
-            Key::PanelDiskWarningDetail,
-            &[
-                ("free", &free),
-                (
-                    "left",
-                    &crate::ui::format::estimate_in(locale, disk.headroom_s),
-                ),
-            ],
-        ),
-        DiskLevel::Low => i18n::fmt_in(locale, Key::PanelDiskLowDetail, &[("free", &free)]),
-    };
-    (words, true)
 }
 
 /// A problem the capture survived, as it was reported.
@@ -1823,11 +1783,6 @@ pub fn save_failure_text_in(failure: SaveFailure, error: Option<&str>, locale: L
     )
 }
 
-/// English variant of [`save_failure_text_in`].
-pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
-    save_failure_text_in(failure, error, crate::i18n::Locale::EnUs)
-}
-
 /// Localized summary of what a stopped, unsaved recording is doing (RT24):
 /// queued, processing, waiting in a pre-enqueue placeholder, retrying,
 /// failed (only an explicit Retry runs it again), or discarding.
@@ -1885,20 +1840,6 @@ pub fn stopped_summary_in(
             i18n::t_in(locale, Key::RecordSavingDiscardingEllipsis).to_owned()
         }
     }
-}
-
-/// English summary of what a stopped, unsaved recording is doing (RT24).
-pub fn stopped_summary(
-    state: &StoppedRecordingState,
-    job_running: bool,
-    capture_active: bool,
-) -> String {
-    stopped_summary_in(
-        state,
-        job_running,
-        capture_active,
-        crate::i18n::Locale::EnUs,
-    )
 }
 
 // ---- automatic stop (plan H) ----
@@ -3135,6 +3076,7 @@ fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_ipc::TrackHealth;
     use std::sync::{Arc, Mutex};
 
     use broscribe_platform::fakes::FakeNotifier;
@@ -10284,37 +10226,15 @@ mod tests {
             )
         );
 
-        let (track, attention) = track_health_in(
-            Locale::EnUs,
-            &TrackHealth {
-                track: Track::Mic,
-                state: TrackState::Waiting,
-                revision: 0,
-                dropped_frames: 480,
-                failures: 2,
-                last_error: Some("synthetic device unplugged".into()),
-                retry_in_s: Some(4.),
-            },
-        );
+        let (track, attention) =
+            track_capture_text_in(Locale::EnUs, Track::Mic, TrackState::Waiting.into());
         assert!(attention);
-        assert!(track.contains("Trying again.") && track.contains("480 audio frames"));
+        assert!(track.contains("lost its device. Trying again"), "{track}");
         assert!(
-            track.contains("lost its device. Trying again") && !track.contains("unplugged"),
-            "{track}"
+            !track_capture_text_in(Locale::EnUs, Track::System, TrackState::Capturing.into()).1
         );
-        assert!(!track_health_in(Locale::EnUs, &TrackHealth::capturing(Track::System)).1);
-        let (disk, attention) = disk_health_in(
-            Locale::EnUs,
-            &DiskHealth {
-                free_bytes: 2_500_000_000,
-                headroom_s: 5_400.,
-                level: DiskLevel::Warning,
-            },
-        );
-        assert!(attention);
-        assert!(disk.contains("about 1 h 30 min") && disk.contains("before the disk fills"));
 
-        let retrying = stopped_summary(
+        let retrying = stopped_summary_in(
             &StoppedRecordingState::Retrying {
                 attempts: 2,
                 retry_in_s: 30,
@@ -10322,12 +10242,13 @@ mod tests {
             },
             false,
             false,
+            Locale::EnUs,
         );
         // The job's error is the pipeline's text for the log: an unknown
         // one is left out, never shown (WRT-04).
         assert_eq!(retrying, "Retrying…");
         assert_eq!(
-            stopped_summary(
+            stopped_summary_in(
                 &StoppedRecordingState::Retrying {
                     attempts: 0,
                     retry_in_s: 30,
@@ -10335,44 +10256,72 @@ mod tests {
                 },
                 false,
                 false,
+                Locale::EnUs
             ),
             "Waiting to save"
         );
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Failed { error: None }, false, false),
+            stopped_summary_in(
+                &StoppedRecordingState::Failed { error: None },
+                false,
+                false,
+                Locale::EnUs
+            ),
             "Couldn't transcribe"
         );
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, false, false),
+            stopped_summary_in(
+                &StoppedRecordingState::Queued { ahead: 0 },
+                false,
+                false,
+                Locale::EnUs
+            ),
             "Starts next"
         );
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, true, false),
+            stopped_summary_in(
+                &StoppedRecordingState::Queued { ahead: 0 },
+                true,
+                false,
+                Locale::EnUs
+            ),
             "Starts when 1 task finishes"
         );
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, false, true),
+            stopped_summary_in(
+                &StoppedRecordingState::Queued { ahead: 0 },
+                false,
+                true,
+                Locale::EnUs
+            ),
             "Queued"
         );
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Queued { ahead: 3 }, false, false),
+            stopped_summary_in(
+                &StoppedRecordingState::Queued { ahead: 3 },
+                false,
+                false,
+                Locale::EnUs
+            ),
             "Starts when 3 tasks finish"
         );
         assert!(
-            stopped_summary(
+            stopped_summary_in(
                 &StoppedRecordingState::Running {
                     fraction: Some(0.42)
                 },
                 false,
                 false,
+                Locale::EnUs
             )
             .contains("· 42%")
         );
         assert!(
-            !stopped_summary(
+            !stopped_summary_in(
                 &StoppedRecordingState::Running { fraction: None },
                 false,
                 false,
+                Locale::EnUs
             )
             .contains('%'),
             "no invented progress"
@@ -12108,7 +12057,9 @@ mod tests {
         assert_eq!(
             announcer.take(),
             vec![(
-                disk_alert_text(DiskLevel::Warning).unwrap().to_owned(),
+                disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
+                    .unwrap()
+                    .to_owned(),
                 AnnouncementPriority::High,
             )]
         );
@@ -12124,7 +12075,9 @@ mod tests {
         assert_eq!(
             announcer.take(),
             vec![(
-                disk_alert_text(DiskLevel::Low).unwrap().to_owned(),
+                disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
+                    .unwrap()
+                    .to_owned(),
                 AnnouncementPriority::High,
             )]
         );
@@ -12462,8 +12415,12 @@ mod tests {
                 .collect();
             (disk_nodes, announcer.take())
         };
-        let warning_alert = disk_alert_text(DiskLevel::Warning).unwrap().to_owned();
-        let low_alert = disk_alert_text(DiskLevel::Low).unwrap().to_owned();
+        let warning_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
+            .unwrap()
+            .to_owned();
+        let low_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
+            .unwrap()
+            .to_owned();
         let node = |id: &str, role: Role, text: &str| (id.to_owned(), role, text.to_owned());
 
         step(
@@ -12596,8 +12553,12 @@ mod tests {
                 .collect();
             (disk_nodes, announcer.take())
         };
-        let warning_alert = disk_alert_text(DiskLevel::Warning).unwrap().to_owned();
-        let low_alert = disk_alert_text(DiskLevel::Low).unwrap().to_owned();
+        let warning_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
+            .unwrap()
+            .to_owned();
+        let low_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
+            .unwrap()
+            .to_owned();
         let node = |id: &str, role: Role, text: &str| (id.to_owned(), role, text.to_owned());
         let mut spoken_all = Vec::new();
 
@@ -13253,15 +13214,17 @@ mod tests {
             Some(SaveFailure::LibraryBlocked { unknown: false })
         );
 
-        let unknown_text = save_failure_text(
+        let unknown_text = save_failure_text_in(
             SaveFailure::LibraryBlocked { unknown: true },
             Some("could not save final transcript"),
+            Locale::EnUs,
         );
         assert!(unknown_text.contains("before BroScribe tracked its library"));
         assert!(!unknown_text.contains("tries again automatically"));
-        let mismatch_text = save_failure_text(
+        let mismatch_text = save_failure_text_in(
             SaveFailure::LibraryBlocked { unknown: false },
             Some("could not save final transcript"),
+            Locale::EnUs,
         );
         assert!(mismatch_text.contains("another library"));
         assert!(!mismatch_text.contains("tries again automatically"));
@@ -13274,7 +13237,7 @@ mod tests {
         assert!(is_recovery_placeholder(&placeholder));
         assert_eq!(save_failure(&placeholder, None), None);
         assert_eq!(
-            stopped_summary(&placeholder, false, false),
+            stopped_summary_in(&placeholder, false, false, Locale::EnUs),
             "Waiting to save"
         );
 

@@ -1208,12 +1208,10 @@
   "panel.discard_title": "Abandonner les modifications non enregistrées de l’enregistrement ?",
   "panel.discarded": "Enregistrement abandonné. Rien n’a été sauvegardé.",
   "panel.disk.low": "Disque · {free} libres",
-  "panel.disk.low_detail": "L’espace disque est insuffisant ({free} libres). Arrêt et sauvegarde de l’enregistrement en cours.",
   "panel.disk.ok": "Disque · {free} libres · {left} d’enregistrement",
   "panel.disk.stop": "L’enregistrement s’arrête et se sauvegarde automatiquement s’il reste moins de {free} d’espace libre ou de {left} d’enregistrement.",
   "panel.disk.thresholds": "Espace disque faible : {free} libres, soit environ {left} d’enregistrement. L’enregistrement s’arrête et se sauvegarde s’il reste moins de {size} ou de {time} d’enregistrement.",
   "panel.disk.warning": "Disque · {free} libres · il reste {left} d’enregistrement",
-  "panel.disk.warning_detail": "Espace disque faible : {free} libres, il reste {left} d’enregistrement. L’enregistrement s’arrête et se sauvegarde avant que le disque soit plein. Libérez de l’espace pour continuer.",
   "panel.dock.accept_at": "Accepte la suggestion pour l’intervention à {time}",
   "panel.dock.accept_suggested": {
     "one": "Accepter {n} suggestion",

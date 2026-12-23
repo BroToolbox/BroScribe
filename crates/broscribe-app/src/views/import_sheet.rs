@@ -306,7 +306,8 @@ impl ImportForm {
         importable_items(&self.paths, self.info.as_deref())
     }
 
-    pub fn validate(&self) -> Result<Vec<ImportRequest>, Vec<FieldError>> {
+    #[cfg(test)]
+    fn validate(&self) -> Result<Vec<ImportRequest>, Vec<FieldError>> {
         self.validate_in(ImportKind::Meeting, Locale::EnUs)
     }
 
@@ -452,66 +453,27 @@ impl ImportOutcome {
         self.0["retry_reason"].as_str() == Some("reembed_meetings")
     }
 
-    // Older CLI results report the unavailable recording in a per-meeting
-    // diagnostic while leaving the retry reason set to reembed_meetings.
-    fn unavailable_reembedding_ids(&self) -> Vec<&str> {
-        if !self.needs_reembedding() {
-            return Vec::new();
-        }
-        self.0["notes"]
+    fn unavailable_reembedding_meetings(&self) -> Vec<(&str, &str)> {
+        self.0["reembed_unavailable"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .filter(|note| {
-                note.ends_with("its recording is not available to re-embed, so it was not resolved")
+            .filter_map(|meeting| {
+                let label = meeting["title"]
+                    .as_str()
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| meeting["meeting_id"].as_str())?;
+                let reason = meeting["reason"]
+                    .as_str()
+                    .filter(|reason| matches!(*reason, "deleted" | "no_usable_speech" | "missing"))
+                    .unwrap_or_default();
+                Some((label, reason))
             })
-            .filter_map(|note| {
-                note.strip_prefix("meeting ")?
-                    .split_once(' ')
-                    .map(|(id, _)| id)
-            })
-            .collect()
-    }
-
-    fn unavailable_reembedding_meetings(&self) -> Vec<(&str, &str)> {
-        if let Some(meetings) = self.0["reembed_unavailable"].as_array() {
-            return meetings
-                .iter()
-                .filter_map(|meeting| {
-                    let label = meeting["title"]
-                        .as_str()
-                        .filter(|title| !title.is_empty())
-                        .or_else(|| meeting["meeting_id"].as_str())?;
-                    let reason = meeting["reason"]
-                        .as_str()
-                        .filter(|reason| {
-                            matches!(*reason, "deleted" | "no_usable_speech" | "missing")
-                        })
-                        .unwrap_or_default();
-                    Some((label, reason))
-                })
-                .collect();
-        }
-        self.unavailable_reembedding_ids()
-            .into_iter()
-            .map(|id| (id, ""))
             .collect()
     }
 
     fn reembedding_is_blocked(&self) -> bool {
-        if self.0["retry_reason"].as_str() == Some("reembed_unavailable") {
-            return true;
-        }
-        let unavailable = self.unavailable_reembedding_ids();
-        self.0["reembed_meetings"]
-            .as_array()
-            .is_some_and(|meetings| {
-                !meetings.is_empty()
-                    && meetings
-                        .iter()
-                        .all(|id| id.as_str().is_some_and(|id| unavailable.contains(&id)))
-            })
+        self.0["retry_reason"].as_str() == Some("reembed_unavailable")
     }
 
     fn rerun_reason(&self, locale: Locale) -> &'static str {
@@ -3003,21 +2965,6 @@ mod tests {
                 assert!(runs.take_retry_request(id).is_none());
             }
         });
-    }
-
-    #[test]
-    fn missing_reembedding_audio_does_not_offer_the_same_retry() {
-        let outcome = ImportOutcome(serde_json::json!({
-            "resolved": 0,
-            "rerun_requested": true,
-            "retry_reason": "reembed_meetings",
-            "reembed_meetings": ["m-0abcde"],
-            "notes": ["meeting m-0abcde still has speaker centroids of old, not new: its recording is not available to re-embed, so it was not resolved"],
-        }));
-        assert!(outcome.unfinished());
-        let words = outcome.words(Locale::EnUs, "synthetic.json");
-        assert!(words.contains("recording is unavailable"), "{words}");
-        assert!(!words.contains("Try again"), "{words}");
     }
 
     #[test]

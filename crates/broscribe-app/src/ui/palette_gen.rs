@@ -115,8 +115,6 @@ pub struct Palette {
     pub hues: [u32; 7],
     /// A card on the desk.
     pub shadow_card: &'static [ShadowLayer],
-    /// The selected sidebar pill.
-    pub shadow_pill: &'static [ShadowLayer],
     /// The primary button.
     pub shadow_primary: &'static [ShadowLayer],
     /// Menus, popovers and dialogs.
@@ -178,7 +176,6 @@ pub const LIGHT: Palette = Palette {
     bro_cursor: 0x8b5cf6,
     hues: [0xa5492b, 0x8a5e2f, 0x706d00, 0x367b30, 0x057c5d, 0x904a8e, 0xa1446b],
     shadow_card: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x1d1a250d }, ShadowLayer { x: 0.0, y: 6.0, blur: 16.0, spread: -8.0, rgba: 0x1d1a251a }],
-    shadow_pill: &[ShadowLayer { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, rgba: 0xe5e0f0ff }, ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x1d1a2514 }, ShadowLayer { x: 0.0, y: 2.0, blur: 6.0, spread: -2.0, rgba: 0x1d1a2514 }],
     shadow_primary: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x6236c847 }, ShadowLayer { x: 0.0, y: 6.0, blur: 14.0, spread: -6.0, rgba: 0x6236c880 }],
     shadow_popover: &[ShadowLayer { x: 0.0, y: 16.0, blur: 40.0, spread: -16.0, rgba: 0x1d1a254c }, ShadowLayer { x: 0.0, y: 2.0, blur: 6.0, spread: -2.0, rgba: 0x1d1a251a }],
 };
@@ -235,7 +232,6 @@ pub const DARK: Palette = Palette {
     bro_cursor: 0xbe8fff,
     hues: [0xf19b81, 0xdaaa7a, 0xbbba63, 0x8bc685, 0x65cba7, 0xdb9bd8, 0xec96b6],
     shadow_card: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x00000040 }],
-    shadow_pill: &[ShadowLayer { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, rgba: 0x2a2531ff }],
     shadow_primary: &[],
     shadow_popover: &[ShadowLayer { x: 0.0, y: 18.0, blur: 44.0, spread: -14.0, rgba: 0x00000099 }],
 };
@@ -292,7 +288,6 @@ pub const LIGHT_CONTRAST: Palette = Palette {
     bro_cursor: 0x8b5cf6,
     hues: [0xa5492b, 0x8a5e2f, 0x706d00, 0x367b30, 0x057c5d, 0x904a8e, 0xa1446b],
     shadow_card: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x1d1a250d }, ShadowLayer { x: 0.0, y: 6.0, blur: 16.0, spread: -8.0, rgba: 0x1d1a251a }],
-    shadow_pill: &[ShadowLayer { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, rgba: 0x5f586fff }],
     shadow_primary: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x6236c847 }, ShadowLayer { x: 0.0, y: 6.0, blur: 14.0, spread: -6.0, rgba: 0x6236c880 }],
     shadow_popover: &[ShadowLayer { x: 0.0, y: 16.0, blur: 40.0, spread: -16.0, rgba: 0x1d1a254c }, ShadowLayer { x: 0.0, y: 2.0, blur: 6.0, spread: -2.0, rgba: 0x1d1a251a }],
 };
@@ -349,7 +344,6 @@ pub const DARK_CONTRAST: Palette = Palette {
     bro_cursor: 0xbe8fff,
     hues: [0xf19b81, 0xdaaa7a, 0xbbba63, 0x8bc685, 0x65cba7, 0xdb9bd8, 0xec96b6],
     shadow_card: &[ShadowLayer { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, rgba: 0x00000040 }],
-    shadow_pill: &[ShadowLayer { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, rgba: 0x958ca6ff }],
     shadow_primary: &[],
     shadow_popover: &[ShadowLayer { x: 0.0, y: 18.0, blur: 44.0, spread: -14.0, rgba: 0x00000099 }],
 };

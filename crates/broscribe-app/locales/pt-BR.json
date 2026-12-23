@@ -1208,12 +1208,10 @@
   "panel.discard_title": "Descartar as edições não salvas da gravação?",
   "panel.discarded": "Gravação descartada. Nada foi salvo.",
   "panel.disk.low": "Disco · {free} livres",
-  "panel.disk.low_detail": "O espaço em disco é insuficiente ({free} livres). A gravação está sendo encerrada e salva.",
   "panel.disk.ok": "Disco · {free} livres · {left} de gravação",
   "panel.disk.stop": "A gravação para e é salva automaticamente se restarem menos de {free} livres ou {left} de gravação.",
   "panel.disk.thresholds": "Pouco espaço em disco: {free} livres, cerca de {left} de gravação. A gravação para e é salva se restarem menos de {size} ou {time} de gravação.",
   "panel.disk.warning": "Disco · {free} livres · restam {left} de gravação",
-  "panel.disk.warning_detail": "Pouco espaço em disco: {free} livres, restam {left} de gravação. A gravação para e é salva antes que o disco fique cheio. Libere espaço para continuar.",
   "panel.dock.accept_at": "Aceita a sugestão para a fala em {time}",
   "panel.dock.accept_suggested": {
     "one": "Aceitar {n} sugestão",

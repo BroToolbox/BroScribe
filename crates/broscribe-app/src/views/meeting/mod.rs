@@ -1381,7 +1381,12 @@ fn retention_plan(
 /// `missing` under the library lock (plan §8 item 12), and a `missing` one
 /// (referenced, copied or moved) whose files are back at their expected
 /// paths with matching hashes is restored under the same snapshot check.
-pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Result<MeetingData> {
+#[cfg(test)]
+pub(crate) fn load_meeting_data(
+    lib: &Library,
+    id: &MeetingId,
+    cache_dir: &Path,
+) -> Result<MeetingData> {
     load_meeting_data_inner(lib, id, cache_dir, true)
 }
 
@@ -1842,7 +1847,8 @@ impl Naming {
 /// merged member names its group's kept speaker. Refuses, before any
 /// mutation, a picker opened before the meeting was reanalysed or its
 /// speakers regrouped (`fence`, taken when it opened).
-pub fn name_speaker_and_queue(
+#[cfg(test)]
+fn name_speaker_and_queue(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
@@ -1858,7 +1864,8 @@ pub fn name_speaker_and_queue(
 
 /// Confirms the proposal shown for the speaker, refused (nothing changed)
 /// when it or the speakers' grouping (`fence`) changed since it was shown.
-pub fn accept_proposal_and_queue(
+#[cfg(test)]
+fn accept_proposal_and_queue(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
@@ -2324,10 +2331,6 @@ pub fn review_notice(meeting: &Meeting) -> Option<&[ReviewNote]> {
 /// One name given during the recording that waits for review, as shown:
 /// who was named (`name`: `None` for a person since forgotten), where, and
 /// why it was not applied; then its accessible name.
-pub fn live_review_text(item: &LiveReviewItem, name: Option<&str>) -> (String, String) {
-    live_review_text_in(item, name, crate::i18n::Locale::EnUs)
-}
-
 pub(crate) fn live_review_text_in(
     item: &LiveReviewItem,
     name: Option<&str>,
@@ -2807,7 +2810,7 @@ enum Playable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamingScope {
     /// Every line of the line's speaker: names the speaker
-    /// ([`name_speaker_and_queue`]).
+    /// ([`name_with_history`]).
     SpeakerLines,
     /// Only this line: an attribution overlay ([`attribute_line`]).
     ThisLine,
@@ -3900,7 +3903,8 @@ impl MeetingView {
     }
 
     /// The Export… form, while open.
-    pub fn export_form(&self) -> Option<&Entity<ExportForm>> {
+    #[cfg(test)]
+    pub(crate) fn export_form(&self) -> Option<&Entity<ExportForm>> {
         self.export.as_ref().map(|(form, _)| form)
     }
 
@@ -6954,7 +6958,8 @@ impl MeetingView {
 
     /// "Delete meeting": opens the confirmation, which first asks the CLI
     /// what deleting would remove.
-    pub fn open_delete(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn open_delete(&mut self, cx: &mut Context<Self>) {
         self.open_delete_with_title(self.saved_title().map(str::to_owned), cx);
     }
 
@@ -12001,7 +12006,7 @@ mod tests {
                 let seg = m.segments.iter().find(|seg| seg.id == 1).unwrap();
                 assert_eq!(item.lines, [ops::segment_fingerprint(seg)]);
                 let name = data.people.display_name(&s.ana);
-                let (text, aria) = live_review_text(item, name);
+                let (text, aria) = live_review_text_in(item, name, Locale::EnUs);
                 assert!(aria.contains("covers only part"), "{aria}");
                 assert!(text.contains(name.unwrap()), "{text}");
                 // The structured list replaces the decision's plain note.

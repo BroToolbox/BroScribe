@@ -216,11 +216,6 @@ impl Brand {
         shadow(self.palette.shadow_card)
     }
 
-    /// The selected sidebar pill's hairline and lift.
-    pub fn pill_shadow(&self) -> Vec<BoxShadow> {
-        shadow(self.palette.shadow_pill)
-    }
-
     /// The primary button's violet shadow (none in dark).
     pub fn primary_shadow(&self) -> Vec<BoxShadow> {
         shadow(self.palette.shadow_primary)

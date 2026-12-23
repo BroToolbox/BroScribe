@@ -58,7 +58,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
 #[cfg(test)]
 use std::rc::Rc;
 use std::time::Duration;
@@ -131,11 +130,6 @@ pub fn job_state_in(
         Err(Error::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub fn job_state(lib_root: &Path, id: &JobId) -> Result<Option<(JobState, Option<String>)>> {
-    let queue = Queue::open_existing(lib_root)?;
-    job_state_in(queue.as_ref(), id)
 }
 
 /// `enrich <meeting> --queue --provider <id> [--model <m>]
@@ -212,10 +206,6 @@ pub fn elapsed_text(seconds: i64) -> String {
 }
 
 /// "Queued · N jobs ahead".
-pub fn queued_text(ahead: usize) -> String {
-    queued_text_in(Locale::EnUs, ahead)
-}
-
 fn queued_text_in(locale: Locale, ahead: usize) -> String {
     if ahead == 0 {
         i18n::t_in(locale, Key::FeedbackGenerationNext).to_owned()
@@ -226,24 +216,11 @@ fn queued_text_in(locale: Locale, ahead: usize) -> String {
 
 /// "Generating with <provider> · <model>" (live status, without the 1 Hz
 /// elapsed timer so screen readers are not interrupted every second).
-pub fn running_status_text(provider: &str, model: &str) -> String {
-    running_status_text_in(Locale::EnUs, provider, model)
-}
-
 fn running_status_text_in(locale: Locale, provider: &str, model: &str) -> String {
     i18n::fmt_in(
         locale,
         Key::FeedbackGenerationRunningWith,
         &[("provider", provider), ("model", model)],
-    )
-}
-
-/// "Generating with <provider> · <model> · m:ss".
-pub fn running_text(provider: &str, model: &str, elapsed_s: i64) -> String {
-    format!(
-        "{} · {}",
-        running_status_text(provider, model),
-        elapsed_text(elapsed_s)
     )
 }
 
@@ -3765,6 +3742,7 @@ mod tests {
     use broscribe_platform::fakes::FakeProcessProbe;
     use gpui::{TestAppContext, WindowHandle};
     use serde_json::json;
+    use std::path::Path;
 
     use super::*;
     use crate::jobs::{ProgressEvent, ProgressEventKind, WorkerBatch, WorkerMsg};
@@ -3940,12 +3918,12 @@ mod tests {
         assert_eq!(elapsed_text(83), "1:23");
         assert_eq!(elapsed_text(-5), "0:00");
         assert_eq!(elapsed_text(3_725), "1:02:05");
-        assert_eq!(queued_text(0), "Queued · next to run");
-        assert_eq!(queued_text(1), "Queued · 1 job ahead");
-        assert_eq!(queued_text(3), "Queued · 3 jobs ahead");
+        assert_eq!(queued_text_in(Locale::EnUs, 0), "Queued · next to run");
+        assert_eq!(queued_text_in(Locale::EnUs, 1), "Queued · 1 job ahead");
+        assert_eq!(queued_text_in(Locale::EnUs, 3), "Queued · 3 jobs ahead");
         assert_eq!(
-            running_text("Synthetic Agent", "alpha-1", 83),
-            "Generating with Synthetic Agent · alpha-1 · 1:23"
+            running_status_text_in(Locale::EnUs, "Synthetic Agent", "alpha-1"),
+            "Generating with Synthetic Agent · alpha-1"
         );
         let mut config = Config::default();
         assert_eq!(
@@ -4622,7 +4600,10 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(job_state(f.lib.root(), &f.job).unwrap(), None);
+        assert_eq!(
+            job_state_in(Queue::open_existing(f.lib.root()).unwrap().as_ref(), &f.job).unwrap(),
+            None
+        );
     }
 
     #[gpui::test]

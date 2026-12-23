@@ -16,7 +16,7 @@
 //!
 //! Accepting and naming apply the speaker's centroid immediately and queue a
 //! `confirm-samples` job for the queue worker (plan §8 item 18) through the
-//! meeting view's [`name_speaker_and_queue`]; core requests the speaker
+//! meeting view's `name_with_history`; core requests the speaker
 //! recheck in the same write. The message says only what was saved ("name
 //! saved as …, checking other speakers"); the recheck block below it
 //! follows the recheck's job (this view's meeting first, then the other

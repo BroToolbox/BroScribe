@@ -556,7 +556,7 @@ BRAND_ROLES = [
     ('bro_text', 'The "Bro" of the logo mouth'),
     ('bro_cursor', 'The "_" of the logo mouth'),
 ]
-SHADOWS = [('shadow_card', 'A card on the desk'), ('shadow_pill', 'The selected sidebar pill'),
+SHADOWS = [('shadow_card', 'A card on the desk'), 
            ('shadow_primary', 'The primary button'), ('shadow_popover', 'Menus, popovers and dialogs')]
 
 

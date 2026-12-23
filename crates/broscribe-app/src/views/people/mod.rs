@@ -254,11 +254,6 @@ fn begin_clip(state: &mut AppState, files: ClipFiles, clip: &Clip) -> StartOutco
     }
 }
 
-/// "Couldn't load people. {Cause}. Try again." (WRT-08)
-pub fn people_load_failure(cause: &str) -> String {
-    load_failure_in(cause, i18n::Locale::EnUs)
-}
-
 fn localized_load_failure(error: &Error, cx: &App) -> String {
     let locale = i18n::locale(cx);
     load_failure_in(&core_user_text_in(locale, error), locale)
@@ -272,7 +267,8 @@ fn people_failure(heading: Key, error: &Error, cx: &App) -> String {
     )
 }
 
-fn load_failure_in(cause: &str, locale: i18n::Locale) -> String {
+/// "Couldn't load people. {Cause}. Try again." (WRT-08)
+pub(super) fn load_failure_in(cause: &str, locale: i18n::Locale) -> String {
     failure_text(
         i18n::t_in(locale, Key::PeopleStateLoadFailed),
         cause,
@@ -952,10 +948,6 @@ pub struct PersonDetail {
 }
 
 /// Every indexed person with their voice-sample count; empty without an index.
-pub fn load_people(lib: &Library) -> Result<Vec<PersonRow>> {
-    people_rows(lib).map(|(rows, _)| rows)
-}
-
 fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
     let (mut summaries, incomplete) = match Index::read_people(lib, || Ok(())) {
         Ok(result) => result,

@@ -197,7 +197,8 @@ mod error_copy_tests {
     #[test]
     fn people_download_rename_and_generation() {
         // "Cannot read people: {e}"
-        let people = super::people::people_load_failure(&stopped().user_text());
+        let people =
+            super::people::load_failure_in(&stopped().user_text(), crate::i18n::Locale::EnUs);
         assert_eq!(
             people,
             format!("Couldn't load people. {STOPPED} Try again.")
