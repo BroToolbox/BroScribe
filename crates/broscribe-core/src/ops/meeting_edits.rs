@@ -20,6 +20,10 @@ use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 pub struct StartOutcome {
     pub meeting_id: MeetingId,
     pub started_at: DateTime<FixedOffset>,
+    /// When `delete_after_days` will delete the recording, counted from the
+    /// new date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_after: Option<DateTime<FixedOffset>>,
     /// The new date made the recording due for deletion, so it is kept.
     pub recording_kept: bool,
     /// Problems with follow-up work after the date was saved.
@@ -99,14 +103,15 @@ pub fn set_meeting_start(
         if recording_kept && let Some(recording) = &mut meeting.recording {
             recording.retention_override = Some(RetentionOverride::Keep);
         }
-        let deadline = delete_after(&meeting, config);
+        let delete_after = delete_after(&meeting, config);
         if let Some(recording) = &mut meeting.recording {
-            recording.delete_after = deadline;
+            recording.delete_after = delete_after;
         }
         let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(StartOutcome {
             meeting_id: id.clone(),
             started_at: meeting.started_at,
+            delete_after,
             recording_kept,
             followup_warnings,
         })
@@ -440,7 +445,10 @@ mod tests {
 
         // A date that leaves time follows the rule.
         let third = imported(&lib, Source::Import).id;
-        assert!(!set(&lib, &third, ago(1)).unwrap().recording_kept);
+        let start = now() - TimeDelta::days(1);
+        let outcome = set(&lib, &third, start).unwrap();
+        assert_eq!(outcome.delete_after, Some(start + TimeDelta::days(30)));
+        assert!(!outcome.recording_kept);
         assert_eq!(choice(&lib.load_meeting(&third).unwrap()), None);
     }
 

@@ -314,7 +314,9 @@ pub(crate) enum Command {
         stdin: bool,
     },
     /// Correct when an imported meeting started. Summaries and template
-    /// results become out of date; everything else stays.
+    /// results become out of date. The Storage rule counts from the new date;
+    /// a recording it would delete at once is kept, until
+    /// `retention stop-keeping`.
     Date {
         /// Meeting ID (m-…).
         meeting: String,

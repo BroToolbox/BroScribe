@@ -2447,7 +2447,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Correct when an imported meeting started. Marks its summary and template results out of date.",
+        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

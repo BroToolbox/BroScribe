@@ -97,6 +97,8 @@ pub(super) fn date(ctx: &mut Ctx<'_>, meeting: &str, date: &str) -> Result<()> {
                 w,
                 "the recording is kept: the new date made it due for deletion"
             )?;
+        } else if let Some(at) = out.delete_after {
+            writeln!(w, "the recording will be deleted after {}", at.to_rfc3339())?;
         }
         Ok(())
     })
