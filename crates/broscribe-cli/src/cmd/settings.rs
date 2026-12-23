@@ -271,6 +271,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             })
         }
         SettingsCmd::AutomaticSummaries { value, recorded } => {
+            let destinations = |config: &Config| {
+                let registry = ProviderRegistry::load(ctx.data_dir())?;
+                llm_confirmation(config, &registry, None).map(|(names, _)| names)
+            };
             let config = if value.is_some() || recorded.is_some() {
                 Config::update(ctx.data_dir(), |config| {
                     ctx.check_request_cancelled()?;
@@ -281,7 +285,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                         };
                     }
                     if let Some(recorded) = recorded {
-                        config.set_auto_enrich_recorded(matches!(recorded, OnOff::On));
+                        let on = matches!(recorded, OnOff::On);
+                        if on {
+                            // Saved only when it is known who receives them.
+                            destinations(config)?;
+                        }
+                        config.set_auto_enrich_recorded(on);
                     }
                     Ok(())
                 })?
@@ -291,11 +300,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             };
             let imports = config.auto_enriches(Source::Import);
             let recorded = config.auto_enriches(Source::Recording);
-            // Who receives the text; empty while no provider has consent.
-            let registry = ProviderRegistry::load(ctx.data_dir())?;
-            let providers = llm_confirmation(&config, &registry, None)
-                .map(|(names, _)| names)
-                .unwrap_or_default();
+            // Empty while no provider can receive anything.
+            let providers = destinations(&config).unwrap_or_default();
             ctx.emit(
                 json!({
                     "automatic_summaries": imports,
@@ -314,18 +320,21 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                         "Automatic summaries of meetings you record are {}.",
                         state(recorded)
                     )?;
-                    if !(imports || recorded) {
-                        Ok(())
-                    } else if providers.is_empty() {
-                        writeln!(out, "Nothing is sent until you turn on an AI provider.")
-                    } else {
-                        writeln!(
-                            out,
-                            "The date, transcript, timestamped notes and bookmarks of each go to \
-                             {} without asking again.",
-                            providers.join(", ")
-                        )
+                    let each = match (imports, recorded) {
+                        (false, false) => return Ok(()),
+                        (true, false) => "each single import",
+                        (false, true) => "each recorded meeting",
+                        (true, true) => "each single import and recorded meeting",
+                    };
+                    if providers.is_empty() {
+                        return writeln!(out, "No AI provider is ready to receive them.");
                     }
+                    writeln!(
+                        out,
+                        "The date, transcript, timestamped notes and bookmarks of {each} go to {} \
+                         without asking again.",
+                        providers.join(", ")
+                    )
                 },
             )
         }

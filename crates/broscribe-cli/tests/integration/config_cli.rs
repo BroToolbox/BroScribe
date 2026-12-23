@@ -9,7 +9,7 @@ use std::path::Path;
 
 use broscribe_cli::{Deps, run_isolated};
 use broscribe_core::Library;
-use broscribe_core::config::Config;
+use broscribe_core::config::{AutoEnrich, Config, ProviderConfig};
 use broscribe_core::queue::{JobId, Queue};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
@@ -679,15 +679,60 @@ fn settings_lane_configuration_round_trips_through_json() {
         (&both["automatic_summaries"], &both["recorded_meetings"]),
         (&json!(true), &json!(false))
     );
-    let (_, both, _) = command(
-        &deps,
-        &["settings", "automatic-summaries", "off", "--recorded", "on"],
+    // It goes on only when it is known who receives them; a refusal saves
+    // nothing, and off always works.
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+        .unwrap()
+        .data_dir;
+    let recorded = |state| {
+        let args = [
+            "settings",
+            "automatic-summaries",
+            "off",
+            "--recorded",
+            state,
+        ];
+        let (code, answer, _) = command(&deps, &args);
+        let saved = Config::load(&data).unwrap();
+        (code, answer, saved)
+    };
+    let (code, _, saved) = recorded("on");
+    assert_ne!(code, 0, "no provider");
+    assert!(saved.recorded_opt_in().is_none() && saved.auto_enrich == AutoEnrich::New);
+    Config::update(&data, |config| {
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let registry = data.join(broscribe_models::registry::USER_REGISTRY_FILE);
+    std::fs::write(&registry, "not a registry").unwrap();
+    let (code, _, saved) = recorded("on");
+    assert_ne!(code, 0, "unreadable registry");
+    assert!(saved.recorded_opt_in().is_none() && saved.auto_enrich == AutoEnrich::New);
+    std::fs::remove_file(&registry).unwrap();
+    let (code, answer, saved) = recorded("on");
+    assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(true)));
+    assert_eq!(answer["automatic_summaries"], false);
+    assert!(
+        answer["providers"][0]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1")
     );
-    assert_eq!(
-        (&both["automatic_summaries"], &both["recorded_meetings"]),
-        (&json!(false), &json!(true))
-    );
-    assert_eq!(both["providers"], json!([]), "nobody has consent");
+    assert!(saved.recorded_opt_in().is_some());
+    std::fs::write(&registry, "not a registry").unwrap();
+    let (code, answer, saved) = recorded("off");
+    assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(false)));
+    assert!(saved.recorded_opt_in().is_none());
+    std::fs::remove_file(&registry).unwrap();
 
     let words = root.path().join("synthetic-words.txt");
     std::fs::write(&words, "Acorn release\n").unwrap();
