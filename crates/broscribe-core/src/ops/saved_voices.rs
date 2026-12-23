@@ -86,6 +86,17 @@ pub fn check_saved_voices(
     person: Option<&PersonId>,
     model: &str,
 ) -> Result<SavedVoices> {
+    check_saved_voices_while(lib, person, model, || Ok(()))
+}
+
+/// [`check_saved_voices`], ended by an error of `go_on` before the next
+/// profile or meeting.
+pub fn check_saved_voices_while(
+    lib: &Library,
+    person: Option<&PersonId>,
+    model: &str,
+    go_on: impl Fn() -> Result<()>,
+) -> Result<SavedVoices> {
     let mut out = SavedVoices::default();
     let mut people = Vec::new();
     // By meeting, so that each is read once and one is held at a time.
@@ -95,6 +106,7 @@ pub fn check_saved_voices(
         None => checks::active_person_ids(lib)?,
     };
     for id in ids {
+        go_on()?;
         match load(lib, &id, model) {
             Ok((profile, prints)) => {
                 for print in prints {
@@ -109,6 +121,7 @@ pub fn check_saved_voices(
     }
     let lookup = lib.meeting_lookup_tolerant()?;
     for (id, prints) in by_meeting {
+        go_on()?;
         let meeting = id.and_then(|id| lookup.load_without_words(&id).ok());
         let meeting = meeting.map(scene);
         for (ix, print) in prints {

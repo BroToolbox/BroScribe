@@ -70,7 +70,9 @@ pub use identity_checks::{
     reopen_identification, reopen_sample_outlier,
 };
 
-pub use saved_voices::{SavedVoice, SavedVoiceDoubt, SavedVoices, check_saved_voices};
+pub use saved_voices::{
+    SavedVoice, SavedVoiceDoubt, SavedVoices, check_saved_voices, check_saved_voices_while,
+};
 
 pub(crate) use attribution::generated_is_stale;
 pub use attribution::{

@@ -493,6 +493,15 @@ fn saved_voices_read_each_meeting_once_and_keep_only_its_own() {
     let before = meeting_reads();
     let found = check_saved_voices(&lib, None, MODEL).unwrap().samples;
     assert_eq!((found.len(), meeting_reads() - before), (4, 2));
+    let before = meeting_reads();
+    let stopped = check_saved_voices_while(&lib, None, MODEL, || {
+        let wanted = meeting_reads() == before;
+        wanted
+            .then_some(())
+            .ok_or(Error::Internal("stopped".into()))
+    });
+    assert!(stopped.is_err());
+    assert_eq!(meeting_reads() - before, 1);
     let decision = SampleOutlierDecision {
         person_id: found[0].person_id.clone(),
         sample_id: found[0].sample_id.clone(),
