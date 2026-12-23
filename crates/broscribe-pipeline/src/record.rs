@@ -5572,7 +5572,7 @@ mod tests {
 
     #[test]
     fn record_failed_encoder_verification_never_deletes_journal() {
-        let fixture = Fixture::new();
+        let mut fixture = Fixture::new();
         let mut writer = writer(&fixture);
         let audio = speech(2.0, -18.0, 4);
         for track in CaptureTrack::ALL {
@@ -5606,9 +5606,24 @@ mod tests {
                 .all(|e| !e.file_name().to_string_lossy().starts_with("audio."))
         );
         lease.release(&fixture.lib).unwrap();
-        assert!(dir.exists());
+        assert!(capture_chunks_present(&dir).unwrap());
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
+        // The kept capture is enough for a retry to save the whole recording.
+        fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let lease = claim(&fixture, &input, false);
+        run(
+            &fixture.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        assert!(!dir.exists());
     }
+
     #[test]
     fn record_retry_after_failure_between_audio_move_and_save_reuses_the_meeting_id() {
         let mut fixture = Fixture::new();

@@ -31,6 +31,7 @@ fn transcript(id: MeetingId, decoded: &DecodedAudio, path: &Path, opts: &ImportO
         .or_else(|| file_mtime(path))
         .unwrap_or_else(broscribe_core::schema::now);
     let mut m = Meeting::new(id, Source::Import, started_at);
+    m.started_at_known = opts.started_at.is_some() && !opts.started_at_guessed;
     m.import_kind = opts.kind;
     m.title = opts.title.clone().or_else(|| title_from_path(path));
     m.title_source = Some(if opts.title.is_some() {
@@ -217,6 +218,7 @@ impl PreparedImport {
             return Err(invalid());
         }
         let mut clean = Meeting::new(m.id.clone(), Source::Import, m.started_at);
+        clean.started_at_known = m.started_at_known;
         clean.created_at = m.created_at;
         clean.updated_at = m.updated_at;
         clean.title = m.title.clone();
@@ -274,6 +276,7 @@ impl PreparedImport {
         }
         if let Some(started_at) = opts.started_at {
             m.started_at = started_at;
+            m.started_at_known = !opts.started_at_guessed;
         }
         m.participants = opts.participants.clone();
         if m.import_kind.is_meeting() {
@@ -303,7 +306,10 @@ pub fn save_transcript(
     }
     let mut opts = opts.clone();
     opts.kind = prepared.meeting.import_kind;
-    opts.started_at = opts.started_at.or(Some(prepared.meeting.started_at));
+    if opts.started_at.is_none() {
+        opts.started_at = Some(prepared.meeting.started_at);
+        opts.started_at_guessed = !prepared.meeting.started_at_known;
+    }
     if opts.participants.is_empty() {
         opts.participants.clone_from(&prepared.meeting.participants);
     }
@@ -363,6 +369,7 @@ mod tests {
             .unwrap();
             let m = fx.lib.load_meeting(&saved.meeting_id).unwrap();
             assert_eq!(m.segments, result.meeting.segments);
+            assert_eq!(m.known_start(), None, "the file's own time");
             assert_eq!(
                 m.speakers[0].clean_speech,
                 result.meeting.speakers[0].clean_speech

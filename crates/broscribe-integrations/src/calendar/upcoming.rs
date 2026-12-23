@@ -41,8 +41,11 @@ pub struct UpcomingCalendar {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingEvent {
-    /// Absent when the provider did not supply a stable occurrence identity.
+    /// Absent when the source has no stable identity for this occurrence.
     pub event_id: Option<String>,
+    /// The same meeting's IDs in other calendars; a recording may be linked to any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_event_ids: Vec<String>,
     /// Calendar copies disagree about when this occurrence starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflicting_start: bool,
@@ -93,21 +96,71 @@ impl CalendarEvent {
         self.start >= now && self.end > self.start
     }
 
+    /// What names the event's series: the published iCalendar UID, or a system calendar
+    /// event's own identifier when it has none. Events with different keys never share a
+    /// [`Self::recording_policy_id`].
+    pub fn identity_key(&self) -> Option<&str> {
+        self.published_uid().or_else(|| {
+            // `<identifier>@<original start>`; EventKit adds `/RID=…` to the identifier
+            // once an occurrence is edited, and the choice must survive that.
+            let id = self.id.rsplit_once('@').map_or(&*self.id, |(id, _)| id);
+            let series = id.split("/RID=").next()?;
+            (self.integration.is_native_calendar() && !series.trim().is_empty()).then_some(series)
+        })
+    }
+
+    fn published_uid(&self) -> Option<&str> {
+        self.ical_uid
+            .as_deref()
+            .filter(|uid| !uid.trim().is_empty())
+    }
+
     /// Hash both fields with a length prefix, so arbitrary calendar identifiers cannot
     /// become path components or collide at a separator. Normalize the original start
-    /// to UTC without losing subsecond precision.
+    /// to UTC without losing subsecond precision. A local ID also carries its source, so
+    /// it never equals a published UID's.
     pub fn recording_policy_id(&self) -> Option<String> {
-        let uid = self
-            .ical_uid
-            .as_deref()
-            .filter(|uid| !uid.trim().is_empty())?;
+        let identity = self.identity_key()?;
         let original = DateTime::parse_from_rfc3339(self.occurrence_id.as_deref()?).ok()?;
-        let mut key = Vec::with_capacity(uid.len() + 20);
-        key.extend_from_slice(&(uid.len() as u64).to_be_bytes());
-        key.extend_from_slice(uid.as_bytes());
+        let mut key = Vec::with_capacity(identity.len() + 40);
+        if self.published_uid().is_none() {
+            key.extend_from_slice(self.integration.as_str().as_bytes());
+        }
+        key.extend_from_slice(&(identity.len() as u64).to_be_bytes());
+        key.extend_from_slice(identity.as_bytes());
         key.extend_from_slice(&original.timestamp().to_be_bytes());
         key.extend_from_slice(&original.timestamp_subsec_nanos().to_be_bytes());
         Some(sha256_hex(&key))
+    }
+
+    /// Whether two events with one title and time are different meetings: they name different
+    /// apps, or different rooms in the first link of one form.
+    fn contradicts(&self, other: &Self) -> bool {
+        let others = other.rooms();
+        let differs = |(form, room)| others.get(form).is_some_and(|other| other != room);
+        (self.app.is_some() && other.app.is_some() && self.app != other.app)
+            || self.rooms().iter().any(differs)
+    }
+
+    /// The first room of each form of meeting link. A form is the app with the first part of
+    /// the path; the rest is the room. The host does not tell rooms apart (`us02web.zoom.us`
+    /// is `zoom.us`), nor does the query, except on Webex.
+    fn rooms(&self) -> BTreeMap<String, String> {
+        let room = |link: &String| {
+            let app = super::meeting_app(std::slice::from_ref(link))?;
+            let path = link.split_once("://")?.1.split('#').next()?;
+            let path = path.split_once('/')?.1.to_ascii_lowercase();
+            let query = path.find('?').filter(|_| app != "webex");
+            let path = path[..query.unwrap_or(path.len())].trim_matches('/');
+            let (form, room) = match path.contains("/j.php?") {
+                // Webex starts this one with the site, which belongs to the room.
+                true => ("j.php", path),
+                false => path.split_once('/').unwrap_or(("", path)),
+            };
+            Some((format!("{app}/{form}"), room.to_owned()))
+        };
+        // The last one collected stays, so go backwards.
+        self.join_links.iter().rev().filter_map(room).collect()
     }
 
     /// This app could be the call for this event, including up to five minutes
@@ -124,6 +177,82 @@ impl CalendarEvent {
 }
 
 impl CalendarCache {
+    /// Lists a meeting read both from the system calendar and from a provider once, with the
+    /// app and link any of its events names, and returns every event ID of each such meeting,
+    /// the listed one first. Everything with one title and time is that one meeting, unless
+    /// two of those events contradict each other or they hold two provider occurrences.
+    /// macOS publishes no UID to match by, so this is only for display, choices and
+    /// detection: stored calendars and recording priors are never joined.
+    pub fn join_sources(&mut self) -> Vec<Vec<String>> {
+        // A copy cached by an older version can lack an app that its link names.
+        for event in self.events.iter_mut().filter(|event| event.app.is_none()) {
+            event.app = super::meeting_app(&event.join_links);
+        }
+        let native = |event: &CalendarEvent| event.integration.is_native_calendar();
+        if self.events.iter().all(native) || !self.events.iter().any(native) {
+            return Vec::new();
+        }
+        let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for (ix, event) in self.events.iter().enumerate() {
+            let title = event.title.as_deref().unwrap_or_default().trim();
+            if !title.is_empty() {
+                let key = (event.start, event.end, title.to_owned());
+                groups.entry(key).or_default().push(ix);
+            }
+        }
+        let (mut meetings, mut dropped) = (Vec::new(), BTreeSet::new());
+        for group in groups.into_values() {
+            let events = &self.events;
+            let (locals, copies): (Vec<usize>, Vec<usize>) =
+                group.iter().partition(|ix| native(&events[**ix]));
+            // The first with a meeting link, or else the first.
+            let listed = locals
+                .into_iter()
+                .min_by_key(|ix| events[*ix].app.is_none());
+            let (Some(listed), Some(&first)) = (listed, copies.first()) else {
+                continue;
+            };
+            // Without an ID nothing shows that another event is a copy of this one.
+            let (key, id) = (
+                events[first].identity_key(),
+                events[first].recording_policy_id(),
+            );
+            let occurrence = (0..events.len()).filter(|&ix| {
+                ix == first
+                    || (id.is_some()
+                        && events[ix].identity_key() == key
+                        && events[ix].recording_policy_id() == id)
+            });
+            let clear = |a: &usize| group.iter().all(|b| !events[*a].contradicts(&events[*b]));
+            if !occurrence.eq(copies) || !group.iter().all(clear) {
+                continue;
+            }
+            let mut event = events[listed].clone();
+            let Some(id) = event.recording_policy_id() else {
+                continue;
+            };
+            let mut ids = vec![id];
+            for copy in group.iter().map(|ix| &events[*ix]) {
+                if let Some(id) = copy.recording_policy_id().filter(|id| !ids.contains(id)) {
+                    ids.push(id);
+                }
+                if event.app.is_none() && (copy.app.is_some() || event.join_links.is_empty()) {
+                    (event.app, event.join_links) = (copy.app.clone(), copy.join_links.clone());
+                }
+                if event.attendees.is_empty() {
+                    event.attendees.clone_from(&copy.attendees);
+                }
+            }
+            meetings.push(ids);
+            self.events[listed] = event;
+            dropped.extend(group.into_iter().filter(|ix| *ix != listed));
+        }
+        let mut ix = 0..;
+        self.events
+            .retain(|_| !dropped.contains(&ix.next().unwrap_or_default()));
+        meetings
+    }
+
     /// Upcoming starts in chronological order. Copies of one occurrence at the same
     /// scheduled start are shown once. Conflicting start times remain visible.
     pub fn upcoming(&self, now: DateTime<Utc>, limit: usize) -> Vec<&CalendarEvent> {
@@ -227,7 +356,7 @@ impl CalendarCache {
         }
         // A second copy disagreeing on the app or time is also ambiguous.
         if self.events.iter().any(|event| {
-            event.ical_uid == first.ical_uid
+            event.identity_key() == first.identity_key()
                 && (event.app != first.app || event.start != first.start || event.end != first.end)
                 && event.recording_policy_id().as_ref() == Some(&id)
         }) {
@@ -512,6 +641,210 @@ mod tests {
         );
         assert_eq!(cache.detection_event_id("zoom", moved.start), None);
         assert_eq!(cache.detection_event_id("teams", moved.end), None);
+    }
+
+    #[test]
+    fn a_system_calendar_event_without_a_uid_is_named_by_its_own_id() {
+        let data = tempfile::tempdir().unwrap();
+        let start = "2026-11-30T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let event: CalendarEvent = serde_json::from_value(serde_json::json!({
+            "id": "local:synthetic@1764507600",
+            "integration": "system-calendar",
+            "start": start,
+            "end": start + TimeDelta::hours(1),
+            "occurrence_id": start.to_rfc3339(),
+        }))
+        .unwrap();
+        let id = event.recording_policy_id().unwrap();
+        // Moving this occurrence, which also changes its identifier, keeps its choice.
+        let mut moved = event.clone();
+        moved.id = "local:synthetic/RID=801234000@1764507600".into();
+        moved.start += TimeDelta::hours(2);
+        moved.end += TimeDelta::hours(2);
+        let moved_id = moved.recording_policy_id().unwrap();
+        set_event_policy(data.path(), &moved_id, EventRecordingPolicy::Never, true).unwrap();
+        assert!(event_policy(data.path(), &id).unwrap().is_some());
+        // Another occurrence of the edited series and another series do not.
+        moved.occurrence_id = Some(moved.start.to_rfc3339());
+        let mut other = event.clone();
+        other.id = "local:other@1764507600".into();
+        for event in [moved, other] {
+            let id = event.recording_policy_id().unwrap();
+            assert_eq!(event_policy(data.path(), &id).unwrap(), None);
+        }
+        for blank in ["", " ", "@1764507600", "/RID=801234000@1764507600"] {
+            let mut event = event.clone();
+            event.id = blank.into();
+            assert_eq!(event.recording_policy_id(), None, "{blank:?}");
+        }
+        // A provider's UID spelled the same is another identity, and a remote
+        // event still needs one.
+        let mut remote = event.clone();
+        remote.integration = IntegrationId::Google;
+        assert_eq!(remote.recording_policy_id(), None);
+        remote.ical_uid = Some(event.id.clone());
+        assert_ne!(remote.recording_policy_id(), Some(id));
+    }
+
+    #[test]
+    fn a_system_event_joins_only_the_one_provider_event_it_can_be() {
+        let event = |integration: &str, id: &str, links: &[&str]| -> CalendarEvent {
+            let links: Vec<_> = links.iter().map(|link| link.to_string()).collect();
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "integration": integration,
+                "title": "Synthetic standup",
+                "start": "2026-11-30T13:00:00Z",
+                "end": "2026-11-30T13:30:00Z",
+                "app": crate::calendar::meeting_app(&links),
+                "join_links": links,
+                "ical_uid": (integration != "system-calendar").then_some(id),
+                "occurrence_id": "2026-11-30T13:00:00Z",
+            }))
+            .unwrap()
+        };
+        let mac = |links: &[&str]| event("system-calendar", "local", links);
+        let google = |links: &[&str]| event("google", "uid", links);
+        let join = |events: &[&CalendarEvent]| {
+            let events = events.iter().copied().cloned().collect();
+            let mut cache = CalendarCache { events };
+            let meetings = cache.join_sources();
+            (cache.events, meetings)
+        };
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let zoom = "https://zoom.us/j/1";
+        let teams = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_a/0?context=b";
+        let webex = "https://synthetic.webex.com/synthetic/j.php?MTID=1";
+        for (own, other, one) in [
+            (zoom, "https://ZOOM.us:443/j/1/?pwd=synthetic#start", true),
+            (zoom, "https://us02web.zoom.us/j/1", true),
+            (zoom, "https://zoom.us/j/2", false),
+            // Two forms of a link say nothing about each other.
+            (zoom, "https://zoom.us/my/synthetic", true),
+            (teams, "https://teams.microsoft.com/meet/123?p=c", true),
+            (
+                teams,
+                "https://teams.microsoft.com/l/meetup-join/19%3ameeting_b/0",
+                false,
+            ),
+            (webex, webex, true),
+            (
+                webex,
+                "https://synthetic.webex.com/synthetic/j.php?MTID=2",
+                false,
+            ),
+            // The same number at another Webex site.
+            (webex, "https://other.webex.com/other/j.php?MTID=1", false),
+            (zoom, "https://meet.google.com/abc-defg-hij", false),
+            (zoom, "https://example.invalid/agenda", true),
+        ] {
+            for (local, provider) in [
+                (mac(&[own]), google(&[other])),
+                (mac(&[other]), google(&[own])),
+            ] {
+                let (events, ids) = join(&[&local, &provider]);
+                assert_eq!(join(&[&provider, &local]).1, ids);
+                if one {
+                    assert_eq!(ids, [[id(&local), id(&provider)]], "{own} {other}");
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(id(&events[0]), id(&local));
+                    // The app and link that either names.
+                    let linked = [&local, &provider].into_iter().find(|e| e.app.is_some());
+                    assert_eq!(events[0].app, linked.unwrap().app);
+                    assert_eq!(events[0].join_links, linked.unwrap().join_links);
+                } else {
+                    assert_eq!((events.len(), ids.len()), (2, 0), "{own} {other}");
+                }
+            }
+        }
+        let separate = |events: &[&CalendarEvent]| {
+            let (joined, ids) = join(events);
+            assert_eq!((joined.len(), ids.len()), (events.len(), 0));
+        };
+        // Known apps or first rooms that differ are two meetings, whatever another link says.
+        separate(&[&mac(&[zoom, teams]), &google(&[teams])]);
+        separate(&[&mac(&["https://zoom.us/j/2", zoom]), &google(&[zoom])]);
+        for change in [
+            |event: &mut CalendarEvent| event.title = Some("Synthetic review".into()),
+            |event: &mut CalendarEvent| event.end += TimeDelta::minutes(5),
+        ] {
+            let mut other = google(&[zoom]);
+            change(&mut other);
+            separate(&[&mac(&[zoom]), &other]);
+        }
+        let mut blank = [mac(&[zoom]), google(&[zoom])];
+        for event in &mut blank {
+            event.title = Some(" ".into());
+        }
+        separate(&[&blank[0], &blank[1]]);
+        // Never two events of one source, nor two providers' events.
+        let second = event("system-calendar", "second", &[zoom]);
+        separate(&[&mac(&[zoom]), &second]);
+        let microsoft = |uid: &str, link: &str| event("microsoft-graph", uid, &[link]);
+        separate(&[&google(&[zoom]), &microsoft("other", zoom)]);
+        // With a provider's event they are one meeting, listed under the one with a link.
+        for (plain, linked, provider) in [
+            (mac(&[]), second.clone(), google(&[zoom])),
+            (mac(&[]), second.clone(), google(&[])),
+        ] {
+            let every = [id(&linked), id(&plain), id(&provider)];
+            let (events, ids) = join(&[&plain, &linked, &provider]);
+            assert_eq!((events.len(), events[0].join_links.len()), (1, 1));
+            assert_eq!(ids, [every]);
+        }
+        let other = event("system-calendar", "second", &[]);
+        let (events, ids) = join(&[&mac(&[]), &other, &google(&[zoom])]);
+        assert_eq!(events[0].app.as_deref(), Some("zoom"));
+        assert_eq!(ids, [[id(&mac(&[])), id(&other), id(&google(&[]))]]);
+        // Two providers hold one occurrence: both copies are the joined meeting.
+        let (events, ids) = join(&[&mac(&[]), &google(&[]), &microsoft("uid", zoom)]);
+        assert_eq!((events.len(), ids.len()), (1, 1));
+        assert_eq!(events[0].app.as_deref(), Some("zoom"));
+        // Those copies disagree, or two occurrences fit: it stays on its own.
+        let mut stale = microsoft("uid", zoom);
+        stale.start -= TimeDelta::hours(1);
+        separate(&[&mac(&[zoom]), &google(&[zoom]), &stale]);
+        separate(&[&mac(&[]), &google(&[zoom]), &microsoft("other", teams)]);
+        // So do its two copies when they name two apps, or two of the Mac's meetings
+        // that could both own the provider's event, in either order.
+        let linked = |link| event("system-calendar", "linked", &[link]);
+        for [a, b, c] in [
+            [mac(&[]), google(&[zoom]), microsoft("uid", teams)],
+            [google(&[]), mac(&[zoom]), linked(teams)],
+            [google(&[]), mac(&[zoom]), linked("https://zoom.us/j/2")],
+        ] {
+            separate(&[&a, &b, &c]);
+            separate(&[&a, &c, &b]);
+        }
+        // Even when some of them fit each other: the event without a link must not be
+        // left over for the other meeting.
+        let (block, call) = (mac(&[]), microsoft("other", teams));
+        separate(&[&block, &google(&[zoom]), &second, &call]);
+        separate(&[&call, &second, &google(&[zoom]), &block]);
+        // Two provider events without an original start may be two meetings.
+        let [mut one, mut two] = [google(&[zoom]), microsoft("uid", zoom)];
+        one.occurrence_id = None;
+        two.occurrence_id = None;
+        separate(&[&mac(&[zoom]), &one, &two]);
+        assert_eq!(join(&[&mac(&[zoom]), &one]).1, [[id(&mac(&[]))]]);
+        // The Mac's event has no invitees: the provider's are kept.
+        let mut invited = google(&[zoom]);
+        invited.attendees.push(Attendee {
+            name: Some("Casey Example".into()),
+            email: None,
+            is_self: false,
+        });
+        let (events, _) = join(&[&mac(&[zoom]), &invited]);
+        assert_eq!(events[0].attendees, invited.attendees);
+        // A provider's event without an ID still gives its link.
+        let mut unnamed = google(&[zoom]);
+        unnamed.ical_uid = None;
+        let (events, ids) = join(&[&unnamed, &mac(&[])]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(ids, [[id(&mac(&[]))]]);
+        assert_eq!(id(&events[0]), id(&mac(&[])));
+        assert_eq!(events[0].app.as_deref(), Some("zoom"));
+        assert_eq!(events[0].join_links, [zoom]);
     }
 
     #[test]
