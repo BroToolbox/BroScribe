@@ -212,7 +212,7 @@ fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
     let after = people.next_cursor.as_ref();
     assert!(after.is_some());
     let next = index
-        .search_people_page("mira, example sao", 1, after)
+        .search_people_page("example, sao mira", 1, after)
         .unwrap();
     assert_eq!(next.items[0].id, second.id);
     assert!(next.next_cursor.is_none());
@@ -221,11 +221,17 @@ fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
     );
     assert!(
         index
-            .search_people_page("mira exam", 1, None)
+            .search_people_page("mir example", 1, None)
             .unwrap()
             .items
             .is_empty()
     );
+    // The last word can still be being typed; an earlier one stays whole.
+    let typed = index.search_people_page("mira exam", 1, None).unwrap();
+    assert_eq!(typed.items[0].id, first.id);
+    let tags = |words| index.search_tags_page(words, 9, None).unwrap().items.len();
+    assert_eq!((tags("orbi"), tags("cafe\u{301} orbit")), (3, 3));
+    assert_eq!(tags(r#""orbit" orbit"#), 2);
 
     let tags = index.search_tags_page("ORBIT cafe", 1, None).unwrap();
     assert_eq!(tags.items, [("Orbit Café".into(), 2)]);
@@ -665,6 +671,103 @@ fn fts_syntax_in_user_text_is_quoted() {
     }
     assert!(idx.search(&text("*")).unwrap().is_empty());
     assert!(idx.search(&text("   ")).unwrap().is_empty());
+}
+
+#[test]
+fn a_word_being_typed_also_matches_the_words_it_starts() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut meeting = meetings().remove(0);
+    meeting.segments = vec![
+        seg(0, Some(1), 1.0, "The next budget opened last week."),
+        seg(1, Some(1), 4.0, "The first cafés bud opened last week."),
+    ];
+    for id in 2..12 {
+        let line = seg(id, Some(1), f64::from(id) * 4.0, "Nothing else to add.");
+        meeting.segments.push(line);
+    }
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        Index::rebuild(tx)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    let typed = |words: &str| SearchQuery {
+        prefix: true,
+        ..text(words)
+    };
+    let found = |query: &SearchQuery| -> Vec<u32> {
+        let hits = idx.search(query).unwrap();
+        hits.iter().map(|hit| hit.segment_id).collect()
+    };
+    // The word itself ranks before the longer words it starts.
+    assert_eq!(found(&typed("bud")), [1, 0]);
+    assert_eq!(found(&typed("opened budge ")), [0]);
+    // An accent counts the same written as one character or as two.
+    assert_eq!(found(&typed("caf\u{e9}")), [1]);
+    assert_eq!(found(&typed("cafe\u{301}")), [1]);
+    assert_eq!(found(&typed("ca\u{301}")), [] as [u32; 0]);
+    // Nor do the marks that are letters of their own to Unicode.
+    assert!(!search::open_word("\u{915}\u{93f}\u{924}"));
+    assert!(search::open_word("\u{915}\u{93f}\u{924}\u{93e}\u{92c}"));
+    // Too short, finished, quoted, or not the last word: the whole word only.
+    for whole in [
+        "bu",
+        r#""budge""#,
+        r#""the first caf"#,
+        "budge*",
+        "budge week",
+        "budge budge",
+    ] {
+        assert_eq!(found(&typed(whole)), [] as [u32; 0], "{whole}");
+    }
+    // Nobody is typing: whole words, as always.
+    assert_eq!(found(&text("bud")), [1]);
+    assert_eq!(idx.search_meetings(&typed("roadm")).unwrap().len(), 1);
+    assert!(idx.search_meetings(&text("roadm")).unwrap().is_empty());
+
+    // A page's cursor belongs to the words it was read with.
+    let first = idx
+        .search_page(&typed("bud"), &CursorRequest::first(1))
+        .unwrap();
+    let after = CursorRequest::after(first.next_cursor.unwrap(), 1);
+    let next = idx.search_page(&typed("bud"), &after).unwrap();
+    assert_eq!(next.items[0].segment_id, 0);
+    for other in [typed("budg"), text("bud")] {
+        let error = idx.search_page(&other, &after).unwrap_err();
+        assert_eq!(error.code(), CURSOR_MISMATCH);
+    }
+}
+
+#[test]
+fn the_matched_person_holds_the_whole_word_before_a_longer_one() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut meeting = meetings().remove(0);
+    meeting.participants = ["Tomas Silva", "Tom Reed"]
+        .map(|name| Participant {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+        .into();
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        Index::rebuild(tx)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    for (words, person) in [("tom", "Tom Reed"), ("toma", "Tomas Silva")] {
+        let query = SearchQuery {
+            prefix: true,
+            ..text(words)
+        };
+        let page = idx.search_meetings_page(&query, &CursorRequest::first(5));
+        for hits in [idx.search_meetings(&query).unwrap(), page.unwrap().items] {
+            assert_eq!(hits[0].matched_person.as_deref(), Some(person), "{words}");
+        }
+    }
 }
 
 #[test]
@@ -3151,6 +3254,28 @@ fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
         .unwrap();
     assert_eq!(acts.len(), 1);
     assert_eq!(acts[0].action_id, "a-mic");
+
+    // The last word can be being typed; one before a label is whole.
+    for (words, prefix, found) in [
+        ("Voice 1 (mic) rollo", true, 1),
+        ("Voice 1 (mic) rollo", false, 0),
+        ("rollo Voice 1 (mic)", true, 0),
+    ] {
+        let query = DecisionQuery {
+            text: Some(words.into()),
+            prefix,
+            ..Default::default()
+        };
+        assert_eq!(idx.list_decisions(&query).unwrap().len(), found, "{words}");
+    }
+    for (prefix, found) in [(true, 1), (false, 0)] {
+        let query = ActionQuery {
+            text: Some("pat".into()),
+            prefix,
+            ..Default::default()
+        };
+        assert_eq!(idx.list_actions(&query).unwrap().len(), found);
+    }
 
     // Different speaker number must not match S1.
     assert!(

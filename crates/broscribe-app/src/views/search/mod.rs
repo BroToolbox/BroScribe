@@ -11,7 +11,7 @@ use std::time::Duration;
 use broscribe_core::index::{MeetingHit, PersonSearchHit};
 use broscribe_core::{MeetingId, PersonId};
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
     ListState, Subscription, Task, Window,
 };
 
@@ -19,7 +19,8 @@ use crate::i18n::Key;
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
-use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, Read, ReadError};
+use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, PAGE_SIZE, Read, ReadError};
+pub(crate) use render::keywords_only_toggle;
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
 const PAGE_AHEAD: usize = 20;
@@ -157,6 +158,8 @@ enum Load {
     First,
     Refresh,
     More,
+    /// The transcript page that failed, alone.
+    Retry,
 }
 
 struct Running {
@@ -171,13 +174,14 @@ impl Drop for Running {
     }
 }
 
-type Revisions = (u64, u64, u64);
+type Revisions = (u64, u64, u64, bool);
 
-fn revisions(state: &AppState) -> Revisions {
+fn revisions(state: &AppState, cx: &App) -> Revisions {
     (
         state.meetings_revision(),
         state.people_revision(),
         state.config().revision(),
+        state.keywords_only(cx),
     )
 }
 
@@ -193,7 +197,11 @@ pub(crate) struct SearchView {
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
     cursors: Cursors,
+    /// Pages of meetings, people and tags presented.
     depth: usize,
+    /// Pages of Moments a refresh reads: the most presented for this query,
+    /// so neither a failed page nor a failed refresh changes it.
+    moment_pages: usize,
     running: Option<Running>,
     generation: u64,
     focus: FocusHandle,
@@ -231,7 +239,7 @@ impl SearchView {
             }
         });
         let observe = cx.observe_in(&state, window, |view, state, window, cx| {
-            let next = revisions(state.read(cx));
+            let next = revisions(state.read(cx), cx);
             if !matches!(state.read(cx).route(), Route::Search { .. }) {
                 view.hide();
             }
@@ -259,7 +267,7 @@ impl SearchView {
                 }
             });
         Self {
-            revisions: revisions(state.read(cx)),
+            revisions: revisions(state.read(cx), cx),
             state,
             query: String::new(),
             visible: false,
@@ -271,6 +279,7 @@ impl SearchView {
             transcript_error: None,
             cursors: Cursors::default(),
             depth: 0,
+            moment_pages: 0,
             running: None,
             generation: 0,
             focus,
@@ -297,6 +306,7 @@ impl SearchView {
             self.focus_results = false;
             self.cursors = Cursors::default();
             self.depth = 0;
+            self.moment_pages = 0;
             self.running = None;
             self.dirty = false;
             self.list.reset(0);
@@ -375,8 +385,7 @@ impl SearchView {
 
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle().focus(window, cx);
-        let kind = self.error.as_ref().map_or(Load::More, |(load, _)| *load);
-        self.transcript_error = None;
+        let kind = self.error.as_ref().map_or(Load::Retry, |(load, _)| *load);
         self.read(kind, window, cx);
     }
 
@@ -385,18 +394,26 @@ impl SearchView {
         self.dirty = false;
         self.error = None;
         let skip_moments = kind == Load::More && self.transcript_error.is_some();
+        if kind == Load::Retry {
+            self.transcript_error = None;
+        }
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let state = self.state.read(cx);
         let library = state.library().clone();
         let cli = state.cli().clone();
-        let replace = kind != Load::More;
-        let depth = match kind {
-            Load::First => 1,
-            Load::Refresh => self.depth.max(1),
-            Load::More => self.depth + 1,
+        let replace = matches!(kind, Load::First | Load::Refresh);
+        let shown = self.results.line_by_id.len();
+        let known = self.moment_pages.max(1) * PAGE_SIZE;
+        let (pages, moments) = match kind {
+            Load::First | Load::Refresh => (self.depth.max(1), known),
+            Load::More if skip_moments => (1, 0),
+            Load::More => (1, PAGE_SIZE),
+            // After a failed refresh this also reads the pages it dropped.
+            Load::Retry => (0, known.saturating_sub(shown).max(PAGE_SIZE)),
         };
+        let depth = if replace { pages } else { self.depth + pages };
         let read = Read {
             query: self.query.clone(),
             cursors: if replace {
@@ -405,9 +422,12 @@ impl SearchView {
                 self.cursors.clone()
             },
             replace,
-            depth,
+            pages,
+            moments,
+            listed_pages: self.depth,
+            listed_moments: shown,
+            keywords_only: state.keywords_only(cx),
             cancel: cancel.clone(),
-            skip_moments,
         };
         let work = cx.background_spawn(async move { read.run(&library, &cli) });
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -429,6 +449,8 @@ impl SearchView {
                         }
                         view.cursors = batch.cursors.clone();
                         view.results.apply(&mut batch);
+                        let shown = view.results.line_by_id.len().div_ceil(PAGE_SIZE);
+                        view.moment_pages = view.moment_pages.max(shown);
                         view.rebuild_rows(cx);
                     }
                     Err(ReadError::Failed(error)) => view.error = Some((kind, error)),
@@ -632,4 +654,152 @@ fn advance<'a>(
     step: usize,
 ) -> Option<&'a ResultKey> {
     rows.take(step + 1).last()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use broscribe_platform::fakes::FakePaths;
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::json;
+
+    use super::*;
+    use crate::jobs::CliError;
+
+    #[derive(Default)]
+    struct FakeSearch {
+        /// The first row and the page size of each transcript search.
+        calls: Vec<(usize, usize)>,
+        /// How many of the next ones fail.
+        failures: usize,
+    }
+
+    /// Global Search over 5,000 matching lines and no matching title, person
+    /// or tag.
+    fn search_view<'a>(
+        dir: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<SearchView>,
+        Arc<Mutex<FakeSearch>>,
+        &'a mut VisualTestContext,
+    ) {
+        let fake = Arc::new(Mutex::new(FakeSearch::default()));
+        let cli = fake.clone();
+        let run = move |req: &crate::jobs::FakeCliRequest<'_>, _: &mut dyn FnMut(&[u8])| {
+            let words = req.words();
+            if words.first().is_none_or(|word| word != "search") {
+                return Ok(json!({}));
+            }
+            let number = |flag: &str| {
+                let at = words.iter().position(|word| word == flag)? + 1;
+                words[at].trim_start_matches('c').parse::<usize>().ok()
+            };
+            let (from, size) = (number("--cursor"), number("--page-size").unwrap());
+            let from = from.unwrap_or(0);
+            let mut fake = cli.lock().unwrap();
+            fake.calls.push((from, size));
+            if fake.failures > 0 {
+                fake.failures -= 1;
+                return Err(CliError::answered("internal", "synthetic failure"));
+            }
+            let line = |line| {
+                json!({"meeting_id": "m-00000a", "segment_id": line, "start": 1.0,
+                    "started_at": "2026-11-10T10:00:00Z", "speaker_name": "Voice 1",
+                    "snippet": "**orbit**"})
+            };
+            let results: Vec<_> = (from..from + size).map(line).collect();
+            let next = (from + size < 5_000).then(|| format!("c{}", from + size));
+            Ok(json!({"mode": "hybrid", "results": results, "next_cursor": next}))
+        };
+        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+        let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
+        let id = MeetingId::parse("m-00000a").unwrap();
+        let source = broscribe_core::schema::Source::Import;
+        let started = broscribe_core::schema::now();
+        let meeting = broscribe_core::schema::Meeting::new(id, source, started);
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let init = crate::test_support::app_init_fake(paths, Default::default(), library, run);
+        cx.update(crate::ui::theme::init);
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let query = String::from("orbit");
+        let route = Route::Search {
+            query: query.clone(),
+        };
+        state.update(cx, |state, cx| state.navigate(route, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(state, window, cx));
+        view.update_in(cx, |view, window, cx| view.show(query, window, cx));
+        cx.run_until_parked();
+        (view, fake, cx)
+    }
+
+    /// Starts a read and returns the Moments listed after it, with the
+    /// transcript searches it made.
+    fn read(
+        view: &Entity<SearchView>,
+        fake: &Mutex<FakeSearch>,
+        cx: &mut VisualTestContext,
+        start: impl FnOnce(&mut SearchView, &mut Window, &mut Context<SearchView>),
+    ) -> (usize, Vec<(usize, usize)>) {
+        fake.lock().unwrap().calls.clear();
+        view.update_in(cx, start);
+        cx.run_until_parked();
+        let listed = view.read_with(cx, |view, _| view.results.line_by_id.len());
+        (listed, std::mem::take(&mut fake.lock().unwrap().calls))
+    }
+
+    #[gpui::test]
+    fn a_refresh_reads_the_shown_moments_in_as_few_searches_as_fit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        for page in 1..12 {
+            let more = read(&view, &fake, cx, |view, window, cx| {
+                view.load_more(window, cx)
+            });
+            assert_eq!(more, (50 * (page + 1), vec![(50 * page, 50)]));
+        }
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        let shown = (600, vec![(0, 500), (500, 100)]);
+        assert_eq!(read(&view, &fake, cx, refresh), shown);
+        assert_eq!(read(&view, &fake, cx, refresh), shown);
+    }
+
+    #[gpui::test]
+    fn retrying_a_failed_transcript_page_reads_it_alone_and_adds_nothing_to_refreshes(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        let more = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.load_more(window, cx);
+        };
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        fake.lock().unwrap().failures = 4;
+        assert_eq!(read(&view, &fake, cx, more), (50, vec![(50, 50)]));
+        for _ in 0..3 {
+            let retry = read(&view, &fake, cx, SearchView::retry);
+            assert_eq!(retry, (50, vec![(50, 50)]));
+        }
+        let depth = view.read_with(cx, |view, _| view.depth);
+        assert_eq!(depth, 2, "one Load more of the other lists");
+        assert_eq!(read(&view, &fake, cx, refresh), (50, vec![(0, 50)]));
+        assert_eq!(read(&view, &fake, cx, more), (100, vec![(50, 50)]));
+
+        // A refresh that fails drops the Moments; trying again brings back
+        // every page that was shown.
+        fake.lock().unwrap().failures = 1;
+        assert_eq!(read(&view, &fake, cx, refresh), (0, vec![(0, 100)]));
+        let retry = read(&view, &fake, cx, SearchView::retry);
+        assert_eq!(retry, (100, vec![(0, 100)]));
+    }
 }

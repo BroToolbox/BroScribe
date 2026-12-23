@@ -302,6 +302,7 @@ pub(super) fn read_in(
                     until,
                     meeting: meeting.clone(),
                     text: text.clone(),
+                    prefix: true,
                     ..Default::default()
                 })?
                 .into_iter()
@@ -346,6 +347,7 @@ pub(super) fn read_in(
                     until,
                     meeting: meeting.clone(),
                     text,
+                    prefix: true,
                     ..Default::default()
                 })?
                 .into_iter()

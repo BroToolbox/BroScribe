@@ -348,6 +348,8 @@ pub enum AppEvent {
         segment: u32,
         snippet: String,
     },
+    /// Forget every search typed so far, then turn "Keywords only" off.
+    ForgetSearches,
     PreviewPeopleMerge(broscribe_core::ops::PersonPair),
     ReviewCountChanged(usize),
     LibraryChanged(Changes),
@@ -1191,6 +1193,43 @@ impl AppState {
 
     pub fn search(&self) -> &MeetingSearch {
         &self.search
+    }
+
+    /// Whether searching by meaning sends the words to another computer.
+    pub fn searches_remotely(&self) -> bool {
+        use broscribe_core::provider_address::{loopback_host, parse_provider_address};
+        self.config
+            .provider(self.config.profile.text_embedding.trim())
+            .filter(|provider| provider.is_consented())
+            .and_then(|provider| parse_provider_address(provider.base_url.as_deref()?).ok())
+            .is_some_and(|address| !loopback_host(address.host))
+    }
+
+    /// The user chose to search by keywords only. While on, no search leaves
+    /// this computer, whatever the settings read here say about the model.
+    pub fn keywords_only(&self, cx: &App) -> bool {
+        crate::ui_state::keywords_only(cx)
+    }
+
+    /// Turning it off is left to the window, which first forgets every word
+    /// typed so far: they may have been meant to stay on this computer.
+    pub fn toggle_keywords_only(&mut self, cx: &mut Context<Self>) {
+        if self.keywords_only(cx) {
+            cx.emit(AppEvent::ForgetSearches);
+        } else {
+            self.set_keywords_only(true, cx);
+        }
+    }
+
+    /// Searches read the choice as they start, so turned on, they run again.
+    pub(crate) fn set_keywords_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::ui_state::remember_keywords_only(on, cx);
+        if !on {
+            self.search.forget_earlier_results();
+        } else if self.search.query().text.is_some() {
+            self.rerun_search_if_visible(cx);
+        }
+        cx.notify();
     }
 
     /// Speakers waiting for review; `None` until first counted.
@@ -2806,8 +2845,9 @@ impl AppState {
         applied
     }
 
-    fn run_search(&mut self, job: PageJob, cx: &mut Context<Self>) {
+    fn run_search(&mut self, mut job: PageJob, cx: &mut Context<Self>) {
         cx.notify();
+        job.keywords_only = self.keywords_only(cx);
         if self.index_upgrade.progress_key().is_some() {
             return;
         }

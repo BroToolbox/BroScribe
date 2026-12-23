@@ -422,6 +422,7 @@ impl LibraryFilters {
             .unwrap_or_default();
         SearchQuery {
             text: non_blank(&self.text),
+            prefix: true,
             person: non_blank(&self.person),
             tag: non_blank(&self.tag),
             app: self.app.as_deref().and_then(non_blank),
@@ -830,6 +831,8 @@ pub struct LibraryView {
     focus: FocusHandle,
     pending_search: Option<Task<()>>,
     pending_scroll: Option<(SearchQuery, ListPosition)>,
+    /// Where the last frame showed the list.
+    drawn: Option<(SearchQuery, ListPosition)>,
     focus_results: bool,
     initial_load: Option<Task<()>>,
     show_loading: bool,
@@ -907,7 +910,7 @@ pub(crate) struct LibraryPlace {
     position: ListPosition,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ListPosition {
     offset: Point<Pixels>,
     anchor: Option<ScrollAnchor>,
@@ -922,6 +925,13 @@ struct ScrollAnchor {
 }
 
 impl LibraryPlace {
+    /// The place without its text, from the top of that longer list.
+    pub(crate) fn forget_text(&mut self) {
+        if !std::mem::take(&mut self.filters.text).trim().is_empty() {
+            self.position = ListPosition::default();
+        }
+    }
+
     pub(crate) fn replace_deleted_selection(&mut self, deleted: &MeetingId, list: &LibraryView) {
         if self.selected.as_ref() == Some(deleted) {
             self.selected = list.selected_id.clone();
@@ -1102,6 +1112,7 @@ impl LibraryView {
             focus: cx.focus_handle(),
             pending_search: None,
             pending_scroll: None,
+            drawn: None,
             focus_results: false,
             initial_load: None,
             show_loading: false,
@@ -1374,6 +1385,11 @@ impl LibraryView {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_search_input(&self) -> &Entity<InputState> {
+        &self.search_input
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_scroll(&self) -> &gpui::ScrollHandle {
         self.scroll.base_handle()
     }
@@ -1522,6 +1538,21 @@ impl LibraryView {
             .update(cx, |state, cx| state.search_meetings(query, cx));
     }
 
+    pub(crate) fn is_composing(&self, cx: &App) -> bool {
+        self.search_input.read(cx).is_composing()
+    }
+
+    /// Without a search to undo, the list stays as it is.
+    pub(crate) fn clear_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_results = false;
+        self.pending_search = None;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.state.read(cx).search().query().text.is_some() {
+            self.search_now(cx);
+        }
+    }
+
     fn retry_search(&mut self, cx: &mut Context<Self>) {
         if self.filters(cx).query() == *self.state.read(cx).search().query() {
             self.pending_search = None;
@@ -1593,7 +1624,7 @@ impl LibraryView {
         if more {
             self.load_more(cx);
         } else {
-            self.search_now(cx);
+            self.retry_search(cx);
         }
     }
 
@@ -1722,6 +1753,23 @@ impl LibraryView {
                 }
             }
             self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today, locale);
+            if self.pending_scroll.is_none()
+                && search.lists_current_query()
+                && let Some((query, mut position)) = self.drawn.take()
+            {
+                let offset = self.scroll.base_handle().offset();
+                if query != *search.query() {
+                    // Another list is read from its first row.
+                    self.scroll.base_handle().set_offset(Point::default());
+                } else if offset.y < px(0.)
+                    && let Some(anchor) = &mut position.anchor
+                    && meeting_row(&self.rows, hits, &anchor.meeting).is_some()
+                {
+                    // Rows added or removed above must not move what is read.
+                    anchor.inset += offset.y - position.offset.y;
+                    self.pending_scroll = Some((query, position));
+                }
+            }
             self.measured = None;
             self.set_size = 0;
             // Each meeting's index among the meetings, from 0 (see
@@ -2123,15 +2171,13 @@ impl LibraryView {
     }
 
     fn on_search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
+        // The keywords-only button inside the field answers its own keys.
+        if event.keystroke.modifiers.modified() || !self.search_has_focus(window, cx) {
             return;
         }
         match event.keystroke.key.as_str() {
             "escape" if !self.search_input.read(cx).value().is_empty() => {
-                self.focus_results = false;
-                self.search_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.search_now(cx);
+                self.clear_text(window, cx);
             }
             "escape" | "down" | "enter" => {
                 if self.pending_search.is_some() {
@@ -4974,6 +5020,101 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn a_refresh_keeps_the_first_visible_meeting_in_place(cx: &mut gpui::TestAppContext) {
+        let titles: Vec<_> = (0..40).map(|n| format!("Synthetic {n}")).collect();
+        let titles: Vec<_> = titles.iter().map(String::as_str).collect();
+        let (_dir, lib, state, window, view, ids) = setup_library_test(cx, &titles);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            view.select(next_meeting_row(&view.rows, None, true), cx);
+        });
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            let offset = point(px(0.), px(-1234.));
+            view.scroll.base_handle().set_offset(offset);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+        let place = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.refresh().unwrap();
+            view.read_with(vcx, |view, cx| {
+                let anchor = view.list_position(cx).anchor.unwrap();
+                (anchor.meeting, anchor.inset)
+            })
+        };
+        let before = place(&mut vcx);
+        assert_ne!(before.0, ids[0]);
+
+        let newest = broscribe_core::schema::Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            broscribe_core::schema::now() + chrono::TimeDelta::days(2),
+        );
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&newest)?;
+            tx.save_meeting(&newest)?;
+            index.upsert_meeting(tx, &newest)
+        })
+        .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        assert_eq!(place(&mut vcx), before);
+        let first = view.read_with(&vcx, |view, cx| {
+            view.state.read(cx).search().results()[0].meeting_id.clone()
+        });
+        assert_eq!(first, newest.id);
+
+        broscribe_core::ops::with_index(&lib, |tx, index| index.remove_meeting(tx, &newest.id))
+            .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        assert_eq!(place(&mut vcx), before);
+
+        // Back at the top while it is read: the newest meeting shows.
+        let offset =
+            |vcx: &gpui::VisualTestContext| view.read_with(vcx, |v, _| v.test_scroll().offset());
+        broscribe_core::ops::with_index(&lib, |tx, index| index.upsert_meeting(tx, &newest))
+            .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        view.read_with(&vcx, |view, _| {
+            view.test_scroll().set_offset(Point::default())
+        });
+        assert_eq!(place(&mut vcx).0, newest.id);
+        assert_eq!(offset(&vcx), Point::default());
+    }
+
+    #[gpui::test]
+    fn a_new_search_starts_at_its_first_row(cx: &mut gpui::TestAppContext) {
+        let titles: Vec<_> = (0..40).map(|n| format!("Synthetic {n}")).collect();
+        let titles: Vec<_> = titles.iter().map(String::as_str).collect();
+        let (_dir, _lib, state, window, view, _ids) = setup_library_test(cx, &titles);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            let offset = point(px(0.), px(-1234.));
+            view.test_scroll().set_offset(offset);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // The new list holds the same meetings, the one on screen included,
+        // and a frame is drawn while it loads.
+        view.update(&mut vcx, |view, cx| {
+            view.set_source_filter(Some(Source::Import), cx);
+            assert_eq!(view.state.read(cx).search().loading(), Some(Load::Search));
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert_eq!(state.read_with(&vcx, |s, _| s.search().results().len()), 40);
+        let offset = view.read_with(&vcx, |view, _| view.test_scroll().offset());
+        assert_eq!(offset, Point::default());
+    }
+
     /// A transcript page that fails during Load more: the meetings stay,
     /// the line says so, and Try again reads the failed page, not the first.
     #[gpui::test]
@@ -4992,9 +5133,9 @@ mod tests {
             &["Zephyr roadmap", "Weekly sync", "Planning"],
             move |ids| {
                 let (weekly, planning) = (ids[1].to_string(), ids[2].to_string());
-                // Page 1 finds the weekly sync, pages 2-5 nothing, so a load stops
-                // before page 6; page 6 fails while `fail` is set, and then finds
-                // the planning meeting. Its message is empty.
+                // Page 1 finds the weekly sync, pages 2-5 nothing; page 6 fails
+                // while `fail` is set, and then finds the planning meeting. Its
+                // message is empty.
                 let page = |results: &str, next: Option<&str>| {
                     let next = next
                         .map(|c| format!(r#","next_cursor":"{c}""#))
@@ -5079,6 +5220,21 @@ mod tests {
         let retried: Vec<&str> = log_entries.iter().skip(calls).map(String::as_str).collect();
         assert_eq!(retried.len(), 1, "{retried:?}");
         assert!(retried[0].contains("--cursor c6"), "{retried:?}");
+        drop(log_entries);
+
+        // A refresh that fails keeps its pages for the next try.
+        fail.store(true, Ordering::SeqCst);
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        vcx.run_until_parked();
+        assert_eq!(listed(&mut vcx), [ids[0].to_string()]);
+        fail.store(false, Ordering::SeqCst);
+        view.update(&mut vcx, |view, cx| {
+            view.retry_transcripts(cx);
+            let search = view.state.read(cx).search();
+            assert_eq!(search.loading(), Some(Load::Refresh));
+        });
+        vcx.run_until_parked();
+        assert_eq!(listed(&mut vcx).len(), 3);
     }
 
     #[gpui::test]
