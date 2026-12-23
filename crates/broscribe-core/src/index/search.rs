@@ -3500,9 +3500,10 @@ impl Index {
 
     /// The newest finished meeting before `now` that fits an event with `guests` guests, of
     /// whom `known` are in the library: the known ones who were there are more than half of
-    /// the event's guests and more than half of that meeting's people. Neither count has
-    /// the user. A meeting without a guest list counts its voices, less the user's.
-    /// Returns its first three open actions, without those of an outdated summary.
+    /// the event's guests and more than half of the people that meeting identifies. Neither
+    /// count has the user. Voices and guests without a person are left out: naming one later
+    /// must not count it twice.
+    /// Returns its first three open actions, without those an outdated or older summary had.
     /// Refused like [`Self::person_meeting_candidates`] while the index lacks relations.
     pub fn last_shared_meeting(
         &self,
@@ -3524,18 +3525,11 @@ impl Index {
                      GROUP BY meeting_id HAVING twice > {guests}
                  ) shared JOIN {} m ON m.id = shared.meeting_id
                  WHERE m.processing_status = 'done' AND {kind} AND m.started_unix < ?
-                   AND twice > CASE WHEN EXISTS (
-                       SELECT 1 FROM participants p WHERE p.meeting_id = m.id AND NOT p.is_self
-                   ) THEN (
+                   AND twice > (
                        SELECT count(DISTINCT r.person_id) FROM person_meetings r
                        WHERE r.meeting_id = m.id AND r.relation != 'live_review'
                          AND r.person_id NOT IN (SELECT id FROM people WHERE is_self)
-                   ) + (
-                       SELECT count(*) FROM participants p
-                       WHERE p.meeting_id = m.id AND p.person_id IS NULL AND NOT p.is_self
-                   ) ELSE (
-                       SELECT count(*) - 1 FROM speakers s WHERE s.meeting_id = m.id
-                   ) END
+                   )
                  ORDER BY m.started_unix DESC, m.id LIMIT 1",
                 vec!["?"; known.len()].join(","),
                 self.dated_meetings(),
@@ -3558,7 +3552,7 @@ impl Index {
                 status: Some(crate::schema::ActionStatus::Open),
                 ..Default::default()
             })?;
-            open_actions.retain(|action| !action.enrichment_stale);
+            open_actions.retain(|action| !action.stale && !action.enrichment_stale);
             open_actions.truncate(3);
             Ok(Some(SharedMeeting {
                 meeting_id,

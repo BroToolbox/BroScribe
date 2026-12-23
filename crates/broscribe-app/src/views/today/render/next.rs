@@ -30,25 +30,23 @@ impl Calendar {
         let today = |event: &&UpcomingEvent| {
             event.start.with_timezone(&Local).date_naive() == now.with_timezone(&Local).date_naive()
         };
-        let earlier: Vec<_> = match self {
-            Self::Current(calendar) => calendar
-                .events
-                .iter()
-                .filter(|event| event.start < now && today(event))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let earlier = self.events().iter();
+        let earlier = earlier.filter(|event| event.start < now && today(event));
+        let earlier: Vec<_> = earlier.collect();
         let next = self.upcoming(now).next();
         let next = next.filter(|event| earlier.is_empty() || today(event));
         (earlier, next)
     }
 
-    fn upcoming(&self, now: DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
-        let events = match self {
-            Self::Current(calendar) => calendar.events.as_slice(),
+    fn events(&self) -> &[UpcomingEvent] {
+        match self {
+            Self::Current(calendar) => &calendar.events,
             _ => &[],
-        };
-        events.iter().filter(move |event| event.start >= now)
+        }
+    }
+
+    fn upcoming(&self, now: DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
+        self.events().iter().filter(move |event| event.start >= now)
     }
 }
 
@@ -94,33 +92,37 @@ impl TodayView {
     ) {
         let mut old = std::mem::take(&mut self.agenda_focus);
         let (earlier, next) = self.calendar.shown(now);
-        let (known, guests) = next.map(|event| self.guests(event)).unwrap_or_default();
-        let running = earlier.into_iter().filter(|event| event.end > now);
-        let buttons = running.chain(next).map(join_id);
-        let buttons = buttons.chain(known.iter().map(guest_id));
+        let guests = next.map(|event| self.guests(event)).unwrap_or_default();
+        let joins = earlier.into_iter().chain(next);
+        let joins = joins.filter(|event| event.end > now && event.join_link().is_some());
+        let buttons = joins.map(|event| join_id(&self.calendar, event));
+        let buttons = buttons.chain(guests.0.iter().map(guest_id));
         let focus: HashMap<_, _> = buttons
             .map(|id| {
                 let focus = old.remove(&id).unwrap_or_else(|| cx.focus_handle());
                 (id, focus)
             })
             .collect();
-        // The rows, once read, prove that the index is current for this library version.
-        let version = self.library_version.clone();
-        let version = version.filter(|_| self.rows.is_some() && self.library_read.is_none());
-        let wanted = version.map(|version| (version, known, guests));
         self.agenda_focus = focus;
         if old.values().any(|focus| focus.is_focused(window)) {
             self.next_focus.focus(window, cx);
         }
-        if wanted == self.last_time_for {
+        // An answer about other guests goes at once, also one still to come. The same guests
+        // keep theirs while the library is read again, so that nothing on the page moves.
+        let asked = self.last_time_for.as_ref();
+        if asked.is_some_and(|(_, asked)| *asked != guests) {
+            (self.last_time, self.last_time_for, self.last_time_read) = (None, None, None);
+        }
+        // The rows, once read, prove that the index is current for this library version.
+        let version = self.library_version.clone().filter(|_| self.rows.is_some());
+        let wanted = version.map(|version| (version, guests));
+        if self.library_read.is_some() || wanted == self.last_time_for {
             return;
         }
-        self.last_time = None;
         self.last_time_for = wanted.clone();
-        // Dropping the task before drops its answer too.
         self.last_time_read = wanted
-            .filter(|key| !key.1.is_empty())
-            .map(|(_, known, guests)| {
+            .filter(|(_, (known, guests))| 2 * known.len() > *guests)
+            .map(|(_, (known, guests))| {
                 let root = self.state.read(cx).library().root().to_owned();
                 let read = cx.background_spawn(async move {
                     let index = Index::open_unmigrated(&root)?;
@@ -190,7 +192,7 @@ impl TodayView {
 
     fn join_action(&self, event: &UpcomingEvent, cx: &Context<Self>) -> Option<Div> {
         let link = event.join_link()?.to_owned();
-        let id = join_id(event);
+        let id = join_id(&self.calendar, event);
         let failed = self.join_failed.as_ref() == Some(&id);
         let name = event_title(event, cx);
         let name = i18n::fmt(Key::TodayJoinEvent, &[("event", name)], cx);
@@ -636,15 +638,18 @@ impl TodayView {
     }
 }
 
-/// The same button wherever the agenda lists the event.
-fn join_id(event: &UpcomingEvent) -> String {
-    match &event.event_id {
-        Some(id) => format!("today-join-{id}"),
-        None => {
-            let title = event.title.as_deref().unwrap_or_default();
-            format!("today-join-{}-{title}", event.start)
-        }
-    }
+/// The same button wherever the agenda lists the event, and never another's: calendar
+/// copies can share an ID with other starts, or have none.
+fn join_id(calendar: &Calendar, event: &UpcomingEvent) -> String {
+    let name = |event: &UpcomingEvent| event.event_id.clone().or(event.title.clone());
+    let id = (name(event), event.start);
+    let before = calendar.events().iter();
+    let before = before.take_while(|other| !std::ptr::eq(*other, event));
+    let copy = before
+        .filter(|other| (name(other), other.start) == id)
+        .count();
+    let (name, start) = (id.0.unwrap_or_default(), id.1.timestamp());
+    format!("today-join-{name}-{start}-{copy}")
 }
 
 fn guest_id(person: &PersonId) -> String {

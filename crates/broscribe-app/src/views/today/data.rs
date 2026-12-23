@@ -8,7 +8,7 @@ use broscribe_core::index::{
 };
 use broscribe_core::render::PeopleLookup;
 use broscribe_core::schema::{Meeting, Person};
-use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
+use broscribe_core::{Error, Library, MeetingId, PersonId, Result, fold, ops};
 use broscribe_integrations::calendar::Attendee;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
@@ -274,7 +274,7 @@ impl LibraryRows {
                 false => Invitee::Known(person.id.clone()),
             };
             for email in &person.emails {
-                let owner = addresses.entry(address(email)).or_insert(who.clone());
+                let owner = addresses.entry(fold(email)).or_insert(who.clone());
                 if *owner != who {
                     *owner = Invitee::Unknown;
                 }
@@ -342,13 +342,12 @@ impl LibraryRows {
             return Invitee::Me;
         }
         let known = rows.zip(invitee.email.as_deref());
-        let known = known.and_then(|(rows, email)| rows.addresses.get(&address(email)).cloned());
+        let known = known
+            .map(|(rows, email)| (rows, fold(email)))
+            .filter(|key| !key.1.is_empty());
+        let known = known.and_then(|(rows, address)| rows.addresses.get(&address).cloned());
         known.unwrap_or(Invitee::Unknown)
     }
-}
-
-fn address(email: &str) -> String {
-    email.trim().to_ascii_lowercase()
 }
 
 fn recent_hits(index: &Index) -> Result<Vec<MeetingHit>> {

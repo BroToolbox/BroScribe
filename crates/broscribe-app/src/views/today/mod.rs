@@ -464,9 +464,9 @@ pub(crate) struct TodayView {
     next_focus: FocusHandle,
     /// Each Join and guest button by what it opens, so focus never passes to another.
     agenda_focus: HashMap<String, FocusHandle>,
-    /// The answer to `last_time_for`: the library, the known guests and how many there are.
+    /// The answer to `last_time_for`: the library, and the known guests of how many.
     last_time: Option<broscribe_core::index::SharedMeeting>,
-    last_time_for: Option<(LibraryVersion, BTreeSet<PersonId>, usize)>,
+    last_time_for: Option<(LibraryVersion, (BTreeSet<PersonId>, usize))>,
     last_time_read: Option<Task<()>>,
     /// The Join button whose link the browser could not open.
     join_failed: Option<String>,
@@ -505,6 +505,12 @@ impl TodayView {
                 view.sync_library(false, cx);
             }),
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
+            cx.subscribe(&state, |view: &mut Self, _, event, cx| {
+                if let AppEvent::MeetingDeleted(id) = event {
+                    view.last_time.take_if(|last| last.meeting_id == *id);
+                    cx.notify();
+                }
+            }),
         ];
         if let Some(daemon) = &daemon {
             let mut updates = daemon.read(cx).activity_updates();
@@ -813,8 +819,6 @@ impl TodayView {
             (state.library().clone(), state.config().clone())
         };
         self.library_version = Some(version.clone());
-        // Hides what was read for the version before.
-        cx.notify();
         let read = cx
             .background_executor()
             .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });

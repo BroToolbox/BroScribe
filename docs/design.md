@@ -477,9 +477,9 @@ has `details_omitted: true`. Older meetings without a key remain in
 the library.
 The next event, and an earlier one that has not ended, has a Join button when
 one of its links is safe: `https`, to a host of the meeting service the row
-names, with only URL characters, no user name and no port but 443. A link with
-one of that service's meeting paths (*verify* against real invitations) comes
-before its other pages. The link opens through `BrowserLauncher`, and only
+names, with only URL characters, no user name and no port but 443. A link that
+names a meeting in one of that service's forms (*verify* against real
+invitations) comes before its other pages. The link opens through `BrowserLauncher`, and only
 while the current snapshot still holds it. A failure shows an alert without the
 link, which can contain the meeting's password. A guest is known when the
 guest's address belongs to exactly one profile in Today's own read of the
@@ -489,12 +489,13 @@ Join and guest buttons are named by the occurrence and the person. When an
 event starts, focus stays with it or goes to the agenda, never to the next
 event's button.
 “Last time” links the newest finished meeting before now that fits, with up to
-three of its open actions, but none of an outdated summary. It fits when the
-known guests who were there are more than half of the event's guests, known or
-not, and more than half of that meeting's people. The user counts in neither. A
-meeting without a guest list counts its voices, less the user's. Without such a
-meeting nothing is shown. It is one index read off the UI thread, and its
-answer is shown only for the guests and the library version it was asked for.
+three of its open actions, but none that an outdated summary has or a newer
+one dropped. It fits when the known guests who were there are more than half of
+the event's guests, known or not, and more than half of the people that meeting
+identifies. The user counts in neither, and voices or guests without a person
+do not count. Without such a meeting nothing is shown. It is one index read off
+the UI thread. Other guests, or deleting the meeting in the app, hide it at
+once. With the same guests it stays until a changed library is read again.
 It does not prove that the meeting was an earlier occurrence of the same event.
 Changing a recording policy affects the selected
 occurrence. The save message confirms the preference. The agenda shows the

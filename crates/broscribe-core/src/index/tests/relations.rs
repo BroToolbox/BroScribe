@@ -373,30 +373,70 @@ fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
         idx.last_shared_meeting(&known, guests, &now).unwrap()
     };
     let id = |known: &[&str], guests| last(known, guests).map(|last| last.meeting_id);
-    // M2 has no guest list: its two voices are Caio and the user.
+    // M2 was a one-to-one with Caio.
     assert_eq!(id(&[CAIO], 1), Some(mid(M2)));
     assert_eq!(id(&[CAIO], 2), None, "one known guest and a stranger");
-    // M1 had Ana, Caio and an unknown guest. In the newer M2, Ana is only a live name
-    // waiting for review.
+    // M1 identifies Ana and Caio. In the newer M2, Ana is only a live name waiting for
+    // review.
     let shared = last(&[ANA, CAIO], 2).unwrap();
     assert_eq!(shared.meeting_id, mid(M1));
     assert_eq!(shared.title.as_deref(), Some("Roadmap review"));
     let open: Vec<_> = shared.open_actions.iter().map(|a| &*a.action_id).collect();
     assert_eq!(open, ["a2", "a3", "a4"]);
     assert_eq!(id(&[ANA, CAIO], 4), None, "as many strangers");
-    assert_eq!(id(&[ANA], 1), None, "one of the three in M1");
+    assert_eq!(id(&[ANA], 1), None, "one of the two in M1");
     assert_eq!(id(&[], 0), None);
 
+    // A newer summary no longer has this action.
+    ms[0].enrichment.as_mut().unwrap().actions[1].stale = true;
+    index(&ms);
+    let open = last(&[ANA, CAIO], 2).unwrap().open_actions;
+    let open: Vec<_> = open.iter().map(|a| &*a.action_id).collect();
+    assert_eq!(open, ["a3", "a4", "a5"]);
     ms[0].enrichment.as_mut().unwrap().stale = true;
     index(&ms);
     assert_eq!(last(&[ANA, CAIO], 2).unwrap().open_actions, []);
 
     let m2 = ms[1].clone();
-    ms[1]
-        .speakers
-        .push(speaker(3, None, Assignment::None, 20.0, None));
-    index(&ms);
-    assert_eq!(id(&[CAIO], 1), None, "a third voice");
+    let caio = || speaker(2, Some(CAIO), Assignment::Confirmed, 30.0, None);
+    let ana = || speaker(3, Some(ANA), Assignment::Confirmed, 30.0, None);
+    let unnamed = || speaker(3, None, Assignment::None, 20.0, None);
+    let guest = Participant {
+        name: Some("Caio Demo".into()),
+        ..Default::default()
+    };
+    for (what, speakers, participants, fits) in [
+        (
+            "an extra voice without a name",
+            vec![caio(), unnamed()],
+            vec![],
+            true,
+        ),
+        (
+            "an import without the user's voice",
+            vec![caio()],
+            vec![],
+            true,
+        ),
+        (
+            "a guest who was named later",
+            vec![caio()],
+            vec![guest],
+            true,
+        ),
+        (
+            "two others, one of them invited now",
+            vec![caio(), ana()],
+            vec![],
+            false,
+        ),
+        ("nobody identified", vec![unnamed()], vec![], false),
+    ] {
+        (ms[1].speakers, ms[1].participants) = (speakers, participants);
+        ms[1].live_attributions.clear();
+        index(&ms);
+        assert_eq!(id(&[CAIO], 1), fits.then(|| mid(M2)), "{what}");
+    }
     ms[1] = m2.clone();
     for status in [
         ProcessingStatus::Queued,

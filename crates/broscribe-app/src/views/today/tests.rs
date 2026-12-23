@@ -1443,6 +1443,12 @@ mod cases {
             self.visual.run_until_parked();
         }
 
+        /// The Join button of the only copy of this event.
+        fn join_id(&self, event: &UpcomingEvent) -> String {
+            let id = event.event_id.as_deref().unwrap();
+            format!("today-join-{id}-{}-0", event.start.timestamp())
+        }
+
         fn opened(&self) -> Vec<String> {
             self.browser.opened.lock().unwrap().clone()
         }
@@ -1458,22 +1464,17 @@ mod cases {
         let mut today = Noon::new(cx, &[], &[]);
         let link = "https://zoom.us/j/1?pwd=synthetic";
         let next = today.event("Planning", 60, link, json!([]));
-        today
-            .show(0, &[&next])
-            .assert_button_label("today-join-Planning", "Join Planning");
-        today.click("today-join-Planning");
+        let button = today.join_id(&next);
+        let tree = today.show(0, &[&next]);
+        tree.assert_button_label(&button, "Join Planning");
+        today.click(&button);
         assert_eq!(today.opened(), [link]);
 
         // A press that outlives its event, and an unsafe link, open nothing.
         let unsafe_link = today.event("Planning", 60, "http://zoom.us/j/1", json!([]));
-        assert!(
-            today
-                .show(0, &[&unsafe_link])
-                .all("today-join-Planning")
-                .is_empty()
-        );
+        assert!(today.show(0, &[&unsafe_link]).all(&button).is_empty());
         today.view.update(today.visual, |view, cx| {
-            view.join("today-join-Planning".into(), link.into(), cx)
+            view.join(button.clone(), link.into(), cx)
         });
         today.visual.run_until_parked();
         assert_eq!(today.opened().len(), 1);
@@ -1491,7 +1492,7 @@ mod cases {
             .state
             .update(today.visual, |state, _| state.set_browser(Arc::new(Broken)));
         today.show(0, &[&next]);
-        today.click("today-join-Planning");
+        today.click(&button);
         let tree = today.show(0, &[&next]);
         let said = tree.read(tree.find("today-join-failed")).1;
         assert!(said.contains("Couldn't open this link"), "{said}");
@@ -1516,7 +1517,7 @@ mod cases {
         assert_eq!(today.opened(), ["https://zoom.us/j/1"]);
         // It ends. Focus waits at the agenda, where Enter opens nothing.
         let tree = today.show(41, &events);
-        assert!(tree.all("today-join-Standup").is_empty());
+        assert!(tree.all(&today.join_id(&first)).is_empty());
         press(today.visual, "enter");
         today.visual.run_until_parked();
         assert_eq!(today.opened().len(), 1);
@@ -1528,6 +1529,13 @@ mod cases {
                 .visual
                 .update(|window, _| at_agenda.is_focused(window))
         );
+
+        // Copies with one ID and other starts are two buttons, and one that ended has none.
+        let mut moved = today.event("Standup", 60, "https://zoom.us/j/1", json!([]));
+        moved.conflicting_start = true;
+        let tree = today.show(41, &[&first, &moved]);
+        assert!(tree.all(&today.join_id(&first)).is_empty());
+        assert_eq!(tree.all(&today.join_id(&moved)).len(), 1);
 
         // The same for a guest, once the next event has other ones.
         let other = today.event("Review", 60, "https://zoom.us/j/2", json!([]));
@@ -1557,7 +1565,12 @@ mod cases {
         let shared = ["Sam", "Robin"].map(|name| person(name, &["team@example.invalid"]));
         let mut me = person("Alex Example", &["alex@example.invalid"]);
         me.is_self = true;
-        let people = [&casey, &namesake, &shared[0], &shared[1], &me];
+        // One address for the library, whatever the case of its letters. An empty one is none.
+        let zoe = ["zoé@example.invalid", "ZOÉ@example.invalid"];
+        let zoe = zoe.map(|email| person("Zoé", &[email, ""]));
+        let people = [
+            &casey, &namesake, &shared[0], &shared[1], &me, &zoe[0], &zoe[1],
+        ];
         let mut today = Noon::new(cx, &people, &[]);
         let mut drew = guest("drew@example.invalid");
         // The agent matched this one by name.
@@ -1569,6 +1582,8 @@ mod cases {
             guest("team@example.invalid"),
             guest("alex@example.invalid"),
             guest("cc@example.invalid"),
+            guest("ZOÉ@example.invalid"),
+            guest(" "),
         ]);
         let event = today.event("Planning", 60, "https://zoom.us/j/1", guests);
         let tree = today.show(0, &[&event]);
@@ -1579,6 +1594,8 @@ mod cases {
             (2, "Example Guest"),
             (3, "Me"),
             (4, "Example Guest"),
+            (5, "Example Guest"),
+            (6, "Example Guest"),
         ] {
             let label = tree.read(tree.find(&format!("today-invitee-{ix}")));
             assert_eq!(label, ("Label", name), "{ix}");
@@ -1644,6 +1661,64 @@ mod cases {
         today.show(0, &[&both]);
         today.click(&button);
         assert_eq!(today.route(), Route::Meeting { id: last.id });
+    }
+
+    #[gpui::test]
+    fn last_time_stays_put_while_the_library_is_read_again(cx: &mut TestAppContext) {
+        use crate::views::actions::data::Edit;
+        let casey = person("Casey Example", &["casey@example.invalid"]);
+        let mut me = person("Alex Example", &["alex@example.invalid"]);
+        me.is_self = true;
+        let last = finished_meeting(&[&casey]);
+        // One more action, of the user and from another meeting, to tick on Today.
+        let mut older = finished_meeting(&[]);
+        older.started_at -= TimeDelta::days(7);
+        older.enrichment.as_mut().unwrap().actions[0].owner_name = Some("Alex Example".into());
+        let mut today = Noon::new(cx, &[&casey, &me], &[&last, &older]);
+        let guests = json!([guest("casey@example.invalid")]);
+        let event = today.event("Planning", 60, "https://zoom.us/j/1", guests);
+        today.show(0, &[&event]);
+        assert!(crate::ui::kit::tab_to(
+            today.visual,
+            "Last time: Synthetic review"
+        ));
+        let height = |today: &mut Noon<'_>| {
+            let section = today.visual.debug_bounds("today-next-section").unwrap();
+            section.size.height
+        };
+        let before = height(&mut today);
+        let button = format!("today-last-time-{}", last.id);
+        today.view.update(today.visual, |view, cx| {
+            let item = view.rows.as_ref().unwrap().actions.items[0].clone();
+            assert_eq!(item.meeting_id.as_ref(), Some(&older.id));
+            let shown = view.library_version.clone();
+            view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
+        });
+        // Every step of the write, the read and the new answer.
+        let mut steps = 0;
+        while today.visual.executor().tick() {
+            steps += 1;
+            let tree = today.visual.update(a11y_tree::draw_and_read);
+            assert_eq!(tree.all(&button).len(), 1, "step {steps}");
+            assert_eq!(height(&mut today), before, "step {steps}");
+        }
+        let left = today.view.read_with(today.visual, |view, _| {
+            view.rows.as_ref().unwrap().actions.total
+        });
+        assert_eq!(left, 0, "after {steps} steps");
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        let id = last.id.clone();
+        assert_eq!(today.route(), Route::Meeting { id });
+
+        // A deleted meeting goes at once.
+        today.state.update(today.visual, |_, cx| {
+            cx.emit(crate::state::AppEvent::MeetingDeleted(last.id.clone()))
+        });
+        let shown = today
+            .view
+            .read_with(today.visual, |view, _| view.last_time.is_some());
+        assert!(!shown);
     }
 
     #[gpui::test]
