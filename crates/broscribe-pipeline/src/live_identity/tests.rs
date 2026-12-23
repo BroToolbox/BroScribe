@@ -1229,6 +1229,84 @@ fn record_live_capped_voices_never_label_excluded_overlap_clean() {
     assert!((crate::ranges::total(&clean) - 3.5).abs() < 1e-3);
 }
 
+/// Stores `vector` as the only voice sample of `person`.
+fn store_voice(lib: &Library, person: &PersonId, vector: &[f32]) {
+    use broscribe_core::schema::{
+        Strength, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+    };
+    let mut prints = Voiceprints::empty(person.clone());
+    prints.embeddings.push(Voiceprint {
+        id: "vp-1".into(),
+        model: "tone".into(),
+        dim: vector.len(),
+        vector_b64: encode_vector(vector),
+        strength: Strength::Confirmed,
+        source: VoiceprintSource {
+            kind: VoiceprintKind::Enrollment,
+            meeting_id: None,
+            sha256: None,
+            start: 0.0,
+            end: 5.0,
+            ranges: Vec::new(),
+            speaker_id: None,
+            speaker_track: None,
+            speaker_namespace: String::new(),
+            line: None,
+        },
+        device: None,
+        created_at: schema::now(),
+    });
+    lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+}
+
+/// A stored voice suggests its person; once it is forgotten, the very next
+/// window neither suggests nor holds it.
+#[test]
+fn record_live_a_forgotten_voice_is_not_used_at_the_next_window() {
+    use broscribe_core::ops;
+    use broscribe_models::SpeakerEmbedder as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path().join("library")).unwrap();
+    let ana = schema::Person::new(lib.new_person_id(), "Ana Example");
+    lib.write(|tx| tx.save_person(&ana)).unwrap();
+    let embedder = ToneEmbedder::new("tone", 16);
+    let voice = embedder
+        .embed(&broscribe_models::fakes::sine(440.0, 5.0, 0.3))
+        .unwrap()
+        .unwrap();
+    store_voice(&lib, &ana.id, &voice);
+    let mut evidence = LibraryEvidence::new(lib.clone(), None, "tone");
+    let mut journal = journal(tmp.path());
+    let mut driver = Driver::new(&start(journal.dir())).unwrap();
+    let mut suggested = |at_s: f64, evidence: &mut LibraryEvidence| {
+        let mut events = Vec::new();
+        feed(
+            &mut journal,
+            at_s,
+            &[(440.0, 5.0)],
+            &mut driver,
+            evidence,
+            &embedder,
+            &mut events,
+        );
+        let windows = windows(&events);
+        assert_eq!(windows.len(), 1);
+        let voices = &windows[0].voices;
+        assert!(!voices.is_empty());
+        voices
+            .iter()
+            .any(|v| v.person_id.as_deref() == Some(ana.id.as_str()))
+    };
+    assert!(suggested(0.0, &mut evidence));
+    assert!(suggested(5.0, &mut evidence));
+    ops::with_index(&lib, |tx, index| {
+        ops::forget_voice(tx, index, ana.id.as_str())
+    })
+    .unwrap();
+    assert!(!suggested(10.0, &mut evidence), "forgotten");
+    assert!(evidence.current().unwrap().people.is_empty());
+}
+
 /// A thresholds change in the configuration reaches the next window's
 /// suggestions even though no voice evidence changed; unchanged evidence
 /// is served from the cache; a forget is never served stale.
