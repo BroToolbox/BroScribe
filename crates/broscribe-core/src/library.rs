@@ -2632,10 +2632,11 @@ fn may_hold_meeting(dir: &Path, id: &MeetingId, meeting: Option<&Meeting>) -> bo
 }
 
 /// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
-/// to. Saves go by ID, so what a copy holds (a Finder "… copy", a restored
+/// to (never a link, which a save does not follow). Saves go by ID, so what a copy holds (a Finder "… copy", a restored
 /// backup) would replace the current meeting: a copy is skipped and logged.
 pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
-    let home = crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id);
+    let home =
+        crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id) && !dir.is_symlink();
     if !home {
         tracing::warn!(meeting = id.as_str(), "skipping a copy of a meeting folder");
     }

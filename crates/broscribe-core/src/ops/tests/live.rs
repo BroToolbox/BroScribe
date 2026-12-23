@@ -1449,7 +1449,7 @@ fn an_edit_checks_automatic_speakers_before_its_first_write() {
 
 #[test]
 fn only_a_replay_that_can_withdraw_samples_opens_voice_files() {
-    let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0)))]);
+    let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     m.speakers[0].assignment = Assignment::Auto;
     m.speakers[0].person_id = Some(pid(CAI));
     let people = [(ANA, ANA_NAME), (BIA, BIA_NAME), (CAI, "Cai Example")]
@@ -1472,7 +1472,29 @@ fn only_a_replay_that_can_withdraw_samples_opens_voice_files() {
     .unwrap()
     .1
     .unwrap();
+    // "Can't tell" and "Different speakers" change speakers, but no sample.
+    let fence = SpeakerFence::of(&lib.load_meeting(&m.id).unwrap());
+    let mut dismissed = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            dismiss_review(tx, index, &m.id, sid(2), &fence)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let mut separated = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            mark_not_same(tx, index, &m.id, sid(1), sid(2), &fence)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
     misplace_prints(&lib, ANA, confirmed_print(&pid(BIA), &basis(0), 0.0));
+    for redo in [false, true] {
+        dismissed.replay(&lib, redo).unwrap();
+        separated.replay(&lib, redo).unwrap();
+    }
 
     let tags = || lib.load_meeting(&m.id).unwrap().effective_tags();
     tagged.replay(&lib, false).unwrap();

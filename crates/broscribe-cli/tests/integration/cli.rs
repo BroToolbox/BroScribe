@@ -1507,6 +1507,24 @@ fn setup_voice_mic_and_from_meeting_and_passage() {
     let me = v["person_id"].as_str().unwrap().to_owned();
 
     let id = import_one(&f, "m.wav");
+    // A misplaced voice file refuses an enrollment before the name is saved.
+    let person = f
+        .library()
+        .person_dir(&broscribe_core::PersonId::parse(&me).unwrap());
+    let voice = person.join("voiceprints.json");
+    let own = std::fs::read_to_string(&voice).unwrap();
+    std::fs::write(&voice, own.replacen(&me, "p-00000f", 1)).unwrap();
+    let profile = std::fs::read(person.join("person.md")).unwrap();
+    for source in [
+        &["--mic", "--seconds", "22"][..],
+        &["--from", &id, "--speaker", "S2"][..],
+    ] {
+        let args = [&["setup", "voice", "--name", "Robin Renamed"][..], source].concat();
+        let (_, refused) = json_fail(&f, &args);
+        assert_eq!(refused["error"]["code"], "invalid_input", "{refused}");
+        assert_eq!(std::fs::read(person.join("person.md")).unwrap(), profile);
+    }
+    std::fs::write(&voice, own).unwrap();
     let v = f.json(&["setup", "voice", "--from", &id, "--speaker", "S2"]);
     assert_eq!(v["person_id"], me.as_str());
     let show = f.json(&["show", &id]);

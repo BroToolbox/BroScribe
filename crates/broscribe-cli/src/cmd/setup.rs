@@ -342,12 +342,14 @@ fn add_emails(person: &mut Person, emails: &[String]) -> bool {
 
 /// Creates or updates the Me person: the existing self person, else the
 /// person matching one of the e-mails or the name, else a new one. A name
-/// [`admit_me_name`] refuses changes nothing.
+/// [`admit_me_name`] refuses changes nothing, nor does a misplaced voice file
+/// when the caller goes on to `enroll`.
 pub(super) fn upsert_me(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     name: Option<&str>,
     emails: &[String],
+    enroll: bool,
 ) -> Result<(Person, bool)> {
     let name = admit_me_name(name)?;
     let lib = tx.library().clone();
@@ -367,6 +369,9 @@ pub(super) fn upsert_me(
     }
     let created = found.is_none();
     let mut me = found.unwrap_or_else(|| Person::new(lib.new_person_id(), name.unwrap_or("")));
+    if enroll {
+        lib.load_own_voiceprints(&me.id)?;
+    }
     let before = me.clone();
     me.is_self = true;
     if let Some(n) = name {
@@ -597,7 +602,7 @@ fn enroll_me(
     // Enrollment always has its audio: key by the recording.
     let origin = VoiceprintOrigin::Recording { sha256: &sha };
     let (me, created) = ops::with_index(lib, |tx, index| {
-        let (me, created) = upsert_me(tx, index, name, emails)?;
+        let (me, created) = upsert_me(tx, index, name, emails, true)?;
         let prints: Vec<Voiceprint> = samples
             .iter()
             .map(|s| {
@@ -992,8 +997,9 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // 4. Your voice: the Me person.
     let mut self_present = false;
     if name.is_some() || !a.emails.is_empty() {
-        let (me, created) =
-            ops::with_index(&lib, |tx, index| upsert_me(tx, index, name, &a.emails))?;
+        let (me, created) = ops::with_index(&lib, |tx, index| {
+            upsert_me(tx, index, name, &a.emails, false)
+        })?;
         self_present = true;
         config = Config::update(&data_dir, |c| {
             remember_me(c, name, &a.emails);
@@ -1381,7 +1387,7 @@ mod seed_tests {
         };
 
         let emails = ["alpha@example.test".to_owned()];
-        ops::with_index(&lib, |tx, index| upsert_me(tx, index, None, &emails)).unwrap();
+        ops::with_index(&lib, |tx, index| upsert_me(tx, index, None, &emails, false)).unwrap();
         assert!(shows("alpha@example.test"), "a first e-mail, same name");
 
         let contacts = [Contact {
@@ -1392,7 +1398,7 @@ mod seed_tests {
         assert!(shows("beta@example.test"), "an imported first e-mail");
 
         ops::with_index(&lib, |tx, index| {
-            upsert_me(tx, index, Some("Alpha Renamed"), &[])
+            upsert_me(tx, index, Some("Alpha Renamed"), &[], false)
         })
         .unwrap();
         assert!(shows("Alpha Renamed"));

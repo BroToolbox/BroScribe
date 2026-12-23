@@ -6010,6 +6010,13 @@ fn a_copy_that_sorts_first_never_answers_for_a_recording_session() {
     fs::create_dir(&copy).unwrap();
     let record = crate::paths::MEETING_JSON;
     fs::copy(dir.join(record), copy.join(record)).unwrap();
+    // A save does not follow a link either, whatever its name says.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &copy,
+        dir.with_file_name(format!("{}-0-backup-000001", &name[..15])),
+    )
+    .unwrap();
     meeting.title = Some("Current text".into());
     fx.save(&meeting);
 

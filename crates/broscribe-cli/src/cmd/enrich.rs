@@ -144,7 +144,6 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
                 capture_verified(&dir, &probe.id)?;
             }
         }
-        revisions.sort_by(|a, b| a.meeting().cmp(b.meeting()));
         revisions.dedup_by(|a, b| a.meeting() == b.meeting());
     } else {
         let index = Index::open_readonly(lib.root())?;

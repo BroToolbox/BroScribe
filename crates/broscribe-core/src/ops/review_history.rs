@@ -622,6 +622,19 @@ impl MeetingChange {
         Ok(())
     }
 
+    /// Whether replay can withdraw samples of people outside the edit: those
+    /// of a line, or of a live name that comes or goes.
+    fn withdraws_samples(&self) -> bool {
+        let live = |speaker: &Speaker| speaker.live_promotion.is_some();
+        self.lines.is_some()
+            || self
+                .speakers
+                .iter()
+                .any(|s| s.before.live_promotion != s.after.live_promotion)
+            || self.speakers_added.iter().any(live)
+            || self.speakers_removed.iter().any(live)
+    }
+
     fn affects_identity(&self) -> bool {
         !self.speakers.is_empty()
             || !self.speakers_added.is_empty()
@@ -2936,9 +2949,8 @@ impl ReviewEdit {
             }
             profiles.insert(id.clone(), profile);
         }
-        // Tags, notes, titles and text without a speaker change touch no sample.
         for (id, change) in &self.meetings {
-            if self.merge.is_none() && change.affects_identity() {
+            if self.merge.is_none() && change.withdraws_samples() {
                 super::check_sample_owners(&lib, &originals[id])?;
             }
         }

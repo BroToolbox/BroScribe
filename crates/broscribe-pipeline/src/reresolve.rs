@@ -1086,7 +1086,8 @@ fn re_resolve_remaining(
                 });
                 let unchanged = match &visit {
                     Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
-                    Visit::Busy => true, // Report the job that prevents this write.
+                    // Report the job or the folder that prevents this write.
+                    Visit::Busy | Visit::Unreadable(_) => true,
                     _ => false,
                 };
                 if !unchanged {
@@ -2628,26 +2629,34 @@ mod tests {
         for dir in &blocked {
             std::fs::create_dir(dir).unwrap();
         }
+        let confirm = || {
+            super::re_resolve_confirmed(&fx.lib, || {
+                Ok(super::ReresolveAdmission {
+                    config: config.clone(),
+                    search: String::new(),
+                    preview: Some(super::ReresolvePreview {
+                        meetings: meetings.clone(),
+                        recovery: None,
+                        kept_captions: Vec::new(),
+                    }),
+                })
+            })
+        };
         let refused = re_resolve(&fx.lib, &config.profile.speaker_embedding, None);
         assert_eq!(refused.unwrap_err().code(), "invalid_input");
+        // A confirmed recheck names the folders, not a changed preview.
+        let refused = confirm().map(|(results, _, _)| results).unwrap_err();
+        assert!(
+            refused.to_string().contains("conflicting folders"),
+            "{refused}"
+        );
         assert!(fx.lib.list_people().unwrap().is_empty());
         assert!(!fx.lib.root().join(super::RERESOLVE_IN_FLIGHT).exists());
         for dir in &blocked {
             std::fs::remove_dir(dir).unwrap();
         }
 
-        let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
-            Ok(super::ReresolveAdmission {
-                config,
-                search: String::new(),
-                preview: Some(super::ReresolvePreview {
-                    meetings,
-                    recovery: None,
-                    kept_captions: Vec::new(),
-                }),
-            })
-        })
-        .unwrap();
+        let (results, _, _) = confirm().unwrap();
         let counts = ReresolveCounts::total(&results);
         assert_eq!(counts.skipped_preview_changed, 0);
         assert_eq!(counts.auto_named, 2);

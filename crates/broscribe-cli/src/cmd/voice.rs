@@ -1202,7 +1202,7 @@ fn enroll_passage(
         {
             return Ok(None);
         }
-        let (me, _) = upsert_me(tx, index, input.name, input.emails)?;
+        let (me, _) = upsert_me(tx, index, input.name, input.emails, true)?;
         let person_dir = tx.library().person_dir(&me.id);
         // Redo: earlier passage enrollments and kept passages go.
         let before = tx.library().load_own_voiceprints(&me.id)?;
@@ -1379,7 +1379,7 @@ fn voice_from_meeting(
     };
     let data_dir = ctx.data_dir().to_path_buf();
     let (me, outcome) = ops::with_index(lib, |tx, index| {
-        let (me, _) = upsert_me(tx, index, name, emails)?;
+        let (me, _) = upsert_me(tx, index, name, emails, true)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {
             remember_me(config, name, emails);

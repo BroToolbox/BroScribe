@@ -2146,12 +2146,10 @@ fn merge_auto(
     let ids: Vec<std::result::Result<(Option<PathBuf>, MeetingId), String>> =
         match (all, targets.is_empty()) {
             (true, true) => lib
-                .list_meeting_dirs()?
-                .into_iter()
-                .map(|dir| {
-                    lib.load_meeting_without_segments_at(&dir)
-                        .map(|m| (Some(dir.clone()), m.id))
-                        .map_err(|e| format!("{}: {e}", dir.display()))
+                .meeting_homes(Library::load_meeting_without_segments_at)?
+                .map(|home| {
+                    home.map(|(dir, m)| (Some(dir), m.id))
+                        .map_err(|e| e.to_string())
                 })
                 .collect(),
             (false, false) => targets
