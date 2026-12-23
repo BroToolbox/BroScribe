@@ -3628,6 +3628,14 @@ fn check_sample_undo(
     }
 }
 
+/// What the recheck after a naming writes on a speaker it matches, or stops
+/// matching.
+fn set_automatic_name(speaker: &mut Speaker, person: Option<&str>) {
+    speaker.person_id = person.map(pid);
+    speaker.assignment = person.map_or(Assignment::None, |_| Assignment::Auto);
+    speaker.auto_source = person.map(|_| schema::AutoNameSource::Voice);
+}
+
 fn recorded_removal(lib: &Library, person: &PersonId, sample: &str) -> ReviewEdit {
     let removed = with_index(lib, |tx, index| {
         record_review_edit(tx, index, MODEL, |tx, _| {
@@ -3647,6 +3655,8 @@ fn undo_returns_a_contradicted_sample_only_under_the_same_decisions() {
         "text",
         "note",
         "bookmark",
+        "another voice named by the recheck",
+        "another voice's automatic name gone",
         "line given to someone else",
         "line cleared",
         "line's person forgotten",
@@ -3663,7 +3673,11 @@ fn undo_returns_a_contradicted_sample_only_under_the_same_decisions() {
                 voice.ranges = vec![[0.0, 4.5]];
             }
             speaker.centroid = Some(voice);
-            let mut m = meeting(MA, 1, vec![speaker, Speaker::new(sid(2), "t0")]);
+            let mut other = Speaker::new(sid(2), "t0");
+            if between == "another voice's automatic name gone" {
+                set_automatic_name(&mut other, Some(CAI));
+            }
+            let mut m = meeting(MA, 1, vec![speaker, other]);
             m.segments.push(seg(2, 1, 2.0, "Two words"));
             let (_tmp, lib) = setup(Vec::new(), vec![m]);
             let name = |person: &str| {
@@ -3708,6 +3722,14 @@ fn undo_returns_a_contradicted_sample_only_under_the_same_decisions() {
                             Ok(())
                         })?;
                     }
+                    "another voice named by the recheck"
+                    | "another voice's automatic name gone" => {
+                        let named = between == "another voice named by the recheck";
+                        tx.update_meeting(&mid(MA), |m| {
+                            set_automatic_name(&mut m.speakers[1], named.then_some(CAI));
+                            Ok(())
+                        })?;
+                    }
                     "line given to someone else" => {
                         let devon = Some("Devon Example");
                         set_utterance_people(tx, index, &mid(MA), &[line], devon, MODEL)?;
@@ -3736,21 +3758,29 @@ fn undo_returns_a_contradicted_sample_only_under_the_same_decisions() {
                 Ok(())
             })
             .unwrap_or_else(|e| panic!("{case}: {e}"));
-            let allowed = ["nothing", "text", "note", "bookmark"].contains(&between);
+            let allowed = ["nothing", "text", "note", "bookmark"].contains(&between)
+                || between.starts_with("another voice");
             check_sample_undo(&lib, &blair, edit, allowed.then_some(&before[..]), &case);
         }
     }
 }
 
-/// The same for a caption sample whose speaker is unnamed or merged into
-/// another one, and for a sample that no single speaker explains.
+/// The same for a caption sample whose speaker is unnamed, named as someone
+/// else or merged into another one, and for a sample that no single speaker
+/// explains.
 #[test]
 fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
     for (start, between) in [
         ("unnamed", "nothing"),
+        ("unnamed", "named by the recheck"),
         ("unnamed", "rejected"),
         ("unnamed", "dismissed"),
+        ("automatic name", "automatic name gone"),
+        ("merged by the recheck", "group gone"),
+        ("named someone else", "nothing"),
+        ("named someone else", "that voice forgotten"),
         ("merged into someone else", "nothing"),
+        ("merged into someone else", "that voice forgotten"),
         ("merged into someone else", "group renamed"),
         ("line of a merged voice", "nothing"),
         ("line of a merged voice", "line given to someone else"),
@@ -3770,11 +3800,22 @@ fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
         sample.source.speaker_id = Some(sid(2));
         let mut given = Some("Alex Example");
         match start {
-            "merged into someone else" | "line of a merged voice" => {
+            "automatic name" => {
+                set_automatic_name(&mut m.speakers[1], Some(ANA));
+                // More audio than the words explain.
+                sample.source.end = 7.5;
+                given = None;
+            }
+            "merged into someone else" | "merged by the recheck" | "line of a merged voice" => {
                 let merged = start == "line of a merged voice";
                 m.speakers[0].assignment = Assignment::Confirmed;
                 m.speakers[0].person_id = Some(if merged { &blair.id } else { &bo.id }.clone());
-                let group = SpeakerGroup::new(sid(1), [sid(2)], GroupOrigin::User);
+                let origin = if start == "merged by the recheck" {
+                    GroupOrigin::Auto { score: 0.9 }
+                } else {
+                    GroupOrigin::User
+                };
+                let group = SpeakerGroup::new(sid(1), [sid(2)], origin);
                 m.speaker_groups.push(group);
                 if merged {
                     sample.source.speaker_id = Some(sid(1));
@@ -3783,6 +3824,11 @@ fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
                 } else {
                     given = None;
                 }
+            }
+            "named someone else" => {
+                m.speakers[1].assignment = Assignment::Confirmed;
+                m.speakers[1].person_id = Some(bo.id.clone());
+                given = None;
             }
             "no single speaker" => {
                 sample.source.kind = VoiceprintKind::Confirmation;
@@ -3812,6 +3858,22 @@ fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
                     let fence = SpeakerFence::of(&tx.load_meeting(id)?);
                     dismiss_review(tx, index, id, sid(2), &fence)?;
                 }
+                "named by the recheck" | "automatic name gone" => {
+                    let named = between == "named by the recheck";
+                    tx.update_meeting(id, |m| {
+                        set_automatic_name(&mut m.speakers[1], named.then_some(BIA));
+                        Ok(())
+                    })?;
+                }
+                "group gone" => {
+                    tx.update_meeting(id, |m| {
+                        m.speaker_groups.clear();
+                        Ok(())
+                    })?;
+                }
+                "that voice forgotten" => {
+                    forget_voice(tx, index, BIA)?;
+                }
                 "group renamed" => {
                     name_speaker(tx, index, id, sid(1), "Casey Example", Vec::new(), MODEL)?;
                 }
@@ -3823,7 +3885,9 @@ fn undo_of_a_removed_sample_sees_groups_rejections_and_missing_speakers() {
         if between == "line given to someone else" {
             attribute(&lib, &[1], Some("Devon Example")).unwrap();
         }
-        let allowed = between == "nothing" && start != "no single speaker";
+        let recheck = ["named by the recheck", "automatic name gone", "group gone"];
+        let allowed =
+            (between == "nothing" && start != "no single speaker") || recheck.contains(&between);
         check_sample_undo(&lib, &person, edit, allowed.then_some(&before[..]), &case);
     }
 }

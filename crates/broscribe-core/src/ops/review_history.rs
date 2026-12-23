@@ -314,9 +314,10 @@ fn speaker_sample_supported(
     })
 }
 
-/// Everything decided about who speaks in `meeting`: names, rejections,
-/// groups, line corrections and whose voice each segment is. Never the text.
-/// Suggestions are left out, since a background recheck renews them.
+/// Everything the user decided about who speaks in `meeting`: names,
+/// rejections, groups, line corrections, forgotten voices and whose voice each
+/// segment is. Never the text, nor automatic names, suggestions and groups: the
+/// recheck that follows a naming changes those by itself.
 fn identity_decisions(meeting: &Meeting) -> Result<String> {
     let speakers: Vec<_> = meeting
         .speakers
@@ -324,8 +325,7 @@ fn identity_decisions(meeting: &Meeting) -> Result<String> {
         .map(|s| {
             (
                 s.id,
-                s.assignment == Assignment::Confirmed,
-                s.named_person(),
+                (s.assignment == Assignment::Confirmed).then_some(&s.person_id),
                 &s.rejected_person_ids,
                 &s.live_promotion,
                 s.review_dismissed_at,
@@ -339,8 +339,19 @@ fn identity_decisions(meeting: &Meeting) -> Result<String> {
     let lines: Vec<_> = lines
         .map(|l| (&l.track, l.start, l.end, &l.person_id))
         .collect();
-    let groups = meeting.grouping_revision();
-    super::identity_review::review_revision(&(speakers, turns, lines, groups))
+    let groups = meeting.speaker_groups.iter();
+    let groups: Vec<_> = groups
+        .filter(|g| g.origin == schema::GroupOrigin::User)
+        .map(|g| (g.kept, &g.members))
+        .collect();
+    super::identity_review::review_revision(&(
+        speakers,
+        turns,
+        lines,
+        groups,
+        &meeting.not_same,
+        &meeting.speaker_forget_revisions,
+    ))
 }
 
 /// A line correction leaves the speaker's earlier samples in place, so an edit
@@ -1440,12 +1451,11 @@ impl ProfileChange {
         &self,
         meeting: &Meeting,
         evidence: &UserSpeakerEvidence,
-        decisions: &str,
         print: &Voiceprint,
         person: &PersonId,
     ) -> bool {
         match self.contradicted.get(&print.id) {
-            Some(before) => before == decisions,
+            Some(before) => identity_decisions(meeting).is_ok_and(|now| now == *before),
             None => self.allows_sample(meeting, evidence, print, person),
         }
     }
@@ -2498,14 +2508,13 @@ impl ReviewEdit {
             // turn or clearing a correction leaves the namespace unchanged.
             if self.merge.is_none() {
                 let evidence = UserSpeakerEvidence::of(&source);
-                let decisions = identity_decisions(&source)?;
                 for (person, profile) in &self.people {
                     for delta in profile.prints.values() {
                         if let Some(print) = delta.sides(redo).1
                             && print.source.meeting_id.as_ref() == Some(id)
                             && (requires_current_attribution(print)
                                 || profile.contradicted.contains_key(&print.id))
-                            && !profile.may_return(&source, &evidence, &decisions, print, person)
+                            && !profile.may_return(&source, &evidence, print, person)
                         {
                             return Err(changed());
                         }
@@ -3019,7 +3028,6 @@ impl ReviewEdit {
             if self.merge.is_none() && !change.prints.is_empty() {
                 for meeting in meetings.values() {
                     let evidence = UserSpeakerEvidence::of(meeting);
-                    let decisions = identity_decisions(meeting)?;
                     if profile.prints.embeddings.iter().any(|print| {
                         print.source.meeting_id.as_ref() == Some(&meeting.id)
                             && print.source.line.is_none()
@@ -3027,7 +3035,7 @@ impl ReviewEdit {
                             && !extra_sample_withdrawals
                                 .get(id)
                                 .is_some_and(|ids| ids.contains(&print.id))
-                            && !change.may_return(meeting, &evidence, &decisions, print, id)
+                            && !change.may_return(meeting, &evidence, print, id)
                     }) {
                         return Err(changed());
                     }
