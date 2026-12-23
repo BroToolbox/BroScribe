@@ -42,9 +42,9 @@
   "meeting.notes.saved": "Notes saved",
   "meeting.notes.failed": "Couldn’t save notes",
   "meeting.notes.discard": "Discard edits",
-  "meeting.notes.quit": "Discard unsaved meeting notes?",
-  "meeting.notes.unsaved": "Unsaved changes to the notes for {meeting}.",
-  "meeting.notes.review": "Review notes",
+  "meeting.notes.quit": "Discard unsaved meeting edits?",
+  "meeting.notes.unsaved": "Unsaved changes to the notes or transcript of {meeting}.",
+  "meeting.notes.review": "Review edits",
   "meeting.notes.conflict": "These notes changed elsewhere. Copy your edits before reloading the saved notes.",
   "meeting.notes.reload": "Reload saved notes",
   "meeting.merge.title": "Merge with next line",
@@ -77,7 +77,6 @@
   "generate.needs_provider": "Summaries need an AI provider",
   "generate.providers_off": "AI providers are off by default. Turn one on for summaries, decisions and action items. Nothing is sent until generation starts.",
   "generate.questions": "List open questions",
-  "generate.ready": "{provider} can write a summary, the decisions and the action items from this transcript.",
   "generate.refresh_hint": "Get the provider’s current model list",
   "generate.regenerate": "Regenerate",
   "generate.regenerate_title": "Regenerate summary, decisions and action items",
@@ -322,7 +321,7 @@
   "settings_models.hide_for": "Hide details for {model}",
   "settings_models.language_tag": "Enter a language tag such as en or pt-BR.",
   "settings_models.library_canceling": "Canceling the library switch. You can quit when it finishes.",
-  "settings_models.library_edits": "Save or discard your edits in Notes, People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open.",
+  "settings_models.library_edits": "Save or discard your edits in Notes, Transcript, People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open.",
   "settings_models.library_opening": "Opening the selected library. You can quit when it finishes.",
   "settings_models.library_waiting": "Switches to “{name}” when recording and background jobs finish. Keep Settings open.",
   "settings_models.license": "License · {license}",
@@ -1369,7 +1368,7 @@
   "panel.scope": "Names this line now. After the meeting, BroScribe can name the speaker and learn their voice when at least two lines agree.",
   "panel.share.hide_failed": "Couldn’t hide Recording controls from screen sharing. The window may be visible in the share.",
   "panel.share.show_failed": "Couldn’t turn off screen-sharing exclusion. Recording controls are still hidden in supported shares.",
-  "panel.speaker.behind": "Speaker analysis is catching up. Some older audio was skipped. Recording is unaffected.",
+  "panel.speaker.behind": "Live speaker analysis skipped some audio. Those lines may show only Me / Others.",
   "panel.speaker.loading": "Loading the speaker models. Lines show Me and Others until they’re ready.",
   "panel.speaker.off": "Live speaker identification is off in Settings. Lines show Me / Others only. Recording and the live transcript go on.",
   "panel.speaker.restart": "Speaker analysis stopped and is restarting. {reason} Lines show Me / Others meanwhile. Recording is unaffected.",
@@ -1977,6 +1976,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Couldn't find an existing folder outside the BroScribe library.",
+  "export.notes_changed": "The saved notes changed or were deleted after you opened this window. Read them on the meeting's page, then open Export again.",
   "export.options": "Export options",
   "export.outside_library": "Choose an existing folder outside the BroScribe library.",
   "export.privacy": "The file contains the transcript. It stays on this computer unless you move or share it.",
@@ -2267,10 +2267,6 @@
   "meeting.identity.conflict": "Some speaker names conflict.",
   "meeting.identity.conflict_help": "Check the affected voices under Who spoke.",
   "meeting.identity.landmark": "Meeting: {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voice needs a name.",
-    "other": "{n} voices need names."
-  },
   "meeting.line.already_original": "Original text was already shown.",
   "meeting.line.bookmark": "Bookmark",
   "meeting.line.control_click": "Control-click",
@@ -2322,6 +2318,8 @@
   "meeting.line.stop_second": "Stop second part",
   "meeting.line.text": "Transcript text",
   "meeting.line.unchanged": "No transcript text changed.",
+  "meeting.line.unsaved": "Unsaved text for the line at {time}.",
+  "meeting.line.unsaved_changed": "The line at {time} changed. Copy your unsaved text to use it.",
   "meeting.line.wait_edit": "Wait until the transcript edit is saved.",
   "meeting.line.wait_restore": "Wait until the original text is restored.",
   "meeting.line.wait_split": "Wait until the line is split.",
@@ -2418,7 +2416,6 @@
   "meeting.voice.name_at": "Name the line at {time}",
   "meeting.voice.name_for": "Name… {voice}",
   "meeting.voice.name_for_line": "Name for the line at {time}",
-  "meeting.voice.name_line": "Name this line",
   "meeting.voice.new": "New voice ({voice})",
   "meeting.voice.no_audio": "No recording to play.",
   "meeting.voice.no_recording": "Voice samples can't be played: this meeting has no recording.",
@@ -2613,6 +2610,7 @@
   "feedback.cause.prepare": "The preparation job failed.",
   "feedback.cause.provider_changed": "Provider approval changed. Review the provider before running again.",
   "feedback.cause.reauth": "You need to sign in again.",
+  "feedback.cause.recording_changed": "The recording file was replaced. Put the original back, or import the new one.",
   "feedback.cause.refusal": "BroScribe couldn't complete this request.",
   "feedback.cause.search_changed": "Search approval changed. Review Search settings and try again.",
   "feedback.cause.settings": "BroScribe's settings file can't be read. Fix or remove it, then try again.",
@@ -2867,7 +2865,7 @@
   "feedback.settings.doctor": "Couldn't check this installation.",
   "feedback.settings.download_canceled": "Download canceled. Models already downloaded are kept.",
   "feedback.settings.download_stopped": "Download stopped at {name}. Models already downloaded are kept.",
-  "feedback.settings.exit_drafts": "Save or discard your edits in Notes, People, Settings or Recording controls before continuing.",
+  "feedback.settings.exit_drafts": "Save or discard your edits in Notes, Transcript, People, Settings or Recording controls before continuing.",
   "feedback.settings.file_denied": "BroScribe doesn't have permission to read the file.",
   "feedback.settings.file_index": "A library file could not be indexed.",
   "feedback.settings.library_open": "Couldn't open that folder as a library.",
@@ -3453,26 +3451,6 @@
   "nav.actions": "Actions",
   "nav.activity": "Activity",
   "nav.activity_with_status": "Activity, {status}",
-  "nav.activity.running": {
-    "one": "{n} running",
-    "other": "{n} running"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} waiting",
-    "other": "{n} waiting"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} needs your confirmation",
-    "other": "{n} need your confirmation"
-  },
-  "nav.activity.failed": {
-    "one": "{n} failed",
-    "other": "{n} failed"
-  },
-  "nav.activity.attention": {
-    "one": "{n} needs attention",
-    "other": "{n} need attention"
-  },
   "nav.live": "Live",
   "nav.import": "Transcribe a file",
   "nav.dictation": "Dictation",
@@ -5450,7 +5428,6 @@
     "other": "Voice similarity was low against {below} of {n} reference recordings."
   },
   "people.section.closer": "Sounds closer to {name} · voice {score}.",
-  "people.section.voice_number": "Voice {number}",
   "people.section.source_title": "{kind} · “{title}”",
   "people.section.find_directory": "Find in directory…",
   "people.section.directory_title": "Find in directory",
@@ -5681,7 +5658,6 @@
   "review.choose": "Choose who {voice} is",
   "review.dismiss_group": "Dismiss the selected voices without naming them. You can restore them from Dismissed.",
   "review.dismiss_help": "Dismiss {voice} without naming it. You can restore it from Dismissed.",
-  "review.more": "More",
   "review.more_for": "More for {speaker}",
   "review.more_actions": "More actions",
   "review.restore_help": "Restore {label} to the review queue",
@@ -5918,7 +5894,6 @@
   "review.redo_dismiss_error": "Couldn't redo the dismissal.",
   "review.undo_dismiss_error": "Couldn't undo the dismissal.",
   "review.undid_live": "Undid the name given while recording.",
-  "review.short_failed": "Couldn't dismiss short voices.",
   "review.occurrences": {
     "one": "{n} occurrence",
     "other": "{n} occurrences"

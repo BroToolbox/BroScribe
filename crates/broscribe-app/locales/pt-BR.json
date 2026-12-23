@@ -42,9 +42,9 @@
   "meeting.notes.saved": "Notas salvas",
   "meeting.notes.failed": "Não foi possível salvar as notas",
   "meeting.notes.discard": "Descartar alterações",
-  "meeting.notes.quit": "Descartar notas da reunião não salvas?",
-  "meeting.notes.unsaved": "Alterações não salvas nas notas de {meeting}.",
-  "meeting.notes.review": "Revisar notas",
+  "meeting.notes.quit": "Descartar alterações da reunião não salvas?",
+  "meeting.notes.unsaved": "Alterações não salvas nas notas ou na transcrição de {meeting}.",
+  "meeting.notes.review": "Revisar alterações",
   "meeting.notes.conflict": "As notas mudaram em outro lugar. Copie suas alterações antes de recarregar as notas salvas.",
   "meeting.notes.reload": "Recarregar notas salvas",
   "meeting.merge.title": "Unir à próxima linha",
@@ -77,7 +77,6 @@
   "generate.needs_provider": "Os resumos precisam de um provedor de IA",
   "generate.providers_off": "Os provedores de IA vêm desativados. Ative um para obter resumos, decisões e ações. Nada é enviado antes do início da geração.",
   "generate.questions": "Liste as questões em aberto",
-  "generate.ready": "{provider} pode gerar um resumo, as decisões e as ações a partir desta transcrição.",
   "generate.refresh_hint": "Obter a lista atual de modelos do provedor",
   "generate.regenerate": "Gerar novamente",
   "generate.regenerate_title": "Gerar novamente o resumo, as decisões e as ações",
@@ -322,7 +321,7 @@
   "settings_models.hide_for": "Ocultar detalhes de {model}",
   "settings_models.language_tag": "Informe um código de idioma, como en ou pt-BR.",
   "settings_models.library_canceling": "Cancelando a troca de biblioteca. Você pode sair quando o cancelamento terminar.",
-  "settings_models.library_edits": "Salve ou descarte suas alterações em Notas, Pessoas, Configurações ou Controles de gravação para concluir a troca para “{name}”. Mantenha as Configurações abertas.",
+  "settings_models.library_edits": "Salve ou descarte suas alterações em Notas, Transcrição, Pessoas, Configurações ou Controles de gravação para concluir a troca para “{name}”. Mantenha as Configurações abertas.",
   "settings_models.library_opening": "Abrindo a biblioteca selecionada. Você pode sair quando a abertura terminar.",
   "settings_models.library_waiting": "A troca para “{name}” ocorrerá quando a gravação e as tarefas em segundo plano terminarem. Mantenha as Configurações abertas.",
   "settings_models.license": "Licença · {license}",
@@ -1369,7 +1368,7 @@
   "panel.scope": "Identifica esta fala agora. Após a reunião, o BroScribe pode identificar a pessoa e aprender a reconhecer a voz dela se pelo menos duas falas tiverem o mesmo nome.",
   "panel.share.hide_failed": "Não foi possível ocultar os controles de gravação do compartilhamento de tela. A janela pode ficar visível para outras pessoas.",
   "panel.share.show_failed": "Não foi possível desativar a ocultação no compartilhamento de tela. Os controles de gravação continuam ocultos nos compartilhamentos compatíveis.",
-  "panel.speaker.behind": "A análise de vozes está recuperando o atraso. Alguns trechos anteriores foram ignorados. A gravação continua normalmente.",
+  "panel.speaker.behind": "A análise de vozes ao vivo ignorou parte do áudio. Essas falas podem mostrar apenas Eu e Outros.",
   "panel.speaker.loading": "Carregando os modelos de voz. Até lá, as falas mostram Eu e Outros.",
   "panel.speaker.off": "A identificação de vozes ao vivo está desativada em Configurações. As falas mostram apenas Eu e Outros. A gravação e a transcrição ao vivo continuam.",
   "panel.speaker.restart": "A análise de vozes parou e está reiniciando. {reason} Por enquanto, as falas mostram Eu e Outros. A gravação continua normalmente.",
@@ -1923,6 +1922,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Não foi possível encontrar uma pasta existente fora da biblioteca do BroScribe.",
+  "export.notes_changed": "As notas salvas mudaram ou foram excluídas depois que você abriu esta janela. Leia-as na página da reunião e abra Exportar de novo.",
   "export.options": "Opções de exportação",
   "export.outside_library": "Escolha uma pasta existente fora da biblioteca do BroScribe.",
   "export.privacy": "O arquivo contém a transcrição. Ele fica neste computador, a menos que você o mova ou compartilhe.",
@@ -2213,10 +2213,6 @@
   "meeting.identity.conflict": "Há nomes conflitantes para algumas vozes.",
   "meeting.identity.conflict_help": "Confira as vozes em Quem falou.",
   "meeting.identity.landmark": "Reunião: {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voz sem nome.",
-    "other": "{n} vozes sem nome."
-  },
   "meeting.line.already_original": "O texto original já estava visível.",
   "meeting.line.bookmark": "Marcador",
   "meeting.line.control_click": "Control + clique",
@@ -2268,6 +2264,8 @@
   "meeting.line.stop_second": "Parar segunda parte",
   "meeting.line.text": "Texto da transcrição",
   "meeting.line.unchanged": "O texto da transcrição não mudou.",
+  "meeting.line.unsaved": "Texto não salvo da linha em {time}.",
+  "meeting.line.unsaved_changed": "A linha em {time} mudou. Copie o texto não salvo para usá-lo.",
   "meeting.line.wait_edit": "Aguarde a alteração na transcrição ser salva.",
   "meeting.line.wait_restore": "Aguarde a restauração do texto original.",
   "meeting.line.wait_split": "Aguarde a divisão da linha.",
@@ -2364,7 +2362,6 @@
   "meeting.voice.name_at": "Atribuir nome à linha em {time}",
   "meeting.voice.name_for": "Atribuir nome… {voice}",
   "meeting.voice.name_for_line": "Nome para a linha em {time}",
-  "meeting.voice.name_line": "Atribuir nome a esta linha",
   "meeting.voice.new": "Nova voz ({voice})",
   "meeting.voice.no_audio": "Não há gravação para reproduzir.",
   "meeting.voice.no_recording": "Não é possível ouvir as amostras de voz. Esta reunião não tem gravação.",
@@ -2559,6 +2556,7 @@
   "feedback.cause.prepare": "A preparação falhou.",
   "feedback.cause.provider_changed": "A autorização do provedor mudou. Revise o provedor antes de tentar novamente.",
   "feedback.cause.reauth": "Entre novamente na sua conta.",
+  "feedback.cause.recording_changed": "O arquivo da gravação foi substituído. Coloque o original de volta ou importe o novo.",
   "feedback.cause.refusal": "O BroScribe não conseguiu concluir a solicitação.",
   "feedback.cause.search_changed": "A autorização da busca mudou. Revise as configurações de busca e tente novamente.",
   "feedback.cause.settings": "Não foi possível ler o arquivo de configurações do BroScribe. Corrija ou remova o arquivo e tente novamente.",
@@ -2813,7 +2811,7 @@
   "feedback.settings.doctor": "Não foi possível verificar esta instalação.",
   "feedback.settings.download_canceled": "Download cancelado. Os modelos já baixados foram mantidos.",
   "feedback.settings.download_stopped": "O download parou em {name}. Os modelos já baixados foram mantidos.",
-  "feedback.settings.exit_drafts": "Salve ou descarte suas alterações em Notas, Pessoas, Configurações ou Controles de gravação antes de continuar.",
+  "feedback.settings.exit_drafts": "Salve ou descarte suas alterações em Notas, Transcrição, Pessoas, Configurações ou Controles de gravação antes de continuar.",
   "feedback.settings.file_denied": "O BroScribe não tem permissão para ler o arquivo.",
   "feedback.settings.file_index": "Não foi possível indexar um arquivo da biblioteca.",
   "feedback.settings.library_open": "Não foi possível abrir essa pasta como biblioteca.",
@@ -3393,26 +3391,6 @@
   "nav.actions": "Ações",
   "nav.activity": "Atividade",
   "nav.activity_with_status": "Atividade, {status}",
-  "nav.activity.running": {
-    "one": "{n} em andamento",
-    "other": "{n} em andamento"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} aguardando",
-    "other": "{n} aguardando"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} precisa da sua confirmação",
-    "other": "{n} precisam da sua confirmação"
-  },
-  "nav.activity.failed": {
-    "one": "{n} falhou",
-    "other": "{n} falharam"
-  },
-  "nav.activity.attention": {
-    "one": "{n} precisa de atenção",
-    "other": "{n} precisam de atenção"
-  },
   "library.list.title": "Biblioteca",
   "library.list.controls_aria": "Filtros e ordenação das reuniões",
   "library.list.search": "Buscar nos filtros",
@@ -5246,7 +5224,6 @@
     "other": "Baixa semelhança da voz em {below} de {n} gravações de referência."
   },
   "people.section.closer": "Parece mais com a voz de {name} · semelhança {score}.",
-  "people.section.voice_number": "Voz {number}",
   "people.section.source_title": "{kind} · “{title}”",
   "people.section.find_directory": "Buscar no diretório…",
   "people.section.directory_title": "Buscar no diretório",
@@ -5477,7 +5454,6 @@
   "review.choose": "Escolha quem é {voice}",
   "review.dismiss_group": "Dispense as vozes selecionadas sem nomeá-las. Você pode restaurá-las em Dispensados.",
   "review.dismiss_help": "Dispense {voice} sem nomeá-la. Você pode restaurá-la em Dispensados.",
-  "review.more": "Mais",
   "review.more_for": "Mais opções para {speaker}",
   "review.more_actions": "Mais ações",
   "review.restore_help": "Restaurar {label} na fila de revisão",
@@ -5714,7 +5690,6 @@
   "review.redo_dismiss_error": "Não foi possível refazer a dispensa.",
   "review.undo_dismiss_error": "Não foi possível desfazer a dispensa.",
   "review.undid_live": "Nome atribuído durante a gravação desfeito.",
-  "review.short_failed": "Não foi possível dispensar as vozes curtas.",
   "review.occurrences": {
     "one": "{n} ocorrência",
     "other": "{n} ocorrências"

@@ -42,9 +42,9 @@
   "meeting.notes.saved": "Notes enregistrées",
   "meeting.notes.failed": "Impossible d’enregistrer les notes",
   "meeting.notes.discard": "Annuler les modifications",
-  "meeting.notes.quit": "Abandonner les notes de réunion non enregistrées ?",
-  "meeting.notes.unsaved": "Modifications non enregistrées des notes de {meeting}.",
-  "meeting.notes.review": "Revoir les notes",
+  "meeting.notes.quit": "Abandonner les modifications non enregistrées de la réunion ?",
+  "meeting.notes.unsaved": "Modifications non enregistrées des notes ou de la transcription de {meeting}.",
+  "meeting.notes.review": "Revoir les modifications",
   "meeting.notes.conflict": "Ces notes ont changé ailleurs. Copiez vos modifications avant de recharger les notes enregistrées.",
   "meeting.notes.reload": "Recharger les notes enregistrées",
   "meeting.merge.title": "Fusionner avec la ligne suivante",
@@ -77,7 +77,6 @@
   "generate.needs_provider": "Les résumés nécessitent un fournisseur d’IA",
   "generate.providers_off": "Les fournisseurs d’IA sont désactivés par défaut. Activez-en un pour obtenir un résumé, les décisions et les actions. Aucun envoi avant la génération.",
   "generate.questions": "Lister les questions en suspens",
-  "generate.ready": "{provider} peut générer un résumé, les décisions et les actions à partir de cette transcription.",
   "generate.refresh_hint": "Obtenir la liste actuelle des modèles du fournisseur",
   "generate.regenerate": "Générer à nouveau",
   "generate.regenerate_title": "Générer à nouveau le résumé, les décisions et les actions",
@@ -322,7 +321,7 @@
   "settings_models.hide_for": "Masquer les détails de {model}",
   "settings_models.language_tag": "Saisissez un code de langue, comme en ou pt-BR.",
   "settings_models.library_canceling": "Annulation du changement de bibliothèque. Vous pourrez quitter l’application une fois l’annulation terminée.",
-  "settings_models.library_edits": "Enregistrez ou abandonnez vos modifications dans Notes, Personnes, Réglages ou Contrôles d’enregistrement pour passer à « {name} ». Gardez les Réglages ouverts.",
+  "settings_models.library_edits": "Enregistrez ou abandonnez vos modifications dans Notes, Transcription, Personnes, Réglages ou Contrôles d’enregistrement pour passer à « {name} ». Gardez les Réglages ouverts.",
   "settings_models.library_opening": "Ouverture de la bibliothèque sélectionnée. Vous pourrez quitter l’application une fois l’ouverture terminée.",
   "settings_models.library_waiting": "BroScribe passera à « {name} » à la fin de l’enregistrement et des tâches en arrière-plan. Gardez les Réglages ouverts.",
   "settings_models.license": "Licence · {license}",
@@ -1369,7 +1368,7 @@
   "panel.scope": "Identifie la personne sur cette ligne. Après la réunion, BroScribe peut l’identifier et apprendre à reconnaître sa voix si au moins deux lignes portent le même nom.",
   "panel.share.hide_failed": "Impossible de masquer les contrôles d’enregistrement pendant le partage d’écran. La fenêtre risque d’être visible.",
   "panel.share.show_failed": "Impossible de désactiver le masquage pendant le partage d’écran. Les contrôles d’enregistrement restent masqués dans les partages compatibles.",
-  "panel.speaker.behind": "L’analyse des voix rattrape son retard. Une partie de l’audio précédent a été ignorée. L’enregistrement se poursuit normalement.",
+  "panel.speaker.behind": "L’analyse des voix en direct a ignoré une partie de l’audio. Les lignes concernées peuvent indiquer seulement Moi ou Autres.",
   "panel.speaker.loading": "Chargement des modèles de voix. En attendant, les lignes indiquent Moi ou Autres.",
   "panel.speaker.off": "L’identification en direct est désactivée dans les réglages. Les lignes indiquent seulement Moi ou Autres. L’enregistrement et la transcription en direct continuent.",
   "panel.speaker.restart": "L’analyse des voix s’est arrêtée et redémarre. {reason} En attendant, les lignes indiquent Moi ou Autres. L’enregistrement se poursuit normalement.",
@@ -1923,6 +1922,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Impossible de trouver un dossier existant en dehors de la bibliothèque BroScribe.",
+  "export.notes_changed": "Les notes enregistrées ont changé ou ont été supprimées après l’ouverture de cette fenêtre. Lisez-les sur la page de la réunion, puis ouvrez de nouveau Exporter.",
   "export.options": "Options d’exportation",
   "export.outside_library": "Choisissez un dossier existant en dehors de la bibliothèque BroScribe.",
   "export.privacy": "Le fichier contient la transcription. Il reste sur cet ordinateur, sauf si vous le déplacez ou le partagez.",
@@ -2213,10 +2213,6 @@
   "meeting.identity.conflict": "Certains noms ne concordent pas.",
   "meeting.identity.conflict_help": "Vérifiez les voix concernées dans « Qui a parlé ».",
   "meeting.identity.landmark": "Réunion : {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voix à nommer.",
-    "other": "{n} voix à nommer."
-  },
   "meeting.line.already_original": "Le texte d’origine était déjà affiché.",
   "meeting.line.bookmark": "Signet",
   "meeting.line.control_click": "Contrôle + clic",
@@ -2268,6 +2264,8 @@
   "meeting.line.stop_second": "Arrêter la seconde partie",
   "meeting.line.text": "Texte de la transcription",
   "meeting.line.unchanged": "Le texte de la transcription n’a pas changé.",
+  "meeting.line.unsaved": "Texte non enregistré pour la ligne à {time}.",
+  "meeting.line.unsaved_changed": "La ligne à {time} a changé. Copiez votre texte non enregistré pour l’utiliser.",
   "meeting.line.wait_edit": "Attendez que la modification de la transcription soit enregistrée.",
   "meeting.line.wait_restore": "Attendez que le texte d’origine soit restauré.",
   "meeting.line.wait_split": "Attendez que la ligne soit scindée.",
@@ -2364,7 +2362,6 @@
   "meeting.voice.name_at": "Nommer la ligne à {time}",
   "meeting.voice.name_for": "Nommer… {voice}",
   "meeting.voice.name_for_line": "Nom pour la ligne à {time}",
-  "meeting.voice.name_line": "Nommer cette ligne",
   "meeting.voice.new": "Nouvelle voix ({voice})",
   "meeting.voice.no_audio": "Aucun enregistrement à lire.",
   "meeting.voice.no_recording": "Impossible de lire les extraits vocaux. Cette réunion n’a pas d’enregistrement.",
@@ -2559,6 +2556,7 @@
   "feedback.cause.prepare": "La préparation a échoué.",
   "feedback.cause.provider_changed": "L’autorisation du fournisseur a changé. Vérifiez le fournisseur avant de réessayer.",
   "feedback.cause.reauth": "Reconnectez-vous à votre compte.",
+  "feedback.cause.recording_changed": "Le fichier de l’enregistrement a été remplacé. Remettez l’original en place ou importez le nouveau.",
   "feedback.cause.refusal": "BroScribe n’a pas pu traiter cette demande.",
   "feedback.cause.search_changed": "L’autorisation de recherche a changé. Vérifiez les réglages de recherche et réessayez.",
   "feedback.cause.settings": "Impossible de lire le fichier de réglages de BroScribe. Corrigez-le ou supprimez-le, puis réessayez.",
@@ -2813,7 +2811,7 @@
   "feedback.settings.doctor": "Impossible de vérifier cette installation.",
   "feedback.settings.download_canceled": "Téléchargement annulé. Les modèles déjà téléchargés sont conservés.",
   "feedback.settings.download_stopped": "Le téléchargement s’est arrêté à {name}. Les modèles déjà téléchargés sont conservés.",
-  "feedback.settings.exit_drafts": "Enregistrez ou abandonnez vos modifications dans Notes, Personnes, Réglages ou Contrôles d’enregistrement avant de continuer.",
+  "feedback.settings.exit_drafts": "Enregistrez ou abandonnez vos modifications dans Notes, Transcription, Personnes, Réglages ou Contrôles d’enregistrement avant de continuer.",
   "feedback.settings.file_denied": "BroScribe n’a pas l’autorisation de lire le fichier.",
   "feedback.settings.file_index": "Impossible d’indexer un fichier de la bibliothèque.",
   "feedback.settings.library_open": "Impossible d’ouvrir ce dossier comme bibliothèque.",
@@ -3393,26 +3391,6 @@
   "nav.actions": "Actions",
   "nav.activity": "Activité",
   "nav.activity_with_status": "Activité, {status}",
-  "nav.activity.running": {
-    "one": "{n} en cours",
-    "other": "{n} en cours"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} en attente",
-    "other": "{n} en attente"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} attend votre confirmation",
-    "other": "{n} attendent votre confirmation"
-  },
-  "nav.activity.failed": {
-    "one": "{n} en échec",
-    "other": "{n} en échec"
-  },
-  "nav.activity.attention": {
-    "one": "{n} demande votre attention",
-    "other": "{n} demandent votre attention"
-  },
   "library.list.title": "Bibliothèque",
   "library.list.controls_aria": "Filtres et tri des réunions",
   "library.list.search": "Rechercher dans les filtres",
@@ -5246,7 +5224,6 @@
     "other": "Faible similarité vocale pour {below} des {n} enregistrements de référence."
   },
   "people.section.closer": "Voix plus proche de celle de {name} · similarité {score}.",
-  "people.section.voice_number": "Voix {number}",
   "people.section.source_title": "{kind} · « {title} »",
   "people.section.find_directory": "Chercher dans l’annuaire…",
   "people.section.directory_title": "Chercher dans l’annuaire",
@@ -5477,7 +5454,6 @@
   "review.choose": "Choisissez qui est {voice}",
   "review.dismiss_group": "Écartez les voix sélectionnées sans les nommer. Vous pourrez les restaurer dans Écartés.",
   "review.dismiss_help": "Écartez {voice} sans la nommer. Vous pourrez la restaurer dans Écartés.",
-  "review.more": "Plus",
   "review.more_for": "Autres options pour {speaker}",
   "review.more_actions": "Autres actions",
   "review.restore_help": "Remettre {label} dans la file de révision",
@@ -5714,7 +5690,6 @@
   "review.redo_dismiss_error": "Impossible de rétablir la mise à l’écart.",
   "review.undo_dismiss_error": "Impossible d’annuler la mise à l’écart.",
   "review.undid_live": "Attribution du nom pendant l’enregistrement annulée.",
-  "review.short_failed": "Impossible d’écarter les voix courtes.",
   "review.occurrences": {
     "one": "{n} occurrence",
     "other": "{n} occurrences"

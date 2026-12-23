@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 use syn::visit::{self, Visit};
 
+use super::scroll_regions::test_only;
+
 /// What opens the surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Opener {
@@ -174,20 +176,6 @@ struct Openers {
     found: Vec<(String, Opener)>,
 }
 
-/// Whether `attrs` hold a `#[cfg(…)]` that only holds under `test`.
-fn test_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") && {
-            let tokens = attr
-                .meta
-                .require_list()
-                .map(|list| list.tokens.to_string())
-                .unwrap_or_default();
-            tokens.contains("test") && !tokens.contains("not")
-        }
-    })
-}
-
 impl Openers {
     fn record(&mut self, opener: Opener) {
         let function = self.functions.last().cloned().unwrap_or_default();
@@ -329,6 +317,30 @@ fn every_transient_editor_closes_on_escape() {
          Unlisted openers:\n{}\nListed but not found:\n{}",
         missing.join("\n"),
         stale.join("\n")
+    );
+}
+
+#[test]
+fn an_opener_that_can_ship_is_found_even_when_its_cfg_mentions_test() {
+    let file = syn::parse_file(
+        r#"
+        #[cfg(any(test, unix))]
+        fn shipping() { window.open_dialog(cx, build); }
+        #[cfg(feature = "latest")]
+        fn feature() { window.open_dialog(cx, build); }
+        #[cfg(all(test, unix))]
+        fn fixture() { window.open_dialog(cx, build); }
+        "#,
+    )
+    .unwrap();
+    let mut openers = Openers::default();
+    openers.visit_file(&file);
+    assert_eq!(
+        openers.found,
+        [
+            ("shipping".to_owned(), Dialog),
+            ("feature".to_owned(), Dialog)
+        ]
     );
 }
 

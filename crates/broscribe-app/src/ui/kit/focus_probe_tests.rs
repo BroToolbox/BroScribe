@@ -1481,6 +1481,47 @@ fn r17_harness_rejects_a_button_that_traps_both_tab_directions(cx: &mut TestAppC
     draw(visual);
     assert_tab_stops(visual, "Single trapped Edit", &["Edit"]);
 }
+
+/// Two scroll areas; the second one's only control is not a Tab stop.
+fn half_reachable(cx: &mut TestAppContext) -> &mut VisualTestContext {
+    let area = |id, body: Button| scroll_y(id).h(px(80.)).child(body);
+    let (_, visual) = root_window(cx, 480., 320., |_, cx| {
+        cx.new(|cx| {
+            Probe::new(cx, 0, move |_, _, cx| {
+                div()
+                    .child(area("probe-reached", button("reached", "Reached", cx)))
+                    .child(area(
+                        "probe",
+                        button("missed", "Missed", cx).tab_stop(false),
+                    ))
+                    .into_any_element()
+            })
+        })
+    });
+    visual
+}
+
+/// One walk for several areas still needs a stop in each of them, also when
+/// the missed one's name starts the name of one it reached.
+#[gpui::test]
+#[should_panic(expected = r#"never focused anything inside scroll area ["probe"]"#)]
+fn harness_fails_a_shared_walk_that_misses_one_area(cx: &mut TestAppContext) {
+    let visual = half_reachable(cx);
+    assert_tab_regions(
+        visual,
+        "Two areas",
+        &["probe-reached", "probe"],
+        &["Reached"],
+    );
+}
+
+#[gpui::test]
+#[should_panic(expected = r#"never reached "Missed""#)]
+fn harness_fails_a_control_tab_cannot_reach(cx: &mut TestAppContext) {
+    let visual = half_reachable(cx);
+    assert_tab_region(visual, "Two areas", "probe-reached", &["Reached", "Missed"]);
+}
+
 #[gpui::test]
 #[should_panic(expected = "without a visible focus indicator")]
 fn harness_rejects_an_ordinary_border_as_focus_paint(cx: &mut TestAppContext) {

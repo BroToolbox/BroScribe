@@ -1854,9 +1854,17 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     // Definitions and a meeting's results, including one whose template
     // was deleted (R1.4): the same document on both sides.
     assert_eq!(f.cli_ok(&["templates", "list"]), mcp[0]);
+    #[cfg(debug_assertions)]
+    let hashed = broscribe_core::index::windows::window_revisions();
     assert_eq!(
         f.cli_ok(&["templates", "list", "--meeting", &first]),
         mcp[1]
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        broscribe_core::index::windows::window_revisions() - hashed,
+        1,
+        "two results share one hash of the transcript"
     );
     assert_eq!(
         rows(&mcp[1], "results")
@@ -2506,8 +2514,6 @@ fn people_company_and_role_cli_and_mcp_parity() {
     );
 }
 
-// As in make_legacy_review_index, use Python's SQLite module on Unix.
-#[cfg(unix)]
 #[test]
 fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     let f = Fixture::new_small();
@@ -2526,24 +2532,12 @@ fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     let other_id = other["person"]["id"].as_str().unwrap();
 
     let downgrade = |lib_dir: &Path| {
-        let status = std::process::Command::new("python3")
-            .arg("-c")
-            .arg(
-                r#"
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute('PRAGMA journal_mode = DELETE').fetchall()
-    db.executescript('''
-        ALTER TABLE people DROP COLUMN company;
-        ALTER TABLE people DROP COLUMN role;
-        UPDATE meta SET value = '13' WHERE key = 'schema_version';
-    ''')
-"#,
-            )
-            .arg(Index::path(lib_dir))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::mcp::downgrade_index(
+            lib_dir,
+            "ALTER TABLE people DROP COLUMN company;
+             ALTER TABLE people DROP COLUMN role;
+             UPDATE meta SET value = '13' WHERE key = 'schema_version';",
+        );
     };
 
     // Pending CRM backfill surfaces cleanly in `library check` and `library repair --dry-run`,
@@ -4378,6 +4372,29 @@ fn export_spec_stdin_isolates_timed_and_saved_notes() {
         assert_eq!(&std::fs::read_to_string(&out).unwrap(), expected);
     }
 
+    // The app sends the revision it showed. Notes replaced meanwhile are refused
+    // and the destination keeps its content.
+    let args = ["export", id.as_str(), "--include", "notes", "--spec-stdin"];
+    let shown = f.cli_ok(&["show", id.as_str()])["notes_revision"].clone();
+    let spec =
+        json!({ "out": saved_only_out, "include_saved_notes": true, "saved_notes_revision": shown })
+            .to_string();
+    f.cli_stdin_ok(&args, &spec);
+    std::fs::write(&saved_only_out, "Earlier export").unwrap();
+    f.cli_stdin_ok(
+        &["meeting", "notes", id.as_str(), "--stdin"],
+        "Replacement private notes",
+    );
+    let (code, refused) = f.cli_stdin(&args, &spec);
+    assert_eq!(
+        (code, &refused["error"]["code"]),
+        (1, &json!("notes_changed"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved_only_out).unwrap(),
+        "Earlier export"
+    );
+
     // Default export (empty `include`) must still omit `notes_body` even if stdin
     // sends `include_saved_notes: true`.
     let default_out = out_dir.join("default.md");
@@ -4387,10 +4404,9 @@ fn export_spec_stdin_isolates_timed_and_saved_notes() {
     );
     let default_md = std::fs::read_to_string(&default_out).unwrap();
     assert!(default_md.contains("Timed observation"), "{default_md}");
-    assert!(
-        !default_md.contains(PRIVATE_SAVED_NOTE_SENTINEL),
-        "{default_md}"
-    );
+    for private in [PRIVATE_SAVED_NOTE_SENTINEL, "Replacement private notes"] {
+        assert!(!default_md.contains(private), "{default_md}");
+    }
 }
 
 #[test]

@@ -213,6 +213,7 @@ pub(crate) fn templates_view(
         .collect::<Result<_>>()?;
     let mut value = json!({ "templates": rows });
     if let Some(m) = meeting {
+        let staleness = ops::Staleness::new(m);
         let results: Vec<Value> = m
             .template_results
             .iter()
@@ -221,7 +222,7 @@ pub(crate) fn templates_view(
                     "template_id": r.template_id,
                     "template_name": r.template_name,
                     "created_at": r.created_at,
-                    "stale": ops::template_is_stale(m, r),
+                    "stale": staleness.is_stale(r),
                     "defined": defined.iter().any(|t| t.id == r.template_id),
                 })
             })
@@ -303,6 +304,9 @@ pub(crate) fn template_hits(
 /// empty means every section the meeting has except private Saved Notes
 /// (`notes_body`), which require the explicit section and opt-in. `srt` is the transcript
 /// as timed cues: only `transcript` may be named, and `timestamps` is ignored.
+/// With `saved_notes_revision`, Saved Notes other than those the user agreed
+/// to include are `notes_changed`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn export_doc_with_notes_options(
     lib: &Library,
     meeting: &MeetingId,
@@ -311,6 +315,7 @@ pub(crate) fn export_doc_with_notes_options(
     timestamps: bool,
     include_saved_notes: bool,
     include_timed_notes: Option<bool>,
+    saved_notes_revision: Option<&str>,
 ) -> Result<ExportDoc> {
     let mut m = if format == ExportFormat::Srt {
         lib.load_meeting(meeting)?
@@ -319,6 +324,11 @@ pub(crate) fn export_doc_with_notes_options(
     };
     if include.is_empty() || !include_saved_notes {
         m.notes_body = None;
+    } else if saved_notes_revision.is_some_and(|seen| seen != ops::notes_body_revision(&m)) {
+        return Err(Error::Service {
+            code: ops::NOTES_CHANGED,
+            message: "The saved notes changed. Check them, then export again.".into(),
+        });
     }
     if include_timed_notes == Some(false) {
         m.bookmarks.clear();

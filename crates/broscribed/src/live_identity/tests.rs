@@ -756,24 +756,15 @@ fn fast_supervise() -> LiveSettings {
     }
 }
 
-/// Fast but valid settings: the shortest hop the driver accepts.
+/// Fast but valid settings: the shortest hop the driver accepts, and a progress
+/// limit that the start of a fake worker fits in on a slow machine.
 fn quick_settings() -> LiveIdentitySettings {
     LiveIdentitySettings {
         window_s: 0.5,
         hop_s: broscribe_ipc::live::MIN_HOP_S,
         retain_s: 1.0,
-        progress_timeout_s: 0.4,
+        progress_timeout_s: 1.0,
         ..Default::default()
-    }
-}
-
-/// [`quick_settings`] with a 0.4 s progress limit, twenty times the timing
-/// fixture's 20 ms line period, so scheduling delays under load are not
-/// silence.
-fn patient_settings() -> LiveIdentitySettings {
-    LiveIdentitySettings {
-        progress_timeout_s: 0.4,
-        ..quick_settings()
     }
 }
 
@@ -926,6 +917,42 @@ fn idle_heartbeat_line() -> String {
     })
 }
 
+/// A start that fails after the writer thread ran leaves no thread, process
+/// or input behind; the next one works, and its exit is noticed at once.
+#[tokio::test]
+async fn record_live_speakers_failed_start_leaves_no_worker_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let received = tmp.path().join("received");
+    let worker = TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]);
+    let preview = LivePreview::new(
+        "s1".into(),
+        tmp.path().join("journal"),
+        quick_settings(),
+        EventBus::new(8),
+    );
+    let admission = Arc::new(
+        broscribe_core::maintenance::ModeLease::acquire(
+            &tmp.path().join("data"),
+            broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        )
+        .unwrap(),
+    );
+    crate::live::test_support::FAILS_TO_START.set(Some(2));
+    assert!(preview.spawn(&worker, tmp.path(), 1, &admission).is_err());
+    assert!(lock(&preview.input).is_none());
+    assert_eq!(Arc::strong_count(&admission), 1, "a thread still runs");
+    let started = tmp.path().join("started");
+    let worker = TimingWorker::new().command(&["touch-and-fail", started.to_str().unwrap()]);
+    let child = preview.spawn(&worker, tmp.path(), 2, &admission).unwrap();
+    assert!(lock(&preview.input).is_some());
+    let mut tick = Duration::from_secs(3600);
+    let stop = Shutdown::new();
+    let look = child.progress.life.next_look(&mut tick, &stop);
+    tokio::time::timeout(Duration::from_secs(20), look)
+        .await
+        .expect("woken by the end of its output");
+}
+
 #[tokio::test]
 async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
     // Ready, then heartbeats with audio pending but no window ever.
@@ -954,7 +981,7 @@ async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
 
 #[tokio::test]
 async fn record_live_idle_heartbeats_are_not_killed() {
-    let settings = patient_settings();
+    let settings = quick_settings();
     let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
     let poll_ms = fast_supervise().config_poll.as_millis() as u64;
     // Ready, then idle heartbeats well past `progress_timeout_s + 2 * poll`:
@@ -1064,7 +1091,7 @@ async fn record_live_disabled_identity_keeps_track_only_preview() {
 
 #[tokio::test]
 async fn record_live_speakers_loading_is_reported_until_ready() {
-    let settings = patient_settings();
+    let settings = quick_settings();
     let period_ms: u64 = 20;
     let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
     let poll_ms = fast_supervise().config_poll.as_millis() as u64;

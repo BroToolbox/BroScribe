@@ -979,7 +979,7 @@ pub(crate) fn render_template_file_with_revisions(
         "# {}\n\n",
         NameStyle::Markdown.apply(result.template_name.trim())
     );
-    if crate::ops::generated_is_stale_with(result, window_rev, attr_rev) {
+    if crate::ops::generated_is_stale(result, || window_rev, || attr_rev) {
         out.push_str("> This result predates changes to the transcript.\n\n");
     }
     out.push_str(&substitute_speakers_as(

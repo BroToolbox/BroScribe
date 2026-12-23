@@ -4079,7 +4079,6 @@ fn refused_macos_installation_keeps_the_app_without_a_shell_retry_omission() {
 fn uninstall_retry_from_another_cwd_keeps_the_effective_library_and_profiles() {
     use crate::cli::{Command as CliCommand, Parsed, parse};
     use broscribe_platform::paths::{AppPaths, ENV_DATA_DIR, ENV_LIBRARY, resolve_paths_from};
-    use std::os::unix::fs::PermissionsExt as _;
 
     struct RetryPaths {
         home: PathBuf,
@@ -4200,12 +4199,10 @@ fn uninstall_retry_from_another_cwd_keeps_the_effective_library_and_profiles() {
     Config::default().save(&selected).unwrap();
     broscribe_core::maintenance::ModeLease::acquire(&selected, Duration::ZERO).unwrap();
     let cli = root.join("broscribe");
-    std::fs::write(
+    broscribe_platform::fakes::write_script(
         &cli,
         "#!/bin/sh\nprintf '%s\\0' \"$HOME\" \"$XDG_DATA_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_CONFIG_HOME\" \"$BROSCRIBE_DATA_DIR\" \"$BROSCRIBE_LIBRARY\" \"$XDG_RUNTIME_DIR\" \"$0\" \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
 
     let run = |deps: &Deps, argv, env| {
         let Parsed::Run(parsed) = parse(argv) else {
@@ -4456,9 +4453,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
     };
     use broscribe_pipeline::{bench, worker};
     use broscribe_platform::uninstall::FakeDesktopUninstall;
-    use broscribe_updates::{
-        CheckOutcome, FakeInstallAdmission, InstallAdmission, UpdateExpectation,
-    };
+    use broscribe_updates::{CheckOutcome, FakeInstallAdmission, UpdateExpectation};
 
     #[cfg(windows)]
     let mut windows_allowlist_cases = Vec::new();

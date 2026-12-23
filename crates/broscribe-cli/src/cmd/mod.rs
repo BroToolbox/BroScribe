@@ -604,6 +604,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 a.out = Some(spec.out);
                 a.include_saved_notes = spec.include_saved_notes.unwrap_or(a.include_saved_notes);
                 a.include_timed_notes = spec.include_timed_notes;
+                a.saved_notes_revision = spec.saved_notes_revision;
             }
             export::run(ctx, a)
         }

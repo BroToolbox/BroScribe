@@ -2055,17 +2055,20 @@ impl MainWindow {
         }
         let current = self.history_entry(&self.shown.route, cx);
         let library = self.state.read(cx).library();
+        // One scan serves every entry. Without one, no meeting counts as deleted.
+        let lookup = std::cell::LazyCell::new(|| library.meeting_lookup_tolerant().ok());
         let (source, destination) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
             (&mut self.back, &mut self.forward)
         };
         while let Some(entry) = source.pop_back() {
-            if entry
-                .route
-                .selected_meeting()
-                .is_some_and(|id| matches!(library.meeting_exists(id), Ok(false)))
-                || entry.route == current.route
+            if entry.route == current.route
+                || entry.route.selected_meeting().is_some_and(|id| {
+                    lookup
+                        .as_ref()
+                        .is_some_and(|lookup| matches!(lookup.exists(id), Ok(false)))
+                })
             {
                 continue;
             }
@@ -7686,6 +7689,44 @@ mod tests {
             state.read_with(visual, |state, _| state.route().clone()),
             Route::Meetings
         );
+    }
+
+    #[gpui::test]
+    fn back_scans_the_library_at_most_once(cx: &mut TestAppContext) {
+        use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let kept = split_meeting(&state, "Synthetic planning", cx);
+        let (main, visual) = split_shell(&state, cx);
+        let meeting = |id: MeetingId| HistoryEntry {
+            route: Route::Meeting { id },
+            review_tab: None,
+            list: None,
+        };
+        let back = |visual: &mut gpui::VisualTestContext, entries: Vec<HistoryEntry>| {
+            let scans = visual.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    main.back = entries.into();
+                    reset_read_counters();
+                    main.navigate_history(false, window, cx);
+                    scan_meeting_folders_count()
+                })
+            });
+            visual.run_until_parked();
+            (
+                scans,
+                state.read_with(visual, |state, _| state.route().clone()),
+            )
+        };
+        let deleted = || meeting(MeetingId::random());
+        let entries = vec![meeting(kept.clone()), deleted(), deleted(), deleted()];
+        assert_eq!(
+            back(visual, entries),
+            (1, Route::Meeting { id: kept.clone() })
+        );
+        // The page already open is skipped without a look at the library.
+        assert_eq!(back(visual, vec![meeting(kept)]), (0, Route::Meetings));
     }
 
     #[gpui::test]
@@ -15729,6 +15770,8 @@ mod tests {
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut brace = 0usize;
+        // `Iterator<Item = T>` in a signature is not an initializer.
+        let mut angle = 0usize;
         let mut saw_brace = false;
         let mut saw_top_eq = false;
         while j < bytes.len() {
@@ -15737,7 +15780,9 @@ mod tests {
                 b')' => paren = paren.saturating_sub(1),
                 b'[' => bracket += 1,
                 b']' => bracket = bracket.saturating_sub(1),
-                b'=' if paren == 0 && bracket == 0 && brace == 0 => {
+                b'<' => angle += 1,
+                b'>' if j > 0 && bytes[j - 1] != b'-' => angle = angle.saturating_sub(1),
+                b'=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
                     let prev = j.checked_sub(1).and_then(|k| bytes.get(k).copied());
                     let next = bytes.get(j + 1).copied();
                     if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
@@ -15750,8 +15795,10 @@ mod tests {
                     brace += 1;
                     saw_brace = true;
                 }
+                // The enclosing block ends here, after a test-only field without a `;`.
+                b'}' if paren == 0 && bracket == 0 && brace == 0 => return j,
                 b'}' if paren == 0 && bracket == 0 => {
-                    brace = brace.saturating_sub(1);
+                    brace -= 1;
                     if brace == 0 && saw_brace && !saw_top_eq {
                         return j + 1;
                     }
@@ -17917,8 +17964,14 @@ fn shown() -> String { failure_text(\"Couldn\u{2019}t\", &cause, \"\") }\n\
 mod tests {\n\
     fn t() { assert_eq!(format!(\"{e}\"), x); }\n\
 }\n\
+#[cfg(test)]\n\
+fn few() -> impl Iterator<Item = u8> { once(1) }\n\
+struct S {\n\
+    #[cfg(test)]\n\
+    fake: u8,\n\
+}\n\
 fn late() -> String { format!(\"{error}\") }\n";
-        assert_eq!(raw_errors_in(&shipping_text(source)), [(6, "{error}")]);
+        assert_eq!(raw_errors_in(&shipping_text(source)), [(12, "{error}")]);
     }
 
     #[gpui::test]
