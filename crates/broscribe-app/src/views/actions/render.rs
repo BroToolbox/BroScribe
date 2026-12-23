@@ -83,7 +83,13 @@ impl gpui::Render for ActionsView {
                                 if none {
                                     gpui::SharedString::from(i18n::fmt(
                                         Key::ActionsEmptyBody,
-                                        &[("destinations", &self.summary_destinations(cx))],
+                                        &[(
+                                            "destinations",
+                                            &self
+                                                .state
+                                                .read(cx)
+                                                .summary_receiver_names(self.locale),
+                                        )],
                                         cx,
                                     ))
                                 } else {

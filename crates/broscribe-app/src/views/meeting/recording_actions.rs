@@ -2235,7 +2235,7 @@ impl MeetingView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ui::a11y_tree::draw_and_read;
     use crate::ui::kit::dialog_gate::{click, draw};
@@ -4386,8 +4386,7 @@ mod tests {
         assert!(status.contains(reason), "{status}");
     }
 
-    #[cfg(unix)]
-    fn real_cli_run(
+    pub(crate) fn real_cli_run(
         paths: &broscribe_platform::ResolvedPaths,
         lib_root: &Path,
         args: &[&str],

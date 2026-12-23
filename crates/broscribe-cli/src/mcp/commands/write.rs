@@ -1292,6 +1292,7 @@ impl Server {
                 action: SettingsCmd::AutomaticSummaries {
                     value: p.enabled.map(on_off),
                     recorded: p.recorded.map(on_off),
+                    expect_providers: None,
                 },
             },
             None,

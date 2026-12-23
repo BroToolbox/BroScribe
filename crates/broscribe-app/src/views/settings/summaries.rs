@@ -58,7 +58,7 @@ impl SettingsView {
 
     fn render_auto_enrich_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
-        let providers = self.providers.read(cx);
+        let destinations = self.state.read(cx).summary_receiver_names(locale);
         let enabled = config.auto_enrich == AutoEnrich::New;
         let control = Switch::new("settings-auto-enrich")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
@@ -87,10 +87,7 @@ impl SettingsView {
                     i18n::fmt_in(
                         locale,
                         Key::SettingsSummariesAutoNote,
-                        &[(
-                            "destinations",
-                            &providers.summary_destinations(config, locale),
-                        )],
+                        &[("destinations", &destinations)],
                     ),
                 ),
                 enabled,
@@ -102,34 +99,31 @@ impl SettingsView {
 
     fn render_auto_recorded_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
-        let providers = self.providers.read(cx);
-        let destinations = providers.summary_destinations(config, locale);
+        let state = self.state.read(cx);
+        let destinations = state.summary_receiver_names(locale);
         let enabled = config.auto_enriches(Source::Recording);
         // Until the note can name who receives each recording, the switch only
         // turns off.
-        let unnamed = if providers.has_error() {
-            Some(kit::status_line(
-                "summary-provider-unread",
-                StatusKind::Failed,
-                i18n::t_in(locale, Key::SettingsSummariesRecordedUnknown),
-                cx,
-            ))
-        } else if !providers.is_loaded() {
-            Some(kit::status_line(
+        let unnamed = match state.known_summary_receivers() {
+            None => Some(kit::status_line(
                 "summary-provider-unread",
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::SettingsSummariesRecordedChecking),
                 cx,
-            ))
-        } else if !providers.has_active_summary_provider(config) {
-            Some(kit::status_line(
+            )),
+            Some(Err(_)) => Some(kit::status_line(
+                "summary-provider-unread",
+                StatusKind::Failed,
+                i18n::t_in(locale, Key::SettingsSummariesRecordedUnknown),
+                cx,
+            )),
+            Some(Ok(None)) => Some(kit::status_line(
                 "summary-no-provider",
                 StatusKind::Attention,
                 i18n::t_in(locale, Key::SettingsSummariesAutoNeedsProvider),
                 cx,
-            ))
-        } else {
-            None
+            )),
+            Some(Ok(Some(_))) => None,
         };
         let control = Switch::new("settings-auto-recorded")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
@@ -449,9 +443,19 @@ mod tests {
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         config.save(&paths.data_dir).unwrap();
-        let cli = TestCli::fake(|req, _| {
+        // The command line reads the settings file; this one follows the test.
+        let excluded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nobody = excluded.clone();
+        let cli = TestCli::fake(move |req, _| {
             let words = req.words();
             let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+            if second == "automatic-summaries" && !nobody.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return crate::test_support::cli_result_json(serde_json::json!({
+                    "providers": ["Claude"],
+                    "provider_confirmation": "synthetic-grant"
+                }));
+            }
             if second == "list" {
                 return crate::test_support::cli_result_json(serde_json::json!({
                     "providers": [{
@@ -511,6 +515,7 @@ mod tests {
         });
 
         // Excluding the consented provider via profile.llm shows summary-no-provider and disables Bulk summary.
+        excluded.store(true, std::sync::atomic::Ordering::SeqCst);
         visual.update(|_, cx| {
             state.update(cx, |s, cx| {
                 let mut cfg = s.config().clone();

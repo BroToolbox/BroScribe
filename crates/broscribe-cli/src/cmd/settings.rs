@@ -1,6 +1,7 @@
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
+use broscribe_core::publication::PROVIDER_APPROVAL_CHANGED;
 use broscribe_core::schema::{Handling, Source};
 use broscribe_core::{Error, Result, learning};
 use broscribe_models::llm::ProviderRegistry;
@@ -270,10 +271,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "{text}")
             })
         }
-        SettingsCmd::AutomaticSummaries { value, recorded } => {
+        SettingsCmd::AutomaticSummaries {
+            value,
+            recorded,
+            expect_providers,
+        } => {
             let destinations = |config: &Config| {
                 let registry = ProviderRegistry::load(ctx.data_dir())?;
-                llm_confirmation(config, &registry, None).map(|(names, _)| names)
+                llm_confirmation(config, &registry, None)
             };
             let config = if value.is_some() || recorded.is_some() {
                 Config::update(ctx.data_dir(), |config| {
@@ -287,8 +292,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                     if let Some(recorded) = recorded {
                         let on = matches!(recorded, OnOff::On);
                         if on {
-                            // Saved only when it is known who receives them.
-                            destinations(config)?;
+                            // Saved only when it is known who receives them,
+                            // and for the ones the user was shown.
+                            let (_, found) = destinations(config)?;
+                            if expect_providers.is_some_and(|shown| shown != found) {
+                                return Err(Error::ConsentRequired(
+                                    PROVIDER_APPROVAL_CHANGED.into(),
+                                ));
+                            }
                         }
                         config.set_auto_enrich_recorded(on);
                     }
@@ -301,12 +312,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             let imports = config.auto_enriches(Source::Import);
             let recorded = config.auto_enriches(Source::Recording);
             // Empty while no provider can receive anything.
-            let providers = destinations(&config).unwrap_or_default();
+            let (providers, confirmation) = destinations(&config)
+                .map(|(names, token)| (names, Some(token)))
+                .unwrap_or_default();
             ctx.emit(
                 json!({
                     "automatic_summaries": imports,
                     "recorded_meetings": recorded,
                     "providers": providers,
+                    "provider_confirmation": confirmation,
                 }),
                 |out| {
                     let state = |on| if on { "on" } else { "off" };

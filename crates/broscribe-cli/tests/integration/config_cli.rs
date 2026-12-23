@@ -718,6 +718,27 @@ fn settings_lane_configuration_round_trips_through_json() {
     assert_ne!(code, 0, "unreadable registry");
     assert!(saved.recorded_opt_in().is_none() && saved.auto_enrich == AutoEnrich::New);
     std::fs::remove_file(&registry).unwrap();
+    // The providers the user was shown, or none saved.
+    let expect = |shown: &str| {
+        let shown = format!("--expect-providers={shown}");
+        let args = [
+            "settings",
+            "automatic-summaries",
+            "--recorded",
+            "on",
+            &shown,
+        ];
+        command(&deps, &args)
+    };
+    let (code, answer, _) = expect("another-list");
+    assert_eq!(
+        (code, &answer["error"]["code"]),
+        (1, &json!("consent_required"))
+    );
+    assert_eq!(Config::load(&data).unwrap().recorded_opt_in(), None);
+    let shown = command(&deps, &["settings", "automatic-summaries"]).1;
+    let shown = shown["provider_confirmation"].as_str().unwrap();
+    assert_eq!(expect(shown).1["recorded_meetings"], true);
     let (code, answer, saved) = recorded("on");
     assert_eq!((code, &answer["recorded_meetings"]), (0, &json!(true)));
     assert_eq!(answer["automatic_summaries"], false);

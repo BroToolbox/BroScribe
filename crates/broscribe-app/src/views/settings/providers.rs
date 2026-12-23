@@ -321,29 +321,6 @@ fn summary_rows<'a>(rows: &'a [ProviderRow], config: &Config) -> Vec<&'a Provide
     rows
 }
 
-/// Who receives the text of an automatic summary: the consented providers in
-/// the order they are tried, or "your AI provider" while none is known.
-pub(crate) fn summary_destinations(
-    rows: &[ProviderRow],
-    config: &Config,
-    locale: Locale,
-) -> String {
-    let profile = &config.profile.llm;
-    let names: Vec<_> = summary_rows(rows, config)
-        .into_iter()
-        .filter(|row| profile.is_empty() || profile.contains(&row.id))
-        .map(|row| match effective_origin(row, config) {
-            Some(origin) if row.http => format!("{} ({origin})", row.name),
-            _ => row.name.clone(),
-        })
-        .collect();
-    if names.is_empty() {
-        i18n::t_in(locale, Key::SettingsSummariesYourProvider).to_owned()
-    } else {
-        names.join(", ")
-    }
-}
-
 fn key_store_note(locale: Locale) -> String {
     let store = i18n::secret_store_name_in(
         locale,
@@ -732,10 +709,6 @@ impl ProvidersView {
     /// control's last outcome.
     fn tell(&mut self, id: String, control: ProviderControl, outcome: ProviderResult) {
         self.results.insert((id, control), outcome);
-    }
-
-    pub(crate) fn summary_destinations(&self, config: &Config, locale: Locale) -> String {
-        summary_destinations(&self.rows, config, locale)
     }
 
     pub(crate) fn summary_rows(&self, config: &Config) -> Vec<&ProviderRow> {

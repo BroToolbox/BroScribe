@@ -666,6 +666,39 @@ pub(crate) fn list_providers(state: &AppState, cx: &App) -> ProviderLookup {
         .shared()
 }
 
+/// Who receives the text of an automatic summary, as the command line resolves
+/// it, and the confirmation of exactly those providers. None without consent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SummaryReceivers {
+    pub names: String,
+    pub confirmation: String,
+}
+
+pub(crate) type ReceiversLookup = Shared<Task<Result<Option<SummaryReceivers>, CliError>>>;
+
+pub(crate) fn read_summary_receivers(state: &AppState, cx: &App) -> ReceiversLookup {
+    let task = state.run_cli(
+        args(["settings", "automatic-summaries"]),
+        ChildKind::Command,
+        cx,
+    );
+    cx.background_executor()
+        .spawn(async move {
+            task.await.map(|answer| {
+                let names = answer["providers"].as_array()?;
+                Some(SummaryReceivers {
+                    names: names
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    confirmation: answer["provider_confirmation"].as_str()?.to_owned(),
+                })
+            })
+        })
+        .shared()
+}
+
 #[derive(Clone)]
 pub(crate) struct GenerationSelection {
     provider: String,

@@ -1065,6 +1065,7 @@ impl Server {
                 action: SettingsCmd::AutomaticSummaries {
                     value: None,
                     recorded: None,
+                    expect_providers: None,
                 },
             },
             None,

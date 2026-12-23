@@ -44,8 +44,8 @@ use crate::jobs::{
 };
 use crate::learning::{Recheck, read_recheck_in};
 use crate::views::generate::{
-    GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, list_providers,
-    providers_fingerprint,
+    GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, ReceiversLookup,
+    SummaryReceivers, list_providers, providers_fingerprint, read_summary_receivers,
 };
 use crate::views::library::pages::{MeetingSearch, PageJob, PageOutcome};
 use crate::views::removal_result::LeftInPlace;
@@ -638,6 +638,9 @@ impl MeetingDeletion {
     }
 }
 
+/// Every setting that decides who receives a summary.
+type SummarySettings = (String, Vec<String>);
+
 pub struct AppState {
     paths: ResolvedPaths,
     config: Config,
@@ -697,6 +700,7 @@ pub struct AppState {
     /// preference or default-model write in any window.
     provider_writes: BTreeSet<String>,
     generation_providers: Option<(String, ProviderLookup)>,
+    summary_receivers: Option<(SummarySettings, ReceiversLookup)>,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
     model_catalog: Entity<crate::model_catalog::ModelCatalog>,
@@ -869,6 +873,7 @@ impl AppState {
             provider_key_revision: 0,
             provider_writes: BTreeSet::new(),
             generation_providers: None,
+            summary_receivers: None,
             last_generation: None,
             model_downloads,
             model_catalog,
@@ -1924,16 +1929,61 @@ impl AppState {
         }
     }
 
-    /// The catalog of [`Self::generation_providers`], empty until it was read.
-    pub(crate) fn known_providers(&self) -> &[crate::views::settings::providers::ProviderRow] {
-        self.generation_providers
-            .as_ref()
-            .and_then(|(_, lookup)| lookup.peek()?.as_deref().ok())
-            .unwrap_or_default()
+    fn summary_settings(&self) -> SummarySettings {
+        (
+            providers_fingerprint(&self.config),
+            self.config.profile.llm.clone(),
+        )
+    }
+
+    /// Who receives automatic summaries under the settings of now. Read once
+    /// for them; `again` also when something else may have changed it.
+    pub(crate) fn summary_receivers(&mut self, again: bool, cx: &App) -> ReceiversLookup {
+        if !again
+            && self.summary_receivers_asked()
+            && let Some((_, lookup)) = &self.summary_receivers
+        {
+            return lookup.clone();
+        }
+        let lookup = if (self.config.providers.values()).any(|p| p.is_consented()) {
+            read_summary_receivers(self, cx)
+        } else {
+            Task::ready(Ok(None)).shared()
+        };
+        self.summary_receivers = Some((self.summary_settings(), lookup.clone()));
+        lookup
+    }
+
+    /// Whether they were asked for since the settings changed.
+    pub(crate) fn summary_receivers_asked(&self) -> bool {
+        (self.summary_receivers.as_ref())
+            .is_some_and(|(read_for, _)| *read_for == self.summary_settings())
+    }
+
+    /// The answer of [`Self::summary_receivers`], `None` while there is none
+    /// for the settings of now.
+    pub(crate) fn known_summary_receivers(
+        &self,
+    ) -> Option<&Result<Option<SummaryReceivers>, CliError>> {
+        let (_, lookup) = self.summary_receivers.as_ref()?;
+        self.summary_receivers_asked().then(|| lookup.peek())?
+    }
+
+    /// Their names for a note, or "your AI provider" while none is known.
+    pub(crate) fn summary_receiver_names(&self, locale: i18n::Locale) -> String {
+        match self.known_summary_receivers() {
+            Some(Ok(Some(receivers))) => receivers.names.clone(),
+            _ => i18n::t_in(locale, i18n::Key::SettingsSummariesYourProvider).to_owned(),
+        }
     }
 
     pub(crate) fn provider_name(&self, id: &str) -> Option<&str> {
-        self.known_providers()
+        self.generation_providers
+            .as_ref()?
+            .1
+            .peek()?
+            .as_ref()
+            .ok()?
             .iter()
             .find(|row| row.id == id)
             .filter(|row| row.name != row.id)

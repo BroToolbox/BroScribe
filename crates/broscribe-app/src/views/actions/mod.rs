@@ -15,7 +15,7 @@ use gpui::component::input::{InputEvent, InputState};
 
 use crate::ui::kit::{DateField, DateFieldEvent};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, KeyDownEvent,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, KeyDownEvent,
     ListAlignment, ListState, Subscription, Task, Window,
 };
 
@@ -212,7 +212,6 @@ struct ActionsView {
     active: bool,
     revisions: (u64, u64),
     results_revision: Option<(u64, u64)>,
-    providers: (String, Vec<String>),
     read: Option<Task<()>>,
     day_watch: Option<Task<()>>,
     read_error: Option<CopyKey>,
@@ -277,13 +276,11 @@ impl ActionsView {
                 }
                 // Settings is another window: the page can stay open while the
                 // providers it names change there.
-                let providers = Self::provider_settings(state.read(cx));
-                if providers != this.providers {
-                    this.providers = providers;
-                    if this.results.as_ref().is_some_and(|r| r.catalog.is_empty()) {
-                        this.name_providers(cx);
-                        cx.notify();
-                    }
+                if !state.read(cx).summary_receivers_asked()
+                    && this.results.as_ref().is_some_and(|r| r.catalog.is_empty())
+                {
+                    this.name_providers(cx);
+                    cx.notify();
                 }
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
@@ -301,7 +298,6 @@ impl ActionsView {
                 }
             }),
         ];
-        let providers = Self::provider_settings(state.read(cx));
         let mut view = Self {
             state,
             new_action_focus: cx.focus_handle(),
@@ -326,7 +322,6 @@ impl ActionsView {
             active: false,
             revisions,
             results_revision: None,
-            providers,
             read: None,
             day_watch: None,
             read_error: None,
@@ -375,15 +370,6 @@ impl ActionsView {
 
     fn revisions(state: &AppState) -> (u64, u64) {
         (state.meetings_revision(), state.people_revision())
-    }
-
-    /// Every setting that decides who receives a summary.
-    fn provider_settings(state: &AppState) -> (String, Vec<String>) {
-        let config = state.config();
-        (
-            crate::views::generate::providers_fingerprint(config),
-            config.profile.llm.clone(),
-        )
     }
 
     fn show(
@@ -834,26 +820,14 @@ impl ActionsView {
 
     /// Reads who summaries go to, for the empty page to name them.
     fn name_providers(&self, cx: &mut Context<Self>) {
-        if !(self.state.read(cx).config().providers.values()).any(|p| p.is_consented()) {
-            return;
-        }
         let lookup = self
             .state
-            .update(cx, |state, cx| state.generation_providers(cx));
+            .update(cx, |state, cx| state.summary_receivers(false, cx));
         cx.spawn(async move |weak, cx| {
             let _ = lookup.await;
             let _ = weak.update(cx, |_, cx| cx.notify());
         })
         .detach();
-    }
-
-    fn summary_destinations(&self, cx: &App) -> String {
-        let state = self.state.read(cx);
-        crate::views::settings::providers::summary_destinations(
-            state.known_providers(),
-            state.config(),
-            i18n::locale(cx),
-        )
     }
 
     fn summary_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {

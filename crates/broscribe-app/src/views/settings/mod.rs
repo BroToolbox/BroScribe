@@ -1811,6 +1811,9 @@ impl SettingsView {
                     ) {
                         this.providers.update(cx, |view, cx| view.reload(cx));
                     }
+                    if this.window_page == Some(SettingsPage::SummariesAndAi) {
+                        this.read_summary_receivers(true, cx);
+                    }
                     if matches!(
                         this.window_page,
                         Some(SettingsPage::AiTools | SettingsPage::Privacy)
@@ -1853,6 +1856,11 @@ impl SettingsView {
                 if this.active && revision != this.people_revision {
                     this.people_revision = revision;
                     this.load_enrollment(cx);
+                }
+                if this.window_page == Some(SettingsPage::SummariesAndAi)
+                    && !state.read(cx).summary_receivers_asked()
+                {
+                    this.read_summary_receivers(false, cx);
                 }
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
@@ -2600,7 +2608,10 @@ impl SettingsView {
                 self.search_providers.update(cx, |view, cx| view.reload(cx));
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
-            SettingsPage::SummariesAndAi => self.providers.update(cx, |view, cx| view.reload(cx)),
+            SettingsPage::SummariesAndAi => {
+                self.providers.update(cx, |view, cx| view.reload(cx));
+                self.read_summary_receivers(true, cx);
+            }
             SettingsPage::SummaryTemplates => {
                 self.providers.update(cx, |view, cx| view.reload(cx));
                 self.templates.update(cx, |view, cx| view.load(cx));
@@ -3977,23 +3988,58 @@ impl SettingsView {
         self.apply_setting("summary-mode", move |c| c.auto_enrich = value, cx);
     }
 
+    /// Reads who receives automatic summaries, for the notes to name them.
+    fn read_summary_receivers(&self, again: bool, cx: &mut Context<Self>) {
+        let lookup = self
+            .state
+            .update(cx, |state, cx| state.summary_receivers(again, cx));
+        cx.spawn(async move |this, cx| {
+            let _ = lookup.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Off always works. On is the command line's to decide: it resolves the
+    /// providers again and saves only for the ones this page names.
     fn set_auto_enrich_recorded(&mut self, on: bool, cx: &mut Context<Self>) {
-        let config = self.state.read(cx).config();
-        let named = (config.providers.clone(), config.profile.llm.clone());
-        self.try_apply_setting(
-            "summary-recorded",
-            move |c| {
-                // The user agreed to the providers on screen, not to newer ones.
-                if on && (&c.providers, &c.profile.llm) != (&named.0, &named.1) {
-                    return Err(broscribe_core::Error::ConsentRequired(
-                        broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
-                    ));
+        if !on {
+            self.apply_setting(
+                "summary-recorded",
+                |c| c.set_auto_enrich_recorded(false),
+                cx,
+            );
+            return;
+        }
+        let shown = match self.state.read(cx).known_summary_receivers() {
+            Some(Ok(Some(receivers))) => receivers.confirmation.clone(),
+            _ => return,
+        };
+        if !self.begin_save("summary-recorded", cx) {
+            return;
+        }
+        let command = args([
+            "settings",
+            "automatic-summaries",
+            "--recorded",
+            "on",
+            "--expect-providers",
+            &shown,
+        ]);
+        let task = (self.state.read(cx)).run_cli(command, ChildKind::Command, cx);
+        let state = self.state.clone();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            cx.update(|cx| reload_config(&state, cx)).await;
+            let _ = this.update(cx, |this, cx| {
+                if result.is_err() {
+                    this.read_summary_receivers(true, cx);
                 }
-                c.set_auto_enrich_recorded(on);
-                Ok(())
-            },
-            cx,
-        );
+                let result = result.map(|_| ()).map_err(setup::SetupCause::Command);
+                this.finish_save_cause("summary-recorded", result, cx);
+            });
+        })
+        .detach();
     }
 
     // ---- Models ----
@@ -8028,49 +8074,88 @@ mod tests {
         });
     }
 
-    /// The switch for recorded meetings, a consented provider in the settings
-    /// and what `providers list` answers.
+    /// Summaries and AI over the real command line, which fails while `broken`,
+    /// with the providers `ids` consented.
     fn recorded_summaries_page(
         cx: &mut TestAppContext,
         dir: &Path,
         on: bool,
-        listed: bool,
+        ids: &[&str],
+        broken: bool,
     ) -> (Entity<AppState>, gpui::VisualTestContext) {
-        let cli = TestCli::fake(move |_, _| {
-            if !listed {
+        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let cli = TestCli::fake(move |req, _| {
+            if broken {
                 return Err(CliError::answered("synthetic", "Synthetic cause."));
             }
-            Ok(serde_json::json!({"providers": [{
-                "id": "synthetic-ai", "name": "Synthetic AI", "purpose": "llm",
-                "enabled": true, "consented": true,
-            }]}))
+            let words = req.words();
+            let words: Vec<&str> = words.iter().map(|word| word.as_ref()).collect();
+            let (code, answer) = crate::views::meeting::recording_actions::tests::real_cli_run(
+                &paths,
+                &paths.default_library_dir,
+                &words,
+            );
+            let error = |key: &str| answer["error"][key].as_str().unwrap_or_default().to_owned();
+            if code == 0 {
+                Ok(answer)
+            } else {
+                Err(CliError::answered(&error("code"), error("message")))
+            }
         });
         let mut config = Config::default();
         config.set_auto_enrich_recorded(on);
-        config.providers.insert(
-            "synthetic-ai".into(),
-            broscribe_core::config::ProviderConfig {
-                enabled: true,
-                consented_at: Some(broscribe_core::schema::now()),
-                ..Default::default()
-            },
-        );
+        for id in ids {
+            config.providers.insert(
+                (*id).into(),
+                broscribe_core::config::ProviderConfig {
+                    enabled: true,
+                    consented_at: Some(broscribe_core::schema::now()),
+                    model: Some("synthetic-model".into()),
+                    base_url: (*id == "openai-http").then(|| "http://127.0.0.1:9/v1".into()),
+                },
+            );
+        }
         let (state, view, vcx) = settings_root_window_with(cx, dir, config, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::SummariesAndAi, window, cx)
             })
         });
+        // The real provider list is long: keep the switch on screen.
+        crate::ui::kit::resize(vcx, 1200., 6000.);
         vcx.run_until_parked();
         (state, vcx.clone())
     }
 
-    fn recorded_summaries_on(state: &Entity<AppState>, vcx: &gpui::VisualTestContext) -> bool {
-        state.read_with(vcx, |state, _| {
-            state
-                .config()
-                .auto_enriches(broscribe_core::schema::Source::Recording)
+    /// The note of the switch for recorded meetings, and whether it is disabled.
+    fn recorded_summaries_switch(vcx: &mut gpui::VisualTestContext) -> (String, bool) {
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let note = tree.read(tree.find("settings-auto-recorded-note")).1;
+            let switch = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    (node.path().last())
+                        .is_some_and(|id| id.to_string() == "settings-auto-recorded")
+                })
+                .expect("the switch");
+            (note.to_owned(), switch.disabled() == Some(true))
         })
+    }
+
+    /// Whether the settings file has recorded meetings summarized on their own.
+    fn recorded_summaries_on(state: &Entity<AppState>, vcx: &gpui::VisualTestContext) -> bool {
+        let data = state.read_with(vcx, |state, _| state.paths().data_dir.clone());
+        let saved = Config::load(&data).unwrap().recorded_opt_in();
+        state.read_with(vcx, |state, _| {
+            assert_eq!(state.config().recorded_opt_in(), saved);
+        });
+        saved.is_some()
+    }
+
+    fn press_recorded_summaries(vcx: &mut gpui::VisualTestContext) {
+        crate::ui::kit::dialog_gate::click(vcx, "settings-auto-recorded", Role::Switch);
+        vcx.run_until_parked();
     }
 
     /// Sending each recorded meeting waits for its own switch, whose note
@@ -8080,19 +8165,15 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), false, true);
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            for id in ["settings-auto-enrich-note", "settings-auto-recorded-note"] {
-                let note = tree.read(tree.find(id)).1;
-                assert!(
-                    note.contains("go to Synthetic AI without asking again"),
-                    "{note}"
-                );
-            }
-        });
+        let (state, mut vcx) =
+            recorded_summaries_page(cx, dir.path(), false, &["openai-http"], false);
+        let (note, disabled) = recorded_summaries_switch(&mut vcx);
+        assert!(
+            note.contains("(http://127.0.0.1:9) without asking again") && !disabled,
+            "{note}"
+        );
         assert!(!recorded_summaries_on(&state, &vcx));
-        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
+        press_recorded_summaries(&mut vcx);
         assert!(recorded_summaries_on(&state, &vcx));
         assert_eq!(
             state.read_with(&vcx, |state, _| state.config().auto_enrich),
@@ -8100,45 +8181,66 @@ mod tests {
         );
     }
 
-    /// The user agrees to the provider the note names: not while nobody could
-    /// read it, nor to another one saved meanwhile. Off always works.
+    /// Nobody to name, or nobody could say who: only off works.
     #[gpui::test]
     fn recorded_summaries_cannot_be_switched_on_for_an_unnamed_provider(cx: &mut TestAppContext) {
-        let blocked = |vcx: &mut gpui::VisualTestContext| {
-            vcx.update(|window, cx| {
-                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                tree.find("summary-provider-unread");
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| {
-                        (node.path().last())
-                            .is_some_and(|id| id.to_string() == "settings-auto-recorded")
-                    })
-                    .expect("the switch")
-                    .disabled()
-            })
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let (_, mut vcx) = recorded_summaries_page(cx, dir.path(), false, false);
-        assert_eq!(blocked(&mut vcx), Some(true));
+        for (ids, broken) in [
+            (&["openai-http"][..], true),
+            (&["absent"], false),
+            (&[], false),
+        ] {
+            for on in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), on, ids, broken);
+                let (note, disabled) = recorded_summaries_switch(&mut vcx);
+                assert!(note.contains("go to your AI provider"), "{note}");
+                assert_eq!(disabled, !on, "{ids:?}");
+                if on {
+                    press_recorded_summaries(&mut vcx);
+                }
+                assert!(!recorded_summaries_on(&state, &vcx));
+            }
+        }
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), true, false);
-        assert_ne!(blocked(&mut vcx), Some(true));
-        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
-        assert!(!recorded_summaries_on(&state, &vcx));
-
-        let dir = tempfile::tempdir().unwrap();
-        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), false, true);
-        let data = state.read_with(&vcx, |state, _| state.paths().data_dir.clone());
-        Config::update(&data, |config| {
-            config.providers.get_mut("synthetic-ai").unwrap().model = Some("newer".into());
-            Ok(())
-        })
-        .unwrap();
-        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
-        assert!(!recorded_summaries_on(&state, &vcx));
-        assert_eq!(Config::load(&data).unwrap().recorded_opt_in(), None);
+    /// The user agrees to the providers the note names. When others would
+    /// receive the recordings by now, the first press only names them, also if
+    /// just the registry changed, and the second is for those.
+    #[gpui::test]
+    fn recorded_summaries_name_a_changed_provider_before_they_go_to_it(cx: &mut TestAppContext) {
+        for registry_only in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ids = ["openai-http", "synthetic-cloud"];
+            let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), false, &ids, false);
+            let (note, _) = recorded_summaries_switch(&mut vcx);
+            assert!(!note.contains("Synthetic Cloud"), "{note}");
+            let data = state.read_with(&vcx, |state, _| state.paths().data_dir.clone());
+            let named = if registry_only {
+                let entry = "[[provider]]\nid = \"synthetic-cloud\"\nname = \"Synthetic Cloud\"\n\
+                     vendor = \"Nobody\"\nruntime = \"agent-cli\"\nbinary = \"synthetic\"\n\
+                     prompt_transport = \"stdin\"\noutput_keys = [\"structured_output\"]\n\
+                     args = [{ flag = \"-p\", need = \"required\" }]\n";
+                std::fs::write(data.join("models.toml"), entry).unwrap();
+                "Synthetic Cloud"
+            } else {
+                Config::update(&data, |config| {
+                    let http = config.providers.get_mut("openai-http").unwrap();
+                    http.base_url = Some("http://127.0.0.1:19/v1".into());
+                    Ok(())
+                })
+                .unwrap();
+                "http://127.0.0.1:19"
+            };
+            press_recorded_summaries(&mut vcx);
+            assert!(
+                !recorded_summaries_on(&state, &vcx),
+                "{named} was not shown"
+            );
+            let (note, disabled) = recorded_summaries_switch(&mut vcx);
+            assert!(note.contains(named) && !disabled, "{note}");
+            press_recorded_summaries(&mut vcx);
+            assert!(recorded_summaries_on(&state, &vcx));
+        }
     }
 
     #[test]

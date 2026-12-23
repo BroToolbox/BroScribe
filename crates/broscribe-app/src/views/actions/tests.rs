@@ -893,10 +893,7 @@ fn the_empty_page_names_who_receives_automatic_summaries(cx: &mut TestAppContext
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     let app = state_with_fake_cli(cx, dir.path(), lib, |_, _| {
-        Ok(json!({"providers": [{
-            "id": "synthetic-ai", "name": "Synthetic AI", "purpose": "llm",
-            "enabled": true, "consented": true,
-        }]}))
+        Ok(json!({"providers": ["Synthetic AI"], "provider_confirmation": "synthetic-grant"}))
     });
     let (_, visual) = mount_in_shell(app.clone(), cx);
     // Settings is another window, so the page stays open while they change.
