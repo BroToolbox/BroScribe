@@ -255,6 +255,57 @@ mod cases {
     }
 
     #[gpui::test]
+    fn a_live_bookmark_shows_its_line_until_that_line_is_dropped(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let speak = |visual: &mut VisualTestContext, seconds: std::ops::Range<usize>| {
+            h.daemon.update(visual, |daemon, cx| {
+                for second in seconds {
+                    let id = format!("mic-{}", second * 16_000);
+                    daemon.received(live_event(live_turn(&id, 1, "preview", json!({}))), cx);
+                }
+            });
+            visual.run_until_parked();
+        };
+        speak(visual, 0..60);
+        let mark = json!({"number": 1, "at_s": 2., "kind": "bookmark", "text": "Synthetic moment"});
+        h.event(visual, recording_with_marks("s1", json!([mark])));
+
+        assert!(crate::ui::kit::tab_to(visual, "Bookmark at 2 seconds"));
+        // A button acts when the key is released.
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        visual.run_until_parked();
+        speak(visual, 60..80);
+        visual.update(|window, cx| {
+            let panel = panel.read(cx);
+            assert_eq!(panel.transcript_selected, Some(RowKey::Mark(1)));
+            assert!(!panel.transcript.is_following_tail());
+            assert!(panel.transcript.logical_scroll_top().item_ix < 5);
+            assert!(panel.transcript_focus.is_focused(window));
+        });
+
+        // The lines around it are dropped: nothing is left to show.
+        visual.simulate_keystrokes("end");
+        speak(visual, 80..80 + live_turns_max());
+        click(visual, "live-bookmark-1");
+        assert!(panel.read_with(visual, |panel, _| panel.transcript.is_following_tail()));
+        assert_eq!(
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                tree.nodes[tree.find("live-bookmark-1")].description.clone()
+            }),
+            "This part is no longer in the live transcript."
+        );
+    }
+
+    #[gpui::test]
     fn live_compact_and_floating_controls_switch_the_panel_layout(cx: &mut TestAppContext) {
         use broscribe_platform::fakes::FakeRecordingOverlay;
 

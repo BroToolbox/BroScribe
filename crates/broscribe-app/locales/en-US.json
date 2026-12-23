@@ -4209,6 +4209,7 @@
   "live.open_in_library": "Open in library",
   "live.bookmarks": "Bookmarks",
   "live.no_bookmarks": "Bookmark a moment to come back to it later.",
+  "live.bookmark_gone": "This part is no longer in the live transcript.",
   "live.add_note": "Add note",
   "import.already_saved": "This recording is already in the library.",
   "import.no_changes": "No new recordings to import. See Activity for details.",

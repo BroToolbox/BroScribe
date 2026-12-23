@@ -957,13 +957,16 @@ impl RecordingPanel {
         use broscribe_ipc::protocol::RecordingMarkKind;
         let locale = i18n::locale(cx);
         let muted = cx.theme().muted_foreground;
-        let marks: Vec<_> = self
-            .model(cx)
+        let model = self.model(cx);
+        let marks: Vec<_> = model
             .recording
             .iter()
             .flat_map(|recording| recording.marks.iter())
             .filter(|mark| mark.kind == RecordingMarkKind::Bookmark)
-            .map(|mark| (mark.number, mark.at_s, mark.text.clone()))
+            .map(|mark| {
+                let kept = model.keeps_line_at(mark.at_s);
+                (mark.number, mark.at_s, mark.text.clone(), kept)
+            })
             .collect();
         let title = i18n::t_in(locale, Key::LiveBookmarks);
         div()
@@ -998,7 +1001,7 @@ impl RecordingPanel {
                         .flex()
                         .flex_col()
                         .gap(SPACE_1)
-                        .children(marks.into_iter().map(|(number, at_s, text)| {
+                        .children(marks.into_iter().map(|(number, at_s, text, kept)| {
                             let label = if text.trim().is_empty() {
                                 i18n::t_in(locale, Key::MeetingLineBookmark).to_owned()
                             } else {
@@ -1014,16 +1017,35 @@ impl RecordingPanel {
                                 ],
                             );
                             div()
-                                .id(("live-bookmark", number as usize))
+                                .id(("live-bookmark-row", number as usize))
                                 .role(Role::ListItem)
-                                .aria_label(SharedString::from(spoken))
-                                .flex()
-                                .gap(SPACE_2)
-                                .text_role(TextRole::Caption)
-                                .child(div().flex_none().text_color(muted).child(
-                                    crate::ui::type_scale::tabular(div().child(format_clock(at_s))),
+                                .child(kit::focus_target(
+                                    crate::ui::type_scale::tabular(kit::design_button(
+                                        ("live-bookmark", number as usize),
+                                        format!("{} · {label}", format_clock(at_s)),
+                                        kit::ActionStyle {
+                                            variant: kit::ActionVariant::Ghost,
+                                            size: kit::ActionSize::Small,
+                                            disabled_reason: (!kept).then(|| {
+                                                i18n::t_in(locale, Key::LiveBookmarkGone).into()
+                                            }),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                        move |this, window, cx| {
+                                            this.show_live_mark(number, window, cx)
+                                        },
+                                    ))
+                                    .justify_start()
+                                    .accessibility_label(spoken)
+                                    .when(kept, |button| {
+                                        button.tooltip(i18n::t_in(
+                                            locale,
+                                            Key::MeetingVoiceShowTranscript,
+                                        ))
+                                    })
+                                    .debug_selector(move || format!("live-bookmark-{number}")),
                                 ))
-                                .child(div().min_w_0().whitespace_normal().child(label))
                         })),
                 )
             })

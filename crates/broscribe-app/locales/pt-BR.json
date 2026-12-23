@@ -4002,6 +4002,7 @@
   "live.open_in_library": "Abrir na biblioteca",
   "live.bookmarks": "Marcadores",
   "live.no_bookmarks": "Marque um trecho para voltar a ele depois.",
+  "live.bookmark_gone": "Este trecho não está mais na transcrição ao vivo.",
   "live.add_note": "Adicionar nota",
   "import.already_saved": "Esta gravação já está na biblioteca.",
   "import.no_changes": "Não há novas gravações para importar. Veja os detalhes em Atividade.",

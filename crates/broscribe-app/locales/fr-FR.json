@@ -4002,6 +4002,7 @@
   "live.open_in_library": "Ouvrir dans la bibliothèque",
   "live.bookmarks": "Signets",
   "live.no_bookmarks": "Marquez un moment pour y revenir plus tard.",
+  "live.bookmark_gone": "Ce passage n’est plus dans la transcription en direct.",
   "live.add_note": "Ajouter une note",
   "import.already_saved": "Cet enregistrement figure déjà dans la bibliothèque.",
   "import.no_changes": "Aucun nouvel enregistrement à importer. Consultez Activité pour en savoir plus.",

@@ -1050,6 +1050,23 @@ impl RecordingPanel {
         cx.notify();
     }
 
+    /// Shows a bookmark's line and stays there while new ones arrive.
+    pub(super) fn show_live_mark(
+        &mut self,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = RowKey::Mark(number);
+        let Some(index) = self.transcript_rows.iter().position(|row| row.key == key) else {
+            return;
+        };
+        self.transcript_selected = Some(key);
+        self.live_revision += 1;
+        self.reveal_transcript_row(index, cx);
+        self.transcript_focus.focus(window, cx);
+    }
+
     pub(super) fn transcript_key_down(
         &mut self,
         (rendered_revision, library_revision): (u64, Option<u64>),
