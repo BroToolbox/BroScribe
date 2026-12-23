@@ -3348,6 +3348,10 @@ impl AppState {
         self.deferred_wakeup.as_ref().map(|w| w.at)
     }
 
+    pub(crate) fn now(&self) -> DateTime<FixedOffset> {
+        (self.clock)()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_clock(&mut self, clock: impl Fn() -> DateTime<FixedOffset> + 'static) {
         self.clock = Rc::new(clock);

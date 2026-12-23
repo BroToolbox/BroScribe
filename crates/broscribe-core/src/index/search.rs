@@ -3498,46 +3498,68 @@ impl Index {
         Ok(())
     }
 
-    /// The newest finished meeting that more than half of `people` spoke in or were invited
-    /// to, with its first `actions` open actions. Refused like
-    /// [`Self::person_meeting_candidates`] while the index lacks person relations.
+    /// The newest finished meeting before `now` that fits an event with `guests` guests, of
+    /// whom `known` are in the library: the known ones who were there are more than half of
+    /// the event's guests and more than half of that meeting's people. Neither count has
+    /// the user. A meeting without a guest list counts its voices, less the user's.
+    /// Returns its first three open actions, without those of an outdated summary.
+    /// Refused like [`Self::person_meeting_candidates`] while the index lacks relations.
     pub fn last_shared_meeting(
         &self,
-        people: &BTreeSet<PersonId>,
-        actions: usize,
+        known: &BTreeSet<PersonId>,
+        guests: usize,
+        now: &DateTime<FixedOffset>,
     ) -> Result<Option<SharedMeeting>> {
         self.read_snapshot_without_vectors(|| {
             self.require_relations()?;
+            let kind = match self.version >= super::schema::IMPORT_KIND_VERSION {
+                true => "m.import_kind = 'meeting'",
+                false => "true",
+            };
             let sql = format!(
-                "SELECT m.id, m.title, m.started_at
-                 FROM person_meetings r JOIN {} m ON m.id = r.meeting_id
-                 WHERE r.person_id IN ({}) AND r.relation != 'live_review'
-                   AND m.processing_status != 'provisional'
-                 GROUP BY m.id HAVING 2 * count(DISTINCT r.person_id) > {}
+                "SELECT m.id, m.title, m.started_at FROM (
+                     SELECT meeting_id, 2 * count(DISTINCT person_id) AS twice
+                     FROM person_meetings
+                     WHERE relation != 'live_review' AND person_id IN ({})
+                     GROUP BY meeting_id HAVING twice > {guests}
+                 ) shared JOIN {} m ON m.id = shared.meeting_id
+                 WHERE m.processing_status = 'done' AND {kind} AND m.started_unix < ?
+                   AND twice > CASE WHEN EXISTS (
+                       SELECT 1 FROM participants p WHERE p.meeting_id = m.id AND NOT p.is_self
+                   ) THEN (
+                       SELECT count(DISTINCT r.person_id) FROM person_meetings r
+                       WHERE r.meeting_id = m.id AND r.relation != 'live_review'
+                         AND r.person_id NOT IN (SELECT id FROM people WHERE is_self)
+                   ) + (
+                       SELECT count(*) FROM participants p
+                       WHERE p.meeting_id = m.id AND p.person_id IS NULL AND NOT p.is_self
+                   ) ELSE (
+                       SELECT count(*) - 1 FROM speakers s WHERE s.meeting_id = m.id
+                   ) END
                  ORDER BY m.started_unix DESC, m.id LIMIT 1",
+                vec!["?"; known.len()].join(","),
                 self.dated_meetings(),
-                vec!["?"; people.len()].join(","),
-                people.len(),
             );
+            let now = super::schema::start_key(now);
+            let bound = known.iter().map(PersonId::as_str).chain([now.as_str()]);
             let row: Option<(String, Option<String>, String)> = self
                 .conn
-                .query_row(
-                    &sql,
-                    params_from_iter(people.iter().map(PersonId::as_str)),
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+                .query_row(&sql, params_from_iter(bound), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .optional()
                 .map_err(db)?;
             let Some((id, title, started_at)) = row else {
                 return Ok(None);
             };
             let meeting_id = meeting_id(&id)?;
-            let open_actions = self.list_actions(&super::ActionQuery {
+            let mut open_actions = self.list_actions(&super::ActionQuery {
                 meeting: Some(meeting_id.clone()),
                 status: Some(crate::schema::ActionStatus::Open),
-                limit: Some(actions),
                 ..Default::default()
             })?;
+            open_actions.retain(|action| !action.enrichment_stale);
+            open_actions.truncate(3);
             Ok(Some(SharedMeeting {
                 meeting_id,
                 title,

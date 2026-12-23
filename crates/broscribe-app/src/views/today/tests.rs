@@ -1,17 +1,23 @@
 #[cfg(test)]
 mod cases {
+    use std::cell::Cell;
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
     use broscribe_core::config::{Config, ReadingSize};
-    use broscribe_core::{Library, MeetingId};
+    use broscribe_core::schema::{Meeting, Participant, Person, ProcessingStatus, Source};
+    use broscribe_core::{Library, MeetingId, PersonId};
     use broscribe_integrations::calendar::upcoming::{UpcomingCalendar, UpcomingEvent};
     use broscribe_ipc::{
         Call, CaptureAccess, CapturePermission, DaemonState, Event, IpcError, SavedRecording,
         StoppedRecording, StoppedRecordingState,
     };
-    use broscribe_platform::{fakes::FakePaths, resolve_paths};
-    use chrono::{TimeDelta, Utc};
+    use broscribe_platform::{
+        fakes::{FakeBrowserLauncher, FakePaths},
+        resolve_paths,
+    };
+    use chrono::{DateTime, TimeDelta, Utc};
     use gpui::{
         AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext,
         VisualTestContext,
@@ -1330,119 +1336,271 @@ mod cases {
         });
     }
 
-    #[gpui::test]
-    fn next_meeting_joins_a_safe_link_and_opens_only_matched_guests(cx: &mut TestAppContext) {
-        use crate::ui::kit::{self, dialog_gate::click};
-        use broscribe_platform::fakes::FakeBrowserLauncher;
+    fn person(name: &str, emails: &[&str]) -> Person {
+        let mut person = Person::new(PersonId::random(), name);
+        person.emails = emails.iter().map(|email| email.to_string()).collect();
+        person
+    }
 
-        cx.update(crate::ui::theme::init);
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(cx, dir.path());
-        let browser = Arc::new(FakeBrowserLauncher::default());
-        let (view, visual) = kit::root_window(cx, 1280., 960., |_, cx| {
-            cx.new(|cx| TodayView::new(state.clone(), cx))
-        });
-        let now = Utc::now();
-        let guest = broscribe_core::PersonId::random();
-        let next = "https://zoom.us/j/1?pwd=synthetic";
-        let running = "https://meet.google.com/synthetic";
-        let agenda = |links: [&str; 2]| -> UpcomingCalendar {
-            let event = |title: &str, minutes: i64, app: &str, link: &str| {
-                json!({
-                    "title": title, "app": app, "join_links": [link],
-                    "start": now + TimeDelta::minutes(minutes),
-                    "end": now + TimeDelta::minutes(minutes + 30),
-                    "attendees": [
-                        {"name": "Casey Example", "email": null, "is_self": false, "person_id": guest},
-                        {"name": "Drew Example", "email": null, "is_self": false, "person_id": null},
-                        {"name": "Sam Example", "email": null, "is_self": true, "person_id": guest},
-                    ],
-                    "meeting_app_detected": false, "policy_overridden": false,
-                    "policy_applies": false, "policy_label": "",
+    fn guest(email: &str) -> Value {
+        json!({"name": "Example Guest", "email": email, "is_self": false, "person_id": null})
+    }
+
+    /// Today over a library, at noon wherever the test runs.
+    struct Noon<'a> {
+        view: Entity<TodayView>,
+        state: Entity<AppState>,
+        browser: Arc<FakeBrowserLauncher>,
+        minute: Rc<Cell<i64>>,
+        noon: DateTime<Utc>,
+        visual: &'a mut VisualTestContext,
+        _dir: tempfile::TempDir,
+    }
+
+    impl<'a> Noon<'a> {
+        fn new(cx: &'a mut TestAppContext, people: &[&Person], meetings: &[&Meeting]) -> Self {
+            cx.update(crate::ui::theme::init);
+            let dir = tempfile::tempdir().unwrap();
+            let state = state(cx, dir.path());
+            let library = state.read_with(cx, |state, _| state.library().clone());
+            broscribe_core::ops::with_index(&library, |tx, index| {
+                for person in people {
+                    tx.save_person(person)?;
+                    index.upsert_person(tx, person)?;
+                }
+                for meeting in meetings {
+                    tx.create_meeting_dir(meeting)?;
+                    tx.save_meeting(meeting)?;
+                    index.upsert_meeting(tx, meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let noon = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+            let noon = noon.and_hms_opt(12, 0, 0).unwrap();
+            let noon = noon.and_local_timezone(chrono::Local).unwrap().to_utc();
+            let minute = Rc::new(Cell::new(0));
+            let browser = Arc::new(FakeBrowserLauncher::default());
+            state.update(cx, |state, _| {
+                let minute = minute.clone();
+                state.set_clock(move || (noon + TimeDelta::minutes(minute.get())).fixed_offset());
+                state.set_browser(browser.clone());
+            });
+            let (view, visual) = crate::ui::kit::root_window(cx, 1280., 960., |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TodayView::new(state.clone(), cx);
+                    view.set_active(true, window, cx);
+                    view
                 })
-            };
-            serde_json::from_value(json!({
-                "read_at": now, "sources": [],
-                "events": [
-                    event("Synthetic standup", -1, "meet", links[0]),
-                    event("Workshop planning", 60, "zoom", links[1]),
-                ],
-            }))
-            .unwrap()
-        };
-        let show = |visual: &mut VisualTestContext, links| {
-            view.update(visual, |view, cx| {
-                view.calendar = Calendar::Current(agenda(links));
-                cx.notify();
             });
             visual.run_until_parked();
-            visual.update(a11y_tree::draw_and_read)
-        };
-        // Without a browser the failure is said, without the link.
-        let tree = show(visual, [running, next]);
-        tree.assert_button_label("today-join-0", "Join Workshop planning");
-        click(visual, "today-join-0", gpui::Role::Button);
-        visual.run_until_parked();
-        let tree = visual.update(a11y_tree::draw_and_read);
-        let failed = tree.read(tree.find("today-join-failed-0")).1.to_owned();
-        assert!(failed.contains("Couldn't open this link"), "{failed}");
-        assert!(!failed.contains("zoom.us"), "{failed}");
-
-        state.update(visual, |state, _| state.set_browser(browser.clone()));
-        click(visual, "today-join-0", gpui::Role::Button);
-        click(visual, "today-join-1", gpui::Role::Button);
-        visual.run_until_parked();
-        assert_eq!(*browser.opened.lock().unwrap(), [next, running]);
-        let tree = visual.update(a11y_tree::draw_and_read);
-        assert!(tree.all("today-join-failed-0").is_empty());
-
-        // A press that outlives its event, and an unsafe link, open nothing.
-        let tree = show(
-            visual,
-            [
-                "http://meet.google.com/synthetic",
-                "https://example.invalid",
-            ],
-        );
-        assert!(tree.all("today-join-0").is_empty() && tree.all("today-join-1").is_empty());
-        view.update(visual, |view, cx| view.join(next.into(), cx));
-        visual.run_until_parked();
-        assert_eq!(browser.opened.lock().unwrap().len(), 2);
-
-        // Only the guest the agent matched is a button; the user never is.
-        tree.assert_button_label("today-invitee-0", "Open Casey Example in People");
-        for label in ["today-invitee-1", "today-invitee-2"] {
-            assert_eq!(tree.read(tree.find(label)).0, "Label");
+            Self {
+                view,
+                state,
+                browser,
+                minute,
+                noon,
+                visual,
+                _dir: dir,
+            }
         }
-        click(visual, "today-invitee-0", gpui::Role::Button);
-        state.read_with(visual, |state, _| {
-            let person = Some(guest.clone());
-            assert_eq!(state.route(), &Route::People { person });
-        });
+
+        /// Half an hour of Zoom from `minute`, under the title as its event ID.
+        fn event(&self, title: &str, minute: i64, link: &str, guests: Value) -> UpcomingEvent {
+            let start = self.noon + TimeDelta::minutes(minute);
+            serde_json::from_value(json!({
+                "event_id": title, "title": title, "app": "zoom", "join_links": [link],
+                "start": start, "end": start + TimeDelta::minutes(30), "attendees": guests,
+                "meeting_app_detected": false, "policy_overridden": false,
+                "policy_applies": false, "policy_label": "",
+            }))
+            .unwrap()
+        }
+
+        /// The agenda at `minute`, drawn without waiting for what it reads.
+        fn draw(&mut self, minute: i64, events: &[&UpcomingEvent]) -> a11y_tree::Tree {
+            self.minute.set(minute);
+            let events = events.iter().copied().cloned().collect();
+            self.view.update(self.visual, |view, cx| {
+                view.calendar = Calendar::Current(UpcomingCalendar {
+                    read_at: Utc::now(),
+                    sources: vec![],
+                    events,
+                });
+                cx.notify();
+            });
+            self.visual.update(a11y_tree::draw_and_read)
+        }
+
+        fn show(&mut self, minute: i64, events: &[&UpcomingEvent]) -> a11y_tree::Tree {
+            self.draw(minute, events);
+            self.visual.run_until_parked();
+            self.visual.update(a11y_tree::draw_and_read)
+        }
+
+        fn click(&mut self, id: &str) {
+            crate::ui::kit::dialog_gate::click(self.visual, id, gpui::Role::Button);
+            self.visual.run_until_parked();
+        }
+
+        fn opened(&self) -> Vec<String> {
+            self.browser.opened.lock().unwrap().clone()
+        }
+
+        fn route(&self) -> Route {
+            self.state
+                .read_with(self.visual, |state, _| state.route().clone())
+        }
     }
 
     #[gpui::test]
-    fn next_meeting_shows_the_last_one_with_most_known_guests(cx: &mut TestAppContext) {
-        use broscribe_core::PersonId;
-        use broscribe_core::schema::{Meeting, Participant, Source};
+    fn join_opens_only_a_link_the_agenda_still_has(cx: &mut TestAppContext) {
+        let mut today = Noon::new(cx, &[], &[]);
+        let link = "https://zoom.us/j/1?pwd=synthetic";
+        let next = today.event("Planning", 60, link, json!([]));
+        today
+            .show(0, &[&next])
+            .assert_button_label("today-join-Planning", "Join Planning");
+        today.click("today-join-Planning");
+        assert_eq!(today.opened(), [link]);
 
-        cx.update(crate::ui::theme::init);
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(cx, dir.path());
-        let library = state.read_with(cx, |state, _| state.library().clone());
-        let now = Utc::now();
-        let [casey, drew, stranger] = std::array::from_fn(|_| PersonId::random());
-        let mut last = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
-        last.title = Some("Synthetic review".into());
-        last.participants = [&casey, &drew]
-            .map(|person| Participant {
-                person_id: Some(person.clone()),
-                ..Default::default()
-            })
-            .into();
-        last.enrichment = Some(
+        // A press that outlives its event, and an unsafe link, open nothing.
+        let unsafe_link = today.event("Planning", 60, "http://zoom.us/j/1", json!([]));
+        assert!(
+            today
+                .show(0, &[&unsafe_link])
+                .all("today-join-Planning")
+                .is_empty()
+        );
+        today.view.update(today.visual, |view, cx| {
+            view.join("today-join-Planning".into(), link.into(), cx)
+        });
+        today.visual.run_until_parked();
+        assert_eq!(today.opened().len(), 1);
+
+        // A failure is said without the link, which can hold a password.
+        struct Broken;
+        impl broscribe_platform::BrowserLauncher for Broken {
+            fn open(&self, url: &str) -> broscribe_platform::Result<()> {
+                Err(broscribe_platform::Error::Internal(format!(
+                    "could not open {url}"
+                )))
+            }
+        }
+        today
+            .state
+            .update(today.visual, |state, _| state.set_browser(Arc::new(Broken)));
+        today.show(0, &[&next]);
+        today.click("today-join-Planning");
+        let tree = today.show(0, &[&next]);
+        let said = tree.read(tree.find("today-join-failed")).1;
+        assert!(said.contains("Couldn't open this link"), "{said}");
+        assert!(!said.contains("zoom.us"), "{said}");
+    }
+
+    #[gpui::test]
+    fn focus_never_passes_to_the_next_meeting_when_one_starts(cx: &mut TestAppContext) {
+        let casey = person("Casey Example", &["casey@example.invalid"]);
+        let mut today = Noon::new(cx, &[&casey], &[]);
+        let guests = json!([guest("casey@example.invalid")]);
+        let first = today.event("Standup", 10, "https://zoom.us/j/1", guests.clone());
+        let second = today.event("Review", 60, "https://zoom.us/j/2", guests);
+        let events = [&first, &second];
+
+        today.show(0, &events);
+        assert!(crate::ui::kit::tab_to(today.visual, "Join Standup"));
+        // It starts and moves to the earlier list. Its button is still the focused one.
+        today.show(11, &events);
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        assert_eq!(today.opened(), ["https://zoom.us/j/1"]);
+        // It ends. Focus waits at the agenda, where Enter opens nothing.
+        let tree = today.show(41, &events);
+        assert!(tree.all("today-join-Standup").is_empty());
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        assert_eq!(today.opened().len(), 1);
+        let at_agenda = today
+            .view
+            .read_with(today.visual, |view, _| view.next_focus.clone());
+        assert!(
+            today
+                .visual
+                .update(|window, _| at_agenda.is_focused(window))
+        );
+
+        // The same for a guest, once the next event has other ones.
+        let other = today.event("Review", 60, "https://zoom.us/j/2", json!([]));
+        today.show(0, &events);
+        assert!(crate::ui::kit::tab_to(
+            today.visual,
+            "Open Example Guest in People"
+        ));
+        today.show(11, &[&first, &other]);
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        assert_eq!(today.route(), Route::Today);
+        assert!(
+            today
+                .visual
+                .update(|window, _| at_agenda.is_focused(window))
+        );
+    }
+
+    #[gpui::test]
+    fn only_an_address_of_one_profile_makes_a_guest_known(cx: &mut TestAppContext) {
+        let casey = person(
+            "Casey Example",
+            &["casey@example.invalid", "cc@example.invalid"],
+        );
+        let namesake = person("Drew Example", &[]);
+        let shared = ["Sam", "Robin"].map(|name| person(name, &["team@example.invalid"]));
+        let mut me = person("Alex Example", &["alex@example.invalid"]);
+        me.is_self = true;
+        let people = [&casey, &namesake, &shared[0], &shared[1], &me];
+        let mut today = Noon::new(cx, &people, &[]);
+        let mut drew = guest("drew@example.invalid");
+        // The agent matched this one by name.
+        drew["name"] = json!("Drew Example");
+        drew["person_id"] = json!(namesake.id);
+        let guests = json!([
+            guest(" Casey@Example.invalid "),
+            drew,
+            guest("team@example.invalid"),
+            guest("alex@example.invalid"),
+            guest("cc@example.invalid"),
+        ]);
+        let event = today.event("Planning", 60, "https://zoom.us/j/1", guests);
+        let tree = today.show(0, &[&event]);
+        let button = format!("today-guest-{}", casey.id);
+        tree.assert_button_label(&button, "Open Example Guest in People");
+        for (ix, name) in [
+            (1, "Drew Example"),
+            (2, "Example Guest"),
+            (3, "Me"),
+            (4, "Example Guest"),
+        ] {
+            let label = tree.read(tree.find(&format!("today-invitee-{ix}")));
+            assert_eq!(label, ("Label", name), "{ix}");
+        }
+        today.click(&button);
+        let person = Some(casey.id.clone());
+        assert_eq!(today.route(), Route::People { person });
+    }
+
+    fn finished_meeting(people: &[&Person]) -> Meeting {
+        let started = "2026-11-24T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Recording, started.into());
+        meeting.title = Some("Synthetic review".into());
+        meeting.processing.status = ProcessingStatus::Done;
+        let person = |person: &&Person| Participant {
+            person_id: Some(person.id.clone()),
+            ..Default::default()
+        };
+        meeting.participants = people.iter().map(person).collect();
+        meeting.enrichment = Some(
             serde_json::from_value(json!({
-                "provider": "synthetic", "created_at": now,
+                "provider": "synthetic", "created_at": started,
                 "actions": [
                     {"id": "a1", "text": "Send the plan", "owner_name": "Casey Example"},
                     {"id": "a2", "text": "Book the room", "status": "done"},
@@ -1450,66 +1608,71 @@ mod cases {
             }))
             .unwrap(),
         );
-        broscribe_core::ops::with_index(&library, |tx, index| {
-            tx.create_meeting_dir(&last)?;
-            tx.save_meeting(&last)?;
-            index.upsert_meeting(tx, &last)
-        })
-        .unwrap();
-        let agenda = |guests: &[&PersonId]| -> UpcomingCalendar {
-            let attendees: Vec<_> = guests
-                .iter()
-                .map(|person| json!({"name": "Guest", "email": null, "is_self": false, "person_id": person}))
-                .collect();
-            serde_json::from_value(json!({
-                "read_at": now, "sources": [],
-                "events": [{
-                    "title": "Workshop planning", "app": null, "join_links": [],
-                    "start": now + TimeDelta::hours(1), "end": now + TimeDelta::hours(2),
-                    "attendees": attendees, "meeting_app_detected": false,
-                    "policy_overridden": false, "policy_applies": false, "policy_label": "",
-                }],
-            }))
-            .unwrap()
-        };
-        let (view, visual) = crate::ui::kit::root_window(cx, 1280., 960., |window, cx| {
-            cx.new(|cx| {
-                let mut view = TodayView::new(state.clone(), cx);
-                view.set_active(true, window, cx);
-                view
-            })
-        });
-        let show = |visual: &mut VisualTestContext, guests: &[&PersonId]| {
-            view.update(visual, |view, cx| {
-                view.calendar = Calendar::Current(agenda(guests));
-                cx.notify();
-            });
-            visual.run_until_parked();
-            visual.update(a11y_tree::draw_and_read)
-        };
-        let tree = show(visual, &[&casey, &drew, &stranger]);
+        meeting
+    }
+
+    #[gpui::test]
+    fn last_time_belongs_to_the_guests_it_was_asked_for(cx: &mut TestAppContext) {
+        let casey = person("Casey Example", &["casey@example.invalid"]);
+        let drew = person("Drew Example", &["drew@example.invalid"]);
+        let last = finished_meeting(&[&casey, &drew]);
+        let mut today = Noon::new(cx, &[&casey, &drew], &[&last]);
+        let stranger = || guest("new@example.invalid");
+        let [casey, drew] = ["casey", "drew"].map(|name| guest(&format!("{name}@example.invalid")));
+        let both = json!([casey, drew, stranger()]);
+        let both = today.event("Planning", 60, "https://zoom.us/j/1", both);
+        let alone = today.event("One-to-one", 60, "https://zoom.us/j/1", json!([casey]));
+        let pitch = json!([casey, drew, stranger(), stranger()]);
+        let pitch = today.event("Pitch", 60, "https://zoom.us/j/1", pitch);
+
+        let button = format!("today-last-time-{}", last.id);
+        let tree = today.show(0, &[&both]);
         let date = crate::ui::format::local_date_in(Locale::EnUs, &last.started_at);
-        tree.assert_button_label(
-            "today-last-time",
-            &format!("Last time: Synthetic review, {date}"),
-        );
-        assert_eq!(
-            tree.read(tree.find("today-last-actions")),
-            ("List", "Still open")
-        );
-        assert_eq!(
-            tree.read(tree.find("today-last-action-0")),
-            ("ListItem", "Send the plan · Casey Example")
-        );
+        tree.assert_button_label(&button, &format!("Last time: Synthetic review, {date}"));
+        let actions = tree.read(tree.find("today-last-actions"));
+        assert_eq!(actions, ("List", "Still open"));
+        let action = tree.read(tree.find("today-last-action-0"));
+        assert_eq!(action, ("ListItem", "Send the plan · Casey Example"));
         assert!(tree.all("today-last-action-1").is_empty());
-        // One of two known guests is not most of them.
-        let tree = show(visual, &[&casey, &stranger]);
-        assert!(tree.all("today-last-time").is_empty());
-        show(visual, &[&drew]);
-        crate::ui::kit::dialog_gate::click(visual, "today-last-time", gpui::Role::Button);
-        state.read_with(visual, |state, _| {
-            assert_eq!(state.route(), &Route::Meeting { id: last.id });
-        });
+
+        // Other guests hide it at once, and an answer that comes late is dropped.
+        assert!(today.draw(0, &[&alone]).all(&button).is_empty());
+        today.draw(0, &[&both]);
+        assert!(today.show(0, &[&pitch]).all(&button).is_empty());
+        assert!(today.show(0, &[&alone]).all(&button).is_empty());
+
+        today.show(0, &[&both]);
+        today.click(&button);
+        assert_eq!(today.route(), Route::Meeting { id: last.id });
+    }
+
+    #[gpui::test]
+    fn the_next_event_works_by_keyboard_at_the_largest_text_size(cx: &mut TestAppContext) {
+        use crate::ui::kit::{tab_to, use_text_size};
+        let casey = person("Casey Example", &["casey@example.invalid"]);
+        let last = finished_meeting(&[&casey]);
+        let mut today = Noon::new(cx, &[&casey], &[&last]);
+        let title = "Quarterly planning with every regional team and its guests";
+        let guests = json!([guest("casey@example.invalid")]);
+        let event = today.event(title, 60, "https://zoom.us/j/1", guests);
+        use_text_size(today.visual, ReadingSize::Largest);
+        for locale in Locale::ALL {
+            today.visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            today.show(0, &[&event]);
+            let guest = [("name", "Example Guest")];
+            let date = crate::ui::format::local_date_in(locale, &last.started_at);
+            let review = [("title", "Synthetic review"), ("date", &*date)];
+            for name in [
+                i18n::fmt_in(locale, Key::MeetingHeaderOpenPerson, &guest),
+                i18n::fmt_in(locale, Key::TodayLastTime, &review),
+                i18n::fmt_in(locale, Key::TodayJoinEvent, &[("event", title)]),
+            ] {
+                assert!(tab_to(today.visual, &name), "{locale:?}: {name}");
+            }
+            press(today.visual, "enter");
+            today.visual.run_until_parked();
+        }
+        assert_eq!(today.opened().len(), Locale::ALL.len());
     }
 
     #[gpui::test]

@@ -462,13 +462,13 @@ pub(crate) struct TodayView {
     calendar_tick: Option<Task<()>>,
     policy_target: Option<String>,
     next_focus: FocusHandle,
-    /// By place and person: two invitees can be the same person.
-    invitee_focus: HashMap<(usize, PersonId), FocusHandle>,
-    /// The last meeting with the next event's known guests, which it is shown for.
-    last_time: Option<(BTreeSet<PersonId>, broscribe_core::index::SharedMeeting)>,
-    last_time_for: Option<(LibraryVersion, BTreeSet<PersonId>)>,
+    /// Each Join and guest button by what it opens, so focus never passes to another.
+    agenda_focus: HashMap<String, FocusHandle>,
+    /// The answer to `last_time_for`: the library, the known guests and how many there are.
+    last_time: Option<broscribe_core::index::SharedMeeting>,
+    last_time_for: Option<(LibraryVersion, BTreeSet<PersonId>, usize)>,
     last_time_read: Option<Task<()>>,
-    /// The meeting link the browser could not open.
+    /// The Join button whose link the browser could not open.
     join_failed: Option<String>,
     policy_feedback: Option<(String, Feedback)>,
     policy_opener: FocusHandle,
@@ -557,7 +557,7 @@ impl TodayView {
             calendar_tick: None,
             policy_target: None,
             next_focus: cx.focus_handle(),
-            invitee_focus: HashMap::new(),
+            agenda_focus: HashMap::new(),
             last_time: None,
             last_time_for: None,
             last_time_read: None,
@@ -813,6 +813,8 @@ impl TodayView {
             (state.library().clone(), state.config().clone())
         };
         self.library_version = Some(version.clone());
+        // Hides what was read for the version before.
+        cx.notify();
         let read = cx
             .background_executor()
             .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
@@ -1017,9 +1019,10 @@ impl TodayView {
 
     /// Opens an agenda link in the browser, off the UI thread. A link can hold the meeting's
     /// password and a launcher's error can quote it, so neither is shown or logged.
-    fn join(&mut self, link: String, cx: &mut Context<Self>) {
+    fn join(&mut self, button: String, link: String, cx: &mut Context<Self>) {
+        cx.notify();
         // The meeting can leave the calendar after this button was drawn.
-        let now = chrono::Utc::now();
+        let now = self.state.read(cx).now();
         if !matches!(&self.calendar, Calendar::Current(calendar) if calendar
             .events
             .iter()
@@ -1028,10 +1031,8 @@ impl TodayView {
             return;
         }
         self.join_failed = None;
-        cx.notify();
         let browser = self.state.read(cx).browser();
-        let target = link.clone();
-        let opened = cx.background_spawn(async move { browser.map(|b| b.open(&target)) });
+        let opened = cx.background_spawn(async move { browser.map(|b| b.open(&link)) });
         cx.spawn(async move |view, cx| {
             let error = match opened.await {
                 Some(Ok(())) => return,
@@ -1040,7 +1041,7 @@ impl TodayView {
             let code = error.as_ref().map(|error| error.code());
             tracing::warn!(code, "a meeting link could not be opened");
             let _ = view.update(cx, |view, cx| {
-                view.join_failed = Some(link);
+                view.join_failed = Some(button);
                 cx.notify();
             });
         })

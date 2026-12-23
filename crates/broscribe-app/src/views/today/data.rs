@@ -1,14 +1,15 @@
 //! Bounded library reads and display data for Today.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::{
-    ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery, SharedMeeting,
+    ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
 };
 use broscribe_core::render::PeopleLookup;
 use broscribe_core::schema::{Meeting, Person};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
+use broscribe_integrations::calendar::Attendee;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::views::actions::data::meeting_title;
@@ -19,7 +20,6 @@ pub(super) const RECENT_LIMIT: usize = 6;
 pub(super) const NEEDS_LIMIT: usize = 4;
 const PREVIEW_CHARS: usize = 220;
 const ACTION_PREVIEW_LIMIT: usize = 5;
-const LAST_TIME_ACTIONS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct LibraryRows {
@@ -31,6 +31,8 @@ pub(super) struct LibraryRows {
     pub action_error: bool,
     pub review: Vec<ReviewNeed>,
     pub names: ReviewNames,
+    /// Whose each e-mail address is. One in several profiles is nobody's.
+    pub addresses: HashMap<String, Invitee>,
 }
 
 #[derive(Default)]
@@ -265,6 +267,19 @@ impl LibraryRows {
                 .find(|p| p.is_self && p.name.trim().is_empty())
                 .map(|p| p.id.clone()),
         };
+        let mut addresses = HashMap::new();
+        for person in &profiles {
+            let who = match person.is_self {
+                true => Invitee::Me,
+                false => Invitee::Known(person.id.clone()),
+            };
+            for email in &person.emails {
+                let owner = addresses.entry(address(email)).or_insert(who.clone());
+                if *owner != who {
+                    *owner = Invitee::Unknown;
+                }
+            }
+        }
         let people = PeopleLookup::new(profiles);
         // Resolve every card from one folder scan. A missing or unreadable
         // meeting still gets its indexed row, just without a preview.
@@ -317,8 +332,23 @@ impl LibraryRows {
             action_error,
             review,
             names,
+            addresses,
         })
     }
+
+    /// Only the guest's address counts: the agent's match may rest on a name alone.
+    pub fn invitee(rows: Option<&Self>, invitee: &Attendee) -> Invitee {
+        if invitee.is_self {
+            return Invitee::Me;
+        }
+        let known = rows.zip(invitee.email.as_deref());
+        let known = known.and_then(|(rows, email)| rows.addresses.get(&address(email)).cloned());
+        known.unwrap_or(Invitee::Unknown)
+    }
+}
+
+fn address(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
 }
 
 fn recent_hits(index: &Index) -> Result<Vec<MeetingHit>> {
@@ -365,19 +395,12 @@ fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
     })
 }
 
-/// The newest meeting shared with most of the next event's known guests.
-pub(super) fn last_time(
-    lib: &Library,
-    mut guests: BTreeSet<PersonId>,
-) -> Result<Option<SharedMeeting>> {
-    // The calendar can miss that an invitee is the user, who is in every meeting.
-    if let Some(me) = lib.self_person()? {
-        guests.remove(&me.id);
-    }
-    if guests.is_empty() {
-        return Ok(None);
-    }
-    Index::open_for_actions(lib)?.last_shared_meeting(&guests, LAST_TIME_ACTIONS)
+/// Who an invitee is to the open library.
+#[derive(Clone, PartialEq)]
+pub(super) enum Invitee {
+    Me,
+    Known(PersonId),
+    Unknown,
 }
 
 fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {

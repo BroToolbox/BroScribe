@@ -335,8 +335,8 @@ fn one_meetings_actions_are_only_its_own() {
 }
 
 #[test]
-fn last_shared_meeting_needs_most_of_the_people_and_a_finished_meeting() {
-    use crate::schema::{ActionStatus, ProcessingStatus};
+fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
+    use crate::schema::{ActionStatus, ImportKind, ProcessingStatus};
     let (_tmp, lib) = setup();
     let mut ms = related_meetings();
     let action = |id: &str, status: ActionStatus| serde_json::json!({"id": id, "text": format!("Synthetic {id}"), "status": status});
@@ -348,31 +348,72 @@ fn last_shared_meeting_needs_most_of_the_people_and_a_finished_meeting() {
                 action("a2", ActionStatus::Open),
                 action("a3", ActionStatus::Open),
                 action("a4", ActionStatus::Open),
+                action("a5", ActionStatus::Open),
             ],
         }))
         .unwrap(),
     );
-    save(&lib, &ms);
-    rebuild(&lib);
-    let last = |people: &[&str]| {
-        let people = people.iter().map(|person| pid(person)).collect();
-        reader(&lib).last_shared_meeting(&people, 2).unwrap()
+    // Written after Caio's line was corrected.
+    let revision = crate::ops::attribution_revision(&ms[0]);
+    ms[0].enrichment.as_mut().unwrap().attribution_revision = revision;
+    for m in &mut ms {
+        m.processing.status = ProcessingStatus::Done;
+    }
+    // Bruno is the user, who counts nowhere.
+    ms[1].speakers[1] = speaker(2, Some(CAIO), Assignment::Confirmed, 30.0, None);
+    let index = |ms: &[Meeting]| {
+        save(&lib, ms);
+        rebuild(&lib);
     };
-    let id = |people: &[&str]| last(people).map(|last| last.meeting_id);
-    assert_eq!(id(&[BRUNO]), Some(mid(M2)));
-    // M2 is newer, but there Ana is only a live name waiting for review.
-    let shared = last(&[ANA, BRUNO]).unwrap();
+    index(&ms);
+    let last = |known: &[&str], guests| {
+        let known = known.iter().map(|person| pid(person)).collect();
+        let now = ts("2026-11-20T09:00:00Z");
+        let idx = reader(&lib);
+        idx.last_shared_meeting(&known, guests, &now).unwrap()
+    };
+    let id = |known: &[&str], guests| last(known, guests).map(|last| last.meeting_id);
+    // M2 has no guest list: its two voices are Caio and the user.
+    assert_eq!(id(&[CAIO], 1), Some(mid(M2)));
+    assert_eq!(id(&[CAIO], 2), None, "one known guest and a stranger");
+    // M1 had Ana, Caio and an unknown guest. In the newer M2, Ana is only a live name
+    // waiting for review.
+    let shared = last(&[ANA, CAIO], 2).unwrap();
     assert_eq!(shared.meeting_id, mid(M1));
     assert_eq!(shared.title.as_deref(), Some("Roadmap review"));
     let open: Vec<_> = shared.open_actions.iter().map(|a| &*a.action_id).collect();
-    assert_eq!(open, ["a2", "a3"]);
-    // Half of the people is not most of them; three of four is.
-    assert_eq!(id(&[CAIO, "p-dddddd"]), None);
-    assert_eq!(id(&[ANA, BRUNO, CAIO, "p-dddddd"]), Some(mid(M1)));
-    assert_eq!(id(&[]), None);
+    assert_eq!(open, ["a2", "a3", "a4"]);
+    assert_eq!(id(&[ANA, CAIO], 4), None, "as many strangers");
+    assert_eq!(id(&[ANA], 1), None, "one of the three in M1");
+    assert_eq!(id(&[], 0), None);
 
-    ms[1].processing.status = ProcessingStatus::Provisional;
-    save(&lib, &ms);
-    rebuild(&lib);
-    assert_eq!(id(&[BRUNO]), Some(mid(M1)));
+    ms[0].enrichment.as_mut().unwrap().stale = true;
+    index(&ms);
+    assert_eq!(last(&[ANA, CAIO], 2).unwrap().open_actions, []);
+
+    let m2 = ms[1].clone();
+    ms[1]
+        .speakers
+        .push(speaker(3, None, Assignment::None, 20.0, None));
+    index(&ms);
+    assert_eq!(id(&[CAIO], 1), None, "a third voice");
+    ms[1] = m2.clone();
+    for status in [
+        ProcessingStatus::Queued,
+        ProcessingStatus::Analyzed,
+        ProcessingStatus::Provisional,
+        ProcessingStatus::Failed,
+    ] {
+        ms[1].processing.status = status;
+        index(&ms);
+        assert_eq!(id(&[CAIO], 1), None, "{status:?}");
+    }
+    ms[1] = m2.clone();
+    ms[1].import_kind = ImportKind::OtherAudio;
+    index(&ms);
+    assert_eq!(id(&[CAIO], 1), None, "other audio");
+    ms[1] = m2;
+    ms[1].started_at = ts("2026-11-21T09:00:00Z");
+    index(&ms);
+    assert_eq!(id(&[CAIO], 1), None, "a date still to come");
 }
