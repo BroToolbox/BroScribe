@@ -15,11 +15,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use broscribe_platform::Result;
 use broscribe_platform::about::{
-    AboutFacts, BuildInfoState, BundleMetadata, InspectedInstallation, LocationNote, Packaging,
-    PlatformAboutReader, SealState, SignatureFacts, SignatureKind, build_info_state,
-    canonical_temp_dir, collect_about, is_temporary, running_executable,
+    BuildInfoState, BundleMetadata, InspectedInstallation, LocationNote, Packaging, SealState,
+    SignatureFacts, SignatureKind, build_info_state, canonical_temp_dir, is_temporary,
 };
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL};
 use objc2_foundation::{NSBundle, NSString};
@@ -284,7 +282,7 @@ fn bundle_metadata(bundle: &Path) -> Option<BundleMetadata> {
 }
 
 /// The outermost `.app` bundle on the way to `executable`.
-fn bundle_root(executable: &Path) -> Option<PathBuf> {
+pub(crate) fn bundle_root(executable: &Path) -> Option<PathBuf> {
     executable
         .ancestors()
         .filter(|path| {
@@ -303,7 +301,7 @@ fn bundle_resources(root: &Path) -> Option<PathBuf> {
 
 /// The build information beside `executable`, without anything else
 /// [`inspect`] establishes (no signature, Info.plist or location checks).
-fn build_info(executable: &Path) -> BuildInfoState {
+pub fn build_info(executable: &Path) -> BuildInfoState {
     build_info_state(
         bundle_root(executable)
             .and_then(|root| bundle_resources(&root))
@@ -376,7 +374,7 @@ fn translated() -> Option<bool> {
     }
 }
 
-fn inspect(executable: &Path) -> InspectedInstallation {
+pub fn inspect(executable: &Path) -> InspectedInstallation {
     match bundle_root(executable) {
         Some(root) => InspectedInstallation {
             packaging: Packaging::AppBundle,
@@ -397,38 +395,10 @@ fn inspect(executable: &Path) -> InspectedInstallation {
     }
 }
 
-/// About facts of the running build on macOS.
-#[derive(Clone, Debug)]
-pub struct MacAboutReader {
-    app_version: String,
-}
-
-impl MacAboutReader {
-    /// `app_version` is the calling executable's `CARGO_PKG_VERSION`.
-    pub fn new(app_version: impl Into<String>) -> Self {
-        Self {
-            app_version: app_version.into(),
-        }
-    }
-}
-
-impl PlatformAboutReader for MacAboutReader {
-    fn read(&self) -> Result<AboutFacts> {
-        Ok(collect_about(
-            &self.app_version,
-            inspect(&running_executable()?),
-        ))
-    }
-
-    fn read_build(&self) -> Result<BuildInfoState> {
-        Ok(build_info(&running_executable()?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_platform::about::Notarization;
+    use broscribe_platform::about::{Notarization, collect_about};
     use broscribe_platform::update::BUILD_INFO_FILE;
 
     fn summary(flags: u32, leaf: Option<&str>) -> SigningSummary {

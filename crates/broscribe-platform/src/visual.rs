@@ -24,8 +24,9 @@ pub const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(1800);
 pub const MIN_OCR_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an OCR nameplate result is cached per scoped tile key.
 pub const OCR_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Maximum cached tile entries before clearing.
-pub const CACHE_CAP: usize = 64;
+/// Maximum cached tile entries. It bounds how many unnamed tiles take turns
+/// at OCR ([`VisualCache`]); no supported meeting app shows more than 49.
+pub const CACHE_CAP: usize = 256;
 /// Backoff after consecutive capture failures.
 pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 /// Maximum consecutive failures before backing off.
@@ -191,7 +192,7 @@ impl VisualCache {
 
     /// Records a speaking observation for `key` if `epoch` is still current.
     /// Returns `false` if the session stopped/restarted while capturing.
-    pub fn record_speaking(&self, epoch: u64, key: TileCacheKey, speaking: bool) -> bool {
+    fn record_speaking(&self, epoch: u64, key: TileCacheKey, speaking: bool) -> bool {
         let mut guard = self
             .state
             .lock()
@@ -206,15 +207,14 @@ impl VisualCache {
         true
     }
 
-    /// Checks for a fresh cached OCR entry for `key`.
-    /// Returns `Err(())` when `epoch` is stale, `Ok(Some(cached))` on a fresh
-    /// hit, and `Ok(None)` on a cache miss.
-    pub fn cached_ocr(
+    /// The fresh cached OCR name for `key`, if it had one; an error when
+    /// `epoch` is stale.
+    fn cached_ocr(
         &self,
         epoch: u64,
         key: &TileCacheKey,
         now: Instant,
-    ) -> std::result::Result<Option<Option<String>>, CaptureAbort> {
+    ) -> std::result::Result<Option<String>, CaptureAbort> {
         let guard = self
             .state
             .lock()
@@ -222,25 +222,46 @@ impl VisualCache {
         if guard.cache_epoch != epoch {
             return Err(CaptureAbort::Stale);
         }
-        Ok(guard.ocr_cache.get(key).and_then(|(at, name)| {
-            (now.duration_since(*at) <= OCR_CACHE_TTL).then(|| name.clone())
-        }))
+        Ok(guard
+            .ocr_cache
+            .get(key)
+            .filter(|(at, _)| now.duration_since(*at) <= OCR_CACHE_TTL)
+            .and_then(|(_, name)| name.clone()))
     }
 
-    /// Whether the OCR rate limit allows a fresh OCR invocation right now.
-    pub fn allow_ocr(&self) -> bool {
+    /// The one of `tiles` whose turn it is to be read, when the rate limit
+    /// allows it: one never read, else the one read longest ago. A name still
+    /// fresh is not read again. In a call with more unnamed tiles than fit in
+    /// [`OCR_CACHE_TTL`], every tile gets its turn, up to [`CACHE_CAP`] tiles.
+    /// An error when `epoch` is stale: its frame is not read any more.
+    fn next_ocr(
+        &self,
+        epoch: u64,
+        tiles: impl Iterator<Item = TileCacheKey>,
+        now: Instant,
+    ) -> std::result::Result<Option<TileCacheKey>, CaptureAbort> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        if guard.cache_epoch != epoch {
+            return Err(CaptureAbort::Stale);
+        }
+        if guard
             .last_ocr
-            .is_none_or(|last| Instant::now().duration_since(last) >= MIN_OCR_INTERVAL)
+            .is_some_and(|last| now.duration_since(last) < MIN_OCR_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let read_at = |key: &TileCacheKey| guard.ocr_cache.get(key).map(|(at, _)| *at);
+        Ok(tiles
+            .filter(|key| read_at(key).is_none_or(|at| now.duration_since(at) > OCR_CACHE_TTL))
+            .min_by_key(read_at))
     }
 
     /// Records a fresh OCR observation for `key` if `epoch` is still current.
     /// Returns `false` if the session stopped/restarted while running OCR.
-    pub fn record_ocr(&self, epoch: u64, key: TileCacheKey, recognized: Option<String>) -> bool {
+    fn record_ocr(&self, epoch: u64, key: TileCacheKey, recognized: Option<String>) -> bool {
         let mut guard = self
             .state
             .lock()
@@ -248,8 +269,15 @@ impl VisualCache {
         if guard.cache_epoch != epoch {
             return false;
         }
-        if guard.ocr_cache.len() >= CACHE_CAP {
-            guard.ocr_cache.clear();
+        // Only the oldest goes, so that the turns ([`Self::next_ocr`]) go on.
+        if guard.ocr_cache.len() >= CACHE_CAP
+            && let Some(oldest) = guard
+                .ocr_cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone())
+        {
+            guard.ocr_cache.remove(&oldest);
         }
         let ts = Instant::now();
         guard.last_ocr = Some(ts);
@@ -257,34 +285,43 @@ impl VisualCache {
         true
     }
 
-    /// Inspects all `queries` against a single captured tightly-packed RGBA8
-    /// window image, cropping badge and nameplate regions purely in memory and
-    /// invoking `recognize_ocr` only on uncached nameplate crops when rate
-    /// limits allow.
+    /// Inspects all `queries` against a single captured window image of
+    /// `image_size` pixels, purely in memory. `crop` reads one region of it, so
+    /// only badges and nameplates are ever converted; `recognize_ocr` runs on
+    /// at most one nameplate.
     #[allow(clippy::too_many_arguments)]
-    pub fn inspect_rgba_frame(
+    pub fn inspect_frame<C>(
         &self,
         pid: u32,
         queries: &[VisualTileQuery],
         now: Instant,
         epoch: u64,
         window_frame: AxRect,
-        rgba: &[u8],
-        img_w: usize,
-        img_h: usize,
-        mut recognize_ocr: impl FnMut(&[u8], usize, usize) -> Option<String>,
+        image_size: (usize, usize),
+        crop: impl Fn(PixelRect) -> Option<C>,
+        is_speaking: impl Fn(&C) -> bool,
+        mut recognize_ocr: impl FnMut(&C) -> Option<String>,
     ) -> std::result::Result<Vec<VisualTileResult>, CaptureAbort> {
+        let bounds = |screen: AxRect| {
+            let local = to_window_local(screen, window_frame)?;
+            pixel_crop_bounds(window_frame, local, image_size)
+        };
+        let mut next_ocr = self.next_ocr(
+            epoch,
+            queries
+                .iter()
+                .filter(|q| q.needs_name && bounds(nameplate_crop(q.frame)).is_some())
+                .map(|q| TileCacheKey::of(pid, q)),
+            now,
+        )?;
         let mut results = Vec::new();
         for query in queries {
             let key = TileCacheKey::of(pid, query);
             let mut speaking = false;
             if query.needs_speaking {
-                let screen_badge = badge_crop(query.frame, query.badge_frame);
-                if let Some(local) = to_window_local(screen_badge, window_frame)
-                    && let Some((crop, cw, ch)) = crop_rgba(rgba, img_w, img_h, window_frame, local)
-                {
-                    speaking = detect_speaking_badge(&crop, cw, ch);
-                }
+                speaking = bounds(badge_crop(query.frame, query.badge_frame))
+                    .and_then(&crop)
+                    .is_some_and(|badge| is_speaking(&badge));
                 if !self.record_speaking(epoch, key.clone(), speaking) {
                     return Err(CaptureAbort::Stale);
                 }
@@ -292,17 +329,15 @@ impl VisualCache {
 
             let mut ocr_name = None;
             if query.needs_name {
-                if let Some(cached) = self.cached_ocr(epoch, &key, now)? {
-                    ocr_name = cached;
-                } else if self.allow_ocr()
-                    && let Some(local) = to_window_local(nameplate_crop(query.frame), window_frame)
-                    && let Some((crop, cw, ch)) = crop_rgba(rgba, img_w, img_h, window_frame, local)
-                {
-                    let recognized = recognize_ocr(&crop, cw, ch);
-                    if !self.record_ocr(epoch, key, recognized.clone()) {
+                if next_ocr.take_if(|next| *next == key).is_some() {
+                    ocr_name = bounds(nameplate_crop(query.frame))
+                        .and_then(&crop)
+                        .and_then(|nameplate| recognize_ocr(&nameplate));
+                    if !self.record_ocr(epoch, key, ocr_name.clone()) {
                         return Err(CaptureAbort::Stale);
                     }
-                    ocr_name = recognized;
+                } else {
+                    ocr_name = self.cached_ocr(epoch, &key, now)?;
                 }
             }
 
@@ -403,14 +438,16 @@ pub fn to_window_local(screen_crop: AxRect, window_frame: AxRect) -> Option<AxRe
     }
 }
 
+/// A region of a window image in pixels: `(x, y, width, height)`.
+pub type PixelRect = (usize, usize, usize, usize);
+
 /// Converts a window-local rect in logical points to clamped pixel coordinates
-/// `(px, py, pw, ph)` inside an image of size `(img_w, img_h)`.
-pub fn pixel_crop_bounds(
+/// inside an image of size `(img_w, img_h)`.
+fn pixel_crop_bounds(
     window_frame: AxRect,
     local_rect: AxRect,
-    img_w: usize,
-    img_h: usize,
-) -> Option<(usize, usize, usize, usize)> {
+    (img_w, img_h): (usize, usize),
+) -> Option<PixelRect> {
     if !window_frame.is_valid() || img_w == 0 || img_h == 0 {
         return None;
     }
@@ -425,29 +462,14 @@ pub fn pixel_crop_bounds(
     (pw >= 4 && ph >= 4).then_some((px, py, pw, ph))
 }
 
-/// Crops `local_rect` from a tightly packed RGBA8 window image purely in memory.
-pub fn crop_rgba(
-    full_rgba: &[u8],
-    img_w: usize,
-    img_h: usize,
-    window_frame: AxRect,
-    local_rect: AxRect,
-) -> Option<(Vec<u8>, usize, usize)> {
-    let expected = img_w.checked_mul(img_h)?.checked_mul(4)?;
-    if full_rgba.len() < expected {
-        return None;
+/// Copies one region out of a 32-bit image whose rows are `stride` bytes.
+pub fn crop_rows(image: &[u8], stride: usize, (x, y, w, h): PixelRect) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for row in y..y + h {
+        let start = row * stride + x * 4;
+        out.extend_from_slice(image.get(start..start + w * 4)?);
     }
-    let (px, py, pw, ph) = pixel_crop_bounds(window_frame, local_rect, img_w, img_h)?;
-    let mut out = vec![0u8; pw.checked_mul(ph)?.checked_mul(4)?];
-    let src_stride = img_w * 4;
-    let dst_stride = pw * 4;
-    for row in 0..ph {
-        let src_off = (py + row) * src_stride + px * 4;
-        let dst_off = row * dst_stride;
-        out[dst_off..dst_off + dst_stride]
-            .copy_from_slice(&full_rgba[src_off..src_off + dst_stride]);
-    }
-    Some((out, pw, ph))
+    Some(out)
 }
 
 /// Picks the single candidate window that unambiguously best overlaps `queries`.
@@ -667,7 +689,8 @@ mod tests {
         assert_eq!(name.width, 225.0);
 
         // Paint the badge at window-local (312, 110) in an 800x600 frame and
-        // verify crop_rgba + detect_speaking_badge recover it intact.
+        // verify that the pixel bounds, crop_rows and detect_speaking_badge
+        // recover it intact.
         let mut frame = vec![0u8; 800 * 600 * 4];
         let disc = paint_disc_with_bars(true);
         for y in 0..28 {
@@ -677,9 +700,12 @@ mod tests {
                 frame[dst..dst + 4].copy_from_slice(&disc[src..src + 4]);
             }
         }
-        let (cropped, cw, ch) = crop_rgba(&frame, 800, 600, win, badge).unwrap();
-        assert_eq!((cw, ch), (28, 28));
-        assert!(detect_speaking_badge(&cropped, cw, ch));
+        let bounds = pixel_crop_bounds(win, badge, (800, 600)).unwrap();
+        assert_eq!(bounds, (312, 110, 28, 28));
+        let cropped = crop_rows(&frame, 800 * 4, bounds).unwrap();
+        assert!(detect_speaking_badge(&cropped, 28, 28));
+        // A region past the image is refused, not read.
+        assert!(crop_rows(&frame, 800 * 4, (0, 590, 28, 28)).is_none());
     }
 
     #[test]
@@ -746,6 +772,98 @@ mod tests {
 
         assert!(cached_throttle_results(&state, 42, &[q_moved], now).is_empty());
         assert!(cached_throttle_results(&state, 99, &[q1], now).is_empty());
+    }
+
+    /// 49 unnamed tiles read every two seconds: a name lasts 60 seconds, so
+    /// the first tile is due again before the 32nd had its turn.
+    #[test]
+    fn every_unnamed_tile_gets_its_turn_at_ocr() {
+        let cache = VisualCache::default();
+        let tiles: Vec<TileCacheKey> = (0..49)
+            .map(|n| TileCacheKey {
+                pid: 7,
+                tile_id: format!("tile-{n}"),
+                qx: n,
+                qy: 0,
+                qw: 50,
+                qh: 40,
+            })
+            .collect();
+        let start = Instant::now();
+        let mut order = Vec::new();
+        for step in 0..98 {
+            let now = start + Duration::from_secs(2) * step;
+            let next = cache.next_ocr(0, tiles.iter().cloned(), now);
+            let next = next.unwrap().unwrap();
+            order.push(next.clone());
+            let mut state = cache.state.lock().unwrap();
+            state.last_ocr = Some(now);
+            state.ocr_cache.insert(next, (now, None));
+        }
+        assert_eq!(order[..49], tiles, "each tile once");
+        assert_eq!(order[49..], tiles, "then each again, oldest first");
+        // The rate limit holds whatever is due.
+        let soon = start + Duration::from_secs(2) * 97 + MIN_OCR_INTERVAL / 2;
+        assert_eq!(cache.next_ocr(0, tiles.iter().cloned(), soon), Ok(None));
+    }
+
+    /// One pass reads one nameplate, and never a tile outside the window.
+    #[test]
+    fn a_pass_reads_one_visible_nameplate_and_keeps_its_name() {
+        let cache = VisualCache::default();
+        let tile = |id: &str, x: f64| VisualTileQuery {
+            tile_id: id.into(),
+            frame: AxRect {
+                x,
+                y: 0.0,
+                width: 200.0,
+                height: 150.0,
+            },
+            badge_frame: None,
+            needs_speaking: false,
+            needs_name: true,
+        };
+        let window = AxRect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 150.0,
+        };
+        let queries = [tile("outside", 900.0), tile("a", 0.0), tile("b", 200.0)];
+        let mut reads = 0;
+        let mut pass = |queries: &[VisualTileQuery]| {
+            cache
+                .inspect_frame(
+                    7,
+                    queries,
+                    Instant::now(),
+                    0,
+                    window,
+                    (400, 150),
+                    Some,
+                    |_| false,
+                    |(x, ..)| {
+                        reads += 1;
+                        Some(format!("Synthetic {x}"))
+                    },
+                )
+                .map(|results| {
+                    let names = results.into_iter();
+                    let names = names.map(|r| (r.tile_id, r.ocr_name.unwrap()));
+                    names.collect::<Vec<_>>()
+                })
+        };
+        let named = [("a".to_owned(), "Synthetic 0".to_owned())];
+        assert_eq!(pass(&queries).unwrap(), named);
+        assert_eq!(
+            pass(&queries).unwrap(),
+            named,
+            "the name is kept, the next turn must wait"
+        );
+        // A frame from before a stop and restart is not read.
+        cache.clear(None);
+        assert_eq!(pass(&queries[1..]), Err(CaptureAbort::Stale));
+        assert_eq!(reads, 1);
     }
 
     #[test]

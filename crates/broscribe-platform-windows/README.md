@@ -93,8 +93,9 @@ actual Windows installation separately.
   MF. ffmpeg/ffprobe/ffplay must be installed/packaged for the corresponding
   portable fallback. `FfmpegEncoder` and `FfplayPlayer` are re-exported, with
   `WinAudioEncoder` / `WinAudioPlayer` type names as well.
-- `WinLibraryWatcher` uses notify's ReadDirectoryChangesW backend and shared
-  library filtering/debouncing; lost events request a full rescan.
+- The library watcher (ReadDirectoryChangesW, notify 9) is shared with Linux:
+  `NotifyLibraryWatcher` in `broscribe-platform-native`. Lost events request a
+  full rescan.
 - `WinPipeStream::connect(data_dir, deadline)` authenticates the server's
   process-token SID **before sending any bytes**; `read_within` /
   `write_all_within` honour caller deadlines. `PipeSecurity`,

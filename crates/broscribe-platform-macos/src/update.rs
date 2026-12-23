@@ -27,14 +27,15 @@ use std::ptr::NonNull;
 use broscribe_platform::about::is_temporary;
 use broscribe_platform::update::{
     BUILD_INFO_FILE, Installation, PayloadIdentity, Replacement, SignerIdentity, SigningFacility,
-    UpdatePlatform, VerifyRequest, installed_executable, read_build_info, target_matches_host,
+    UpdatePlatform, VerifyRequest, installed_executable, read_build_info, sync_parents,
+    target_matches_host,
 };
 use broscribe_platform::{Error, Result};
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFRetained, CFString, CFType, CFURL, CFURLPathStyle,
 };
 
-use crate::about::temporary_folders;
+use crate::about::{bundle_root, temporary_folders};
 
 type OsStatus = i32;
 type SecCsFlags = u32;
@@ -497,31 +498,6 @@ pub(crate) fn is_staged_bundle(executable: &Path) -> bool {
     }
 }
 
-fn bundle_root(executable: &Path) -> Option<PathBuf> {
-    executable
-        .ancestors()
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "app")
-                && path.join("Contents/Info.plist").is_file()
-        })
-        .last()
-        .map(Path::to_path_buf)
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    let file = std::fs::File::open(dir).map_err(|e| Error::io_at(dir, e))?;
-    file.sync_all().map_err(|e| Error::io_at(dir, e))
-}
-
-fn sync_parents(a: &Path, b: &Path) -> Result<()> {
-    for path in [a, b] {
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
-        }
-    }
-    Ok(())
-}
-
 fn renamex(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     let from_c = CString::new(from.as_os_str().as_bytes())?;
     let to_c = CString::new(to.as_os_str().as_bytes())?;
@@ -743,10 +719,6 @@ impl UpdatePlatform for MacUpdatePlatform {
             ))),
             Err(e) => Err(Error::io_at(from, e)),
         }
-    }
-
-    fn sync_dir(&self, dir: &Path) -> Result<()> {
-        sync_dir(dir)
     }
 
     fn set_executable(&self, file: &Path, executable: bool) -> Result<()> {

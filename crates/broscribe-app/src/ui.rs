@@ -8541,7 +8541,7 @@ mod tests {
         daemon.update(visual, |daemon, cx| {
             let recording = daemon.panel.recording.as_mut().unwrap();
             recording.status = broscribe_ipc::RecordingStatus::Recording;
-            recording.auto_stop = Some(broscribe_ipc::AutoStopStatus {
+            recording.auto_stop = broscribe_ipc::AutoStopStatus {
                 enabled: true,
                 app: None,
                 generation: 1,
@@ -8551,7 +8551,7 @@ mod tests {
                     remaining_s: 5,
                 }),
                 candidates: vec![],
-            });
+            };
             cx.notify();
         });
         let standard = visual.update(|window, _| window.rem_size());

@@ -406,23 +406,13 @@ pub fn session_dir(root: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(root.join(session_id))
 }
 
-/// Creates a journal folder readable only by the user (0700 on Unix): it holds
-/// raw meeting audio and the cached calendar prior. `recursive` also creates
-/// parents and tightens an existing journal root left with wider permissions.
-fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+/// Creates a new journal folder readable only by the user (0700 on Unix): it
+/// holds raw meeting audio and the cached calendar prior.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(recursive);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        builder.mode(0o700);
-        builder.create(path)?;
-        if recursive && fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)
 }
 
@@ -1063,15 +1053,6 @@ fn recover_created_chunk(
     Ok(Some((frames, full_bytes_mark(&bytes), bytes_mark(&stamp))))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 /// Removes the `session.wal` this writer created at `path`, only while the
 /// path still names that exact file identity. Drops `created` before unlinking
 /// so Windows permits removal.
@@ -1387,8 +1368,11 @@ impl JournalWriter {
             )));
         }
         let dir = session_dir(root, session_id)?;
-        private_dir(root, true).map_err(|e| Error::io_at(root, e))?;
-        match private_dir(&dir, false) {
+        // A person may have linked the journal folder to a larger disk, and
+        // refusing that would stop the recording: its target is made private.
+        let target = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        broscribe_core::fsutil::create_private_dirs(&target).map_err(|e| Error::io_at(root, e))?;
+        match private_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(Error::AlreadyExists(format!(
@@ -1400,7 +1384,7 @@ impl JournalWriter {
         }
         for track in Track::ALL {
             let sub = dir.join(track.as_str());
-            private_dir(&sub, false).map_err(|e| Error::io_at(&sub, e))?;
+            private_dir(&sub).map_err(|e| Error::io_at(&sub, e))?;
         }
         let manifest = SessionManifest {
             version: MANIFEST_VERSION,
@@ -1981,7 +1965,7 @@ impl JournalWriter {
         {
             Some(Mark::FullFile {
                 len: open.frames * 4,
-                sha256: hex_lower(&open.full_hasher.clone().finalize()),
+                sha256: broscribe_core::schema::hex(&open.full_hasher.clone().finalize()),
             })
         } else {
             Some(full_handle_mark(&open.path, &mut open.file)?)
@@ -2437,6 +2421,26 @@ mod tests {
         assert_eq!(pauses.len(), 1);
         assert_eq!((pauses[0].from_ns, pauses[0].to_ns), (5, Some(9)));
         assert!(!w.is_paused());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_folder_linked_to_another_disk_still_records_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, root) = (dir.path().join("disk"), dir.path().join("journal"));
+        fs::create_dir(&disk).unwrap();
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&disk, &root).unwrap();
+        assert!(writer(&root).dir().join(MANIFEST_FILE).is_file());
+        let mode = || fs::metadata(&disk).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o700);
+
+        // A folder its owner made read-only stays so.
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = JournalWriter::create(&root, "s2", SessionMeta::default(), 1.0, 42);
+        assert_eq!(mode(), 0o500);
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A manifest write that fails leaves no unwritten attendance or tag in

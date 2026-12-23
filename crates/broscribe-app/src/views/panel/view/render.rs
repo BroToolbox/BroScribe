@@ -256,8 +256,8 @@ pub(super) fn visor(
 fn recording_facts(locale: Locale, recording: &RecordingState) -> String {
     let app = recording
         .auto_stop
+        .app
         .as_ref()
-        .and_then(|status| status.app.as_ref())
         .map(|app| app.app_name.as_str())
         .or(recording.app.as_deref())
         .filter(|app| !app.trim().is_empty());
@@ -1083,9 +1083,8 @@ impl RecordingPanel {
                         .map(IntoElement::into_any_element),
                 );
             } else {
-                if let Some(status) = &recording.auto_stop
-                    && let Some(pending) = &status.pending
-                {
+                let status = &recording.auto_stop;
+                if let Some(pending) = &status.pending {
                     attention.push(
                         kit::status_line_role(
                             "auto-stop-pending",
@@ -2790,13 +2789,12 @@ impl RecordingPanel {
         let theme = cx.theme();
         let connected = self.daemon.read(cx).connected;
         let session = recording.session_id.as_str();
-        let status = recording.auto_stop.as_ref();
+        let status = &recording.auto_stop;
         let busy = self.pending(Control::AutoStop, Some(session));
-        let generation = status.map(|status| status.generation);
         let mut section = div()
             .id(SharedString::from(format!(
                 "auto-stop-{session}-{}",
-                generation.unwrap_or_default()
+                status.generation
             )))
             .debug_selector(|| "auto-stop".into())
             .role(Role::Group)
@@ -2810,18 +2808,14 @@ impl RecordingPanel {
                     locale,
                     recording.reader.as_ref(),
                     recording.reader_health.as_ref(),
-                    status
-                        .and_then(|status| status.app.as_ref())
-                        .map(|app| app.app_name.as_str()),
+                    status.app.as_ref().map(|app| app.app_name.as_str()),
                 )
                 .map(|text| {
                     text_line("meeting-reader", Role::Status, text)
                         .text_color(theme.muted_foreground)
                 }),
             );
-        if let Some(status) = status
-            && let Some(app) = &status.app
-        {
+        if let Some(app) = &status.app {
             let enabled = status.enabled;
             let shown = (session.to_owned(), status.clone());
             section = section.child(kit::focus_target(
@@ -2840,54 +2834,52 @@ impl RecordingPanel {
         }
         section = section.child(text_line(
             "auto-stop-summary",
-            if status.is_some_and(|status| status.app.is_some()) {
+            if status.app.is_some() {
                 Role::Label
             } else {
                 Role::Status
             },
             auto_stop_summary_in(locale, status),
         ));
-        if let Some(status) = status {
-            let mut actions = div().flex().flex_wrap().gap_2();
-            // Linking is always explicit: one button per fresh detected call.
-            if status.pending.is_none() {
-                let bound = status.app.as_ref().map(|a| a.app_id.as_str());
-                for candidate in status
-                    .candidates
-                    .iter()
-                    .filter(|c| Some(c.app_id.as_str()) != bound)
-                {
-                    let app_id = candidate.app_id.clone();
-                    let shown = (session.to_owned(), status.clone());
-                    let label = i18n::fmt_in(
-                        locale,
-                        if bound.is_some() {
-                            Key::PanelControlsSwitchCall
-                        } else {
-                            Key::PanelControlsStopAfterCall
-                        },
-                        &[("app", &candidate.app_name)],
-                    );
-                    actions = actions.child(kit::focus_target(
-                        Button::new(SharedString::from(format!("auto-stop-link-{app_id}")))
-                            .map(|button| kit::wrapping_action(button, label, kit::CONTROL_MD))
-                            .map(|button| {
-                                crate::ui::kit::disable_with_reason(
-                                    button,
-                                    busy,
-                                    i18n::t_in(locale, Key::PanelLiveWaitAction),
-                                    cx,
-                                )
-                            })
-                            .map(|button| disconnected_button(button, connected, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_auto_stop(&shown, true, Some(app_id.clone()), window, cx)
-                            })),
-                    ));
-                }
+        let mut actions = div().flex().flex_wrap().gap_2();
+        // Linking is always explicit: one button per fresh detected call.
+        if status.pending.is_none() {
+            let bound = status.app.as_ref().map(|a| a.app_id.as_str());
+            for candidate in status
+                .candidates
+                .iter()
+                .filter(|c| Some(c.app_id.as_str()) != bound)
+            {
+                let app_id = candidate.app_id.clone();
+                let shown = (session.to_owned(), status.clone());
+                let label = i18n::fmt_in(
+                    locale,
+                    if bound.is_some() {
+                        Key::PanelControlsSwitchCall
+                    } else {
+                        Key::PanelControlsStopAfterCall
+                    },
+                    &[("app", &candidate.app_name)],
+                );
+                actions = actions.child(kit::focus_target(
+                    Button::new(SharedString::from(format!("auto-stop-link-{app_id}")))
+                        .map(|button| kit::wrapping_action(button, label, kit::CONTROL_MD))
+                        .map(|button| {
+                            crate::ui::kit::disable_with_reason(
+                                button,
+                                busy,
+                                i18n::t_in(locale, Key::PanelLiveWaitAction),
+                                cx,
+                            )
+                        })
+                        .map(|button| disconnected_button(button, connected, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_auto_stop(&shown, true, Some(app_id.clone()), window, cx)
+                        })),
+                ));
             }
-            section = section.child(actions);
         }
+        section = section.child(actions);
         // During the countdown the same feedback is already beside the alert.
         section.when(!stopping, |section| {
             section.children(self.status_for(Control::AutoStop, session, cx))
@@ -2967,7 +2959,7 @@ impl RecordingPanel {
         recording: &RecordingState,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
-        let status = recording.auto_stop.as_ref()?;
+        let status = &recording.auto_stop;
         let pending = status.pending.as_ref()?;
         let remaining = auto_stop_remaining(
             pending.remaining_s,
@@ -3119,10 +3111,8 @@ impl RecordingPanel {
         let connected = self.daemon.read(cx).connected;
         let paused = recording.status == RecordingStatus::Paused;
         let colours = crate::ui::brand::brand(cx);
-        let pending_stop = recording
-            .auto_stop
-            .as_ref()
-            .filter(|status| status.pending.is_some() && connected);
+        let pending_stop =
+            Some(&recording.auto_stop).filter(|status| status.pending.is_some() && connected);
         let face = if !connected {
             kit::Face::Failed
         } else if paused && pending_stop.is_none() {

@@ -61,6 +61,26 @@ pub trait PlatformAboutReader: Send + Sync {
     fn read_build(&self) -> Result<BuildInfoState>;
 }
 
+/// [`PlatformAboutReader`] over one system's own inspection of an executable.
+pub struct NativeAboutReader {
+    /// The calling executable's `CARGO_PKG_VERSION`.
+    pub app_version: String,
+    pub inspect: fn(&Path) -> InspectedInstallation,
+    /// Only the build information: none of `inspect`'s other checks.
+    pub build_info: fn(&Path) -> BuildInfoState,
+}
+
+impl PlatformAboutReader for NativeAboutReader {
+    fn read(&self) -> Result<AboutFacts> {
+        let inspected = (self.inspect)(&running_executable()?);
+        Ok(collect_about(&self.app_version, inspected))
+    }
+
+    fn read_build(&self) -> Result<BuildInfoState> {
+        Ok((self.build_info)(&running_executable()?))
+    }
+}
+
 /// Everything About states about the running build.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AboutFacts {

@@ -635,23 +635,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             check_path(path, fs::Metadata::is_dir)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-                let dir = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)
-                    .map_err(|e| Error::io_at(path, e))?;
-                let meta = dir.metadata().map_err(|e| Error::io_at(path, e))?;
-                if !meta.is_dir() {
-                    return Err(Error::InvalidInput(format!(
-                        "Unexpected file type at {}",
-                        path.display()
-                    )));
-                }
-                dir.set_permissions(fs::Permissions::from_mode(0o700))
-                    .map_err(|e| Error::io_at(path, e))?;
-            }
+            fsutil::make_private_dir(path).map_err(|e| Error::io_at(path, e))?;
             Ok(())
         }
         Err(error) => Err(Error::io_at(path, error)),

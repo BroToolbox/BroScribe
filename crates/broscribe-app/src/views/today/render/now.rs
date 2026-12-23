@@ -88,10 +88,7 @@ impl TodayView {
                 Face::Recording
             };
             let mut actions = Vec::new();
-            let pending_stop = live
-                .auto_stop
-                .as_ref()
-                .filter(|stop| stop.pending.is_some());
+            let pending_stop = Some(&live.auto_stop).filter(|stop| stop.pending.is_some());
             if let Some(stop) = pending_stop {
                 let remaining = self.grace_remaining(cx).unwrap_or_default();
                 actions.push(
@@ -134,14 +131,12 @@ impl TodayView {
                 ));
             }
             let mut detail = capture_title(locale, live.title.as_deref()).to_owned();
-            if let Some(stop) = &live.auto_stop
-                && let Some(pending) = &stop.pending
-            {
+            if let Some(pending) = &live.auto_stop.pending {
                 detail.push_str(" · ");
                 detail.push_str(&crate::views::panel::auto_stop_reason_in(
                     locale,
                     pending.reason,
-                    stop.app.as_ref(),
+                    live.auto_stop.app.as_ref(),
                 ));
             }
             let grace_generation = pending_stop

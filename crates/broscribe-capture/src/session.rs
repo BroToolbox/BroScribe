@@ -135,10 +135,9 @@ impl Health {
 
     fn set_track_state(&mut self, index: usize, state: TrackState) -> u64 {
         let track = &mut self.tracks[index];
-        let revision = track.revision.get_or_insert(0);
-        *revision += 1;
+        track.revision += 1;
         track.state = state;
-        *revision
+        track.revision
     }
 }
 
@@ -775,7 +774,7 @@ impl Tracks {
                 self.warn(CaptureWarning::TrackResumed {
                     track: ipc_track(started.track),
                     gap_s: gap,
-                    revision: Some(revision),
+                    revision,
                 });
                 // Audio of this generation may have begun its segment first.
                 journal.set_device(
@@ -803,7 +802,7 @@ impl Tracks {
                     track: ipc_track(started.track),
                     error: error.to_string(),
                     retry_in_s: wait.as_secs_f64(),
-                    revision: Some(revision),
+                    revision,
                 });
                 Ok(())
             }
@@ -845,7 +844,7 @@ impl Tracks {
                 track: ipc_track(track),
                 error: reason,
                 retry_in_s: wait.as_secs_f64(),
-                revision: Some(revision),
+                revision,
             });
         }
         Ok(())
@@ -2555,7 +2554,7 @@ mod tests {
                 expected_roster: Vec::new(),
                 tags: Vec::new(),
                 marks: Vec::new(),
-                auto_stop: None,
+                auto_stop: Default::default(),
                 health: health.clone(),
                 reader: None,
                 reader_health: None,

@@ -8,7 +8,9 @@ use broscribe_platform::{
     SettingsPane, SystemSettingsOpener, plain_verbatim,
 };
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use windows::{
@@ -1145,8 +1147,12 @@ impl WinNotifier {
         HSTRING::from(&self.app_id)
     }
 
-    /// Register a per-user Start-menu shortcut carrying the exact toast AUMID.
+    /// Register a per-user Start-menu shortcut carrying the exact toast AUMID,
+    /// once per process unless the shortcut is gone. The ID stands for the
+    /// profile, and so for everything the shortcut holds.
     pub fn register_shortcut(&self) -> Result<()> {
+        static REGISTERED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let registered = || REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         let _com = crate::Com::new()?;
         unsafe {
             let programs = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)
@@ -1157,11 +1163,15 @@ impl WinNotifier {
                 .map_err(|e| crate::error("Start menu folder", e));
             CoTaskMemFree(Some(programs.0.cast()));
             let folder = folder?;
+            let suffix = self.app_id.strip_prefix(SERVICE).unwrap_or(&self.app_id);
+            let shortcut = folder.join(format!("BroScribe{suffix}.lnk"));
+            if registered().contains(&self.app_id) && shortcut.exists() {
+                return Ok(());
+            }
             std::fs::create_dir_all(&folder)?;
             let executable =
                 crate::wide(plain_verbatim(&resolve_child_executable("broscribe-app")?));
-            let suffix = self.app_id.strip_prefix(SERVICE).unwrap_or(&self.app_id);
-            let shortcut = crate::wide(folder.join(format!("BroScribe{suffix}.lnk")));
+            let shortcut = crate::wide(shortcut);
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| crate::error("creating toast shortcut", e))?;
             link.SetPath(PCWSTR(executable.as_ptr()))
@@ -1221,7 +1231,9 @@ impl WinNotifier {
             w!("DisplayName"),
             &crate::wide("BroScribe"),
             "writing toast display name",
-        )
+        )?;
+        registered().insert(self.app_id.clone());
+        Ok(())
     }
 }
 impl Notifier for WinNotifier {
@@ -1239,17 +1251,10 @@ impl Notifier for WinNotifier {
     fn notify(&self, title: &str, body: &str) -> Result<()> {
         let _runtime = crate::toast::WinRt::new()?;
         self.register_shortcut()?;
-        let escape = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
-        };
         let xml = format!(
             "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-            escape(title),
-            escape(body)
+            crate::toast::escape(title),
+            crate::toast::escape(body)
         );
         let document = windows::Data::Xml::Dom::XmlDocument::new()
             .map_err(|e| crate::error("creating toast XML", e))?;

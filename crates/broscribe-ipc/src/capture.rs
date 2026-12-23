@@ -95,16 +95,14 @@ pub enum CaptureWarning {
         error: String,
         retry_in_s: f64,
         /// Same revision as the track health updated for this warning.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
+        revision: u64,
     },
     /// The track captures again; its gap is kept as silence.
     TrackResumed {
         track: Track,
         gap_s: f64,
         /// Same revision as the track health updated for this recovery.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
+        revision: u64,
     },
     /// Free space is low: capture stops and saves once it falls below
     /// `stop_below_bytes` or `stop_below_s` of recording.
@@ -122,7 +120,9 @@ pub enum CaptureWarning {
 impl CaptureWarning {
     pub fn track_revision(&self) -> Option<u64> {
         match self {
-            Self::TrackDown { revision, .. } | Self::TrackResumed { revision, .. } => *revision,
+            Self::TrackDown { revision, .. } | Self::TrackResumed { revision, .. } => {
+                Some(*revision)
+            }
             Self::DiskLow { .. } | Self::PreviewUnavailable => None,
         }
     }
@@ -146,9 +146,7 @@ pub struct TrackHealth {
     pub track: Track,
     pub state: TrackState,
     /// Increases with each device state change of this track in the session.
-    /// Absent in snapshots from agents predating track health ordering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
+    pub revision: u64,
     /// Frames lost before reaching the journal (full capture queue) over
     /// the whole session; the journal records the same count.
     pub dropped_frames: u64,
@@ -169,7 +167,7 @@ impl TrackHealth {
         Self {
             track,
             state: TrackState::Capturing,
-            revision: Some(0),
+            revision: 0,
             dropped_frames: 0,
             failures: 0,
             last_error: None,

@@ -309,7 +309,7 @@ mod cases {
                 id: "orbit".into(),
                 title: None,
                 status: broscribe_ipc::RecordingStatus::Recording,
-                auto_stop: None,
+                auto_stop: Default::default(),
             });
             view.recording_feedback.insert(
                 "orbit".into(),

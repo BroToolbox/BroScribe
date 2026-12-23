@@ -1,15 +1,15 @@
 use broscribe_platform::watch::{ChangeDebouncer, LibraryChangeFilter, RawChange};
-use broscribe_platform::{ChangeCallback, LibraryWatcher, Result, WatchHandle};
+use broscribe_platform::{ChangeCallback, Error, LibraryWatcher, Result, WatchHandle};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::Path;
 
-#[derive(Default)]
-pub struct LinuxLibraryWatcher;
-struct LinuxWatchHandle {
+/// Watches a library with inotify or ReadDirectoryChangesW.
+pub(crate) struct NotifyLibraryWatcher;
+struct Handle {
     watcher: Option<RecommendedWatcher>,
     debouncer: Option<ChangeDebouncer>,
 }
-impl LinuxWatchHandle {
+impl Handle {
     fn shutdown(&mut self) {
         self.watcher.take();
         if let Some(debouncer) = self.debouncer.take() {
@@ -17,17 +17,17 @@ impl LinuxWatchHandle {
         }
     }
 }
-impl Drop for LinuxWatchHandle {
+impl Drop for Handle {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
-impl WatchHandle for LinuxWatchHandle {
+impl WatchHandle for Handle {
     fn stop(mut self: Box<Self>) {
         self.shutdown();
     }
 }
-impl LibraryWatcher for LinuxLibraryWatcher {
+impl LibraryWatcher for NotifyLibraryWatcher {
     fn watch(&self, root: &Path, on_change: ChangeCallback) -> Result<Box<dyn WatchHandle>> {
         let debouncer = ChangeDebouncer::spawn(LibraryChangeFilter::new(root), on_change)?;
         let sender = debouncer.sender();
@@ -46,11 +46,11 @@ impl LibraryWatcher for LinuxLibraryWatcher {
                     let _ = sender.send(RawChange::Rescan);
                 }
             })
-            .map_err(|e| crate::platform_error("creating inotify library watch", e))?;
+            .map_err(|e| Error::io("creating the library watch", std::io::Error::other(e)))?;
         watcher
             .watch(root, RecursiveMode::Recursive)
-            .map_err(|e| crate::platform_error("watching library", e))?;
-        Ok(Box::new(LinuxWatchHandle {
+            .map_err(|e| Error::io_at(root, std::io::Error::other(e)))?;
+        Ok(Box::new(Handle {
             watcher: Some(watcher),
             debouncer: Some(debouncer),
         }))
@@ -76,7 +76,7 @@ mod tests {
         std::fs::write(&verified_path, "{\"schema_version\":1}").unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let watcher = LinuxLibraryWatcher;
+        let watcher = NotifyLibraryWatcher;
         let handle = watcher
             .watch(
                 root,
@@ -107,5 +107,26 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[test]
+    fn watcher_reports_a_synthetic_library_database_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::create_dir(root.join(".index")).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let watch = NotifyLibraryWatcher
+            .watch(
+                root,
+                Box::new(move |paths| {
+                    sender.send(paths).unwrap();
+                }),
+            )
+            .unwrap();
+        let database = root.join(".index/broscribe.sqlite");
+        std::fs::write(&database, b"synthetic change event, not a database").unwrap();
+        let changes = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(changes.contains(&database));
+        watch.stop();
     }
 }

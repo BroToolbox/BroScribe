@@ -1,7 +1,7 @@
 //! macOS implementations of the platform traits. Empty on other systems.
 #![cfg(target_os = "macos")]
 
-mod about;
+pub mod about;
 mod announcer;
 mod autostart;
 mod ax;
@@ -31,7 +31,6 @@ mod visual;
 mod watcher;
 mod windows;
 
-pub use about::MacAboutReader;
 pub use announcer::MacAnnouncer;
 pub use autostart::{AgentStatus, MacAutostart};
 pub use notifier::MacNotifier;

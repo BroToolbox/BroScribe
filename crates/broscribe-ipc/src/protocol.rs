@@ -810,70 +810,6 @@ pub struct ParseError {
     pub error: IpcError,
 }
 
-/// Returns `true` when `trimmed` is a JSON object free of constructs where
-/// `serde_json::de::IgnoredAny` diverges from canonical `serde_json::Value`
-/// parsing: `\u` escapes (potential unpaired UTF-16 surrogates in ignored
-/// fields), unquoted scientific exponents (e.g. `1e999`), unquoted numbers
-/// exceeding 300 digits, or nesting deeper than 120 levels (below
-/// `serde_json::Value`'s 128-level recursion limit, which iterative
-/// `IgnoredAny` does not enforce). Lines containing any of those fall back
-/// cleanly to `serde_json::from_str::<Value>`.
-fn fast_path_safe(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    let Some(first) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
-        return false;
-    };
-    if bytes[first] != b'{' {
-        return false;
-    }
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut digits = 0usize;
-    let mut prev_digit = false;
-    let mut depth = 0usize;
-    for &b in &bytes[first..] {
-        if in_string {
-            if escaped {
-                if b == b'u' {
-                    return false;
-                }
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            digits = 0;
-            prev_digit = false;
-        } else if b.is_ascii_digit() {
-            digits += 1;
-            if digits > 300 {
-                return false;
-            }
-            prev_digit = true;
-        } else {
-            if (b == b'e' || b == b'E') && prev_digit {
-                return false;
-            }
-            if b == b'{' || b == b'[' {
-                depth += 1;
-                if depth > 120 {
-                    return false;
-                }
-            } else if b == b'}' || b == b']' {
-                depth = depth.saturating_sub(1);
-            }
-            digits = 0;
-            prev_digit = false;
-        }
-    }
-    true
-}
-
 impl Request {
     /// A fresh ID, or the explicit reconciliation ID of the call
     /// ([`Call::reconciliation_id`]).
@@ -906,34 +842,8 @@ impl Request {
     }
 
     pub fn parse(line: &str) -> Result<Self, ParseError> {
-        let trimmed = line.trim_end();
         let no_id = |error| ParseError { id: None, error };
-        // Fast zero-DOM path for object-shaped envelopes: peek (`v`, `id`)
-        // skipping all other fields with `IgnoredAny`, then stream `Call`
-        // directly without allocating a `Value` tree. Any non-object input or
-        // deserialize failure falls through to the canonical `Value` path so
-        // error classification, ID echo, duplicate-key last-value semantics
-        // and error wording remain identical.
-        #[derive(Deserialize)]
-        struct RequestHeader {
-            v: u64,
-            id: String,
-        }
-        // Skip the streaming fast path on constructs where `IgnoredAny` can
-        // diverge from canonical `Value` validation (unpaired `\u` surrogates
-        // or out-of-range numbers like `1e999` in ignored unknown fields).
-        if fast_path_safe(trimmed)
-            && let Ok(header) = serde_json::from_str::<RequestHeader>(trimmed)
-            && header.v == u64::from(PROTOCOL_VERSION)
-            && let Ok(id) = RequestId::parse(&header.id)
-            && let Ok(call) = deserialize_call_skipping_envelope(trimmed)
-        {
-            return Ok(Self { id, call });
-        }
-
-        // Slow fallback for malformed JSON, non-objects, missing/non-string
-        // `id`, or non-integer `v` — preserves exact error codes and `id` echo.
-        let value: Value = serde_json::from_str(trimmed)
+        let value: Value = serde_json::from_str(line)
             .map_err(|e| no_id(IpcError::protocol(format!("not JSON: {e}"))))?;
         let Value::Object(mut map) = value else {
             return Err(no_id(IpcError::protocol("a request is a JSON object")));
@@ -1024,7 +934,9 @@ impl Response {
         to_line(&wire)
     }
 
-    fn from_wire(wire: WireResponse) -> Result<Self, IpcError> {
+    fn from_value(value: Value) -> Result<Self, IpcError> {
+        let wire: WireResponse = serde_json::from_value(value)
+            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
         if wire.v != PROTOCOL_VERSION {
             return Err(unsupported_version(u64::from(wire.v)));
         }
@@ -1039,12 +951,6 @@ impl Response {
             id: wire.id,
             outcome,
         })
-    }
-
-    fn from_value(value: Value) -> Result<Self, IpcError> {
-        let wire: WireResponse = serde_json::from_value(value)
-            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
-        Self::from_wire(wire)
     }
 }
 
@@ -1103,8 +1009,8 @@ pub struct RecordingState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<RecordingMark>,
     /// Automatic stop of this recording (plan H).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_stop: Option<AutoStopStatus>,
+    #[serde(default)]
+    pub auto_stop: AutoStopStatus,
     /// Per-track capture state, dropped frames and disk headroom, as the
     /// capture engine last measured them. Diagnostics only: never call
     /// evidence and never an end.
@@ -1216,7 +1122,7 @@ pub struct AutoStopPending {
 }
 
 /// Automatic stop of one recording (`RecordingState.auto_stop`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoStopStatus {
     pub enabled: bool,
     /// The detection app the recording is bound to; `None`: manual.
@@ -1890,55 +1796,8 @@ pub enum ServerMessage {
 
 impl ServerMessage {
     pub fn parse(line: &str) -> Result<Self, IpcError> {
-        let trimmed = line.trim_end();
-        // Fast single-pass streaming path for canonical event lines where
-        // `"event"` is the first key (all daemon-emitted `Event::to_line()`
-        // frames): skips both `ServerHeader` pre-scanning and the internal
-        // `serde::__private::de::Content` DOM allocation caused by
-        // `#[serde(tag = "event")]`.
-        if fast_path_safe(trimmed) {
-            if let Ok(Some(event)) = parse_event_single_pass(trimmed) {
-                return Ok(Self::Event(event));
-            }
-            // Fast zero-DOM path for responses, dictation events, or events
-            // whose `"event"` tag is not the first key.
-            #[derive(Deserialize)]
-            struct ServerHeader {
-                #[serde(default)]
-                v: Option<u64>,
-                #[serde(default, deserialize_with = "present")]
-                event: bool,
-                #[serde(default, deserialize_with = "present")]
-                dictation_event: bool,
-            }
-            #[derive(Deserialize)]
-            struct WireDictation {
-                dictation_event: crate::dictation::DictationEvent,
-            }
-            if let Ok(header) = serde_json::from_str::<ServerHeader>(trimmed) {
-                if header.dictation_event {
-                    if header.v == Some(u64::from(PROTOCOL_VERSION))
-                        && let Ok(wire) = serde_json::from_str::<WireDictation>(trimmed)
-                    {
-                        return Ok(Self::Dictation(wire.dictation_event));
-                    }
-                } else if header.event {
-                    if header.v == Some(u64::from(PROTOCOL_VERSION))
-                        && let Ok(event) = serde_json::from_str::<Event>(trimmed)
-                    {
-                        return Ok(Self::Event(event));
-                    }
-                } else if let Ok(wire) = serde_json::from_str::<WireResponse>(trimmed)
-                    && let Ok(response) = Response::from_wire(wire)
-                {
-                    return Ok(Self::Response(response));
-                }
-            }
-        }
-
-        // Slow fallback for malformed JSON, non-objects, or non-integer `v`.
-        let value: Value = serde_json::from_str(trimmed)
-            .map_err(|e| IpcError::protocol(format!("not JSON: {e}")))?;
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| IpcError::protocol(format!("not JSON: {e}")))?;
         let Value::Object(mut map) = value else {
             return Err(IpcError::protocol("a message is a JSON object"));
         };
@@ -1958,344 +1817,7 @@ impl ServerMessage {
     }
 }
 
-/// Streams a `{"event":"...", ..., "v":N}` JSON line in one pass without
-/// `ServerHeader` pre-parsing or serde's internally-tagged `Content` DOM.
-/// Returns `Ok(None)` when `"event"` is not the first key (or version is not
-/// `PROTOCOL_VERSION`), and `Err(_)` on any unexpected/duplicate envelope key
-/// so callers fall through to the canonical `Value` path identically.
-fn parse_event_single_pass(trimmed: &str) -> Result<Option<Event>, serde_json::Error> {
-    use serde::de::{self, Deserializer, MapAccess, Visitor};
-
-    // Quick byte-level prefix check: skip leading whitespace + `{` + whitespace,
-    // require `"event"` to be the first key before initializing the deserializer.
-    let rest = trimmed.trim_start();
-    let Some(after_brace) = rest.strip_prefix('{') else {
-        return Ok(None);
-    };
-    if !after_brace.trim_start().starts_with("\"event\"") {
-        return Ok(None);
-    }
-
-    struct CaptureVersionMap<'v, A> {
-        map: A,
-        version: &'v mut Option<u64>,
-        duplicate_or_conflict: &'v mut bool,
-    }
-
-    impl<'de, A: MapAccess<'de>> MapAccess<'de> for CaptureVersionMap<'_, A> {
-        type Error = A::Error;
-
-        fn next_key_seed<K: de::DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            loop {
-                let Some(key) = self.map.next_key::<std::borrow::Cow<'de, str>>()? else {
-                    return Ok(None);
-                };
-                if key == "v" {
-                    if self.version.is_some() {
-                        *self.duplicate_or_conflict = true;
-                        return Err(de::Error::custom("duplicate version"));
-                    }
-                    *self.version = Some(self.map.next_value::<u64>()?);
-                    continue;
-                }
-                if key == "event" || key == "dictation_event" {
-                    *self.duplicate_or_conflict = true;
-                    return Err(de::Error::custom("conflicting envelope key"));
-                }
-                return seed
-                    .deserialize(de::value::CowStrDeserializer::new(key))
-                    .map(Some);
-            }
-        }
-
-        fn next_value_seed<V: de::DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.map.next_value_seed(seed)
-        }
-    }
-
-    struct MapDeserializer<'v, A> {
-        map: CaptureVersionMap<'v, A>,
-    }
-
-    impl<'de, A: MapAccess<'de>> Deserializer<'de> for MapDeserializer<'_, A> {
-        type Error = A::Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            visitor.visit_map(self.map)
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map struct enum identifier ignored_any
-        }
-    }
-
-    #[derive(Deserialize)]
-    struct MetersFields {
-        me_dbfs: f32,
-        others_dbfs: f32,
-    }
-    #[derive(Deserialize)]
-    struct LiveTranscriptFields {
-        session_id: String,
-        segment: LiveSegment,
-    }
-    #[derive(Deserialize)]
-    struct LiveIdentityFields {
-        session_id: String,
-        identity: crate::live::LiveIdentityState,
-    }
-    #[derive(Deserialize)]
-    struct PreviewGapFields {
-        session_id: String,
-        track: Track,
-        from_s: f64,
-        to_s: f64,
-    }
-    #[derive(Deserialize)]
-    struct PreviewFields {
-        session_id: String,
-        preview: PreviewState,
-    }
-    #[derive(Deserialize)]
-    struct CaptureWarningFields {
-        session_id: String,
-        warning: crate::capture::CaptureWarning,
-    }
-    #[derive(Deserialize)]
-    struct NotificationDismissedFields {
-        id: String,
-    }
-    #[derive(Deserialize)]
-    struct StartReaderFields {
-        session_id: String,
-        app_id: String,
-        pid: u32,
-        elapsed_s: f64,
-        reader_generation: u64,
-    }
-    #[derive(Deserialize)]
-    struct StopReaderFields {
-        session_id: String,
-    }
-    #[derive(Deserialize)]
-    struct LaggedFields {
-        dropped: u64,
-    }
-    #[derive(Deserialize)]
-    struct SetupLevelsFields {
-        #[serde(default)]
-        session: Option<String>,
-        me: SetupLevel,
-        #[serde(default)]
-        others: Option<SetupLevel>,
-    }
-    #[derive(Deserialize)]
-    struct EmptyFields {}
-
-    struct EventVisitor;
-    impl<'de> Visitor<'de> for EventVisitor {
-        type Value = Option<Event>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a server event JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let Some(first_key) = map.next_key::<std::borrow::Cow<'de, str>>()? else {
-                return Ok(None);
-            };
-            if first_key != "event" {
-                return Ok(None);
-            }
-            let tag = map.next_value::<std::borrow::Cow<'de, str>>()?;
-            let mut version = None;
-            let mut conflict = false;
-            let de = MapDeserializer {
-                map: CaptureVersionMap {
-                    map,
-                    version: &mut version,
-                    duplicate_or_conflict: &mut conflict,
-                },
-            };
-            let event = match tag.as_ref() {
-                "state" => Event::State(Box::new(DaemonState::deserialize(de)?)),
-                "meters" => {
-                    let f = MetersFields::deserialize(de)?;
-                    Event::Meters {
-                        me_dbfs: f.me_dbfs,
-                        others_dbfs: f.others_dbfs,
-                    }
-                }
-                "live_transcript" => {
-                    let f = LiveTranscriptFields::deserialize(de)?;
-                    Event::LiveTranscript {
-                        session_id: f.session_id,
-                        segment: f.segment,
-                    }
-                }
-                "live_turn" => Event::LiveTurn(Box::new(crate::live::LiveTurn::deserialize(de)?)),
-                "live_identity" => {
-                    let f = LiveIdentityFields::deserialize(de)?;
-                    Event::LiveIdentity {
-                        session_id: f.session_id,
-                        identity: f.identity,
-                    }
-                }
-                "preview_gap" => {
-                    let f = PreviewGapFields::deserialize(de)?;
-                    Event::PreviewGap {
-                        session_id: f.session_id,
-                        track: f.track,
-                        from_s: f.from_s,
-                        to_s: f.to_s,
-                    }
-                }
-                "preview" => {
-                    let f = PreviewFields::deserialize(de)?;
-                    Event::Preview {
-                        session_id: f.session_id,
-                        preview: f.preview,
-                    }
-                }
-                "capture_warning" => {
-                    let f = CaptureWarningFields::deserialize(de)?;
-                    Event::CaptureWarning {
-                        session_id: f.session_id,
-                        warning: f.warning,
-                    }
-                }
-                "job_progress" => Event::JobProgress(JobProgress::deserialize(de)?),
-                "notification" => Event::Notification(NotificationRequest::deserialize(de)?),
-                "notification_dismissed" => {
-                    let f = NotificationDismissedFields::deserialize(de)?;
-                    Event::NotificationDismissed { id: f.id }
-                }
-                "start_reader" => {
-                    let f = StartReaderFields::deserialize(de)?;
-                    Event::StartReader {
-                        session_id: f.session_id,
-                        app_id: f.app_id,
-                        pid: f.pid,
-                        elapsed_s: f.elapsed_s,
-                        reader_generation: f.reader_generation,
-                    }
-                }
-                "stop_reader" => {
-                    let f = StopReaderFields::deserialize(de)?;
-                    Event::StopReader {
-                        session_id: f.session_id,
-                    }
-                }
-                "lagged" => {
-                    let f = LaggedFields::deserialize(de)?;
-                    Event::Lagged { dropped: f.dropped }
-                }
-                "setup_levels" => {
-                    let f = SetupLevelsFields::deserialize(de)?;
-                    Event::SetupLevels {
-                        session: f.session,
-                        me: f.me,
-                        others: f.others,
-                    }
-                }
-                "show_main_window" => {
-                    let _ = EmptyFields::deserialize(de)?;
-                    Event::ShowMainWindow
-                }
-                _ => return Ok(None),
-            };
-            if conflict || version != Some(u64::from(PROTOCOL_VERSION)) {
-                return Ok(None);
-            }
-            Ok(Some(event))
-        }
-    }
-
-    let mut de = serde_json::Deserializer::from_str(trimmed);
-    let event = de.deserialize_map(EventVisitor)?;
-    if event.is_some() {
-        de.end()?;
-    }
-    Ok(event)
-}
-
 // ---- helpers ----
-
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    let _ = serde::de::IgnoredAny::deserialize(d)?;
-    Ok(true)
-}
-
-/// Deserializes a top-level [`Call`] directly from JSON while skipping the
-/// outer envelope keys `"v"` and `"id"` without allocating a `Value` DOM.
-fn deserialize_call_skipping_envelope(trimmed: &str) -> Result<Call, serde_json::Error> {
-    use serde::de::{self, Deserializer, MapAccess, Visitor};
-
-    struct SkipMap<A>(A);
-    impl<'de, A: MapAccess<'de>> MapAccess<'de> for SkipMap<A> {
-        type Error = A::Error;
-        fn next_key_seed<K: de::DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            loop {
-                let Some(key) = self.0.next_key::<std::borrow::Cow<'de, str>>()? else {
-                    return Ok(None);
-                };
-                if key == "v" || key == "id" {
-                    let _ = self.0.next_value::<de::IgnoredAny>()?;
-                    continue;
-                }
-                return seed
-                    .deserialize(de::value::CowStrDeserializer::new(key))
-                    .map(Some);
-            }
-        }
-        fn next_value_seed<V: de::DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.0.next_value_seed(seed)
-        }
-    }
-
-    struct SkipVisitor<V>(V);
-    impl<'de, V: Visitor<'de>> Visitor<'de> for SkipVisitor<V> {
-        type Value = V::Value;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.0.expecting(f)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            self.0.visit_map(SkipMap(map))
-        }
-    }
-
-    struct SkipEnvelope<'a, 'de>(&'a mut serde_json::Deserializer<serde_json::de::StrRead<'de>>);
-    impl<'de> Deserializer<'de> for SkipEnvelope<'_, 'de> {
-        type Error = serde_json::Error;
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.0.deserialize_map(SkipVisitor(visitor))
-        }
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map struct enum identifier ignored_any
-        }
-    }
-
-    let mut de = serde_json::Deserializer::from_str(trimmed);
-    let call = Call::deserialize(SkipEnvelope(&mut de))?;
-    de.end()?;
-    Ok(call)
-}
 
 fn check_version(v: Option<Value>) -> Result<(), IpcError> {
     match v.as_ref().and_then(Value::as_u64) {
@@ -3299,9 +2821,7 @@ mod extension_tests {
     }
 
     #[test]
-    fn fast_paths_preserve_canonical_duplicate_key_and_error_parity() {
-        // Duplicate non-envelope keys: serde_json::Value collapses duplicates to
-        // the last occurrence; fast-path fallback must match canonical parsing.
+    fn duplicate_keys_keep_the_last_value_and_bad_lines_keep_their_error_codes() {
         let dup_event = format!(
             r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"me_dbfs":-3.5}}"#
         );
@@ -3341,7 +2861,13 @@ mod extension_tests {
             IpcError::UNSUPPORTED_VERSION
         );
 
-        // Malformed payloads with valid envelope preserve canonical error codes.
+        let no_version = r#"{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0}"#;
+        assert_eq!(
+            ServerMessage::parse(no_version).unwrap_err().code,
+            IpcError::INVALID_REQUEST
+        );
+
+        // Malformed payloads with a valid envelope.
         let bad_ev = format!(
             r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":"not-a-number","others_dbfs":-2.0}}"#
         );
@@ -3355,72 +2881,6 @@ mod extension_tests {
         assert_eq!(
             Request::parse(&bad_req).unwrap_err().error.code,
             IpcError::INVALID_REQUEST
-        );
-
-        // Unpaired UTF-16 surrogates in ignored unknown fields must be rejected
-        // identically to canonical `serde_json::Value` parsing.
-        let bad_surrogate_req = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":"\uD800"}}"#
-        );
-        assert_eq!(
-            Request::parse(&bad_surrogate_req).unwrap_err().error.code,
-            IpcError::PROTOCOL
-        );
-        let bad_surrogate_ev = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":"\uD800"}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&bad_surrogate_ev).unwrap_err().code,
-            IpcError::PROTOCOL
-        );
-
-        // Out-of-range numeric literals in ignored unknown fields must also be
-        // rejected identically to canonical `serde_json::Value` parsing.
-        let bad_num_req = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":1e999}}"#
-        );
-        assert_eq!(
-            Request::parse(&bad_num_req).unwrap_err().error.code,
-            IpcError::PROTOCOL
-        );
-        let bad_num_ev = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":1e999}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&bad_num_ev).unwrap_err().code,
-            IpcError::PROTOCOL
-        );
-        let bad_num_resp = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","ok":true,"result":{{}},"extra":1e999}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&bad_num_resp).unwrap_err().code,
-            IpcError::PROTOCOL
-        );
-
-        // Deeply nested (>128) ignored unknown fields must hit `Value`'s
-        // recursion limit identically across requests, events, and responses.
-        let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
-        let deep_req = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","method":"ping","extra":{deep}}}"#
-        );
-        assert_eq!(
-            Request::parse(&deep_req).unwrap_err().error.code,
-            IpcError::PROTOCOL
-        );
-        let deep_ev = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"extra":{deep}}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&deep_ev).unwrap_err().code,
-            IpcError::PROTOCOL
-        );
-        let deep_resp = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"id":"r-0123456789abcdef","ok":true,"result":{{}},"extra":{deep}}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&deep_resp).unwrap_err().code,
-            IpcError::PROTOCOL
         );
     }
 
@@ -3448,60 +2908,6 @@ mod extension_tests {
                 id: resp.id,
                 outcome: Ok(serde_json::json!({"note": "ok"})),
             })
-        );
-    }
-
-    #[test]
-    fn single_pass_event_parser_matches_canonical_value_and_handles_edge_cases() {
-        // Reordered `"v"` first falls back cleanly and parses identically.
-        let reordered_ev = format!(
-            r#"{{"v":{PROTOCOL_VERSION},"event":"meters","me_dbfs":-12.5,"others_dbfs":-40.0}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&reordered_ev).unwrap(),
-            ServerMessage::Event(Event::Meters {
-                me_dbfs: -12.5,
-                others_dbfs: -40.0
-            })
-        );
-
-        // Wrong version on canonical event-first line must return UNSUPPORTED_VERSION.
-        let wrong_v = r#"{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"v":1}"#;
-        assert_eq!(
-            ServerMessage::parse(wrong_v).unwrap_err().code,
-            IpcError::UNSUPPORTED_VERSION
-        );
-
-        // Missing version must return INVALID_REQUEST.
-        let missing_v = r#"{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0}"#;
-        assert_eq!(
-            ServerMessage::parse(missing_v).unwrap_err().code,
-            IpcError::INVALID_REQUEST
-        );
-
-        // Duplicate `"v"` (last value wins in `serde_json::Value`) must route
-        // through canonical fallback and reject wrong final version.
-        let dup_v = format!(
-            r#"{{"event":"meters","me_dbfs":-1.0,"others_dbfs":-2.0,"v":{PROTOCOL_VERSION},"v":1}}"#
-        );
-        assert_eq!(
-            ServerMessage::parse(&dup_v).unwrap_err().code,
-            IpcError::UNSUPPORTED_VERSION
-        );
-
-        // Duplicate `"event"` key falls back cleanly to canonical last-value semantics.
-        let dup_ev =
-            format!(r#"{{"event":"meters","event":"lagged","dropped":7,"v":{PROTOCOL_VERSION}}}"#);
-        assert_eq!(
-            ServerMessage::parse(&dup_ev).unwrap(),
-            ServerMessage::Event(Event::Lagged { dropped: 7 })
-        );
-
-        // ShowMainWindow unit event round-trips through single-pass parser.
-        let show = Event::ShowMainWindow.to_line().unwrap();
-        assert_eq!(
-            ServerMessage::parse(&show).unwrap(),
-            ServerMessage::Event(Event::ShowMainWindow)
         );
     }
 }

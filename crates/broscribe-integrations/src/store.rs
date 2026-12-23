@@ -171,16 +171,9 @@ pub(crate) fn provider_photo_dir(dir: &Path, generation: u64) -> PathBuf {
     dir.join(PHOTOS_DIR).join(generation.to_string())
 }
 
-/// Creates `dir` (and parents) with mode 0700 on Unix.
+/// Creates `dir` (and parents) with mode 0700 on Unix, or tightens it.
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        b.mode(0o700);
-    }
-    b.create(dir).map_err(|e| IntegrationError::io(dir, e))
+    broscribe_core::fsutil::create_private_dirs(dir).map_err(|e| IntegrationError::io(dir, e))
 }
 
 /// Atomically replaces `path` with `bytes`, mode 0600 on Unix.
@@ -575,6 +568,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_account_folder_left_readable_by_others_is_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("account");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_json_private(&dir.join("state.json"), &AccountState::default()).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

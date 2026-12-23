@@ -525,16 +525,7 @@ pub(crate) fn hash_audio(f: &mut File, path: &Path) -> Result<(String, u64)> {
         hasher.update(&buf[..n]);
         bytes += n as u64;
     }
-    Ok((hex(&hasher.finalize()), bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    Ok((broscribe_core::schema::hex(&hasher.finalize()), bytes))
 }
 
 /// `samples[start..end]` for a range in seconds, clamped to the buffer.

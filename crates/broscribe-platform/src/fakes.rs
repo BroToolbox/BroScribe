@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::devices::{DeviceDetails, DeviceInfo, DeviceTransport};
 use crate::dictation::*;
+use crate::encoder::{AudioEncoder, EncodeSettings, EncodedTrack, EncoderTrack};
 use crate::follow_up::FollowUpLauncher;
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_range, needs_playable_cache,
 };
-use crate::system::check_web_url;
+use crate::priority::{PriorityClass, ProcessPriority};
+use crate::system::{ProcessUsage, ResourceUsage, check_web_url};
 use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
 
 use crate::{
@@ -26,6 +29,7 @@ use crate::{
 };
 
 use broscribe_core::lock;
+use serde_json::{Value, json};
 
 /// Writes an executable script at `path` for a test to start. A child process
 /// writes it: a descriptor open for writing in this process could leak into a
@@ -2390,6 +2394,258 @@ impl crate::DirLink for FakeDirLink {
             .remove(link)
             .map(drop)
             .ok_or_else(|| crate::links::not_a_link(link))
+    }
+}
+
+/// Test double: returns whatever `devices` holds.
+#[derive(Default)]
+pub struct FakeDeviceInfo {
+    pub devices: Mutex<Vec<DeviceDetails>>,
+    pub permissions: Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+impl FakeDeviceInfo {
+    pub fn new(devices: Vec<DeviceDetails>) -> Self {
+        Self {
+            devices: Mutex::new(devices),
+            permissions: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Replaces the device list (e.g. to simulate plugging in headphones).
+    pub fn set(&self, devices: Vec<DeviceDetails>) {
+        *self.devices.lock().unwrap_or_else(|e| e.into_inner()) = devices;
+    }
+
+    /// A device with the given role flags and otherwise plain values.
+    pub fn device(
+        id: &str,
+        transport: DeviceTransport,
+        input: bool,
+        output: bool,
+    ) -> DeviceDetails {
+        DeviceDetails {
+            id: id.into(),
+            name: id.into(),
+            manufacturer: String::new(),
+            transport,
+            output_data_source: None,
+            input_data_source: None,
+            nominal_rate: 48_000,
+            available_rates: vec![48_000],
+            input_channels: u32::from(input),
+            output_channels: if output { 2 } else { 0 },
+            is_default_input: input,
+            is_default_output: output,
+        }
+    }
+}
+
+impl DeviceInfo for FakeDeviceInfo {
+    fn devices(&self) -> Result<Vec<DeviceDetails>> {
+        Ok(self
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    fn permission_status(&self, permission: &str) -> Result<String> {
+        Ok(self
+            .permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(permission)
+            .cloned()
+            .unwrap_or_else(|| "not_determined".into()))
+    }
+
+    fn request_permission(&self, permission: &str) -> Result<String> {
+        self.permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(permission.into(), "granted".into());
+        Ok("granted".into())
+    }
+}
+
+/// Test encoder: writes the tracks losslessly as JSON; read them back with
+/// [`FakeEncodedDecoder`]. Every call is also recorded in `calls`.
+#[derive(Default)]
+pub struct FakeEncoder {
+    /// Titles of each `encode` call.
+    pub calls: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl AudioEncoder for FakeEncoder {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    fn extension(&self) -> &str {
+        "json"
+    }
+
+    fn encode(
+        &self,
+        out: &Path,
+        settings: &EncodeSettings,
+        tracks: &mut [EncoderTrack<'_>],
+    ) -> Result<Vec<EncodedTrack>> {
+        if out.exists() {
+            return Err(Error::AlreadyExists(out.display().to_string()));
+        }
+        let mut encoded = Vec::new();
+        let mut json_tracks = Vec::new();
+        let mut buf = vec![0.0f32; 4096];
+        for track in tracks.iter_mut() {
+            let mut samples = Vec::new();
+            loop {
+                let n = track.source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                samples.extend_from_slice(&buf[..n]);
+            }
+            encoded.push(EncodedTrack {
+                title: track.title.to_string(),
+                frames: samples.len() as u64,
+            });
+            json_tracks.push(json!({ "title": track.title, "samples": samples }));
+        }
+        let doc = json!({ "sample_rate": settings.sample_rate, "tracks": json_tracks });
+        std::fs::write(out, doc.to_string()).map_err(|e| Error::io_at(out, e))?;
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(encoded.iter().map(|t| t.title.clone()).collect());
+        Ok(encoded)
+    }
+}
+
+/// Reads files written by [`FakeEncoder`], one audio track per encoded track.
+#[derive(Default)]
+pub struct FakeEncodedDecoder;
+
+impl FakeEncodedDecoder {
+    fn load(path: &Path) -> Result<(u32, Vec<Vec<f32>>)> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
+        let doc: Value = serde_json::from_str(&text)
+            .map_err(|e| Error::Decode(format!("{}: {e}", path.display())))?;
+        let rate = doc["sample_rate"].as_u64().unwrap_or(0) as u32;
+        let tracks = doc["tracks"]
+            .as_array()
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|t| {
+                        t["samples"]
+                            .as_array()
+                            .map(|s| s.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((rate, tracks))
+    }
+
+    fn info(rate: u32, tracks: &[Vec<f32>], index: usize) -> MediaInfo {
+        MediaInfo {
+            sample_rate: rate,
+            channels: 1,
+            duration_s: tracks
+                .get(index)
+                .map(|t| t.len() as f64 / f64::from(rate.max(1))),
+            created_at: None,
+            audio_tracks: tracks.len() as u32,
+            container: "json".into(),
+            tracks: (0..tracks.len())
+                .map(|index| crate::TrackInfo {
+                    index,
+                    channels: 1,
+                    sample_rate: rate,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+}
+
+impl MediaDecoder for FakeEncodedDecoder {
+    fn name(&self) -> &str {
+        "fake-encoded"
+    }
+
+    fn probe(&self, path: &Path) -> Result<MediaInfo> {
+        let (rate, tracks) = Self::load(path)?;
+        Ok(Self::info(rate, &tracks, 0))
+    }
+
+    fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+        self.decode_track(path, 0, sink)
+    }
+
+    fn decode_track(&self, path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+        let (rate, tracks) = Self::load(path)?;
+        let track = tracks
+            .get(index)
+            .ok_or_else(|| Error::Decode(format!("{}: no audio track {index}", path.display())))?;
+        sink.format(rate)?;
+        sink.samples(track)?;
+        Ok(Self::info(rate, &tracks, index))
+    }
+}
+
+/// Test double for [`ResourceUsage`]: returns a fixed value, or an error
+/// when `usage` is `None` (platform cannot measure).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FakeResourceUsage {
+    pub usage: Option<ProcessUsage>,
+}
+
+impl ResourceUsage for FakeResourceUsage {
+    fn self_usage(&self) -> Result<ProcessUsage> {
+        self.usage
+            .ok_or_else(|| Error::Unsupported("resource usage is not measured here".into()))
+    }
+}
+
+/// Who asked for which class, in call order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorityCall {
+    Thread(PriorityClass),
+    Process(PriorityClass),
+}
+
+/// Records calls; changes nothing.
+#[derive(Default)]
+pub struct FakeProcessPriority {
+    pub calls: Mutex<Vec<PriorityCall>>,
+}
+
+impl FakeProcessPriority {
+    pub fn calls(&self) -> Vec<PriorityCall> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn record(&self, call: PriorityCall) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(call);
+    }
+}
+
+impl ProcessPriority for FakeProcessPriority {
+    fn set_current_thread(&self, class: PriorityClass) -> Result<()> {
+        self.record(PriorityCall::Thread(class));
+        Ok(())
+    }
+
+    fn set_current_process(&self, class: PriorityClass) -> Result<()> {
+        self.record(PriorityCall::Process(class));
+        Ok(())
     }
 }
 

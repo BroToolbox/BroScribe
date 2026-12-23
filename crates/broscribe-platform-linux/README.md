@@ -162,8 +162,9 @@ own-process cache.
    and the real daemon/UI pair under the same UID.
 
 Dependencies are Linux-target-only. PipeWire/libspa 0.10.1, AT-SPI 0.30.0,
-CPAL 0.18.2, x11rb 0.14.0, notify 8.2.2 and keyring 4.2.0 implement the named
+CPAL 0.18.2, x11rb 0.14.0 and keyring 4.2.0 implement the named
 OS facilities; zbus is pinned to 5.19.0, the generation shared by AT-SPI and
 Secret Service. async-io 2.6.0 provides bounded D-Bus waits, and futures
-provides the GPUI/channel bridge. The workspace lock must pass the
+provides the GPUI/channel bridge. The library watcher (inotify, notify 9) is
+shared with Windows and lives in `broscribe-platform-native`. The workspace lock must pass the
 repository's publish-age script.
