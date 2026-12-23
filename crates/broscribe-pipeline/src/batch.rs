@@ -1422,6 +1422,7 @@ impl Run<'_, '_> {
             .or_else(|| file_mtime(path))
             .unwrap_or_else(schema::now);
         let mut meeting = Meeting::new(env.lib.new_meeting_id()?, Source::Import, started_at);
+        meeting.started_at_known = entry.started_at.is_some();
         meeting.source_id = entry.source_id.clone();
         meeting.title = entry.title.clone().or_else(|| title_from_path(path));
         if entry.title.is_some() {
@@ -2786,10 +2787,17 @@ fn merge_metadata(
         m.title = Some(t.clone());
         m.title_source = Some(schema::TitleSource::User);
     }
-    if let Some(s) = entry.started_at
-        && derived_times.contains(&m.started_at)
-    {
-        m.started_at = s;
+    if let Some(s) = entry.started_at {
+        let known_before = m.known_start_and_offset();
+        // The same instant is taken too: its offset decides the day.
+        if m.started_at == s || derived_times.contains(&m.started_at) {
+            m.started_at = s;
+            m.started_at_known = true;
+        }
+        // Summaries and templates were written without this date.
+        if m.known_start_and_offset() != known_before {
+            m.set_generated_stale();
+        }
     }
     if m.languages.is_empty()
         && let Some(lang) = &entry.language

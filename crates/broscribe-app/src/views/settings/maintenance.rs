@@ -3605,6 +3605,8 @@ mod tests {
         )
         .unwrap();
         assert!(spec.irreversible);
+        let sharing = &spec.warning.as_ref().unwrap().1;
+        assert!(sharing.contains("can send meeting dates, transcript text"));
         assert!(spec.goes[0].1.contains("After the batch saves summaries"));
         assert!(spec.goes[0].1.contains("2 recordings due"));
         assert!(spec.goes[0].1.contains("7 days after the meeting started"));
