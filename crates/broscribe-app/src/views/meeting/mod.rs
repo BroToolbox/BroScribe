@@ -984,6 +984,8 @@ pub(crate) enum MeetingEditKind {
     SplitLine,
     MergeLines,
     Notes,
+    AddBookmark,
+    RemoveBookmark,
     KeepRecording,
     StopKeeping,
 }
@@ -1012,6 +1014,8 @@ impl MeetingEditKind {
             Self::SplitLine => Key::MeetingEditSplitLine,
             Self::MergeLines => Key::MeetingMergeTitle,
             Self::Notes => Key::MeetingNotesTitle,
+            Self::AddBookmark => Key::MeetingEditAddBookmark,
+            Self::RemoveBookmark => Key::MeetingEditRemoveBookmark,
             Self::KeepRecording => Key::MeetingEditKeepRecording,
             Self::StopKeeping => Key::MeetingEditStopKeeping,
         }
@@ -2772,6 +2776,7 @@ enum EditTarget {
     Title,
     Date,
     Notes,
+    Bookmarks,
     Merge,
     Replace,
     Tags,
@@ -14422,6 +14427,7 @@ mod tests {
             "Edit text…",
             "Merge with next line",
             "Split line…",
+            "Bookmark this line…",
             "Show only lines by Ana Silva",
             "Copy line",
         ];
@@ -17150,6 +17156,93 @@ mod lane_tests {
     }
 
     #[gpui::test]
+    fn a_line_is_bookmarked_with_a_label_and_the_bookmark_removed(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Bookmark;
+        use saved_transcript::Entry;
+        let mark = |at_s: f64, label: &str| Bookmark {
+            at_s,
+            label: Some(label.into()),
+        };
+        let (meeting, visual, app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.bookmarks = vec![mark(10., "First"), mark(40., "After the last line")];
+        });
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let id = meeting.read_with(visual, |view, _| view.meeting_id.clone());
+        let saved = || lib.load_meeting(&id).unwrap().bookmarks;
+        let open = |visual: &mut VisualTestContext| {
+            meeting.update_in(visual, |view, window, cx| {
+                view.set_tab(MeetingTab::Transcript, cx);
+                view.select_transcript_row(1, window, cx);
+            });
+            draw(visual);
+            visual.simulate_keystrokes("shift-f10");
+            let item = fixture::menu_item(visual, "Bookmark this line…").center();
+            visual.simulate_click(item, gpui::Modifiers::none());
+            draw(visual);
+        };
+        open(visual);
+        let required = ["Label (optional)", "Cancel", "Add bookmark"];
+        kit::assert_tab_region(visual, "Bookmark dialog", "bookmark-body", &required);
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(saved().len(), 2);
+
+        open(visual);
+        visual.simulate_input("Second");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+        let all = [
+            mark(10., "First"),
+            mark(10., "Second"),
+            mark(40., "After the last line"),
+        ];
+        assert_eq!(saved(), all);
+
+        // Only the first line's speaker is shown, and there is no recording.
+        meeting.update_in(visual, |view, window, cx| {
+            let line = &view.data.as_ref().unwrap().lines[0];
+            let speaker = saved_transcript::line_speaker_key(line);
+            view.set_transcript_speaker(&speaker, window, cx);
+            assert!(matches!(view.playable(), Playable::Nothing));
+        });
+        for (index, button) in [(1, "marker-show-1"), (2, "marker-show-2")] {
+            meeting.update_in(visual, |view, window, cx| {
+                view.set_tab(MeetingTab::Overview, cx);
+                view.focus_about(about::Section::Timeline, window, cx);
+            });
+            kit::dialog_gate::click(visual, button, gpui::Role::Button);
+            meeting.update_in(visual, |view, window, _| {
+                assert!(view.transcript_visible());
+                let row = view.transcript_cursor.unwrap();
+                assert_eq!(view.transcript_entries[row], Entry::Marker(index));
+                assert!(view.transcript_rows[row].is_focused(window));
+            });
+        }
+
+        kit::dialog_gate::click(visual, "marker-remove-1", gpui::Role::Button);
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[0].clone(), all[2].clone()]);
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("bookmarks-status")).1,
+            "Bookmark removed."
+        );
+        for left in [&all[..], &[all[0].clone(), all[2].clone()][..]] {
+            meeting.update_in(visual, |view, window, cx| {
+                view.replay_edit(false, window, cx)
+            });
+            visual.run_until_parked();
+            assert_eq!(saved(), left);
+        }
+    }
+
+    #[gpui::test]
     fn playable_notes_start_at_the_same_left_edge_at_largest(cx: &mut TestAppContext) {
         use broscribe_core::schema::{Bookmark, Note};
         let dir = tempfile::tempdir().unwrap();
@@ -17197,10 +17290,16 @@ mod lane_tests {
             visual.debug_bounds("about-marker-0").unwrap().left(),
             visual.debug_bounds("about-marker-1").unwrap().left()
         );
-        visual.simulate_keystrokes("tab");
-        assert!(focused(visual, "overview-marker-0"));
-        visual.simulate_keystrokes("tab");
-        assert!(focused(visual, "overview-marker-1"));
+        for stop in [
+            "overview-marker-0",
+            "marker-show-0",
+            "marker-remove-0",
+            "overview-marker-1",
+            "marker-show-1",
+        ] {
+            visual.simulate_keystrokes("tab");
+            assert!(focused(visual, stop), "{stop}");
+        }
     }
 
     #[gpui::test]

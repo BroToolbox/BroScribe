@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::index::Index;
 use crate::retention::{delete_after, legacy_storage_status};
 use crate::schema::{
-    Action, ActionOwner, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
+    Action, ActionOwner, Bookmark, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
 };
 use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 
@@ -264,6 +264,63 @@ pub fn edit_action(
         super::save_action_and_index(tx, index, &mut meeting)?;
     }
     Ok(action)
+}
+
+/// Longest label of a bookmark added to a saved meeting, in characters.
+pub const BOOKMARK_LABEL_MAX_CHARS: usize = 500;
+
+/// Adds a bookmark at `at_s` of the recording or, with `remove`, takes away
+/// the one there with this label. Bookmarks are part of what a summary is
+/// made from, so the meeting's generated results become out of date.
+pub fn edit_bookmark(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &MeetingId,
+    at_s: f64,
+    label: Option<&str>,
+    remove: bool,
+) -> Result<Bookmark> {
+    let mut meeting = tx.load_meeting(id)?;
+    let bookmark = if remove {
+        let label = label.unwrap_or_default();
+        // A time read as JSON can differ from the stored one in its last bit.
+        let i = meeting
+            .bookmarks
+            .iter()
+            .position(|b| {
+                (b.at_s - at_s).abs() < 0.001 && b.label.as_deref().unwrap_or_default() == label
+            })
+            .ok_or_else(|| Error::Service {
+                code: "bookmark_changed",
+                message: "This bookmark is no longer there. Reload and try again.".into(),
+            })?;
+        meeting.bookmarks.remove(i)
+    } else {
+        let end = meeting.segments.iter().map(|s| s.end);
+        let end = end.fold(meeting.duration_s, f64::max);
+        if !(0.0..=end).contains(&at_s) {
+            return Err(Error::InvalidInput(
+                "The bookmark must be within the recording.".into(),
+            ));
+        }
+        let label = label.unwrap_or_default().split_whitespace();
+        let label = label.collect::<Vec<_>>().join(" ");
+        if label.chars().count() > BOOKMARK_LABEL_MAX_CHARS || label.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "A bookmark label has at most {BOOKMARK_LABEL_MAX_CHARS} characters and no control characters."
+            )));
+        }
+        let bookmark = Bookmark {
+            at_s,
+            label: (!label.is_empty()).then_some(label),
+        };
+        let i = meeting.bookmarks.partition_point(|b| b.at_s <= at_s);
+        meeting.bookmarks.insert(i, bookmark.clone());
+        bookmark
+    };
+    meeting.set_generated_stale();
+    save_and_index(tx, index, &mut meeting)?;
+    Ok(bookmark)
 }
 
 /// Largest Saved Notes body, in bytes.

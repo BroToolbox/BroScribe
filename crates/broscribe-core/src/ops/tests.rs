@@ -8286,6 +8286,83 @@ fn saved_notes_can_be_undone_and_redone() {
     assert_eq!(body().as_deref(), Some("typed since"));
 }
 
+// ---- Bookmarks ----
+
+#[test]
+fn bookmark_edits_can_be_undone_and_make_generated_results_out_of_date() {
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.template_results.push(
+        serde_json::from_value(serde_json::json!({
+            "template_id": "synthetic",
+            "template_name": "Synthetic",
+            "instructions_sha256": "",
+            "markdown": "Synthetic result",
+            "provider": "test",
+            "model": null,
+            "created_at": m.started_at,
+        }))
+        .unwrap(),
+    );
+    m.template_results[0].attribution_revision = attribution_revision(&m);
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let edit = |at_s: f64, label: Option<&str>, remove: bool| {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                edit_bookmark(tx, index, &mid(MA), at_s, label, remove)
+            })
+        })
+        .map(|(_, receipt)| receipt.unwrap())
+    };
+    let shown = || {
+        let meeting = lib.load_meeting(&mid(MA)).unwrap();
+        let labels: Vec<_> = meeting
+            .bookmarks
+            .iter()
+            .map(|b| (b.at_s, b.label.clone().unwrap_or_default()))
+            .collect();
+        (labels, meeting.template_results[0].stale)
+    };
+    let mark = |at_s: f64, label: &str| (at_s, label.to_owned());
+    let fresh = || {
+        with_index(&lib, |tx, index| {
+            let mut meeting = tx.load_meeting(&mid(MA))?;
+            meeting.template_results[0].stale = false;
+            save_and_index(tx, index, &mut meeting)
+        })
+        .unwrap();
+    };
+    assert_eq!(shown(), (vec![], false));
+
+    edit(4.0, Some("  Second\n moment "), false).unwrap();
+    assert_eq!(shown(), (vec![mark(4.0, "Second moment")], true));
+    // Two at the same time stay apart, and one after the last line is kept.
+    edit(4.0, None, false).unwrap();
+    edit(60.0, Some("End"), false).unwrap();
+    let all = vec![mark(4.0, "Second moment"), mark(4.0, ""), mark(60.0, "End")];
+    assert_eq!(shown().0, all);
+    assert!(md(&lib, MA).contains("Bookmark: Second moment"));
+
+    fresh();
+    let mut removed = edit(4.0, Some("Second moment"), true).unwrap();
+    let left = vec![mark(4.0, ""), mark(60.0, "End")];
+    assert_eq!(shown(), (left.clone(), true));
+    fresh();
+    removed.replay(&lib, false).unwrap();
+    assert_eq!(shown(), (all, true));
+    removed.replay(&lib, true).unwrap();
+    assert_eq!(shown().0, left);
+
+    let code = |result: Result<ReviewEdit>| result.err().unwrap().code().to_owned();
+    assert_eq!(
+        code(edit(4.0, Some("Second moment"), true)),
+        "bookmark_changed"
+    );
+    for at_s in [-1.0, 60.5, f64::NAN] {
+        assert_eq!(code(edit(at_s, None, false)), "invalid_input");
+    }
+    assert_eq!(shown().0, left);
+}
+
 // ---- "N speakers to check" ----
 
 /// Speakers that cover every placement: unnamed, suggested, confirmed,

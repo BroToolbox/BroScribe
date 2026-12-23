@@ -433,6 +433,7 @@ struct MeetingState {
     title: Title,
     tags: Tags,
     notes_body: Option<String>,
+    bookmarks: Vec<schema::Bookmark>,
     actions: Option<(DateTime<FixedOffset>, Vec<schema::Action>)>,
     namespace: String,
     speaker_forget_revisions: BTreeMap<SpeakerId, String>,
@@ -452,6 +453,7 @@ impl MeetingState {
             title: saved_title(meeting),
             tags: saved_tags(meeting),
             notes_body: meeting.notes_body.clone(),
+            bookmarks: meeting.bookmarks.clone(),
             actions: meeting
                 .enrichment
                 .as_ref()
@@ -475,6 +477,7 @@ struct MeetingChange {
     title: Option<Change<Title>>,
     tags: Option<Change<Tags>>,
     notes_body: Option<Change<Option<String>>>,
+    bookmarks: Option<Change<Vec<schema::Bookmark>>>,
     actions: Vec<Change<schema::Action>>,
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
@@ -606,6 +609,7 @@ impl MeetingChange {
             title: Change::between(before.title, after.title),
             tags: Change::between(before.tags, after.tags),
             notes_body: Change::between(before.notes_body, after.notes_body),
+            bookmarks: Change::between(before.bookmarks, after.bookmarks),
             actions,
             actions_revision,
             namespace: before.namespace,
@@ -632,7 +636,10 @@ impl MeetingChange {
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
         };
-        (change.notes_body.is_some() || change.has_non_notes_changes()).then_some(change)
+        (change.notes_body.is_some()
+            || change.bookmarks.is_some()
+            || change.has_non_notes_changes())
+        .then_some(change)
     }
 
     fn has_non_notes_changes(&self) -> bool {
@@ -756,6 +763,7 @@ impl MeetingChange {
             (meeting.tags, meeting.tags_removed) = tags;
         }
         replace(&self.notes_body, &mut meeting.notes_body, redo, retry)?;
+        replace(&self.bookmarks, &mut meeting.bookmarks, redo, retry)?;
         if let Some(revision) = self.actions_revision {
             let e = meeting
                 .enrichment
@@ -3243,7 +3251,10 @@ impl ReviewEdit {
             {
                 live_identity::refresh_review_notes(&mut meeting, names);
             }
-            if change.affects_identity() || !change.segments.is_empty() {
+            if change.affects_identity()
+                || !change.segments.is_empty()
+                || change.bookmarks.is_some()
+            {
                 meeting.set_generated_stale();
             }
             if self.merge.is_none() {

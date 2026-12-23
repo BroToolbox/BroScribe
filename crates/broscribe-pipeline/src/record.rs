@@ -2003,6 +2003,11 @@ pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerI
     new.tags_removed = old.tags_removed.clone();
     // Saved Notes are the user's own words and live only in the record.
     new.notes_body.clone_from(&old.notes_body);
+    // So are the saved bookmarks. The journal only adds those made since the
+    // earlier pass. They can be in its last second: a pause stops the clock.
+    new.bookmarks
+        .retain(|mark| mark.at_s > old.duration_s - 1.0 && !old.bookmarks.contains(mark));
+    new.bookmarks.splice(..0, old.bookmarks.iter().cloned());
     new.live_attributions.clone_from(&old.live_attributions);
     ops::carry_live_speaker_overrides(old, new);
     carry_caption_participants(old, new);
@@ -3544,6 +3549,40 @@ mod tests {
         preserve_review(&old, &mut final_meeting);
         assert_eq!(final_meeting.title, old.title);
         assert_eq!(final_meeting.title_source, old.title_source);
+    }
+
+    #[test]
+    fn record_finalization_keeps_edited_bookmarks_and_adds_later_ones() {
+        let mark = |at_s: f64, label: &str| Bookmark {
+            at_s,
+            label: Some(label.into()),
+        };
+        let fixture = Fixture::new();
+        let mut old = Meeting::new(
+            fixture.lib.new_meeting_id().unwrap(),
+            Source::Recording,
+            schema::now(),
+        );
+        old.duration_s = 60.0;
+        // The provisional had "removed" too; the user took it away.
+        old.bookmarks = vec![mark(10.0, "added by hand"), mark(20.0, "kept")];
+        let mut final_meeting = Meeting::new(old.id.clone(), Source::Recording, schema::now());
+        final_meeting.bookmarks = vec![
+            mark(15.0, "removed"),
+            mark(20.0, "kept"),
+            mark(59.9, "while paused"),
+            mark(80.0, "later"),
+        ];
+        preserve_review(&old, &mut final_meeting);
+        assert_eq!(
+            final_meeting.bookmarks,
+            [
+                mark(10.0, "added by hand"),
+                mark(20.0, "kept"),
+                mark(59.9, "while paused"),
+                mark(80.0, "later"),
+            ]
+        );
     }
 
     #[test]

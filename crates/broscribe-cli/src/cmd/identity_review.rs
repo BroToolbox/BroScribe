@@ -163,6 +163,13 @@ enum SessionCommand {
         body: Option<String>,
         revision: Option<String>,
     },
+    Bookmark {
+        meeting: broscribe_core::MeetingId,
+        at_s: f64,
+        label: Option<String>,
+        #[serde(default)]
+        remove: bool,
+    },
     EditTranscriptText {
         meeting: broscribe_core::MeetingId,
         #[serde(default)]
@@ -463,6 +470,16 @@ fn session_command(
                         "notes_set": saved.notes_body.is_some(),
                         "notes_revision": ops::notes_body_revision(&saved),
                     })
+                }
+                SessionCommand::Bookmark {
+                    meeting,
+                    at_s,
+                    label,
+                    remove,
+                } => {
+                    let bookmark =
+                        ops::edit_bookmark(tx, index, &meeting, at_s, label.as_deref(), remove)?;
+                    json!({ "meeting_id": meeting, "bookmark": bookmark, "removed": remove })
                 }
                 SessionCommand::AttributeLines {
                     meeting,

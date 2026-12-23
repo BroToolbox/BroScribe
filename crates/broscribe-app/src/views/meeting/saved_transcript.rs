@@ -3267,6 +3267,13 @@ impl MeetingView {
                             })
                     })
                     .separator()
+                    .item(
+                        command(
+                            i18n::t_in(locale, Key::MeetingLineMenuBookmark).into(),
+                            Self::bookmark_line,
+                        )
+                        .icon(IconName::Bookmark),
+                    )
                     .when(has_speakers, |menu| {
                         menu.item(
                             command(speaker_filter.into(), |this, ix, window, cx| {
@@ -3453,6 +3460,8 @@ impl MeetingView {
                     let kind = i18n::t_in(locale, marker.kind);
                     let spoken = spoken_position_in(locale, at);
                     let stamp = format_clock(at);
+                    let name = marker.label(locale, spoken.clone());
+                    let show = i18n::t_in(locale, Key::MeetingVoiceShowTranscript);
                     let time = if matches!(self.playable(), Playable::Nothing) {
                         div()
                             .text_role(TextRole::Caption)
@@ -3502,7 +3511,7 @@ impl MeetingView {
                             div()
                                 .id(("about-marker", index))
                                 .debug_selector(move || format!("about-marker-{index}"))
-                                .spoken(Role::Note, marker.label(locale, spoken))
+                                .spoken(Role::Note, name.clone())
                                 .flex()
                                 .flex_wrap()
                                 .items_baseline()
@@ -3521,8 +3530,191 @@ impl MeetingView {
                                 })),
                         )
                         .child(div().flex_none().child(time))
+                        .child(
+                            button(
+                                ("marker-show", index),
+                                "",
+                                true,
+                                cx,
+                                move |this: &mut Self, window, cx| {
+                                    this.show_marker(index, window, cx)
+                                },
+                            )
+                            .icon(IconName::List)
+                            .ghost()
+                            .small()
+                            .tooltip(show)
+                            .accessibility_label(format!("{show} · {name}")),
+                        )
+                        .when(!marker.is_note(), |row| {
+                            let label = marker.text.clone();
+                            let remove = i18n::t_in(locale, Key::MeetingBookmarkRemove);
+                            row.child(
+                                button(
+                                    ("marker-remove", index),
+                                    "",
+                                    self.busy.is_none(),
+                                    cx,
+                                    move |this: &mut Self, window, cx| {
+                                        let target = EditTarget::Bookmarks;
+                                        this.edit_bookmark(
+                                            target,
+                                            at,
+                                            label.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )
+                                .icon(IconName::Trash)
+                                .ghost()
+                                .small()
+                                .tooltip(remove)
+                                .accessibility_label(format!("{remove} · {name}")),
+                            )
+                        })
                 }))
         })
+    }
+
+    /// Shows the marker's own row, whatever else is at that time. Never plays.
+    fn show_marker(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let marker = Entry::Marker(index);
+        if let Some(row) = self.transcript_entries.iter().position(|e| *e == marker) {
+            self.set_tab(MeetingTab::Transcript, cx);
+            self.following_transcript = false;
+            self.select_entry(row, window, cx);
+        }
+    }
+
+    /// Asks for the optional label of a bookmark at this line.
+    fn bookmark_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.data.as_ref().and_then(|data| data.lines.get(ix)) else {
+            return;
+        };
+        let Some(row) = self.transcript_row(ix) else {
+            return;
+        };
+        let at = line.start;
+        let target = EditTarget::Line(line.segment_ids.clone());
+        let opener = self.transcript_rows[row].clone();
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let view = cx.weak_entity();
+        let initial = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            let locale = i18n::locale(cx);
+            let title = i18n::fmt_in(
+                locale,
+                Key::PanelLiveMarkAt,
+                &[
+                    ("kind", i18n::t_in(locale, Key::MeetingLineBookmark)),
+                    ("position", &format_clock(at)),
+                ],
+            );
+            // Stays open, with the label, while another edit is being saved.
+            let save = {
+                let (view, input, target) = (view.clone(), input.clone(), target.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    view.update(cx, |view, cx| {
+                        let free = view.busy.is_none();
+                        if free {
+                            let label = Some(input.read(cx).value().to_string());
+                            view.edit_bookmark(target.clone(), at, label, false, window, cx);
+                        }
+                        free
+                    })
+                    .unwrap_or(true)
+                }
+            };
+            let enter = save.clone();
+            let opener = opener.clone();
+            dialog
+                // BroScribe's dialogs stand on the popover ground, not the desk.
+                .bg(cx.theme().popover)
+                .title(kit::dialog_heading("bookmark-heading", title))
+                .width(window.rem_size() * 27.5)
+                .entrance(gpui::component::dialog::DialogEntrance::None)
+                .overlay_closable(false)
+                .close_button(false)
+                .on_ok(move |_, window, cx| enter(window, cx))
+                .on_close(move |_, window, cx| opener.focus(window, cx))
+                .scroll_body(
+                    "bookmark-body",
+                    kit::field(
+                        "bookmark-label-title",
+                        i18n::t_in(locale, Key::MeetingBookmarkLabel),
+                        None,
+                        |label| Input::new(&input).aria_label(label),
+                        cx,
+                    ),
+                )
+                .footer(kit::confirm_actions(
+                    Button::new("bookmark-cancel")
+                        .label(i18n::t_in(locale, Key::CommonCancel))
+                        .outline()
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    Button::new("bookmark-save")
+                        .label(i18n::t_in(locale, Key::MeetingBookmarkAdd))
+                        .map(|button| kit::primary(button, false, cx))
+                        .on_click(move |_, window, cx| {
+                            if save(window, cx) {
+                                window.close_dialog(cx);
+                            }
+                        }),
+                    cx,
+                ))
+        });
+    }
+
+    fn edit_bookmark(
+        &mut self,
+        target: EditTarget,
+        at: f64,
+        label: Option<String>,
+        remove: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        let (kind, done) = if remove {
+            (
+                MeetingEditKind::RemoveBookmark,
+                Key::MeetingEditBookmarkRemoved,
+            )
+        } else {
+            (MeetingEditKind::AddBookmark, Key::MeetingEditBookmarkAdded)
+        };
+        let history_target = target.clone();
+        self.run_write_then(
+            target,
+            Key::MeetingWaitSave,
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    ops::record_review_edit(tx, index, &model, |tx, index| {
+                        ops::edit_bookmark(tx, index, &id, at, label.as_deref(), remove)
+                    })
+                })
+            },
+            move |view, result, window, cx| match result {
+                Ok((_, receipt)) => {
+                    view.remember_identity(history_target, kind, receipt);
+                    if remove {
+                        // The button that had the focus goes with its row.
+                        view.about_section_focus[about::Section::Timeline as usize]
+                            .focus(window, cx);
+                    }
+                    Notice::Done(done)
+                }
+                Err(e) => Notice::failed(Key::MeetingFailureBookmark, &e),
+            },
+        );
     }
 
     fn line_live_names(

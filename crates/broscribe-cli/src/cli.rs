@@ -2271,8 +2271,21 @@ pub(crate) enum MeetingCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// List the bookmarks and notes taken while recording, in recording-time order.
+    /// List the bookmarks and recording notes, in recording-time order.
     Timeline { meeting: String },
+    /// Bookmark a moment of a saved meeting, or remove a bookmark.
+    Bookmark {
+        meeting: String,
+        /// Position (seconds or HH:MM:SS); to remove, as `timeline` shows it.
+        #[arg(long)]
+        at: String,
+        /// Words shown with the bookmark; to remove, the ones it has.
+        #[arg(long)]
+        label: Option<String>,
+        /// Remove the bookmark at this position with this label.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Replace or clear the meeting's Saved Notes (free text kept on this
     /// device, never sent to a provider). Read them with `show`.
     Notes {

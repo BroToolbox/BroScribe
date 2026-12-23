@@ -342,6 +342,28 @@ fn markers(m: &broscribe_core::schema::Meeting) -> Vec<Marker<'_>> {
     rows
 }
 
+pub(super) fn bookmark(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    at: &str,
+    label: Option<&str>,
+    remove: bool,
+) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let id = super::meeting_id(meeting)?;
+    let at_s = parse_clock(at)?;
+    let bookmark = ops::with_index(&lib, |tx, index| {
+        ops::edit_bookmark(tx, index, &id, at_s, label, remove)
+    })?;
+    ctx.emit(
+        json!({ "meeting_id": id, "bookmark": bookmark, "removed": remove }),
+        |out| {
+            let done = if remove { "Removed" } else { "Added" };
+            writeln!(out, "{done} the bookmark at {}.", format_hms(bookmark.at_s))
+        },
+    )
+}
+
 pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
