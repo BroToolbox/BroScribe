@@ -16,7 +16,7 @@ use gpui::{
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
 use super::filter_picker::FilterPicker;
-use super::{ActionsView, Pane, data};
+use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
 use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
 use crate::ui::select::{OptionItem, Picker};
@@ -382,11 +382,12 @@ impl ActionsView {
         let catalog = self.editor_catalog(cx);
         let owner = t(Key::ActionsOwner);
         let mut owners = catalog.map(|c| c.owners.clone()).unwrap_or_default();
+        let unlinked = key_id(Key::ActionsNoOwner);
         let mut chosen = editor.owner.as_ref().map_or("", PersonId::as_str);
         if editor.unlinked_owner
             && let Some(label) = editor.shown.as_ref().and_then(|item| item.owner.as_ref())
         {
-            chosen = Key::ActionsNoOwner.id();
+            chosen = &unlinked;
             owners = std::iter::once(OptionItem::new(chosen, label.clone()))
                 .chain(owners.iter().cloned())
                 .collect();
@@ -398,7 +399,7 @@ impl ActionsView {
             .iter()
             .map(|(key, _)| *key)
             .chain([Key::MeetingActionChooseDate])
-            .map(|key| OptionItem::new(key.id(), t(key)))
+            .map(|key| OptionItem::new(key_id(key), t(key)))
             .collect();
         let selected = editor
             .preset
@@ -481,7 +482,7 @@ impl ActionsView {
                             if let Some(editor) = &mut this.editor {
                                 editor.owner = PersonId::parse(value).ok();
                                 editor.default_owner = false;
-                                editor.unlinked_owner = value == Key::ActionsNoOwner.id();
+                                editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
                                 cx.notify();
                             }
                         },
@@ -492,14 +493,14 @@ impl ActionsView {
                                 "action-edit-due",
                                 t(Key::ActionsDue),
                                 dates,
-                                selected.id(),
+                                key_id(selected),
                                 cx,
                                 move |this, value, window, cx| {
                                     if let Some(editor) = &mut this.editor {
                                         // A preset removes the field.
                                         editor.date.update(cx, |date, cx| date.close(window, cx));
                                         let chosen =
-                                            choices.iter().find(|entry| entry.0.id() == value);
+                                            choices.iter().find(|entry| key_id(entry.0) == value);
                                         if chosen.is_none() {
                                             // Start from the deadline in effect.
                                             let today = Local::now().date_naive();

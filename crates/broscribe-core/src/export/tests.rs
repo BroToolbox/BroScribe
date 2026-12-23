@@ -294,6 +294,27 @@ fn a_stale_enrichment_marks_its_sections() {
 }
 
 #[test]
+fn an_export_hashes_the_transcript_once_for_all_its_results() {
+    use crate::index::windows::{meeting_window_revision, window_revisions};
+
+    let mut m = meeting();
+    let revision = meeting_window_revision(&m);
+    m.enrichment.as_mut().unwrap().revision = revision.clone();
+    for result in &mut m.template_results {
+        result.revision = revision.clone();
+    }
+    for format in [
+        ExportFormat::Markdown,
+        ExportFormat::Text,
+        ExportFormat::Json,
+    ] {
+        let before = window_revisions();
+        render_export(&m, &people(), &all(), format, true).unwrap();
+        assert_eq!(window_revisions() - before, 1, "{format:?}");
+    }
+}
+
+#[test]
 fn absent_sections_are_omitted_and_reported() {
     // A template result without any enrichment still exports, names resolved.
     let mut m = meeting();

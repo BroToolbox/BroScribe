@@ -737,3 +737,198 @@ fn identities_are_given_to_older_indexes_and_renewed_by_upgrades() {
     drop(upgraded);
     assert!(pending(&lib).rebuild);
 }
+
+/// A person's limited listing and its pages are the start of the full one,
+/// whichever plan reads them: someone frequent, someone frequent only in the
+/// oldest meeting, someone rare with a corrected line, nobody, and everyone.
+#[test]
+fn limited_person_listings_are_prefixes_of_the_full_listing() {
+    let (_tmp, lib) = paging_library();
+    let mut old = Meeting::new(mid("m-000009"), Source::Import, ts("2020-01-01T09:00:00Z"));
+    old.app = Some("Team Calls".into());
+    old.speakers = vec![
+        speaker(1, Some(CAIO), Assignment::Confirmed, 10.0, None),
+        speaker(2, Some(ANA), Assignment::Auto, 10.0, None),
+    ];
+    // 257 lines are Caio's: the fewest read in date order.
+    old.segments = (0..516)
+        .map(|i| seg(i, Some(1 + i % 2), f64::from(i), "status line"))
+        .collect();
+    let line = crate::ops::segment_fingerprint(&old.segments[4]);
+    old.utterance_people.push(crate::schema::UtterancePerson {
+        track: line.track,
+        start: line.start,
+        end: line.end,
+        text_sha256: line.text_sha256,
+        person_id: pid(BRUNO),
+        at: old.started_at,
+        live_decision: None,
+    });
+    lib.write(|tx| {
+        tx.create_meeting_dir(&old)?;
+        tx.save_meeting(&old)
+    })
+    .unwrap();
+    rebuild(&lib);
+    let r = reader(&lib);
+    let filters = [
+        SearchQuery::default(),
+        SearchQuery {
+            since: Some(ts("2026-01-01T00:00:00Z")),
+            ..Default::default()
+        },
+        SearchQuery {
+            source: Some(Source::Import),
+            ..Default::default()
+        },
+        SearchQuery {
+            source: Some(Source::Recording),
+            ..Default::default()
+        },
+        SearchQuery {
+            app: Some("team calls".into()),
+            ..Default::default()
+        },
+    ];
+    for (who, counts) in [
+        (Some(ANA), [271, 13, 259, 12, 258]),
+        (Some("aninha"), [271, 13, 259, 12, 258]),
+        (Some(CAIO), [257, 0, 257, 0, 257]),
+        (Some(BRUNO), [3, 2, 2, 1, 1]),
+        (Some("nobody"), [0; 5]),
+        (None, [534, 18, 520, 14, 516]),
+    ] {
+        for (filter, count) in filters.iter().zip(counts) {
+            let q = SearchQuery {
+                person: who.map(Into::into),
+                ..filter.clone()
+            };
+            let full = r.search(&q).unwrap();
+            assert_eq!(full.len(), count, "{q:?}");
+            for limit in [1, 14, 500, 1000] {
+                let limited = SearchQuery {
+                    limit: Some(limit),
+                    ..q.clone()
+                };
+                let hits = r.search(&limited).unwrap();
+                assert_eq!(hits, full[..limit.min(count)], "{limited:?}");
+            }
+            assert_eq!(all_pages(150, |p| r.search_page(&q, p)), full, "{q:?}");
+        }
+    }
+}
+
+/// Searching one meeting returns the library's matches in it, in the same
+/// order, also once its rows were written again after everyone else's.
+#[test]
+fn matches_in_one_meeting_are_the_librarys_matches_there() {
+    let (_tmp, lib) = paging_library();
+    let mut writer = Index::open(lib.root()).unwrap();
+    let mut again = many_meetings().remove(2);
+    again
+        .segments
+        .insert(0, seg(9, Some(1), 0.0, "line of budget"));
+    let silent = Meeting::new(mid("m-000009"), Source::Import, ts("2020-01-01T09:00:00Z"));
+    lib.write(|tx| {
+        tx.save_meeting(&again)?;
+        writer.upsert_meeting(tx, &again)?;
+        tx.create_meeting_dir(&silent)?;
+        tx.save_meeting(&silent)?;
+        writer.upsert_meeting(tx, &silent)
+    })
+    .unwrap();
+    let r = reader(&lib);
+    for words in ["budget", "budget line", "budget-line"] {
+        let library = r.search(&text(words)).unwrap();
+        for meeting in r.meeting_ids().unwrap() {
+            let mut expected = library.clone();
+            expected.retain(|h| h.meeting_id == meeting);
+            let q = SearchQuery {
+                meeting: Some(meeting.clone()),
+                ..text(words)
+            };
+            assert_eq!(r.search(&q).unwrap(), expected, "{words} {meeting}");
+            assert_eq!(all_pages(1, |p| r.search_page(&q, p)), expected);
+            let best = r.search_best_meeting_hits(&q, &HashSet::new(), 5).unwrap();
+            assert!(best.iter().map(|(_, h)| h).eq(expected.first()));
+            let mut hybrid = r
+                .search(&SearchQuery {
+                    mode: SearchMode::Hybrid,
+                    ..q.clone()
+                })
+                .unwrap();
+            hybrid.iter_mut().for_each(|h| h.score = None);
+            assert!(hybrid.iter().all(|h| expected.contains(h)));
+            assert_eq!(hybrid.is_empty(), expected.is_empty());
+            let limited = SearchQuery {
+                limit: Some(2),
+                ..q
+            };
+            let head = expected.len().min(2);
+            assert_eq!(r.search(&limited).unwrap(), expected[..head]);
+        }
+    }
+}
+
+/// Actions and decisions of many meetings, whose names and topics are read
+/// together, are each meeting's own.
+#[test]
+fn generated_items_keep_their_meetings_names_and_topics() {
+    let (_tmp, lib) = setup();
+    let who = [ANA, BRUNO, CAIO];
+    let names = ["Ana Example", "Bruno Sample", "Caio Demo"];
+    lib.write(|tx| {
+        for (i, day) in [3, 2, 1].into_iter().enumerate() {
+            let id = mid(&format!("m-00010{i}"));
+            let started = ts(&format!("2026-11-0{day}T09:00:00Z"));
+            let mut m = Meeting::new(id, Source::Recording, started);
+            m.speakers = vec![
+                speaker(1, Some(who[i]), Assignment::Confirmed, 10.0, None),
+                speaker(2, None, Assignment::None, 5.0, None),
+            ];
+            let mut m = with_enrichment(m, "fake", None, None, false, "2026-11-15T10:00:00Z");
+            let e = m.enrichment.as_mut().unwrap();
+            e.line_people.insert("P1".into(), pid(who[(i + 1) % 3]));
+            e.topics = vec![format!("topic {i}"), "shared".into()];
+            let items = serde_json::json!([
+                {"id": "x1", "text": "{{S1}} asks {{S2}}", "by_speaker": "S1",
+                 "owner_speaker": "S1", "due": format!("2026-12-0{day}")},
+                {"id": "x2", "text": "{{P1}} agrees", "by_name": "P1", "owner_name": "P1"},
+            ]);
+            e.actions = serde_json::from_value(items.clone()).unwrap();
+            e.decisions = serde_json::from_value(items).unwrap();
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    rebuild(&lib);
+    let r = reader(&lib);
+    let actions = r.list_actions(&ActionQuery::default()).unwrap();
+    let decisions = r.list_decisions(&DecisionQuery::default()).unwrap();
+    assert_eq!((actions.len(), decisions.len()), (6, 6));
+    for i in 0..3 {
+        let (speaker, line) = (names[i], names[(i + 1) % 3]);
+        let expected = [
+            (format!("{speaker} asks Voice 2"), who[i], speaker),
+            (format!("{line} agrees"), who[(i + 1) % 3], line),
+        ];
+        for (n, (text, person, name)) in expected.into_iter().enumerate() {
+            let (a, d) = (&actions[2 * i + n], &decisions[2 * i + n]);
+            assert_eq!((&a.text, &d.text), (&text, &text));
+            assert_eq!(
+                (a.owner.as_deref(), d.by.as_deref()),
+                (Some(name), Some(name))
+            );
+            assert_eq!(a.owner_person_id, Some(pid(person)));
+            assert_eq!(d.by_person_id, Some(pid(person)));
+            assert_eq!(d.topics, [format!("topic {i}"), "shared".into()]);
+        }
+    }
+    let q = ActionQuery::default();
+    assert_eq!(all_pages(4, |p| r.list_actions_page(&q, p)), actions);
+    let (total, preview) = r.open_action_preview(pid(ANA), 5).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(preview, [actions[0].clone(), actions[5].clone()]);
+}
