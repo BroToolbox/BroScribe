@@ -3317,7 +3317,7 @@ impl SetupAssistant {
     }
 
     pub(crate) fn set_up_later(&mut self, cx: &mut Context<Self>) {
-        if self.advancing {
+        if self.advancing || self.policy_saving {
             return;
         }
         if !should_show_first_run(self.state.read(cx).config()) {
@@ -5591,7 +5591,7 @@ impl SetupAssistant {
     }
 
     fn set_detect_policy(&mut self, app: String, policy: &'static str, cx: &mut Context<Self>) {
-        if self.policy_saving {
+        if self.policy_saving || self.advancing {
             return;
         }
         self.policy_saving = true;
@@ -12429,7 +12429,6 @@ mod tests {
         ) {
             use std::sync::Mutex;
             /// The recording agent, as the CLI reports it.
-            #[derive(Default)]
             struct Agent {
                 rules: BTreeMap<String, String>,
                 reloads: bool,
@@ -12478,6 +12477,13 @@ mod tests {
             });
             visual.simulate_resize(gpui::size(px(800.), px(900.)));
             visual.run_until_parked();
+            let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let _closed = visual.update(|_, cx| {
+                let closed = closed.clone();
+                cx.subscribe(&view, move |_, event, _| match event {
+                    SetupEvent::Closed => closed.set(true),
+                })
+            });
             let save = |app: &str, policy: &'static str, visual: &mut VisualTestContext| {
                 view.update(visual, |view, cx| {
                     view.load_meeting_apps(cx);
@@ -12486,6 +12492,9 @@ mod tests {
                     assert!(!view.primary_enabled(cx) && view.back_disabled());
                     view.go_to(Step::Ready, cx);
                     assert_eq!(view.step, Step::MeetingApps);
+                    // So does the window.
+                    view.set_up_later(cx);
+                    assert!(!view.advancing);
                 });
                 visual.run_until_parked();
                 view.read_with(visual, |view, cx| {
@@ -12534,6 +12543,14 @@ mod tests {
                 tree.read(tree.find("setup-ready-detection")).1,
                 i18n::t_in(Locale::EnUs, Key::SetupFrameAskRecord)
             );
+            assert!(!closed.get());
+            view.update(visual, |view, cx| {
+                view.set_up_later(cx);
+                view.set_detect_policy("mock".into(), "off", cx);
+                assert!(!view.policy_saving, "no save starts while closing");
+            });
+            visual.run_until_parked();
+            assert!(closed.get());
         }
 
         #[gpui::test]

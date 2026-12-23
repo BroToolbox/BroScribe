@@ -517,7 +517,7 @@ impl SettingsView {
                 },
             )
             .searchable(false)
-            .disabled(status.is_some_and(|(kind, _)| *kind == StatusKind::Pending));
+            .disabled(self.policy_saving());
             let installed_key = match app.installed {
                 Some(true) => Key::SettingsRecordingAppInstalled,
                 Some(false) => Key::SettingsRecordingAppNotInstalled,

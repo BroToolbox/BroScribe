@@ -445,7 +445,7 @@ impl SetupAssistant {
                         this.set_detect_policy(id.clone(), policy, cx)
                     }),
                 )
-                .disabled(self.policy_saving),
+                .disabled(self.policy_saving || self.advancing),
             );
         }
         line

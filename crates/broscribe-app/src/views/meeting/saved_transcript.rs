@@ -2236,6 +2236,7 @@ impl MeetingView {
         self.finish_transcript_split_edit(false, window, cx);
         self.close_merge(cx);
         self.dismiss_line_naming(window, cx);
+        self.pending_focus_segment = self.pending_focus_segment.map(|(id, _)| (id, false));
         self.transcript_speaker = key.to_owned();
         self.sync_transcript_rows(None, self.timeline.clone(), window, cx);
         self.update_find(cx);
