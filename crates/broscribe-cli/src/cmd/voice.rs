@@ -1408,10 +1408,7 @@ fn voice_from_meeting(
     ctx.emit(value, |out| {
         writeln!(out, "Named {mid} {sid} as you ({}).", me.id)?;
         if !outcome.voiceprint_added {
-            writeln!(
-                out,
-                "No voiceprint added: the speaker has no audio or centroid."
-            )?;
+            writeln!(out, "No voiceprint added: no usable speech.")?;
         }
         writeln!(
             out,

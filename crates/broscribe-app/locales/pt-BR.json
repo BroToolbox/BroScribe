@@ -5773,7 +5773,7 @@
   "review.batch_restore_error": "Não foi possível restaurar as vozes selecionadas.",
   "review.batch_partial": "{action} {changed}. Falha ao atualizar {count}. {first}",
   "review.name_saved": "{label} · nome salvo como {person}.",
-  "review.no_voice": "Não foi possível adicionar a voz. Não há áudio deste falante.",
+  "review.no_voice": "Nenhuma voz foi adicionada ainda.",
   "review.checking": "Verificando os outros falantes, começando por esta reunião.",
   "review.suggestion_changed": "A sugestão mudou. Revise a seleção atual e tente novamente.",
   "review.cannot_read": "Não foi possível ler a voz selecionada.",
