@@ -1369,7 +1369,7 @@ fn voice_from_meeting(
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
     let model = config.profile.speaker_embedding.clone();
-    let (fence, kept, samples) = super::write::sample_speaker(ctx, lib, &model, &mid, sid, None)?;
+    let (fence, kept, samples) = super::write::sample_speaker(ctx, lib, &model, &mid, sid)?;
     let data_dir = ctx.data_dir().to_path_buf();
     let check = || ctx.check_request_cancelled();
     let (me, outcome) = ops::with_index_checked(lib, check, |tx, index| {
@@ -1404,12 +1404,14 @@ fn voice_from_meeting(
         "voiceprint_added": outcome.voiceprint_added,
         "learning": outcome.learning,
         "agent_notified": agent_notified,
+        "followup_warnings": outcome.followup_warnings,
     });
     ctx.emit(value, |out| {
         writeln!(out, "Named {mid} {sid} as you ({}).", me.id)?;
         if !outcome.voiceprint_added {
             writeln!(out, "No voiceprint added: no usable speech.")?;
         }
+        super::write::write_followups(out, &outcome.followup_warnings)?;
         writeln!(
             out,
             "Checking other speakers: this meeting first, then the rest of the library."

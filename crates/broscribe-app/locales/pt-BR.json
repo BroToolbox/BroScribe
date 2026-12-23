@@ -2369,6 +2369,7 @@
   "meeting.voice.includes": "inclui {members}",
   "meeting.voice.incomplete": "Confira a biblioteca antes de fechar. Não foi possível concluir o salvamento.",
   "meeting.voice.index_failed": "Não foi possível atualizar o índice da biblioteca.",
+  "meeting.voice.search_failed": "Não foi possível colocar a atualização da busca na fila.",
   "meeting.voice.kept": "{kept} foi mantida por ser a voz confirmada ou a que mais fala.",
   "meeting.voice.learn_tip": "O BroScribe aprende a reconhecer esta voz com as amostras da pessoa",
   "meeting.voice.line": "{found}{playing}{label} em {time}{correction}: {text}",

@@ -1258,7 +1258,7 @@ fn write_review_entry(out: &mut dyn Write, entry: &ops::ReviewEntry) -> std::io:
     Ok(())
 }
 
-/// What naming `speaker` prepares outside the lock: the fence that refuses
+/// What `setup --from <meeting>` prepares outside the lock: the fence that refuses
 /// the write if the speakers were regrouped meanwhile, the kept speaker a
 /// merged member stands for, and samples of that one's clean turns. Without
 /// the voice model or this meeting's audio there are none, and ops uses the
@@ -1269,12 +1269,8 @@ pub(super) fn sample_speaker(
     model: &str,
     meeting: &MeetingId,
     speaker: SpeakerId,
-    expect: Option<&str>,
 ) -> Result<(ops::SpeakerFence, SpeakerId, Vec<ops::ConfirmationSample>)> {
     let current = lib.load_meeting_without_words(meeting)?;
-    if let Some(expected) = expect {
-        ops::check_speaker_revision(&current, speaker, expected)?;
-    }
     if current.speaker(speaker).is_none() {
         return Err(Error::NotFound(format!(
             "speaker {speaker} in meeting {meeting}"
@@ -1520,27 +1516,18 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         } => {
             let mid = meeting_id(&meeting)?;
             let sid = speaker_id(&speaker)?;
-            let (fence, _, samples) =
-                sample_speaker(ctx, &lib, &model, &mid, sid, expect.as_deref())?;
-            // Core saves the naming and requests the speaker recheck (this
-            // meeting first) in the same write; the recheck itself runs in
-            // the queue, never here.
+            // Core saves the naming and queues the voice samples and the
+            // speaker recheck (this meeting first) in the same write; both
+            // run in the queue, never here.
             let outcome = ops::with_index(&lib, |tx, index| {
-                let saved = tx.load_meeting_without_segments(&mid)?;
-                ops::check_speaker_fence(&saved, &fence)?;
                 if let Some(expected) = &expect {
-                    ops::check_speaker_revision(&saved, sid, expected)?;
+                    let current = tx.load_meeting_without_segments(&mid)?;
+                    ops::check_speaker_revision(&current, sid, expected)?;
                 }
-                ops::name_speaker(tx, index, &mid, sid, &person, samples, &model)
+                ops::name_and_queue(tx, index, &mid, sid, &person, &model)
             })?;
             if let Some(target) = &outcome.retention {
-                let publications = std::slice::from_ref(target.revision());
-                if outcome.separated.is_empty() {
-                    super::retain_publications(ctx, &lib, publications);
-                } else {
-                    // Separating members changes what the transcript shows.
-                    super::after_identity(ctx, &lib, &config, publications);
-                }
+                super::retain_publications(ctx, &lib, std::slice::from_ref(target.revision()));
             }
             let agent_notified = super::kick_recheck(ctx);
             let people = lib.people_lookup_for_ids([&outcome.person_id])?;
@@ -1566,9 +1553,16 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     )?;
                 }
                 write_separations(out, &outcome.separated)?;
-                if !outcome.voiceprint_added {
+                if outcome.samples_pending {
+                    writeln!(
+                        out,
+                        "Voice samples from the recording are pending: the agent or \
+                         `{cli} queue work` adds them."
+                    )?;
+                } else if !outcome.voiceprint_added {
                     writeln!(out, "No voiceprint added: no usable speech.")?;
                 }
+                write_followups(out, &outcome.followup_warnings)?;
                 writeln!(
                     out,
                     "Checking other speakers: this meeting first, then the rest of the \
@@ -2222,6 +2216,18 @@ fn write_redirect(
 fn write_separations(out: &mut dyn Write, separated: &[ops::Separation]) -> std::io::Result<()> {
     for s in separated {
         writeln!(out, "{}", s.message)?;
+    }
+    Ok(())
+}
+
+/// What a saved name still lacks.
+pub(super) fn write_followups(out: &mut dyn Write, warnings: &[&str]) -> std::io::Result<()> {
+    if !warnings.is_empty() {
+        writeln!(
+            out,
+            "The name is saved, but not all work after it finished ({}).",
+            warnings.join(", ")
+        )?;
     }
     Ok(())
 }

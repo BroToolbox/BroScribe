@@ -29,6 +29,7 @@ use crate::identity::{self, MAX_CONFIRMED, MAX_WEAK, PersonSamples, Resolution};
 use crate::index::{Index, ReviewItem};
 use crate::learning::{self, LearningRequest};
 use crate::publication::{RetentionTarget, TranscriptRevision};
+use crate::queue::{self, CONFIRM_KIND, JobId, Queue};
 use crate::schema::{
     self, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Segment, Speaker,
     Strength, Suggestion, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
@@ -216,6 +217,14 @@ pub struct NameOutcome {
     pub previous_person_id: Option<PersonId>,
     /// `false` without samples or a centroid that holds only their speech.
     pub voiceprint_added: bool,
+    /// The recording's clean turns are still to be learned, by the
+    /// `confirm-samples` job [`name_and_queue`] requested.
+    pub samples_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm_job_id: Option<JobId>,
+    /// The search-vector refresh for the separated members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_vectors_job_id: Option<JobId>,
     /// Weak samples attributable to this speaker promoted to confirmed.
     pub promoted: usize,
     /// Confirmed members of the speaker's group named the same person with
@@ -230,6 +239,9 @@ pub struct NameOutcome {
     /// queue's worker runs it, this meeting first ([`crate::learning`]).
     /// Nothing else changed yet.
     pub learning: LearningRequest,
+    /// The name is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Why a grouped member was taken out of its group by an identity write.
@@ -1855,7 +1867,7 @@ pub fn name_speaker(
     samples: Vec<ConfirmationSample>,
     embedder_model: &str,
 ) -> Result<NameOutcome> {
-    name_speaker_with_revision(
+    name_speaker_saved(
         tx,
         index,
         meeting_id,
@@ -1867,7 +1879,108 @@ pub fn name_speaker(
     .map(|(outcome, _)| outcome)
 }
 
-pub(super) fn name_speaker_with_revision(
+/// [`name_speaker`] from the stored centroid, with the rest of the voice
+/// work queued in the same write: the recording's clean turns
+/// (`confirm-samples`) and search vectors for separated members. Without a
+/// running agent both wait in the queue.
+///
+/// An error means the name was not saved. Work that cannot be queued after
+/// it is saved is reported in `followup_warnings`.
+pub fn name_and_queue(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    model: &str,
+) -> Result<NameOutcome> {
+    let (mut outcome, mut meeting) = name_speaker_saved(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        Vec::new(),
+        model,
+    )?;
+    match queue_samples(tx, &mut meeting, &outcome, model) {
+        Ok(job) => {
+            outcome.samples_pending = can_sample(&meeting, outcome.speaker_id);
+            if job.is_none() {
+                outcome.followup_warnings.push("voice_refresh_pending");
+            }
+            outcome.confirm_job_id = job;
+        }
+        Err(error) => {
+            tracing::warn!(
+                code = error.code(),
+                "name saved; its voice samples were not requested"
+            );
+            outcome.followup_warnings.push("meeting_save_incomplete");
+        }
+    }
+    if !outcome.separated.is_empty() {
+        match queue::request_vectors(tx, meeting_id, None) {
+            Ok(job) => outcome.refresh_vectors_job_id = Some(job),
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "name saved; search refresh could not be queued"
+                );
+                outcome.followup_warnings.push("search_refresh_failed");
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Requests the clean turns of the speaker just named. `None`: the queue
+/// could not take the request, so the meeting keeps it, and its recording,
+/// until retention queues it.
+fn queue_samples(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut Meeting,
+    named: &NameOutcome,
+    model: &str,
+) -> Result<Option<JobId>> {
+    let (id, speaker, person) = (&meeting.id, named.speaker_id, &named.person_id);
+    let request = Queue::authorize_confirmation(
+        tx,
+        &format!("{id}/{speaker}/{person}/{model}"),
+        serde_json::json!({
+            "meeting_id": id,
+            "speaker_id": speaker,
+            "person_id": person,
+            "model": model,
+        }),
+        &TranscriptRevision::capture(meeting)?,
+    )?;
+    let queued = Queue::open(tx.root())
+        .and_then(|queue| queue.enqueue(tx, CONFIRM_KIND, &request.key, request.input.clone()));
+    match queued {
+        Ok(job) => Ok(Some(job)),
+        Err(error) => {
+            tracing::warn!(
+                code = error.code(),
+                "name saved; its voice samples will be queued later"
+            );
+            meeting.pending_confirmations.push(request);
+            tx.save_confirmation_queue(meeting)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Whether the speaker has clean turns in a recording that still exists.
+fn can_sample(meeting: &Meeting, speaker: SpeakerId) -> bool {
+    meeting
+        .recording
+        .as_ref()
+        .is_some_and(|r| r.state == RecordingState::Available)
+        && transcript_edits::has_eligible_turn(meeting, speaker)
+}
+
+fn name_speaker_saved(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
@@ -1875,7 +1988,7 @@ pub(super) fn name_speaker_with_revision(
     person_ref: &str,
     samples: Vec<ConfirmationSample>,
     embedder_model: &str,
-) -> Result<(NameOutcome, TranscriptRevision)> {
+) -> Result<(NameOutcome, Meeting)> {
     let lib = tx.library().clone();
     finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
     let mut meeting = tx.load_meeting(meeting_id)?;
@@ -1958,11 +2071,7 @@ pub(super) fn name_speaker_with_revision(
 
     // A session can renew a removed turn even if the name and centroid
     // stay the same. Undo must invalidate that particular learning request.
-    let can_sample = meeting
-        .recording
-        .as_ref()
-        .is_some_and(|r| r.state == RecordingState::Available)
-        && transcript_edits::has_eligible_turn(&meeting, speaker_id);
+    let can_sample = can_sample(&meeting, speaker_id);
     // A later transcript edit can build a centroid under this permission
     // even though naming itself leaves the speaker's centroid untouched.
     if speaker.centroid.is_none()
@@ -2149,9 +2258,7 @@ pub(super) fn name_speaker_with_revision(
     }
 
     meeting.updated_at = schema::now();
-    tx.save_meeting(&meeting)?;
-    index.upsert_meeting(tx, &meeting)?;
-    let saved_revision = TranscriptRevision::capture(&meeting)?;
+    let followup_warnings = transcript_edits::publish_and_index(tx, index, &meeting)?;
     let changed = created
         || review_cleared
         || renewed
@@ -2168,12 +2275,16 @@ pub(super) fn name_speaker_with_revision(
             created,
             previous_person_id: previous,
             voiceprint_added,
+            samples_pending: false,
+            confirm_job_id: None,
+            refresh_vectors_job_id: None,
             promoted,
             members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
             separated: regroup.separated,
             learning,
+            followup_warnings,
         },
-        saved_revision,
+        meeting,
     ))
 }
 

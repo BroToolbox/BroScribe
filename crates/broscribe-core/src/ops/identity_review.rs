@@ -15,7 +15,6 @@ use crate::{
     config::Thresholds,
     identity,
     index::Index,
-    queue::Queue,
     schema::{Assignment, Centroid, Meeting, ProcessingStatus},
 };
 
@@ -515,36 +514,16 @@ pub fn identify_batch(
         tx.save_person(&person)?;
         index.upsert_person(tx, &person)?;
     }
-    let queue = Queue::open(tx.root())?;
     let mut named = Vec::with_capacity(eligible.len());
     for occurrence in eligible {
-        let meeting = &occurrence.meeting_id;
-        let (outcome, revision) = super::name_speaker_with_revision(
+        named.push(super::name_and_queue(
             tx,
             index,
-            meeting,
+            &occurrence.meeting_id,
             occurrence.speaker_id,
             person.id.as_str(),
-            Vec::new(),
             model,
-        )?;
-        let speaker = outcome.speaker_id;
-        let person = &outcome.person_id;
-        queue.enqueue_confirmation(
-            tx,
-            &format!("{meeting}/{speaker}/{person}/{model}"),
-            serde_json::json!({
-                "meeting_id": meeting,
-                "speaker_id": speaker,
-                "person_id": person,
-                "model": model,
-            }),
-            &revision,
-        )?;
-        if !outcome.separated.is_empty() {
-            crate::queue::request_vectors(tx, meeting, None)?;
-        }
-        named.push(outcome);
+        )?);
     }
     for (occurrence, conflict) in &skipped {
         let mut meeting = tx.load_meeting(&occurrence.meeting_id)?;

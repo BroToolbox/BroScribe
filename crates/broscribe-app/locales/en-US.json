@@ -2426,6 +2426,7 @@
   "meeting.voice.includes": "includes {members}",
   "meeting.voice.incomplete": "Check the library before closing. The save did not finish.",
   "meeting.voice.index_failed": "The library index could not be refreshed.",
+  "meeting.voice.search_failed": "The search update could not be queued.",
   "meeting.voice.kept": "{kept} is kept: it is the confirmed speaker, or the one who talks most.",
   "meeting.voice.learn_tip": "BroScribe learns this voice from the speaker's samples",
   "meeting.voice.line": "{found}{playing}{label} at {time}{correction}: {text}",

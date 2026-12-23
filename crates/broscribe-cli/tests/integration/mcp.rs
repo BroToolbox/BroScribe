@@ -2049,8 +2049,10 @@ where
     client.join().unwrap();
 }
 
+/// Naming reads no recording: the queue's voice job checks the file, and
+/// fails when it was replaced.
 #[test]
-fn mcp_naming_warns_about_a_replaced_recording_without_its_path() {
+fn mcp_naming_leaves_the_recording_to_the_queue() {
     use broscribe_core::schema::{Handling, Recording, RecordingState};
     with_parity_client(|client, root, id| async move {
         let audio = root.join("Private client call.wav");
@@ -2077,8 +2079,8 @@ fn mcp_naming_warns_about_a_replaced_recording_without_its_path() {
         let speaker = json!({"meeting_id": id, "speaker_id": "S1", "person": "Ana Example"});
         let named = ok(&client, "name_speaker", speaker).await;
         assert_eq!(named["person_name"], "Ana Example");
-        let warning = named["warning"].as_str().unwrap();
-        assert!(warning.contains("was replaced"), "{named}");
+        assert_eq!(named["samples_pending"], true, "{named}");
+        assert!(named["confirm_job_id"].is_string(), "{named}");
         assert!(!named.to_string().contains("Private client"), "{named}");
         client.cancel().await.unwrap();
     });

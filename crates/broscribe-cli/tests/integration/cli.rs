@@ -8,8 +8,8 @@ use std::time::Duration;
 use broscribe_cli::{Deps, run_isolated as run};
 use broscribe_core::config::{CONFIRM_MAX_CAPTURE_S, CONFIRM_MIN_SPEECH_S, Config};
 use broscribe_core::lock::LibraryLock;
-use broscribe_core::queue::{JobState, Queue};
-use broscribe_core::{Library, MeetingId};
+use broscribe_core::queue::{CONFIRM_KIND, JobState, Queue};
+use broscribe_core::{Library, MeetingId, PersonId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
 use broscribe_pipeline::worker::wav_16k_bytes;
@@ -1490,14 +1490,20 @@ fn naming_a_speaker_ignores_a_replaced_reference_file() {
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[44..].fill(0);
     std::fs::write(&file, bytes).unwrap();
-    let (code, _, err) = f.run(&["speakers", "name", id, "S1", "Ana Example"]);
-    assert_eq!(code, 0, "{err}");
+    let named = f.json(&["speakers", "name", id, "S1", "Ana Example"]);
+    let lib = f.library();
+    let person = PersonId::parse(named["person_id"].as_str().unwrap()).unwrap();
+    let voice = lib.load_voiceprints(&person).unwrap();
+    f.run(&["queue", "work"]);
+    let job = &Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap()[0];
+    let error = job.error.as_deref().unwrap();
     assert!(
-        err.contains(broscribe_core::ops::RECORDING_CHANGED),
-        "{err}"
+        error.contains(broscribe_core::ops::RECORDING_CHANGED),
+        "{error}"
     );
-    let meeting = f.library().load_meeting(&MeetingId::parse(id).unwrap());
-    assert!(meeting.unwrap().speakers[0].named_person().is_some());
+    assert_eq!(lib.load_voiceprints(&person).unwrap(), voice);
+    let meeting = lib.load_meeting(&MeetingId::parse(id).unwrap()).unwrap();
+    assert_eq!(meeting.speakers[0].named_person(), Some(&person));
 }
 
 #[test]
@@ -1558,16 +1564,15 @@ fn queue_work_runs_jobs_with_json_progress_and_status() {
         .unwrap()
         .profile
         .speaker_embedding;
+    // The recording's voice samples wait with it.
+    assert_eq!(named["samples_pending"], true, "{named}");
+    let confirm = queue.list(CONFIRM_KIND).unwrap().remove(0);
+    assert_eq!(named["confirm_job_id"], confirm.id.as_str(), "{named}");
+    assert_eq!(
+        confirm.key.split("/explicit/").next(),
+        Some(format!("{id}/S1/{person}/{model}").as_str())
+    );
     lib.write(|tx| {
-        let meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
-        queue.enqueue_confirmation(
-            tx,
-            &format!("{id}/S1/{person}/{model}"),
-            serde_json::json!({
-                "meeting_id": id, "speaker_id": "S1", "person_id": person, "model": model,
-            }),
-            &broscribe_core::publication::TranscriptRevision::capture(&meeting)?,
-        )?;
         queue.enqueue(
             tx,
             "playback-cache",
@@ -1680,6 +1685,10 @@ fn naming_reports_the_recheck_and_identity_status_follows_it() {
         "{human}"
     );
     assert!(!human.contains("Similar speakers"), "{human}");
+    assert!(
+        human.contains("Voice samples from the recording are pending"),
+        "{human}"
+    );
     assert!(err.contains("no agent is running"), "{err}");
 
     let queued = f.json(&["identity", "status"]);
@@ -5453,7 +5462,6 @@ fn repeated_speaker_rejection_cannot_trigger_retention() {
 
 #[test]
 fn queue_confirmation_commit_runs_after_naming_retention() {
-    use broscribe_core::publication::TranscriptRevision;
     use broscribe_core::schema::RecordingState;
 
     let f = Fixture::new();
@@ -5468,41 +5476,17 @@ fn queue_confirmation_commit_runs_after_naming_retention() {
     let lib = f.library();
     let mid = MeetingId::parse(&id).unwrap();
     let mut config = Config::load(&f.data_dir()).unwrap();
-    // Match the daemon's centroid-only naming. A synchronous CLI name
-    // would already have saved the samples and make the worker a no-op.
-    let named = broscribe_core::ops::with_index(&lib, |tx, index| {
-        broscribe_core::ops::name_speaker(
-            tx,
-            index,
-            &mid,
-            broscribe_core::SpeakerId::parse("S1")?,
-            "Robin Synthetic",
-            Vec::new(),
-            &config.profile.speaker_embedding,
-        )
-    })
-    .unwrap();
     f.json(&["speakers", "name", &id, "S2", "Morgan Synthetic"]);
     f.json(&["speakers", "name", other, "S1", "Robin Synthetic"]);
     f.json(&["speakers", "name", other, "S2", "Morgan Synthetic"]);
+    // Only the last name's voice samples are still to be learned.
+    f.json(&["queue", "work"]);
     config.retention = broscribe_core::config::Retention::DeleteImmediately {
         wait_until_named: true,
     };
     config.save(&f.data_dir()).unwrap();
-    let queue = Queue::open(lib.root()).unwrap();
-    lib.write(|tx| {
-        let revision = TranscriptRevision::capture(&tx.load_meeting(&mid)?)?;
-        queue.enqueue_confirmation(
-            tx,
-            "retention-confirm",
-            serde_json::json!({
-                "meeting_id": id, "speaker_id": "S1", "person_id": named.person_id,
-                "model": config.profile.speaker_embedding,
-            }),
-            &revision,
-        )
-    })
-    .unwrap();
+    let named = f.json(&["speakers", "name", &id, "S1", "Robin Synthetic"]);
+    assert_eq!(named["samples_pending"], true, "{named}");
     let other = MeetingId::parse(other).unwrap();
     let untouched = lib.load_meeting(&other).unwrap();
     let untouched_audio = lib.meeting_audio_path(&untouched).unwrap().unwrap();

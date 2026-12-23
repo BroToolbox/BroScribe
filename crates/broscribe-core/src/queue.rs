@@ -1126,9 +1126,21 @@ impl Queue {
         &self,
         tx: &mut WriteTx<'_>,
         key: &str,
-        mut input: serde_json::Value,
+        input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
+        let request = Self::authorize_confirmation(tx, key, input, revision)?;
+        self.enqueue(tx, CONFIRM_KIND, &request.key, request.input)
+    }
+
+    /// The request [`Self::enqueue_confirmation`] queues, for a caller that
+    /// must keep it when the queue cannot take it.
+    pub(crate) fn authorize_confirmation(
+        tx: &mut WriteTx<'_>,
+        key: &str,
+        mut input: serde_json::Value,
+        revision: &crate::publication::TranscriptRevision,
+    ) -> Result<ConfirmationRequest> {
         bind_confirmation_revision(&mut input, revision)?;
         // Only a new naming or line confirmation can renew a removal that
         // already existed when it was requested. A later removal wins, even
@@ -1192,18 +1204,18 @@ impl Queue {
         };
         // Redo of a speaker or line name must reuse the original removal
         // stamps. A removal made while undone takes precedence.
-        if explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some()) {
-            let profile = tx.library().job_profile().map(str::to_owned);
-            if let Some(edit) = &mut tx.review_edit {
-                edit.manual_confirmations.push(ConfirmationRequest {
-                    key: key.clone(),
-                    input: input.clone(),
-                    revision: revision.clone(),
-                    profile,
-                });
-            }
+        let replayed =
+            explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some());
+        let request = ConfirmationRequest {
+            key,
+            input,
+            revision: revision.clone(),
+            profile: tx.library().job_profile().map(str::to_owned),
+        };
+        if replayed && let Some(edit) = &mut tx.review_edit {
+            edit.manual_confirmations.push(request.clone());
         }
-        self.enqueue(tx, CONFIRM_KIND, &key, input)
+        Ok(request)
     }
 
     /// Enqueues an explicit request for `(kind, key)` with `input`, under the
