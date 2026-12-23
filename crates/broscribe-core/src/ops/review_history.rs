@@ -622,6 +622,19 @@ impl MeetingChange {
         Ok(())
     }
 
+    /// Whether replay can withdraw samples of people outside the edit: those
+    /// of a line, or of a live name that comes or goes.
+    fn withdraws_samples(&self) -> bool {
+        let live = |speaker: &Speaker| speaker.live_promotion.is_some();
+        self.lines.is_some()
+            || self
+                .speakers
+                .iter()
+                .any(|s| s.before.live_promotion != s.after.live_promotion)
+            || self.speakers_added.iter().any(live)
+            || self.speakers_removed.iter().any(live)
+    }
+
     fn affects_identity(&self) -> bool {
         !self.speakers.is_empty()
             || !self.speakers_added.is_empty()
@@ -904,8 +917,7 @@ impl ProfileState {
             Err(Error::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        let prints = lib.load_voiceprints(id)?;
-        super::validate_voiceprints_owner(id, &prints)?;
+        let prints = lib.load_own_voiceprints(id)?;
         Ok(Self {
             details,
             prints,
@@ -2178,8 +2190,8 @@ fn preserve_accepted_profiles(
     if pending.is_empty() {
         return Ok(());
     }
-    for dir in lib.list_meeting_dirs()? {
-        let original = lib.load_meeting_without_segments_at(&dir)?;
+    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+        let (_, original) = home?;
         let meeting = meetings.get(&original.id).unwrap_or(&original);
         for speaker in &meeting.speakers {
             if speaker.assignment == Assignment::Confirmed
@@ -2416,7 +2428,7 @@ impl ReviewEdit {
         let mut originals = BTreeMap::new();
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
-            let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
+            let mut meeting = tx.load_meeting(id).map_err(missing_as_changed)?;
             let (expected, restored) = change.speaker_forget_revisions.sides(redo);
             // An unnamed speaker can be named and then forgotten between the
             // edit and replay. No person tombstone was known at capture time.
@@ -2937,6 +2949,19 @@ impl ReviewEdit {
             }
             profiles.insert(id.clone(), profile);
         }
+        for (id, change) in &self.meetings {
+            if self.merge.is_none() && change.withdraws_samples() {
+                super::check_sample_owners(&lib, &originals[id])?;
+            }
+        }
+        // A merge can give the kept profile its first e-mail, which meetings
+        // outside the edit show too.
+        let changes = self.people.values().filter_map(|change| {
+            let (before, after) = change.details.as_ref()?.sides(redo);
+            Some((&before.as_ref()?.0, &after.as_ref()?.0))
+        });
+        let mut refresh = super::person_edit::meetings_to_refresh(tx, changes)?;
+        refresh.retain(|id| !self.meetings.contains_key(id));
         // A restored caption can make a group member count as confirmed.
         // Validate the profiles replay will publish, including withdrawals,
         // before writing any of them.
@@ -2984,8 +3009,8 @@ impl ReviewEdit {
         if let Some(merge) = &self.merge
             && redo
         {
-            for dir in lib.list_meeting_dirs()? {
-                let original = lib.load_meeting_without_segments_at(&dir)?;
+            for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+                let (_, original) = home?;
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
                 if meeting_references_person(meeting, &merge.source)
                     || meeting
@@ -3049,7 +3074,7 @@ impl ReviewEdit {
             }
         }
         for (person_id, drop_ids) in &self.pending_sample_withdrawals {
-            let mut vps = lib.load_voiceprints(person_id)?;
+            let mut vps = lib.load_own_voiceprints(person_id)?;
             for vp in &vps.embeddings {
                 if drop_ids.contains(&vp.id) {
                     models.insert(vp.model.clone());
@@ -3330,6 +3355,7 @@ impl ReviewEdit {
         for sidecar in sidecars {
             live_identity::write_sidecar(tx.root(), &sidecar)?;
         }
+        super::person_edit::rerender_meetings(tx, index, &refresh)?;
         if self.exclusions.is_some() {
             fsutil::write_json_atomic(
                 &person_merge::file(&lib, person_merge::SEPARATE),
