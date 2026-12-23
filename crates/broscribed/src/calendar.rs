@@ -8,7 +8,7 @@ use std::{
 };
 
 use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
-use broscribe_detect::{Detector, OpenDetection, Policy, PolicyChoice, Rearm};
+use broscribe_detect::{Detector, OpenDetection, Policy, PolicyChoice, Rearm, same_occurrence};
 use broscribe_integrations::{
     CalendarCache, CalendarEvent, IntegrationError,
     upcoming::{
@@ -45,35 +45,26 @@ pub(crate) fn upcoming(
             "BroScribe Agent uses another library. Reconnect to the matching library.",
         ));
     }
-    let (CalendarRead { cache, incomplete }, sources) = cached_calendars(shared, true)?;
+    let (read, sources) = cached_calendars(shared, true)?;
+    let (cache, incomplete) = (&read.cache, read.incomplete);
     let now = Utc::now();
     let rows = if include_active {
         cache.active_and_upcoming(now, limit)
     } else {
         cache.agenda(now, limit, include_today)
     };
-    // Inspect even copies outside the returned page, but only for UIDs that
-    // actually appear in the returned page (two events can only share a
-    // `recording_policy_id` when their `ical_uid` matches).
-    let needed_uids: std::collections::HashSet<&str> = rows
+    // Inspect even copies outside the returned page, but only for identities
+    // that actually appear in it: hashing every cached event is slow.
+    let needed: std::collections::HashSet<&str> = rows
         .iter()
-        .filter_map(|event| {
-            event
-                .ical_uid
-                .as_deref()
-                .filter(|uid| !uid.trim().is_empty())
-        })
+        .filter_map(|event| event.identity_key())
         .collect();
     let mut starts = BTreeMap::new();
-    if !needed_uids.is_empty() {
+    if !needed.is_empty() {
         for event in &cache.events {
-            let Some(uid) = event.ical_uid.as_deref() else {
-                continue;
-            };
-            if !needed_uids.contains(uid) {
-                continue;
-            }
-            if let Some(id) = event.recording_policy_id() {
+            if event.identity_key().is_some_and(|key| needed.contains(key))
+                && let Some(id) = event.recording_policy_id()
+            {
                 let start = starts.entry(id).or_insert(Some(event.start));
                 if *start != Some(event.start) {
                     *start = None;
@@ -81,7 +72,7 @@ pub(crate) fn upcoming(
             }
         }
     }
-    let lookup = CalendarLookup::new(&cache);
+    let lookup = CalendarLookup::new(cache);
     let people = if rows.iter().all(|event| event.attendees.is_empty()) {
         Vec::new()
     } else {
@@ -103,9 +94,8 @@ pub(crate) fn upcoming(
         .into_iter()
         .map(|event| {
             let event_id = event.recording_policy_id();
-            let choice = event_id
-                .as_deref()
-                .map_or(Ok(None), |id| read_policy(shared, id));
+            let ids = event_id.as_deref().map_or_else(Vec::new, |id| read.ids(id));
+            let choice = read_policy(shared, &ids);
             let chosen = choice.as_ref().ok().copied().flatten();
             let app_policy = event
                 .app
@@ -113,7 +103,7 @@ pub(crate) fn upcoming(
                 .and_then(|app| apps.get(app))
                 .map(|facts| from_detection(facts.configured));
             let (mut policy, mut effective_policy, mut detected) =
-                describe_policy(&apps, &lookup, event, event_id.as_deref(), chosen);
+                describe_policy(&apps, &lookup, event, &ids, chosen);
             if incomplete {
                 effective_policy = None;
                 detected = false;
@@ -123,10 +113,10 @@ pub(crate) fn upcoming(
                 effective_policy = None;
             }
             if let Some(id) = event_id.as_deref()
-                && let Some(detection) = pending_for(&open, event, id)
+                && let Some(detection) = pending_for(&open, event, &ids)
             {
                 detected = detection.sample.as_ref().is_some_and(|sample| {
-                    sample.occurrence_id.as_deref() == Some(id)
+                    same_occurrence(&sample.occurrence_ids, &ids)
                         || (!incomplete
                             && lookup
                                 .detection_event_id(&detection.app_id, sample.detected_at.into())
@@ -141,6 +131,7 @@ pub(crate) fn upcoming(
                     .is_some_and(|id| starts.get(id) == Some(&None)),
                 details_omitted: false,
                 event_id,
+                other_event_ids: ids.into_iter().skip(1).collect(),
                 title: event.title.clone(),
                 start: event.start,
                 end: event.end,
@@ -213,19 +204,19 @@ fn agenda_value(mut agenda: UpcomingCalendar) -> Result<Value, IpcError> {
 fn pending_for<'a>(
     open: &'a [OpenDetection],
     event: &CalendarEvent,
-    id: &str,
+    ids: &[String],
 ) -> Option<&'a OpenDetection> {
     open.iter()
         .find(|detection| {
             detection
                 .sample
                 .as_ref()
-                .is_some_and(|sample| sample.occurrence_id.as_deref() == Some(id))
+                .is_some_and(|sample| same_occurrence(&sample.occurrence_ids, ids))
         })
         .or_else(|| {
             open.iter().find(|detection| {
                 detection.sample.as_ref().is_some_and(|sample| {
-                    sample.occurrence_id.is_none()
+                    sample.occurrence_ids.is_empty()
                         && event
                             .is_detection_candidate(&detection.app_id, sample.detected_at.into())
                 })
@@ -287,31 +278,30 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
 
 type DetectionMemo = HashMap<(String, DateTime<Utc>), Option<String>>;
 
-/// Request-scoped per-app and per-UID index over [`CalendarCache::events`]
+/// Request-scoped per-app and per-identity index over [`CalendarCache::events`]
 /// with `(app, at)` memoization, matching [`CalendarCache::detection_event_id`]
 /// identically while avoiding O(R × E) full-calendar scans on `calendar.upcoming`.
 struct CalendarLookup<'a> {
     by_app: HashMap<&'a str, Vec<&'a CalendarEvent>>,
-    by_uid: HashMap<Option<&'a str>, Vec<&'a CalendarEvent>>,
+    by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>>,
     memo: RefCell<DetectionMemo>,
 }
 
 impl<'a> CalendarLookup<'a> {
     fn new(cache: &'a CalendarCache) -> Self {
         let mut by_app: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
-        let mut by_uid: HashMap<Option<&'a str>, Vec<&'a CalendarEvent>> = HashMap::new();
+        let mut by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
         for event in &cache.events {
             if let Some(app) = event.app.as_deref() {
                 by_app.entry(app).or_default().push(event);
             }
-            by_uid
-                .entry(event.ical_uid.as_deref())
-                .or_default()
-                .push(event);
+            if let Some(key) = event.identity_key() {
+                by_identity.entry(key).or_default().push(event);
+            }
         }
         Self {
             by_app,
-            by_uid,
+            by_identity,
             memo: RefCell::new(HashMap::new()),
         }
     }
@@ -336,7 +326,7 @@ impl<'a> CalendarLookup<'a> {
             }) {
                 return None;
             }
-            if let Some(siblings) = self.by_uid.get(&first.ical_uid.as_deref())
+            if let Some(siblings) = self.by_identity.get(first.identity_key()?)
                 && siblings.iter().any(|event| {
                     (event.app != first.app || event.start != first.start || event.end != first.end)
                         && event.recording_policy_id().as_ref() == Some(&id)
@@ -355,9 +345,10 @@ fn describe_policy(
     apps: &BTreeMap<String, AppPolicy>,
     lookup: &CalendarLookup<'_>,
     event: &CalendarEvent,
-    event_id: Option<&str>,
+    ids: &[String],
     chosen: Option<EventPolicyChoice>,
 ) -> (Option<EventPolicy>, Option<EventPolicy>, bool) {
+    let event_id = ids.first().map(String::as_str);
     let Some((app, facts)) = event
         .app
         .as_deref()
@@ -374,7 +365,7 @@ fn describe_policy(
             // A rule change can start this call when its tab becomes visible.
             // Only the next qualifying poll can establish which caps apply.
             Some(Rearm::AppRule) => return (Some(desired), None, detected),
-            Some(Rearm::Occurrence(id)) if Some(id.as_str()) == event_id => {
+            Some(Rearm::Occurrence(held)) if same_occurrence(held, ids) => {
                 return (Some(desired), None, detected);
             }
             _ => return (Some(desired), Some(EventPolicy::Never), detected),
@@ -408,25 +399,38 @@ pub(crate) fn detection_policy(
     cached: &OnceCell<Option<CalendarRead>>,
     app: &str,
     at: DateTime<Utc>,
-) -> (PolicyChoice, Option<String>) {
-    let cache = cached.get_or_init(|| match cached_calendars(shared, false) {
+) -> (PolicyChoice, Vec<String>) {
+    let read = cached.get_or_init(|| match cached_calendars(shared, false) {
         Ok((read, _)) => Some(read),
         Err(error) => {
             tracing::warn!(code = %error.code, "could not check the cached calendar recording policy");
             None
         }
     });
-    let Some(CalendarRead {
-        cache,
-        incomplete: false,
-    }) = cache
-    else {
-        return (PolicyChoice::IncompleteCalendar, None);
+    let Some(read) = read.as_ref().filter(|read| !read.incomplete) else {
+        return (PolicyChoice::IncompleteCalendar, Vec::new());
     };
-    let Some(id) = cache.detection_event_id(app, at) else {
-        return (PolicyChoice::Cap(Policy::Auto), None);
+    let Some(id) = read.cache.detection_event_id(app, at) else {
+        // Nothing fits, or it is unclear which event this is. Then the call may be
+        // the restricted one: only silence it when every event says so, else ask.
+        let fitting = read.cache.events.iter();
+        let limits: Vec<_> = fitting
+            .filter(|event| event.is_detection_candidate(app, at))
+            .map(|event| event.recording_policy_id().map(|id| read.ids(&id)))
+            .map(|ids| match read_policy(shared, &ids.unwrap_or_default()) {
+                Ok(choice) => choice.map_or(Policy::Auto, |choice| to_detection(choice.policy)),
+                Err(_) => Policy::Ask,
+            })
+            .collect();
+        let cap = match (limits.iter().min(), limits.iter().max()) {
+            (None | Some(Policy::Auto), _) => Policy::Auto,
+            (_, Some(Policy::Off)) => Policy::Off,
+            _ => Policy::Ask,
+        };
+        return (PolicyChoice::Cap(cap), Vec::new());
     };
-    (sampled_choice(read_policy(shared, &id)), Some(id))
+    let ids = read.ids(&id);
+    (sampled_choice(read_policy(shared, &ids)), ids)
 }
 
 /// A saved explicit choice replaces the app rule. No file leaves it alone, a
@@ -448,16 +452,34 @@ fn detection_choice(chosen: EventPolicyChoice) -> PolicyChoice {
     }
 }
 
+/// The most careful choice saved under any of a meeting's event IDs. One
+/// unreadable file fails it. "Record automatically" replaces the app rule only
+/// when it was saved under every ID: events joined by mistake must not lift it.
 pub(crate) fn read_policy(
     shared: &Shared,
-    id: &str,
+    ids: &[String],
 ) -> Result<Option<EventPolicyChoice>, IntegrationError> {
-    event_policy(&shared.cfg.data_dir, id).inspect_err(|error| {
-        tracing::warn!(
-            code = error.code(),
-            "could not read a calendar recording policy"
-        );
-    })
+    let choices = ids
+        .iter()
+        .map(|id| event_policy(&shared.cfg.data_dir, id))
+        .collect::<Result<Vec<_>, _>>()
+        .inspect_err(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "could not read a calendar recording policy"
+            );
+        })?;
+    let everywhere = choices
+        .iter()
+        .all(|choice| choice.is_some_and(|c| c.explicit_override));
+    let chosen = choices.into_iter().flatten();
+    let mut chosen = chosen.min_by_key(|c| (to_detection(c.policy), !c.explicit_override));
+    if let Some(choice) = &mut chosen
+        && choice.policy == EventPolicy::Auto
+    {
+        choice.explicit_override = everywhere;
+    }
+    Ok(chosen)
 }
 
 pub(crate) fn set_policy(
@@ -466,7 +488,11 @@ pub(crate) fn set_policy(
     policy: Option<EventPolicy>,
     explicit_override: bool,
 ) -> Result<Value, IpcError> {
-    let (CalendarRead { cache, incomplete }, _) = cached_calendars(shared, false)?;
+    let (read, _) = cached_calendars(shared, false)?;
+    let (cache, incomplete) = (&read.cache, read.incomplete);
+    // The caller may know the meeting by the ID it has in another source.
+    let ids = read.ids(event_id);
+    let event_id = ids[0].as_str();
     let now = Utc::now();
     let Some(event) = cache.events.iter().find(|event| {
         event.is_upcoming(now) && event.recording_policy_id().as_deref() == Some(event_id)
@@ -485,7 +511,7 @@ pub(crate) fn set_policy(
         if !open.is_empty()
             && cache.events.iter().any(|event| {
                 event.recording_policy_id().as_deref() == Some(event_id)
-                    && pending_for(&open, event, event_id).is_some()
+                    && pending_for(&open, event, &ids).is_some()
             })
         {
             return Err(IpcError::new(
@@ -499,19 +525,21 @@ pub(crate) fn set_policy(
         policy,
         explicit_override,
     });
-    match chosen {
-        Some(chosen) => set_event_policy(
-            &shared.cfg.data_dir,
-            event_id,
-            chosen.policy,
-            chosen.explicit_override,
-        ),
-        None => clear_event_policy(&shared.cfg.data_dir, event_id),
-    }
-    .map_err(|error| {
-        let public = error.public();
-        IpcError::new(public.code, public.message)
-    })?;
+    // Every ID, so the choice holds when only one of the sources can be read.
+    ids.iter()
+        .try_for_each(|id| match chosen {
+            Some(chosen) => set_event_policy(
+                &shared.cfg.data_dir,
+                id,
+                chosen.policy,
+                chosen.explicit_override,
+            ),
+            None => clear_event_policy(&shared.cfg.data_dir, id),
+        })
+        .map_err(|error| {
+            let public = error.public();
+            IpcError::new(public.code, public.message)
+        })?;
     // Missing sources can hide another restriction. They must never prevent
     // silencing a matching hold, or authorize a more permissive change.
     if (!incomplete || policy == Some(EventPolicy::Never))
@@ -523,14 +551,14 @@ pub(crate) fn set_policy(
             .as_deref()
             == Some(event_id)
     {
-        detector.update_off_held(app, event_id, chosen.map(detection_choice));
+        detector.update_off_held(app, &ids, chosen.map(detection_choice));
     }
     let effective_policy = if incomplete {
         None
     } else {
         let apps = app_policies(detector.as_ref());
-        let lookup = CalendarLookup::new(&cache);
-        describe_policy(&apps, &lookup, event, Some(event_id), chosen).1
+        let lookup = CalendarLookup::new(cache);
+        describe_policy(&apps, &lookup, event, &ids, chosen).1
     };
     drop(detector);
     Ok(json!({
@@ -782,7 +810,7 @@ mod prop_tests {
             let event_id = event.recording_policy_id();
             let lookup = CalendarLookup::new(&cache);
             let (policy, effective, detected) =
-                describe_policy(&apps, &lookup, &event, event_id.as_deref(), chosen);
+                describe_policy(&apps, &lookup, &event, &Vec::from_iter(event_id), chosen);
 
             if !app_known {
                 prop_assert_eq!(policy, chosen.map(|c| c.policy));
@@ -881,18 +909,18 @@ mod prop_tests {
             overrides.insert("zoom".into(), app_policy);
             let _ = detector.set_policies(overrides, None, false);
 
-            let compute_choice = |app: &str, at: DateTime<Utc>| -> (PolicyChoice, Option<String>) {
+            let compute_choice = |app: &str, at: DateTime<Utc>| -> (PolicyChoice, Vec<String>) {
                 match cache_outcome {
                     CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => {
-                        (PolicyChoice::IncompleteCalendar, None)
+                        (PolicyChoice::IncompleteCalendar, Vec::new())
                     }
                     CacheReadOutcome::OkComplete => {
                         let Some(matched_id) = cache.detection_event_id(app, at) else {
-                            return (PolicyChoice::Cap(Policy::Auto), None);
+                            return (PolicyChoice::Cap(Policy::Auto), Vec::new());
                         };
                         (
                             sampled_choice(event_policy(tmp.path(), &matched_id)),
-                            Some(matched_id),
+                            vec![matched_id],
                         )
                     }
                 }
@@ -989,8 +1017,17 @@ mod prop_tests {
             }))
             .unwrap()
         };
+        let native = |id: &str, app: &str| CalendarEvent {
+            integration: IntegrationId::SystemCalendar,
+            ical_uid: None,
+            ..make(id, app, 300, 30)
+        };
         let cache = CalendarCache {
             events: vec![
+                // System calendar events have no UID: one clean, one ambiguous.
+                native("n1", "meet"),
+                native("n2", "zoom"),
+                native("n3", "zoom"),
                 make("u1", "zoom", 0, 30),
                 // Ambiguous duplicate UID with another app at the same occurrence.
                 make("u2", "zoom", 60, 30),
@@ -1004,7 +1041,7 @@ mod prop_tests {
         };
         let lookup = CalendarLookup::new(&cache);
         for app in ["zoom", "meet", "teams", "unknown"] {
-            for offset_min in [-5, 0, 10, 60, 120, 130, 200, 240] {
+            for offset_min in [-5, 0, 10, 60, 120, 130, 200, 240, 300] {
                 let at = base + chrono::TimeDelta::minutes(offset_min);
                 assert_eq!(
                     lookup.detection_event_id(app, at),

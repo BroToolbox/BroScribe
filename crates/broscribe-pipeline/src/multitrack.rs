@@ -14,6 +14,7 @@ use broscribe_platform::{DecoderChain, PcmSink};
 struct Level {
     rate: u32,
     frames: usize,
+    lost: u64,
     energy: f64,
 }
 impl PcmSink for Level {
@@ -23,6 +24,9 @@ impl PcmSink for Level {
         }
         self.rate = rate;
         Ok(())
+    }
+    fn lost(&mut self, frames: u64) {
+        self.lost += frames;
     }
     fn samples(&mut self, samples: &[f32]) -> Result<()> {
         self.frames += samples.len();
@@ -825,15 +829,25 @@ impl broscribe_platform::PcmSource for FileOffsetSource<'_> {
     }
 }
 
+/// What [`verify_encoded_tracks`] expects of an encoded file.
+#[derive(Debug)]
+pub(crate) struct EncodedSources {
+    /// The encoder read every track to its end and reported it whole.
+    complete: bool,
+    /// Frames of every track.
+    frames: usize,
+    /// Mean-square level of each track.
+    energies: Vec<f64>,
+}
+
 /// Encode independent aligned tracks from disk-staged PCM files (64 KiB RAM per
-/// track) and verify every decoded track's rate, length, and energy level.
+/// track). The caller verifies the file once its stage owns it.
 pub(crate) fn encode_staged_sources(
-    decoders: &DecoderChain,
     sources: &[ManifestSource],
     staged: &mut [StagedTrackPcm],
     encoder: &dyn broscribe_platform::AudioEncoder,
     out: &std::path::Path,
-) -> Result<()> {
+) -> Result<EncodedSources> {
     if sources.len() != staged.len() || sources.is_empty() {
         return Err(Error::InvalidInput(
             "source/audio track count differs".into(),
@@ -852,7 +866,7 @@ pub(crate) fn encode_staged_sources(
         })
         .max()
         .unwrap_or(0);
-    let expected_energies: Vec<f64> = staged
+    let energies: Vec<f64> = staged
         .iter()
         .map(|s| s.energy_after_skip / frames.max(1) as f64)
         .collect();
@@ -875,39 +889,52 @@ pub(crate) fn encode_staged_sources(
         &broscribe_platform::EncodeSettings::speech(TARGET_RATE),
         &mut tracks,
     )?;
-    verify_encoded_tracks(decoders, out, &encoded, frames, &expected_energies)
+    Ok(EncodedSources {
+        complete: encoded.len() == energies.len()
+            && encoded.iter().all(|t| t.frames == frames as u64)
+            && streams.iter().all(|s| s.pos == frames),
+        frames,
+        energies,
+    })
 }
 
-fn verify_encoded_tracks(
+/// Decodes every track of `out` and checks its length, level and track count.
+pub(crate) fn verify_encoded_tracks(
     decoders: &DecoderChain,
     out: &std::path::Path,
-    encoded: &[broscribe_platform::EncodedTrack],
-    frames: usize,
-    expected_energies: &[f64],
+    encoded: &EncodedSources,
 ) -> Result<()> {
-    if encoded.len() != expected_energies.len() || encoded.iter().any(|t| t.frames != frames as u64)
-    {
+    let frames = encoded.frames;
+    if !encoded.complete {
         return Err(Error::Decode(
             "encoder did not consume every aligned track".into(),
         ));
     }
-    for (i, &expected) in expected_energies.iter().enumerate() {
+    for (i, &expected) in encoded.energies.iter().enumerate() {
         let mut decoded = Level::default();
-        decoders.decode_track(out, i, &mut decoded)?;
-        if decoded.rate != TARGET_RATE
-            || frames.saturating_sub(decoded.frames) > TARGET_RATE as usize / 10
-            || decoded.frames.saturating_sub(frames) as u64
-                > broscribe_capture::finalize::encoded_frame_tolerance(frames as u64)
+        let info = decoders.decode_track(out, i, &mut decoded)?;
+        if info.audio_tracks as usize != encoded.energies.len()
+            || decoded.rate != TARGET_RATE
+            || decoded.lost > 0
+            || !broscribe_capture::finalize::decoded_length_ok(
+                decoded.frames as u64,
+                frames as u64,
+                TARGET_RATE,
+            )
         {
             return Err(Error::Decode(format!(
-                "encoded track {i} failed rate/length verification"
+                "encoded track {i} failed track count/rate/length verification"
             )));
         }
         let actual = decoded.energy / decoded.frames.max(1) as f64;
-        if (expected > 1e-9
-            && (actual <= 1e-12 || (10.0 * (actual / expected).log10()).abs() > 3.0))
-            || (expected <= 1e-12 && actual > 1e-6)
-        {
+        // Too quiet for a ratio: only "still quiet" is checked. A NaN or
+        // infinite energy passes neither branch.
+        let level_ok = if expected > 1e-9 {
+            (10.0 * (actual / expected).log10()).abs() <= 3.0
+        } else {
+            actual <= 1e-6
+        };
+        if !expected.is_finite() || !level_ok {
             return Err(Error::Decode(format!(
                 "encoded track {i} failed level verification"
             )));
@@ -997,8 +1024,133 @@ mod import_tests {
         testutil::{Fixture, models},
     };
     use broscribe_core::schema::{Assignment, Handling};
-    use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
-    use std::sync::Arc;
+    use broscribe_platform::{
+        AudioEncoder, EncodeSettings, EncodedTrack, EncoderTrack, MediaDecoder, MediaInfo, PcmSink,
+        Result,
+        encoder::{FakeEncodedDecoder, FakeEncoder, SliceSource},
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// The first time, replaces each track's last frames with silence instead
+    /// of reading them, and still reports whole tracks.
+    struct StopsEarlyOnce(FakeEncoder);
+
+    const FRAMES: usize = 4 * 16_000;
+
+    impl AudioEncoder for StopsEarlyOnce {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn extension(&self) -> &str {
+            self.0.extension()
+        }
+        fn encode(
+            &self,
+            out: &std::path::Path,
+            settings: &EncodeSettings,
+            tracks: &mut [EncoderTrack<'_>],
+        ) -> Result<Vec<EncodedTrack>> {
+            let first = self.0.calls.lock().unwrap().is_empty();
+            let read = if first { FRAMES - 100 } else { FRAMES };
+            let mut heard = Vec::new();
+            for track in tracks.iter_mut() {
+                let mut pcm = vec![0.0; FRAMES];
+                assert_eq!(track.source.read(&mut pcm[..read])?, read);
+                heard.push(SliceSource::new(pcm));
+            }
+            let mut tracks: Vec<_> = heard
+                .iter_mut()
+                .map(|source| EncoderTrack { title: "t", source })
+                .collect();
+            self.0.encode(out, settings, &mut tracks)
+        }
+    }
+
+    fn two_participants(fixture: &Fixture) -> manifest::Manifest {
+        let a = fixture.wav("participant-a.wav", &[(Some(0), 4.0)]);
+        let b = fixture.wav("participant-b.wav", &[(Some(1), 4.0)]);
+        manifest::parse(
+            &serde_json::json!({
+                "format": manifest::FORMAT, "version": 2, "meetings": [{
+                    "source_id": "synthetic-refused", "tracks": "per-participant", "sources": [
+                        {"path": a, "role": "participant"},
+                        {"path": b, "role": "participant"}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    /// Puts another program's file in place of the one it reads, and keeps
+    /// its path.
+    struct Swaps(Arc<Mutex<PathBuf>>);
+
+    impl MediaDecoder for Swaps {
+        fn name(&self) -> &str {
+            "swaps"
+        }
+        fn probe(&self, path: &Path) -> Result<MediaInfo> {
+            FakeEncodedDecoder.probe(path)
+        }
+        fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+            self.decode_track(path, 0, sink)
+        }
+        fn decode_track(&self, path: &Path, i: usize, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+            let info = FakeEncodedDecoder.decode_track(path, i, sink)?;
+            let other = path.with_extension("other");
+            std::fs::write(&other, b"synthetic replacement").unwrap();
+            std::fs::rename(&other, path).unwrap();
+            *self.0.lock().unwrap() = path.to_owned();
+            Ok(info)
+        }
+    }
+
+    #[test]
+    fn a_refused_multitrack_copy_keeps_a_file_it_did_not_write() {
+        let mut fixture = Fixture::new();
+        let swapped = Arc::new(Mutex::new(PathBuf::new()));
+        fixture.chain.0.push(Box::new(Swaps(swapped.clone())));
+        let manifest = two_participants(&fixture);
+        let options = BatchOptions {
+            handling: Some(Handling::Copy),
+            encoder: Arc::new(FakeEncoder::default()),
+        };
+        let summary = import_manifest(&fixture.env(), &mut models(), &manifest, &options).unwrap();
+        assert_eq!(summary.failed.len(), 1);
+        let kept = std::fs::read(&*swapped.lock().unwrap()).unwrap();
+        assert_eq!(kept, b"synthetic replacement");
+    }
+
+    #[test]
+    fn a_refused_multitrack_copy_leaves_nothing_behind_and_a_retry_succeeds() {
+        let mut fixture = Fixture::new();
+        fixture.chain.0.push(Box::new(FakeEncodedDecoder));
+        let manifest = two_participants(&fixture);
+        let options = BatchOptions {
+            handling: Some(Handling::Copy),
+            encoder: Arc::new(StopsEarlyOnce(FakeEncoder::default())),
+        };
+        let import =
+            || import_manifest(&fixture.env(), &mut models(), &manifest, &options).unwrap();
+        assert_eq!(import().failed.len(), 1);
+        let mut folders = vec![fixture.lib.root().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(!name.contains("audio."), "{}", path.display());
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        let retried = import();
+        assert!(retried.failed.is_empty(), "{:?}", retried.failed);
+        assert_eq!(fixture.lib.list_meeting_dirs().unwrap().len(), 1);
+    }
 
     #[test]
     fn multitrack_manifest_imports_one_aligned_meeting_for_copy_and_reference() {
@@ -1309,7 +1461,6 @@ mod participant_tests {
             ];
             let encoder = broscribe_platform::encoder::FakeEncoder::default();
             let err = encode_staged_sources(
-                &fixture.chain,
                 &pair,
                 &mut staged,
                 &encoder,
@@ -1709,6 +1860,48 @@ mod routing_tests {
                 "invalid later track {bad_index} must fail preflight before decoding earlier tracks"
             );
         }
+    }
+
+    #[test]
+    fn encoded_track_verification_rejects_extra_tracks_and_invalid_levels() {
+        use broscribe_platform::{MediaDecoder, encoder::FakeEncodedDecoder, fakes::FakeDecoder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("audio.json");
+        let frames = 16_000;
+        // Verifies what `decoder` reads as one track of `expected` energy.
+        let verify = |decoder: Box<dyn MediaDecoder>, expected: f64| {
+            let encoded = EncodedSources {
+                complete: true,
+                frames,
+                energies: vec![expected],
+            };
+            verify_encoded_tracks(&DecoderChain::new(vec![decoder]), &out, &encoded)
+        };
+        let track = |samples| Box::new(FakeDecoder::new("t", TARGET_RATE, samples));
+
+        verify(track(vec![0.1; frames]), 0.01).unwrap();
+        verify(track(vec![0.0; frames]), 0.0).unwrap();
+        verify(track(vec![1e-5; frames]), 1e-10).unwrap();
+
+        // A loud substitute for a very quiet track.
+        verify(track(vec![0.5; frames]), 1e-10).unwrap_err();
+        // One invalid sample, decoded or in the source.
+        let mut invalid = vec![0.1; frames];
+        invalid[7] = f32::NAN;
+        verify(track(invalid), 0.01).unwrap_err();
+        verify(track(vec![0.0; frames]), f64::NAN).unwrap_err();
+        // Silence in place of audio the decoder could not read.
+        let lossy = FakeDecoder::new("t", TARGET_RATE, vec![0.1; frames]).losing(1);
+        verify(Box::new(lossy), 0.01).unwrap_err();
+        // A second track nobody asked for.
+        let samples = vec![0.1f32; frames];
+        let doc = serde_json::json!({
+            "sample_rate": TARGET_RATE,
+            "tracks": [{ "samples": samples }, { "samples": samples }],
+        });
+        std::fs::write(&out, doc.to_string()).unwrap();
+        verify(Box::new(FakeEncodedDecoder), 0.01).unwrap_err();
     }
 
     #[test]

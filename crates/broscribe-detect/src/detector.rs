@@ -193,7 +193,7 @@ impl Detector {
     pub fn update_off_held(
         &mut self,
         app_id: &str,
-        occurrence: &str,
+        occurrence: &[String],
         choice: Option<PolicyChoice>,
     ) {
         self.machine.update_off_held(app_id, occurrence, choice);
@@ -271,7 +271,7 @@ impl Detector {
     /// holds the mic, a detection is open (to confirm its end) or an app is
     /// watched. A failure clears the last observation.
     pub fn poll(&mut self) -> Result<Vec<DetectEvent>> {
-        self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), None))
+        self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), Vec::new()))
     }
 
     /// Non-blocking fast path when no apps are open or watched and the mic
@@ -311,11 +311,11 @@ impl Detector {
     }
 
     /// Resolve the calendar's say on a new meeting when an app holds the mic
-    /// with a matching rule, with the ID of any occurrence linked at that time.
+    /// with a matching rule, with the IDs of any occurrence linked at that time.
     /// Both remain with the detection through policy reloads.
     pub fn poll_with_event_policy(
         &mut self,
-        mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Option<String>),
+        mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Vec<String>),
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
         let users = self.mic.mic_users()?;
@@ -346,10 +346,10 @@ impl Detector {
             &self.policies,
             &sightings,
             |app| {
-                let (choice, occurrence_id) = event_policy(app, at);
+                let (choice, occurrence_ids) = event_policy(app, at);
                 Some(PolicySample {
                     choice,
-                    occurrence_id,
+                    occurrence_ids,
                     detected_at: at.wall,
                 })
             },
