@@ -17,6 +17,7 @@ use crate::audio_ring::{
     CAPACITY, ClockAnchor, Mixer, RATE, TimedRing, deliver_timed, scaled_ticks,
 };
 use crate::default_nodes::DefaultNodes;
+use crate::mic_watch::MicWatch;
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
@@ -374,7 +375,8 @@ impl DeviceInfo for LinuxDeviceInfo {
 #[derive(Clone, Default)]
 struct Node {
     properties: HashMap<String, String>,
-    running: bool,
+    /// `None` until PipeWire reports the node's state.
+    running: Option<bool>,
 }
 #[derive(Clone)]
 struct NodeBinding {
@@ -483,7 +485,7 @@ impl Graph {
                             id,
                             Node {
                                 properties: props,
-                                running: false,
+                                running: None,
                             },
                         );
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
@@ -505,9 +507,10 @@ impl Graph {
                                                     .contains(spa::param::ParamInfoFlags::READWRITE)
                                         }));
                                     }
+                                    let running =
+                                        matches!(info.state(), pw::node::NodeState::Running);
                                     if let Some(node) = nodes.borrow_mut().get_mut(&id) {
-                                        node.running =
-                                            matches!(info.state(), pw::node::NodeState::Running);
+                                        node.running = Some(running);
                                         if let Some(props) = info.props() {
                                             node.properties.extend(
                                                 props
@@ -620,9 +623,13 @@ fn roundtrip(
         })
         .register();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !done.get() {
+    loop {
+        // First: the answer and the loss of the connection can come together.
         if let Some(error) = error.borrow().as_ref() {
             return Err(crate::platform_error("reading PipeWire graph", error));
+        }
+        if done.get() {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(crate::platform_error(
@@ -632,44 +639,101 @@ fn roundtrip(
         }
         loop_.iterate(pw::loop_::Timeout::Finite(TICK));
     }
-    Ok(())
 }
 
-/// Connects to PipeWire and hands `read` one snapshot of its graph. PipeWire
-/// objects stay on the calling thread, which must not be GPUI's.
+/// A connection to PipeWire and the graph it keeps current. PipeWire objects
+/// stay on the thread that opened them, which must not be GPUI's.
+struct LiveGraph {
+    graph: Graph,
+    _registry: pw::registry::RegistryRc,
+    _errors: pw::core::Listener,
+    error: Rc<RefCell<Option<String>>>,
+    core: pw::core::CoreRc,
+    _context: pw::context::ContextRc,
+    loop_: pw::main_loop::MainLoopRc,
+}
+impl LiveGraph {
+    fn open() -> Result<Self> {
+        pw::init();
+        let loop_ = pw::main_loop::MainLoopRc::new(None)
+            .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
+        let context = pw::context::ContextRc::new(&loop_, None)
+            .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
+        let core = context
+            .connect_rc(None)
+            .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
+        let error = Rc::new(RefCell::new(None));
+        let error_slot = error.clone();
+        let errors = core
+            .add_listener_local()
+            .error(move |id, _, _, message| {
+                // Any other id is one object that ended before it was bound:
+                // the graph hears of its removal, and the connection goes on.
+                if id == pw::core::PW_ID_CORE {
+                    *error_slot.borrow_mut() = Some(message.to_owned());
+                }
+            })
+            .register();
+        let registry = core
+            .get_registry_rc()
+            .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
+        Ok(Self {
+            graph: Graph::new(&registry),
+            _registry: registry,
+            _errors: errors,
+            error,
+            core,
+            _context: context,
+            loop_,
+        })
+    }
+    /// Returns once the server has answered and had nothing to add, so new
+    /// objects have reported their state too.
+    fn settle(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let revision = self.graph.revision.get();
+            roundtrip(self.loop_.loop_(), &self.core, &self.error)?;
+            if self.graph.revision.get() == revision {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(crate::platform_error(
+                    "reading PipeWire graph",
+                    "it does not stop changing",
+                ));
+            }
+        }
+    }
+    /// The microphone users after a change, or after `wait` without one.
+    fn next_mic_users(&self, wait: Duration) -> Result<Vec<MicUser>> {
+        self.loop_.loop_().iterate(pw::loop_::Timeout::Finite(wait));
+        self.settle()?;
+        mic_users_from_graph(
+            &self.graph.nodes.borrow(),
+            &self.graph.links.borrow(),
+            &self.graph.clients.borrow(),
+        )
+    }
+}
+
+/// Connects to PipeWire and hands `read` one snapshot of its graph.
 fn read_graph<T>(read: impl FnOnce(&Graph) -> T) -> Result<T> {
-    pw::init();
-    let loop_ = pw::main_loop::MainLoopRc::new(None)
-        .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
-    let context = pw::context::ContextRc::new(&loop_, None)
-        .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
-    let core = context
-        .connect_rc(None)
-        .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
-    let error = Rc::new(RefCell::new(None));
-    let error_slot = error.clone();
-    let _errors = core
-        .add_listener_local()
-        .error(move |_, _, _, message| *error_slot.borrow_mut() = Some(message.to_owned()))
-        .register();
-    let registry = core
-        .get_registry_rc()
-        .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
-    let graph = Graph::new(&registry);
-    roundtrip(loop_.loop_(), &core, &error)?;
-    roundtrip(loop_.loop_(), &core, &error)?; // node info from bound proxies
-    Ok(read(&graph))
+    let live = LiveGraph::open()?;
+    live.settle()?;
+    Ok(read(&live.graph))
 }
 
-/// The graph snapshot is also the seam used by synthetic PipeWire tests.
+/// The graph snapshot is also the seam used by synthetic PipeWire tests. A
+/// capture stream whose state never came fails it: its app may be in a call.
 fn mic_users_from_graph(
     nodes: &HashMap<u32, Node>,
     links: &HashMap<u32, (u32, u32)>,
     clients: &HashMap<u32, HashMap<String, String>>,
-) -> Vec<MicUser> {
+) -> Result<Vec<MicUser>> {
     let mut users = HashMap::new();
     for (id, node) in nodes {
-        if !node.running
+        if node.running == Some(false)
             || node.properties.get("media.class").map(String::as_str) != Some("Stream/Input/Audio")
             || node
                 .properties
@@ -694,6 +758,12 @@ fn mic_users_from_graph(
         if !microphone_link {
             continue;
         }
+        if node.running.is_none() {
+            return Err(crate::platform_error(
+                "reading PipeWire graph",
+                "a capture stream did not report its state",
+            ));
+        }
         // Anonymous capture nodes are not attributable; they must not hide
         // other apps that PipeWire can identify in the same snapshot.
         let Some(pid) = process_property(node, clients, "application.process.id")
@@ -716,21 +786,23 @@ fn mic_users_from_graph(
     }
     let mut users: Vec<_> = users.into_values().collect();
     users.sort_by_key(|u| u.pid);
-    users
+    Ok(users)
 }
 
 #[derive(Default)]
-pub struct LinuxMicUsageMonitor;
+pub struct LinuxMicUsageMonitor(MicWatch);
 impl MicUsageMonitor for LinuxMicUsageMonitor {
     fn mic_users(&self) -> Result<Vec<MicUser>> {
-        let mut users = read_graph(|graph| {
-            let nodes = graph.nodes.borrow();
-            let links = graph.links.borrow();
-            let clients = graph.clients.borrow();
-            mic_users_from_graph(&nodes, &links, &clients)
+        let mut users = self.0.users(|| {
+            let live = LiveGraph::open()?;
+            Ok(move |wait| live.next_mic_users(wait))
         })?;
+        // Read at each poll: a helper's parent can change while it records.
         attribute_helpers(&mut users, crate::process_tree::proc_info);
         Ok(users)
+    }
+    fn try_mic_users_nonblocking(&self) -> Option<Result<Vec<MicUser>>> {
+        self.0.idle().then(|| Ok(Vec::new()))
     }
 }
 
@@ -1348,11 +1420,11 @@ mod tests {
     fn anonymous_capture_stream_does_not_hide_identified_mic_users() {
         let source = Node {
             properties: HashMap::from([("media.class".into(), "Audio/Source".into())]),
-            running: true,
+            running: Some(true),
         };
         let anonymous = Node {
             properties: HashMap::from([("media.class".into(), "Stream/Input/Audio".into())]),
-            running: true,
+            running: Some(true),
         };
         let mut identified = anonymous.clone();
         identified
@@ -1361,12 +1433,24 @@ mod tests {
         identified
             .properties
             .insert("application.process.binary".into(), "zoom".into());
-        let nodes = HashMap::from([(1, source), (2, anonymous), (3, identified)]);
+        let mut nodes = HashMap::from([(1, source), (2, anonymous), (3, identified)]);
         let links = HashMap::from([(10, (1, 2)), (11, (1, 3))]);
-        let users = mic_users_from_graph(&nodes, &links, &HashMap::new());
+        let users = mic_users_from_graph(&nodes, &links, &HashMap::new()).unwrap();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].pid, 424242);
         assert_eq!(users[0].bundle_id.as_deref(), Some("zoom"));
+        // A stream that never told its state is unknown, not off the microphone.
+        nodes.get_mut(&3).unwrap().running = None;
+        assert!(mic_users_from_graph(&nodes, &links, &HashMap::new()).is_err());
+    }
+
+    /// Through the real library, with a server (a desktop) or without (CI):
+    /// memory never answers "nobody" when PipeWire did not.
+    #[test]
+    fn a_poll_without_a_pipewire_answer_is_unknown() {
+        let monitor = LinuxMicUsageMonitor::default();
+        let known = monitor.mic_users().is_ok();
+        assert!(known || monitor.try_mic_users_nonblocking().is_none());
     }
 
     fn playback(pid: Option<&str>, serial: &str) -> Node {
@@ -1379,7 +1463,7 @@ mod tests {
         }
         Node {
             properties,
-            running: true,
+            running: Some(true),
         }
     }
 
