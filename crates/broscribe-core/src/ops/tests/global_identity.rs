@@ -1443,4 +1443,6 @@ fn a_name_that_is_not_saved_leaves_the_profiles_as_they_were() {
     assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), voice);
     let folders = fs::read_dir(lib.people_dir()).unwrap();
     assert_eq!(folders.count(), 1, "no folder of the new profile stays");
+    let (people, _) = Index::read_people(&lib, || Ok(())).unwrap();
+    assert_eq!(people.len(), 1, "nor does the index know it");
 }

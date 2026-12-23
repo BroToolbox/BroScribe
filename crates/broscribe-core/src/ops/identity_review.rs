@@ -459,7 +459,7 @@ pub fn identify_batch(
         ));
     }
     let lib = tx.library().clone();
-    let (mut person, _) = resolve_or_new_person(&lib, &batch.person)?;
+    let (mut person, created) = resolve_or_new_person(&lib, &batch.person)?;
     let mut files = ReviewFiles::new(&lib);
     let entries = super::read_review_entries(&lib, 0.0, &mut files)?;
     let groups = identity_groups_using(&lib, &entries, model, thresholds, &mut files)?;
@@ -515,7 +515,11 @@ pub fn identify_batch(
     }
     // The first name creates the profile and the others use its ID, so a
     // batch never resolves the typed name differently between meetings.
-    let mut reference = batch.person.clone();
+    let mut reference = if created {
+        batch.person.clone()
+    } else {
+        person.id.to_string()
+    };
     let mut meetings = BTreeSet::new();
     let mut named = Vec::with_capacity(eligible.len());
     let mut incomplete = Vec::new();

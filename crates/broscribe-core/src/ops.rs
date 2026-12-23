@@ -2112,7 +2112,6 @@ fn name_speaker_locked(
     let learning = learning::request_for_publication(tx, embedder_model, &revision)?;
     if created || review_cleared {
         tx.save_person(&person)?;
-        index.upsert_person(tx, &person)?;
     }
 
     // Promote only samples attributable to the speaker being confirmed.
@@ -2249,8 +2248,15 @@ fn name_speaker_locked(
     let confirm_job_id = requests
         .first()
         .map(|request| JobId::for_key(CONFIRM_KIND, &request.key));
-    let (queued, followup_warnings) =
+    let (queued, mut followup_warnings) =
         transcript_edits::publish_with_confirmations(tx, index, &mut meeting, requests)?;
+    // A name that was not saved never reaches the index.
+    if (created || review_cleared)
+        && let Err(error) = index.upsert_person(tx, &person)
+    {
+        tracing::warn!(code = error.code(), "name saved; index refresh failed");
+        followup_warnings.push("index_refresh_failed");
+    }
     let changed = created
         || review_cleared
         || renewed
