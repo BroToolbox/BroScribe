@@ -2995,6 +2995,9 @@ pub struct MeetingView {
     recording_retention_more: kit::KitPopover,
     stacked: bool,
     content_size: Option<gpui::Size<gpui::Pixels>>,
+    /// Whether both panes were on screen. The first frame only guesses the
+    /// layout from the window, before the page itself is measured.
+    shown_wide: bool,
     page_start_focus: gpui::FocusHandle,
     about_focus: gpui::FocusHandle,
     voices_notice_focus: gpui::FocusHandle,
@@ -3355,6 +3358,7 @@ impl MeetingView {
             recording_retention_close: cx.focus_handle(),
             stacked: false,
             content_size: None,
+            shown_wide: false,
             page_start_focus: cx.focus_handle(),
             about_focus: cx.focus_handle(),
             voices_notice_focus: cx.focus_handle(),
@@ -7387,6 +7391,7 @@ impl MeetingView {
         // A wide, short window also needs a scrollable header. Measure the
         // actual content area after the shell, sidebar and notices.
         self.set_stacked(width < rem * 56. || size.height < rem * 35., window, cx);
+        self.shown_wide |= !self.stacked && self.content_size.is_some();
         if width < rem * 40. {
             self.header_narrow = true;
         }
@@ -11831,6 +11836,8 @@ mod tests {
                     "Play José Pereira's voice, a saved sample of their known voice",
                 )
         }));
+        // The rail stays when the page narrows because the focus is in it.
+        click_meeting_control(visual, "meeting-show-who-spoke");
         crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         for name in expected {
             assert!(
@@ -17731,18 +17738,19 @@ mod lane_tests {
         });
     }
 
+    fn ten_lines(meeting: &mut Meeting, _: &crate::views::person_picker::fixtures::Synthetic) {
+        for n in 4..=10_u32 {
+            let mut segment = meeting.segments[n as usize % 3].clone();
+            segment.id = n;
+            segment.start = f64::from(n) * 5.0;
+            segment.end = segment.start + 3.0;
+            meeting.segments.push(segment);
+        }
+    }
+
     #[gpui::test]
     fn many_kept_lines_leave_the_transcript_its_room(cx: &mut TestAppContext) {
-        let (meeting, visual, _app, _lib, _s, _dir) =
-            fixture::open_edited_rooted(cx, |meeting, _| {
-                for n in 4..=10_u32 {
-                    let mut segment = meeting.segments[n as usize % 3].clone();
-                    segment.id = n;
-                    segment.start = f64::from(n) * 5.0;
-                    segment.end = segment.start + 3.0;
-                    meeting.segments.push(segment);
-                }
-            });
+        let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, ten_lines);
         for line in 0..10 {
             fixture::type_in_line(&meeting, visual, line, &format!("Correction {line}"));
         }
@@ -17782,29 +17790,55 @@ mod lane_tests {
 
     #[gpui::test]
     fn a_narrower_window_keeps_the_pane_in_use(cx: &mut TestAppContext) {
-        let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
+        let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, ten_lines);
         visual.update(|_, cx| {
             let keys =
                 crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
             cx.bind_keys(keys);
         });
-        // A line editor stays, although the rail was used last.
+        // A line editor stays in view, although the list was never scrolled
+        // and the narrow page starts at its header. It gets the rail's focus.
+        crate::ui::kit::resize(visual, 1440., 1200.);
         fixture::click_meeting_control(visual, "speaker-details-1");
         visual.simulate_keystrokes("escape");
-        fixture::type_in_line(&meeting, visual, 0, "Typed");
-        assert_eq!(
-            meeting.read_with(visual, |view, _| view.tab),
-            MeetingTab::Speakers
-        );
+        fixture::type_in_line(&meeting, visual, 5, "Typed");
         let tree = visual.update(draw_and_read);
         assert_ne!(tree.read(tree.find("tab-1")).1, "Transcript");
-        crate::ui::kit::resize(visual, 800., 900.);
+        fixture::click_meeting_control(visual, "speaker-more-2");
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(view.tab, MeetingTab::Speakers);
+            assert_eq!(view.transcript_list.logical_scroll_top().item_ix, 0);
+        });
+        crate::ui::kit::resize(visual, 800., 600.);
         draw(visual);
-        assert!(visual.debug_bounds("line-text-editor-0").is_some());
+        let list = visual.debug_bounds("transcript-list").unwrap();
+        let editor = visual.debug_bounds("line-text-editor-5").unwrap();
+        let shown = list.intersect(&editor).size.height;
+        assert!(shown > px(60.), "{editor:?} in {list:?}");
         meeting.update_in(visual, |view, window, cx| {
-            assert!(view.stacked);
+            assert!(view.stacked && view.speaker_menu.is_none());
+            let field = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            assert!(field.read(cx).focus_handle(cx).is_focused(window));
             view.cancel_transcript_text_edit(window, cx);
         });
+
+        // Notes stay while they are typed in, although the rail was used last.
+        crate::ui::kit::resize(visual, 1440., 900.);
+        draw(visual);
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Notes, cx));
+        fixture::click_meeting_control(visual, "speaker-details-1");
+        visual.simulate_keystrokes("escape");
+        let notes = meeting.update_in(visual, |view, window, cx| {
+            assert_eq!(view.tab, MeetingTab::Speakers);
+            let notes = view.notes.input.read(cx).focus_handle(cx);
+            notes.focus(window, cx);
+            notes
+        });
+        crate::ui::kit::resize(visual, 800., 900.);
+        draw(visual);
+        assert!(visual.debug_bounds("meeting-notes-card").is_some());
+        assert!(visual.update(|window, _| notes.is_focused(window)));
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Transcript, cx));
 
         // Menus close, and what opened them has the focus on screen.
         crate::ui::kit::resize(visual, 1440., 900.);

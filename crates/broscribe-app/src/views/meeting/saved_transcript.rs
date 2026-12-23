@@ -372,22 +372,39 @@ impl MeetingView {
             self.transcript_list.splice(0..1, 0);
         }
         self.stacked = stacked;
-        // Of the two panes only one stays: the one with an open line editor,
-        // else the one with the focus.
-        if stacked {
-            if self.transcript_text_edit.is_some()
-                || self.transcript_split_edit.is_some()
-                || self.pending_merge.is_some()
-                || self.focused_transcript_row(window).is_some()
-            {
-                self.set_tab(MeetingTab::Transcript, cx);
-            } else if self.rail_focus.contains_focused(window, cx) {
-                self.set_tab(MeetingTab::Speakers, cx);
-            }
-        }
         // An untouched meeting starts at the top, including its header.
         if scroll.item_ix == 0 && scroll.offset_in_item == gpui::Pixels::ZERO {
             self.place_transcript().scroll_to(scroll);
+        }
+        if stacked {
+            self.keep_one_pane(window, cx);
+        }
+        self.sync_about_visibility(cx);
+    }
+
+    /// Of two panes the main one stays, unless the focus is in the rail and
+    /// no line editor is open.
+    fn keep_one_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_rail = self.rail_focus.contains_focused(window, cx);
+        let editor = if let Some(edit) = &self.transcript_text_edit {
+            let field = edit.textarea.read(cx).focus_handle(cx);
+            Some((edit.segment_ids[0], field))
+        } else if let Some(edit) = &self.transcript_split_edit {
+            Some((edit.segment_ids[0], edit.form_focus.clone()))
+        } else {
+            let merge = self.pending_merge.as_ref();
+            merge.map(|(ids, _)| (ids[0], self.merge_focus.clone()))
+        };
+        if in_rail && editor.is_none() {
+            self.set_tab(MeetingTab::Speakers, cx);
+        } else if self.tab == MeetingTab::Speakers && self.shown_wide {
+            self.set_tab(self.primary_tab, cx);
+        }
+        if let Some((segment, field)) = editor {
+            self.reveal_transcript_segment(segment, false, window, cx);
+            if in_rail {
+                field.focus(window, cx);
+            }
         }
     }
 

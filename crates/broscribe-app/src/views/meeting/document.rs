@@ -619,6 +619,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_narrow_meeting_left_on_speakers_reopens_there(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        kit::resize(visual, 900., 900.);
+        kit::dialog_gate::draw(visual);
+        let id = meeting.update(visual, |view, cx| {
+            assert!(view.stacked);
+            view.set_tab(MeetingTab::Speakers, cx);
+            view.meeting_id.clone()
+        });
+        drop(meeting);
+        app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        // A meeting can load before its page is first measured. Until then
+        // the window alone looks wide enough for both panes.
+        let reopened =
+            visual.update(|window, cx| cx.new(|cx| MeetingView::new(app, id, window, cx)));
+        visual.run_until_parked();
+        reopened.update_in(visual, |view, window, cx| {
+            assert!(view.data.is_some());
+            view.prepare_render(window, cx);
+            assert!(!view.stacked);
+            view.content_size = Some(gpui::size(gpui::px(700.), gpui::px(900.)));
+            view.prepare_render(window, cx);
+            assert!(view.stacked);
+            assert_eq!(view.tab, MeetingTab::Speakers);
+        });
+    }
+
+    #[gpui::test]
     fn typed_line_text_outlives_the_meeting_view_and_holds_quit(cx: &mut gpui::TestAppContext) {
         let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
         type_in_line(&meeting, visual, 0, "Synthetic correction");
