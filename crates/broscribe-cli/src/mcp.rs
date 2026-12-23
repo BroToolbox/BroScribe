@@ -546,20 +546,7 @@ fn confirmation_samples(
         },
     };
     let embedder: &dyn SpeakerEmbedder = &**cache.insert(embedder);
-    match broscribe_pipeline::confirmation_samples(
-        lib,
-        &deps.decoder,
-        embedder,
-        meeting_id,
-        speaker,
-    ) {
-        // Like the CLI: the name is saved without learning from the file.
-        Err(e) if ops::is_recording_changed(&e) => {
-            tracing::warn!("{e}; naming with the speaker's stored centroid");
-            Ok(Vec::new())
-        }
-        samples => samples,
-    }
+    broscribe_pipeline::confirmation_samples(lib, &deps.decoder, embedder, meeting_id, speaker)
 }
 
 /// The query vector a semantic or hybrid page was ranked with, kept under
@@ -3004,7 +2991,10 @@ impl Server {
         progress.phase("computing voice samples").await;
         let samples = self
             .samples(ctx, meeting.clone(), kept, model.clone())
-            .await?;
+            .await;
+        // Like the CLI: the name is saved without learning from the file.
+        let replaced = samples.as_ref().is_err_and(ops::is_recording_changed);
+        let samples = if replaced { Vec::new() } else { samples? };
 
         progress.phase("saving the name").await;
         let saved = meeting.clone();
@@ -3043,6 +3033,15 @@ impl Server {
                 value["vectors_error"] = code.into();
             }
             self.report_retention(target, &mut value).await?;
+        }
+        if replaced {
+            tracing::warn!(
+                code = "recording_replaced",
+                "named without new voice samples"
+            );
+            value["warning"] = "The original recording was replaced. The name is saved; no voice \
+                 was learned from the new file."
+                .into();
         }
         value["agent_notified"] = self.kick_agent().await.into();
         Ok(value)

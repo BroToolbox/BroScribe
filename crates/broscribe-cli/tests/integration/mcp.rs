@@ -2036,6 +2036,41 @@ where
     client.join().unwrap();
 }
 
+#[test]
+fn mcp_naming_warns_about_a_replaced_recording_without_its_path() {
+    use broscribe_core::schema::{Handling, Recording, RecordingState};
+    with_parity_client(|client, root, id| async move {
+        let audio = root.join("Private client call.wav");
+        std::fs::write(&audio, b"another recording").unwrap();
+        let lib = Library::open(root.join("library")).unwrap();
+        lib.write(|tx| {
+            tx.update_meeting(&id, |meeting| {
+                meeting.recording = Some(Recording {
+                    state: RecordingState::Available,
+                    handling: Handling::Reference,
+                    path: audio,
+                    original_path: None,
+                    sha256: "ab".repeat(32),
+                    source_sha256: None,
+                    sources: Vec::new(),
+                    bytes: 0,
+                    retention_override: None,
+                    delete_after: None,
+                });
+                Ok(())
+            })
+        })
+        .unwrap();
+        let speaker = json!({"meeting_id": id, "speaker_id": "S1", "person": "Ana Example"});
+        let named = ok(&client, "name_speaker", speaker).await;
+        assert_eq!(named["person_name"], "Ana Example");
+        let warning = named["warning"].as_str().unwrap();
+        assert!(warning.contains("was replaced"), "{named}");
+        assert!(!named.to_string().contains("Private client"), "{named}");
+        client.cancel().await.unwrap();
+    });
+}
+
 async fn same_cli(
     client: &Client,
     root: &Path,
