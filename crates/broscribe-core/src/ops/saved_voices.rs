@@ -199,15 +199,13 @@ fn examine(
     }
 
     let shown = owner.map(|s| effective_speaker(meeting, s.id));
+    let rejected = shown.is_some_and(|s| effective_rejections(meeting, s).contains(person));
     // Whether a voice is someone else's, and the name the user gave it.
     let voice = |id: SpeakerId| {
         let speaker = meeting.speaker(effective_speaker(meeting, id));
         let name = speaker.and_then(Speaker::named_person);
         let named = speaker.is_some_and(|s| s.assignment == Assignment::Confirmed);
-        let stranger = shown.is_some_and(|shown| {
-            speaker.is_none_or(|s| s.id != shown)
-                || effective_rejections(meeting, shown).contains(person)
-        });
+        let stranger = rejected || shown.is_some_and(|s| speaker.is_none_or(|v| v.id != s));
         let other = name != Some(person) && (named || stranger);
         (other, name.filter(|_| named))
     };

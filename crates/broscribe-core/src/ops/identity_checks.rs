@@ -2317,8 +2317,10 @@ fn copies_on_other_models(
     let source = &sample.source;
     let unrecorded = matches!(source.kind, VoiceprintKind::Hint | VoiceprintKind::Auto)
         && sample.strength == Strength::Confirmed;
-    let meeting = source.meeting_id.as_ref().filter(|_| unrecorded);
-    let meeting = meeting.and_then(|id| lib.load_meeting_without_words(id).ok());
+    let Some(meeting) = source.meeting_id.as_ref().filter(|_| unrecorded) else {
+        return BTreeSet::new();
+    };
+    let meeting = lib.load_meeting_without_words(meeting).ok();
     let track_of = |source| super::saved_voices::track_of(meeting.as_ref(), source);
     // A copy can lack the digest. Of unknown tracks it can be another voice.
     let copies = prints.embeddings.iter().filter(|e| {
