@@ -659,13 +659,13 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             .as_ref()
             .map_or_else(String::new, |shown| shown.label.join(", "));
         let question = format!(
-            "Send the transcripts of {} meeting(s) to {names}?{search} [y/N]",
+            "Send the dates and transcripts of {} meeting(s) to {names}?{search} [y/N]",
             ids.len(),
         );
         let interactive = !ctx.json && std::io::stdin().is_terminal();
         if !interactive {
             return Err(Error::InvalidInput(format!(
-                "enrich --all would send {} meeting(s) to {names}; add --yes to confirm",
+                "enrich --all would send the dates and transcripts of {} meeting(s) to {names}; add --yes to confirm",
                 ids.len(),
             )));
         }

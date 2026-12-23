@@ -3987,7 +3987,7 @@ mod tests {
                 tree.read(tree.find("template-stale-0")),
                 (
                     "Status",
-                    "The transcript or its names changed after this result was written."
+                    "The transcript, its names or the meeting date changed after this result was written."
                 )
             );
         };
@@ -4006,7 +4006,7 @@ mod tests {
         assert_eq!(role, "Label");
         assert_eq!(
             destination,
-            "The location of Synthetic Agent is unknown. It receives the transcript, timestamped \
+            "The location of Synthetic Agent is unknown. It receives the meeting date, transcript, timestamped \
              notes, bookmarks, template text and applicable instructions. Speaker labels use \
              numbers instead of names. Audio and voice data stay on this computer."
         );

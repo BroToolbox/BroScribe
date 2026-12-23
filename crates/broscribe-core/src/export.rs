@@ -388,7 +388,8 @@ fn decision_lines(
         .collect()
 }
 
-fn summary_text(meeting: &Meeting, people: &PeopleLookup, style: NameStyle) -> String {
+/// The saved summary with current names; empty without one.
+pub fn summary_text(meeting: &Meeting, people: &PeopleLookup, style: NameStyle) -> String {
     meeting.enrichment.as_ref().map_or_else(String::new, |e| {
         substitute_speakers_as(meeting, &e.line_people, e.summary.trim(), people, style)
     })
