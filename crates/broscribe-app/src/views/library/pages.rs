@@ -316,6 +316,7 @@ impl MeetingSearch {
             replace,
             transcript_pages: self.transcript_pages,
             sizes: self.sizes,
+            keywords_only: false,
             cancel,
         }
     }
@@ -571,6 +572,8 @@ pub struct PageJob {
     /// them.
     transcript_pages: usize,
     sizes: PageSizes,
+    /// Never embed the words, which a remote search model would receive.
+    pub keywords_only: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -622,6 +625,7 @@ impl PageJob {
             mut replace,
             transcript_pages,
             sizes,
+            keywords_only,
             cancel,
             ..
         } = self;
@@ -637,6 +641,7 @@ impl PageJob {
             },
             query: &query,
             sizes,
+            keywords_only,
             cancel: &cancel,
         };
         for _ in 0..=STALE_RESTARTS {
@@ -809,6 +814,7 @@ struct Reader<'a> {
     /// The query without text: a transcript match's meeting must pass it.
     filters: SearchQuery,
     sizes: PageSizes,
+    keywords_only: bool,
     cancel: &'a Arc<AtomicBool>,
 }
 
@@ -926,7 +932,8 @@ impl Reader<'_> {
         hits: &mut Vec<MeetingHit>,
         snippets: &mut Vec<(MeetingId, TranscriptMatch)>,
     ) -> Result<Option<Next>, TranscriptStep> {
-        let (args, stdin) = transcript_command(self.query, self.sizes.transcript, after);
+        let (args, stdin) =
+            transcript_command(self.query, self.keywords_only, self.sizes.transcript, after);
         let value = self
             .cli
             .run_blocking_cancellable_stdin(&args, ChildKind::Command, stdin, self.cancel.clone())
@@ -1010,6 +1017,7 @@ fn has_text(query: &SearchQuery) -> bool {
 /// filters, which can contain transcript words or names, go on stdin.
 pub(crate) fn transcript_command(
     query: &SearchQuery,
+    keywords_only: bool,
     page_size: usize,
     after: Option<&str>,
 ) -> (Vec<OsString>, Vec<u8>) {
@@ -1017,7 +1025,7 @@ pub(crate) fn transcript_command(
         "search".into(),
         "--query-stdin".into(),
         "--mode".into(),
-        "auto".into(),
+        if keywords_only { "keyword" } else { "auto" }.into(),
         "--page-size".into(),
         page_size.to_string().into(),
     ];
@@ -1111,6 +1119,7 @@ mod tests {
                 has_summary: Some(false),
                 ..Default::default()
             },
+            false,
             20,
             None,
         );

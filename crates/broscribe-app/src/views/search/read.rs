@@ -77,6 +77,9 @@ pub(super) struct Moment {
 pub(super) enum MatchMode {
     Hybrid,
     Semantic,
+    /// The user asked for keywords only.
+    KeywordsOnly,
+    /// Why the search couldn't use meaning.
     Keyword(Key),
 }
 
@@ -85,6 +88,7 @@ impl MatchMode {
         match mode {
             SearchMode::Hybrid => Self::Hybrid,
             SearchMode::Semantic => Self::Semantic,
+            SearchMode::Keyword if note.is_none() => Self::KeywordsOnly,
             SearchMode::Keyword => Self::Keyword(match note {
                 Some(note) if note.contains("no text vectors yet") => Key::SearchNeedsIndex,
                 Some(
@@ -186,6 +190,7 @@ pub(super) struct Read {
     /// cursor went stale reads these again too.
     pub listed_pages: usize,
     pub listed_moments: usize,
+    pub keywords_only: bool,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -334,7 +339,7 @@ impl Read {
         size: usize,
         after: Option<&str>,
     ) -> Result<TranscriptPage, SearchCause> {
-        let (args, stdin) = transcript_command(query, size, after);
+        let (args, stdin) = transcript_command(query, self.keywords_only, size, after);
         let value = cli
             .run_blocking_cancellable_stdin(&args, ChildKind::Command, stdin, self.cancel.clone())
             .map_err(SearchCause::Command)?;
@@ -373,6 +378,7 @@ mod tests {
                 moments: PAGE_SIZE,
                 listed_pages: 0,
                 listed_moments: 0,
+                keywords_only: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             }
             .run(&library, &cli)
@@ -449,6 +455,7 @@ mod tests {
             moments: PAGE_SIZE,
             listed_pages,
             listed_moments: 0,
+            keywords_only: false,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let first = read(Cursors::default(), 0, true)
@@ -497,6 +504,7 @@ mod tests {
             moments,
             listed_pages: 0,
             listed_moments: 0,
+            keywords_only: false,
             cancel: cancel.clone(),
         };
         let first = read(Cursors::default(), true, PAGE_SIZE)

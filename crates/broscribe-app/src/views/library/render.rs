@@ -251,7 +251,15 @@ impl LibraryView {
                     .disabled(disabled)
                     .prefix(crate::ui::icons::icon(crate::ui::icons::SEARCH))
                     .aria_label(i18n::t(Key::LibraryListSearch, cx))
-                    .cleanable(true),
+                    .cleanable(true)
+                    .when_some(
+                        crate::views::search::keywords_only_toggle(
+                            "library-keywords-only",
+                            &self.state,
+                            cx,
+                        ),
+                        Input::suffix,
+                    ),
             )
     }
 

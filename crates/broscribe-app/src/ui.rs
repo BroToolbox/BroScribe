@@ -374,6 +374,7 @@ pub struct MainWindow {
     main_menu_bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     toolbar_search: Entity<InputState>,
     toolbar_search_button: gpui::FocusHandle,
+    keywords_only_focus: gpui::FocusHandle,
     sidebar_focus: gpui::FocusHandle,
     sidebar_overlay_focus: gpui::FocusHandle,
     content_focus: gpui::FocusHandle,
@@ -448,6 +449,7 @@ impl MainWindow {
         let recording_announcements =
             cx.new(|cx| record_control::RecordAnnouncements::new(recording_control.clone(), cx));
         let mut capturing = recording_control.read(cx).in_capture();
+        let keywords_only_focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_blur(
                 &toolbar_search.read(cx).focus_handle(cx),
@@ -456,6 +458,7 @@ impl MainWindow {
                     cx.notify();
                 },
             ),
+            cx.on_blur(&keywords_only_focus, window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&toolbar_search, window, |this, input, event, window, cx| {
                 let value = input.read(cx).value();
                 let query = value.trim();
@@ -835,6 +838,7 @@ impl MainWindow {
             main_menu_bounds: Rc::default(),
             toolbar_search,
             toolbar_search_button: cx.focus_handle(),
+            keywords_only_focus,
             sidebar_focus: cx.focus_handle(),
             sidebar_overlay_focus: cx.focus_handle(),
             content_focus: cx.focus_handle(),
@@ -2607,7 +2611,15 @@ impl MainWindow {
                     .prefix(icons::icon(icons::SEARCH).text_color(cx.theme().muted_foreground))
                     .aria_label(i18n::t(Key::ShellSearchPlaceholder, cx))
                     .bg(brand::brand(cx).field)
-                    .cleanable(true),
+                    .cleanable(true)
+                    .when_some(
+                        crate::views::search::keywords_only_toggle(
+                            "toolbar-keywords-only",
+                            &self.state,
+                            cx,
+                        ),
+                        |input, toggle| input.suffix(toggle.track_focus(&self.keywords_only_focus)),
+                    ),
             )
     }
 
@@ -2769,6 +2781,7 @@ impl MainWindow {
         let show_search_row = compact_search
             && (matches!(self.shown.route, Route::Search { .. })
                 || search_focus.is_focused(window)
+                || self.keywords_only_focus.is_focused(window)
                 || self
                     .main_menu
                     .as_ref()

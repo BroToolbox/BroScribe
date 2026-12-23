@@ -432,4 +432,116 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn keywords_only_is_offered_before_typing_and_keeps_every_search_local(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::config::ProviderConfig;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let modes = Arc::new(Mutex::new(Vec::new()));
+        let seen = modes.clone();
+        let state = shell_state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            if words[0] != "search" {
+                return Ok(serde_json::json!({}));
+            }
+            let mode = words.iter().position(|word| word == "--mode").unwrap() + 1;
+            seen.lock().unwrap().push(words[mode].to_string());
+            Ok(serde_json::json!({"mode": "keyword", "results": []}))
+        });
+        let modes = || std::mem::take(&mut *modes.lock().unwrap());
+        split_meeting(&state, "Synthetic orbit planning", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data).unwrap();
+        cx.update(|cx| crate::ui_state::install(&data, cx));
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        kit::dialog_gate::draw(visual);
+        let toggles = ["toolbar-keywords-only", "library-keywords-only"];
+        for toggle in toggles {
+            assert!(visual.debug_bounds(toggle).is_none(), "nothing leaves yet");
+        }
+
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.profile.text_embedding = "synthetic-server".into();
+            config.providers.insert(
+                "synthetic-server".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                    ..Default::default()
+                },
+            );
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        for (toggle, on) in toggles.into_iter().zip([true, false]) {
+            let button = visual.debug_bounds(toggle).unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            assert_eq!(state.read_with(visual, |s, cx| s.keywords_only(cx)), on);
+        }
+        // A narrow window shows the field only while it has focus, which its
+        // button must not lose to its own click.
+        visual.simulate_resize(size(px(720.), px(720.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        let search = visual.debug_bounds("toolbar-show-search").unwrap();
+        visual.simulate_click(search.center(), Default::default());
+        for on in [true, false] {
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            let button = visual.debug_bounds(toggles[0]).unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            assert_eq!(state.read_with(visual, |s, cx| s.keywords_only(cx)), on);
+        }
+        assert!(modes().is_empty(), "nothing was typed yet");
+
+        // The Meetings filter keeps its words while Search shows others.
+        let words = |text: &str| broscribe_core::index::SearchQuery {
+            text: Some(text.into()),
+            ..Default::default()
+        };
+        state.update(visual, |state, cx| {
+            state.set_keywords_only(true, cx);
+            state.search_meetings(words("orbit"), cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(modes(), ["keyword"]);
+        let query = "planning".to_owned();
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Search { query }, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(modes(), ["keyword"]);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let mode = ("Status", "Matched by words");
+            assert_eq!(tree.read(tree.find("search-mode")), mode);
+            let field = main.read(cx).toolbar_search.read(cx).focus_handle(cx);
+            field.focus(window, cx);
+        });
+
+        // Turning it off searches again, for what is on screen.
+        state.update(visual, |state, cx| state.set_keywords_only(false, cx));
+        visual.run_until_parked();
+        assert_eq!(modes(), ["auto"]);
+        // The choice outlives the app, but not the server it is about.
+        state.update(visual, |state, cx| state.set_keywords_only(true, cx));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            crate::ui_state::install(&data, cx);
+            assert!(state.read(cx).keywords_only(cx));
+        });
+        state.update(visual, |state, cx| {
+            state.set_config(Config::default(), cx);
+            assert!(!state.keywords_only(cx));
+        });
+    }
 }

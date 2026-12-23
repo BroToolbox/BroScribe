@@ -11,7 +11,7 @@ use std::time::Duration;
 use broscribe_core::index::{MeetingHit, PersonSearchHit};
 use broscribe_core::{MeetingId, PersonId};
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
     ListState, Subscription, Task, Window,
 };
 
@@ -20,6 +20,7 @@ use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
 use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, PAGE_SIZE, Read, ReadError};
+pub(crate) use render::keywords_only_toggle;
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
 const PAGE_AHEAD: usize = 20;
@@ -173,13 +174,14 @@ impl Drop for Running {
     }
 }
 
-type Revisions = (u64, u64, u64);
+type Revisions = (u64, u64, u64, bool);
 
-fn revisions(state: &AppState) -> Revisions {
+fn revisions(state: &AppState, cx: &App) -> Revisions {
     (
         state.meetings_revision(),
         state.people_revision(),
         state.config().revision(),
+        state.keywords_only(cx),
     )
 }
 
@@ -237,7 +239,7 @@ impl SearchView {
             }
         });
         let observe = cx.observe_in(&state, window, |view, state, window, cx| {
-            let next = revisions(state.read(cx));
+            let next = revisions(state.read(cx), cx);
             if !matches!(state.read(cx).route(), Route::Search { .. }) {
                 view.hide();
             }
@@ -265,7 +267,7 @@ impl SearchView {
                 }
             });
         Self {
-            revisions: revisions(state.read(cx)),
+            revisions: revisions(state.read(cx), cx),
             state,
             query: String::new(),
             visible: false,
@@ -424,6 +426,7 @@ impl SearchView {
             moments,
             listed_pages: self.depth,
             listed_moments: shown,
+            keywords_only: state.keywords_only(cx),
             cancel: cancel.clone(),
         };
         let work = cx.background_spawn(async move { read.run(&library, &cli) });

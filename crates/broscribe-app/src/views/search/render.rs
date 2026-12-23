@@ -1,15 +1,17 @@
 //! The global result cards and the variable-height result list.
 
 use broscribe_core::index::{MeetingHit, MetadataMatch};
-use gpui::component::{ActiveTheme as _, button::ButtonVariants as _};
+use gpui::assets::IconName;
+use gpui::base::Selectable as _;
+use gpui::component::{ActiveTheme as _, Sizable as _, button::ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div,
 };
 
-use super::{Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
+use super::{AppState, Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::Spoken as _;
 use crate::ui::format::{
@@ -31,6 +33,36 @@ impl Moment {
             self.speaker_display_name.as_deref(),
         )
     }
+}
+
+/// The choice to search by keywords only, inside both search fields so that
+/// it can be made before typing. Only a search server would get the words, so
+/// it shows only while one is in use.
+pub(crate) fn keywords_only_toggle(
+    id: &'static str,
+    state: &Entity<AppState>,
+    cx: &App,
+) -> Option<kit::Button> {
+    if !state.read(cx).searches_remotely() {
+        return None;
+    }
+    let on = state.read(cx).keywords_only(cx);
+    let label = i18n::t(Key::SearchKeywordsOnly, cx);
+    let state = state.clone();
+    Some(
+        kit::Button::new(id)
+            .debug_selector(move || id.into())
+            .icon(IconName::Lock)
+            .ghost()
+            .xsmall()
+            .selected(on)
+            .toggled(on)
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| state.set_keywords_only(!on, cx));
+            }),
+    )
 }
 
 impl gpui::Render for SearchView {
@@ -252,6 +284,7 @@ impl SearchView {
             let (words, reason) = match mode {
                 MatchMode::Hybrid => (Key::SearchModeHybrid, ""),
                 MatchMode::Semantic => (Key::SearchModeSemantic, ""),
+                MatchMode::KeywordsOnly => (Key::SearchModeKeyword, ""),
                 MatchMode::Keyword(reason) => (Key::SearchModeKeyword, i18n::t_in(locale, *reason)),
             };
             status = status.child(

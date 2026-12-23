@@ -2066,6 +2066,7 @@
   "search.in_speech": "Dans les échanges",
   "search.index_missing": "L’index de recherche est introuvable.",
   "search.index_repair": "L’index de recherche doit être réparé.",
+  "search.keywords_only": "Mots-clés uniquement : les recherches restent sur cet ordinateur",
   "search.library_changed": "La bibliothèque a changé plusieurs fois pendant la lecture.",
   "search.loading_more": "Chargement d’autres résultats…",
   "search.match_people": "Résultat dans les personnes",

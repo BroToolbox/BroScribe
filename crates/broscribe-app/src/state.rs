@@ -1176,6 +1176,28 @@ impl AppState {
         &self.search
     }
 
+    /// Whether searching by meaning sends the words to a server.
+    pub fn searches_remotely(&self) -> bool {
+        self.config
+            .provider(&self.config.profile.text_embedding)
+            .is_some_and(|provider| provider.is_consented())
+    }
+
+    /// The user chose to search by keywords only. It has effect only while
+    /// the choice is offered, so a local model keeps searching by meaning.
+    pub fn keywords_only(&self, cx: &App) -> bool {
+        self.searches_remotely() && crate::ui_state::keywords_only(cx)
+    }
+
+    /// Searches read the choice as they start, so the listed ones run again.
+    pub fn set_keywords_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::ui_state::remember_keywords_only(on, cx);
+        if self.search.query().text.is_some() {
+            self.rerun_search_if_visible(cx);
+        }
+        cx.notify();
+    }
+
     /// Speakers waiting for review; `None` until first counted.
     pub fn review_count(&self) -> Option<usize> {
         if self.index_upgrade.blocks_review() {
@@ -2731,8 +2753,9 @@ impl AppState {
         applied
     }
 
-    fn run_search(&mut self, job: PageJob, cx: &mut Context<Self>) {
+    fn run_search(&mut self, mut job: PageJob, cx: &mut Context<Self>) {
         cx.notify();
+        job.keywords_only = self.keywords_only(cx);
         if self.index_upgrade.progress_key().is_some() {
             return;
         }

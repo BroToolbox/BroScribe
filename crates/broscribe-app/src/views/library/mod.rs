@@ -2114,7 +2114,8 @@ impl LibraryView {
     }
 
     fn on_search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
+        // The keywords-only button inside the field answers its own keys.
+        if event.keystroke.modifiers.modified() || !self.search_has_focus(window, cx) {
             return;
         }
         match event.keystroke.key.as_str() {

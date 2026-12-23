@@ -2120,6 +2120,7 @@
   "search.in_speech": "In what was said",
   "search.index_missing": "The search index is missing.",
   "search.index_repair": "The search index needs repair.",
+  "search.keywords_only": "Keywords only: searches stay on this computer",
   "search.library_changed": "The library kept changing while it was read.",
   "search.loading_more": "Loading more results…",
   "search.match_people": "Matched in people",
