@@ -571,6 +571,27 @@ fn run_review_history_sequence(actions: &[ReviewAction]) -> std::result::Result<
     Ok(())
 }
 
+/// The second naming withdraws the first person's sample although a line
+/// correction already contradicts it. Undo still gives back what it took.
+#[test]
+fn undo_returns_a_sample_that_a_line_correction_contradicts() {
+    run_review_history_sequence(&[
+        ReviewAction::NameSpeaker {
+            speaker_slot: 2,
+            person_idx: 1,
+        },
+        ReviewAction::AttributeLine {
+            seg_slot: 2,
+            person_idx: Some(0),
+        },
+        ReviewAction::NameSpeaker {
+            speaker_slot: 2,
+            person_idx: 2,
+        },
+    ])
+    .unwrap();
+}
+
 #[derive(Clone, Debug)]
 enum PersonFieldEdit {
     Name(usize),

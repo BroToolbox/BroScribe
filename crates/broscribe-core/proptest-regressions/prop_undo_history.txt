@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc b006b20b28d958cac20dff1a8b843814d495b9b3294faeb471b7fabeba34b3c2 # shrinks to actions = [NameSpeaker { speaker_slot: 0, person_idx: 1 }, NameSpeaker { speaker_slot: 1, person_idx: 1 }, NameSpeaker { speaker_slot: 0, person_idx: 2 }]
 cc ef97bc3ec2b76d25dbdba6c6cf34ad020b0f62265ee8d15686e6cb4d1ed63b28 # shrinks to actions = [AttributeLine { seg_slot: 0, person_idx: Some(1) }, NameSpeaker { speaker_slot: 0, person_idx: 0 }]
+cc a7a0e799b64c935c419ff99695bfebf3ae662dcf4310224c6dc3dbb8cd74f1b4 # shrinks to actions = [NameSpeaker { speaker_slot: 2, person_idx: 1 }, AttributeLine { seg_slot: 2, person_idx: Some(0) }, NameSpeaker { speaker_slot: 2, person_idx: 2 }]

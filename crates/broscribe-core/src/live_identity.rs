@@ -31,6 +31,7 @@ use crate::schema::{self, Meeting};
 use crate::{Error, Library, PersonId, Result, SpeakerId, WriteTx, fsutil};
 
 mod reconcile;
+pub(crate) use reconcile::reconcile;
 pub use reconcile::{apply_records, recheck_meeting};
 
 /// The source of a final speaker name carried over from the recording.
