@@ -2383,12 +2383,9 @@ struct RecordingVadProvider(VadInputs);
 impl broscribe_models::ModelProvider for RecordingVadProvider {
     fn load(
         &self,
-        profile: &broscribe_core::config::Profile,
+        _: &broscribe_core::config::Profile,
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
-        let mut set =
-            broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)?;
-        set.vad = Box::new(RecordingVad(self.0.clone(), Default::default()));
-        Ok(set)
+        panic!("an enrollment must not load speech recognition or diarization")
     }
     fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         Ok(Box::new(RecordingVad(self.0.clone(), Default::default())))
@@ -2431,6 +2428,128 @@ fn setup_voice_mic_analyses_the_first_recording_once() {
         *inputs.lock().unwrap(),
         [22 * 16_000, CONFIRM_MAX_CAPTURE_S as usize * 16_000]
     );
+}
+
+#[test]
+fn setup_voice_mic_needs_the_voice_model_before_the_reading() {
+    let mut f = Fixture::new();
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    let mic = std::sync::Arc::new(fake_mic());
+    f.deps.mic = Box::new(SharedMic(mic.clone()));
+    let (code, out, _) = f.run(&[
+        "--json",
+        "setup",
+        "voice",
+        "--mic",
+        "--name",
+        "Robin Example",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let e: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(e["error"]["code"], "model_missing", "{e}");
+    assert!(mic.started.lock().unwrap().is_empty());
+}
+
+/// Saves its meeting once, while the speaker model embeds the first turn: what
+/// another process can do to a meeting being sampled.
+#[derive(Clone)]
+struct ChangeWhileEmbedding(
+    std::sync::Arc<std::sync::Mutex<Option<(Library, broscribe_core::schema::Meeting)>>>,
+);
+impl broscribe_models::ModelProvider for ChangeWhileEmbedding {
+    fn load(
+        &self,
+        _: &broscribe_core::config::Profile,
+    ) -> broscribe_core::Result<broscribe_models::ModelSet> {
+        unreachable!()
+    }
+    fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
+        unreachable!()
+    }
+    fn load_asr(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        unreachable!()
+    }
+    fn load_embedder(
+        &self,
+        _: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+impl broscribe_models::SpeakerEmbedder for ChangeWhileEmbedding {
+    fn model_id(&self) -> &str {
+        "synthetic"
+    }
+    fn dim(&self) -> usize {
+        16
+    }
+    fn embed(&self, _: &[f32]) -> broscribe_core::Result<Option<Vec<f32>>> {
+        if let Some((lib, changed)) = self.0.lock().unwrap().take() {
+            lib.write(|tx| tx.save_meeting(&changed))?;
+        }
+        Ok(Some(vec![0.25; 16]))
+    }
+}
+
+#[test]
+fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
+    use broscribe_core::SpeakerId;
+    let mut f = Fixture::new();
+    f.json(&["setup", "--non-interactive", "--name", "Robin Example"]);
+    let lib = f.library();
+    let me = lib.self_person().unwrap().unwrap();
+    let [s1, s2] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
+    let refused = |f: &Fixture, id: &str, speaker: &str| {
+        let (code, out, _) = f.run(&[
+            "--json",
+            "setup",
+            "voice",
+            "--from",
+            id,
+            "--speaker",
+            speaker,
+            "--name",
+            "New Example",
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(lib.self_person().unwrap().unwrap(), me);
+        let e: Value = serde_json::from_str(&out).unwrap();
+        e["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    // Without the voice model there are no samples, so only the meeting
+    // itself can refuse the speaker.
+    let id = import_one(&f, "sampled.wav");
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    assert_eq!(refused(&f, &id, "S9"), "not_found");
+
+    // The speakers are grouped, or the speaker's turns move, while sampled.
+    let mid = MeetingId::parse(&id).unwrap();
+    let original = f.library().load_meeting(&mid).unwrap();
+    let mut grouped = original.clone();
+    grouped
+        .speaker_groups
+        .push(broscribe_core::schema::SpeakerGroup::new(
+            s1,
+            [s2],
+            broscribe_core::schema::GroupOrigin::User,
+        ));
+    let mut moved = original.clone();
+    for s in &mut moved.segments {
+        s.speaker = Some(s1);
+    }
+    for (expected, changed) in [("speakers_regrouped", grouped), ("invalid_input", moved)] {
+        let lib = f.library();
+        lib.write(|tx| tx.save_meeting(&original)).unwrap();
+        f.deps.models = Box::new(ChangeWhileEmbedding(std::sync::Arc::new(
+            std::sync::Mutex::new(Some((lib, changed))),
+        )));
+        assert_eq!(refused(&f, &id, "S2"), expected);
+    }
 }
 
 /// The confirmation voice of the probe tests: quieter than the 0.5 reading,
@@ -6281,7 +6400,7 @@ fn setup_voice_session_changed_during_inference_commits_nothing() {
     let child = std::thread::spawn(move || {
         let mut child = Fixture::new();
         child.deps.paths = Box::new(FakePaths::new(root));
-        child.deps.models = Box::new(PausedProvider {
+        child.deps.models = Box::new(PausedEmbedderProvider {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
         });
@@ -7533,7 +7652,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
 }
 
 /// Pauses in `load_embedder` until released, to interleave another
-/// process's config write while `models use` loads the new model.
+/// process's config write while a command loads the voice model.
 struct PausedEmbedderProvider {
     entered: std::sync::mpsc::SyncSender<()>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,

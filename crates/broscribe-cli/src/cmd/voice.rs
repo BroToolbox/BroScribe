@@ -65,7 +65,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Error, Library, PersonId, Result, fsutil};
 use broscribe_ipc::Call;
-use broscribe_models::{ModelSet, Vad};
+use broscribe_models::{ModelSet, SpeakerEmbedder, Vad};
 use broscribe_pipeline::analyze::analyze_with_languages;
 use broscribe_pipeline::audio::{TARGET_RATE, decode_16k, slice_s};
 use broscribe_pipeline::confirm::{
@@ -694,12 +694,16 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         return voice_from_meeting(ctx, &lib, &config, from, speaker, name, &a.emails);
     }
 
+    // Only the two models an enrollment uses, loaded before recording, so a
+    // missing one fails before the user reads anything.
+    let mut vad = ctx.deps.models.load_vad(&config.profile.vad)?;
+    let embedder = ctx
+        .deps
+        .models
+        .load_embedder(&config.profile.speaker_embedding)?;
     let (passage, phrase, device, analysis, microphone) = if a.mic {
         let seconds = check_seconds(a.seconds, MAX_PASSAGE_S)?;
         let p = passage_for(lang.as_deref());
-        // Loaded before recording, so a missing model fails before the
-        // user reads anything.
-        let mut vad = ctx.deps.models.load_vad(&config.profile.vad)?;
         ctx.note(format!(
             "Recording 1 of 2 ({seconds:.0} s, recording now). Read this text aloud at a natural pace. If you finish before the time is up, read it again from the start. You do not need to improvise, finish it or read it perfectly; this is not a pronunciation test:\n\n{}\n",
             p.text
@@ -707,7 +711,6 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         let first = capture(ctx, a.device.as_deref(), seconds, "enrollment")?;
         let passage = first.samples;
         let analysis = analyze_reading(vad.as_mut(), &passage)?;
-        drop(vad);
         if !analysis.ready() {
             return Err(too_few_parts(analysis.chunks.len(), &analysis.checks));
         }
@@ -761,6 +764,8 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         ctx,
         &lib,
         &config,
+        vad.as_mut(),
+        embedder.as_ref(),
         &EnrollInput {
             passage,
             analysis,
@@ -1088,15 +1093,16 @@ fn enroll_passage(
     ctx: &mut Ctx<'_>,
     lib: &Library,
     config: &Config,
+    vad: &mut dyn Vad,
+    embedder: &dyn SpeakerEmbedder,
     input: &EnrollInput<'_>,
 ) -> Result<Value> {
-    let mut models: ModelSet = ctx.deps.models.load(&config.profile)?;
-    let model = models.embedder.model_id().to_owned();
+    let model = embedder.model_id().to_owned();
     let computed;
     let analysis = match &input.analysis {
         Some(analysis) => analysis,
         None => {
-            computed = analyze_reading(models.vad.as_mut(), &input.passage)?;
+            computed = analyze_reading(vad, &input.passage)?;
             &computed
         }
     };
@@ -1104,21 +1110,21 @@ fn enroll_passage(
     if !analysis.ready() {
         return Err(too_few_parts(analysis.chunks.len(), checks));
     }
-    let samples = embed_sample_ranges(&input.passage, models.embedder.as_ref(), &analysis.chunks)?;
+    let samples = embed_sample_ranges(&input.passage, embedder, &analysis.chunks)?;
     if samples.len() < ENROLL_MIN_CHUNKS {
         return Err(too_few_parts(samples.len(), checks));
     }
     let mut unconfirmed = None;
     let confirmation: Option<PhraseCheck> = match &input.phrase {
         Some(phrase) => {
-            let phrase_speech = speech_ranges(models.vad.as_mut(), phrase)?;
+            let phrase_speech = speech_ranges(vad, phrase)?;
             // Measured once, before the speaker model sees the phrase: too
             // little detected speech gets no comparison and no score.
             let phrase_checks = phrase_audio_checks(phrase, &phrase_speech);
             let vector = if phrase_checks.speech_s < CONFIRM_MIN_SPEECH_S {
                 Err("too_short")
             } else {
-                embed_phrase(phrase, &phrase_speech, models.embedder.as_ref())?.ok_or("unusable")
+                embed_phrase(phrase, &phrase_speech, embedder)?.ok_or("unusable")
             };
             match vector {
                 Err(issue) if input.report_unconfirmed => {
@@ -1159,7 +1165,6 @@ fn enroll_passage(
         }
         None => None,
     };
-    drop(models);
 
     if let Some(u) = unconfirmed {
         // Read-only: a session cancelled meanwhile reports its cancellation,
@@ -1363,13 +1368,21 @@ fn voice_from_meeting(
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
     let model = config.profile.speaker_embedding.clone();
+    // As `speakers name`: a merged member stands for its group's kept
+    // speaker, and the fence refuses speakers regrouped meanwhile.
+    let current = lib.load_meeting_without_words(&mid)?;
+    if current.speaker(sid).is_none() {
+        return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
+    }
+    let fence = ops::SpeakerFence::of(&current);
+    let kept = ops::effective_speaker(&current, sid);
     let samples = match ctx.deps.models.load_embedder(&model) {
         Ok(embedder) => broscribe_pipeline::confirmation_samples(
             lib,
             &ctx.deps.decoder,
             embedder.as_ref(),
             &mid,
-            sid,
+            kept,
         )?,
         Err(e @ Error::ModelMissing(_)) => {
             ctx.note(format!("note: {e}; using the speaker's stored centroid"));
@@ -1379,6 +1392,10 @@ fn voice_from_meeting(
     };
     let data_dir = ctx.data_dir().to_path_buf();
     let (me, outcome) = ops::with_index(lib, |tx, index| {
+        // Before Me is saved: a refused naming must leave it as it was.
+        let saved = tx.load_meeting(&mid)?;
+        ops::check_speaker_fence(&saved, &fence)?;
+        ops::check_confirmation_samples(&saved, kept, &samples)?;
         let (me, _) = upsert_me(tx, index, name, emails)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {

@@ -3274,7 +3274,7 @@ pub(crate) struct VoiceArgs {
     )]
     pub check_recording: bool,
     /// Keep the passage as `people/<me>/enrollment/<sha256>.wav`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from")]
     pub keep_as_enrollment: bool,
     /// Passage language (BCP 47; default: the configured language).
     #[arg(long)]

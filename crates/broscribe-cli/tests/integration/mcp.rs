@@ -3230,6 +3230,21 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
         .await;
         assert_eq!(plan["confirmed"], false);
         assert_eq!(plan["plan"]["source"]["kind"], "meeting");
+        // A meeting has no reading to keep and no setup session to check.
+        for only_reading in [json!({"session_id":"s-old"}), json!({"keep_reading":true})] {
+            for confirm in [false, true] {
+                let mut args = json!({"meeting_id":id,"speaker_id":"S1","confirm":confirm});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(only_reading.as_object().unwrap().clone());
+                let refused = call(&client, "enroll_voice", args).await;
+                assert_eq!(
+                    refused.structured_content.unwrap()["error"]["code"],
+                    "invalid_input",
+                    "{only_reading} {confirm}"
+                );
+            }
+        }
 
         let switched = root.join("next-library");
         Library::open(&switched).unwrap();
