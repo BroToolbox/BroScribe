@@ -180,15 +180,23 @@ struct Candidate {
     name: String,
     person_id: Option<String>,
     email: Option<String>,
-    /// The registered person's e-mails: a namesake listed under another
-    /// e-mail is someone else.
-    emails: Vec<String>,
     source: ChipSource,
     has_voice: bool,
     hue: Option<u8>,
 }
 
-fn merge(people: &mut Vec<DockPerson>, c: Candidate) {
+fn merge(people: &mut Vec<DockPerson>, known: &[KnownPerson], c: Candidate) {
+    // A namesake listed under an address the registered person doesn't have
+    // is someone else, whichever of the two was listed first.
+    let namesake = |id: &Option<String>, email: &Option<String>| {
+        known.iter().any(|k| {
+            Some(&k.id) == id.as_ref()
+                && !k.emails.is_empty()
+                && email
+                    .as_deref()
+                    .is_some_and(|e| !k.emails.iter().any(|a| a.eq_ignore_ascii_case(e)))
+        })
+    };
     let found = people.iter_mut().find(|p| {
         (p.person_id.is_some() && p.person_id == c.person_id)
             || (p.email.is_some()
@@ -198,9 +206,8 @@ fn merge(people: &mut Vec<DockPerson>, c: Candidate) {
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
             || ((p.person_id.is_none() || c.person_id.is_none())
                 && (p.email.is_none() || c.email.is_none())
-                && !p.email.as_deref().is_some_and(|e| {
-                    !c.emails.is_empty() && !c.emails.iter().any(|k| k.eq_ignore_ascii_case(e))
-                })
+                && !namesake(&c.person_id, &p.email)
+                && !namesake(&p.person_id, &c.email)
                 && same_name(&p.name, &c.name))
     });
     match found {
@@ -270,11 +277,11 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         }
         merge(
             &mut out,
+            inputs.known,
             Candidate {
                 name: person.map_or_else(|| member.name.trim().to_owned(), |p| p.name.clone()),
                 person_id: person.map(|p| p.id.clone()),
                 email: member.email.clone().filter(|e| !e.is_empty()),
-                emails: person.map(|p| p.emails.clone()).unwrap_or_default(),
                 source,
                 has_voice: person.is_some_and(|p| p.has_voice),
                 hue: person.map(|p| p.hue),
@@ -287,11 +294,11 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         }
         merge(
             &mut out,
+            inputs.known,
             Candidate {
                 name: name.clone(),
                 person_id: Some(id.clone()),
                 email: None,
-                emails: known(id).map(|p| p.emails.clone()).unwrap_or_default(),
                 source: ChipSource::Attended,
                 has_voice: known(id).is_some_and(|p| p.has_voice),
                 hue: known(id).map(|p| p.hue),
@@ -320,13 +327,11 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         }
         merge(
             &mut out,
+            inputs.known,
             Candidate {
                 name: person.name.clone(),
                 person_id: Some(person.person_id.clone()),
                 email: None,
-                emails: known(&person.person_id)
-                    .map(|p| p.emails.clone())
-                    .unwrap_or_default(),
                 source,
                 has_voice: source == ChipSource::KnownVoice
                     || known(&person.person_id).is_some_and(|p| p.has_voice),
@@ -1202,6 +1207,25 @@ mod tests {
         assert_eq!(people[0].person_id.as_deref(), Some("p-1"));
         assert_eq!(people[1].person_id, None);
         assert!(people[1].ambiguous);
+    }
+
+    #[test]
+    fn a_guests_e_mail_never_goes_to_a_namesake_listed_first() {
+        let known = [known("p-1", "Sam Lee", "a@example.test", false)];
+        let observed = [member("Sam Lee", None)];
+        let listed = |email: &str| {
+            people(DockInputs {
+                observed: &observed,
+                expected: &[member("Sam Lee", Some(email))],
+                known: &known,
+                ..Default::default()
+            })
+        };
+        let guest = listed("b@example.test");
+        assert_eq!(keys(&guest), ["p-1", "b@example.test"]);
+        assert_eq!(guest[0].email, None);
+        assert_eq!(guest[1].person_ref(), None);
+        assert_eq!(keys(&listed("A@example.test")), ["p-1"]);
     }
 
     #[test]

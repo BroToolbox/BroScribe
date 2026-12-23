@@ -2172,19 +2172,19 @@ pub fn discard_outcome(value: &Value) -> ControlStatus {
     }
 }
 
-/// Whether an observed roster member is one of the confirmed people (same
-/// email, or the same name under case/accent folding).
+/// Whether an observed roster member is one of the confirmed people: the same
+/// email when both have one, else the same name under case/accent folding.
 pub fn observed_confirmed(
     member: &broscribe_readers::RosterMember,
     confirmed: &BTreeMap<String, RosterPerson>,
 ) -> bool {
     let name = folded_name(&member.name);
-    confirmed.values().any(|person| {
-        member
-            .email
-            .as_deref()
-            .is_some_and(|email| person.emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
-            || (!name.is_empty() && folded_name(&person.name) == name)
+    let email = member.email.as_deref().filter(|e| !e.is_empty());
+    confirmed.values().any(|person| match email {
+        Some(email) if !person.emails.is_empty() => {
+            person.emails.iter().any(|e| e.eq_ignore_ascii_case(email))
+        }
+        _ => !name.is_empty() && folded_name(&person.name) == name,
     })
 }
 
@@ -3498,6 +3498,8 @@ mod tests {
             },
         );
         assert!(observed_confirmed(&by_name, &confirmed), "by folded name");
+        let namesake = member("Someone Else", Some("guest@example.com"));
+        assert!(!observed_confirmed(&namesake, &confirmed), "another email");
     }
 
     #[test]
