@@ -92,30 +92,32 @@ pub(crate) fn poll(
     let watched = lock(&s.session)
         .as_ref()
         .and_then(|a| a.auto_stop.watched_app().map(str::to_owned));
-    let polled = {
+    let (events, on_mic, candidates_changed) = {
         let mut detector = lock(&s.detector);
         let Some(detector) = detector.as_mut() else {
             return Ok(None);
         };
         detector.set_watched(watched);
         let cache = OnceCell::new();
-        let polled = detector.poll_with_event_policy(|app, at| {
+        // A failed poll leaves the candidates to `auto_stop_poll_failed`.
+        let events = detector.poll_with_event_policy(|app, at| {
             crate::calendar::detection_policy(s, &cache, app, at.wall.into())
-        });
+        })?;
         let candidates: Vec<_> = detector
             .candidates()
             .into_iter()
             .map(|(app_id, app_name)| broscribe_ipc::AutoStopApp { app_id, app_name })
             .collect();
         let mut slot = lock(&s.auto_stop_candidates);
-        if !slot.is_empty() || !candidates.is_empty() {
-            *slot = candidates;
-        }
-        polled.map(|events| (events, detector.meeting_app_on_mic()))
+        let candidates_changed = *slot != candidates;
+        *slot = candidates;
+        (events, detector.meeting_app_on_mic(), candidates_changed)
     };
-    let (events, on_mic) = polled?;
     if on_mic {
         crate::daemon::meeting_app_on_mic(s);
+    }
+    if candidates_changed && s.is_recording() {
+        s.publish_state();
     }
     Ok(Some(events))
 }
@@ -129,7 +131,8 @@ fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, 
 }
 
 /// Non-blocking fast path for idle ticks: avoids spawning a blocking task when
-/// no session is watching an app, no detection is open, and the mic monitor
+/// no session is watching an app, no detection is open, no linkable app is
+/// left to clear (publishing that takes the session lock), and the mic monitor
 /// has a fresh non-blocking idle cache hit. Uses `try_lock` on every shared
 /// mutex (preserving `detector -> auto_stop_candidates` lock order before
 /// mutating detector state) so contention with a blocking capture/SQLite/policy
@@ -151,13 +154,11 @@ fn try_poll_idle(
     let Some(detector) = detector.as_mut() else {
         return Some(Ok(None));
     };
-    let mut slot = try_lock(&s.auto_stop_candidates)?;
-    detector.set_watched(None);
-    let polled = detector.try_poll_idle()?;
-    if !slot.is_empty() {
-        slot.clear();
+    if !try_lock(&s.auto_stop_candidates)?.is_empty() {
+        return None;
     }
-    Some(polled.map(Some))
+    detector.set_watched(None);
+    Some(detector.try_poll_idle()?.map(Some))
 }
 
 /// One one-Hz step: poll, act on starts/prompts (an end is bookkeeping
