@@ -106,7 +106,7 @@ pub use meeting_edits::{
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
     PersonEditOutcome, PersonEditSpec, PersonField, PersonRevision, PersonState, add_person,
-    edit_person, person_state, rerender_meetings_of, undo_person_edit,
+    edit_person, meetings_to_refresh, person_state, rerender_meetings, undo_person_edit,
 };
 pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
@@ -423,6 +423,10 @@ pub struct ForgetOutcome {
     /// automatic names and suggestions that relied on the forgotten voice
     /// are reassessed without it.
     pub learning: Vec<LearningRequest>,
+    /// Copies of meeting folders that may still hold the person's data: only
+    /// the meeting itself is rewritten, and a copy is never deleted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<crate::cleanup::LeftItem>,
 }
 
 impl ForgetOutcome {
@@ -816,6 +820,55 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
     Ok(())
 }
 
+/// For scans that can go on without this profile: `false`, logged, when its
+/// voiceprints name another person.
+pub fn voiceprints_match(person: &PersonId, prints: &Voiceprints) -> bool {
+    let owned = prints.person_id == *person;
+    if !owned {
+        tracing::warn!(
+            person = %person,
+            owner = %prints.person_id,
+            "skipping voiceprints whose embedded person_id belongs to a different profile"
+        );
+    }
+    owned
+}
+
+/// Checks every profile that can lose line, live or automatic samples when `meeting`
+/// changes ([`Library::load_own_voiceprints`]). An edit calls it before its
+/// first write, so a refusal never leaves only some profiles changed.
+pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
+    let lines = meeting
+        .utterance_people
+        .iter()
+        .filter(|line| line.live_decision.is_none())
+        .map(|line| &line.person_id);
+    let live = meeting
+        .speakers
+        .iter()
+        .filter_map(|s| s.live_promotion.as_ref().map(|p| &p.person_id));
+    let auto = meeting.speakers.iter().filter_map(auto_person);
+    check_voiceprint_owners(lib, lines.chain(live).chain(auto))
+}
+
+/// Checks the voice files that naming `speaker` takes samples out of
+/// ([`name_speaker`]), for a caller that saves something else first.
+pub fn check_replaced_owners(lib: &Library, meeting: &Meeting, speaker: SpeakerId) -> Result<()> {
+    let group = review::shown_group(meeting, effective_speaker(meeting, speaker));
+    let speakers = group.iter().filter_map(|id| meeting.speaker(*id));
+    check_voiceprint_owners(lib, speakers.filter_map(Speaker::named_person))
+}
+
+fn check_voiceprint_owners<'a>(
+    lib: &Library,
+    people: impl IntoIterator<Item = &'a PersonId>,
+) -> Result<()> {
+    for person in people.into_iter().collect::<BTreeSet<_>>() {
+        lib.load_own_voiceprints(person)?;
+    }
+    Ok(())
+}
+
 /// Observed on-disk candidate snapshot of a source meeting consulted while
 /// validating `Captions` / `UiActivity` voiceprints.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -925,12 +978,7 @@ fn load_person_samples_inner(
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
     for person in lib.list_people()? {
         let mut vps = lib.load_voiceprints(&person.id)?;
-        if vps.person_id != person.id {
-            tracing::warn!(
-                person = %person.id,
-                owner = %vps.person_id,
-                "skipping voiceprints whose embedded person_id belongs to a different profile"
-            );
+        if !voiceprints_match(&person.id, &vps) {
             continue;
         }
         vps.embeddings.retain(|vp| vp.model == model);
@@ -1681,9 +1729,7 @@ fn stage_weak_samples_with_base(
         let mut vps = if let Some(override_vps) = base_overrides.get(p) {
             (*override_vps).clone()
         } else {
-            let loaded = lib.load_voiceprints(p)?;
-            validate_voiceprints_owner(p, &loaded)?;
-            loaded
+            lib.load_own_voiceprints(p)?
         };
         let before = vps.clone();
         if let Some(speakers) = conflict_drops.get(p) {
@@ -2349,6 +2395,8 @@ pub fn reject_suggestion(
         });
     }
     let retention = if changed {
+        lib.load_own_voiceprints(&rejected)?;
+        check_sample_owners(&lib, &meeting)?;
         if !separated.is_empty() {
             let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }
@@ -5065,6 +5113,9 @@ pub struct ForgetPreview {
     pub kept_readings: usize,
     pub named_meetings: usize,
     pub manual_actions: usize,
+    /// As [`ForgetOutcome::left_in_place`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<crate::cleanup::LeftItem>,
 }
 
 /// Uses the same subject resolution and plan as the write: a forget whose
@@ -5101,6 +5152,7 @@ pub fn preview_forget(
         kept_readings,
         named_meetings,
         manual_actions: plan.removal.forget_action_ids.len(),
+        left_in_place: plan.copies,
     })
 }
 
@@ -5108,10 +5160,11 @@ pub fn preview_forget(
 /// anything changes: their voice files (and, `anonymise`, their folder)
 /// as one removal, every meeting it rewrites, and the models whose
 /// automatic names it invalidates. A meeting that cannot be read is a doubt
-/// (it may name the person).
+/// (it may name the person); a copy of a meeting folder stays as it is.
 struct ForgetPlan {
     removal: crate::cleanup::Removal,
     meetings: Vec<Meeting>,
+    copies: Vec<crate::cleanup::LeftItem>,
     models: BTreeSet<String>,
     voiceprints: bool,
     folder: bool,
@@ -5226,8 +5279,16 @@ fn plan_forget(
     };
     let mut preflight: Option<crate::library::MeetingUpdatePreflight> = None;
     let mut meetings = Vec::new();
+    let mut copies = Vec::new();
     for (meeting_dir, outcome) in meeting_dirs.iter().zip(scanned) {
         match outcome {
+            Ok(Some(copy)) if !crate::library::is_meeting_home(meeting_dir, &copy.id) => {
+                copies.push(crate::cleanup::LeftItem {
+                    // JSON cannot carry a name that is not UTF-8.
+                    path: meeting_dir.to_string_lossy().into_owned().into(),
+                    reason: crate::cleanup::Left::MeetingCopy,
+                });
+            }
             Ok(Some(full)) => {
                 let pf = preflight.get_or_insert_with(|| lib.prepare_meeting_update_preflight());
                 lib.preflight_meeting_record_update_with(meeting_dir, &full, &mut removal, pf);
@@ -5236,6 +5297,9 @@ fn plan_forget(
             Ok(None) => {}
             Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
+    }
+    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id))? {
+        removal.doubt(dir, Doubt::DuplicateMeeting);
     }
     // Every model the forgotten evidence could have taught: automatic
     // names and suggestions that relied on it are reassessed without it,
@@ -5282,6 +5346,7 @@ fn plan_forget(
     Ok(ForgetPlan {
         removal,
         meetings,
+        copies,
         models,
         voiceprints: had_voiceprints,
         folder: had_folder,
@@ -5305,14 +5370,18 @@ fn forget(
             let ForgetPlan {
                 removal,
                 meetings,
+                copies,
                 models,
                 voiceprints,
                 folder,
             } = plan;
             let actions = removal.forget_action_ids.clone();
-            (removal, (meetings, models, voiceprints, folder, actions))
+            (
+                removal,
+                (meetings, copies, models, voiceprints, folder, actions),
+            )
         });
-        let (meetings, models, voiceprints, folder, actions) = rest.into_plan();
+        let (meetings, copies, models, voiceprints, folder, actions) = rest.into_plan();
         // Fence the identity while its profile can still supply names and
         // aliases. Keep the same keys until every record rewrite finishes.
         let mut keys = HintKeys::new(id, person);
@@ -5350,6 +5419,7 @@ fn forget(
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
+            outcome.left_in_place = copies;
             outcome.voiceprints_deleted = voiceprints;
             outcome.person_deleted = anonymise && folder;
             let partial = outcome.is_pending();
@@ -5423,6 +5493,7 @@ fn forget_records(
         hints_removed,
         hints_unscrubbed,
         learning,
+        left_in_place: Vec::new(),
     };
     let mut kept_templates = Vec::new();
     for mut meeting in meetings {
@@ -6288,8 +6359,7 @@ fn drop_meeting_samples_detailed(
     speaker: SpeakerId,
     weak_only: bool,
 ) -> Result<(usize, BTreeSet<String>, BTreeSet<String>)> {
-    let mut vps = tx.library().load_voiceprints(person)?;
-    validate_voiceprints_owner(person, &vps)?;
+    let mut vps = tx.library().load_own_voiceprints(person)?;
     let auto_id = unique_weak_sample_id(meeting, speaker, person)?;
     let n = vps.embeddings.len();
     let mut models = BTreeSet::new();
@@ -6360,6 +6430,9 @@ pub fn migrate_sample_speakers(
     let mut changed = 0;
     for person in tx.library().list_people()? {
         let mut vps = tx.library().load_voiceprints(&person.id)?;
+        if !voiceprints_match(&person.id, &vps) {
+            continue;
+        }
         let mut dirty = false;
         let mut relearn = BTreeSet::new();
         vps.embeddings.retain_mut(|e| {
