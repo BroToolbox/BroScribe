@@ -900,8 +900,11 @@ impl ImportSheet {
             ImportRunStatus::Waiting => (StatusKind::Pending, t(Key::ImportQueued, cx)),
             ImportRunStatus::Running => (StatusKind::Pending, t(Key::ImportRunning, cx)),
             ImportRunStatus::Failed(_) => (StatusKind::Failed, t(Key::ImportFailed, cx)),
+            ImportRunStatus::Done(_) if run.status_kind() == StatusKind::Failed => {
+                (StatusKind::Failed, t(Key::ImportFailed, cx))
+            }
             ImportRunStatus::Done(outcome) => {
-                if run.failed() || run.unfinished() {
+                if run.status_kind() == StatusKind::Attention {
                     (StatusKind::Attention, t(Key::ImportPartial, cx))
                 } else if outcome.0["already_exists"] == true {
                     (StatusKind::Attention, t(Key::ImportAlreadySaved, cx))

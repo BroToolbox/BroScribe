@@ -971,6 +971,16 @@ impl ImportRun {
         }
     }
 
+    /// Its indicator in lists, from the same state as Activity.
+    pub(crate) fn status_kind(&self) -> kit::StatusKind {
+        match self.activity_state() {
+            ActivityState::Queued | ActivityState::Running => kit::StatusKind::Pending,
+            ActivityState::DoneWithProblems => kit::StatusKind::Attention,
+            ActivityState::Failed => kit::StatusKind::Failed,
+            ActivityState::Stopped | ActivityState::DoneRecently => kit::StatusKind::Done,
+        }
+    }
+
     pub(crate) fn can_retry(&self) -> bool {
         if self.retry != Retry::Available {
             return false;
@@ -1046,18 +1056,17 @@ impl ActivityProvider for ImportRuns {
                     Vec::new()
                 };
                 let mut meeting = None;
-                let mut related_meetings = Vec::new();
                 if let ImportRunStatus::Done(outcome) = &run.status {
                     let name = (!run.is_manifest()).then(|| file_label(&run.path));
-                    let mut meetings = outcome.meetings_in(self.locale, name.as_deref());
-                    if let Some((id, title)) = meetings.next() {
+                    // The first one only: Show import lists all with their titles.
+                    let first = outcome.meetings_in(self.locale, name.as_deref()).next();
+                    if let Some((id, title)) = first {
                         actions.push(ActivityAction::cli(
                             ActivityVerb::Open,
                             ["show", id.as_str()],
                         ));
                         meeting = Some(ActivityMeeting { id, title });
                     }
-                    related_meetings.extend(meetings.map(|(id, _)| id));
                 }
                 let kind = ActivityKind::Import;
                 let label = match state {
@@ -1100,7 +1109,7 @@ impl ActivityProvider for ImportRuns {
                                 )
                         })
                         .map(broscribe_core::activity::done_today_expiry),
-                    related_meetings,
+                    related_meetings: Vec::new(),
                     import_path: Some(run.path.clone()),
                     session_id: None,
                     missing_model_id: None,
@@ -2815,13 +2824,18 @@ mod tests {
             runs.finish(
                 id,
                 ImportRunStatus::Done(ImportOutcome(serde_json::json!({
-                    "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
+                    "imported": [
+                        {"meeting_id": meeting, "title": "Synthetic meeting"},
+                        {"meeting_id": MeetingId::random(), "title": "Another meeting"},
+                    ],
                     "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
                 }))),
                 cx,
             );
+            assert_eq!(runs.runs()[0].status_kind(), kit::StatusKind::Attention);
             let items = runs.activity_items();
             let item = &items[0];
+            assert!(item.related_meetings.is_empty(), "one Open, not one a file");
             assert_eq!(item.state, ActivityState::DoneWithProblems);
             assert_eq!(item.label, "Import finished · some recordings skipped");
             assert_eq!(item.meeting.as_ref().unwrap().id, meeting);
@@ -3210,6 +3224,43 @@ mod tests {
             guidance.bottom() <= imports.bottom(),
             "guidance {guidance:?} is clipped by {imports:?}"
         );
+    }
+
+    #[gpui::test]
+    fn a_folder_without_one_success_is_announced_as_failed(cx: &mut gpui::TestAppContext) {
+        use crate::views::library::LibraryView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (view, visual) = kit::root_window(cx, 1440., 900., |window, cx| {
+            cx.new(|cx| LibraryView::new(state, window, cx))
+        });
+        let runs = visual.update(|_, cx| ImportRuns::global(cx));
+        let id = runs.update(visual, |runs, cx| {
+            runs.add(
+                ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
+                    path: "synthetic-folder".into(),
+                    handling: Handling::Copy,
+                    language: None,
+                    title: None,
+                    date: None,
+                    participants: Vec::new(),
+                    manifest: false,
+                },
+                cx,
+            );
+            let id = runs.start_next(cx).unwrap().0;
+            let outcome = serde_json::json!({"imported": [], "failed": [{"code": "decode"}]});
+            runs.finish(id, ImportRunStatus::Done(ImportOutcome(outcome)), cx);
+            id
+        });
+        view.update_in(visual, |lib, window, cx| lib.focus_imports(window, cx));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let row = tree.find(&format!("library-import-{id}"));
+            assert_eq!(tree.read(row).0, "Alert");
+        });
     }
 
     #[gpui::test]

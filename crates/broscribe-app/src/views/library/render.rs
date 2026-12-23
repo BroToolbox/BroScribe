@@ -927,12 +927,6 @@ impl LibraryView {
         let id = run.id;
         let name = file_label(&run.path);
         let named = |key| i18n::fmt(key, &[("name", &name)], cx);
-        let kind = match &run.status {
-            ImportRunStatus::Waiting | ImportRunStatus::Running => kit::StatusKind::Pending,
-            ImportRunStatus::Done(_) if run.unfinished() => kit::StatusKind::Attention,
-            ImportRunStatus::Done(_) => kit::StatusKind::Done,
-            ImportRunStatus::Failed(_) => kit::StatusKind::Failed,
-        };
         let open = match &run.status {
             ImportRunStatus::Done(outcome) => {
                 let name_fallback = (!run.is_manifest()).then_some(name.as_str());
@@ -1019,7 +1013,7 @@ impl LibraryView {
             .child(
                 kit::status_line(
                     ("library-import", id),
-                    kind,
+                    run.status_kind(),
                     run.words(crate::i18n::locale(cx)),
                     cx,
                 )
