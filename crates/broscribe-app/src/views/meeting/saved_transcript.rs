@@ -234,12 +234,15 @@ impl Marker {
         let locale = i18n::locale(cx);
         div()
             .flex()
+            .w_full()
             .items_center()
             .gap_2()
             .child(kit::glyph(self.icon, cx.theme().muted_foreground))
             .child(
                 div()
                     .id(id)
+                    .flex_1()
+                    .min_w_0()
                     .spoken(
                         Role::Note,
                         self.label(locale, spoken_position_in(locale, self.at)),
@@ -3451,6 +3454,8 @@ impl MeetingView {
             ("line-edit-status", ix),
             cx,
         )
+        // The bookmark dialog in front shows it.
+        .filter(|_| self.bookmark_dialog.is_none())
     }
 
     pub(super) fn overview_timeline(&self, cx: &Context<Self>) -> Option<Div> {
@@ -3534,39 +3539,38 @@ impl MeetingView {
                         .id(("about-marker-row", index))
                         .role(Role::ListItem)
                         .flex()
-                        .w_full()
+                        .flex_wrap()
                         .items_center()
-                        .gap(kit::SPACE_2)
+                        .gap_x(kit::SPACE_2)
                         .child(kit::glyph(marker.icon, cx.theme().muted_foreground))
                         .child(
                             div()
                                 .id(("about-marker", index))
                                 .debug_selector(move || format!("about-marker-{index}"))
                                 .spoken(Role::Note, name.clone())
-                                .flex()
-                                .flex_wrap()
-                                .items_baseline()
-                                .gap_x(kit::SPACE_1)
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .child(
-                                    div()
-                                        .text_role(TextRole::Caption)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(kind),
-                                )
-                                .children(marker.text.as_ref().map(|text| {
-                                    div().text_role(TextRole::Body).child(text.clone())
-                                })),
+                                .flex_grow(1.)
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(kind),
                         )
-                        .child(div().flex_none().child(time))
-                        .child(action(
-                            show,
-                            IconName::List,
-                            Key::MeetingVoiceShowTranscript,
-                        ))
-                        .children((!marker.is_note()).then_some(remove))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .ml_auto()
+                                .child(time)
+                                .child(action(
+                                    show,
+                                    IconName::List,
+                                    Key::MeetingVoiceShowTranscript,
+                                ))
+                                .children((!marker.is_note()).then_some(remove)),
+                        )
+                        // Its own line: a label can be as long as a sentence.
+                        .children(marker.text.as_ref().map(|text| {
+                            let text = div().text_role(TextRole::Body).child(text.clone());
+                            text.w_full().pl(kit::SPACE_6)
+                        }))
                 }));
             kit::stack().items_stretch().child(list).children(status)
         })

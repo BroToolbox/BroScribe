@@ -1629,11 +1629,13 @@ impl RecordingPanel {
                                             IconName::Bookmark
                                         },
                                     ))
-                                    .child(if mark.text.is_empty() {
-                                        kind.to_owned()
-                                    } else {
-                                        format!("{kind} · {}", mark.text)
-                                    }),
+                                    .child(div().flex_1().min_w_0().child(
+                                        if mark.text.is_empty() {
+                                            kind.to_owned()
+                                        } else {
+                                            format!("{kind} · {}", mark.text)
+                                        },
+                                    )),
                             )
                             .into_any_element()
                     }),

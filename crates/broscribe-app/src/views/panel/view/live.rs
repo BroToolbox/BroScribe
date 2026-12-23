@@ -999,6 +999,7 @@ impl RecordingPanel {
                         .aria_label(title)
                         .flex()
                         .flex_col()
+                        .items_start()
                         .gap(SPACE_1)
                         .children(marks.map(|mark| {
                             let number = mark.number;
@@ -1019,12 +1020,13 @@ impl RecordingPanel {
                                     }
                                 },
                             )
-                            .justify_start()
                             .accessibility_label(spoken_mark_in(locale, mark))
                             .tooltip(i18n::t_in(locale, Key::MeetingVoiceShowTranscript));
                             let reason = i18n::t_in(locale, Key::LiveBookmarkGone);
                             div()
                                 .id(("live-bookmark-row", number as usize))
+                                .max_w_full()
+                                .max_w_full()
                                 .role(Role::ListItem)
                                 .child(kit::focus_target(
                                     kit::disable_with_reason(button, gone, reason, cx)

@@ -369,6 +369,27 @@ mod cases {
     }
 
     #[gpui::test]
+    fn a_long_live_bookmark_wraps_and_a_short_one_stays_at_the_left(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let long = "A long synthetic label ".repeat(20);
+        let mark =
+            |number, text| json!({"number": number, "at_s": 2., "kind": "bookmark", "text": text});
+        let marks = json!([mark(1, "Short"), mark(2, &long)]);
+        h.event(visual, recording_with_marks("s1", marks));
+        let [short, wide] = ["live-bookmark-1", "live-bookmark-2"].map(|id| bounds(visual, id));
+        assert_eq!(short.left(), wide.left());
+        assert!(short.size.width < wide.size.width, "{short:?} {wide:?}");
+        let rail = bounds(visual, "live-rail");
+        assert!(wide.right() <= rail.right(), "{wide:?} {rail:?}");
+        let rows = panel.read_with(visual, |panel, _| {
+            [0, 1].map(|ix| panel.transcript.bounds_for_item(ix).unwrap())
+        });
+        assert!(rows[1].size.height > rows[0].size.height, "{rows:?}");
+    }
+
+    #[gpui::test]
     fn a_live_bookmark_drawn_for_an_earlier_recording_does_nothing(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
         h.event(cx, recording("s1"));

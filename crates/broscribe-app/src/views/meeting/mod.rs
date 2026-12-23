@@ -17218,6 +17218,7 @@ mod lane_tests {
         assert!(meeting.read_with(visual, |view, _| view.dialog_open()));
         let refused = visual.update(draw_and_read);
         assert!(!refused.all("bookmark-status").is_empty());
+        assert!(refused.all("line-edit-status-1").is_empty());
         assert_eq!(saved().len(), 2);
         visual.simulate_keystrokes("escape");
         assert!(!asking(visual));
@@ -17370,6 +17371,30 @@ mod lane_tests {
         visual.simulate_keystrokes("b");
         draw(visual);
         assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn a_long_bookmark_wraps_in_the_list_and_in_the_transcript(cx: &mut TestAppContext) {
+        let long = "A long synthetic label ".repeat(20);
+        let (meeting, visual, _app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.bookmarks = ["Short", &long, "Short"]
+                .map(|label| ops::bookmark(1., Some(label)))
+                .into();
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.focus_about(about::Section::Timeline, window, cx);
+        });
+        draw(visual);
+        let tops = ["about-marker-0", "about-marker-1", "about-marker-2"]
+            .map(|id| visual.debug_bounds(id).unwrap().top());
+        assert!(tops[2] - tops[1] > (tops[1] - tops[0]) * 2., "{tops:?}");
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Transcript, cx));
+        draw(visual);
+        let rows = meeting.read_with(visual, |view, _| {
+            let first = view.transcript_item(0);
+            [first, first + 1].map(|ix| view.transcript_list.bounds_for_item(ix).unwrap())
+        });
+        assert!(rows[1].size.height > rows[0].size.height, "{rows:?}");
     }
 
     #[gpui::test]
