@@ -1320,7 +1320,9 @@ mod cases {
                 events: vec![UpcomingEvent {
                     conflicting_start: false,
                     details_omitted: false,
-                    event_id: Some(occurrence),
+                    // The recording kept the ID the meeting has in another source.
+                    event_id: Some("b".repeat(64)),
+                    other_event_id: Some(occurrence),
                     title: linked.title.clone(),
                     start: now - TimeDelta::minutes(1),
                     end: now + TimeDelta::minutes(10),
@@ -1377,6 +1379,7 @@ mod cases {
                     conflicting_start: false,
                     details_omitted: false,
                     event_id: Some(event_id.clone()),
+                    other_event_id: None,
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
                     end: now + TimeDelta::hours(27),
@@ -1544,6 +1547,7 @@ mod cases {
                     conflicting_start: false,
                     details_omitted: false,
                     event_id: Some(event_id.clone()),
+                    other_event_id: None,
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
                     end: now + TimeDelta::hours(2),

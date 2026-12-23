@@ -58,6 +58,18 @@ pub trait IntegrationMaintenance: Send + Sync {
 pub struct CalendarRead {
     pub cache: CalendarCache,
     pub incomplete: bool,
+    /// Both event IDs of each meeting [`cached_calendars`] joined from two sources.
+    pub copies: Vec<[String; 2]>,
+}
+
+impl CalendarRead {
+    /// Every event ID of the meeting `id` names, the one it is listed under first.
+    pub(crate) fn ids(&self, id: &str) -> Vec<String> {
+        let mut copies = self.copies.iter();
+        copies
+            .find(|pair| pair.iter().any(|copy| copy == id))
+            .map_or_else(|| vec![id.to_owned()], |pair| pair.to_vec())
+    }
 }
 
 /// Account I/O boundary: tests drive the real maintenance scheduler without
@@ -1069,7 +1081,9 @@ fn write_session_calendar(
 }
 
 /// The helper reads only the existing calendar caches and checks their current
-/// authority. No sync, network request, or new permission request.
+/// authority. No sync, network request, or new permission request. The agenda, saved
+/// choices, detection and reminders all read here, so a meeting in two sources is one
+/// meeting for each of them.
 pub(crate) fn cached_calendars(
     shared: &Shared,
     include_sources: bool,
@@ -1134,6 +1148,7 @@ pub(crate) fn cached_calendars(
     }
     read.cache.events.extend(remote.cache.events);
     read.incomplete |= remote.incomplete;
+    read.copies = read.cache.join_sources();
     Ok((read, sources))
 }
 

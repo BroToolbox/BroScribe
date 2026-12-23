@@ -45,7 +45,8 @@ pub(crate) fn upcoming(
             "BroScribe Agent uses another library. Reconnect to the matching library.",
         ));
     }
-    let (CalendarRead { cache, incomplete }, sources) = cached_calendars(shared, true)?;
+    let (read, sources) = cached_calendars(shared, true)?;
+    let (cache, incomplete) = (&read.cache, read.incomplete);
     let now = Utc::now();
     let rows = if include_active {
         cache.active_and_upcoming(now, limit)
@@ -71,7 +72,7 @@ pub(crate) fn upcoming(
             }
         }
     }
-    let lookup = CalendarLookup::new(&cache);
+    let lookup = CalendarLookup::new(cache);
     let people = if rows.iter().all(|event| event.attendees.is_empty()) {
         Vec::new()
     } else {
@@ -93,9 +94,8 @@ pub(crate) fn upcoming(
         .into_iter()
         .map(|event| {
             let event_id = event.recording_policy_id();
-            let choice = event_id
-                .as_deref()
-                .map_or(Ok(None), |id| read_policy(shared, id));
+            let ids = event_id.as_deref().map_or_else(Vec::new, |id| read.ids(id));
+            let choice = read_policy(shared, &ids);
             let chosen = choice.as_ref().ok().copied().flatten();
             let app_policy = event
                 .app
@@ -113,10 +113,13 @@ pub(crate) fn upcoming(
                 effective_policy = None;
             }
             if let Some(id) = event_id.as_deref()
-                && let Some(detection) = pending_for(&open, event, id)
+                && let Some(detection) = pending_for(&open, event, &ids)
             {
                 detected = detection.sample.as_ref().is_some_and(|sample| {
-                    sample.occurrence_id.as_deref() == Some(id)
+                    sample
+                        .occurrence_id
+                        .as_ref()
+                        .is_some_and(|id| ids.contains(id))
                         || (!incomplete
                             && lookup
                                 .detection_event_id(&detection.app_id, sample.detected_at.into())
@@ -131,6 +134,7 @@ pub(crate) fn upcoming(
                     .is_some_and(|id| starts.get(id) == Some(&None)),
                 details_omitted: false,
                 event_id,
+                other_event_id: ids.into_iter().nth(1),
                 title: event.title.clone(),
                 start: event.start,
                 end: event.end,
@@ -203,14 +207,15 @@ fn agenda_value(mut agenda: UpcomingCalendar) -> Result<Value, IpcError> {
 fn pending_for<'a>(
     open: &'a [OpenDetection],
     event: &CalendarEvent,
-    id: &str,
+    ids: &[String],
 ) -> Option<&'a OpenDetection> {
     open.iter()
         .find(|detection| {
             detection
                 .sample
                 .as_ref()
-                .is_some_and(|sample| sample.occurrence_id.as_deref() == Some(id))
+                .and_then(|sample| sample.occurrence_id.as_ref())
+                .is_some_and(|id| ids.contains(id))
         })
         .or_else(|| {
             open.iter().find(|detection| {
@@ -398,36 +403,21 @@ pub(crate) fn detection_policy(
     app: &str,
     at: DateTime<Utc>,
 ) -> (PolicyChoice, Option<String>) {
-    let cache = cached.get_or_init(|| match cached_calendars(shared, false) {
+    let read = cached.get_or_init(|| match cached_calendars(shared, false) {
         Ok((read, _)) => Some(read),
         Err(error) => {
             tracing::warn!(code = %error.code, "could not check the cached calendar recording policy");
             None
         }
     });
-    let Some(CalendarRead {
-        cache,
-        incomplete: false,
-    }) = cache
-    else {
+    let Some(read) = read.as_ref().filter(|read| !read.incomplete) else {
         return (PolicyChoice::IncompleteCalendar, None);
     };
-    let id = cache.detection_event_id(app, at);
-    // Two sources' copies of one meeting have different IDs: Don't record on either wins,
-    // and a choice that cannot be read stops the detection here too.
-    let excluded = cache.detection_copy_ids(app, at).iter().any(|copy| {
-        id.as_ref() != Some(copy)
-            && read_policy(shared, copy).map_or(true, |choice| {
-                choice.is_some_and(|choice| choice.policy == EventPolicy::Never)
-            })
-    });
-    if excluded {
-        return (PolicyChoice::Cap(Policy::Off), id);
-    }
-    let Some(id) = id else {
+    let Some(id) = read.cache.detection_event_id(app, at) else {
         return (PolicyChoice::Cap(Policy::Auto), None);
     };
-    (sampled_choice(read_policy(shared, &id)), Some(id))
+    let stored = read_policy(shared, &read.ids(&id));
+    (sampled_choice(stored), Some(id))
 }
 
 /// A saved explicit choice replaces the app rule. No file leaves it alone, a
@@ -449,16 +439,24 @@ fn detection_choice(chosen: EventPolicyChoice) -> PolicyChoice {
     }
 }
 
+/// The choice for the meeting with these event IDs: Don't record on any of them,
+/// else the first explicit one, else a legacy one. One unreadable file fails it.
 pub(crate) fn read_policy(
     shared: &Shared,
-    id: &str,
+    ids: &[String],
 ) -> Result<Option<EventPolicyChoice>, IntegrationError> {
-    event_policy(&shared.cfg.data_dir, id).inspect_err(|error| {
-        tracing::warn!(
-            code = error.code(),
-            "could not read a calendar recording policy"
-        );
-    })
+    let choices = ids
+        .iter()
+        .map(|id| event_policy(&shared.cfg.data_dir, id))
+        .collect::<Result<Vec<_>, _>>()
+        .inspect_err(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "could not read a calendar recording policy"
+            );
+        })?;
+    let chosen = choices.into_iter().flatten();
+    Ok(chosen.min_by_key(|c| (c.policy != EventPolicy::Never, !c.explicit_override)))
 }
 
 pub(crate) fn set_policy(
@@ -467,7 +465,11 @@ pub(crate) fn set_policy(
     policy: Option<EventPolicy>,
     explicit_override: bool,
 ) -> Result<Value, IpcError> {
-    let (CalendarRead { cache, incomplete }, _) = cached_calendars(shared, false)?;
+    let (read, _) = cached_calendars(shared, false)?;
+    let (cache, incomplete) = (&read.cache, read.incomplete);
+    // The caller may know the meeting by the ID it has in another source.
+    let ids = read.ids(event_id);
+    let event_id = ids[0].as_str();
     let now = Utc::now();
     let Some(event) = cache.events.iter().find(|event| {
         event.is_upcoming(now) && event.recording_policy_id().as_deref() == Some(event_id)
@@ -486,7 +488,7 @@ pub(crate) fn set_policy(
         if !open.is_empty()
             && cache.events.iter().any(|event| {
                 event.recording_policy_id().as_deref() == Some(event_id)
-                    && pending_for(&open, event, event_id).is_some()
+                    && pending_for(&open, event, &ids).is_some()
             })
         {
             return Err(IpcError::new(
@@ -500,19 +502,21 @@ pub(crate) fn set_policy(
         policy,
         explicit_override,
     });
-    match chosen {
-        Some(chosen) => set_event_policy(
-            &shared.cfg.data_dir,
-            event_id,
-            chosen.policy,
-            chosen.explicit_override,
-        ),
-        None => clear_event_policy(&shared.cfg.data_dir, event_id),
-    }
-    .map_err(|error| {
-        let public = error.public();
-        IpcError::new(public.code, public.message)
-    })?;
+    // Every ID, so the choice holds when only one of the sources can be read.
+    ids.iter()
+        .try_for_each(|id| match chosen {
+            Some(chosen) => set_event_policy(
+                &shared.cfg.data_dir,
+                id,
+                chosen.policy,
+                chosen.explicit_override,
+            ),
+            None => clear_event_policy(&shared.cfg.data_dir, id),
+        })
+        .map_err(|error| {
+            let public = error.public();
+            IpcError::new(public.code, public.message)
+        })?;
     // Missing sources can hide another restriction. They must never prevent
     // silencing a matching hold, or authorize a more permissive change.
     if (!incomplete || policy == Some(EventPolicy::Never))
@@ -530,7 +534,7 @@ pub(crate) fn set_policy(
         None
     } else {
         let apps = app_policies(detector.as_ref());
-        let lookup = CalendarLookup::new(&cache);
+        let lookup = CalendarLookup::new(cache);
         describe_policy(&apps, &lookup, event, Some(event_id), chosen).1
     };
     drop(detector);
