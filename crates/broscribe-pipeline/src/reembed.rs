@@ -134,19 +134,26 @@ fn reembed_in(
         }
     }
 
-    let dirs = match only {
-        Some(ids) => ids
-            .iter()
-            .map(|id| lib.meeting_dir(id))
-            .collect::<Result<Vec<_>>>()?,
-        None => lib.list_meeting_dirs()?,
+    let load = Library::load_meeting_without_words_at;
+    let homes: Box<dyn Iterator<Item = Result<_>>> = match only {
+        Some(ids) => {
+            let dirs = ids
+                .iter()
+                .map(|id| lib.meeting_dir(id))
+                .collect::<Result<Vec<_>>>()?;
+            Box::new(
+                dirs.into_iter()
+                    .map(|dir| load(lib, &dir).map(|m| (dir, m))),
+            )
+        }
+        None => Box::new(lib.meeting_homes(load)?),
     };
     if let Some(ids) = only {
         enrollments.clear();
         prints.retain(|meeting, _| ids.contains(meeting));
     }
-    for dir in dirs {
-        let meeting = lib.load_meeting_without_words_at(&dir)?;
+    for home in homes {
+        let (dir, meeting) = home?;
         let speakers: Vec<SpeakerId> = meeting
             .speakers
             .iter()
@@ -573,6 +580,16 @@ mod tests {
             })
             .map(|_| ())
         })
+        .unwrap();
+
+        // A copy without its audio that sorts first must not use up the prints.
+        let dir = lib.meeting_dir(&m.id).unwrap();
+        let copy = dir.with_file_name("0-backup");
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(
+            dir.join(paths::MEETING_JSON),
+            copy.join(paths::MEETING_JSON),
+        )
         .unwrap();
 
         let mut small = ToneEmbedder::new("wespeaker-resnet34-lm", 8);

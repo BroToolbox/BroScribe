@@ -1311,6 +1311,7 @@ pub fn session_meetings(
         }
         if let Some(meeting) = session_candidate(lib, &dir, session_id)?
             && meeting.started_at == started
+            && crate::library::is_meeting_home(&dir, &meeting.id)
             && !out.iter().any(|m: &Meeting| m.id == meeting.id)
         {
             out.push(meeting);
@@ -1481,7 +1482,9 @@ pub fn session_meetings_batch(
 
                 match candidate_cache.entries.get(&dir) {
                     Some(CachedCandidate::Loaded(meeting)) => {
-                        if let Some(owner_session) = recording_session(meeting) {
+                        if let Some(owner_session) = recording_session(meeting)
+                            && crate::library::is_meeting_home(&dir, &meeting.id)
+                        {
                             let list = readable_by_key
                                 .entry((owner_session.to_owned(), meeting.started_at.to_utc()))
                                 .or_default();

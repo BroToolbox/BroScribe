@@ -374,11 +374,12 @@ pub(super) fn upsert_me(
     }
     add_emails(&mut me, emails);
     if created || me != before {
+        // No meeting names a person created here.
+        let known = (!created).then_some((&before, &me));
+        let refresh = ops::meetings_to_refresh(&lib, known)?;
         tx.save_person(&me)?;
         index.upsert_person(tx, &me)?;
-        if !created && ops::changes_meeting_text(&before, &me) {
-            ops::rerender_meetings_of(tx, index, std::slice::from_ref(&me.id))?;
-        }
+        ops::rerender_meetings(tx, index, &refresh)?;
     }
     Ok((me, created))
 }
@@ -430,8 +431,6 @@ fn seed_people(
 
     let (mut created, mut updated) = (0, 0);
     let mut dirty = BTreeSet::new();
-    // Known people whose first e-mail, the one meetings show, is new.
-    let mut addressed = Vec::new();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
@@ -453,11 +452,7 @@ fn seed_people(
         }
         match found {
             Some(idx) => {
-                let first = people[idx].emails.is_empty();
                 if add_emails(&mut people[idx], &c.emails) {
-                    if first && idx < existing_count {
-                        addressed.push(people[idx].id.clone());
-                    }
                     let added_keys: Vec<String> =
                         people[idx].emails.iter().map(|e| fold(e)).collect();
                     for k in added_keys {
@@ -490,14 +485,16 @@ fn seed_people(
     if !dirty.is_empty() {
         let dirty_indices: Vec<usize> = dirty.into_iter().collect();
         let mut notes: Vec<String> = Vec::with_capacity(dirty_indices.len());
+        let mut known = Vec::new();
         for &idx in &dirty_indices {
             if idx < existing_count {
-                let (_, existing_notes) = match lib.load_person_with_notes(&people[idx].id) {
+                let (before, existing_notes) = match lib.load_person_with_notes(&people[idx].id) {
                     Ok(pair) => pair,
                     Err(Error::NotFound(_)) => (people[idx].clone(), String::new()),
                     Err(e) => return Err(e),
                 };
                 notes.push(existing_notes);
+                known.push((before, &people[idx]));
             } else {
                 notes.push(String::new());
             }
@@ -507,11 +504,10 @@ fn seed_people(
             .zip(notes.iter())
             .map(|(&idx, note)| (&people[idx], note.as_str()))
             .collect();
+        let refresh = ops::meetings_to_refresh(&lib, known.iter().map(|(a, b)| (a, *b)))?;
         let saved = tx.save_people_batch_returning(&batch)?;
         index.upsert_saved_people(tx, &saved)?;
-        if !addressed.is_empty() {
-            ops::rerender_meetings_of(tx, index, &addressed)?;
-        }
+        ops::rerender_meetings(tx, index, &refresh)?;
     }
     Ok((created, updated))
 }

@@ -20,9 +20,7 @@ use crate::{
     config::Thresholds,
     fsutil, identity,
     index::Index,
-    learning,
-    library::is_meeting_home,
-    live_identity,
+    learning, live_identity,
     schema::{
         self, Meeting, Person, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource,
         Voiceprints,
@@ -484,6 +482,9 @@ struct PendingMerge {
     /// rendered Markdown or index did not finish.
     affected: BTreeSet<MeetingId>,
     cleanup: bool,
+    /// The kept profile gets its first e-mail, which all its meetings show.
+    #[serde(default)]
+    first_email: bool,
     /// Marks observed on enrollment samples in `keep` before source retirement.
     /// Earlier pending merges listed every file in the folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -649,6 +650,7 @@ pub fn merge_people(
             request: request.clone(),
             affected: BTreeSet::new(),
             cleanup: false,
+            first_email: false,
             verified_enrollment: Vec::new(),
         }
     };
@@ -665,6 +667,7 @@ pub fn merge_people(
         }
         let source_prints = lib.load_own_voiceprints(&request.source)?;
         let mut prints = lib.load_own_voiceprints(&request.keep)?;
+        pending.first_email |= keep.emails.is_empty() && !source.emails.is_empty();
         let enrollment = verified_enrollment_files(&lib, &source_prints)?;
         let mut enrollment_copies = Vec::new();
         pending.verified_enrollment.clear();
@@ -683,15 +686,19 @@ pub fn merge_people(
         // Prepare every canonical meeting before making changes. An
         // unreadable meeting may hold a reference to the source profile.
         let mut meetings = Vec::new();
-        for dir in lib.list_meeting_dirs()? {
-            let probe = lib.load_meeting_without_segments_at(&dir)?;
+        let mut refresh = Vec::new();
+        for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+            let (dir, probe) = home?;
             let touches_source = super::meeting_references_person(&probe, &source.id)
                 || probe
                     .live_attributions
                     .iter()
                     .any(|r| r.person_id.as_ref() == Some(&source.id))
                 || pending.affected.contains(&probe.id);
-            if !touches_source || !is_meeting_home(&dir, &probe.id) {
+            if !touches_source {
+                if pending.first_email && super::meeting_references_person(&probe, &keep.id) {
+                    refresh.push(probe.id);
+                }
                 continue;
             }
             let mut meeting = lib.load_meeting_at(&dir)?;
@@ -710,6 +717,7 @@ pub fn merge_people(
                 meetings.push(meeting);
             }
         }
+        lib.check_homes(meetings.iter().map(|m| &m.id).chain(&refresh))?;
         fsutil::write_json_atomic(&path, &pending)?;
 
         append_unique(
@@ -777,6 +785,7 @@ pub fn merge_people(
             saved_meetings.push(meeting);
         }
         index.upsert_meetings_batch(tx, &saved_meetings)?;
+        super::person_edit::rerender_keeping_templates(tx, index, &refresh, &mut kept_templates)?;
         crate::library::publish_kept_templates(&lib, &kept_templates);
         live_identity::replace_person_in_sidecars(
             tx,

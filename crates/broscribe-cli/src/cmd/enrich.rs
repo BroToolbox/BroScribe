@@ -138,8 +138,8 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
     if missing_only {
         // Scan the authoritative files for both preview and execution. A
         // preview must not use Index::open_readonly, which can migrate.
-        for dir in lib.list_meeting_dirs()? {
-            let probe = lib.load_meeting_without_words_at(&dir)?;
+        for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
+            let (dir, probe) = home?;
             if eligible_for_enrichment(&probe, true) {
                 capture_verified(&dir, &probe.id)?;
             }
@@ -253,8 +253,8 @@ pub(super) fn unenriched_manifest_meetings(
     }
 
     let mut candidates = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_without_words_at(&dir)?;
+    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
+        let (dir, m) = home?;
         if m.processing.status == broscribe_core::schema::ProcessingStatus::Done
             && eligible_for_enrichment(&m, false)
             && let Some(recording) = m.recording

@@ -793,3 +793,154 @@ fn a_copied_meeting_folder_never_replaces_the_current_meeting() {
         assert_eq!(files(), before, "{action} {copy_name}");
     }
 }
+
+/// Every file of the library but the derived index, the pending list and
+/// the cleanup lock.
+fn library_files(lib: &Library) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![lib.root().to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if [paths::INDEX_DIR, ".cleanup-pending.json", ".cleanup-fence"]
+                .iter()
+                .any(|name| path.ends_with(name))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn a_conflicting_folder_stops_an_edit_before_its_first_change() {
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails.push("ana@example.com".into());
+    let bia = Person::new(pid(BIA), "Bia Example");
+    let (_tmp, lib) = setup(
+        vec![(ana, vec![basis(0)]), (bia, vec![])],
+        vec![ana_named(MA, 1), ana_named(MB, 2)],
+    );
+    let name = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    let edited = edit(&lib, &name).unwrap().undo_id.unwrap();
+    kept_enrollment(&lib, &pid(ANA), b"synthetic");
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    // The second meeting's folder is duplicated with its ID at the end.
+    let dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let copy = dir.with_file_name(format!("Copy of {name}"));
+    fs::create_dir(&copy).unwrap();
+    for with_record in [false, true] {
+        if with_record {
+            fs::copy(
+                dir.join(paths::MEETING_JSON),
+                copy.join(paths::MEETING_JSON),
+            )
+            .unwrap();
+        }
+        let before = library_files(&lib);
+        for action in ["rename", "email", "undo", "merge", "preview", "forget"] {
+            let error = match action {
+                "rename" => edit(
+                    &lib,
+                    &PersonEditSpec {
+                        name: Some("Ana Souza".into()),
+                        ..PersonEditSpec::default()
+                    },
+                )
+                .map(drop),
+                "email" => edit(
+                    &lib,
+                    &PersonEditSpec {
+                        emails: Some(vec!["new@example.com".into()]),
+                        ..PersonEditSpec::default()
+                    },
+                )
+                .map(drop),
+                "undo" => undo(&lib, &edited).map(drop),
+                "merge" => with_index(&lib, |tx, index| {
+                    merge_people(tx, index, &request, MODEL, None).map(drop)
+                }),
+                "preview" => preview_forget(&lib, ANA, true, |_, _| {}).map(drop),
+                _ => with_index(&lib, |tx, index| forget_person(tx, index, ANA).map(drop)),
+            }
+            .unwrap_err();
+            let expected = match action {
+                "preview" | "forget" => crate::cleanup::PENDING,
+                _ => "invalid_input",
+            };
+            assert_eq!(error.code(), expected, "{action}: {error}");
+            let after = library_files(&lib);
+            let changed: Vec<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|file| before.get(*file) != after.get(*file))
+                .collect();
+            assert!(changed.is_empty(), "{action} changed {changed:?}");
+        }
+    }
+    let target = crate::cleanup::Target::Person(pid(ANA));
+    let pending = crate::cleanup::pending_entry(lib.root(), &target).unwrap();
+    let mut listed: Vec<_> = pending.unwrap().items.into_iter().collect();
+    listed.retain(|item| item.reason == crate::cleanup::Doubt::DuplicateMeeting);
+    assert_eq!(listed.len(), 2, "both folders are named: {listed:?}");
+
+    fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(undo(&lib, &edited).unwrap().meetings_rerendered, 2);
+}
+
+#[test]
+fn a_merge_shows_the_first_email_in_every_meeting_of_the_kept_profile() {
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.emails.push("bia@example.com".into());
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (bia, vec![])], vec![ana_named(MA, 1)]);
+    let shows = || md(&lib, MA).contains("bia@example.com");
+    let request = MergePeople {
+        source: pid(BIA),
+        keep: pid(ANA),
+        revision: preview_person_merge(&lib, &PersonPair::new(pid(ANA), pid(BIA)), MODEL)
+            .unwrap()
+            .revision,
+    };
+    let merge = || {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                merge_people(tx, index, &request, MODEL, None)
+            })
+        })
+    };
+    let (merged, edit) = merge().unwrap();
+    assert_eq!(merged.meetings_changed, 0);
+    assert!(shows());
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert!(!shows(), "Undo takes the address away");
+    edit.replay(&lib, true).unwrap();
+    assert!(shows(), "Redo gives it back");
+    edit.replay(&lib, false).unwrap();
+
+    // Interrupted after the profile was saved, the resumed merge still owes it.
+    let file = lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_MD);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(merge().is_err());
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().emails.len(), 1);
+    fs::remove_dir(&file).unwrap();
+    merge().unwrap();
+    assert!(shows());
+}

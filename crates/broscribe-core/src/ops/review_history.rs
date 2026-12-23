@@ -2178,8 +2178,8 @@ fn preserve_accepted_profiles(
     if pending.is_empty() {
         return Ok(());
     }
-    for dir in lib.list_meeting_dirs()? {
-        let original = lib.load_meeting_without_segments_at(&dir)?;
+    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+        let (_, original) = home?;
         let meeting = meetings.get(&original.id).unwrap_or(&original);
         for speaker in &meeting.speakers {
             if speaker.assignment == Assignment::Confirmed
@@ -2942,6 +2942,14 @@ impl ReviewEdit {
                 super::check_sample_owners(&lib, &originals[id])?;
             }
         }
+        // A merge can give the kept profile its first e-mail, which meetings
+        // outside the edit show too.
+        let changes = self.people.values().filter_map(|change| {
+            let (before, after) = change.details.as_ref()?.sides(redo);
+            Some((&before.as_ref()?.0, &after.as_ref()?.0))
+        });
+        let mut refresh = super::person_edit::meetings_to_refresh(&lib, changes)?;
+        refresh.retain(|id| !self.meetings.contains_key(id));
         // A restored caption can make a group member count as confirmed.
         // Validate the profiles replay will publish, including withdrawals,
         // before writing any of them.
@@ -2989,12 +2997,8 @@ impl ReviewEdit {
         if let Some(merge) = &self.merge
             && redo
         {
-            for dir in lib.list_meeting_dirs()? {
-                let original = lib.load_meeting_without_segments_at(&dir)?;
-                // The merge left copies of a meeting folder as they were.
-                if !crate::library::is_meeting_home(&dir, &original.id) {
-                    continue;
-                }
+            for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+                let (_, original) = home?;
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
                 if meeting_references_person(meeting, &merge.source)
                     || meeting
@@ -3339,6 +3343,7 @@ impl ReviewEdit {
         for sidecar in sidecars {
             live_identity::write_sidecar(tx.root(), &sidecar)?;
         }
+        super::person_edit::rerender_meetings(tx, index, &refresh)?;
         if self.exclusions.is_some() {
             fsutil::write_json_atomic(
                 &person_merge::file(&lib, person_merge::SEPARATE),

@@ -25,10 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{fold, meeting_references_person};
 use crate::index::Index;
-use crate::library::is_meeting_home;
 use crate::render::render_person_md;
 use crate::schema::{self, Person, sha256_hex};
-use crate::{Error, Library, PersonId, Result, WriteTx, fsutil, names};
+use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, names};
 
 /// The Undo history file inside `people/<id>/` (hidden: never a person).
 pub const PERSON_UNDO_FILE: &str = ".edit-undo.json";
@@ -273,7 +272,7 @@ pub fn add_person(tx: &mut WriteTx<'_>, index: &mut Index, spec: &NewPersonSpec)
 /// role and notes.
 /// Voice evidence, "Me" and review flags are never touched. A changed
 /// name or first e-mail re-renders every meeting that refers to the person
-/// ([`changes_meeting_text`]).
+/// ([`meetings_to_refresh`]).
 ///
 /// Refused, with nothing written: `not_found` (forgotten or unknown),
 /// `invalid_input` (a bad value, or a list both replaced and changed), and
@@ -368,6 +367,7 @@ pub fn edit_person(
             .map(|f| (*f, after.field(*f).to_owned()))
             .collect(),
     };
+    let refresh = meetings_to_refresh(&lib, [(before, &next)])?;
     // An Undo history that cannot be read is never overwritten: it may be
     // a newer version's, or readable again once access is fixed.
     let mut history = read_history(&lib, id).map_err(|e| history_unreadable(id, &e))?;
@@ -377,7 +377,7 @@ pub fn edit_person(
     history.entries.drain(..excess);
     write_history(&lib, id, &history)?;
 
-    let meetings_rerendered = save(tx, index, before, &next, &notes)?;
+    let meetings_rerendered = save(tx, index, &next, &notes, &refresh)?;
     Ok(PersonEditOutcome {
         person: next,
         revision: after,
@@ -430,6 +430,7 @@ pub fn undo_person_edit(
         Err(e) => return Err(e),
     }
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
+    let refresh = meetings_to_refresh(&lib, [(&state.person, &next)])?;
 
     history.entries.remove(pos);
     history.prune(now);
@@ -438,7 +439,7 @@ pub fn undo_person_edit(
         0
     } else {
         next.hue = Some(state.person.hue());
-        save(tx, index, &state.person, &next, &notes)?
+        save(tx, index, &next, &notes, &refresh)?
     };
     let revision = PersonRevision::of(&next, &notes)?;
     Ok(PersonEditOutcome {
@@ -451,54 +452,74 @@ pub fn undo_person_edit(
     })
 }
 
-/// Re-renders `meeting.md` (and the index rows) of every meeting that
-/// refers to one of `people` ([`meeting_references_person`]), e.g. after a
-/// rename; returns how many. Copies of a meeting folder are left alone.
-pub fn rerender_meetings_of(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    people: &[PersonId],
-) -> Result<usize> {
-    let lib = tx.library().clone();
-    let mut n = 0;
-    let mut kept_templates = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let probe = lib.load_meeting_without_segments_at(&dir)?;
+/// The meetings whose `meeting.md` reads differently after `changes` (each
+/// person before and after): it prints a person's name and first e-mail,
+/// never their aliases or other e-mails. Call it before the first write: it
+/// refuses while one of them has conflicting folders.
+pub fn meetings_to_refresh<'a>(
+    lib: &Library,
+    changes: impl IntoIterator<Item = (&'a Person, &'a Person)>,
+) -> Result<Vec<MeetingId>> {
+    let people: Vec<_> = changes
+        .into_iter()
+        .filter(|(a, b)| a.name != b.name || a.emails.first() != b.emails.first())
+        .map(|(_, after)| &after.id)
+        .collect();
+    let mut ids = Vec::new();
+    if people.is_empty() {
+        return Ok(ids);
+    }
+    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+        let (_, meeting) = home?;
         if people
             .iter()
-            .any(|id| meeting_references_person(&probe, id))
-            && is_meeting_home(&dir, &probe.id)
+            .any(|id| meeting_references_person(&meeting, id))
         {
-            let m = lib.load_meeting_at(&dir)?;
-            tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;
-            index.upsert_meeting(tx, &m)?;
-            n += 1;
+            ids.push(meeting.id);
         }
     }
-    crate::library::publish_kept_templates(&lib, &kept_templates);
-    Ok(n)
+    lib.check_homes(&ids)?;
+    Ok(ids)
 }
 
-/// Whether `meeting.md` reads differently after this change: it prints a
-/// person's name and first e-mail, never their aliases or other e-mails.
-pub fn changes_meeting_text(before: &Person, after: &Person) -> bool {
-    before.name != after.name || before.emails.first() != after.emails.first()
+/// Re-renders `meeting.md` (and the index rows) of `meetings`
+/// ([`meetings_to_refresh`]) once the people are saved.
+pub fn rerender_meetings(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meetings: &[MeetingId],
+) -> Result<()> {
+    let mut kept_templates = Vec::new();
+    rerender_keeping_templates(tx, index, meetings, &mut kept_templates)?;
+    crate::library::publish_kept_templates(tx.library(), &kept_templates);
+    Ok(())
+}
+
+pub(super) fn rerender_keeping_templates(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meetings: &[MeetingId],
+    kept_templates: &mut Vec<crate::cleanup::LeftItem>,
+) -> Result<()> {
+    for id in meetings {
+        let m = tx.load_meeting(id)?;
+        tx.save_meeting_keeping_templates(&m, Some(kept_templates))?;
+        index.upsert_meeting(tx, &m)?;
+    }
+    Ok(())
 }
 
 fn save(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
-    before: &Person,
     person: &Person,
     notes: &str,
+    refresh: &[MeetingId],
 ) -> Result<usize> {
     tx.save_person_with_notes(person, notes)?;
     index.upsert_person(tx, person)?;
-    if changes_meeting_text(before, person) {
-        rerender_meetings_of(tx, index, std::slice::from_ref(&person.id))
-    } else {
-        Ok(0)
-    }
+    rerender_meetings(tx, index, refresh)?;
+    Ok(refresh.len())
 }
 
 fn changed_fields(

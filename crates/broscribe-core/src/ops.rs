@@ -106,7 +106,7 @@ pub use meeting_edits::{
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
     PersonEditOutcome, PersonEditSpec, PersonField, PersonRevision, PersonState, add_person,
-    changes_meeting_text, edit_person, person_state, rerender_meetings_of, undo_person_edit,
+    edit_person, meetings_to_refresh, person_state, rerender_meetings, undo_person_edit,
 };
 pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
@@ -5277,6 +5277,9 @@ fn plan_forget(
             Ok(None) => {}
             Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
+    }
+    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id))? {
+        removal.doubt(dir, Doubt::DuplicateMeeting);
     }
     // Every model the forgotten evidence could have taught: automatic
     // names and suggestions that relied on it are reassessed without it,

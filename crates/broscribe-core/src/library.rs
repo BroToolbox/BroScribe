@@ -536,6 +536,60 @@ impl Library {
         Ok(out)
     }
 
+    /// Every meeting with its own folder, in ID order, for callers that go on
+    /// to change what they find. Saves go by ID, so a folder that is not the
+    /// meeting's own ([`is_meeting_home`]) is left out: what it holds would
+    /// replace the current meeting.
+    pub fn meeting_homes<'a>(
+        &'a self,
+        load: impl Fn(&Self, &Path) -> Result<Meeting> + 'a,
+    ) -> Result<impl Iterator<Item = Result<(PathBuf, Meeting)>> + 'a> {
+        let mut dirs = self.list_meeting_dirs()?;
+        dirs.sort_by_cached_key(|dir| crate::lifecycle::meeting_id_of_folder(dir));
+        Ok(dirs
+            .into_iter()
+            .filter_map(move |dir| match load(self, &dir) {
+                Ok(meeting) => is_meeting_home(&dir, &meeting.id).then_some(Ok((dir, meeting))),
+                Err(error) => Some(Err(error)),
+            }))
+    }
+
+    /// The folders that keep a save of one of `ids` from choosing its own, by
+    /// the writer's rule ([`WriteTx::meeting_dir`]). An edit of several
+    /// meetings asks before its first change, so a conflict never stops it
+    /// halfway.
+    pub(crate) fn conflicting_homes<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a MeetingId>,
+    ) -> Result<Vec<PathBuf>> {
+        let lookup = self.meeting_lookup_for_repair(&mut Vec::new())?;
+        let mut out = Vec::new();
+        for id in ids {
+            let mut homes: Vec<_> = lookup.candidate_dirs(id).map(Path::to_owned).collect();
+            if homes.len() > 1 {
+                homes.retain(|dir| {
+                    self.load_meeting_candidate_without_segments(dir)
+                        .map_or(true, |meeting| may_hold_meeting(dir, id, meeting.as_ref()))
+                });
+            }
+            if homes.len() > 1 {
+                out.append(&mut homes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::conflicting_homes`] as the refusal a save would answer.
+    pub(crate) fn check_homes<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a MeetingId>,
+    ) -> Result<()> {
+        match self.conflicting_homes(ids)?.as_slice() {
+            [first, second, ..] => Err(conflicting_folders(first, second)),
+            _ => Ok(()),
+        }
+    }
+
     /// The meeting tree's folders, sorted, including unpublished folders
     /// and folders whose canonical file cannot be inspected.
     pub fn list_meeting_folders(&self) -> Result<Vec<PathBuf>> {
@@ -1699,17 +1753,11 @@ impl WriteTx<'_> {
             let mut selected: Option<(PathBuf, Option<Meeting>)> = None;
             for dir in candidates {
                 let meeting = load(&dir)?;
-                if meeting.as_ref().is_some_and(|meeting| meeting.id != *id)
-                    || (meeting.is_none() && !crate::cleanup::present_or_unknown(&dir))
-                {
+                if !may_hold_meeting(&dir, id, meeting.as_ref()) {
                     continue;
                 }
                 if let Some((first, _)) = &selected {
-                    return Err(Error::InvalidInput(format!(
-                        "meeting {id} has conflicting folders: {} and {}",
-                        first.display(),
-                        dir.display()
-                    )));
+                    return Err(conflicting_folders(first, &dir));
                 }
                 selected = Some((dir, meeting));
             }
@@ -2567,6 +2615,23 @@ pub struct MeetingUpdatePreflight {
 }
 
 use crate::fold;
+
+/// Whether a folder named for meeting `id` could be its own: it holds the
+/// meeting, or no record yet.
+fn may_hold_meeting(dir: &Path, id: &MeetingId, meeting: Option<&Meeting>) -> bool {
+    meeting.map_or_else(
+        || crate::cleanup::present_or_unknown(dir),
+        |meeting| meeting.id == *id,
+    )
+}
+
+fn conflicting_folders(first: &Path, second: &Path) -> Error {
+    Error::InvalidInput(format!(
+        "a meeting has conflicting folders: {} and {}",
+        first.display(),
+        second.display()
+    ))
+}
 
 /// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
 /// to. Saves go by ID, so what a copy holds (a Finder "… copy", a restored

@@ -823,16 +823,8 @@ fn plan_meetings(
     let mut vp_cache = HashMap::new();
     let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
-    let mut dirs = lib.list_meeting_dirs()?;
-    // The short ID suffix determines the order of canonical folders.
-    dirs.sort_by_cached_key(|dir| {
-        dir.file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('-'))
-            .map(|(_, suffix)| suffix.to_owned())
-    });
-    for dir in dirs {
-        let probe = lib.load_meeting_without_words_at(&dir)?;
+    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
+        let (dir, probe) = home?;
         if probe.processing.status != ProcessingStatus::Done {
             continue;
         }
@@ -2856,6 +2848,11 @@ mod tests {
             .map(|d| fx.lib.load_meeting_at(d).unwrap().id)
             .collect();
         assert_eq!(folders, [meetings[0].id.clone(), meetings[1].id.clone()]);
+        // An old copy is no meeting of its own: neither run lists it.
+        let dir = fx.lib.meeting_dir(&meetings[0].id).unwrap();
+        let copy = dir.with_file_name("0-backup");
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
         let loose = Thresholds {
             auto_name: Some(0.5),
             suggest: Some(0.3),
