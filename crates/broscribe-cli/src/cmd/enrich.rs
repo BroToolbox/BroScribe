@@ -993,7 +993,7 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
 /// before the library transaction; network/model work belongs to the worker.
 /// `requested` (`import --enrich`) queues a pass the user asked for, never
 /// `auto`; otherwise the pass is automatic (`auto_enrich`, or
-/// `auto_enrich_recorded_since` for a recorded meeting) and the worker checks that
+/// `auto_enrich_recorded_opt_in` for a recorded meeting) and the worker checks that
 /// policy again when it runs. `Null` when nothing was tried,
 /// else `{queued: [job ID], failed: [{meeting_id, code, message}], errors:
 /// [{code, message}]}`: `failed` holds the refused meetings and `errors`

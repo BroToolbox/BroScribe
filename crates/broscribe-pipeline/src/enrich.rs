@@ -19,7 +19,7 @@
 //!   [`REDUCE_FAN_IN`] consecutive part replies (about [`REDUCE_CHARS`] of
 //!   them), labelled with the span they cover, until one final call can
 //!   merge what is left. No prompt grows with the meeting's length.
-//! - A job queued by the `auto_enrich` or `auto_enrich_recorded_since` policy
+//! - A job queued by the `auto_enrich` or `auto_enrich_recorded_opt_in` policy
 //!   (`auto`) re-reads the policy for its meeting's [`Source`] when it starts
 //!   and before each request, and sends nothing when it no longer allows the
 //!   run ([`QueuedRun::Skipped`]); a job the user requested (`enrich --queue`,
@@ -423,7 +423,7 @@ pub(crate) fn automatic_refusal(
     if !config.auto_enriches(source) {
         let setting = match source {
             Source::Import => "auto_enrich = off",
-            Source::Recording => "no auto_enrich_recorded_since",
+            Source::Recording => "no auto_enrich_recorded_opt_in",
         };
         return Some(format!("automatic enrichment is off ({setting})"));
     }
@@ -3818,7 +3818,7 @@ pub(crate) mod tests {
         let QueuedRun::Skipped(why) = ran else {
             panic!("{ran:?}")
         };
-        assert!(why.contains("auto_enrich_recorded_since"), "{why}");
+        assert!(why.contains("auto_enrich_recorded_opt_in"), "{why}");
     }
 
     #[test]

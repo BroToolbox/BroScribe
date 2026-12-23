@@ -3021,7 +3021,7 @@ mod tests {
             let mut input = json!({
                 "meeting_id": meeting.id,
                 "provider": "-synthetic",
-                "provider_confirmation": "original-destination@2026-11-14T10:00:00-03:00",
+                "provider_confirmation": "original-destination@0123456789abcdef",
             });
             if kind == TEMPLATE_KIND {
                 input["template_id"] = "--instructions-stdin".into();

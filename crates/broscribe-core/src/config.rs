@@ -109,11 +109,11 @@ pub struct Config {
     pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
-    /// Since when each recorded meeting is summarized on its own (design
-    /// §8.4); absent: only on request. A separate key, so an older version
-    /// ignores it instead of refusing the file.
+    /// Names the user's choice to have each recorded meeting summarized on
+    /// its own (design §8.4); absent: only on request. A separate key, so an
+    /// older version ignores it instead of refusing the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_enrich_recorded_since: Option<DateTime<FixedOffset>>,
+    pub auto_enrich_recorded_opt_in: Option<String>,
     /// The built-in summary's saved instructions (`[enrichment]`).
     #[serde(skip_serializing_if = "EnrichmentConfig::is_unset")]
     pub enrichment: EnrichmentConfig,
@@ -2384,15 +2384,16 @@ impl Config {
     pub fn auto_enriches(&self, source: Source) -> bool {
         match source {
             Source::Import => self.auto_enrich == AutoEnrich::New,
-            Source::Recording => self.auto_enrich_recorded_since.is_some(),
+            Source::Recording => self.auto_enrich_recorded_opt_in.is_some(),
         }
     }
 
-    /// Switches [`Self::auto_enrich_recorded_since`]. On while already on
-    /// keeps the time; off and on again is a new opt-in.
+    /// Switches [`Self::auto_enrich_recorded_opt_in`]. On while already on
+    /// keeps it; off and on again is another one, whatever the clock says.
     pub fn set_auto_enrich_recorded(&mut self, on: bool) {
-        if on != self.auto_enrich_recorded_since.is_some() {
-            self.auto_enrich_recorded_since = on.then(crate::schema::now);
+        if on != self.auto_enrich_recorded_opt_in.is_some() {
+            self.auto_enrich_recorded_opt_in =
+                on.then(|| format!("{:032x}", rand::random::<u128>()));
         }
     }
 
@@ -2401,8 +2402,9 @@ impl Config {
     /// also after they switch it on again. An older version compares the
     /// whole confirmation and refuses it.
     pub fn recorded_opt_in(&self) -> Option<String> {
-        self.auto_enrich_recorded_since
-            .map(|since| format!("@{}", since.to_rfc3339()))
+        self.auto_enrich_recorded_opt_in
+            .as_ref()
+            .map(|id| format!("@{id}"))
     }
 
     /// The settings of provider `id`, if any.
