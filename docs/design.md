@@ -1922,13 +1922,13 @@ samples recognised out of all the speech of the job, in whole percents. A job
 says “In progress” without a number until every track is measured. Recognition
 ends at 90 %, because naming speakers, encoding and publication follow without
 one. The percent never goes back within a claim, also when a pass is repeated.
-It lives in the lease handle, and the lease's own five-second heartbeat stores
-it in `job.json` after checking the token. Nothing else writes it, so a replaced
-claim cannot. Worker events carry the same accepted value. The meeting page
-reads the same Activity row, also for a direct reprocessing and for the final
-pass of an open draft, whose warning stays beside the percent. Percentages stay
-outside announced statuses. `queue work` prints a line every 10 % in a terminal.
-Terminal
+There is one number: the lease's own five-second heartbeat stores the latest
+percent in `job.json` after checking the token, and only then sends the same
+value as the worker's event. A replaced claim can neither store nor send, and
+no reader is ahead of the file. The meeting page reads Activity's rows, also for
+a direct reprocessing and for the final pass of an open draft, whose warning
+stays beside the percent. Percentages stay outside announced statuses. `queue
+work` prints a line every 10 % in a terminal. Terminal
 failures say so in their titles, for example “Summary failed” or “Draft
 transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start

@@ -883,10 +883,13 @@ fn parity_job_fraction_is_tied_to_a_standalone_worker_lease() {
         .claim(&lib, &id, deps.process.as_ref())
         .unwrap()
         .unwrap();
+    let (sender, stored) = std::sync::mpsc::channel();
+    let listener = std::sync::Arc::new(sender);
+    lease.report_to(&listener);
     lease.advance(42);
-    while queue.get(&id).unwrap().progress.is_none() {
-        std::thread::yield_now();
-    }
+    stored
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     let status = || {
         command(
             &deps,

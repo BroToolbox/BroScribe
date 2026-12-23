@@ -3198,10 +3198,13 @@ mod tests {
             .claim(&lib, record, &probe)
             .unwrap()
             .unwrap();
+        let (sender, stored) = std::sync::mpsc::channel();
+        let listener = std::sync::Arc::new(sender);
+        running.report_to(&listener);
         running.advance(41);
-        while queue.get(record).unwrap().progress.is_none() {
-            std::thread::yield_now();
-        }
+        stored
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
         std::fs::write(
             queue.job_dir(record).join(RECORD_MEETING_ID_FILE),
             meeting.id.as_str(),

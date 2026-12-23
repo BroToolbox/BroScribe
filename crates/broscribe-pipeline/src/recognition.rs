@@ -68,11 +68,7 @@ impl ProgressSink for JobProgress<'_> {
 
     fn recognition(&self, step: Recognition) {
         match step {
-            Recognition::Tracks(count) => {
-                self.unmeasured.set(count);
-                self.speech.set(0);
-                self.done.set(0);
-            }
+            Recognition::Tracks(count) => self.unmeasured.set(count),
             Recognition::Speech(samples) => {
                 self.unmeasured.set(self.unmeasured.get().saturating_sub(1));
                 self.speech.set(self.speech.get() + samples);
@@ -82,10 +78,8 @@ impl ProgressSink for JobProgress<'_> {
         if self.unmeasured.get() == 0
             && let Some(percent) =
                 (self.done.get() * RECOGNITION_PERCENT).checked_div(self.speech.get())
-            && self.lease.advance(percent as u8)
-            && let Some(outer) = self.outer
         {
-            outer.percent(percent as u8);
+            self.lease.advance(percent as u8);
         }
     }
 }

@@ -81,11 +81,9 @@ pub(super) fn compute(
             analyze_with_languages(
                 &decoded.samples,
                 models,
-                AnalyzeOptions {
-                    progress: env.progress,
-                    ..Default::default()
-                },
+                AnalyzeOptions::default(),
                 &m.languages,
+                env.progress,
             )?
         }
         (ImportModels::Speech(models), ImportKind::OtherAudio) => {

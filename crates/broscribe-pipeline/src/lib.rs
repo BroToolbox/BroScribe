@@ -59,9 +59,6 @@ pub trait ProgressSink {
 
     fn recognition(&self, _step: Recognition) {}
 
-    /// The whole percent a job's own lease accepted.
-    fn percent(&self, _percent: u8) {}
-
     fn kept_audio(&self, path: &std::path::Path, reason: &str) {
         self.say(format_args!("{} stays in place. {reason}", path.display()));
     }

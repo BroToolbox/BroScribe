@@ -61,7 +61,7 @@ pub(super) fn meeting_job(queue: &QueueSnapshot, meeting: &Meeting) -> Option<He
 /// Only changes that affect this view's status wording can repaint it.
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct JobDisplay {
-    processing: Option<Option<u8>>,
+    pub(super) processing: Option<Option<u8>>,
     preparing_cache: bool,
 }
 
@@ -150,10 +150,7 @@ impl MeetingView {
             .filter(|data| data.meeting.source == Source::Recording)
             .and_then(|data| data.meeting.source_id.as_deref());
         JobDisplay {
-            processing: state
-                .activity()
-                .read(cx)
-                .items()
+            processing: crate::views::activity::shown_items(state, cx)
                 .iter()
                 .find(|item| {
                     item.state == ActivityState::Running

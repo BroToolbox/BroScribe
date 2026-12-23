@@ -29,7 +29,7 @@ pub(crate) use cleanup::{pending_list_problem_in, pending_removal_label_in, remo
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{
     PendingPhase, PendingRecordingRow, TodayActivitySnapshot, generated_title, generated_title_in,
-    pending_recordings, stopped_tasks_ahead, today_activity_snapshot,
+    pending_recordings, shown_items, stopped_tasks_ahead, today_activity_snapshot,
 };
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};

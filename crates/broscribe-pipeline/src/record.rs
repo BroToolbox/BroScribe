@@ -146,10 +146,7 @@ pub(crate) fn analyze_tracks_with(
         )));
     }
     let effective_handling = handling.unwrap_or_else(|| EchoHandling::for_setup(setup));
-    let options = AnalyzeOptions {
-        progress: env.progress,
-        ..Default::default()
-    };
+    let options = AnalyzeOptions::default();
     let (echo_report, mic, mut mic_analysis, system_analysis) = if setup.is_room() || rate == 0 {
         let broscribe_dsp::EchoResult {
             mic: echo_mic,
@@ -167,8 +164,10 @@ pub(crate) fn analyze_tracks_with(
         // before resampling the system track or running inference.
         let mic = resample_to_target(echo_mic, rate);
         let system = resample_borrowed_to_target(system, rate);
-        let mic_analysis = analyze::analyze_with_languages(&mic, models, options, languages)?;
-        let system_analysis = analyze::analyze_with_languages(&system, models, options, languages)?;
+        let mic_analysis =
+            analyze::analyze_with_languages(&mic, models, options, languages, env.progress)?;
+        let system_analysis =
+            analyze::analyze_with_languages(&system, models, options, languages, env.progress)?;
         (echo_report, mic, mic_analysis, system_analysis)
     } else {
         // Non-room recording: the mic holds one voice (no diarization), while

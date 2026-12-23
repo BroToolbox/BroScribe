@@ -23,7 +23,7 @@ use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
     self, IMPORT_KIND, IMPORT_KINDS, IMPORT_OTHER_AUDIO_KIND, Job, JobId, JobState, LeaseHandle,
-    MAX_ATTEMPTS, Queue,
+    MAX_ATTEMPTS, Queue, StoredPercents,
 };
 use broscribe_core::schema::{
     Handling, ImportKind, LanguageSpan, Meeting, ModelsUsed, Participant, Processing,
@@ -344,6 +344,7 @@ pub(crate) fn resume_import_job<'m>(
     models: impl Into<ImportModels<'m>>,
     job: &Job,
     completed: &mut Vec<MoveRecovery>,
+    percents: &StoredPercents,
 ) -> Result<ImportOutcome> {
     let path = job
         .input
@@ -355,7 +356,7 @@ pub(crate) fn resume_import_job<'m>(
         env,
         ImportAnalysis::Compute(&mut models.into()),
         &path,
-        Request::Resume(job),
+        Request::Resume(job, percents),
         completed,
         true,
     )
@@ -367,14 +368,14 @@ enum Request<'a> {
     /// folder import. The check admits it under the library lock.
     Direct(&'a ImportOptions, bool, &'a dyn Fn() -> Result<()>),
     /// The worker resuming a queued job: its stored input wins.
-    Resume(&'a Job),
+    Resume(&'a Job, &'a StoredPercents),
 }
 
 impl Request<'_> {
     fn is_copy(&self, default: Handling) -> bool {
         match self {
             Self::Direct(opts, ..) => opts.handling.unwrap_or(default) == Handling::Copy,
-            Self::Resume(job) => job.input["handling"]
+            Self::Resume(job, _) => job.input["handling"]
                 .as_str()
                 .map_or(default == Handling::Copy, |handling| handling == "copy"),
         }
@@ -383,7 +384,7 @@ impl Request<'_> {
     fn folder(&self) -> bool {
         match self {
             Request::Direct(_, folder, _) => *folder,
-            Request::Resume(job) => is_folder_import(&job.input),
+            Request::Resume(job, _) => is_folder_import(&job.input),
         }
     }
 }
@@ -416,7 +417,7 @@ fn import_with_sha_cache(
     recover_interrupted_moves: bool,
     mut sha_cache: Option<&mut ShaLookupCache>,
 ) -> Result<ImportOutcome> {
-    if let Request::Resume(job) = &request {
+    if let Request::Resume(job, _) = &request {
         validate_resumable(job)?;
     }
     if !recover_interrupted_moves {
@@ -446,7 +447,7 @@ fn import_with_sha_cache(
              checked ({code})"
         ));
     }
-    if let Request::Resume(job) = &request
+    if let Request::Resume(job, _) = &request
         && is_setup_import(&job.input)
         && matches!(
             Queue::open(env.lib.root())?.get(&job.id),
@@ -462,12 +463,12 @@ fn import_with_sha_cache(
     let start = completed.len();
     if recover_interrupted_moves {
         completed.extend(
-            recover_moves_preserving(env, Some(&source), matches!(request, Request::Resume(_)))?
+            recover_moves_preserving(env, Some(&source), matches!(request, Request::Resume(..)))?
                 .into_iter()
                 .filter(|r| r.outcome == MoveOutcome::Completed),
         );
     }
-    if let Request::Resume(job) = &request
+    if let Request::Resume(job, _) = &request
         && let Ok(current) = Queue::open(env.lib.root())?.get(&job.id)
         && current.keeps_file()
     {
@@ -523,7 +524,7 @@ fn import_with_sha_cache(
     }
     // A queued job runs only on the content it was queued for: never
     // complete it through another file's dedupe.
-    if let Request::Resume(job) = &request
+    if let Request::Resume(job, _) = &request
         && job.key != sha
     {
         return Err(Error::InvalidInput(format!(
@@ -580,8 +581,9 @@ fn import_with_sha_cache(
             )?;
             (lease, input)
         }
-        Request::Resume(job) => {
+        Request::Resume(job, percents) => {
             let lease = claim_to_resume(env, &queue, &job.id, &path)?;
+            lease.report_to(percents);
             match resumed_input(env, &lease, job, &path, &sha) {
                 Ok(input) => (lease, input),
                 Err(e) => {
@@ -1085,7 +1087,7 @@ fn finish_unfinished(
         )?
     };
     let lease = match request {
-        Request::Resume(job) => {
+        Request::Resume(job, _) => {
             if job.key != sha {
                 return Err(Error::InvalidInput(format!(
                     "{} changed since it was queued; import it again",
@@ -5550,8 +5552,14 @@ mod retry_tests {
         fixture.config.default_language = Some("de".into());
         let job = import_job(&fixture, &path);
         assert_eq!(job.attempts, 1);
-        let result =
-            resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap();
+        let result = resume_import_job(
+            &fixture.env(),
+            &mut models(),
+            &job,
+            &mut Vec::new(),
+            &std::sync::Arc::new(std::sync::mpsc::channel().0),
+        )
+        .unwrap();
         let meeting = fixture.lib.load_meeting(&result.meeting_id).unwrap();
         assert!(path.exists());
         assert_eq!(meeting.recording.unwrap().handling, Handling::Reference);
@@ -5646,8 +5654,14 @@ mod retry_tests {
                 .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
                 .unwrap();
             let job = import_job(&fixture, &path);
-            let result =
-                resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap();
+            let result = resume_import_job(
+                &fixture.env(),
+                &mut models(),
+                &job,
+                &mut Vec::new(),
+                &std::sync::Arc::new(std::sync::mpsc::channel().0),
+            )
+            .unwrap();
             let meeting = fixture.lib.load_meeting(&result.meeting_id).unwrap();
             assert!(path.exists());
             assert_eq!(meeting.known_start(), None, "{name}: nobody gave the date");
@@ -5917,14 +5931,27 @@ mod retry_tests {
         for attempt in 2..=MAX_ATTEMPTS {
             crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::FinishBeforeIndex));
             let job = queue.get(&id).unwrap();
-            resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap_err();
+            resume_import_job(
+                &fixture.env(),
+                &mut models(),
+                &job,
+                &mut Vec::new(),
+                &std::sync::Arc::new(std::sync::mpsc::channel().0),
+            )
+            .unwrap_err();
             let job = queue.get(&id).unwrap();
             assert_eq!((job.state, job.attempts), (JobState::Failed, attempt));
         }
         crate::batch::FAIL_AT.set(None);
         let job = queue.get(&id).unwrap();
-        let error =
-            resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap_err();
+        let error = resume_import_job(
+            &fixture.env(),
+            &mut models(),
+            &job,
+            &mut Vec::new(),
+            &std::sync::Arc::new(std::sync::mpsc::channel().0),
+        )
+        .unwrap_err();
         assert!(!matches!(error, Error::LibraryBusy(_)), "{error}");
         assert_eq!(queue.get(&id).unwrap().attempts, MAX_ATTEMPTS);
         // The user's explicit re-run restarts it.

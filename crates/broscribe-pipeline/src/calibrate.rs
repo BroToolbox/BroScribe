@@ -328,14 +328,7 @@ pub fn calibrate(
         let (sha, bytes) = (sha.as_str(), *bytes);
         let analyzed = (|| -> Result<CalData> {
             let decoded = decode_16k(env.decoders, &entry.audio_path)?;
-            let analysis = analyze(
-                &decoded.samples,
-                models,
-                AnalyzeOptions {
-                    run_asr: false,
-                    ..Default::default()
-                },
-            )?;
+            let analysis = analyze(&decoded.samples, models, AnalyzeOptions { run_asr: false })?;
             let groups = group_hints(&entry.hints, &registry.people);
             let ids: Vec<PersonId> = groups
                 .iter()

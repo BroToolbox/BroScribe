@@ -55,7 +55,6 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::Recognition;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages, segment_runs};
 use crate::audio::{decode_16k, file_sha256};
 use crate::finish::{
@@ -1333,15 +1332,12 @@ impl Run<'_, '_> {
         let (analysis, people, speakers, created_at, source_audio) = if entry.sources.is_empty() {
             let decoded = decode_16k(env.decoders, path)?;
             let languages = import_languages(env, entry, decoded.duration_s());
-            env.recognition(Recognition::Tracks(1));
             let analysis = analyze_with_languages(
                 &decoded.samples,
                 models,
-                AnalyzeOptions {
-                    progress: env.progress,
-                    ..Default::default()
-                },
+                AnalyzeOptions::default(),
                 &languages,
+                env.progress,
             )?;
             let groups = group_hints(&entry.hints, &self.people);
             let (people, speakers) = embed_hints(

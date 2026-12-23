@@ -669,11 +669,9 @@ fn analyze_independent_track(
         analyze::analyze_with_languages(
             visible,
             models,
-            AnalyzeOptions {
-                progress,
-                ..Default::default()
-            },
+            AnalyzeOptions::default(),
             &local_languages,
+            progress,
         )?
     };
     append(out, analysis, &format!("t{i}"), offset)

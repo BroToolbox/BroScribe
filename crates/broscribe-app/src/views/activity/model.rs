@@ -1481,6 +1481,12 @@ fn format_import_detail(
     }
 }
 
+/// The rows Activity shows: the stored jobs with their latest events.
+pub(crate) fn shown_items(state: &AppState, cx: &App) -> Vec<ActivityItem> {
+    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
+    visible_items(state, &JobEvents::of(state, include_daemon), cx)
+}
+
 fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
     let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);

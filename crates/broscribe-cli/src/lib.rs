@@ -249,7 +249,7 @@ pub(crate) enum EnvSelectors {
 pub fn run(
     args: Vec<OsString>,
     deps: &Deps,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
     run_inner(args, deps, None, EnvSelectors::Process, out, err)
@@ -292,7 +292,7 @@ pub fn try_fast_version(args: &[OsString], out: &mut dyn Write) -> Option<i32> {
 pub fn run_isolated(
     args: Vec<OsString>,
     deps: &Deps,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
     run_inner(args, deps, None, EnvSelectors::Ignore, out, err)
@@ -307,7 +307,7 @@ pub fn run_with_input(
     args: Vec<OsString>,
     deps: &Deps,
     input: Option<String>,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
     run_inner(args, deps, input, EnvSelectors::Ignore, out, err)
@@ -318,7 +318,7 @@ fn run_inner(
     deps: &Deps,
     input: Option<String>,
     env_selectors: EnvSelectors,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
     let cli = match cli::parse(args) {
@@ -488,10 +488,10 @@ pub(crate) struct Ctx<'a> {
     pub paths: ResolvedPaths,
     pub admission: Option<&'a broscribe_core::maintenance::ModeLease>,
     pub(crate) env_selectors: EnvSelectors,
-    pub out: &'a mut dyn Write,
+    pub out: &'a mut (dyn Write + Send),
     /// The invocation's error stream; writes first deliver the notes queued
     /// before them, so lines keep the order they were produced in.
-    pub err: &'a mut dyn Write,
+    pub err: &'a mut (dyn Write + Send),
     /// MCP supplies the input a CLI command would otherwise read from stdin.
     pub(crate) request_input: Option<String>,
     /// All tools on a connection operate on its original library.
@@ -526,7 +526,7 @@ impl Ctx<'_> {
         library_flag: Option<PathBuf>,
         paths: ResolvedPaths,
         admission: Option<&broscribe_core::maintenance::ModeLease>,
-        out: &mut dyn Write,
+        out: &mut (dyn Write + Send),
         err: &mut (dyn Write + Send),
         command: impl FnOnce(&mut Ctx<'_>) -> R,
     ) -> R {

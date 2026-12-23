@@ -4622,12 +4622,14 @@ impl MeetingView {
         let mut completed_triggered = false;
         if completed != self.seen_jobs_completed {
             self.seen_jobs_completed = completed;
-            // A finished job may have been our playback cache.
+            // A finished job may have been our playback cache. While Activity
+            // still shows the meeting's job, its end below loads the page.
             completed_triggered = self.playback.cache_job.is_some()
-                || self.data.as_ref().is_some_and(|d| {
-                    d.processing_job.is_some()
-                        || d.meeting.processing.status != ProcessingStatus::Done
-                });
+                || self.job_display.processing.is_none()
+                    && self.data.as_ref().is_some_and(|d| {
+                        d.processing_job.is_some()
+                            || d.meeting.processing.status != ProcessingStatus::Done
+                    });
             reload |= completed_triggered;
         }
         if let Some(PlaybackCause::CacheJob(stored)) = failure
@@ -14890,10 +14892,13 @@ mod tests {
             .claim(lib, job, &*NativePlatform::process_probe())
             .unwrap()
             .unwrap();
+        let (sender, stored) = std::sync::mpsc::channel();
+        let listener = std::sync::Arc::new(sender);
+        lease.report_to(&listener);
         lease.advance(42);
-        while queue.get(job).unwrap().progress.is_none() {
-            std::thread::yield_now();
-        }
+        stored
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
         lease
     }
 
@@ -14991,11 +14996,26 @@ mod tests {
             ("Status".to_owned(), "Transcribing".to_owned()),
             "the announced status must not change with the percentage"
         );
+        // Its next event counts as in Activity, also without a library watcher.
+        app.update(&mut visual, |app, cx| {
+            app.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: job.as_str().into(),
+                    kind: broscribe_core::queue::REPROCESS_KIND.into(),
+                    meeting_id: Some(fixture.meeting.clone()),
+                    phase: "progress".into(),
+                    fraction: Some(0.61),
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            )
+        });
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
             visual.run_until_parked();
-            let percent = crate::ui::format::percent_in(locale, 42);
+            let percent = crate::ui::format::percent_in(locale, 61);
             assert_eq!(
                 report(&mut visual, "meeting-processing-percent"),
                 ("Label".to_owned(), format!("· {percent}"))

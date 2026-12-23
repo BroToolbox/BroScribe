@@ -27,21 +27,16 @@ pub const DEFAULT_WORD_S: f64 = 0.08;
 /// ASR input limit; longer VAD regions are cut into equal pieces.
 const MAX_ASR_S: f64 = 30.0;
 
-#[derive(Clone, Copy)]
-pub struct AnalyzeOptions<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalyzeOptions {
     /// `false` skips VAD and ASR: speakers come from diarization only and
     /// `segments` stays empty (calibration).
     pub run_asr: bool,
-    /// Told what speech is found and recognised.
-    pub progress: Option<&'a dyn ProgressSink>,
 }
 
-impl Default for AnalyzeOptions<'_> {
+impl Default for AnalyzeOptions {
     fn default() -> Self {
-        Self {
-            run_asr: true,
-            progress: None,
-        }
+        Self { run_asr: true }
     }
 }
 
@@ -67,12 +62,8 @@ pub struct Analysis {
 pub type AsrRegion = (Range, Vec<Word>, String);
 
 /// Analyzes one track. Inference only: call it outside the library lock.
-pub fn analyze(
-    samples: &[f32],
-    models: &mut ModelSet,
-    opts: AnalyzeOptions<'_>,
-) -> Result<Analysis> {
-    analyze_with_languages(samples, models, opts, &[])
+pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> Result<Analysis> {
+    analyze_with_languages(samples, models, opts, &[], None)
 }
 
 fn run_asr_and_diarization(
@@ -101,8 +92,9 @@ fn run_asr_and_diarization(
 pub fn analyze_with_languages(
     samples: &[f32],
     models: &mut ModelSet,
-    opts: AnalyzeOptions<'_>,
+    opts: AnalyzeOptions,
     languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
     let (asr_regions, diar) = if opts.run_asr {
         run_asr_and_diarization(
@@ -111,7 +103,7 @@ pub fn analyze_with_languages(
             models.asr.as_ref(),
             models.diarizer.as_mut(),
             languages,
-            opts.progress,
+            progress,
         )
     } else {
         (Ok(Vec::new()), models.diarizer.diarize(samples))
@@ -1201,15 +1193,7 @@ mod tests {
         assert_eq!(a.segments[0].text, "alpha beta");
         assert_eq!(a.segments[1].speaker, SpeakerId::new(2).ok());
 
-        let b = analyze(
-            &audio,
-            &mut models,
-            AnalyzeOptions {
-                run_asr: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let b = analyze(&audio, &mut models, AnalyzeOptions { run_asr: false }).unwrap();
         assert!(b.segments.is_empty());
         assert_eq!(b.speakers, a.speakers);
     }
