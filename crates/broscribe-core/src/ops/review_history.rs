@@ -316,18 +316,20 @@ fn speaker_sample_supported(
 
 /// Everything the user decided about who speaks in `meeting`: names,
 /// rejections, groups, line corrections, forgotten voices and whose voice each
-/// segment is. Never the text, nor automatic names, suggestions and groups: the
-/// recheck that follows a naming changes those by itself.
+/// segment is. Never the text, nor what the recheck that follows a naming
+/// changes by itself: automatic names, suggestions and groups, and the names
+/// and lines it derives from decisions made while recording. Of those
+/// decisions, only the ones the user has settled since count.
 fn identity_decisions(meeting: &Meeting) -> Result<String> {
     let speakers: Vec<_> = meeting
         .speakers
         .iter()
         .map(|s| {
+            let confirmed = s.assignment == Assignment::Confirmed && s.live_promotion.is_none();
             (
                 s.id,
-                (s.assignment == Assignment::Confirmed).then_some(&s.person_id),
+                confirmed.then_some(&s.person_id),
                 &s.rejected_person_ids,
-                &s.live_promotion,
                 s.review_dismissed_at,
             )
         })
@@ -337,7 +339,13 @@ fn identity_decisions(meeting: &Meeting) -> Result<String> {
     // `attribution_revision` would also change with the text of a line.
     let lines = meeting.utterance_people.iter();
     let lines: Vec<_> = lines
+        .filter(|l| l.live_decision.is_none())
         .map(|l| (&l.track, l.start, l.end, &l.person_id))
+        .collect();
+    let settled = meeting.live_attributions.iter();
+    let settled: Vec<_> = settled
+        .filter(|a| a.user_override)
+        .map(|a| a.decision)
         .collect();
     let groups = meeting.speaker_groups.iter();
     let groups: Vec<_> = groups
@@ -348,6 +356,7 @@ fn identity_decisions(meeting: &Meeting) -> Result<String> {
         speakers,
         turns,
         lines,
+        settled,
         groups,
         &meeting.not_same,
         &meeting.speaker_forget_revisions,
