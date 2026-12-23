@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     Ctx,
-    cli::{ParticipantArg, RecordCmd, RecordingAnswer, SessionArg},
+    cli::{JournalResolutionArg, ParticipantArg, RecordCmd, RecordingAnswer, SessionArg},
     query::checked_title,
 };
 use broscribe_core::{Error, Result};
@@ -173,13 +173,7 @@ pub(crate) fn retry(ctx: &mut Ctx<'_>, session: String) -> Result<()> {
     super::daemon::emit(ctx, value)
 }
 
-fn resolve_journal(
-    ctx: &mut Ctx<'_>,
-    session: String,
-    resolution: JournalResolution,
-    yes: bool,
-    dry_run: bool,
-) -> Result<()> {
+fn resolve_journal(ctx: &mut Ctx<'_>, session: String, yes: bool, dry_run: bool) -> Result<()> {
     if !yes && !dry_run {
         return Err(Error::InvalidInput(
             "confirm with --yes or preview with --dry-run".into(),
@@ -222,21 +216,14 @@ fn resolve_journal(
         let root = broscribe_core::lifecycle::journal_root(ctx.data_dir());
         let folder = broscribe_core::lifecycle::session_dir(&root, &session)?;
         let preview = json!({
-            "dry_run": true, "session_id": session, "resolution": resolution, "library": library_root,
+            "dry_run": true, "session_id": session, "resolution": JournalResolution::Discard, "library": library_root,
         });
         return ctx.emit(preview, |out| {
-            match resolution {
-                JournalResolution::Adopt => {
-                    writeln!(out, "Would save {session} in {}.", library_root.display())
-                }
-                JournalResolution::Discard => {
-                    writeln!(
-                        out,
-                        "Would discard the journal for {session} if its session ledger verifies it. Audio from older versions stays on disk in {}.",
-                        folder.display()
-                    )
-                }
-            }?;
+            writeln!(
+                out,
+                "Would discard the journal for {session} if its session ledger verifies it. Audio from older versions stays on disk in {}.",
+                folder.display()
+            )?;
             Ok(())
         });
     }
@@ -245,7 +232,7 @@ fn resolve_journal(
         Call::RecordResolveJournal {
             session_id: session,
             request_id: RequestId::random(),
-            resolution,
+            resolution: JournalResolution::Discard,
             library_root,
             confirmed: yes,
         },
@@ -253,21 +240,18 @@ fn resolve_journal(
     let retained = value["status"] == "left_in_place";
     let folder = value["folder"].as_str().map(str::to_owned);
     ctx.emit(value, |out| {
-        match resolution {
-            JournalResolution::Adopt => writeln!(out, "Recording adopted into the open library."),
-            JournalResolution::Discard if retained => {
-                writeln!(
-                    out,
-                    "{}",
-                    broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
-                )?;
-                if let Some(folder) = &folder {
-                    writeln!(out, "Recording folder: {folder}")?;
-                }
-                Ok(())
+        if retained {
+            writeln!(
+                out,
+                "{}",
+                broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+            )?;
+            if let Some(folder) = &folder {
+                writeln!(out, "Recording folder: {folder}")?;
             }
-            JournalResolution::Discard => writeln!(out, "Recording journal discard requested."),
-        }?;
+        } else {
+            writeln!(out, "Recording journal discard requested.")?;
+        }
         Ok(())
     })
 }
@@ -587,11 +571,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: RecordCmd) -> Result<()> {
         RecordCmd::Retry { session } => return retry(ctx, session),
         RecordCmd::ResolveJournal {
             session,
-            resolution,
+            resolution: JournalResolutionArg::Discard,
             yes,
             dry_run,
         } => {
-            return resolve_journal(ctx, session, resolution.into(), yes, dry_run);
+            return resolve_journal(ctx, session, yes, dry_run);
         }
         RecordCmd::Pause { session } => Call::RecordPause {
             session_id: fenced_session(&data_dir, session)?,

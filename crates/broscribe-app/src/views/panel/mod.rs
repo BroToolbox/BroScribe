@@ -1745,13 +1745,13 @@ pub enum SaveFailure {
     /// Its journal is damaged: kept untouched for repair, never retried
     /// (the agent refuses `record.retry`).
     Repair,
-    /// The journal cannot be queued in this library until the user resolves
-    /// library ownership (`unknown == true` for a legacy journal; `false` for
-    /// another library's journal). Never retried automatically.
+    /// The journal cannot be queued in this library: it names no library and
+    /// can only be discarded (`unknown == true`), or it belongs to another
+    /// library (`false`). Never retried automatically.
     LibraryBlocked { unknown: bool },
 }
 
-/// Whether `state` is the daemon's brief pre-enqueue adoption/recovery
+/// Whether `state` is the daemon's brief pre-enqueue recovery
 /// placeholder (`Retrying { attempts: 0, error: None }`), which projects as
 /// queued/waiting rather than an automatic failure retry or countdown.
 pub fn is_recovery_placeholder(state: &StoppedRecordingState) -> bool {
@@ -4546,7 +4546,6 @@ mod tests {
     #[gpui::test]
     fn library_journal_actions_confirm_the_exact_session(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::click;
-        use broscribe_ipc::JournalResolution;
         use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
         use gpui::component::WindowExt as _;
 
@@ -4599,46 +4598,37 @@ mod tests {
         vcx.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
         vcx.run_until_parked();
         let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
-        let save = tree
-            .read(tree.find("legacy-journal-save-s-legacy"))
+        let discard = tree
+            .read(tree.find("legacy-journal-discard-s-legacy"))
             .1
             .to_owned();
-        click(vcx, "legacy-journal-save-s-legacy", Role::Button);
-        let dialog = vcx.update(crate::ui::a11y_tree::draw_and_read);
-        assert_eq!(dialog.read(dialog.find("legacy-journal-confirm")).1, save);
-        vcx.simulate_keystrokes("escape");
-        vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
-        vcx.run_until_parked();
         click(vcx, "legacy-journal-discard-s-legacy", Role::Button);
+        let dialog = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            dialog.read(dialog.find("legacy-journal-confirm")).1,
+            discard
+        );
         assert!(h.agent.calls().is_empty());
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(h.agent.calls().is_empty());
+        vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
+        vcx.run_until_parked();
 
         // The same root after reconnection is a new library match.
-        click(vcx, "legacy-journal-save-s-legacy", Role::Button);
+        click(vcx, "legacy-journal-discard-s-legacy", Role::Button);
         h.daemon.update(vcx, |daemon, cx| daemon.lost(None, cx));
         vcx.run_until_parked();
         h.event(vcx, snapshot);
         click(vcx, "legacy-journal-confirm", Role::Button);
         assert!(h.agent.calls().is_empty(), "old confirmation expired");
 
-        for (button, resolution) in [
-            (
-                "legacy-journal-discard-s-legacy",
-                JournalResolution::Discard,
-            ),
-            ("legacy-journal-save-s-legacy", JournalResolution::Adopt),
-        ] {
-            click(vcx, button, Role::Button);
-            let before = h.agent.calls().len();
-            click(vcx, "legacy-journal-confirm", Role::Button);
-            let calls = h.agent.calls();
-            assert!(matches!(&calls[before..], [Call::RecordResolveJournal {
-                session_id, library_root: target, resolution: requested, confirmed: true, ..
-            }] if session_id == "s-legacy" && *requested == resolution && target == &library_root));
-        }
+        click(vcx, "legacy-journal-discard-s-legacy", Role::Button);
+        click(vcx, "legacy-journal-confirm", Role::Button);
+        assert!(matches!(&h.agent.calls()[..], [Call::RecordResolveJournal {
+            session_id, library_root: target, confirmed: true, ..
+        }] if session_id == "s-legacy" && target == &library_root));
         h.event(
             cx,
             daemon_state(None, json!([stopped_entry("s-legacy", None)]), json!([])),
@@ -4647,10 +4637,7 @@ mod tests {
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let status = tree.find("status-resolvejournal-s-legacy-");
-            assert_eq!(
-                tree.read(status).1,
-                "Recording added to this library for processing."
-            );
+            assert_eq!(tree.read(status).1, "Recording journal discard requested.");
             assert!(
                 tree.subtree(tree.find("stopped-s-legacy"))
                     .contains(&status)
@@ -13704,7 +13691,7 @@ mod tests {
 
         // 2. Recovery placeholder Retrying { attempts: 0, error: None } shows
         //    "Waiting to save" (never "Retrying") and never starts the 1 Hz ticker.
-        let mut placeholder = stopped_entry("s-ph", Some("Adopted meeting"));
+        let mut placeholder = stopped_entry("s-ph", Some("Recovered meeting"));
         placeholder["state"] = json!({
             "phase": "retrying",
             "attempts": 0,

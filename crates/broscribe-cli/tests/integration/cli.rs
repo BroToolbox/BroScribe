@@ -5520,163 +5520,18 @@ fn integrations_sync_all_continues_after_failing_account() {
     }
     let result = f.json(&["integrations", "sync"]);
     let results = result["synced"].as_array().unwrap();
-    // Legacy Microsoft credentials are quarantined, never guessed into an account.
+    // A provider-wide Microsoft state is never guessed into an account.
     assert_eq!(results.len(), 1, "{result}");
     assert_eq!(results[0]["integration"], "google");
     assert!(results[0]["error"]["code"].is_string(), "{result}");
     let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
+    assert_eq!(status["state"]["status"], "signed_out");
     assert_eq!(
         f.json(&["integrations", "accounts", "microsoft-graph"]),
         serde_json::json!([])
     );
     let (code, _, _) = f.run(&["integrations", "sync", "google"]);
     assert_ne!(code, 0);
-}
-
-#[test]
-fn discard_legacy_requires_confirmation_and_preserves_verified_accounts() {
-    use broscribe_integrations::{AccountState, AccountStatus, IntegrationId, account_dir};
-    use std::sync::Arc;
-    let mut f = Fixture::new();
-    let browser = Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default());
-    f.deps.browser = browser.clone();
-    let provider = IntegrationId::MicrosoftGraph;
-    let dir = account_dir(&f.data_dir(), provider);
-    let handle = "11111111111111111111111111111111";
-    let account_key = format!(
-        "integration/microsoft-graph/accounts/{handle}/tokens/22222222222222222222222222222222"
-    );
-    let legacy_key = "integration/microsoft-graph/tokens";
-    let target = serde_json::json!({"kind":"own","calendar_id":"synthetic-calendar"});
-    let mut config = Config::load(&f.data_dir()).unwrap();
-    config.integration.insert(
-        "microsoft-graph".into(),
-        toml::Value::Table(toml::Table::from_iter([(
-            "client_id".into(),
-            toml::Value::String("synthetic-client".into()),
-        )])),
-    );
-    config.save(&f.data_dir()).unwrap();
-    std::fs::create_dir_all(dir.join("accounts").join(handle)).unwrap();
-    broscribe_core::fsutil::write_json_atomic(&dir.join("accounts.json"), &serde_json::json!({
-        "version":1,"accounts":[{"view":{
-            "account":{"integration":"microsoft-graph","account_id":handle},
-            "identity":{"authority_host":"login.microsoftonline.com","resource_tenant_id":"synthetic-tenant",
-                "object_id":"synthetic-object","client_id":"synthetic-client","verified_addresses":[]},
-            "generation":3,"selection_generation":2,"status":"active",
-            "granted_scopes":["User.Read","Calendars.Read"],"selected_calendars":[target],
-            "calendar":"available","directory":"not_requested","shared_calendars":"not_requested",
-            "microsoft365_groups":"not_requested","target_results":[]
-        },"secret_key":account_key,"readable_targets":[target],"authorized_scopes":["User.Read","Calendars.Read"]}],
-        "pending_secrets":[],"attempts":[],"legacy_quarantined":false,"legacy_checked":false
-    })).unwrap();
-    broscribe_core::fsutil::write_json_atomic(
-        &dir.join("state.json"),
-        &AccountState {
-            status: AccountStatus::Active,
-            generation: 9,
-            client_id: Some("synthetic-client".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.deps
-        .secrets
-        .set(legacy_key, "synthetic-legacy-secret")
-        .unwrap();
-    f.deps
-        .secrets
-        .set(&account_key, "synthetic-account-secret")
-        .unwrap();
-    std::fs::write(dir.join("calendar.json"), "{\"events\":[]}").unwrap();
-    std::fs::create_dir_all(dir.join("photos")).unwrap();
-    std::fs::write(dir.join("photos").join("synthetic.jpg"), b"synthetic").unwrap();
-    let accounts = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(accounts.as_array().unwrap().len(), 1);
-    let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
-    let generation = status["state"]["generation"].as_u64().unwrap().to_string();
-    for (args, expected) in [
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                &generation,
-            ],
-            "invalid_input",
-        ),
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                "8",
-                "--yes",
-            ],
-            "superseded",
-        ),
-        (
-            vec!["discard-legacy", "google", "--generation", "9", "--yes"],
-            "account_required",
-        ),
-    ] {
-        let mut command = vec!["--json", "integrations"];
-        command.extend(args);
-        let (code, out, _) = f.run(&command);
-        assert_ne!(code, 0);
-        assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
-            expected
-        );
-        assert_eq!(
-            f.json(&["integrations", "status", "microsoft-graph"])["legacy_microsoft"],
-            "quarantined"
-        );
-        assert_eq!(
-            f.deps.secrets.get(legacy_key).unwrap().as_deref(),
-            Some("synthetic-legacy-secret")
-        );
-    }
-    let result = f.json(&[
-        "integrations",
-        "discard-legacy",
-        "microsoft-graph",
-        "--generation",
-        &generation,
-        "--yes",
-    ]);
-    assert_eq!(result["integration"], "microsoft-graph");
-    assert_eq!(result["legacy_microsoft"], "none");
-    assert!(result.get("deleted").is_none());
-    assert!(f.deps.secrets.get(legacy_key).unwrap().is_none());
-    assert_eq!(
-        f.deps.secrets.get(&account_key).unwrap().as_deref(),
-        Some("synthetic-account-secret")
-    );
-    let retained = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(retained.as_array().unwrap().len(), 1);
-    assert_eq!(retained[0]["account"]["account_id"], handle);
-    assert_eq!(retained[0]["generation"], 3);
-    assert_eq!(retained[0]["selection_generation"], 2);
-    assert_eq!(retained[0]["status"], "active");
-    assert_eq!(
-        retained[0]["selected_calendars"][0]["calendar_id"],
-        "synthetic-calendar"
-    );
-    assert_eq!(
-        f.json(&[
-            "integrations",
-            "discard-legacy",
-            "microsoft-graph",
-            "--generation",
-            &generation,
-            "--yes"
-        ])["legacy_microsoft"],
-        "none"
-    );
-    assert!(browser.opened.lock().unwrap().is_empty());
 }
 
 #[test]
