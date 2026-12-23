@@ -70,12 +70,13 @@ pub fn llm_confirmation(
 }
 
 /// Fingerprint of who receives a recorded meeting's summary request, in
-/// order: each provider as the user saw it and the consent given to it. Not
-/// the model, which the user can change without sending to anyone else.
+/// order: each provider's whole registry entry, whose arguments can name a
+/// server, and the consent given to it. Only the configured model is left out:
+/// another one keeps the approval, even where that server passes requests on.
 pub fn recorded_recipients(config: &Config, registry: &ProviderRegistry) -> Result<String> {
     let destinations = llm_destinations(config, registry, None)?;
     let who: Vec<_> = (destinations.iter())
-        .map(|(e, grant, _)| (&e.name, &e.vendor, e.runtime, &e.binary, &e.endpoint, grant))
+        .map(|(entry, grant, _)| (entry, grant))
         .collect();
     ProviderConsent::fingerprint(&who)
 }
@@ -155,9 +156,16 @@ pub fn llm_preview(
         |destinations| {
             destinations
                 .iter()
-                .map(|(entry, grant, _)| match grant.origin() {
-                    Some(origin) => format!("{} ({origin})", entry.name),
-                    None => entry.name.clone(),
+                .map(|(entry, grant, _)| {
+                    // Nobody receives anything unnamed.
+                    let name = match entry.name.trim() {
+                        "" => &entry.id,
+                        name => name,
+                    };
+                    match grant.origin() {
+                        Some(origin) => format!("{name} ({origin})"),
+                        None => name.to_owned(),
+                    }
                 })
                 .collect()
         },
@@ -673,6 +681,32 @@ mod tests {
             AutoApproval::Template(Source::Recording, "bant"),
         ] {
             assert!(provider.check(None, auto, None).is_err());
+        }
+        // Someone else is another server, argument or consent, not a model.
+        let to = recorded_recipients(&config, &registry).unwrap();
+        config.approve_recorded(Some(&to));
+        type Change = fn(&mut ProviderConfig, &mut ProviderEntry);
+        let changes: [(Change, bool); 4] = [
+            (|p, _| p.model = Some("another-model".into()), true),
+            (
+                |p, _| p.base_url = Some("http://127.0.0.1:8/v1".into()),
+                false,
+            ),
+            (
+                |p, _| p.consented_at = Some("2026-01-05T00:00:00Z".parse().unwrap()),
+                false,
+            ),
+            (|_, e| e.trailing_args.push("--server=b".into()), false),
+        ];
+        for (n, (change, on)) in changes.into_iter().enumerate() {
+            let (mut config, mut registry) = (config.clone(), registry.clone());
+            let entry = (registry.providers.iter_mut()).find(|e| e.id == "openai-http");
+            change(
+                config.providers.get_mut("openai-http").unwrap(),
+                entry.unwrap(),
+            );
+            let approved = auto_approved(&config, &registry, Source::Recording);
+            assert_eq!(approved, on, "change {n}");
         }
     }
 

@@ -9190,6 +9190,82 @@ fn recorded_meetings_never_go_to_a_provider_the_user_did_not_approve() {
     }
 }
 
+/// A command line tool can name its server in an argument. With another one
+/// there, the same tool gets nothing until the user switches it on again. One
+/// without a name is shown by its ID.
+#[cfg(unix)]
+#[test]
+fn recorded_meetings_never_go_to_another_server_of_the_same_tool() {
+    let f = Fixture::new();
+    let id = recorded_meeting(&f, "http://127.0.0.1:9/v1".into());
+    let (bin, sent) = (f.tmp.path().join("fakebin"), f.tmp.path().join("sent"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in --version) echo 'tool 1.0.0'; exit 0;; --help) echo '  -p'; exit 0;; esac\n\
+         printf '%s\\n' \"$*\" >> '{}'\n\
+         cat > /dev/null\n\
+         printf '%s\\n' '{{\"summary\":\"Synthetic.\",\"topics\":[],\"keywords\":[],\"tags\":[],\"decisions\":[],\"actions\":[]}}'\n",
+        sent.display()
+    );
+    broscribe_platform::fakes::write_script(&bin.join("synthetic-tool"), script);
+    let server = |name: &str| {
+        let entry = format!(
+            "[[provider]]\nid = \"synthetic-tool\"\nname = \" \"\nvendor = \"Nobody\"\n\
+             runtime = \"agent-cli\"\nbinary = \"synthetic-tool\"\nprompt_transport = \"stdin\"\n\
+             args = [{{ flag = \"-p\", need = \"required\" }}]\n\
+             trailing_args = [\"--server\", \"{name}\"]\n"
+        );
+        std::fs::write(f.data_dir().join("models.toml"), entry).unwrap();
+    };
+    let sent_to = |name: &str| {
+        let sent = std::fs::read_to_string(&sent).unwrap_or_default();
+        sent.matches(&format!("--server {name}")).count()
+    };
+    let summarize = || {
+        // As for a new recording: nothing summarized yet.
+        f.library()
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+                meeting.enrichment = None;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let queued = f.json(&["reprocess", &id])["enrichment"]["queued"].is_array();
+        // A queued job looks for tools on the PATH of its process.
+        let work = std::process::Command::new(env!("CARGO_BIN_EXE_broscribe"))
+            .args(["--json", "--library"])
+            .arg(f.library().root())
+            .args(["queue", "work"])
+            .env("BROSCRIBE_DATA_DIR", f.data_dir())
+            .env("HOME", f.tmp.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(work.status.success(), "{work:?}");
+        queued
+    };
+    server("a");
+    f.json(&["providers", "enable", "synthetic-tool", "--accept"]);
+    f.json(&["providers", "disable", "openai-http"]);
+    let on = ["settings", "automatic-summaries", "--recorded", "on"];
+    assert_eq!(
+        f.json(&on)["providers"],
+        serde_json::json!(["synthetic-tool"])
+    );
+    assert!(summarize());
+    assert_eq!((sent_to("a"), sent_to("b")), (1, 0));
+
+    server("b");
+    let queued = summarize();
+    assert_eq!((queued, sent_to("a"), sent_to("b")), (false, 1, 0));
+    let now = f.json(&["settings", "automatic-summaries"]);
+    assert_eq!(now["recorded_meetings"], false, "{now}");
+    f.json(&on);
+    assert!(summarize());
+    assert_eq!((sent_to("a"), sent_to("b")), (1, 1));
+}
+
 /// Reprocessing a recorded meeting follows the setting for recorded meetings,
 /// never the one for imports.
 #[test]
