@@ -945,21 +945,30 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         remote.cache.events,
         &mut active.calendar_mark,
     );
+    let event = write_result.as_ref().ok().and_then(|cache| {
+        matching_event(
+            cache,
+            active.started_at.with_timezone(&chrono::Utc),
+            now,
+            active.app.as_deref(),
+        )
+    });
+    let title = event
+        .and_then(|event| event.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    let mut publish = active.calendar_title != title;
+    active.calendar_title = title;
     // Invitees off: clear the live expected roster even if the journal copy
     // failed to write, while still attempting the snapshot for titles/hotwords.
-    let mut publish = false;
     if !invitees {
         if !active.expected_roster.is_empty() {
             active.expected_roster.clear();
             publish = true;
         }
-    } else if let Ok(cache) = &write_result {
-        let expected = expected_roster(
-            cache,
-            active.started_at.with_timezone(&chrono::Utc),
-            now,
-            active.app.as_deref(),
-        );
+    } else if write_result.is_ok() {
+        let expected = expected_roster(event);
         if active.expected_roster != expected {
             active.expected_roster = expected;
             publish = true;
@@ -972,19 +981,25 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
     write_result.map(|_| ())
 }
 
-/// The invitees of the one calendar event a recording running from `start`
-/// to `now` matches, as the recording window lists them: expected names,
-/// never confirmations. Nobody when no single event matches.
-fn expected_roster(
-    cache: &broscribe_integrations::CalendarCache,
+/// The one calendar event a recording running from `start` to `now` matches.
+fn matching_event<'a>(
+    cache: &'a broscribe_integrations::CalendarCache,
     start: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     app: Option<&str>,
+) -> Option<&'a broscribe_integrations::CalendarEvent> {
+    let events = cache
+        .match_recording(start, now.max(start), None, app)
+        .ok()??;
+    events.first().copied()
+}
+
+/// The invitees of the event a recording matches, as the recording window
+/// lists them: expected names, never confirmations. Nobody without one.
+fn expected_roster(
+    event: Option<&broscribe_integrations::CalendarEvent>,
 ) -> Vec<broscribe_readers::RosterMember> {
-    let Ok(Some(events)) = cache.match_recording(start, now.max(start), None, app) else {
-        return Vec::new();
-    };
-    let Some(event) = events.first() else {
+    let Some(event) = event else {
         return Vec::new();
     };
     event
@@ -4800,7 +4815,12 @@ mod tests {
         let cache = broscribe_integrations::CalendarCache {
             events: vec![event.clone()],
         };
-        let roster = expected_roster(&cache, now - chrono::Duration::minutes(1), now, None);
+        let roster = expected_roster(matching_event(
+            &cache,
+            now - chrono::Duration::minutes(1),
+            now,
+            None,
+        ));
         let member = |name: &str, email: Option<&str>, is_self| broscribe_readers::RosterMember {
             name: name.into(),
             email: email.map(Into::into),
@@ -4816,7 +4836,7 @@ mod tests {
         );
         // A recording long after the event matches nothing.
         let later = now + chrono::Duration::hours(3);
-        assert!(expected_roster(&cache, later, later, None).is_empty());
+        assert!(expected_roster(matching_event(&cache, later, later, None)).is_empty());
         // Two equally good events: no single invitee list.
         let twin = broscribe_integrations::CalendarEvent {
             id: "f".into(),
@@ -4825,7 +4845,15 @@ mod tests {
         let tied = broscribe_integrations::CalendarCache {
             events: vec![cache.events[0].clone(), twin],
         };
-        assert!(expected_roster(&tied, now - chrono::Duration::minutes(1), now, None).is_empty());
+        assert!(
+            expected_roster(matching_event(
+                &tied,
+                now - chrono::Duration::minutes(1),
+                now,
+                None
+            ))
+            .is_empty()
+        );
     }
 
     #[test]

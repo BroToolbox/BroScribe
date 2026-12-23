@@ -198,6 +198,10 @@ pub(crate) struct Active {
     pub handle: Box<dyn SessionHandle>,
     pub(crate) started_at: DateTime<FixedOffset>,
     title: Option<String>,
+    /// `title` is the user's own, not the call window's.
+    title_typed: bool,
+    /// The matching calendar event's title: shown while recording, never stored.
+    pub calendar_title: Option<String>,
     marks: VecDeque<RecordingMark>,
     pub app: Option<String>,
     pub reader: Option<(String, u32)>,
@@ -612,7 +616,12 @@ impl Shared {
                 elapsed_s: st.elapsed_s,
                 language: st.language,
                 app: a.app.clone(),
-                title: a.title.clone(),
+                title: a
+                    .calendar_title
+                    .as_ref()
+                    .filter(|_| !a.title_typed)
+                    .or(a.title.as_ref())
+                    .cloned(),
                 setup: st.setup,
                 participants: st.participants,
                 observed_roster: a.observed_roster.clone(),
@@ -2696,6 +2705,9 @@ fn refresh_session_title(s: &Shared, session_id: &str) -> Result<Value, IpcError
             .filter(|a| a.handle.session_id() == session_id)
         {
             active.title.clone_from(&latest);
+            active.title_typed |= lifecycle::recording_title(&s.lib, &dir, session_id)
+                .0
+                .is_some();
             known = true;
         }
         if let Some(stopped) = lock(&s.stopped)
@@ -4738,7 +4750,9 @@ fn start_recording(
     *session = Some(Active {
         handle,
         started_at,
+        title_typed: params.title.is_some() && !params.title_detected,
         title: params.title,
+        calendar_title: None,
         marks: VecDeque::new(),
         reader: crate::readers::resolve_for(s, params.app.as_deref())
             .first()
@@ -8168,31 +8182,80 @@ pub(crate) mod tests {
         }
     }
 
+    /// "Synthetic sync", under way, with one invitee.
+    fn current_event(invitee: &str) -> broscribe_integrations::CalendarEvent {
+        let now = chrono::Utc::now();
+        serde_json::from_value(json!({
+            "id": invitee,
+            "integration": "google",
+            "title": "Synthetic sync",
+            "start": now - chrono::TimeDelta::minutes(5),
+            "end": now + chrono::TimeDelta::hours(1),
+            "app": null,
+            "attendees": [{ "name": invitee, "email": null, "is_self": false }],
+            "google": { "generation": 1, "selection_generation": 1 },
+        }))
+        .unwrap()
+    }
+
+    /// The matching event's title is shown while it records, also with
+    /// invitee suggestions off, in place of the call window's but never of
+    /// the user's own, and only while the calendar still has it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_shows_its_calendar_title_until_the_user_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        std::fs::write(
+            d.shared.cfg.data_dir.join("config.toml"),
+            "[calendar]\nuse_invitees_for_suggestions = false\n",
+        )
+        .unwrap();
+        let calendar = Arc::new(CachedCalendar(
+            Mutex::new(vec![current_event("Ana Example")]),
+            Mutex::default(),
+        ));
+        *lock(&d.shared.integrations) = Some(calendar.clone());
+        let params = RecordStartParams {
+            title: Some("Synthetic call window".into()),
+            title_detected: true,
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let shown = || {
+            crate::integrations::snapshot_calendar(&d.shared).unwrap();
+            d.state().recording.unwrap().title.unwrap()
+        };
+        assert_eq!(shown(), "Synthetic sync");
+        let recording = d.state().recording.unwrap();
+        assert!(recording.expected_roster.is_empty());
+
+        let events = std::mem::take(&mut *lock(&calendar.0));
+        assert_eq!(shown(), "Synthetic call window");
+        *lock(&calendar.0) = events;
+        assert_eq!(shown(), "Synthetic sync");
+
+        d.handle(title(&recording.session_id, "Synthetic own name"))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(shown(), "Synthetic own name");
+        d.finish().await;
+    }
+
     async fn late_calendar_read(next_recording: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let event = |invitee: &str| -> broscribe_integrations::CalendarEvent {
-            let now = chrono::Utc::now();
-            serde_json::from_value(json!({
-                "id": invitee,
-                "integration": "google",
-                "title": "Synthetic sync",
-                "start": now - chrono::TimeDelta::minutes(5),
-                "end": now + chrono::TimeDelta::hours(1),
-                "app": null,
-                "attendees": [{ "name": invitee, "email": null, "is_self": false }],
-                "google": { "generation": 1, "selection_generation": 1 },
-            }))
-            .unwrap()
-        };
         let calendar = Arc::new(CachedCalendar(
-            Mutex::new(vec![event("Ana Example")]),
+            Mutex::new(vec![current_event("Ana Example")]),
             Mutex::default(),
         ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let first = start(&d).await;
         // While the read is under way the calendar changes and is read again.
-        let (daemon, changed, next) = (d.clone(), calendar.clone(), event("Bruno Example"));
+        let (daemon, changed, next) = (d.clone(), calendar.clone(), current_event("Bruno Example"));
         let runtime = tokio::runtime::Handle::current();
         *lock(&calendar.1) = Some(Box::new(move || {
             runtime.block_on(async {

@@ -942,6 +942,8 @@ pub struct RecordingState {
     pub elapsed_s: f64,
     pub language: Option<String>,
     pub app: Option<String>,
+    /// The title to show now: the user's own, else the matching calendar
+    /// event's, else the call window's.
     pub title: Option<String>,
     /// Detected or chosen audio setup (design §5).
     pub setup: Option<String>,
