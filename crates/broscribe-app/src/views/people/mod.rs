@@ -5579,6 +5579,26 @@ mod tests {
         assert_eq!(dropped_photos(&refreshed, &signed_out).len(), 1);
     }
 
+    /// `count` indexed people in ID and name order, saved in one batch: saving
+    /// them one by one reads every earlier profile to pick each new hue.
+    fn seed_people(lib: &Library, count: usize) -> Vec<PersonId> {
+        let people: Vec<_> = (1..=count)
+            .map(|i| {
+                Person::new(
+                    PersonId::parse(&format!("p-{i:06}")).unwrap(),
+                    format!("Person {i:04} Example"),
+                )
+            })
+            .collect();
+        lib.write(|tx| {
+            tx.save_people_batch(&people.iter().map(|p| (p, "")).collect::<Vec<_>>())?;
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        people.into_iter().map(|p| p.id).collect()
+    }
+
     #[gpui::test]
     fn direct_navigation_past_eager_limit_loads_cached_avatar_and_survives_reload(
         cx: &mut gpui::TestAppContext,
@@ -5589,20 +5609,7 @@ mod tests {
             dir.path(),
         ))
         .unwrap();
-        let mut ids = Vec::new();
-        lib.write(|tx| {
-            for i in 1..=70u32 {
-                let p = Person::new(
-                    PersonId::parse(&format!("p-{i:06}")).unwrap(),
-                    format!("Person {i:03} Example"),
-                );
-                tx.save_person(&p)?;
-                ids.push(p.id);
-            }
-            broscribe_core::index::Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let ids = seed_people(&lib, 70);
         let p65 = ids[64].clone();
         let p66 = ids[65].clone();
         // Stage identical photo bytes for p65 and p66 to cover both direct
@@ -5687,27 +5694,15 @@ mod tests {
         ))
         .unwrap();
         let total = EAGER_PHOTO_LIMIT + MAX_CACHED_PHOTOS;
-        let mut ids = Vec::with_capacity(total);
-        lib.write(|tx| {
-            for i in 1..=(total as u32) {
-                let p = Person::new(
-                    PersonId::parse(&format!("p-{i:06}")).unwrap(),
-                    format!("Person {i:04} Example"),
-                );
-                tx.save_person(&p)?;
-                ids.push(p.id);
-            }
-            broscribe_core::index::Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let ids = seed_people(&lib, total);
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let png = b"\x89PNG\r\n\x1a\nsaturated-avatar";
         // Stage photos ONLY for the 256 people past EAGER_PHOTO_LIMIT (rows 0..63 have none).
         let resident = &ids[EAGER_PHOTO_LIMIT..];
         assert_eq!(resident.len(), MAX_CACHED_PHOTOS);
-        for id in resident {
-            stage_google_photo(&paths.data_dir, id, png);
+        let first = stage_google_photo(&paths.data_dir, &resident[0], png);
+        for id in &resident[1..] {
+            std::fs::write(first.with_file_name(format!("{id}.img")), png).unwrap();
         }
         let state = cx.new(|cx| {
             AppState::new(
