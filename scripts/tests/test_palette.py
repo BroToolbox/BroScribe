@@ -42,6 +42,28 @@ class PaletteTests(unittest.TestCase):
             self.palette.check(False)
         self.assertIn("All checks pass.", out.getvalue())
 
+    def test_increase_contrast_strengthens_state_text_edges_and_links(self):
+        p = self.palette
+        base, more = p.load(), p.load(more=True)
+        # The light state text of color.css's prefers-contrast block.
+        self.assertEqual([more["light"][k] for k in ("danger", "warning", "success")],
+                         ["#880033", "#674103", "#035065"])
+        for theme in ("light", "dark"):
+            tray = base[theme]["tray"]
+            for key in ("border", "input_border", "link", "ring", "muted_foreground"):
+                with self.subTest(theme=theme, key=key):
+                    self.assertGreater(p.cr(more[theme][key], tray), p.cr(base[theme][key], tray))
+        self.assertNotEqual(more["light"]["recording"], base["light"]["recording"])
+
+    def test_the_contrast_formula_and_the_simulation_are_the_references(self):
+        p = self.palette
+        self.assertAlmostEqual(p.cr("#000000", "#FFFFFF"), 21)
+        # #767676 is the lightest grey that passes 4.5:1 on white.
+        self.assertAlmostEqual(p.cr("#767676", "#FFFFFF"), 4.54, places=2)
+        # Neutral greys look the same under every deficiency.
+        for kind in p.MACHADO:
+            self.assertLess(p.de(p.seen("#808080", kind), p.seen("#808080", "none")), 1)
+
     def test_the_theme_has_four_variants_with_the_same_keys(self):
         themes = json.loads(self.palette.theme_json())["themes"]
         self.assertEqual([t["name"] for t in themes], [v[0] for v in self.palette.VARIANTS])
