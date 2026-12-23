@@ -495,6 +495,43 @@ fn undo_returns_a_sample_after_the_recheck_updates_live_names() {
     }
 }
 
+/// Clearing one line settles the whole decision made while recording. Undo
+/// still notices when another of its lines is cleared later.
+#[test]
+fn undo_refuses_a_sample_after_a_line_named_while_recording_is_cleared() {
+    let blair = pid(ANA);
+    for (earlier, later) in [(&[1][..], &[2][..]), (&[], &[1, 2])] {
+        let case = format!("cleared before: {earlier:?}, after: {later:?}");
+        let mut m = speaker_lines(&[ANA, ANA, ANA]);
+        // One decision over lines 1 and 2, none over line 0.
+        let (start, end) = (m.segments[1].start, m.segments[2].end);
+        let supported = [1, 2].map(|i| [m.segments[i].start, m.segments[i].end]);
+        let applied = LiveOutcome::Applied;
+        m.live_attributions = vec![record(1, ANA, (start, end), applied, supported.into())];
+        m.utterance_people.remove(0);
+        for line in &mut m.utterance_people {
+            line.live_decision = Some(1);
+        }
+        let people = vec![(Person::new(blair.clone(), "Blair Example"), Vec::new())];
+        let (_tmp, lib) = setup(people, vec![m]);
+        with_index(&lib, |tx, index| {
+            name_speaker(tx, index, &mid(MA), sid(1), ANA, Vec::new(), MODEL)
+        })
+        .unwrap();
+        attribute(&lib, &[0], Some("Alex Example")).unwrap();
+        if !earlier.is_empty() {
+            attribute(&lib, earlier, None).unwrap();
+        }
+        let sample = lib.load_voiceprints(&blair).unwrap().embeddings;
+        assert_eq!(sample.len(), 1, "{case}");
+        let edit = recorded_removal(&lib, &blair, &sample[0].id);
+        let left = recheck(&lib).utterance_people.len();
+        assert_eq!(left, 1 + later.len(), "{case}");
+        attribute(&lib, later, None).unwrap();
+        check_sample_undo(&lib, &blair, edit, None, &case);
+    }
+}
+
 #[test]
 fn conflicting_live_or_saved_line_names_block_automatic_voice_naming() {
     let (_tmp, lib) = setup(live_people(), vec![]);

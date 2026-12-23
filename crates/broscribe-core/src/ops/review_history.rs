@@ -319,7 +319,8 @@ fn speaker_sample_supported(
 /// segment is. Never the text, nor what the recheck that follows a naming
 /// changes by itself: automatic names, suggestions and groups, and the names
 /// and lines it derives from decisions made while recording. Of those
-/// decisions, only the ones the user has settled since count.
+/// decisions, only the ones the user has settled since count, with the lines
+/// a recheck would leave them.
 fn identity_decisions(meeting: &Meeting) -> Result<String> {
     let speakers: Vec<_> = meeting
         .speakers
@@ -336,16 +337,21 @@ fn identity_decisions(meeting: &Meeting) -> Result<String> {
         .collect();
     let segments = meeting.segments.iter();
     let turns: Vec<_> = segments.map(|s| (s.speaker, s.start, s.end)).collect();
-    // `attribution_revision` would also change with the text of a line.
-    let lines = meeting.utterance_people.iter();
-    let lines: Vec<_> = lines
-        .filter(|l| l.live_decision.is_none())
-        .map(|l| (&l.track, l.start, l.end, &l.person_id))
-        .collect();
     let settled = meeting.live_attributions.iter();
-    let settled: Vec<_> = settled
+    let settled: BTreeSet<_> = settled
         .filter(|a| a.user_override)
         .map(|a| a.decision)
+        .collect();
+    let mut checked = meeting.clone();
+    let records = std::mem::take(&mut checked.live_attributions);
+    let people = records.iter().filter_map(|r| r.person_id.clone());
+    let names = people.map(|p| (p, String::new())).collect();
+    live_identity::reconcile(&mut checked, records, &names);
+    // `attribution_revision` would also change with the text of a line.
+    let lines = checked.utterance_people.iter();
+    let lines: Vec<_> = lines
+        .filter(|l| l.live_decision.is_none_or(|d| settled.contains(&d)))
+        .map(|l| (&l.track, l.start, l.end, &l.person_id, l.live_decision))
         .collect();
     let groups = meeting.speaker_groups.iter();
     let groups: Vec<_> = groups
