@@ -3,6 +3,7 @@
 //! renderer and the one transcript projection every front end reads.
 
 pub mod activity;
+pub mod agents;
 pub mod calendar;
 pub mod cleanup;
 pub mod config;

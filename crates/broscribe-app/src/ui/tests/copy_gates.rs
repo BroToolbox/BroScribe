@@ -2685,7 +2685,6 @@ fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str
                 | "current" | "outdated" | "missing" | "copy" | "more_than_40_tools"
                 | "more_than_128_tools" | "not_found" | "agent_command_failed" | "mcp_tools_changed"
                 | "enable" | "disable" | "register" | "unregister")
-            | ("parse_agent_registry", "[[agent]]" | "mcp_add")
             | ("parse_tools_summary_value" | "parse_tools_report",
                 "preset" | "enabled_count" | "total_count" | "tokens" | "defaulted_from_upgrade")
             | ("parse_tools_report", "groups" | "enabled_tools" | "warnings" | "unknown_tools" | "mcp_enabled")

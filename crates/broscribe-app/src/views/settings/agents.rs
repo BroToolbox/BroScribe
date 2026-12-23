@@ -7,8 +7,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
+use broscribe_core::agents::registry;
 use broscribe_core::config::{McpToolsConfig, McpToolsPreset as SavedPreset};
 use broscribe_platform::{HostPlatform, shell::cli_arg_quote};
 use broscribe_platform_native::NativePlatform;
@@ -36,7 +36,6 @@ use crate::ui::{Spoken as _, heading, text_line};
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::{args, muted, reload_config};
 
-const AGENTS_TOML: &str = include_str!("../../../../broscribe-cli/assets/agents.toml");
 const TOOLS_PRESET_CONTROL: &str = "mcp-tools";
 
 const TARGET_AGENTS: &str = "agents";
@@ -72,83 +71,18 @@ const ACTION_UNREGISTER: &str = "unregister";
 const TIMED_OUT_NEEDLE: &str = "timed out";
 const SKIPPED_UNSUPPORTED: &str = "unsupported";
 
-struct RegistryAgent {
-    id: &'static str,
-    name: &'static str,
-    has_mcp_add: bool,
-}
-
-static AGENT_REGISTRY: LazyLock<Vec<RegistryAgent>> = LazyLock::new(parse_agent_registry);
-
-fn parse_agent_registry() -> Vec<RegistryAgent> {
-    let quoted = |line: &'static str, key: &str| -> Option<&'static str> {
-        line.strip_prefix(key)?
-            .trim_start()
-            .strip_prefix('=')?
-            .trim()
-            .strip_prefix('"')?
-            .strip_suffix('"')
-    };
-    let mut entries = Vec::new();
-    let mut current_id: Option<&'static str> = None;
-    let mut current_name: Option<&'static str> = None;
-    let mut current_mcp = false;
-
-    let flush = |entries: &mut Vec<RegistryAgent>,
-                 id: &mut Option<&'static str>,
-                 name: &mut Option<&'static str>,
-                 mcp: &mut bool| {
-        if let (Some(id_val), Some(name_val)) = (id.take(), name.take()) {
-            entries.push(RegistryAgent {
-                id: id_val,
-                name: name_val,
-                has_mcp_add: *mcp,
-            });
-        } else {
-            *id = None;
-            *name = None;
-        }
-        *mcp = false;
-    };
-
-    for line in AGENTS_TOML.lines().map(str::trim) {
-        if line == "[[agent]]" {
-            flush(
-                &mut entries,
-                &mut current_id,
-                &mut current_name,
-                &mut current_mcp,
-            );
-        } else if let Some(id) = quoted(line, "id") {
-            current_id = Some(id);
-        } else if let Some(name) = quoted(line, "name") {
-            current_name = Some(name);
-        } else if line.starts_with("mcp_add") && line.contains('=') {
-            current_mcp = true;
-        }
-    }
-    flush(
-        &mut entries,
-        &mut current_id,
-        &mut current_name,
-        &mut current_mcp,
-    );
-    entries
-}
-
 fn registry_name(id: &str) -> Option<&'static str> {
-    AGENT_REGISTRY
+    registry()
         .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| entry.name)
+        .find(|agent| agent.id == id)
+        .map(|agent| agent.name.as_str())
 }
 
-fn mcp_capable_agent_ids() -> Vec<&'static str> {
-    AGENT_REGISTRY
+fn mcp_capable_agent_ids() -> impl Iterator<Item = &'static str> {
+    registry()
         .iter()
-        .filter(|entry| entry.has_mcp_add)
-        .map(|entry| entry.id)
-        .collect()
+        .filter(|agent| agent.mcp_add.is_some())
+        .map(|agent| agent.id.as_str())
 }
 
 fn tool_name(id: &str) -> Cow<'static, str> {
@@ -878,7 +812,6 @@ fn show_legacy_gemini(status: &AgentsStatus) -> bool {
 
 fn visible_mcp_agents(status: &AgentsStatus) -> Vec<&'static str> {
     mcp_capable_agent_ids()
-        .into_iter()
         .filter(|id| *id != AGENT_GEMINI || show_legacy_gemini(status))
         .collect()
 }
