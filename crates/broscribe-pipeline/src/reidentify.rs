@@ -440,7 +440,7 @@ impl Run<'_> {
             let visit = match visit {
                 Some(visit) => visit,
                 None => reresolve::visit_with_active_jobs(
-                    &lib,
+                    tx,
                     self.meetings.as_ref().expect("loaded above"),
                     &meeting,
                     evidence,

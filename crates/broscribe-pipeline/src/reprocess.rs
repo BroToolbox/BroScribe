@@ -687,6 +687,7 @@ fn reprocess_published(
                 return Err(e);
             }
             let mut cur = read_current(tx)?;
+            ops::check_sample_owners(tx.library(), &cur)?;
             let published = cur.clone();
             let before = meeting_window_revision(&cur);
             // Words go to the speaker turns stored now (re-read under the lock).
@@ -920,6 +921,7 @@ fn reprocess_published(
                 return Err(me_evidence_changed("reprocessing"));
             }
             let old = read_current(tx)?;
+            ops::check_sample_owners(tx.library(), &old)?;
             let before = meeting_window_revision(&old);
             let plan = plan_publication(
                 &old,

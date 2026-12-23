@@ -536,6 +536,62 @@ impl Library {
         Ok(out)
     }
 
+    /// Every meeting with its own folder, in ID order, for callers that go on
+    /// to change what they find. Saves go by ID, so a folder that is not the
+    /// meeting's own ([`is_meeting_home`]) is left out: what it holds would
+    /// replace the current meeting. One without an ID in its name is not even
+    /// read. A meeting or calendar branch that cannot be read is an error
+    /// item, so each caller decides whether to go on.
+    pub fn meeting_homes<'a>(
+        &'a self,
+        load: impl Fn(&Self, &Path) -> Result<Meeting> + 'a,
+    ) -> Result<impl Iterator<Item = Result<(PathBuf, Meeting)>> + 'a> {
+        let mut skipped = Vec::new();
+        let mut dirs = self.scan_meeting_folders(&mut skipped)?;
+        dirs.retain(|dir| {
+            let named = crate::lifecycle::meeting_id_of_folder(dir).is_some();
+            if !named {
+                tracing::warn!("skipping a meeting folder without an ID in its name");
+            }
+            named
+        });
+        dirs.sort_by_cached_key(|dir| crate::lifecycle::meeting_id_of_folder(dir));
+        let homes = dirs.into_iter().filter_map(move |dir| {
+            Self::load_meeting_candidate_with(&dir, |dir| load(self, dir))
+                .map(|found| {
+                    found
+                        .filter(|meeting| is_meeting_home(&dir, &meeting.id))
+                        .map(|meeting| (dir, meeting))
+                })
+                .transpose()
+        });
+        Ok(skipped.into_iter().map(Err).chain(homes))
+    }
+
+    /// The folders that keep a save of one of `ids` from choosing its own, by
+    /// the writer's rule ([`WriteTx::meeting_dir`]), for a plan that names
+    /// them all.
+    pub(crate) fn conflicting_homes<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a MeetingId>,
+    ) -> Result<Vec<PathBuf>> {
+        let lookup = self.meeting_lookup_for_repair(&mut Vec::new())?;
+        let mut out = Vec::new();
+        for id in ids {
+            let mut homes: Vec<_> = lookup.candidate_dirs(id).map(Path::to_owned).collect();
+            if homes.len() > 1 {
+                homes.retain(|dir| {
+                    self.load_meeting_candidate_without_segments(dir)
+                        .map_or(true, |meeting| may_hold_meeting(dir, id, meeting.as_ref()))
+                });
+            }
+            if homes.len() > 1 {
+                out.append(&mut homes);
+            }
+        }
+        Ok(out)
+    }
+
     /// The meeting tree's folders, sorted, including unpublished folders
     /// and folders whose canonical file cannot be inspected.
     pub fn list_meeting_folders(&self) -> Result<Vec<PathBuf>> {
@@ -733,8 +789,12 @@ impl Library {
     pub fn load_meeting_at(&self, dir: &Path) -> Result<Meeting> {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         MEETING_READS.set(MEETING_READS.get() + 1);
+        let path = dir.join(paths::MEETING_JSON);
         let mut meeting =
-            schema::migrate_meeting(fsutil::read_json(&dir.join(paths::MEETING_JSON))?)?;
+            schema::migrate_meeting(fsutil::read_json(&path)?).map_err(|error| match error {
+                Error::Schema(why) => Error::Schema(format!("{}: {why}", path.display())),
+                error => error,
+            })?;
         crate::ops::sanitize_overlay(&mut meeting);
         Ok(meeting)
     }
@@ -998,6 +1058,14 @@ impl Library {
             Err(Error::NotFound(_)) => Ok(Voiceprints::empty(id.clone())),
             Err(e) => Err(e),
         }
+    }
+
+    /// [`Self::load_voiceprints`] to change and save them. A save goes to the
+    /// person the file names, so one that names somebody else is refused.
+    pub fn load_own_voiceprints(&self, id: &PersonId) -> Result<Voiceprints> {
+        let voiceprints = self.load_voiceprints(id)?;
+        crate::ops::validate_voiceprints_owner(id, &voiceprints)?;
+        Ok(voiceprints)
     }
 
     /// Counts a person's stored voiceprints without allocating base64 vectors,
@@ -1704,9 +1772,7 @@ impl WriteTx<'_> {
             let mut selected: Option<(PathBuf, Option<Meeting>)> = None;
             for dir in candidates {
                 let meeting = load(&dir)?;
-                if meeting.as_ref().is_some_and(|meeting| meeting.id != *id)
-                    || (meeting.is_none() && !crate::cleanup::present_or_unknown(&dir))
-                {
+                if !may_hold_meeting(&dir, id, meeting.as_ref()) {
                     continue;
                 }
                 if let Some((first, _)) = &selected {
@@ -2557,8 +2623,7 @@ impl WriteTx<'_> {
         person: &PersonId,
         prints: Vec<Voiceprint>,
     ) -> Result<Voiceprints> {
-        let mut vps = self.lib.load_voiceprints(person)?;
-        crate::ops::validate_voiceprints_owner(person, &vps)?;
+        let mut vps = self.lib.load_own_voiceprints(person)?;
         vps.upsert(prints);
         self.save_voiceprints(&vps)?;
         Ok(vps)
@@ -2573,6 +2638,28 @@ pub struct MeetingUpdatePreflight {
 }
 
 use crate::fold;
+
+/// Whether a folder named for meeting `id` could be its own: it holds the
+/// meeting, or no record yet.
+fn may_hold_meeting(dir: &Path, id: &MeetingId, meeting: Option<&Meeting>) -> bool {
+    meeting.map_or_else(
+        || crate::cleanup::present_or_unknown(dir),
+        |meeting| meeting.id == *id,
+    )
+}
+
+/// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
+/// to (never a link, which a save does not follow). Saves go by ID, so what a
+/// copy holds (a Finder "… copy", a restored backup) would replace the
+/// current meeting: a copy is skipped and logged.
+pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
+    let home =
+        crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id) && !dir.is_symlink();
+    if !home {
+        tracing::warn!(meeting = id.as_str(), "skipping a copy of a meeting folder");
+    }
+    home
+}
 
 fn is_digits(path: &Path, len: usize) -> bool {
     path.file_name()
@@ -3452,6 +3539,7 @@ mod tests {
         let err = lib.load_meeting(&m.id).unwrap_err();
         assert_eq!(err.code(), "schema");
         assert!(err.to_string().contains("newer BroScribe"), "{err}");
+        assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
         let err = lib
             .write(|tx| tx.update_meeting(&m.id, |_| Ok(())))
             .unwrap_err();
