@@ -281,8 +281,7 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
         // Decide once per due key. Recheck the policy if the user presses Record.
         if s.capturing()
             || s.has_detection_ask()
-            || check_reminder_policy(s, &due.ids, due.event.app.as_deref(), read.incomplete)
-                .is_err()
+            || check_reminder_policy(s, &read, due.event).is_err()
         {
             continue;
         }
@@ -325,11 +324,12 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
 /// Only an explicit choice with a complete calendar read can lift app Off.
 fn check_reminder_policy(
     s: &Shared,
-    ids: &[String],
-    app: Option<&str>,
-    incomplete: bool,
+    read: &CalendarRead,
+    event: &CalendarEvent,
 ) -> Result<(), IpcError> {
-    let choice = crate::calendar::read_policy(s, ids).map_err(|_| {
+    let app = event.app.as_deref();
+    let saved = crate::calendar::Saved::read(s, read, event);
+    let choice = saved.rule().map_err(|()| {
         IpcError::new(
             "event_policy_unavailable",
             "BroScribe couldn't check this meeting's recording choice. Start the recording yourself.",
@@ -341,7 +341,7 @@ fn check_reminder_policy(
             "This meeting is set to Don’t record. Start the recording yourself.",
         ));
     }
-    if (incomplete || !choice.is_some_and(|c| c.explicit_override)) && app_off(s, app) {
+    if (read.incomplete || !choice.is_some_and(|c| c.explicit_override)) && app_off(s, app) {
         return Err(IpcError::new(
             "app_not_recorded",
             "This meeting's app is set to Don’t record. Start the recording yourself.",
@@ -476,8 +476,7 @@ pub(crate) fn admit_reminder_start(
             "This meeting was cancelled or changed. Start the recording yourself.",
         ));
     };
-    let ids = read.ids(&reminder.event_id);
-    check_reminder_policy(s, &ids, event.app.as_deref(), read.incomplete)?;
+    check_reminder_policy(s, &read, event)?;
     Ok(RecordStartParams {
         title: event.title.clone(),
         app: event.app.clone(),

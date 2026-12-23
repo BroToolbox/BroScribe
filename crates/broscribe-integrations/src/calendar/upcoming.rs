@@ -39,7 +39,7 @@ pub struct UpcomingCalendar {
     pub events: Vec<UpcomingEvent>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingEvent {
     /// Absent when the source has no stable identity for this occurrence.
     pub event_id: Option<String>,
@@ -69,19 +69,30 @@ pub struct UpcomingEvent {
     /// The saved choice replaces the app rule instead of only lowering it.
     #[serde(default)]
     pub explicit_override: bool,
+    /// What is saved for the whole series. Absent when the series can take no choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<SeriesChoice>,
+    /// Whose rule is in force: "this meeting", "whole series" or "app rule".
+    #[serde(default)]
+    pub rule_label: String,
     pub policy_applies: bool,
     /// The policy of a matching detection or what would happen if one starts.
     pub effective_policy: Option<EventRecordingPolicy>,
     pub policy_label: String,
 }
 
-impl UpcomingEvent {
-    /// Whether this occurrence can take an explicit choice, in either direction
-    /// from the app rule. Without a stable event ID nothing can be saved.
-    pub fn allows_policy(&self, _choice: EventRecordingPolicy) -> bool {
-        self.event_id.is_some()
-    }
+/// The choice for a whole series, which can only make the app rule stricter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeriesChoice {
+    Default,
+    Ask,
+    Never,
+    /// Its file can't be read, so its meetings are not recorded.
+    Unreadable,
+}
 
+impl UpcomingEvent {
     /// The link a Join button may open, always to the service shown as [`Self::app`].
     pub fn join_link(&self) -> Option<&str> {
         super::join_link(&self.join_links, self.app.as_deref()?)
@@ -138,6 +149,25 @@ impl CalendarEvent {
         Some(sha256_hex(&key))
     }
 
+    /// Hash what the calendar itself names as the whole series. Its first word keeps it apart
+    /// from every [`Self::recording_policy_id`].
+    fn series_policy_id(&self) -> Option<String> {
+        let own = self.integration.as_str();
+        let (source, series) = match self.published_uid() {
+            // Microsoft's UIDs name single occurrences.
+            _ if self.integration == IntegrationId::MicrosoftGraph => {
+                (own, self.series_id.clone()?)
+            }
+            Some(uid) => (
+                "",
+                before_google_split(uid).unwrap_or_else(|| uid.to_owned()),
+            ),
+            None => (own, self.identity_key()?.to_owned()),
+        };
+        let key = format!("series\0{source}\0{series}");
+        (!series.trim().is_empty()).then(|| sha256_hex(key.as_bytes()))
+    }
+
     /// Whether two events with one title and time are different meetings: they name different
     /// apps, or different rooms in the first link of one form.
     fn contradicts(&self, other: &Self) -> bool {
@@ -181,7 +211,57 @@ impl CalendarEvent {
     }
 }
 
+/// The series of each occurrence, all named by their policy IDs.
+#[derive(Clone, Debug, Default)]
+pub struct CalendarSeries {
+    of: BTreeMap<String, BTreeSet<String>>,
+    repeating: BTreeSet<String>,
+}
+
+impl CalendarSeries {
+    /// Every series ID of this event and of its copies, which have these event IDs.
+    pub fn ids(&self, event: &CalendarEvent, event_ids: &[String]) -> BTreeSet<String> {
+        let copies = event_ids.iter().filter_map(|id| self.of.get(id)).flatten();
+        copies.cloned().chain(event.series_policy_id()).collect()
+    }
+
+    /// Whether one of these series is known to have more than one meeting.
+    pub fn repeats(&self, ids: &BTreeSet<String>) -> bool {
+        !self.repeating.is_disjoint(ids)
+    }
+}
+
+/// The UID a Google series had before "this and following events" split it and added
+/// `_R<date>`, *verify*. The part split off is the same series to the user.
+fn before_google_split(uid: &str) -> Option<String> {
+    let (id, date) = uid.strip_suffix("@google.com")?.rsplit_once("_R")?;
+    let (day, time) = date.split_once('T').unwrap_or((date, "000000"));
+    let digits = |text: &str, n| text.len() == n && text.bytes().all(|b| b.is_ascii_digit());
+    (digits(day, 8) && digits(time, 6)).then(|| format!("{id}@google.com"))
+}
+
 impl CalendarCache {
+    /// Reads every copy, so call it before [`Self::join_sources`] drops some. An event
+    /// repeats when its provider says so or another occurrence has the same series ID.
+    pub fn series(&self) -> CalendarSeries {
+        let mut series = CalendarSeries::default();
+        let mut first = BTreeMap::new();
+        for event in &self.events {
+            let Some(whole) = event.series_policy_id() else {
+                continue;
+            };
+            let id = event.recording_policy_id();
+            let earlier = first.entry(whole.clone()).or_insert_with(|| id.clone());
+            if event.series_id.is_some() || *earlier != id {
+                series.repeating.insert(whole.clone());
+            }
+            if let Some(id) = id {
+                series.of.entry(id).or_default().insert(whole);
+            }
+        }
+        series
+    }
+
     /// Lists a meeting read both from the system calendar and from a provider once, with the
     /// app and link any of its events names, and returns every event ID of each such meeting,
     /// the listed one first. Everything with one title and time is that one meeting, unless
@@ -574,6 +654,7 @@ mod tests {
             remote: None,
             google: None,
             ical_uid: Some("synthetic-series".into()),
+            series_id: None,
             occurrence_id: Some(start.to_rfc3339()),
         };
         let id = event.recording_policy_id().unwrap();
@@ -689,6 +770,90 @@ mod tests {
         assert_eq!(remote.recording_policy_id(), None);
         remote.ical_uid = Some(event.id.clone());
         assert_ne!(remote.recording_policy_id(), Some(id));
+    }
+
+    #[test]
+    fn a_series_is_named_by_what_its_source_keeps_for_every_occurrence() {
+        let event =
+            |integration: &str, uid: &str, series: Option<&str>, day: u8| -> CalendarEvent {
+                let start = format!("2026-11-{day}T13:00:00+00:00");
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("local@{day}"), "integration": integration, "title": null,
+                    "start": start, "end": "2026-12-30T13:00:00Z", "app": null,
+                    "ical_uid": (integration != "system-calendar").then_some(uid),
+                    "series_id": series, "occurrence_id": start,
+                }))
+                .unwrap()
+            };
+        let series = |events: &[&CalendarEvent]| {
+            let events: Vec<_> = events.iter().copied().cloned().collect();
+            let ids = events
+                .iter()
+                .map(|event| event.recording_policy_id().unwrap());
+            let ids: Vec<_> = ids.collect();
+            let cache = CalendarCache { events };
+            let series = cache.series();
+            let whole = cache
+                .events
+                .iter()
+                .flat_map(|event| series.ids(event, &ids));
+            let whole: BTreeSet<_> = whole.collect();
+            assert!(ids.iter().all(|id| !whole.contains(id)));
+            (whole.len(), series.repeats(&whole))
+        };
+        // Google and the Mac keep one ID; two occurrences show that the event repeats.
+        for source in ["google", "system-calendar"] {
+            let [first, second] = [10, 17].map(|day| event(source, "uid", None, day));
+            assert_eq!(series(&[&first, &second]), (1, true), "{source}");
+            assert_eq!(series(&[&first]), (1, false), "{source}");
+        }
+        // Microsoft gives each occurrence its own UID and names the series apart.
+        let teams = |uid, series, day| event("microsoft-graph", uid, series, day);
+        let first = teams("one", Some("master"), 10);
+        assert_eq!(series(&[&first]), (1, true));
+        assert_eq!(
+            series(&[&first, &teams("two", Some("master"), 17)]),
+            (1, true)
+        );
+        // Without that name, as in an older copy, it has no series yet.
+        for blank in [None, Some(""), Some(" ")] {
+            let rows = [teams("one", blank, 10), teams("two", blank, 17)];
+            assert_eq!(series(&[&rows[0], &rows[1]]), (0, false), "{blank:?}");
+        }
+        // Google names the part it splits off a series after the first one.
+        let google = |uid: &str, day| event("google", uid, None, day);
+        let first_part = google("abc@google.com", 10);
+        for split in [
+            "abc_R20261117T130000@google.com",
+            "abc_R20261117@google.com",
+        ] {
+            assert_eq!(
+                series(&[&first_part, &google(split, 17)]),
+                (1, true),
+                "{split}"
+            );
+        }
+        for other in [
+            "abc_R2026@google.com",
+            "abc_Rx@google.com",
+            "abc_R20261117@example.invalid",
+        ] {
+            assert_eq!(
+                series(&[&first_part, &google(other, 17)]),
+                (2, false),
+                "{other}"
+            );
+        }
+        // Another calendar's copy of the occurrence has its own name for the series.
+        assert_eq!(
+            series(&[&first, &teams("one", Some("copy"), 10)]),
+            (2, true)
+        );
+        // The same text from two sources never names one series.
+        assert_eq!(
+            series(&[&first, &event("google", "master", None, 10)]),
+            (2, true)
+        );
     }
 
     #[test]

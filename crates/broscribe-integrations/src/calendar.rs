@@ -43,6 +43,9 @@ pub struct CalendarEvent {
     pub google: Option<crate::GoogleCalendarStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ical_uid: Option<String>,
+    /// What Microsoft calls the whole series: its `ical_uid` differs for each occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
     /// Canonical UTC RFC 3339 original occurrence start, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence_id: Option<String>,
@@ -222,6 +225,7 @@ impl CalendarEvent {
             remote: None,
             google: None,
             ical_uid: event.ical_uid,
+            series_id: None,
             occurrence_id: Some(DateTime::from_timestamp(event.original_start_s, 0)?.to_rfc3339()),
         })
     }
@@ -471,6 +475,7 @@ mod tests {
                 selection_generation: 1,
             }),
             ical_uid: None,
+            series_id: None,
             occurrence_id: None,
         }
     }

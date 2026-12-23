@@ -381,6 +381,12 @@ impl Detector {
         Some(call)
     }
 
+    /// Judges a call waiting to be recorded by what the calendar says about it now.
+    pub fn resample(&mut self, app_id: &str, sample: PolicySample) -> Vec<DetectEvent> {
+        self.machine.resample(app_id, sample);
+        self.machine.reclassify(&self.rules, &self.policies, None)
+    }
+
     /// The user's Record / Ignore answer for `app_id`.
     pub fn answer(&mut self, app_id: &str, answer: Answer) -> Vec<DetectEvent> {
         self.machine.answer(app_id, answer)

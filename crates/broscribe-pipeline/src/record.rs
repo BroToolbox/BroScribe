@@ -3479,6 +3479,7 @@ mod tests {
             google: Some(GOOGLE_AUTHORITY),
             remote: None,
             ical_uid: Some("synthetic-occurrence".into()),
+            series_id: None,
             occurrence_id: Some(at.to_rfc3339()),
             attendees: vec![broscribe_integrations::Attendee {
                 name: Some("Casey Example".into()),
@@ -3798,6 +3799,7 @@ mod tests {
             google: None,
             remote: None,
             ical_uid: None,
+            series_id: None,
             occurrence_id: None,
         }
     }

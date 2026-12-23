@@ -5,10 +5,13 @@ mod cases {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
+    use broscribe_core::calendar::EventRecordingPolicy;
     use broscribe_core::config::{Config, ReadingSize};
     use broscribe_core::schema::{Meeting, Participant, Person, ProcessingStatus, Source};
     use broscribe_core::{Library, MeetingId, PersonId};
-    use broscribe_integrations::calendar::upcoming::{UpcomingCalendar, UpcomingEvent};
+    use broscribe_integrations::calendar::upcoming::{
+        SeriesChoice, UpcomingCalendar, UpcomingEvent,
+    };
     use broscribe_ipc::{
         Call, CaptureAccess, CapturePermission, DaemonState, Event, IpcError, SavedRecording,
         StoppedRecording, StoppedRecordingState,
@@ -1056,7 +1059,7 @@ mod cases {
                 Call::CalendarUpcoming { .. } => serde_json::to_value(&self.agenda).unwrap(),
                 // A call can be detected between opening the chooser and saving.
                 Call::CalendarPolicyOverride {
-                    policy: super::super::EventRecordingPolicy::Auto,
+                    policy: EventRecordingPolicy::Auto,
                     ..
                 } => {
                     self.calls.lock().unwrap().push(call);
@@ -1066,7 +1069,9 @@ mod cases {
                 Call::CalendarPolicyOverride { .. } => {
                     json!({"policy_label": "Won’t record automatically"})
                 }
-                Call::RecordRetry { .. } => json!({}),
+                Call::RecordRetry { .. }
+                | Call::CalendarPolicyClear { .. }
+                | Call::CalendarPolicySeries { .. } => json!({}),
                 other => panic!("unexpected call {other:?}"),
             };
             self.calls.lock().unwrap().push(call);
@@ -1467,6 +1472,116 @@ mod cases {
         }
     }
 
+    /// The checked choices of the last drawing, by their IDs as the tree dump writes them.
+    fn checked(window: &gpui::Window) -> Vec<String> {
+        let raw = window.debug_a11y_tree_json().unwrap();
+        let raw: Value = serde_json::from_str(&raw).unwrap();
+        let nodes = raw["nodes"].as_object().unwrap().values();
+        let on = nodes.filter(|node| node["aria"]["toggled"] == "True");
+        on.map(|node| node["element_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_repeating_event_takes_and_drops_one_choice_for_its_series(cx: &mut TestAppContext) {
+        use crate::ui::kit::{self, dialog_gate::click};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let id = "a".repeat(64);
+        let agenda = |own, series| UpcomingCalendar {
+            read_at: Utc::now(),
+            sources: vec![],
+            events: vec![UpcomingEvent {
+                event_id: Some(id.clone()),
+                title: Some("Weekly review".into()),
+                start: Utc::now() + TimeDelta::hours(1),
+                end: Utc::now() + TimeDelta::hours(2),
+                policy_overridden: own,
+                series,
+                ..Default::default()
+            }],
+        };
+        let agent = Arc::new(TestAgent {
+            agenda: agenda(false, None),
+            calls: Mutex::default(),
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        daemon.update(cx, |daemon, _| daemon.connected = true);
+        state.update(cx, |state, cx| state.attach_daemon(daemon, cx));
+        let (view, visual) = kit::root_window(cx, 1280., 960., |window, cx| {
+            cx.new(|cx| {
+                let mut view = TodayView::new(state.clone(), cx);
+                view.set_active(true, window, cx);
+                view
+            })
+        });
+        // Opens the choices over the agenda as the agent now reports it.
+        let open = |visual: &mut VisualTestContext, own, series| {
+            view.update(visual, |view, cx| {
+                view.calendar = Calendar::Current(agenda(own, series));
+                cx.notify();
+            });
+            click(visual, "today-policy-change", gpui::Role::Button);
+            visual.run_until_parked();
+            visual.update(a11y_tree::draw_and_read)
+        };
+        let tree = open(visual, false, Some(SeriesChoice::Default));
+        assert_eq!(
+            tree.read(tree.find("today-policy-series")),
+            ("RadioGroup", "Every meeting in the “Weekly review” series")
+        );
+        let rule = |tree: &a11y_tree::Tree| tree.read(tree.find("today-next-rule")).1.to_owned();
+        assert_eq!(rule(&tree), "From the app’s rule");
+        let first = visual.update(|window, _| checked(window));
+        assert_eq!(first, [r#"NamedInteger("today-policy-series", 0)"#]);
+        assert!(tree.all("today-policy-options-3").is_empty());
+        click(visual, "today-policy-series-2", gpui::Role::RadioButton);
+        visual.run_until_parked();
+        let tree = open(visual, false, Some(SeriesChoice::Never));
+        assert_eq!(rule(&tree), "Set for the whole series");
+        // Removing it takes the same two presses.
+        click(visual, "today-policy-series-0", gpui::Role::RadioButton);
+        visual.run_until_parked();
+        let calls = agent.calls.lock().unwrap().clone();
+        let saved = calls.into_iter().filter_map(|call| match call {
+            Call::CalendarPolicySeries { event_id, policy } => Some((event_id, policy)),
+            _ => None,
+        });
+        let never = Some(EventRecordingPolicy::Never);
+        assert_eq!(
+            saved.collect::<Vec<_>>(),
+            [(id.clone(), never), (id.clone(), None)]
+        );
+        // A file that can't be read is never shown as the app's rule, and can be removed.
+        let tree = open(visual, false, Some(SeriesChoice::Unreadable));
+        assert!(rule(&tree).contains("can’t be read"), "{}", rule(&tree));
+        assert!(visual.update(|window, _| checked(window)).is_empty());
+        press(visual, "escape");
+        visual.run_until_parked();
+        assert!(
+            open(visual, false, None)
+                .all("today-policy-series")
+                .is_empty()
+        );
+        press(visual, "escape");
+        visual.run_until_parked();
+
+        // An event with its own choice says so, and one more option removes it.
+        let tree = open(visual, true, Some(SeriesChoice::Never));
+        assert_eq!(rule(&tree), "Set for this meeting");
+        let follow = tree.read(tree.find("today-policy-options-3")).1;
+        assert_eq!(follow, "Follow the series or the app’s rule");
+        click(visual, "today-policy-options-3", gpui::Role::RadioButton);
+        visual.run_until_parked();
+        let calls = agent.calls.lock().unwrap();
+        let cleared = calls
+            .iter()
+            .any(|call| matches!(call, Call::CalendarPolicyClear { event_id } if *event_id == id));
+        assert!(cleared);
+    }
+
     #[gpui::test]
     fn join_opens_only_a_link_the_agenda_still_has(cx: &mut TestAppContext) {
         let mut today = Noon::new(cx, &[], &[]);
@@ -1849,6 +1964,7 @@ mod cases {
                     explicit_override: false,
                     policy_applies: false,
                     policy_label: String::new(),
+                    ..Default::default()
                 }],
             });
             cx.notify();
@@ -1899,13 +2015,14 @@ mod cases {
                     app: None,
                     meeting_app_detected: false,
                     attendees: vec![],
-                    policy: Some(super::super::EventRecordingPolicy::Auto),
+                    policy: Some(EventRecordingPolicy::Auto),
                     app_policy: None,
                     policy_overridden: false,
                     explicit_override: false,
                     policy_applies: false,
                     effective_policy: None,
                     policy_label: "Recording policy unconfirmed".into(),
+                    ..Default::default()
                 }],
             },
             calls: Mutex::default(),
@@ -1971,7 +2088,7 @@ mod cases {
                 assert!(tree.read(tree.find("today-next-time")).1.ends_with(&end));
                 assert!(tree.read(tree.find("today-next-policy")).1 == policy);
                 assert!(
-                    tree.read(tree.find("today-policy-option-auto")).1
+                    tree.read(tree.find("today-policy-options-0")).1
                         == i18n::t_in(locale, Key::SettingsRecordingPolicyAuto)
                 );
             });
@@ -2014,7 +2131,7 @@ mod cases {
             matches!(
                 calls.as_slice(),
                 [Call::CalendarUpcoming { include_active: false, include_today: true, library: Some(_), limit: super::super::CALENDAR_LIMIT },
-                 Call::CalendarPolicyOverride { event_id: id, policy: super::super::EventRecordingPolicy::Ask },
+                 Call::CalendarPolicyOverride { event_id: id, policy: EventRecordingPolicy::Ask },
                  Call::CalendarUpcoming { .. }]
                  if id == &event_id
             ),
@@ -2067,13 +2184,14 @@ mod cases {
                     app: Some("teams".into()),
                     meeting_app_detected: false,
                     attendees: vec![],
-                    policy: Some(super::super::EventRecordingPolicy::Auto),
-                    app_policy: Some(super::super::EventRecordingPolicy::Ask),
+                    policy: Some(EventRecordingPolicy::Auto),
+                    app_policy: Some(EventRecordingPolicy::Ask),
                     policy_overridden: true,
                     explicit_override: false,
                     policy_applies: true,
-                    effective_policy: Some(super::super::EventRecordingPolicy::Ask),
+                    effective_policy: Some(EventRecordingPolicy::Ask),
                     policy_label: "Will ask before recording".into(),
+                    ..Default::default()
                 }],
             },
             calls: Mutex::default(),
@@ -2097,7 +2215,7 @@ mod cases {
         press(visual, "enter");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            let auto = &tree.nodes[tree.find("today-policy-option-auto")];
+            let auto = &tree.nodes[tree.find("today-policy-options-0")];
             assert!(auto.actions.iter().any(|action| action == "Click"));
             for (locale, policy) in [
                 (Locale::FrFr, "Confirmation avant l’enregistrement"),
@@ -2113,19 +2231,10 @@ mod cases {
                         .contains(i18n::t_in(locale, Key::SettingsRecordingPolicyAsk))
                 );
             }
-            let dump = window.debug_a11y_tree_json().unwrap();
-            let raw: Value = serde_json::from_str(&dump).unwrap();
-            let ask = raw["nodes"]
-                .as_object()
-                .unwrap()
-                .values()
-                .find(|node| {
-                    node["element_id"]
-                        .as_str()
-                        .is_some_and(|id| id.contains("today-policy-option-ask"))
-                })
-                .unwrap();
-            assert_eq!(ask["aria"]["toggled"], "True");
+            assert_eq!(
+                checked(window),
+                [r#"NamedInteger("today-policy-options", 1)"#]
+            );
         });
         let settings = Arc::new(Mutex::new(None));
         let _subscription = visual.update(|_, cx| {
@@ -2160,14 +2269,14 @@ mod cases {
         });
         crate::ui::kit::dialog_gate::click(
             visual,
-            "today-policy-option-auto",
+            "today-policy-options-0",
             gpui::Role::RadioButton,
         );
         visual.run_until_parked();
         assert!(agent.calls.lock().unwrap().iter().any(|call| matches!(
             call,
             Call::CalendarPolicyOverride {
-                policy: super::super::EventRecordingPolicy::Auto,
+                policy: EventRecordingPolicy::Auto,
                 ..
             }
         )));

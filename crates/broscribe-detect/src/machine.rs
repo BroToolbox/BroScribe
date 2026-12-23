@@ -518,6 +518,13 @@ impl DetectionMachine {
         events
     }
 
+    /// What the calendar says now about a call waiting to be recorded. Reclassify after it.
+    pub fn resample(&mut self, app_id: &str, sample: PolicySample) {
+        if let Some(AppState::Active { pending, .. }) = self.states.get_mut(app_id) {
+            pending.sample = Some(sample);
+        }
+    }
+
     /// The user's answer to an [`DetectEvent::AskUser`] for `app_id`.
     /// `Record` starts the meeting; `Ignore` mutes the app until it releases
     /// the mic. Answers for apps not asking are ignored.

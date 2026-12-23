@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use broscribe_core::PersonId;
-use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_integrations::calendar::upcoming::UpcomingCalendar;
 use broscribe_ipc::{
     AutoStopStatus, Call, CaptureAccess, Event, IpcError, RecordingStatus, RequestId,
@@ -1049,15 +1048,13 @@ impl TodayView {
         .detach();
     }
 
-    fn set_policy(&mut self, id: String, policy: EventRecordingPolicy, cx: &mut Context<Self>) {
+    fn set_policy(&mut self, id: String, call: Call, cx: &mut Context<Self>) {
         let Calendar::Current(calendar) = &self.calendar else {
             return;
         };
         if self.policy_pending()
             || !calendar.events.iter().any(|event| {
-                event.event_id.as_deref() == Some(&id)
-                    && event.start > chrono::Utc::now()
-                    && event.allows_policy(policy)
+                event.event_id.as_deref() == Some(&id) && event.start > chrono::Utc::now()
             })
         {
             return;
@@ -1067,13 +1064,7 @@ impl TodayView {
         };
         self.calendar_read = None;
         self.policy_feedback = Some((id.clone(), Feedback::Pending(Key::TodayPolicySaving)));
-        let write = daemon.read(cx).request(
-            Call::CalendarPolicyOverride {
-                event_id: id.clone(),
-                policy,
-            },
-            cx,
-        );
+        let write = daemon.read(cx).request(call, cx);
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = write.await;

@@ -3,7 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use broscribe_core::PersonId;
 use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_core::index::Index;
-use broscribe_integrations::calendar::upcoming::UpcomingEvent;
+use broscribe_integrations::calendar::upcoming::{SeriesChoice, UpcomingEvent};
+use broscribe_ipc::Call;
 use chrono::{DateTime, Local, Utc};
 use gpui::component::ActiveTheme as _;
 use gpui::prelude::FluentBuilder as _;
@@ -434,7 +435,16 @@ impl TodayView {
             .flex_wrap()
             .items_center()
             .gap(kit::SPACE_2)
-            .child(policy_line("today-next-policy", first, cx));
+            .child(policy_line("today-next-policy", first, cx))
+            .child({
+                let words = match (first.policy_overridden, first.series) {
+                    (true, _) => Key::TodayPolicyByEvent,
+                    (_, None | Some(SeriesChoice::Default)) => Key::TodayPolicyByApp,
+                    (_, Some(SeriesChoice::Unreadable)) => Key::TodayPolicySeriesUnreadable,
+                    _ => Key::TodayPolicyBySeries,
+                };
+                caption("today-next-rule", i18n::t(words, cx), cx)
+            });
         if let Some(id) = &first.event_id {
             policy = policy.child(kit::focus_target(
                 self.policy_trigger(first, id, window, cx),
@@ -568,18 +578,12 @@ impl TodayView {
         .accessibility_label(change.clone())
         .tooltip(change);
         let choices = [
-            (
-                "auto",
-                Key::SettingsRecordingPolicyAuto,
-                EventRecordingPolicy::Auto,
-            ),
-            ("ask", Key::TodayPolicyAsk, EventRecordingPolicy::Ask),
-            ("never", Key::TodayPolicyNever, EventRecordingPolicy::Never),
+            (Key::SettingsRecordingPolicyAuto, EventRecordingPolicy::Auto),
+            (Key::TodayPolicyAsk, EventRecordingPolicy::Ask),
+            (Key::TodayPolicyNever, EventRecordingPolicy::Never),
         ];
         let title = i18n::fmt(Key::TodayPolicyWhen, &[("event", event_name)], cx);
-        let checked = event
-            .effective_policy
-            .or_else(|| event.policy.filter(|choice| event.allows_policy(*choice)));
+        let checked = event.effective_policy.or(event.policy);
         let app_cap = match event.app_policy {
             Some(EventRecordingPolicy::Ask) => Some(i18n::t(Key::TodayPolicyAppAsk, cx)),
             Some(EventRecordingPolicy::Never) => Some(i18n::t(Key::TodayPolicyAppNever, cx)),
@@ -590,27 +594,22 @@ impl TodayView {
             trigger,
             title.clone(),
             move || {
-                let options = choices
-                    .into_iter()
-                    .map(|(key, words, policy)| {
-                        let id = id.to_owned();
-                        kit::radio_option(
-                            format!("today-policy-option-{key}"),
-                            i18n::t(words, cx),
-                            checked == Some(policy),
-                            event.allows_policy(policy),
-                            cx,
-                            move |view, window, cx| {
-                                view.policy_popover.dismiss(window, cx);
-                                view.set_policy(id.clone(), policy, cx);
-                            },
-                        )
-                    })
-                    .fold(
-                        kit::ChoiceGroup::new(column(kit::SPACE_1), "today-policy-options", title),
-                        kit::ChoiceGroup::option,
-                    );
+                let event_id = id.to_owned();
+                let mut options = Vec::from(choices.map(|(words, policy)| {
+                    let event_id = event_id.clone();
+                    let call = Call::CalendarPolicyOverride { event_id, policy };
+                    (words, checked == Some(policy), call)
+                }));
+                if event.policy_overridden {
+                    let call = Call::CalendarPolicyClear { event_id };
+                    options.push((Key::TodayPolicyFollow, false, call));
+                }
+                let options = choice_group("today-policy-options", &title, id, options, cx);
                 column(kit::SPACE_2)
+                    // Two groups with the same choices must show what each covers.
+                    .when(event.series.is_some(), |content| {
+                        content.child(label("today-policy-title", title))
+                    })
                     .child(options)
                     .when_some(app_cap, |content, reason| {
                         content.child(
@@ -620,6 +619,11 @@ impl TodayView {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
+                    .children(
+                        event
+                            .series
+                            .map(|saved| series_choices(event, saved, id, cx)),
+                    )
                     .child(kit::text_action(
                         "today-recording-settings",
                         i18n::t(Key::SetupStepsRecordingSettings, cx),
@@ -635,6 +639,65 @@ impl TodayView {
             cx,
         )
     }
+}
+
+/// The popover's choices of one kind. Each saves itself with its call.
+fn choice_group(
+    name: &'static str,
+    title: &str,
+    id: &str,
+    options: Vec<(Key, bool, Call)>,
+    cx: &Context<TodayView>,
+) -> kit::ChoiceGroup {
+    let options = options.into_iter().enumerate();
+    let options = options.map(|(ix, (words, checked, call))| {
+        let (id, words) = (id.to_owned(), i18n::t(words, cx));
+        kit::radio_option(
+            (name, ix),
+            words,
+            checked,
+            true,
+            cx,
+            move |view, window, cx| {
+                view.policy_popover.dismiss(window, cx);
+                view.set_policy(id.clone(), call.clone(), cx);
+            },
+        )
+    });
+    let group = kit::ChoiceGroup::new(column(kit::SPACE_1), name, title.to_owned());
+    options.fold(group, kit::ChoiceGroup::option)
+}
+
+fn series_choices(
+    event: &UpcomingEvent,
+    saved: SeriesChoice,
+    id: &str,
+    cx: &Context<TodayView>,
+) -> Div {
+    use EventRecordingPolicy::{Ask, Never};
+    let name = event_title(event, cx);
+    let title = i18n::fmt(Key::TodayPolicySeries, &[("event", name)], cx);
+    let options = [
+        (Key::TodayPolicySeriesDefault, SeriesChoice::Default, None),
+        (Key::TodayPolicyAsk, SeriesChoice::Ask, Some(Ask)),
+        (Key::TodayPolicyNever, SeriesChoice::Never, Some(Never)),
+    ];
+    let options = options.map(|(words, choice, policy)| {
+        let event_id = id.to_owned();
+        let call = Call::CalendarPolicySeries { event_id, policy };
+        (words, saved == choice, call)
+    });
+    let note = i18n::t(Key::TodayPolicySeriesNote, cx);
+    column(kit::SPACE_2)
+        .child(label("today-policy-series-title", title.clone()))
+        .child(choice_group(
+            "today-policy-series",
+            &title,
+            id,
+            options.into(),
+            cx,
+        ))
+        .child(caption("today-policy-series-note", note, cx))
 }
 
 /// The same button wherever the agenda lists the event, and never another's: calendar

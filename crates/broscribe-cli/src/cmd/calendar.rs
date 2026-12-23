@@ -10,13 +10,6 @@ use crate::{
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
-    let is_clear = matches!(
-        action,
-        CalendarCmd::Policy {
-            policy: CalendarPolicyArg::Default,
-            ..
-        }
-    );
     let call = match action {
         CalendarCmd::Upcoming {
             limit,
@@ -29,21 +22,28 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
                 &ctx.library_path(&ctx.config()?).0,
             )),
         },
-        CalendarCmd::Policy { event, policy } => match policy {
-            CalendarPolicyArg::Auto => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Auto,
-            },
-            CalendarPolicyArg::Ask => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Ask,
-            },
-            CalendarPolicyArg::Never => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Never,
-            },
-            CalendarPolicyArg::Default => Call::CalendarPolicyClear { event_id: event },
-        },
+        CalendarCmd::Policy {
+            event: event_id,
+            policy,
+            series,
+        } => {
+            let policy = match policy {
+                CalendarPolicyArg::Auto => Some(EventRecordingPolicy::Auto),
+                CalendarPolicyArg::Ask => Some(EventRecordingPolicy::Ask),
+                CalendarPolicyArg::Never => Some(EventRecordingPolicy::Never),
+                CalendarPolicyArg::Default => None,
+            };
+            match (series, policy) {
+                (true, Some(EventRecordingPolicy::Auto)) => {
+                    return Err(Error::InvalidInput(
+                        "a series can be set to ask, never or default, not to auto".into(),
+                    ));
+                }
+                (true, policy) => Call::CalendarPolicySeries { event_id, policy },
+                (false, Some(policy)) => Call::CalendarPolicyOverride { event_id, policy },
+                (false, None) => Call::CalendarPolicyClear { event_id },
+            }
+        }
     };
     ctx.check_request_cancelled()?;
     let upcoming = matches!(call, Call::CalendarUpcoming { .. });
@@ -53,12 +53,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         )
     })?;
     if !upcoming {
-        let message = if is_clear {
-            "Recording policy reset to app default."
-        } else {
-            "Recording policy saved."
-        };
-        return ctx.emit(response, |out| writeln!(out, "{message}"));
+        let text = |key: &str| response[key].as_str().unwrap_or_default().to_owned();
+        let (policy, rule) = (text("policy_label"), text("rule_label"));
+        return ctx.emit(response, |out| writeln!(out, "Saved. {policy} ({rule})."));
     }
     let agenda: UpcomingCalendar = serde_json::from_value(response.clone()).map_err(|_| {
         Error::Internal("BroScribe Agent returned an invalid calendar agenda".into())
@@ -83,11 +80,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         for event in agenda.events {
             writeln!(
                 out,
-                "{}–{} · {} · {}",
+                "{}–{} · {} · {} ({})",
                 event.start,
                 event.end,
                 event.title.as_deref().unwrap_or("Untitled event"),
                 event.policy_label,
+                event.rule_label,
             )?;
             if event.details_omitted {
                 writeln!(

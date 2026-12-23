@@ -4,7 +4,7 @@ use crate::{
     daemon::{AutoStart, lock},
 };
 use broscribe_core::config::ConfigCache;
-use broscribe_detect::Policy::Off;
+use broscribe_detect::Policy::{Auto, Off};
 use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
 use broscribe_detect::{DetectEvent, Detector};
 use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
@@ -12,6 +12,7 @@ use broscribe_platform_native::NativePlatform;
 use std::{
     cell::OnceCell,
     sync::{Arc, atomic::Ordering},
+    time::SystemTime,
 };
 
 impl Daemon {
@@ -162,6 +163,34 @@ fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
         actions: Vec::new(),
         meeting_id: None,
     }
+}
+
+/// Reads the rule again for a detected call that is about to be recorded by itself: its
+/// choices, its calendar or the time can have changed while it waited. When it is no longer
+/// Record automatically, the call is silenced, or asked about if this returns true.
+pub(crate) fn must_ask_now(s: &crate::daemon::Shared, app: &str) -> bool {
+    let mut detector = lock(&s.detector);
+    let Some(detector) = detector.as_mut() else {
+        return false;
+    };
+    let mut open = detector.open_detections().into_iter();
+    let Some(mut sample) = open
+        .find(|open| open.app_id == app)
+        .and_then(|open| open.sample)
+    else {
+        return false;
+    };
+    let cache = OnceCell::new();
+    let read = |at: SystemTime| crate::calendar::detection_policy(s, &cache, app, at.into());
+    (sample.choice, sample.occurrence_ids) = match read(sample.detected_at) {
+        // It was in no meeting then, but one can have begun since.
+        (Cap(Auto), ids) if ids.is_empty() => read(detector.reading().wall),
+        found => found,
+    };
+    let events = detector.resample(app, sample);
+    events
+        .iter()
+        .any(|event| matches!(event, DetectEvent::AskUser { app_id, .. } if app_id == app))
 }
 
 fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {

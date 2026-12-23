@@ -650,6 +650,7 @@ impl Backend<'_> {
             remote: None,
             google: Some(stamp),
             ical_uid: text(v, "iCalUID"),
+            series_id: None,
             occurrence_id: match v.get("originalStartTime") {
                 Some(original) => date(original),
                 None => Some(start),
