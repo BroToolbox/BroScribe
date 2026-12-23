@@ -2604,6 +2604,8 @@ pub struct SetupAssistant {
     advance_generation: u64,
     /// A Continue/Finish progress write is in flight.
     advancing: bool,
+    /// "Set up later" is being saved, and Setup closes after it.
+    deferring: bool,
     /// Shown on screen; a hidden assistant captures and polls nothing.
     visible: bool,
 
@@ -2949,6 +2951,7 @@ impl SetupAssistant {
             narrow: Self::is_narrow(window),
             advance_generation: 0,
             advancing: false,
+            deferring: false,
             visible: true,
             state,
             deps,
@@ -3051,8 +3054,19 @@ impl SetupAssistant {
         self.capture.is_some()
     }
 
+    /// Whether a step, a recording rule or "Set up later" is being saved.
+    fn saving(&self) -> bool {
+        self.advancing || self.deferring || self.policy_saving
+    }
+
+    /// Whether the step waits: for a check or a rule whose answer it shows, or
+    /// for Setup to close.
+    fn step_held(&self) -> bool {
+        self.policy_saving || self.deferring || (self.busy && self.step == Step::AudioCheck)
+    }
+
     fn go_to(&mut self, step: Step, cx: &mut Context<Self>) {
-        if step == self.step || self.policy_saving || (self.busy && self.step == Step::AudioCheck) {
+        if step == self.step || self.step_held() {
             return;
         }
         // A Continue still saving belongs to the step being left.
@@ -3317,7 +3331,7 @@ impl SetupAssistant {
     }
 
     pub(crate) fn set_up_later(&mut self, cx: &mut Context<Self>) {
-        if self.advancing || self.policy_saving {
+        if self.saving() {
             return;
         }
         if !should_show_first_run(self.state.read(cx).config()) {
@@ -3325,6 +3339,7 @@ impl SetupAssistant {
             return;
         }
         self.advancing = true;
+        self.deferring = true;
         cx.notify();
         let task = update_config(
             &self.state,
@@ -3335,6 +3350,7 @@ impl SetupAssistant {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.advancing = false;
+                this.deferring = false;
                 match result {
                     Ok(()) => this.close(cx),
                     Err(text) => {
@@ -5591,7 +5607,7 @@ impl SetupAssistant {
     }
 
     fn set_detect_policy(&mut self, app: String, policy: &'static str, cx: &mut Context<Self>) {
-        if self.policy_saving || self.advancing {
+        if self.saving() {
             return;
         }
         self.policy_saving = true;
@@ -5986,8 +6002,7 @@ impl SetupAssistant {
                         }))));
         model_can_continue
             && (self.step != Step::Permissions || self.recording_access_can_continue(cx))
-            && !self.advancing
-            && !self.policy_saving
+            && !self.saving()
             && !self.preferred_languages_saving
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
@@ -6024,7 +6039,7 @@ impl SetupAssistant {
     }
 
     fn back_disabled(&self) -> bool {
-        self.discard.is_some() || self.policy_saving || (self.step == Step::AudioCheck && self.busy)
+        self.discard.is_some() || self.step_held()
     }
 
     fn activate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12544,8 +12559,14 @@ mod tests {
                 i18n::t_in(Locale::EnUs, Key::SetupFrameAskRecord)
             );
             assert!(!closed.get());
+            view.update(visual, |view, cx| view.go_to(Step::Ready, cx));
+            visual.run_until_parked();
             view.update(visual, |view, cx| {
                 view.set_up_later(cx);
+                view.go_to(Step::MeetingApps, cx);
+                assert_eq!(view.step, Step::Ready, "the step waits for the close");
+                // The answer to an older save, such as the one on opening.
+                view.advancing = false;
                 view.set_detect_policy("mock".into(), "off", cx);
                 assert!(!view.policy_saving, "no save starts while closing");
             });
