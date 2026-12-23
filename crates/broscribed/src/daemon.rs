@@ -5496,10 +5496,14 @@ fn stop_selected(
         if let (Some(active), Select::Decision(_)) = (session.as_mut(), select)
             && let Some(detector) = lock(&s.detector).as_ref()
         {
-            let app = active.auto_stop.watched_app();
-            let sighting = app.and_then(|app| detector.sighting(app));
-            let now = detector.reading().mono;
-            active.auto_stop.recheck(now, sighting.as_ref());
+            // The next poll waits for this stop: an old microphone reading
+            // may hide a call that took the microphone back.
+            let now = detector.reading();
+            let sighting = detector
+                .recent_observation()
+                .filter(|last| !crate::autostop::discontinuous(last.at, now))
+                .and_then(|_| detector.sighting(active.auto_stop.watched_app()?));
+            active.auto_stop.recheck(now.mono, sighting.as_ref());
         }
         match (session.as_ref(), select) {
             (None, _) => None,
@@ -11203,7 +11207,8 @@ pub(crate) mod tests {
     }
 
     /// A due decision waits for the stop worker and the session. What made it
-    /// must still hold then: its rule, and a call end not older than 5 s.
+    /// must still hold then: its rule, a recent microphone reading, and a call
+    /// end not older than 5 s.
     #[tokio::test(flavor = "multi_thread")]
     async fn auto_stop_checks_its_evidence_again_when_it_stops() {
         use broscribe_readers::{CallObservation, CallState};
@@ -11234,7 +11239,23 @@ pub(crate) mod tests {
                 }
             }
             assert!(shown.unwrap().pending.is_none(), "{what}: published");
+            assert_eq!(final_jobs(tmp.path()), 0, "{what}: nothing saved");
         };
+
+        // The call takes the microphone back while the stop waits, too long
+        // or across a clock jump for the last poll to tell.
+        for jump in [false, true] {
+            calls.on_mic(&[]);
+            let released = calls.due_decision(&d, || ());
+            calls.on_mic(&["standup"]);
+            if jump {
+                calls.clock.shift_wall(Duration::from_secs(60), true);
+            } else {
+                calls.clock.advance(Duration::from_secs(4));
+            }
+            d.auto_stop(released).await;
+            cancelled("the microphone reading was old");
+        }
 
         calls.on_mic(&[]);
         let released = calls.due_decision(&d, || ());
@@ -11268,6 +11289,8 @@ pub(crate) mod tests {
         calls.tick(&d).await;
         observe(CallState::Active);
         let ended = calls.due_decision(&d, || observe(CallState::Ended));
+        // Too long for the microphone reading, not for the call end.
+        calls.clock.advance(Duration::from_secs(4));
         d.auto_stop(ended).await;
         assert!(!d.shared.is_recording(), "valid evidence still stops it");
         d.finish().await;

@@ -470,7 +470,7 @@ impl AutoStop {
 
 /// Polls too far apart, a backward wall clock, or wall and monotonic
 /// progress that disagree.
-fn discontinuous(last: ClockReading, now: ClockReading) -> bool {
+pub(crate) fn discontinuous(last: ClockReading, now: ClockReading) -> bool {
     let Some(mono) = now.mono.checked_duration_since(last.mono) else {
         return true;
     };

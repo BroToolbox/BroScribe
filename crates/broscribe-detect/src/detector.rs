@@ -229,6 +229,17 @@ impl Detector {
         self.last.as_ref()
     }
 
+    /// [`Self::last_observation`] while its microphone reading is recent
+    /// enough to act on between polls.
+    pub fn recent_observation(&self) -> Option<&Observation> {
+        self.last.as_ref().filter(|last| {
+            self.clock
+                .now()
+                .saturating_duration_since(last.mic_sampled_at)
+                <= Self::POLL_INTERVAL * 3
+        })
+    }
+
     /// `app_id`'s sighting at the last successful poll (absent when it
     /// neither held the mic nor showed a window); `None` without a poll or
     /// for an app the rules do not know.
@@ -359,13 +370,10 @@ impl Detector {
     /// A reminder can start a recording while another browser tab is
     /// visible. Stop must cover that mic hold even with no matching title.
     pub fn dismiss(&mut self, app_id: &str) {
-        let mic_held = self.last.as_ref().is_some_and(|last| {
-            self.clock
-                .now()
-                .saturating_duration_since(last.mic_sampled_at)
-                <= Self::POLL_INTERVAL * 3
-                && last.sightings.get(app_id).is_some_and(|s| s.mic_held)
-        });
+        let mic_held = self
+            .recent_observation()
+            .and_then(|last| last.sightings.get(app_id))
+            .is_some_and(|s| s.mic_held);
         self.machine.dismiss_with_mic(app_id, mic_held);
     }
 }
