@@ -365,21 +365,34 @@ pub fn sync_file_data(file: &File) -> io::Result<()> {
 }
 
 /// Creates `dir` and its missing parents for this user only (0700 on Unix),
-/// and tightens `dir` itself when it already had wider permissions.
+/// and makes `dir` itself private when it was already there. On Unix a link in
+/// its place is refused.
 pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        builder.mode(0o700).create(dir)?;
-        if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+        make_private_dir(dir)
     }
     #[cfg(not(unix))]
     builder.create(dir)
+}
+
+/// Sets the existing folder `dir` to 0700 through its own handle, so that a
+/// link is refused and the folder it names keeps its mode.
+#[cfg(unix)]
+pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    if dir.metadata()?.permissions().mode() & 0o777 != 0o700 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Syncs folder entries where the platform supports it. Unix filesystems

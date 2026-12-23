@@ -1368,7 +1368,10 @@ impl JournalWriter {
             )));
         }
         let dir = session_dir(root, session_id)?;
-        broscribe_core::fsutil::create_private_dirs(root).map_err(|e| Error::io_at(root, e))?;
+        // A person may have linked the journal folder to a larger disk, and
+        // refusing that would stop the recording: its target is made private.
+        let target = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        broscribe_core::fsutil::create_private_dirs(&target).map_err(|e| Error::io_at(root, e))?;
         match private_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2418,6 +2421,20 @@ mod tests {
         assert_eq!(pauses.len(), 1);
         assert_eq!((pauses[0].from_ns, pauses[0].to_ns), (5, Some(9)));
         assert!(!w.is_paused());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_folder_linked_to_another_disk_still_records_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, root) = (dir.path().join("disk"), dir.path().join("journal"));
+        fs::create_dir(&disk).unwrap();
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&disk, &root).unwrap();
+        assert!(writer(&root).dir().join(MANIFEST_FILE).is_file());
+        let mode = fs::metadata(&disk).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     /// A manifest write that fails leaves no unwritten attendance or tag in

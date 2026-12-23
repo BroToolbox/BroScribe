@@ -259,6 +259,23 @@ mod tests {
         drop((lib, q));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_run_folder_is_refused_and_its_target_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (data, shared) = (dir.path().join("data"), dir.path().join("shared"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&shared, data.join(RUN_DIR)).unwrap();
+
+        assert!(AppInstanceLock::try_acquire(&data).is_err());
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+    }
+
     #[test]
     fn second_app_instance_is_refused_until_the_first_drops() {
         let dir = tempfile::tempdir().unwrap();
