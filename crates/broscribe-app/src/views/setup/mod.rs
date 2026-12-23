@@ -2642,6 +2642,7 @@ pub struct SetupAssistant {
     capture_generation: u64,
     capture: Option<ActiveCapture>,
     devices: Option<std::result::Result<Vec<AudioDevice>, SetupCause>>,
+    /// The microphone the user chose; `None` follows the system default.
     device: Option<String>,
     /// The device of the capture just handed to [`Self::captured`].
     captured_device: Option<String>,
@@ -4079,11 +4080,6 @@ impl SetupAssistant {
                 this.agent_location_advisory = advisory;
                 if recording_devices.is_some() {
                     this.recording_devices = recording_devices;
-                }
-                if this.device.is_none()
-                    && let Ok(devices) = &result
-                {
-                    this.device = devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
                 }
                 this.devices = Some(result);
                 if changed {
@@ -9927,6 +9923,83 @@ mod tests {
         // at once, the other on leaving.
         cx.run_until_parked();
         assert_eq!(mic.stopped.load(Ordering::SeqCst), 2);
+    }
+
+    /// Setup records the system's default microphone of the moment, whether
+    /// the earlier one was unplugged or only replaced, until the user chooses.
+    #[gpui::test]
+    fn setup_follows_the_default_microphone_until_one_is_chosen(cx: &mut TestAppContext) {
+        struct ChangingMic {
+            listed: Mutex<Vec<AudioDevice>>,
+            asked: Mutex<Vec<Option<String>>>,
+        }
+        impl MicCapture for ChangingMic {
+            fn devices(&self) -> broscribe_platform::Result<Vec<AudioDevice>> {
+                Ok(self.listed.lock().unwrap().clone())
+            }
+            fn start(
+                &self,
+                device: Option<&str>,
+                sink: broscribe_platform::MicSink,
+            ) -> broscribe_platform::Result<Box<dyn CaptureSession>> {
+                self.asked.lock().unwrap().push(device.map(str::to_owned));
+                FakeMicCapture::new(16_000).start(None, sink)
+            }
+        }
+        let list = |ids: &[&str], default: &str| -> Vec<AudioDevice> {
+            ids.iter()
+                .map(|id| AudioDevice {
+                    id: (*id).to_owned(),
+                    name: (*id).to_owned(),
+                    is_default: *id == default,
+                    sample_rates: vec![16_000],
+                })
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let mic = Arc::new(ChangingMic {
+            listed: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        let deps = SetupDeps {
+            mic: mic.clone(),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(gpui::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), deps, window, cx));
+        // The devices change, the list loads again, and a capture starts.
+        let mut record = |devices: Vec<AudioDevice>, choose: Option<&str>| {
+            *mic.listed.lock().unwrap() = devices.clone();
+            window
+                .update(cx, |this, _, cx| {
+                    this.helper = Some(Ok(HelperRoute::Native));
+                    this.load_devices(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let shown = window
+                .update(cx, |this, _, cx| {
+                    if let Some(id) = choose {
+                        this.device = Some(id.to_owned());
+                    }
+                    this.start_capture(CapturePurpose::MicCheck, cx);
+                    this.shown_mic(&devices)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |this, _, cx| this.cancel_capture(cx))
+                .unwrap();
+            (shown, mic.asked.lock().unwrap().pop().unwrap())
+        };
+        let chosen = |id: &str| (id.to_owned(), Some(id.to_owned()));
+        assert_eq!(record(list(&["a", "b"], "a"), None), ("a".into(), None));
+        assert_eq!(record(list(&["b"], "b"), None), ("b".into(), None));
+        assert_eq!(record(list(&["a", "b"], "a"), None), ("a".into(), None));
+        assert_eq!(record(list(&["a", "b"], "a"), Some("b")), chosen("b"));
+        assert_eq!(record(list(&["a", "b", "c"], "c"), None), chosen("b"));
     }
 
     #[test]

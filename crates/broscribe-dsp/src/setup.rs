@@ -359,6 +359,10 @@ mod tests {
                 Setup::SpeakersMic,
             ),
             ("Speakers / Headphones (Laptop Audio)", Setup::SpeakersMic),
+            ("Speakers and Headphones", Setup::SpeakersMic),
+            ("Headphones / Speakers", Setup::SpeakersMic),
+            // Windows' name for a headset on its "Speakers" endpoint.
+            ("Speakers (Synthetic USB Headset)", Setup::Headphones),
             ("Laptop Audio Controller Headphones", Setup::Headphones),
         ] {
             let mic = dev("Laptop Audio Controller Microphone", Transport::Pci, 48_000);

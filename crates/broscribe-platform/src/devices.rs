@@ -112,8 +112,9 @@ pub trait DeviceInfo: Send + Sync {
 }
 
 /// Whether both identifiers name real hardware. cpal answers with constant
-/// names for "whatever the default is now" on PipeWire and ALSA, so nothing
-/// measured on one device may be saved or reused under them.
+/// names for "whatever the default is now" on PipeWire and ALSA, and calls
+/// every PipeWire node without a name `unknown`, so nothing measured on one
+/// device may be saved or reused under them.
 pub fn is_known_pair(input: &str, output: &str) -> bool {
     ![input, output].into_iter().any(|id| {
         matches!(
@@ -121,6 +122,7 @@ pub fn is_known_pair(input: &str, output: &str) -> bool {
             "pipewire:input_default"
                 | "pipewire:output_default"
                 | "pipewire:sink_default"
+                | "pipewire:unknown"
                 | "alsa:default"
         )
     })
@@ -313,7 +315,9 @@ mod tests {
         assert!(known(Some("usb-mic")));
         // Unplugged since, or no metadata: cpal's answer, which names nothing.
         assert!(!known(Some("gone")) && !known(None));
-        assert!(!is_known_pair("alsa:default", "alsa:default"));
+        for id in ["alsa:default", "pipewire:sink_default", "pipewire:unknown"] {
+            assert!(!is_known_pair(id, "pipewire:speakers"), "{id}");
+        }
         assert_eq!(default_device_id(&listed, None, None), None);
     }
 
