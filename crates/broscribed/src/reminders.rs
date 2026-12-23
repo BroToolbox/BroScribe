@@ -202,9 +202,34 @@ fn agreed_copy<'a>(events: &'a [CalendarEvent], event_id: &str) -> Option<&'a Ca
     Some(agreed)
 }
 
+/// Another copy already reminds of this system calendar event's meeting: same
+/// times and title, no other app. macOS publishes no UID to match a provider's
+/// copy by, and a needless second notice is the only cost of not matching.
+/// A provider's copy comes first, then one naming the app, then the lowest ID.
+fn reminded_by_another_copy(events: &[CalendarEvent], event: &CalendarEvent) -> bool {
+    let rank = |e: &CalendarEvent| {
+        (
+            e.integration.is_native_calendar(),
+            e.app.is_none(),
+            e.id.clone(),
+        )
+    };
+    let title = |e: &CalendarEvent| e.title.as_deref().map(|title| title.trim().to_owned());
+    event.integration.is_native_calendar()
+        && event.title.is_some()
+        && events.iter().any(|other| {
+            (other.start, other.end) == (event.start, event.end)
+                && title(other) == title(event)
+                && apps_agree(other.app.as_deref(), event.app.as_deref())
+                && other.recording_policy_id().is_some()
+                && rank(other) < rank(event)
+        })
+}
+
 /// The occurrences due at `now`: from `lead` minutes before the start to
 /// [`CALENDAR_GRACE`] after it (never past the end), one per occurrence and
-/// start, never one already fired or whose copies disagree.
+/// start, never one already fired, whose copies disagree, or that another
+/// source's copy reminds of.
 fn due<'a>(
     events: &'a [CalendarEvent],
     lead: u8,
@@ -230,6 +255,9 @@ fn due<'a>(
         let Some(event) = agreed_copy(events, &event_id) else {
             continue;
         };
+        if reminded_by_another_copy(events, event) {
+            continue;
+        }
         out.push(Due {
             key,
             event_id,
@@ -931,6 +959,34 @@ mod tests {
         // Another occurrence at the same time.
         let other = event("synthetic-b", start, 30);
         assert!(current_occurrence(&[other], &reminder, at(10, 5, 0)).is_none());
+    }
+
+    #[test]
+    fn a_meeting_in_two_sources_reminds_once() {
+        let start = at(10, 0, 0);
+        let native = |id: &str| CalendarEvent {
+            integration: broscribe_integrations::IntegrationId::SystemCalendar,
+            ical_uid: None,
+            ..event(id, start, 30)
+        };
+        let provider = event("synthetic-a", start, 30);
+        let events = [native("local-b"), native("local-a"), provider.clone()];
+        let mut fired = BTreeMap::new();
+        let first = due(&events, 5, at(9, 57, 0), &fired);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].event, &provider);
+        // Not on the next pass either, once the provider's copy has fired.
+        fired.insert(first[0].key.clone(), start);
+        assert!(due(&events, 5, at(9, 58, 0), &fired).is_empty());
+        // Another meeting at the same time keeps its own reminder.
+        let mut other = native("local-c");
+        other.title = Some("Synthetic review".into());
+        let events = [native("local-b"), native("local-a"), other];
+        let ids: Vec<_> = due(&events, 5, at(9, 57, 0), &BTreeMap::new())
+            .iter()
+            .map(|due| due.event.id.clone())
+            .collect();
+        assert_eq!(ids, ["local-a", "local-c"]);
     }
 
     #[test]

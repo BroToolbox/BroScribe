@@ -52,32 +52,20 @@ pub(crate) fn upcoming(
     } else {
         cache.agenda(now, limit, include_today)
     };
-    // Inspect even copies outside the returned page, but only for UIDs that
-    // actually appear in the returned page (two events can only share a
-    // `recording_policy_id` when their `ical_uid` matches).
-    let needed_uids: std::collections::HashSet<&str> = rows
+    // Inspect even copies outside the returned page, but only for identities
+    // that actually appear in it: hashing every cached event is slow.
+    let needed: std::collections::HashSet<&str> = rows
         .iter()
-        .filter_map(|event| {
-            event
-                .ical_uid
-                .as_deref()
-                .filter(|uid| !uid.trim().is_empty())
-        })
+        .filter_map(|event| event.identity_key())
         .collect();
     let mut starts = BTreeMap::new();
-    if !needed_uids.is_empty() {
-        for event in &cache.events {
-            let Some(uid) = event.ical_uid.as_deref() else {
-                continue;
-            };
-            if !needed_uids.contains(uid) {
-                continue;
-            }
-            if let Some(id) = event.recording_policy_id() {
-                let start = starts.entry(id).or_insert(Some(event.start));
-                if *start != Some(event.start) {
-                    *start = None;
-                }
+    for event in &cache.events {
+        if event.identity_key().is_some_and(|key| needed.contains(key))
+            && let Some(id) = event.recording_policy_id()
+        {
+            let start = starts.entry(id).or_insert(Some(event.start));
+            if *start != Some(event.start) {
+                *start = None;
             }
         }
     }
@@ -287,31 +275,30 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
 
 type DetectionMemo = HashMap<(String, DateTime<Utc>), Option<String>>;
 
-/// Request-scoped per-app and per-UID index over [`CalendarCache::events`]
+/// Request-scoped per-app and per-identity index over [`CalendarCache::events`]
 /// with `(app, at)` memoization, matching [`CalendarCache::detection_event_id`]
 /// identically while avoiding O(R × E) full-calendar scans on `calendar.upcoming`.
 struct CalendarLookup<'a> {
     by_app: HashMap<&'a str, Vec<&'a CalendarEvent>>,
-    by_uid: HashMap<Option<&'a str>, Vec<&'a CalendarEvent>>,
+    by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>>,
     memo: RefCell<DetectionMemo>,
 }
 
 impl<'a> CalendarLookup<'a> {
     fn new(cache: &'a CalendarCache) -> Self {
         let mut by_app: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
-        let mut by_uid: HashMap<Option<&'a str>, Vec<&'a CalendarEvent>> = HashMap::new();
+        let mut by_identity: HashMap<&'a str, Vec<&'a CalendarEvent>> = HashMap::new();
         for event in &cache.events {
             if let Some(app) = event.app.as_deref() {
                 by_app.entry(app).or_default().push(event);
             }
-            by_uid
-                .entry(event.ical_uid.as_deref())
-                .or_default()
-                .push(event);
+            if let Some(key) = event.identity_key() {
+                by_identity.entry(key).or_default().push(event);
+            }
         }
         Self {
             by_app,
-            by_uid,
+            by_identity,
             memo: RefCell::new(HashMap::new()),
         }
     }
@@ -336,7 +323,7 @@ impl<'a> CalendarLookup<'a> {
             }) {
                 return None;
             }
-            if let Some(siblings) = self.by_uid.get(&first.ical_uid.as_deref())
+            if let Some(siblings) = self.by_identity.get(first.identity_key()?)
                 && siblings.iter().any(|event| {
                     (event.app != first.app || event.start != first.start || event.end != first.end)
                         && event.recording_policy_id().as_ref() == Some(&id)
@@ -989,8 +976,17 @@ mod prop_tests {
             }))
             .unwrap()
         };
+        let native = |id: &str, app: &str| CalendarEvent {
+            integration: IntegrationId::SystemCalendar,
+            ical_uid: None,
+            ..make(id, app, 300, 30)
+        };
         let cache = CalendarCache {
             events: vec![
+                // System calendar events have no UID: one clean, one ambiguous.
+                native("n1", "meet"),
+                native("n2", "zoom"),
+                native("n3", "zoom"),
                 make("u1", "zoom", 0, 30),
                 // Ambiguous duplicate UID with another app at the same occurrence.
                 make("u2", "zoom", 60, 30),
@@ -1004,7 +1000,7 @@ mod prop_tests {
         };
         let lookup = CalendarLookup::new(&cache);
         for app in ["zoom", "meet", "teams", "unknown"] {
-            for offset_min in [-5, 0, 10, 60, 120, 130, 200, 240] {
+            for offset_min in [-5, 0, 10, 60, 120, 130, 200, 240, 300] {
                 let at = base + chrono::TimeDelta::minutes(offset_min);
                 assert_eq!(
                     lookup.detection_event_id(app, at),

@@ -8387,6 +8387,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// A Mac calendar event has no iCalendar UID, yet it reminds and takes a choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_system_calendar_event_reminds_and_takes_a_recording_choice() {
+        use crate::integrations::IntegrationMaintenance as _;
+        use broscribe_ipc::SystemCalendarAction;
+        use broscribe_platform::{
+            CalendarAuthorization, CalendarProvider, FakeSystemCalendar, SystemCalendarEvent,
+            SystemCalendarInfo,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let start_s = chrono::Utc::now().timestamp() + 45;
+        let calendar = Arc::new(FakeSystemCalendar::default());
+        *lock(&calendar.request_result) = CalendarAuthorization::Granted;
+        *lock(&calendar.calendars) = vec![SystemCalendarInfo {
+            id: "synthetic-work".into(),
+            title: "Synthetic work".into(),
+            source: "Synthetic".into(),
+        }];
+        *lock(&calendar.events) = vec![SystemCalendarEvent {
+            id: format!("synthetic@{start_s}"),
+            calendar_id: "synthetic-work".into(),
+            ical_uid: None,
+            original_start_s: start_s,
+            title: Some("Synthetic sync".into()),
+            start_s,
+            end_s: start_s + 1800,
+            links: vec!["https://zoom.us/j/123".into()],
+            attendees: Vec::new(),
+        }];
+        let accounts = crate::integrations::AccountMaintenance::new(
+            d.shared.cfg.data_dir.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        )
+        .with_system_calendar(calendar);
+        accounts.reload().unwrap();
+        for action in [
+            SystemCalendarAction::Connect,
+            SystemCalendarAction::Configure {
+                calendar_ids: vec!["synthetic-work".into()],
+            },
+        ] {
+            accounts
+                .native_calendar(CalendarProvider::EventKit, action)
+                .unwrap();
+        }
+        accounts.sync(Some("system-calendar"), true).unwrap();
+        *lock(&d.shared.integrations) = Some(Arc::new(accounts));
+
+        let agenda = || async {
+            let read = d.handle(call(Call::CalendarUpcoming {
+                limit: 10,
+                include_active: false,
+                include_today: false,
+                library: None,
+            }));
+            read.await.outcome.unwrap()["events"][0].clone()
+        };
+        let event_id = agenda().await["event_id"].as_str().unwrap().to_owned();
+        crate::reminders::tick(&d.shared);
+        let posted = d.state().pending_notifications;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].id,
+            format!("calendar-reminder-{event_id}|{start_s}")
+        );
+        d.handle(call(Call::CalendarPolicyOverride {
+            event_id,
+            policy: broscribe_core::calendar::EventRecordingPolicy::Never,
+        }))
+        .await
+        .outcome
+        .unwrap();
+        assert_eq!(agenda().await["policy"], "never");
+    }
+
     /// A calendar reminder is never a detection ask: its Record starts a
     /// recording only while the reminder is current, for its own profile and
     /// library, with nothing capturing and its occurrence unchanged in the

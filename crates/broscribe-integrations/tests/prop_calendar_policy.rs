@@ -4,7 +4,8 @@
 //! Invariants:
 //! - `recording_policy_id` is 64 lowercase hex digits, invariant under
 //!   timezone re-encoding of `occurrence_id` and rescheduling `start`/`end`,
-//!   and `None` whenever `ical_uid` (trimmed) or `occurrence_id` is absent/invalid.
+//!   and `None` whenever a remote event's `ical_uid` (trimmed) or any event's
+//!   `occurrence_id` is absent/invalid.
 //! - `is_detection_candidate` matches iff exact app, `start < end`, and
 //!   `start - 5 min <= at < end`.
 //! - `CalendarCache::detection_event_id` returns `Some(id)` iff there is a

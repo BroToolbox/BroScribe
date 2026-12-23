@@ -41,7 +41,7 @@ pub struct UpcomingCalendar {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingEvent {
-    /// Absent when the provider did not supply a stable occurrence identity.
+    /// Absent when the source has no stable identity for this occurrence.
     pub event_id: Option<String>,
     /// Calendar copies disagree about when this occurrence starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -93,18 +93,35 @@ impl CalendarEvent {
         self.start >= now && self.end > self.start
     }
 
+    /// The published iCalendar UID, or a system calendar event's own ID when it has none.
+    /// Events with different keys never share a [`Self::recording_policy_id`].
+    pub fn identity_key(&self) -> Option<&str> {
+        self.published_uid().or_else(|| {
+            self.integration
+                .is_native_calendar()
+                .then_some(self.id.as_str())
+        })
+    }
+
+    fn published_uid(&self) -> Option<&str> {
+        self.ical_uid
+            .as_deref()
+            .filter(|uid| !uid.trim().is_empty())
+    }
+
     /// Hash both fields with a length prefix, so arbitrary calendar identifiers cannot
     /// become path components or collide at a separator. Normalize the original start
-    /// to UTC without losing subsecond precision.
+    /// to UTC without losing subsecond precision. A local ID also carries its source, so
+    /// it never equals a published UID's.
     pub fn recording_policy_id(&self) -> Option<String> {
-        let uid = self
-            .ical_uid
-            .as_deref()
-            .filter(|uid| !uid.trim().is_empty())?;
+        let identity = self.identity_key()?;
         let original = DateTime::parse_from_rfc3339(self.occurrence_id.as_deref()?).ok()?;
-        let mut key = Vec::with_capacity(uid.len() + 20);
-        key.extend_from_slice(&(uid.len() as u64).to_be_bytes());
-        key.extend_from_slice(uid.as_bytes());
+        let mut key = Vec::with_capacity(identity.len() + 40);
+        if self.published_uid().is_none() {
+            key.extend_from_slice(self.integration.as_str().as_bytes());
+        }
+        key.extend_from_slice(&(identity.len() as u64).to_be_bytes());
+        key.extend_from_slice(identity.as_bytes());
         key.extend_from_slice(&original.timestamp().to_be_bytes());
         key.extend_from_slice(&original.timestamp_subsec_nanos().to_be_bytes());
         Some(sha256_hex(&key))
@@ -227,7 +244,7 @@ impl CalendarCache {
         }
         // A second copy disagreeing on the app or time is also ambiguous.
         if self.events.iter().any(|event| {
-            event.ical_uid == first.ical_uid
+            event.identity_key() == first.identity_key()
                 && (event.app != first.app || event.start != first.start || event.end != first.end)
                 && event.recording_policy_id().as_ref() == Some(&id)
         }) {
@@ -512,6 +529,35 @@ mod tests {
         );
         assert_eq!(cache.detection_event_id("zoom", moved.start), None);
         assert_eq!(cache.detection_event_id("teams", moved.end), None);
+    }
+
+    #[test]
+    fn a_system_calendar_event_without_a_uid_is_named_by_its_own_id() {
+        let start = "2026-11-30T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let event: CalendarEvent = serde_json::from_value(serde_json::json!({
+            "id": "synthetic@1",
+            "integration": "system-calendar",
+            "start": start,
+            "end": start + TimeDelta::hours(1),
+            "occurrence_id": start.to_rfc3339(),
+        }))
+        .unwrap();
+        let id = event.recording_policy_id().unwrap();
+        // Moving this occurrence keeps its choice.
+        let mut moved = event.clone();
+        moved.start += TimeDelta::hours(2);
+        moved.end += TimeDelta::hours(2);
+        assert_eq!(moved.recording_policy_id(), Some(id.clone()));
+        let mut other = event.clone();
+        other.id = "synthetic@2".into();
+        assert_ne!(other.recording_policy_id(), Some(id.clone()));
+        // A provider's UID spelled the same is another identity, and a remote
+        // event still needs one.
+        let mut remote = event.clone();
+        remote.integration = IntegrationId::Google;
+        assert_eq!(remote.recording_policy_id(), None);
+        remote.ical_uid = Some(event.id.clone());
+        assert_ne!(remote.recording_policy_id(), Some(id));
     }
 
     #[test]
