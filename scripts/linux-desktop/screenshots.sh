@@ -10,7 +10,9 @@
 # settings, recording) and manifest.json; logs and AT-SPI dumps go to
 # <diagnostics-dir> (default <out-dir>.diagnostics) and are never published
 # (CI uploads them only when a run fails).
-# CARGO_BUILD_JOBS defaults to 2. Needs Docker and GNU `timeout`.
+# CARGO_BUILD_JOBS defaults to 2. BROSCRIBE_LINUX_CARGO_REGISTRY_DIR and
+# BROSCRIBE_LINUX_TARGET_DIR replace the Docker volumes (build.sh).
+# Needs Docker and GNU `timeout`.
 set -euo pipefail
 command -v timeout > /dev/null || { echo "GNU timeout is required" >&2; exit 1; }
 harness="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +26,7 @@ if [[ -e $out && -n "$(ls -A "$out")" ]]; then
   exit 1
 fi
 
-"$harness/build.sh"
+"$harness/build.sh" --seeded
 
 name="broscribe-shots-$$-$RANDOM"
 private="$(mktemp -d "${TMPDIR:-/tmp}/broscribe-shots.XXXXXX")"
@@ -44,8 +46,8 @@ docker run --detach --init --platform linux/arm64 --name "$name" \
   --network none --cap-drop ALL --security-opt no-new-privileges --shm-size 512m \
   -e BROSCRIBE_SHOT_MODE=1 \
   -v "$harness:/harness:ro" -v "$evidence:/evidence" \
-  -v broscribe-linux-cargo:/usr/local/cargo/registry:ro \
-  -v broscribe-linux-target:/target:ro \
+  -v "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR:-broscribe-linux-cargo}:/usr/local/cargo/registry:ro" \
+  -v "${BROSCRIBE_LINUX_TARGET_DIR:-broscribe-linux-target}:/target:ro" \
   broscribe-linux-xfce:20261118 /harness/session.sh > /dev/null
 collect_diagnostics() {
   mkdir -p "$diagnostics"
