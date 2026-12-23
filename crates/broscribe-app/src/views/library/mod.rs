@@ -1805,8 +1805,12 @@ impl LibraryView {
             }
         }
         if self.seen_revisions != Some(revisions) {
-            self.seen_revisions = Some(revisions);
-            self.reload_choices(cx);
+            if visible {
+                self.seen_revisions = Some(revisions);
+                self.reload_choices(cx);
+            } else {
+                self.sync_dirty = true;
+            }
         }
         if let Some(shown) = shown {
             self.shown = Some(shown);
@@ -5671,6 +5675,32 @@ mod tests {
             "library-waiting-list",
             &["Recording controls"],
         );
+    }
+
+    /// The filter choices come from every person and the app list on disk.
+    #[gpui::test]
+    fn a_hidden_library_reads_its_filter_choices_when_it_is_shown(cx: &mut gpui::TestAppContext) {
+        let (_dir, _lib, state, window, view, _) = setup_library_test(cx, &["Synthetic call"]);
+        view.update(cx, |view, _| view.embed());
+        state.update(cx, |state, cx| {
+            state.navigate(crate::state::Route::Today, cx)
+        });
+        cx.run_until_parked();
+        let reads = |cx: &mut gpui::TestAppContext| view.read_with(cx, |v, _| v.choices_generation);
+        let before = reads(cx);
+        for _ in 0..3 {
+            state.update(cx, |state, cx| state.refresh_all(cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(reads(cx), before, "hidden");
+        state.update(cx, |state, cx| {
+            state.navigate(crate::state::Route::Meetings, cx)
+        });
+        window
+            .update(cx, |view, window, cx| view.on_enter_route(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before + 1, "shown again");
     }
 
     #[gpui::test]
