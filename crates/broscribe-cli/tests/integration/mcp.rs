@@ -16,7 +16,7 @@ use broscribe_core::{Library, MeetingId, SpeakerId};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
-    FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
+    FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -42,7 +42,11 @@ fn deps(data_dir: &Path) -> Deps {
             broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
         )]),
         process: Box::new(FakeProcessProbe::new(1)),
-        mic: Box::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
+        // Two seconds of sound: `setup mic-test` waits for all it asked for.
+        mic: Box::new(FakeMicCapture {
+            chunks: 20,
+            ..FakeMicCapture::new(16_000)
+        }),
         secrets: std::sync::Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
         browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
@@ -2037,6 +2041,27 @@ where
     client.join().unwrap();
 }
 
+/// A running desktop app of the data folder `data` that answers every
+/// request. Without one, each permission command waits eight seconds for it.
+fn running_app(data: &Path) -> Box<dyn broscribe_platform::HandoffListener> {
+    use broscribe_platform::shell::{HandoffRequest, handoff_channel, next_handoff_blocking};
+    let (send, mut requests) = handoff_channel();
+    let listener = broscribe_platform_native::NativePlatform::instance_channel(data)
+        .listen(send)
+        .unwrap();
+    std::thread::spawn(move || {
+        while let Some(handoff) = next_handoff_blocking(&mut requests) {
+            let reply = match handoff.request {
+                HandoffRequest::NotificationStatus => "not_determined",
+                HandoffRequest::AccessibilityStatus => "denied",
+                _ => "done",
+            };
+            handoff.reply(reply);
+        }
+    });
+    listener
+}
+
 async fn same_cli(
     client: &Client,
     root: &Path,
@@ -2250,6 +2275,7 @@ fn read_preset_returns_only_live_dictation_metadata() {
 #[test]
 fn mcp_command_reads_use_cli_rows_and_error_codes() {
     with_parity_client(|client, root, id| async move {
+        let _app = running_app(&root.join("data"));
         let id = id.as_str();
         let me = json!({"meeting_id":id});
         let person = json!({"person":"Nobody Invented"});
@@ -2680,6 +2706,7 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         let id = id.as_str();
         let library = root.join("library");
         let data = root.join("data");
+        let _app = running_app(&data);
         let empty = || json!({});
         assert_eq!(
             cli(&deps(&root), &library, &["app", "live-identity", "off"]).0,

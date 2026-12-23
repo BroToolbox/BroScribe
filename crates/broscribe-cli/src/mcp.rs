@@ -114,7 +114,8 @@ const RESOURCE_TOOLS: [&str; 2] = ["get_meeting", "get_transcript"];
 /// Error code of a tool, or resource, outside `[mcp] tools`.
 const TOOL_NOT_ENABLED: &str = "tool_not_enabled";
 /// How often a session re-reads `[mcp]` to announce tool list changes.
-const TOOLS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const TOOLS_POLL: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 #[derive(Clone, Copy)]
 pub(super) enum ServerRuntime {
@@ -5379,8 +5380,8 @@ mod tests {
                     .filter(|e| e.access == catalog::Access::Reads)
                     .count()
             );
-            // An unchanged set sends nothing more.
-            tokio::time::sleep(TOOLS_POLL * 2).await;
+            // An unchanged set sends nothing more, however often it is read.
+            tokio::time::sleep(TOOLS_POLL * 10).await;
             c.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
                 .await;
             c.answer(3).await;

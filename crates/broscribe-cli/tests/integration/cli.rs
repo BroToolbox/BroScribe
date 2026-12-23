@@ -166,12 +166,21 @@ impl Fixture {
 
     /// Runs `broscribe --library <lib> <args…>`.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        self.run_input(args, None)
+    }
+
+    /// [`Fixture::run`] with `stdin` injected; `binary_stdin_readers_smoke` pipes it for real.
+    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.run_input(args, Some(stdin.to_owned()))
+    }
+
+    fn run_input(&self, args: &[&str], input: Option<String>) -> (i32, String, String) {
         let lib = self.lib();
         let mut argv: Vec<OsString> = vec!["broscribe".into(), "--library".into(), lib.into()];
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(argv, &self.deps, &mut out, &mut err);
+        let code = broscribe_cli::run_with_input(argv, &self.deps, input, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -188,31 +197,7 @@ impl Fixture {
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
     }
 
-    /// Runs the `broscribe` binary with piped stdin, returning `(code, stdout, stderr)`.
-    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-            .arg("--library")
-            .arg(self.lib())
-            .args(args)
-            .env("BROSCRIBE_DATA_DIR", self.data_dir())
-            .env_remove("BROSCRIBE_LIBRARY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(1),
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        )
-    }
-
-    /// Runs the `broscribe` binary with `--json` and piped stdin; panics unless exit code is 0.
+    /// [`Fixture::json`] with `stdin` injected.
     fn json_stdin(&self, args: &[&str], stdin: &str) -> Value {
         let mut all = vec!["--json"];
         all.extend_from_slice(args);
@@ -5646,14 +5631,6 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         "Name,Email\nBo Example,bo@example.invalid\nCy Example,cy@example.invalid\n",
     )
     .unwrap();
-    let setup_in_cwd = |spec: &str| {
-        binary_stdin_in_cwd(
-            tmp.path(),
-            &cwd,
-            &["setup", "--non-interactive", "--spec-stdin"],
-            spec,
-        )
-    };
     // Unknown fields and a missing contacts file are refused; nobody is added.
     for spec in [
         r#"{"people_file":"contacts.csv","words_file":"words.txt"}"#,
@@ -5666,7 +5643,10 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         );
         assert!(!ok, "{spec}: {value}");
     }
-    let (ok, value) = setup_in_cwd(
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        &cwd,
+        &["setup", "--non-interactive", "--spec-stdin"],
         r#"{"name":"Robin Example","emails":["robin@example.invalid"],"people_file":"contacts.csv"}"#,
     );
     assert!(ok, "{value}");
@@ -5688,7 +5668,11 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
     names.sort_unstable();
     assert_eq!(names, ["Bo Example", "Cy Example", "Robin Example"]);
     // Seeding again updates the same people instead of adding others.
-    let (ok, value) = setup_in_cwd(r#"{"people_file":"contacts.csv"}"#);
+    let (ok, value) = in_process_stdin(
+        tmp.path(),
+        &["setup", "--non-interactive", "--spec-stdin"],
+        &serde_json::json!({"people_file": cwd.join("contacts.csv")}).to_string(),
+    );
     assert!(ok, "{value}");
     assert_eq!(value["people"]["created"], 0, "{value}");
     assert!(value.get("me").is_none(), "{value}");
@@ -5945,9 +5929,8 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
             .contains("synthetic-other-format"),
         "{value}"
     );
-    // Another working directory has no such manifest.
-    let (ok, value) = binary_stdin_in_cwd(
-        tmp.path(),
+    // Another working directory (this process's) has no such manifest.
+    let (ok, value) = in_process_stdin(
         tmp.path(),
         &["import", "--spec-stdin"],
         r#"{"manifest":"batch.json"}"#,
@@ -8192,22 +8175,24 @@ fn cohere_ggufs_transcribe_with_automatic_language_and_word_times() {
     let f = Fixture::new();
     let clip = f.tmp.path().join("in/example.wav");
     write_wav(&clip, &broscribe_models::sample_clip_5s_pcm16k());
-    f.json_stdin(&["models", "use", "vad", "webrtc-vad"], "");
+    let run = |args: &[&str]| {
+        let (ok, value) = binary_stdin_in_cwd(f.tmp.path(), f.tmp.path(), args, "");
+        assert!(ok, "{args:?}: {value}");
+        value
+    };
+    run(&["models", "use", "vad", "webrtc-vad"]);
     // A preference for Portuguese must not force Portuguese on an English clip.
-    f.json_stdin(&["settings", "preferred-languages", "pt-BR"], "");
+    run(&["settings", "preferred-languages", "pt-BR"]);
     for id in ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"] {
-        f.json_stdin(&["models", "pull", id], "");
-        f.json_stdin(&["models", "use", "asr", id, "--require-installed"], "");
-        let result = f.json_stdin(
-            &[
-                "import",
-                clip.to_str().unwrap(),
-                "--auto-language",
-                "--transcribe-only",
-                "--no-diarize",
-            ],
-            "",
-        );
+        run(&["models", "pull", id]);
+        run(&["models", "use", "asr", id, "--require-installed"]);
+        let result = run(&[
+            "import",
+            clip.to_str().unwrap(),
+            "--auto-language",
+            "--transcribe-only",
+            "--no-diarize",
+        ]);
         let meeting = &result["meeting"];
         assert_eq!(meeting["models"]["asr"], id);
         let segments = meeting["segments"].as_array().unwrap();
