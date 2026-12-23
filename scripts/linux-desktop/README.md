@@ -17,8 +17,9 @@ runs it, so changes here get the same line-by-line review as the workflows.
 scripts/linux-desktop/screenshots.sh /tmp/broscribe-shots
 ```
 
-This builds as above, starts the screenshot desktop in a fresh, uniquely named
-container and removes it afterwards. The output folder gets ten PNG screenshots
+This builds as above without the GGUF speech helper (`build.sh --seeded`; a
+seeded library never starts it), starts the screenshot desktop in a fresh,
+uniquely named container and removes it afterwards. The output folder gets ten PNG screenshots
 (`library.png`, `meetings.png`, `meeting.png`, `meeting-dark.png`, `people.png`,
 `review.png`, `search.png`, `actions.png`, `settings.png`, `recording.png`;
 1280×800 each, no PNG metadata) and `manifest.json` with the source commit and
@@ -100,7 +101,10 @@ matches inside a name.
 
 Stopping the desktop removes its container and synthetic profile. The
 `broscribe-linux-cargo` and `broscribe-linux-target` volumes are reusable
-build caches. No model downloads are needed for the UI fixtures.
+build caches. `BROSCRIBE_LINUX_CARGO_REGISTRY_DIR` and `BROSCRIBE_LINUX_TARGET_DIR`
+(absolute paths) replace them with host folders, as in
+`scripts/docker-linux-test.sh`; the screenshots workflow restores CI's
+caches there. No model downloads are needed for the UI fixtures.
 `recording-check.sh` can also exercise the real agent and final notification
 when the default profile's verified models are copied into
 `/home/qa/profiles/main/models` before launching the agent.
