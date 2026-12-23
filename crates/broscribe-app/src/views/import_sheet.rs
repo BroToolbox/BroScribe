@@ -1413,7 +1413,7 @@ impl AppState {
                 runs.update(cx, |r, cx| r.finish(id, status, cx));
                 this.update(cx, |state, cx| {
                     state.kick_jobs(cx);
-                    state.rerun_search(cx);
+                    state.rerun_search_if_visible(cx);
                     state.refresh_review_count(cx);
                     state.refresh_meetings_count(cx);
                 })

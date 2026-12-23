@@ -6384,6 +6384,50 @@ fn providers_list_shows_consent_text_and_key_presence_only() {
     assert_eq!(provider_row(&f, "claude-cli")["enabled"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn providers_list_asks_the_installed_agent_clis_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new();
+    let bin = f.tmp.path().join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Each fake CLI tells its version only once the other one has started too.
+    for (name, other) in [("claude", "codex"), ("codex", "claude")] {
+        let cli = bin.join(name);
+        let started = |name: &str| f.tmp.path().join(format!("started-{name}"));
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -e '{}' ]; do\n\
+                 n=$((n+1)); [ $n -gt 100 ] && exit 1; /bin/sleep 0.1\ndone\necho 'fake 1.0'\n",
+                started(name).display(),
+                started(other).display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
+
+    let v = f.json(&["providers", "list"]);
+    let rows = v["providers"].as_array().unwrap();
+    let registry = broscribe_models::llm::ProviderRegistry::builtin().unwrap();
+    assert!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .eq(registry.providers.iter().map(|entry| entry.id.as_str())),
+        "the list keeps the registry's order"
+    );
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let version = ["claude-cli", "codex-cli"]
+            .contains(&id)
+            .then_some("fake 1.0");
+        assert_eq!(row["detection"]["version"].as_str(), version, "{row}");
+    }
+}
+
 #[test]
 fn providers_delete_key_is_idempotent_and_set_key_refuses_agent_clis() {
     let f = Fixture::new();
