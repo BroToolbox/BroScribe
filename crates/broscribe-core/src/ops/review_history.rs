@@ -3067,9 +3067,7 @@ impl ReviewEdit {
             *displaced = pending;
         }
         // One repair list write for all of them, before the first change.
-        if originals.len() > 1 || !refresh.is_empty() {
-            tx.mark_meetings(originals.keys().chain(&refresh))?;
-        }
+        tx.mark_meetings(originals.keys().chain(&refresh))?;
         self.people = people;
         self.pending_sample_withdrawals = extra_sample_withdrawals;
         self.pending_weak_replacements = replaced_weak;

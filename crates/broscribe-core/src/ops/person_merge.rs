@@ -772,17 +772,17 @@ pub fn merge_people(
             pending.verified_enrollment.push((sample.name, mark));
         }
         learning::request_all(tx, models)?;
+        // Record every affected meeting's repair mark in a single durable batch
+        // before the profile, whose first e-mail they show, is published. So
+        // saving M meetings does 1 journal write instead of M.
+        tx.mark_meetings(meetings.iter().map(|m| &m.id).chain(&refresh))?;
         tx.save_person_with_notes(&keep, &notes)?;
         tx.save_voiceprints(&prints)?;
         index.upsert_person(tx, &keep)?;
 
         let names = person_names(&lib)?;
         let mut kept_templates = Vec::new();
-        // Record every affected meeting's repair mark in a single durable batch
-        // before publishing so saving M meetings does 1 journal write instead
-        // of M quadratic rewrites, then commit all index updates in one SQLite
-        // transaction.
-        tx.mark_meetings(meetings.iter().map(|m| &m.id).chain(&refresh))?;
+        // Commit all index updates in one SQLite transaction.
         let mut saved_meetings = Vec::with_capacity(meetings.len());
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);

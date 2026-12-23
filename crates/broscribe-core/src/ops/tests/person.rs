@@ -947,6 +947,14 @@ fn a_merge_shows_the_first_email_in_every_meeting_of_the_kept_profile() {
     assert!(shows(), "Redo gives it back");
     edit.replay(&lib, false).unwrap();
 
+    // Stopped right after the profile, a repair alone shows it.
+    stop_after("person.md");
+    assert!(merge().is_err());
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().emails.len(), 1);
+    assert!(!shows());
+    lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+    assert!(shows());
+
     // Interrupted after the profile was saved, the resumed merge still owes it.
     let file = lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_MD);
     fs::remove_file(&file).unwrap();
@@ -1489,15 +1497,25 @@ fn merged(lib: &Library) -> crate::ops::ReviewEdit {
 #[test]
 fn an_undo_lists_every_meeting_before_its_first_change() {
     for step in ["person.md", "meeting.json", "meeting.md"] {
-        let (_tmp, lib) = three_meetings();
-        let mut edit = merged(&lib);
-        assert_eq!(showing(&lib, "Bia Example").len(), 3);
-        stop_after(step);
-        edit.replay(&lib, false).unwrap_err();
-        assert_eq!(listed(&lib).len(), 3, "{step}");
-        edit.replay(&lib, false).unwrap();
-        assert_eq!(showing(&lib, "Ana Example").len(), 3, "{step}");
-        assert!(Index::health(lib.root()).unwrap().is_current(), "{step}");
+        for count in [1, 3] {
+            let case = format!("{step}, {count} meetings");
+            let mut meetings = vec![ana_named(MA, 1), ana_named(MB, 2), ana_named(MC, 3)];
+            meetings.truncate(count);
+            let (_tmp, lib) = setup(
+                vec![
+                    (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+                    (Person::new(pid(BIA), "Bia Example"), vec![]),
+                ],
+                meetings,
+            );
+            let mut edit = merged(&lib);
+            stop_after(step);
+            edit.replay(&lib, false).unwrap_err();
+            assert_eq!(listed(&lib).len(), count, "{case}");
+            edit.replay(&lib, false).unwrap();
+            assert!(md(&lib, MA).contains("Ana Example"), "{case}");
+            assert!(Index::health(lib.root()).unwrap().is_current(), "{case}");
+        }
     }
 }
 
