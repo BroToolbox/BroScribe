@@ -512,8 +512,11 @@ fn use_text_embedding(
         (Some(true), _) | (_, Some(true)) => match ctx.library_existing(config) {
             Ok(library) => library.write_admitted(
                 || {
-                    // The choice is saved: a cancelled request still queues
-                    // the refresh Search needs for it.
+                    // A new choice is saved: a cancelled request still queues
+                    // the refresh Search needs. The same one saved nothing.
+                    if !changed {
+                        ctx.check_request_cancelled()?;
+                    }
                     let current = ctx.config()?;
                     if current.profile.text_embedding != id {
                         return Err(broscribe_core::confirmation::changed());
@@ -1421,16 +1424,21 @@ endpoint = "embeddings"
         );
 
         // Cancelled before the save: nothing changes. After it: the saved
-        // choice still gets its Search refresh.
+        // choice still gets its Search refresh, unless it was the same one.
         let cancel = Arc::new(AtomicBool::new(true));
         let refused = select_search_model(root, a, Arc::clone(&cancel)).unwrap_err();
         assert_eq!(refused.code(), "cancelled");
         assert_eq!(Config::load(&data).unwrap(), selected);
-        cancel.store(false, Ordering::SeqCst);
-        let late = Arc::clone(&cancel);
-        AFTER_SEARCH_SELECTION_SAVE.set(Some(Box::new(move || late.store(true, Ordering::SeqCst))));
-        let chosen = select_search_model(root, a, cancel).unwrap();
+        let select_cancelled_late = || {
+            cancel.store(false, Ordering::SeqCst);
+            let late = Arc::clone(&cancel);
+            AFTER_SEARCH_SELECTION_SAVE
+                .set(Some(Box::new(move || late.store(true, Ordering::SeqCst))));
+            select_search_model(root, a, Arc::clone(&cancel))
+        };
+        let chosen = select_cancelled_late().unwrap();
         assert_eq!(chosen["refresh_queued"], 1, "{chosen}");
+        assert_eq!(select_cancelled_late().unwrap_err().code(), "cancelled");
     }
 
     fn select_search_model(root: &Path, id: &str, cancel: Arc<AtomicBool>) -> Result<Value> {
