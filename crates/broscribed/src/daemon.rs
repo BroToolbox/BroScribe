@@ -53,6 +53,7 @@ use tokio::sync::{Notify, OwnedMutexGuard};
 
 use crate::admission::{Admission, ConnectionId};
 use crate::bus::{self, EventBus, Subscriber};
+use crate::calendar::set_policy;
 use crate::live::{self, LiveQueue, LiveRun, LiveSettings};
 use crate::requests::{Begin, RequestLog};
 use crate::scheduler;
@@ -2018,7 +2019,7 @@ impl Daemon {
                 .await
             }
             Call::DetectStatus => blocking(move || crate::detection::status(&s)).await,
-            Call::DetectReload => self.reload_detection().await,
+            Call::DetectReload => self.reclassify(crate::detection::reload).await,
             Call::CalendarUpcoming {
                 limit,
                 include_active,
@@ -2037,23 +2038,19 @@ impl Daemon {
                 .await
             }
             Call::CalendarPolicy { event_id, policy } => {
-                blocking(move || {
-                    crate::calendar::set_policy(&s, &event_id, Some(policy), false, false)
-                })
-                .await
+                self.reclassify(move |s| set_policy(s, &event_id, Some(policy), false, false))
+                    .await
             }
             Call::CalendarPolicyOverride { event_id, policy } => {
-                blocking(move || {
-                    crate::calendar::set_policy(&s, &event_id, Some(policy), true, false)
-                })
-                .await
+                self.reclassify(move |s| set_policy(s, &event_id, Some(policy), true, false))
+                    .await
             }
             Call::CalendarPolicySeries { event_id, policy } => {
-                blocking(move || crate::calendar::set_policy(&s, &event_id, policy, false, true))
+                self.reclassify(move |s| set_policy(s, &event_id, policy, false, true))
                     .await
             }
             Call::CalendarPolicyClear { event_id } => {
-                blocking(move || crate::calendar::set_policy(&s, &event_id, None, false, false))
+                self.reclassify(move |s| set_policy(s, &event_id, None, false, false))
                     .await
             }
             Call::AudioCheck { seconds } => {
@@ -2290,7 +2287,7 @@ fn integration_service(
 }
 
 /// Runs `f` on a blocking thread.
-async fn blocking<F, T>(f: F) -> Result<T, IpcError>
+pub(crate) async fn blocking<F, T>(f: F) -> Result<T, IpcError>
 where
     F: FnOnce() -> Result<T, IpcError> + Send + 'static,
     T: Send + 'static,
@@ -4660,7 +4657,7 @@ fn start_recording(
             _ if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() => {
                 Some("BroScribe Agent is stopping".to_owned())
             }
-            _ if admit == Admit::WhileDetected && !detected_meeting_on(s, &params) => {
+            _ if admit == Admit::WhileDetected && !still_wanted(s, &params, &rt) => {
                 Some(MEETING_ENDED.to_owned())
             }
             _ => None,
@@ -4997,17 +4994,6 @@ impl Daemon {
     /// and so is the end of a meeting the user asked to record.
     pub(crate) async fn auto_record(&self, params: RecordStartParams, origin: AutoStart) {
         loop {
-            if origin == AutoStart::Detected
-                && let Some(app) = params.app.clone()
-            {
-                let (d, ask) = (self.clone(), params.clone());
-                let read = move || {
-                    if crate::detection::must_ask_now(&d.shared, &app) {
-                        d.ask_to_record_if_asking(ask);
-                    }
-                };
-                let _ = tokio::task::spawn_blocking(read).await;
-            }
             let s = Arc::clone(&self.shared);
             let rt = tokio::runtime::Handle::current();
             let attempt = params.clone();
@@ -5054,6 +5040,17 @@ impl Daemon {
             return;
         }
     }
+}
+
+/// The one decision to record a detected call, under the session lock: its rule of now still
+/// says so. A choice saved later finds a running recording.
+fn still_wanted(s: &Arc<Shared>, params: &RecordStartParams, rt: &tokio::runtime::Handle) -> bool {
+    let judge = |detector: &mut _| crate::detection::rejudge(s, detector, None);
+    let events = lock(&s.detector).as_mut().map(judge).unwrap_or_default();
+    let shared = Arc::clone(s);
+    let judged = move |_: &Shared| Ok((Value::Null, events));
+    rt.spawn(async move { Daemon { shared }.reclassify(judged).await });
+    detected_meeting_on(s, params)
 }
 
 /// The detected meeting is still on: its app is `Active` (detected, or the
@@ -7829,7 +7826,17 @@ pub(crate) mod tests {
         on_mic: Vec<broscribe_platform::MicUser>,
         events: &[&broscribe_integrations::CalendarEvent],
     ) -> Daemon {
-        let d = daemon(tmp, Arc::new(Engine::default()));
+        two_source_daemon_on(Engine::default(), tmp, rule, on_mic, events)
+    }
+
+    fn two_source_daemon_on(
+        engine: Engine,
+        tmp: &std::path::Path,
+        rule: broscribe_detect::Policy,
+        on_mic: Vec<broscribe_platform::MicUser>,
+        events: &[&broscribe_integrations::CalendarEvent],
+    ) -> Daemon {
+        let d = daemon(tmp, Arc::new(engine));
         let mut detector = broscribe_detect::Detector::new(
             broscribe_detect::DetectRules::builtin().unwrap(),
             Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(on_mic)),
@@ -7879,7 +7886,8 @@ pub(crate) mod tests {
     async fn a_series_choice_covers_every_week_and_only_lowers_the_app_rule() {
         use broscribe_core::calendar::EventRecordingPolicy as Choice;
         use broscribe_detect::{Policy, PolicyChoice};
-        use broscribe_integrations::{CalendarEvent, upcoming::SeriesChoice as Series};
+        use broscribe_integrations::{CalendarEvent, upcoming};
+        use upcoming::{PolicySource as By, SavedChoice as Series};
         let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
         let next_week = start + chrono::TimeDelta::days(7);
         let event = |start, source: &str, id: &str| {
@@ -7904,20 +7912,21 @@ pub(crate) mod tests {
         let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &all);
         let shown = |events: Vec<broscribe_integrations::upcoming::UpcomingEvent>| {
             let row = |event: &broscribe_integrations::upcoming::UpcomingEvent| {
-                (event.series, event.policy, event.rule_label.clone())
+                (event.series, event.policy, event.decided_by)
             };
             events.iter().map(row).collect::<Vec<_>>()
         };
         let auto = Some(Choice::Auto);
-        let plain = || (Some(Series::Default), auto, "app rule".to_owned());
-        let single = || (None, auto, "app rule".to_owned());
+        let plain = || (Some(Series::Default), auto, Some(By::App));
+        let single = || (None, auto, Some(By::App));
         assert_eq!(shown(agenda(&d).await), [plain(), single(), plain()]);
 
         // Saved through next week's event, it covers this week's and nothing else.
         let never = Some(Choice::Never);
         let reply = choose_series(&d, &id(&mac_next), never).await.unwrap();
-        assert_eq!(reply["rule_label"], "whole series");
-        let series = || (Some(Series::Never), never, "whole series".to_owned());
+        assert_eq!(reply["decided_by"], "series");
+        let excluded = Some(Series::Policy(Choice::Never));
+        let series = || (excluded, never, Some(By::Series));
         assert_eq!(shown(agenda(&d).await), [series(), single(), series()]);
         for readable in [&all[..], &[&mac, &mac_next], &[&web, &web_next], &[&web]] {
             store(&d, readable);
@@ -7927,10 +7936,10 @@ pub(crate) mod tests {
 
         // One event's own choice wins, and removing it returns to the series.
         let reply = choose(&d, &id(&mac), Choice::Auto).await;
-        assert_eq!(reply["rule_label"], "this meeting");
+        assert_eq!(reply["decided_by"], "event");
         // A series choice says so when the event's own one still decides.
         let reply = choose_series(&d, &id(&mac), never).await.unwrap();
-        assert_eq!(reply["rule_label"], "this meeting");
+        assert_eq!(reply["decided_by"], "event");
         assert!(agenda(&d).await[0].policy_overridden);
         assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Auto));
         assert_eq!(detected(&d, next_week), PolicyChoice::Cap(Policy::Off));
@@ -7938,7 +7947,7 @@ pub(crate) mod tests {
         let clear = d.handle(call(Call::CalendarPolicyClear { event_id }));
         let reply = clear.await.outcome.unwrap();
         assert_eq!(reply["effective_policy"], "never");
-        assert_eq!(reply["rule_label"], "whole series");
+        assert_eq!(reply["decided_by"], "series");
         assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Off));
 
         // It never records automatically, and an event that does not repeat has no series.
@@ -7967,7 +7976,7 @@ pub(crate) mod tests {
         store(&d, &[&mac]);
         let row = agenda(&d).await.remove(0);
         assert_eq!(row.series, Some(Series::Unreadable));
-        assert_eq!(row.rule_label, "whole series can't be read; not recorded");
+        assert_eq!((row.effective_policy, row.decided_by), (None, None));
         choose_series(&d, &id(&mac), Some(Choice::Ask))
             .await
             .unwrap();
@@ -8014,14 +8023,217 @@ pub(crate) mod tests {
         assert_eq!(bare.recording_policy_id(), None);
         store(&d, &[&bare]);
         assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Off));
-        choose_series_file(&d, "not json");
-        assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Ask));
-    }
-
-    fn choose_series_file(d: &Daemon, text: &str) {
         let dir = d.shared.cfg.data_dir.join("calendar-policies");
         for file in std::fs::read_dir(dir).unwrap() {
-            std::fs::write(file.unwrap().path(), text).unwrap();
+            std::fs::write(file.unwrap().path(), "not json").unwrap();
+        }
+        assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Off));
+
+        // Saved while only the provider was read. The Mac's copy, listed instead of the one
+        // without an ID, still has that choice, and changes and removes it there too.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&bare, &next]);
+        choose_series(&d, &id, Some(Choice::Never)).await.unwrap();
+        let mac = mac(start);
+        store(&d, &[&mac, &bare, &next]);
+        let mac_id = mac.recording_policy_id().unwrap();
+        let remind = |d: &Daemon| {
+            let reminder = crate::reminders::CalendarReminder {
+                data_dir: d.shared.cfg.data_dir.clone(),
+                library: d.shared.lib.root().to_owned(),
+                event_id: mac_id.clone(),
+                title: None,
+                app: Some("zoom".into()),
+                start,
+                expires_at: start + chrono::TimeDelta::minutes(10),
+            };
+            crate::reminders::admit_reminder_start(&d.shared, &reminder, start).is_ok()
+        };
+        let row = agenda(&d).await.remove(0);
+        assert_eq!(row.event_id.as_ref(), Some(&mac_id));
+        assert_eq!(row.effective_policy, Some(Choice::Never));
+        assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Off));
+        assert!(!remind(&d));
+        choose_series(&d, &mac_id, None).await.unwrap();
+        assert!(remind(&d));
+        for readable in [&[&mac, &bare, &next][..], &[&bare, &next]] {
+            store(&d, readable);
+            assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Auto));
+        }
+    }
+
+    /// Whose rule it is follows from what will happen, never from what is saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agenda_names_only_a_rule_that_explains_the_outcome() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::Policy;
+        use broscribe_integrations::upcoming::PolicySource as By;
+        let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let event = |days, link| {
+            let start = soon + chrono::TimeDelta::days(days);
+            two_source_event(start, "google", "weekly", Some("weekly"), link)
+        };
+        let link = Some("https://zoom.us/j/1");
+        let (this, next, bare) = (event(0, link), event(7, link), event(14, None));
+        let named = |d: &Daemon| {
+            let d = d.clone();
+            async move {
+                let rows = agenda(&d).await.into_iter();
+                Vec::from_iter(rows.map(|row| (row.effective_policy, row.decided_by)))
+            }
+        };
+        let (ask, never) = (Some(Choice::Ask), Some(Choice::Never));
+        let nobody = (None, None);
+        let tmp = tempfile::tempdir().unwrap();
+        // The app is never recorded, whatever the series says. Without an app nothing is.
+        let all = [&this, &next, &bare];
+        let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &all);
+        let id = next.recording_policy_id().unwrap();
+        choose_series(&d, &id, ask).await.unwrap();
+        let app = (never, Some(By::App));
+        assert_eq!(named(&d).await, [app, app, nobody]);
+        choose_series(&d, &id, never).await.unwrap();
+        let series = (never, Some(By::Series));
+        assert_eq!(named(&d).await, [series, series, nobody]);
+
+        // This week's call waits for its prompt. It gets the same answer as next week's.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Auto, zoom_on_mic(), &all);
+        crate::detection::poll(&d.shared).unwrap();
+        let reply = choose_series(&d, &id, ask).await.unwrap();
+        assert_eq!(reply["decided_by"], "series");
+        let series = (ask, Some(By::Series));
+        assert_eq!(named(&d).await, [series, series, nobody]);
+        // The user stops it: no rule did that.
+        let stop = |d: &Daemon| lock(&d.shared.detector).as_mut().unwrap().dismiss("zoom");
+        stop(&d);
+        assert_eq!(named(&d).await, [(never, None), series, nobody]);
+        // Nor the app's, when this meeting was to be recorded against it.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &all);
+        choose(&d, &this.recording_policy_id().unwrap(), Choice::Auto).await;
+        crate::detection::poll(&d.shared).unwrap();
+        assert_eq!(named(&d).await[0], (Some(Choice::Auto), Some(By::Event)));
+        stop(&d);
+        assert_eq!(named(&d).await, [(never, None), app, nobody]);
+    }
+
+    fn zoom_on_mic() -> Vec<broscribe_platform::MicUser> {
+        vec![broscribe_platform::MicUser {
+            pid: 7,
+            bundle_id: Some("us.zoom.xos".into()),
+            ..Default::default()
+        }]
+    }
+
+    fn zoom_state(d: &Daemon) -> broscribe_detect::DetectState {
+        lock(&d.shared.detector).as_ref().unwrap().state("zoom")
+    }
+
+    /// While a detected call's devices open, the user makes a choice, or a sync brings the
+    /// event of a series excluded before. The rule at the commit decides.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_follows_the_choice_in_force_when_it_is_committed() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        for (how, choice, state) in [
+            ("event", Choice::Never, DetectState::Ignored),
+            ("event", Choice::Ask, DetectState::Asking),
+            ("event", Choice::Auto, DetectState::Active),
+            ("series", Choice::Never, DetectState::Ignored),
+            ("sync", Choice::Never, DetectState::Ignored),
+            ("sync", Choice::Ask, DetectState::Asking),
+        ] {
+            let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+            let event = |days| {
+                let start = soon + chrono::TimeDelta::days(days);
+                let link = Some("https://zoom.us/j/1");
+                two_source_event(start, "google", "weekly", Some("weekly"), link)
+            };
+            let (this, next) = (event(0), event(7));
+            let id = |event: &broscribe_integrations::CalendarEvent| {
+                event.recording_policy_id().unwrap()
+            };
+            let (opening_tx, opening_rx) = std::sync::mpsc::channel();
+            let (open_tx, open_rx) = std::sync::mpsc::channel();
+            let engine = Engine {
+                start_gate: Mutex::new(Some((opening_tx, open_rx))),
+                ..Default::default()
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let both = [&this, &next];
+            let d = two_source_daemon_on(engine, tmp.path(), Policy::Auto, zoom_on_mic(), &both);
+            if how == "sync" {
+                choose_series(&d, &id(&next), Some(choice)).await.unwrap();
+                store(&d, &[&next]);
+            }
+            crate::detection::tick(&d).await;
+            let opening = tokio::task::spawn_blocking(move || opening_rx.recv());
+            opening.await.unwrap().unwrap();
+            assert_eq!(zoom_state(&d), DetectState::Active);
+            match how {
+                "event" => drop(choose(&d, &id(&this), choice).await),
+                "series" => drop(choose_series(&d, &id(&next), Some(choice)).await.unwrap()),
+                _ => store(&d, &both),
+            }
+            open_tx.send(()).unwrap();
+            until("the start ends", || lock(&d.shared.starting).is_none()).await;
+            let what = format!("{how} {choice:?}");
+            let recorded = d.state().recording.is_some();
+            assert_eq!(recorded, state == DetectState::Active, "{what}");
+            assert_eq!(zoom_state(&d), state, "{what}");
+            if state == DetectState::Asking {
+                until("the user is asked", || d.shared.has_detection_ask()).await;
+            }
+            d.finish().await;
+        }
+    }
+
+    /// The question is on screen while the user makes a choice for this event or its series.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prompt_on_screen_follows_the_choice_made_meanwhile() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        for (series, choice, state) in [
+            (false, Choice::Never, DetectState::Ignored),
+            (true, Choice::Never, DetectState::Ignored),
+            (true, Choice::Ask, DetectState::Asking),
+            (false, Choice::Auto, DetectState::Active),
+        ] {
+            let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+            let event = |days| {
+                let start = soon + chrono::TimeDelta::days(days);
+                let link = Some("https://zoom.us/j/1");
+                two_source_event(start, "google", "weekly", Some("weekly"), link)
+            };
+            let (this, next) = (event(0), event(7));
+            let tmp = tempfile::tempdir().unwrap();
+            let on_mic = zoom_on_mic();
+            let d = two_source_daemon(tmp.path(), Policy::Ask, on_mic, &[&this, &next]);
+            crate::detection::tick(&d).await;
+            until("the user is asked", || d.shared.has_detection_ask()).await;
+            if series {
+                let id = next.recording_policy_id().unwrap();
+                choose_series(&d, &id, Some(choice)).await.unwrap();
+            } else {
+                choose(&d, &this.recording_policy_id().unwrap(), choice).await;
+            }
+            let what = format!("{choice:?} for the series: {series}");
+            assert_eq!(zoom_state(&d), state, "{what}");
+            assert_eq!(
+                d.shared.has_detection_ask(),
+                state == DetectState::Asking,
+                "{what}"
+            );
+            if state == DetectState::Active {
+                until("the call is recorded", || d.state().recording.is_some()).await;
+                // From here on the choice is not about this call any more.
+                let event_id = this.recording_policy_id().unwrap();
+                let policy = Choice::Never;
+                let late = d.handle(call(Call::CalendarPolicyOverride { event_id, policy }));
+                assert_eq!(late.await.outcome.unwrap_err().code, "already_detected");
+            }
+            d.finish().await;
         }
     }
 
@@ -8033,10 +8245,12 @@ pub(crate) mod tests {
         use broscribe_detect::{DetectState, Policy};
         // Joined in the matching window, or too early for the event to count then.
         for joined_early in [false, true] {
-            for (policy, state) in [
-                (None, DetectState::Active),
-                (Some(Choice::Ask), DetectState::Asking),
-                (Some(Choice::Never), DetectState::Ignored),
+            for (rule, policy, state) in [
+                (Policy::Auto, None, DetectState::Active),
+                (Policy::Auto, Some(Choice::Ask), DetectState::Asking),
+                (Policy::Auto, Some(Choice::Never), DetectState::Ignored),
+                (Policy::Ask, None, DetectState::Asking),
+                (Policy::Ask, Some(Choice::Never), DetectState::Ignored),
             ] {
                 let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
                 let week = chrono::TimeDelta::days(7);
@@ -8046,14 +8260,9 @@ pub(crate) mod tests {
                 let mut later = this.clone();
                 later.start += chrono::TimeDelta::minutes(20);
                 later.end += chrono::TimeDelta::minutes(20);
-                let on_mic = vec![broscribe_platform::MicUser {
-                    pid: 7,
-                    bundle_id: Some("us.zoom.xos".into()),
-                    ..Default::default()
-                }];
                 let tmp = tempfile::tempdir().unwrap();
                 let first = if joined_early { &later } else { &this };
-                let d = two_source_daemon(tmp.path(), Policy::Auto, on_mic, &[first, &next]);
+                let d = two_source_daemon(tmp.path(), rule, zoom_on_mic(), &[first, &next]);
                 // Of a named app: stopping one of no app covers every call detected meanwhile.
                 let start = d.handle(call(Call::RecordStart(RecordStartParams {
                     app: Some("teams".into()),
@@ -8062,8 +8271,11 @@ pub(crate) mod tests {
                 start.await.outcome.unwrap();
                 let other = d.state().recording.unwrap().session_id;
                 crate::detection::tick(&d).await;
-                let zoom = || lock(&d.shared.detector).as_ref().unwrap().state("zoom");
-                assert_eq!(zoom(), DetectState::Active);
+                let waits = match rule {
+                    Policy::Auto => DetectState::Active,
+                    _ => DetectState::Asking,
+                };
+                assert_eq!(zoom_state(&d), waits);
                 store(&d, &[&this, &next]);
                 let id = next.recording_policy_id().unwrap();
                 choose_series(&d, &id, policy).await.unwrap();
@@ -8079,14 +8291,16 @@ pub(crate) mod tests {
                 };
                 match state {
                     DetectState::Active => until("the call is recorded", recorded).await,
-                    _ => until("the rule is read again", || zoom() == state).await,
+                    _ => until("the rule is read again", || zoom_state(&d) == state).await,
                 }
-                let what = format!("{policy:?}, joined early: {joined_early}");
-                assert_eq!(zoom(), state, "{what}");
+                let what = format!("{rule:?}, {policy:?}, joined early: {joined_early}");
+                assert_eq!(zoom_state(&d), state, "{what}");
                 assert_eq!(recorded(), state == DetectState::Active, "{what}");
                 if state == DetectState::Asking {
                     until("the user is asked", || d.shared.has_detection_ask()).await;
                 }
+                let asked = d.shared.has_detection_ask();
+                assert_eq!(asked, state == DetectState::Asking, "{what}");
             }
         }
     }
@@ -8107,13 +8321,8 @@ pub(crate) mod tests {
         early.start += chrono::TimeDelta::minutes(20);
         early.end += chrono::TimeDelta::minutes(20);
         let id = this.recording_policy_id().unwrap();
-        let on_mic = vec![broscribe_platform::MicUser {
-            pid: 7,
-            bundle_id: Some("us.zoom.xos".into()),
-            ..Default::default()
-        }];
         let tmp = tempfile::tempdir().unwrap();
-        let d = two_source_daemon(tmp.path(), Policy::Off, on_mic, &[&early, &next]);
+        let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &[&early, &next]);
         choose(&d, &id, Choice::Auto).await;
         crate::detection::poll(&d.shared).unwrap();
         let held = || {
@@ -8133,6 +8342,22 @@ pub(crate) mod tests {
         let clear = d.handle(call(Call::CalendarPolicyClear { event_id }));
         clear.await.outcome.unwrap();
         assert_eq!(held(), (false, false));
+
+        // A hold that began under Ask takes the stricter choice when its app rule is raised.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &[&this, &next]);
+        choose_series(&d, &id, Some(Choice::Ask)).await.unwrap();
+        crate::detection::poll(&d.shared).unwrap();
+        choose_series(&d, &id, Some(Choice::Never)).await.unwrap();
+        let auto = [("zoom".to_owned(), Policy::Auto)].into();
+        let raised = lock(&d.shared.detector)
+            .as_mut()
+            .unwrap()
+            .set_policies(auto, None, false);
+        assert!(raised.is_empty());
+        crate::detection::poll(&d.shared).unwrap();
+        assert_ne!(zoom_state(&d), broscribe_detect::DetectState::Asking);
+        assert_ne!(zoom_state(&d), broscribe_detect::DetectState::Active);
     }
 
     /// When several meetings fit a call, a choice saved on any of them still counts.
@@ -8296,11 +8521,9 @@ pub(crate) mod tests {
         assert_eq!(poll(&d), DetectState::Active);
         store(&d, &[&google]);
         assert!(agenda(&d).await[0].meeting_app_detected);
-        let save = d.handle(call(Call::CalendarPolicyOverride {
-            event_id: id(&google),
-            policy: Choice::Never,
-        }));
-        assert_eq!(save.await.outcome.unwrap_err().code, "already_detected");
+        let reply = choose(&d, &id(&google), Choice::Never).await;
+        assert_eq!(reply["effective_policy"], "never");
+        assert_eq!(poll(&d), DetectState::Ignored);
     }
 
     /// The agenda, its label, a saved choice, detection, the reminder and its Record
@@ -14953,7 +15176,7 @@ pub(crate) mod tests {
 
         // Before a delayed `ask_to_record_if_asking` task runs, policy reloads to `off`.
         write_config(tmp.path(), "[detect.policies]\nzoom = \"off\"\n");
-        d.reload_detection().await.unwrap();
+        d.reclassify(crate::detection::reload).await.unwrap();
         assert_eq!(
             lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
             broscribe_detect::DetectState::Ignored

@@ -518,10 +518,28 @@ impl DetectionMachine {
         events
     }
 
-    /// What the calendar says now about a call waiting to be recorded. Reclassify after it.
-    pub fn resample(&mut self, app_id: &str, sample: PolicySample) {
-        if let Some(AppState::Active { pending, .. }) = self.states.get_mut(app_id) {
-            pending.sample = Some(sample);
+    /// Takes what the calendar says now about each detection but `keep`'s. A Record already
+    /// answered stays, and only [`Self::update_off_held`] can lift a quiet hold.
+    pub fn resample(
+        &mut self,
+        keep: Option<&str>,
+        read: impl Fn(&str, SystemTime) -> (PolicyChoice, Vec<String>),
+    ) {
+        for (app, state) in &mut self.states {
+            let (sample, held) = match state {
+                _ if keep == Some(app.as_str()) => continue,
+                AppState::Active { pending, .. } if pending.policy == Policy::Ask => continue,
+                AppState::Active { pending, .. } | AppState::Asking { pending, .. } => {
+                    (&mut pending.sample, false)
+                }
+                AppState::OffHeld { sample, .. } => (sample, true),
+                _ => continue,
+            };
+            let Some(sample) = sample else { continue };
+            (sample.choice, sample.occurrence_ids) = read(app, sample.detected_at);
+            if let (true, PolicyChoice::Override(policy)) = (held, sample.choice) {
+                sample.choice = PolicyChoice::Cap(policy);
+            }
         }
     }
 

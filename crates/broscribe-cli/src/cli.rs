@@ -3842,7 +3842,7 @@ pub(crate) enum CalendarPolicyArg {
     Auto,
     Ask,
     Never,
-    /// Use the app rule.
+    /// Remove the choice.
     Default,
 }
 

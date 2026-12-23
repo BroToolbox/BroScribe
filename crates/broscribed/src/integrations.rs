@@ -1164,8 +1164,7 @@ pub(crate) fn cached_calendars(
     }
     read.cache.events.extend(remote.cache.events);
     read.incomplete |= remote.incomplete;
-    read.series = read.cache.series();
-    read.copies = read.cache.join_sources();
+    (read.copies, read.series) = read.cache.join_sources();
     Ok((read, sources))
 }
 
@@ -3088,7 +3087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn calendar_policy_refuses_changes_to_a_detection_waiting_behind_a_recording() {
+    async fn calendar_policy_reaches_a_detection_waiting_behind_a_recording() {
         for initially_authorized in [true, false] {
             check_deferred_calendar_policy(initially_authorized).await;
         }
@@ -3170,31 +3169,26 @@ mod tests {
             DetectState::Active
         );
         if let Some(authority) = authority {
-            // The occurrence appeared after the early detection. Saving a
-            // stricter policy now would still leave that pending start armed.
+            // The occurrence appeared after the early detection.
             lock(&accounts.authorities).insert(account, authority);
         }
 
-        for policy in [EventRecordingPolicy::Ask, EventRecordingPolicy::Never] {
-            let error = daemon
-                .handle(Request::new(Call::CalendarPolicyOverride {
-                    event_id: event_id.clone(),
-                    policy,
-                }))
-                .await
-                .outcome
-                .unwrap_err();
-            assert_eq!(error.code, "already_detected");
-        }
-        assert_eq!(event_policy(&data, &event_id).unwrap(), None);
-        let error = daemon
-            .handle(Request::new(Call::CalendarPolicyClear {
-                event_id: event_id.clone(),
-            }))
-            .await
-            .outcome
-            .unwrap_err();
-        assert_eq!(error.code, "already_detected");
+        let save = |policy| {
+            let event_id = event_id.clone();
+            let daemon = &daemon;
+            async move {
+                let call = match policy {
+                    Some(policy) => Call::CalendarPolicyOverride { event_id, policy },
+                    None => Call::CalendarPolicyClear { event_id },
+                };
+                let saved = daemon.handle(Request::new(call)).await.outcome.unwrap();
+                let detector = lock(&daemon.shared.detector);
+                let state = detector.as_ref().unwrap().state("teams");
+                (saved["effective_policy"].clone(), state)
+            }
+        };
+        let asked = save(Some(EventRecordingPolicy::Ask)).await;
+        assert_eq!(asked, ("ask".into(), DetectState::Asking));
         daemon
             .handle(Request::new(Call::CalendarPolicyOverride {
                 event_id: later_id.clone(),
@@ -3233,7 +3227,7 @@ mod tests {
             .unwrap();
         assert!(pending.meeting_app_detected);
         assert!(pending.policy_applies);
-        assert_eq!(pending.effective_policy, Some(EventRecordingPolicy::Auto));
+        assert_eq!(pending.effective_policy, Some(EventRecordingPolicy::Ask));
         let later = agenda
             .events
             .iter()
@@ -3243,6 +3237,11 @@ mod tests {
             later.effective_policy,
             (!initially_authorized).then_some(EventRecordingPolicy::Never)
         );
+        *lock(&accounts.calendar_failure) = None;
+        assert_eq!(save(None).await, ("auto".into(), DetectState::Active));
+        assert_eq!(event_policy(&data, &event_id).unwrap(), None);
+        let silenced = save(Some(EventRecordingPolicy::Never)).await;
+        assert_eq!(silenced, ("never".into(), DetectState::Ignored));
         daemon.trigger_shutdown();
         daemon.finish().await;
     }
@@ -3644,31 +3643,28 @@ mod tests {
                 expected,
                 "app rule {app_setting}"
             );
-            // An open prompt is already this call's detection, so neither a change
-            // nor `default` applies. A silenced one is not open.
-            for request in [
-                call(Some(EventRecordingPolicy::Auto), true),
-                call(None, true),
+            // An open prompt, or a start that failed, follows the choice at once. Nothing
+            // undoes a silence during this mic hold.
+            for policy in [
+                Some(EventRecordingPolicy::Never),
+                Some(EventRecordingPolicy::Auto),
+                None,
             ] {
-                let outcome = daemon.handle(request).await.outcome;
-                if matches!(expected, DetectState::Asking | DetectState::Active) {
-                    assert_eq!(outcome.unwrap_err().code, "already_detected");
-                } else {
-                    // A change cannot undo an Ignore during this mic hold.
-                    assert_eq!(outcome.unwrap()["effective_policy"], "never");
-                    assert_eq!(
-                        agenda().await.effective_policy,
-                        Some(EventRecordingPolicy::Never)
-                    );
-                    crate::detection::tick(&daemon).await;
-                    assert_eq!(
-                        lock(&daemon.shared.detector)
-                            .as_ref()
-                            .unwrap()
-                            .state("teams"),
-                        DetectState::Ignored
-                    );
-                }
+                let saved = daemon.handle(call(policy, true)).await.outcome.unwrap();
+                assert_eq!(saved["effective_policy"], "never");
+                assert!(!daemon.shared.has_detection_ask());
+                assert_eq!(
+                    agenda().await.effective_policy,
+                    Some(EventRecordingPolicy::Never)
+                );
+                crate::detection::tick(&daemon).await;
+                assert_eq!(
+                    lock(&daemon.shared.detector)
+                        .as_ref()
+                        .unwrap()
+                        .state("teams"),
+                    DetectState::Ignored
+                );
             }
         }
     }
@@ -4152,7 +4148,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            daemon.reload_detection().await.unwrap();
+            daemon.reclassify(crate::detection::reload).await.unwrap();
             crate::detection::tick(&daemon).await;
             let agenda: UpcomingCalendar = serde_json::from_value(
                 daemon

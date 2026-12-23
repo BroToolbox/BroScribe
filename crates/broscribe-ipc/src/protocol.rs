@@ -588,6 +588,19 @@ pub enum Call {
 }
 
 impl Call {
+    /// Saves the user's choice for an event, or for its whole `series`. `None` removes it.
+    pub fn calendar_choice(
+        event_id: String,
+        policy: Option<broscribe_core::calendar::EventRecordingPolicy>,
+        series: bool,
+    ) -> Self {
+        match policy {
+            _ if series => Self::CalendarPolicySeries { event_id, policy },
+            Some(policy) => Self::CalendarPolicyOverride { event_id, policy },
+            None => Self::CalendarPolicyClear { event_id },
+        }
+    }
+
     /// The wire method name.
     pub fn method(&self) -> &'static str {
         match self {

@@ -69,27 +69,38 @@ pub struct UpcomingEvent {
     /// The saved choice replaces the app rule instead of only lowering it.
     #[serde(default)]
     pub explicit_override: bool,
+    /// The choice of this occurrence alone, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<SavedChoice>,
     /// What is saved for the whole series. Absent when the series can take no choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub series: Option<SeriesChoice>,
-    /// Whose rule is in force: "this meeting", "whole series" or "app rule".
-    #[serde(default)]
-    pub rule_label: String,
+    pub series: Option<SavedChoice>,
+    /// Whose rule explains `effective_policy`, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<PolicySource>,
     pub policy_applies: bool,
     /// The policy of a matching detection or what would happen if one starts.
     pub effective_policy: Option<EventRecordingPolicy>,
     pub policy_label: String,
 }
 
-/// The choice for a whole series, which can only make the app rule stricter.
+/// What is saved for one occurrence or for a series. A series never holds `Auto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SeriesChoice {
+pub enum SavedChoice {
     Default,
-    Ask,
-    Never,
-    /// Its file can't be read, so its meetings are not recorded.
+    /// The file can't be read, so nothing is recorded.
     Unreadable,
+    #[serde(untagged)]
+    Policy(EventRecordingPolicy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicySource {
+    Event,
+    Series,
+    App,
 }
 
 impl UpcomingEvent {
@@ -153,16 +164,11 @@ impl CalendarEvent {
     /// from every [`Self::recording_policy_id`].
     fn series_policy_id(&self) -> Option<String> {
         let own = self.integration.as_str();
-        let (source, series) = match self.published_uid() {
+        let (source, series) = match (self.integration, self.published_uid()) {
             // Microsoft's UIDs name single occurrences.
-            _ if self.integration == IntegrationId::MicrosoftGraph => {
-                (own, self.series_id.clone()?)
-            }
-            Some(uid) => (
-                "",
-                before_google_split(uid).unwrap_or_else(|| uid.to_owned()),
-            ),
-            None => (own, self.identity_key()?.to_owned()),
+            (IntegrationId::MicrosoftGraph, _) => (own, self.series_id.clone()?),
+            (_, Some(uid)) => ("", before_google_split(uid).unwrap_or(uid.to_owned())),
+            (_, None) => (own, self.identity_key()?.to_owned()),
         };
         let key = format!("series\0{source}\0{series}");
         (!series.trim().is_empty()).then(|| sha256_hex(key.as_bytes()))
@@ -219,15 +225,13 @@ pub struct CalendarSeries {
 }
 
 impl CalendarSeries {
-    /// Every series ID of this event and of its copies, which have these event IDs.
-    pub fn ids(&self, event: &CalendarEvent, event_ids: &[String]) -> BTreeSet<String> {
-        let copies = event_ids.iter().filter_map(|id| self.of.get(id)).flatten();
-        copies.cloned().chain(event.series_policy_id()).collect()
-    }
-
-    /// Whether one of these series is known to have more than one meeting.
-    pub fn repeats(&self, ids: &BTreeSet<String>) -> bool {
-        !self.repeating.is_disjoint(ids)
+    /// Every series ID of a listed event and of its copies, and whether one is known to repeat.
+    pub fn ids(&self, event: &CalendarEvent) -> (Vec<String>, bool) {
+        let copies = event.recording_policy_id().and_then(|id| self.of.get(&id));
+        let own = || event.series_policy_id().into_iter().collect();
+        let ids: Vec<_> = copies.map_or_else(own, |ids| ids.iter().cloned().collect());
+        let repeats = ids.iter().any(|id| self.repeating.contains(id));
+        (ids, repeats)
     }
 }
 
@@ -237,20 +241,19 @@ fn before_google_split(uid: &str) -> Option<String> {
     let (id, date) = uid.strip_suffix("@google.com")?.rsplit_once("_R")?;
     let (day, time) = date.split_once('T').unwrap_or((date, "000000"));
     let digits = |text: &str, n| text.len() == n && text.bytes().all(|b| b.is_ascii_digit());
-    (digits(day, 8) && digits(time, 6)).then(|| format!("{id}@google.com"))
+    (!id.is_empty() && digits(day, 8) && digits(time, 6)).then(|| format!("{id}@google.com"))
 }
 
 impl CalendarCache {
-    /// Reads every copy, so call it before [`Self::join_sources`] drops some. An event
-    /// repeats when its provider says so or another occurrence has the same series ID.
-    pub fn series(&self) -> CalendarSeries {
+    /// The series of every copy. An event repeats when its provider says so or another
+    /// occurrence has the same series ID.
+    fn series(&self) -> CalendarSeries {
         let mut series = CalendarSeries::default();
         let mut first = BTreeMap::new();
         for event in &self.events {
-            let Some(whole) = event.series_policy_id() else {
+            let (Some(whole), id) = (event.series_policy_id(), event.recording_policy_id()) else {
                 continue;
             };
-            let id = event.recording_policy_id();
             let earlier = first.entry(whole.clone()).or_insert_with(|| id.clone());
             if event.series_id.is_some() || *earlier != id {
                 series.repeating.insert(whole.clone());
@@ -268,14 +271,17 @@ impl CalendarCache {
     /// two of those events contradict each other or they hold two provider occurrences.
     /// macOS publishes no UID to match by, so this is only for display, choices and
     /// detection: stored calendars and recording priors are never joined.
-    pub fn join_sources(&mut self) -> Vec<Vec<String>> {
+    ///
+    /// Also returns the series, by event ID. A listed meeting has those of all its copies.
+    pub fn join_sources(&mut self) -> (Vec<Vec<String>>, CalendarSeries) {
+        let mut series = self.series();
         // A copy cached by an older version can lack an app that its link names.
         for event in self.events.iter_mut().filter(|event| event.app.is_none()) {
             event.app = super::meeting_app(&event.join_links);
         }
         let native = |event: &CalendarEvent| event.integration.is_native_calendar();
         if self.events.iter().all(native) || !self.events.iter().any(native) {
-            return Vec::new();
+            return (Vec::new(), series);
         }
         let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for (ix, event) in self.events.iter().enumerate() {
@@ -321,6 +327,10 @@ impl CalendarCache {
                 if let Some(id) = copy.recording_policy_id().filter(|id| !ids.contains(id)) {
                     ids.push(id);
                 }
+                // Also of a copy without an ID, which nothing finds any more.
+                if let Some(whole) = copy.series_policy_id() {
+                    series.of.entry(ids[0].clone()).or_default().insert(whole);
+                }
                 if event.app.is_none() && (copy.app.is_some() || event.join_links.is_empty()) {
                     (event.app, event.join_links) = (copy.app.clone(), copy.join_links.clone());
                 }
@@ -335,7 +345,7 @@ impl CalendarCache {
         let mut ix = 0..;
         self.events
             .retain(|_| !dropped.contains(&ix.next().unwrap_or_default()));
-        meetings
+        (meetings, series)
     }
 
     /// Upcoming starts in chronological order. Copies of one occurrence at the same
@@ -791,15 +801,15 @@ mod tests {
                 .iter()
                 .map(|event| event.recording_policy_id().unwrap());
             let ids: Vec<_> = ids.collect();
-            let cache = CalendarCache { events };
-            let series = cache.series();
-            let whole = cache
-                .events
-                .iter()
-                .flat_map(|event| series.ids(event, &ids));
-            let whole: BTreeSet<_> = whole.collect();
+            let series = CalendarCache {
+                events: events.clone(),
+            }
+            .join_sources()
+            .1;
+            let found: Vec<_> = events.iter().map(|event| series.ids(event)).collect();
+            let whole: BTreeSet<_> = found.iter().flat_map(|(whole, _)| whole).collect();
             assert!(ids.iter().all(|id| !whole.contains(id)));
-            (whole.len(), series.repeats(&whole))
+            (whole.len(), found.iter().any(|(_, repeats)| *repeats))
         };
         // Google and the Mac keep one ID; two occurrences show that the event repeats.
         for source in ["google", "system-calendar"] {
@@ -837,6 +847,7 @@ mod tests {
             "abc_R2026@google.com",
             "abc_Rx@google.com",
             "abc_R20261117@example.invalid",
+            "_R20261117@google.com",
         ] {
             assert_eq!(
                 series(&[&first_part, &google(other, 17)]),
@@ -1008,7 +1019,7 @@ mod tests {
         let join = |events: &[&CalendarEvent]| {
             let events = events.iter().copied().cloned().collect();
             let mut cache = CalendarCache { events };
-            let meetings = cache.join_sources();
+            let (meetings, _) = cache.join_sources();
             (cache.events, meetings)
         };
         let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();

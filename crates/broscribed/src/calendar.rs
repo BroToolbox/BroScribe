@@ -1,19 +1,18 @@
 //! Serve the agenda from authority-checked local copies and apply
 //! per-occurrence recording policies to new detections.
 
-use std::{
-    cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{cell::OnceCell, collections::BTreeMap, path::Path};
 
 use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
-use broscribe_detect::{Detector, OpenDetection, Policy, PolicyChoice, Rearm, same_occurrence};
+use broscribe_detect::{
+    DetectState, Detector, OpenDetection, Policy, PolicyChoice, Rearm, same_occurrence,
+};
 use broscribe_integrations::{
     CalendarCache, CalendarEvent,
     upcoming::{
-        AttendeeMatcher, EventPolicyChoice, SeriesChoice, UPCOMING_MAX, UpcomingAttendee,
-        UpcomingCalendar, UpcomingEvent, clear_event_policy, event_policy, set_event_policy,
+        AttendeeMatcher, EventPolicyChoice, PolicySource, SavedChoice, UPCOMING_MAX,
+        UpcomingAttendee, UpcomingCalendar, UpcomingEvent, clear_event_policy, event_policy,
+        set_event_policy,
     },
 };
 use broscribe_ipc::IpcError;
@@ -22,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::{
     daemon::{Shared, lock},
+    detection::{Reclassified, rejudge},
     integrations::{CalendarRead, cached_calendars},
 };
 
@@ -96,8 +96,7 @@ pub(crate) fn upcoming(
             let saved = Saved::read(shared, &read, event);
             let choice = saved.rule();
             let chosen = choice.ok().flatten();
-            let rule_label = saved.label().into();
-            let ids = saved.ids;
+            let (own, ids) = (saved.own, saved.ids);
             let app_policy = event
                 .app
                 .as_deref()
@@ -126,6 +125,15 @@ pub(crate) fn upcoming(
                 });
                 effective_policy = detected.then(|| from_detection(detection.policy));
             }
+            let now = effective_policy.map(SavedChoice::Policy);
+            let explains = |saved: Option<_>| saved.is_some() && saved == now;
+            let decided_by = match (own, saved.series) {
+                (own, _) if explains(own) => Some(PolicySource::Event),
+                // Stop, Ignore or an unreadable title decided, not a rule.
+                _ if saved.explicit => None,
+                (None, series) if explains(series) => Some(PolicySource::Series),
+                _ => explains(app_policy.map(SavedChoice::Policy)).then_some(PolicySource::App),
+            };
             UpcomingEvent {
                 conflicting_start: event_id
                     .as_ref()
@@ -149,10 +157,11 @@ pub(crate) fn upcoming(
                     .collect(),
                 policy,
                 app_policy,
-                policy_overridden: saved.own != Ok(None),
-                explicit_override: chosen.is_some_and(|choice| choice.explicit_override),
+                policy_overridden: own.is_some(),
+                explicit_override: saved.explicit,
+                own,
                 series: saved.series,
-                rule_label,
+                decided_by,
                 policy_applies: effective_policy.is_some(),
                 effective_policy,
                 policy_label: policy_label(effective_policy).into(),
@@ -357,7 +366,7 @@ pub(crate) fn detection_policy(
         let limits: Vec<_> = fitting
             .map(|event| match Saved::read(shared, read, event).rule() {
                 Ok(choice) => choice.map_or(Policy::Auto, |choice| to_detection(choice.policy)),
-                Err(()) => Policy::Ask,
+                Err(()) => Policy::Off,
             })
             .collect();
         let cap = match (limits.iter().min(), limits.iter().max()) {
@@ -394,69 +403,62 @@ fn detection_choice(chosen: EventPolicyChoice) -> PolicyChoice {
 pub(crate) struct Saved {
     /// Every event ID, the one it is listed under first.
     ids: Vec<String>,
-    whole: BTreeSet<String>,
-    /// The occurrence's own choice; an error when a file can't be read.
-    own: Result<Option<EventPolicyChoice>, ()>,
-    series: Option<SeriesChoice>,
+    whole: Vec<String>,
+    /// The occurrence's own choice, and whether it replaces the app rule.
+    own: Option<SavedChoice>,
+    explicit: bool,
+    series: Option<SavedChoice>,
 }
 
 impl Saved {
     pub(crate) fn read(shared: &Shared, read: &CalendarRead, event: &CalendarEvent) -> Self {
         let id = event.recording_policy_id();
         let ids = id.map_or_else(Vec::new, |id| read.ids(&id));
-        let whole = read.series.ids(event, &ids);
-        let choices = |ids: &mut dyn Iterator<Item = &String>| {
-            ids.map(|id| event_policy(&shared.cfg.data_dir, id))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| {
-                    let code = error.code();
-                    tracing::warn!(code, "could not read a calendar recording policy");
-                })
+        let (whole, repeats) = read.series.ids(event);
+        let saved = |ids: &[String]| {
+            let files = ids.iter().map(|id| event_policy(&shared.cfg.data_dir, id));
+            match files.collect::<Result<_, _>>().map(most_careful) {
+                Ok(None) => (None, false),
+                Ok(Some(choice)) => {
+                    let saved = SavedChoice::Policy(choice.policy);
+                    (Some(saved), choice.explicit_override)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        "could not read a saved recording policy"
+                    );
+                    (Some(SavedChoice::Unreadable), false)
+                }
+            }
         };
-        let own = choices(&mut ids.iter()).map(most_careful);
-        let saved = choices(&mut whole.iter()).map(|saved| {
-            let saved = saved.into_iter().flatten();
-            saved.map(|choice| to_detection(choice.policy)).min()
-        });
-        let series = match saved {
-            Ok(None) => read.series.repeats(&whole).then_some(SeriesChoice::Default),
-            Ok(Some(Policy::Off)) => Some(SeriesChoice::Never),
-            Ok(Some(Policy::Ask)) => Some(SeriesChoice::Ask),
-            Ok(Some(Policy::Auto)) | Err(()) => Some(SeriesChoice::Unreadable),
+        let (own, explicit) = saved(&ids);
+        let series = match saved(&whole).0 {
+            None => repeats.then_some(SavedChoice::Default),
+            Some(SavedChoice::Policy(EventPolicy::Auto)) => Some(SavedChoice::Unreadable),
+            saved => saved,
         };
         Self {
             ids,
             whole,
             own,
+            explicit,
             series,
         }
     }
 
-    /// The choice in force. The occurrence's own comes first. A series can only lower the
-    /// app rule.
+    /// The choice in force: the occurrence's own, else the series', which can only lower the
+    /// app rule. An error when a file can't be read.
     pub(crate) fn rule(&self) -> Result<Option<EventPolicyChoice>, ()> {
-        let policy = match (self.own, self.series) {
-            (Ok(None), Some(SeriesChoice::Ask)) => EventPolicy::Ask,
-            (Ok(None), Some(SeriesChoice::Never)) => EventPolicy::Never,
-            (Ok(None), Some(SeriesChoice::Unreadable)) => return Err(()),
-            (own, _) => return own,
+        let policy = match self.own.or(self.series) {
+            None | Some(SavedChoice::Default) => return Ok(None),
+            Some(SavedChoice::Unreadable) => return Err(()),
+            Some(SavedChoice::Policy(policy)) => policy,
         };
         Ok(Some(EventPolicyChoice {
             policy,
-            explicit_override: false,
+            explicit_override: self.explicit,
         }))
-    }
-
-    /// Whose rule that is.
-    fn label(&self) -> &'static str {
-        match (self.own, self.series) {
-            (Ok(None), None | Some(SeriesChoice::Default)) => "app rule",
-            (Ok(None), Some(SeriesChoice::Unreadable)) => {
-                "whole series can't be read; not recorded"
-            }
-            (Ok(None), _) => "whole series",
-            _ => "this meeting",
-        }
     }
 }
 
@@ -483,7 +485,7 @@ pub(crate) fn set_policy(
     policy: Option<EventPolicy>,
     explicit_override: bool,
     series: bool,
-) -> Result<Value, IpcError> {
+) -> Reclassified {
     if series && policy == Some(EventPolicy::Auto) {
         return Err(IpcError::from(broscribe_core::Error::InvalidInput(
             "a series can be set to ask or never, but not to record automatically".into(),
@@ -510,17 +512,21 @@ pub(crate) fn set_policy(
             "This event is not known to repeat, so its series cannot take a choice.",
         ));
     }
-    // Polls sample the saved cap under the same lock. Either the write
-    // wins and the next detection reads it, or the detection wins and the
-    // caller is told that this change cannot govern that call. A series is about
-    // more than that call, and a waiting call reads its rule again before it starts.
+    // Under the locks of a start and of a poll. Either they follow this choice, or the call
+    // is already recorded, or its Record answered, and this choice is not about it.
+    let session = lock(&shared.session);
+    let recording = session.as_ref().and_then(|active| active.app.as_deref());
     let mut detector = lock(&shared.detector);
-    if !series && let Some(detector) = detector.as_ref() {
+    let settled = |open: &OpenDetection| {
+        let answered = open.state == DetectState::Active && open.policy == Policy::Ask;
+        answered || recording == Some(&open.app_id)
+    };
+    if let Some(detector) = detector.as_ref().filter(|_| !series) {
         let open = detector.open_detections();
         if !open.is_empty()
             && cache.events.iter().any(|event| {
                 event.recording_policy_id().as_deref() == Some(event_id)
-                    && pending_for(&open, event, &ids).is_some()
+                    && pending_for(&open, event, &ids).is_some_and(settled)
             })
         {
             return Err(IpcError::new(
@@ -530,12 +536,9 @@ pub(crate) fn set_policy(
         }
     }
     // Every ID, so the choice holds when only one of the sources can be read.
-    let targets = match series {
-        true => Vec::from_iter(&saved.whole),
-        false => Vec::from_iter(&ids),
-    };
+    let targets = if series { &saved.whole } else { &ids };
     targets
-        .into_iter()
+        .iter()
         .try_for_each(|id| match policy {
             Some(policy) => set_event_policy(&shared.cfg.data_dir, id, policy, explicit_override),
             None => clear_event_policy(&shared.cfg.data_dir, id),
@@ -545,11 +548,11 @@ pub(crate) fn set_policy(
             IpcError::new(public.code, public.message)
         })?;
     let saved = Saved::read(shared, &read, event);
-    let choice = saved.rule();
-    let chosen = choice.ok().flatten();
+    let judged = |detector: &mut Detector| rejudge(shared, detector, recording);
+    let events = detector.as_mut().map(judged).unwrap_or_default();
     // Missing sources can hide another restriction. They must never prevent
     // silencing a matching hold, or authorize a more permissive change. A series
-    // changes no hold: an older choice for this occurrence must not start a call.
+    // never starts a held call: an older choice for this occurrence could.
     if !series
         && (!incomplete || policy == Some(EventPolicy::Never))
         && let Some(app) = event.app.as_deref()
@@ -560,23 +563,18 @@ pub(crate) fn set_policy(
             .as_deref()
             == Some(event_id)
     {
-        detector.update_off_held(app, &ids, Some(sampled_choice(choice)));
+        detector.update_off_held(app, &ids, Some(sampled_choice(saved.rule())));
     }
-    let effective_policy = if incomplete || choice.is_err() {
-        None
-    } else {
-        let apps = app_policies(detector.as_ref());
-        describe_policy(&apps, cache, event, &ids, chosen).1
-    };
     drop(detector);
-    Ok(json!({
-        "event_id": event_id,
-        "policy": policy,
-        "explicit_override": chosen.is_some_and(|chosen| chosen.explicit_override),
-        "effective_policy": effective_policy,
-        "policy_label": policy_label(effective_policy),
-        "rule_label": saved.label(),
-    }))
+    drop(session);
+    // The answer is what the agenda says from now on. The choice is saved even without it.
+    let agenda = upcoming(shared, UPCOMING_MAX, None, false, false).unwrap_or_default();
+    let mut rows = agenda["events"].as_array().into_iter().flatten();
+    let row = rows.find(|row| row["event_id"] == event_id);
+    let mut reply = row.cloned().unwrap_or_default();
+    reply["event_id"] = json!(event_id);
+    reply["policy"] = json!(policy);
+    Ok((reply, events))
 }
 
 fn policy_label(effective: Option<EventPolicy>) -> &'static str {

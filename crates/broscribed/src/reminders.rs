@@ -774,7 +774,7 @@ mod tests {
     fn read(events: &[CalendarEvent]) -> CalendarRead {
         let mut read = CalendarRead::default();
         read.cache.events = events.to_vec();
-        read.copies = read.cache.join_sources();
+        (read.copies, read.series) = read.cache.join_sources();
         read
     }
 
