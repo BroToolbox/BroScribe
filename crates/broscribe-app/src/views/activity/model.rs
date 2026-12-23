@@ -381,6 +381,7 @@ fn queue_cause_key(cause: &str) -> Option<Key> {
             Key::FeedbackGenerationActivityInferenceHelper
         }
         "A required file or item is missing." => Key::FeedbackGenerationActivityMissingFile,
+        activity::RECORDING_REPLACED => Key::FeedbackCauseRecordingChanged,
         _ => return crate::views::panel::stopped_cause_key(cause),
     })
 }

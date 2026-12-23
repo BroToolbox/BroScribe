@@ -145,16 +145,6 @@ const SCRUB_SETTLE: Duration = Duration::from_millis(400);
 
 // ---- pure helpers (tested) ----
 
-/// Base key of a naming request, before the queue binds its authorization.
-pub fn confirm_samples_key(
-    meeting: &MeetingId,
-    speaker: SpeakerId,
-    person: &PersonId,
-    model: &str,
-) -> String {
-    format!("{meeting}/{speaker}/{person}/{model}")
-}
-
 #[cfg(test)]
 use broscribe_core::ops::playback_cache_key;
 pub use broscribe_core::ops::playback_cache_path;
@@ -1795,6 +1785,18 @@ pub struct Naming {
     pub learning: LearningRequest,
     /// The separated voices and their evidence, ready for either view to render.
     pub separated: Vec<(SpeakerId, ops::SeparationReason, PersonLabel)>,
+    /// What the saved name still lacks ([`naming_warning`]).
+    pub warning: Option<Key>,
+}
+
+/// The text for work that did not finish after a name was saved.
+pub(crate) fn naming_warning(outcome: &ops::NameOutcome) -> Option<Key> {
+    outcome.followup_warnings.first().map(|code| match *code {
+        "index_refresh_failed" => Key::MeetingVoiceIndexFailed,
+        "voice_refresh_pending" => Key::MeetingVoiceRetry,
+        "search_refresh_failed" => Key::MeetingVoiceSearchFailed,
+        _ => Key::MeetingVoiceIncomplete,
+    })
 }
 
 impl Naming {
@@ -1823,6 +1825,9 @@ impl Naming {
         }
         if !self.voiceprint_added {
             words.push(i18n::t_in(locale, Key::ReviewNoVoice).into());
+        }
+        if let Some(warning) = self.warning {
+            words.push(i18n::t_in(locale, warning).into());
         }
         words.push(i18n::t_in(locale, Key::ReviewChecking).into());
         words.join(" ")
@@ -1979,32 +1984,7 @@ fn name_with_history_checked(
             if let Some(person) = proposal {
                 check_proposal(&meeting, speaker_id, person)?;
             }
-            let outcome = ops::name_speaker(
-                tx,
-                index,
-                meeting_id,
-                speaker_id,
-                person_ref,
-                Vec::new(),
-                model,
-            )?;
-            // Samples come from the speaker actually named (a group's kept one).
-            let named = outcome.speaker_id;
-            let key = confirm_samples_key(meeting_id, named, &outcome.person_id, model);
-            let revision = super::TranscriptRevision::capture(&tx.load_meeting(meeting_id)?)?;
-            Queue::open(tx.root())?.enqueue_confirmation(
-                tx,
-                &key,
-                json!({
-                    "meeting_id": meeting_id,
-                    "speaker_id": named.to_string(),
-                    "person_id": outcome.person_id,
-                    "model": model,
-                }),
-                &revision,
-            )?;
-            queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
-            Ok(outcome)
+            ops::name_and_queue(tx, index, meeting_id, speaker_id, person_ref, model)
         };
         if capture {
             ops::record_review_edit(tx, index, model, work)
@@ -2019,6 +1999,7 @@ fn name_with_history_checked(
             speaker_id: outcome.speaker_id,
             person_name: PersonLabel::receipt(&people, &outcome.person_id),
             voiceprint_added: outcome.voiceprint_added,
+            warning: naming_warning(&outcome),
             learning: outcome.learning,
             separated: outcome
                 .separated
@@ -2537,6 +2518,7 @@ impl Notice {
     fn kind(&self) -> StatusKind {
         match self {
             Self::Attention(_) => StatusKind::Attention,
+            Self::Identified { naming, .. } if naming.warning.is_some() => StatusKind::Attention,
             Self::Recording(result) => result.kind(),
             Self::Failure(_)
             | Self::FailedWithCause(_, _)
@@ -7895,7 +7877,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(
             jobs[0].key.split_once("/explicit/").unwrap().0,
-            confirm_samples_key(&m.id, sid(1), &person, MODEL)
+            format!("{}/S1/{person}/{MODEL}", m.id)
         );
         assert_eq!(jobs[0].input["speaker_id"], "S1");
         assert_eq!(jobs[0].input["meeting_id"], m.id.as_str());
@@ -9755,6 +9737,7 @@ mod tests {
     #[gpui::test]
     fn line_naming_scopes_take_their_paths(cx: &mut TestAppContext) {
         let (window, _app, lib, s, dir) = open_edited(cx, merged);
+        crate::views::retention_fixtures::due_recording(&lib, &s.meeting);
         window
             .update(cx, |view, _, _| {
                 let ids: Vec<Vec<u32>> = view

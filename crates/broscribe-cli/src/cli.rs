@@ -2861,9 +2861,9 @@ pub(crate) enum SpeakersCmd {
         #[arg(long)]
         fence_stdin: bool,
     },
-    /// Name a speaker. Saved at once; other speakers (this meeting first,
-    /// then the rest of the library) are rechecked in the background by
-    /// the agent's queue (`identity status` shows the result).
+    /// Name a speaker. Saved at once; the agent's queue then learns the voice
+    /// from the recording and rechecks other speakers (this meeting first,
+    /// then the rest of the library; `identity status` shows the result).
     Name {
         meeting: String,
         /// S1, S2, …

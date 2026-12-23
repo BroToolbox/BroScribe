@@ -559,12 +559,43 @@ impl ReviewView {
                                 meetings: result.meeting_count,
                                 skipped: result.skipped_conflicts.len(),
                             };
+                            let warning = result
+                                .named
+                                .iter()
+                                .find_map(crate::views::meeting::naming_warning);
+                            let kind = if warning.is_some() || result.error.is_some() {
+                                StatusKind::Attention
+                            } else {
+                                StatusKind::Done
+                            };
+                            let message = ReviewText::new(|locale| {
+                                let mut message = outcome.text_in(locale);
+                                if result.error.is_some() {
+                                    let count = i18n::plural_in(
+                                        locale,
+                                        PluralKey::ReviewVoices,
+                                        result.incomplete.len() as u64,
+                                    );
+                                    message.push(' ');
+                                    message.push_str(&i18n::fmt_in(
+                                        locale,
+                                        Key::ReviewShortUnverified,
+                                        &[("count", &count)],
+                                    ));
+                                }
+                                if let Some(warning) = warning {
+                                    message.push(' ');
+                                    message.push_str(i18n::t_in(locale, warning));
+                                }
+                                message
+                            });
                             (
                                 Key::ReviewIdentification,
-                                ReviewText::new(|locale| outcome.text_in(locale)),
+                                message,
                                 learning,
                                 true,
                                 Some((outcome, named_meetings)),
+                                kind,
                             )
                         })
                     }
@@ -596,7 +627,14 @@ impl ReviewView {
                                 }
                                 message
                             });
-                            (Key::ReviewMergeLabel, message, None, true, None)
+                            (
+                                Key::ReviewMergeLabel,
+                                message,
+                                None,
+                                true,
+                                None,
+                                StatusKind::Done,
+                            )
                         })
                     }
                     Write::Separate(pair, revision) => {
@@ -618,6 +656,7 @@ impl ReviewView {
                                 None,
                                 false,
                                 None,
+                                StatusKind::Done,
                             )
                         })
                     }
@@ -629,7 +668,7 @@ impl ReviewView {
             view.update(cx, |view, cx| {
                 view.identity.saving = false;
                 match result {
-                    Ok(((label, message, learning, changed, named), edit)) => {
+                    Ok(((label, message, learning, changed, named, kind), edit)) => {
                         if let Some(key) = &selected
                             && let Some((outcome, named)) = named
                             && !named.is_empty()
@@ -639,8 +678,10 @@ impl ReviewView {
                         }
                         view.identity.remember(label, message.clone(), edit);
                         view.clear_identity_preview(cx);
+                        // The checked group is out of date once some of it is named.
+                        view.clear_focus_selection();
                         view.message = Some(message);
-                        view.message_kind = StatusKind::Done;
+                        view.message_kind = kind;
                         if let Some(focus) = focus {
                             view.recheck_focus = Some(focus);
                             view.recheck_hidden = None;

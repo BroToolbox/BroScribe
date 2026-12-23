@@ -1232,3 +1232,263 @@ fn manual_action_owner_follows_merge_undo_and_forget_chain() {
     check(None);
     assert_eq!(manual_actions::load(&lib).unwrap()[0].owner_person_id, None);
 }
+
+/// Makes every save of the meeting fail before it changes `meeting.json`.
+fn block_meeting_md(lib: &Library, id: &str) -> std::path::PathBuf {
+    let path = lib
+        .meeting_dir(&mid(id))
+        .unwrap()
+        .join(crate::paths::MEETING_MD);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+/// A voice that cannot be saved stops the batch and teaches nothing; the
+/// names saved before it keep their result, Undo and Redo.
+#[test]
+fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+        vec![
+            meeting(MA, 1, vec![spk(1, Some(basis(0)))]),
+            meeting(MB, 2, vec![spk(1, Some(basis(0)))]),
+        ],
+    );
+    let mut occurrences = groups(&lib)[0].occurrences.clone();
+    occurrences.sort_by_key(|o| o.meeting_id != mid(MA));
+    let batch = IdentifyBatch {
+        person: ANA.into(),
+        occurrences,
+    };
+    let blocked = block_meeting_md(&lib, MB);
+    let mut blocked_first = batch.clone();
+    blocked_first.person = "Cai Example".into();
+    blocked_first.occurrences.reverse();
+    assert!(
+        with_index(&lib, |tx, index| identify_batch(
+            tx,
+            index,
+            &blocked_first,
+            MODEL,
+            None
+        ))
+        .is_err()
+    );
+    assert_eq!(lib.list_people().unwrap().len(), 1);
+    let (out, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            identify_batch(tx, index, &batch, MODEL, None)
+        })
+    })
+    .unwrap();
+    fs::remove_dir(&blocked).unwrap();
+    let named = |id| {
+        let speaker = lib.load_meeting(&mid(id)).unwrap().speakers.remove(0);
+        speaker.named_person().cloned()
+    };
+    assert_eq!((out.named.len(), out.meeting_count), (1, 1));
+    assert_eq!(out.incomplete, batch.occurrences[1..]);
+    assert!(out.error.is_some());
+    assert_eq!((named(MA), named(MB)), (Some(pid(ANA)), None));
+
+    let learned_from = || -> Vec<_> {
+        let prints = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings;
+        prints
+            .into_iter()
+            .filter_map(|p| p.source.meeting_id)
+            .collect()
+    };
+    assert_eq!(learned_from(), [mid(MA)]);
+
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(named(MA), None);
+    assert!(learned_from().is_empty());
+    edit.replay(&lib, true).unwrap();
+    assert_eq!((named(MA), named(MB)), (Some(pid(ANA)), None));
+    assert_eq!(learned_from(), [mid(MA)]);
+}
+
+/// A meeting whose recording is still there.
+fn recorded(id: &str, day: u32, speakers: Vec<Speaker>) -> Meeting {
+    let mut m = meeting(id, day, speakers);
+    m.recording = Some(schema::Recording {
+        state: RecordingState::Available,
+        handling: schema::Handling::Copy,
+        path: "audio.wav".into(),
+        original_path: None,
+        sha256: "bc".repeat(32),
+        bytes: 1,
+        source_sha256: None,
+        sources: Vec::new(),
+        retention_override: None,
+        delete_after: None,
+    });
+    m
+}
+
+/// The library after its writer named the first voice as Ana Example and
+/// died right after it saved the meeting, before it asked the queue.
+fn named_then_crashed() -> (TempDir, Library) {
+    let voices = vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))];
+    let (tmp, lib) = setup(Vec::new(), vec![recorded(MA, 1, voices)]);
+    crate::library::CRASH_AFTER_MEETING_JSON.set(true);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_index(&lib, |tx, index| {
+            name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
+        })
+    }));
+    assert!(crashed.is_err());
+    let lib = Library::open(tmp.path()).unwrap();
+    (tmp, lib)
+}
+
+/// A writer that dies right after it saved a name loses nothing: the voice
+/// request came with the name and holds the recording until it is queued.
+#[test]
+fn a_name_is_saved_together_with_its_voice_request() {
+    let (_tmp, lib) = named_then_crashed();
+    let queue = Queue::open(lib.root()).unwrap();
+    assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
+    let mut saved = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(saved.speakers[0].named_person().is_some());
+    assert!(confirmations_hold_recording(&lib, &saved, true));
+    lib.write(|tx| queue::dispatch_confirmations(tx, &mut saved))
+        .unwrap();
+    assert!(saved.pending_confirmations.is_empty());
+    assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+}
+
+/// Merging would change the turns of a voice request the queue never got, so
+/// it hands the request over and waits for it like for any other voice job.
+#[test]
+fn grouping_waits_for_a_voice_request_the_queue_never_got() {
+    for automatic in [false, true] {
+        let (_tmp, lib) = named_then_crashed();
+        let fence = SpeakerFence::of(&lib.load_meeting(&mid(MA)).unwrap());
+        let busy = with_index(&lib, |tx, index| {
+            if automatic {
+                let out = auto_group_meeting(tx, index, &mid(MA), MODEL, None)?;
+                return Ok(out.skipped.is_some());
+            }
+            let origin = GroupOrigin::User;
+            let merged = group_speakers(
+                tx,
+                index,
+                &mid(MA),
+                sid(1),
+                &[sid(2)],
+                origin,
+                &fence,
+                MODEL,
+                None,
+            );
+            Ok(merged.is_err_and(|e| e.code() == "library_busy"))
+        });
+        assert!(busy.unwrap(), "automatic: {automatic}");
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert!(saved.speaker_groups.is_empty());
+        let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].input["naming_revision"],
+            queue::naming_revision(&saved, sid(1)).unwrap()
+        );
+    }
+}
+
+/// Forgetting a person, or only their voice, takes back a voice request the
+/// queue never got: no ID stays in the meeting and nothing holds the audio.
+#[test]
+fn forgetting_removes_a_voice_request_the_queue_never_got() {
+    for voice_only in [false, true] {
+        let (_tmp, lib) = named_then_crashed();
+        let ana = lib.list_people().unwrap().remove(0).id;
+        with_index(&lib, |tx, index| {
+            if voice_only {
+                // The request alone still leads to the meeting.
+                unconfirm_speaker(tx, index, &mid(MA), sid(1), None, MODEL, None)?;
+                forget_voice(tx, index, ana.as_str())
+            } else {
+                forget_person(tx, index, ana.as_str())
+            }
+        })
+        .unwrap();
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert!(saved.pending_confirmations.is_empty());
+        assert!(!confirmations_hold_recording(&lib, &saved, false));
+        let record = lib
+            .meeting_dir(&mid(MA))
+            .unwrap()
+            .join(crate::paths::MEETING_JSON);
+        let named = fs::read_to_string(record).unwrap().contains(ana.as_str());
+        assert_eq!(named, voice_only, "only the rejection of a kept person");
+    }
+}
+
+/// "Can't tell" on another voice changes nothing the voice job is bound to,
+/// so it does not wait for it, nor does setting short voices aside.
+#[test]
+fn a_voice_is_dismissed_while_the_samples_of_another_wait() {
+    let mut voices = vec![
+        spk(1, Some(basis(0))),
+        spk(2, Some(basis(1))),
+        spk(3, Some(basis(2))),
+    ];
+    voices[2].talk_s = 1.0;
+    let (_tmp, lib) = setup(Vec::new(), vec![recorded(MA, 1, voices)]);
+    let named = with_index(&lib, |tx, index| {
+        name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
+    })
+    .unwrap();
+    let fence = SpeakerFence::of(&lib.load_meeting(&mid(MA)).unwrap());
+    with_index(&lib, |tx, index| {
+        dismiss_review(tx, index, &mid(MA), sid(2), &fence)
+    })
+    .unwrap();
+    let config = Config::default();
+    let short = preview_short_reviews(&lib, &config).unwrap();
+    let (short, _) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &short))
+        .unwrap();
+    assert_eq!((short.changed.len(), short.skipped.len()), (1, 0));
+    let queue = Queue::open(lib.root()).unwrap();
+    let job = queue.get(&named.confirm_job_id.unwrap()).unwrap();
+    assert_eq!(job.state, queue::JobState::Queued);
+    let saved = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(saved.speakers[1].review_dismissed_at.is_some());
+    assert_eq!(
+        job.input["naming_revision"],
+        queue::naming_revision(&saved, sid(1)).unwrap()
+    );
+}
+
+/// The profiles change before the meeting: a name that is not saved gives
+/// back the previous owner's sample, its own and the profile it created.
+#[test]
+fn a_name_that_is_not_saved_leaves_the_profiles_as_they_were() {
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(BIA), "Bia Example"), Vec::new())],
+        vec![meeting(MA, 1, vec![spk(1, Some(basis(0)))])],
+    );
+    let name = |person: &str| {
+        with_index(&lib, |tx, index| {
+            name_and_queue(tx, index, &mid(MA), sid(1), person, MODEL)
+        })
+    };
+    name(BIA).unwrap();
+    let (saved, voice) = (
+        lib.load_meeting(&mid(MA)).unwrap(),
+        lib.load_voiceprints(&pid(BIA)).unwrap(),
+    );
+    assert_eq!(voice.embeddings.len(), 1);
+    block_meeting_md(&lib, MA);
+    assert!(name("Cai Example").is_err());
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap(), saved);
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), voice);
+    let folders = fs::read_dir(lib.people_dir()).unwrap();
+    assert_eq!(folders.count(), 1, "no folder of the new profile stays");
+    let (people, _) = Index::read_people(&lib, || Ok(())).unwrap();
+    assert_eq!(people.len(), 1, "nor does the index know it");
+}

@@ -1833,7 +1833,7 @@ pub fn split_transcript_line(
 
 // The meeting rename commits the edit and its follow-ups together. Failures
 // after that point must still return a receipt to the session's Undo stack.
-fn publish_with_confirmations(
+pub(super) fn publish_with_confirmations(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting: &mut Meeting,
@@ -6533,6 +6533,59 @@ mod tests {
             lib.load_meeting(&meeting.id).unwrap().segments,
             meeting.segments
         );
+    }
+
+    /// Forgetting one of two voices in a refresh the queue never got leaves
+    /// the other's, and nothing of the forgotten person in the meeting.
+    #[test]
+    #[cfg(unix)]
+    fn forgetting_a_person_takes_their_voice_out_of_a_saved_refresh() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let people = ["Ana Example", "Bo Example"]
+            .map(|name| schema::Person::new(crate::PersonId::random(), name));
+        let mut meeting = test_meeting();
+        meeting.recording = Some(available_recording());
+        for (speaker, person) in meeting.speakers.iter_mut().zip(&people) {
+            speaker.centroid = None;
+            speaker.assignment = schema::Assignment::Confirmed;
+            speaker.person_id = Some(person.id.clone());
+        }
+        let (_tmp, lib) = merge_library(&meeting, &people.each_ref());
+        let queue = Queue::open(lib.root()).unwrap();
+        queue.check_meeting_idle(&meeting).unwrap();
+        let target = SplitSpeakerTarget::Speaker { speaker_id: sid(2) };
+        let spec = plan_line_split(&meeting, &[0], 2, target).unwrap();
+        let before = fs::metadata(queue.dir()).unwrap().permissions();
+        fs::set_permissions(queue.dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let split = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &meeting.id, &spec, "test")
+        });
+        fs::set_permissions(queue.dir(), before).unwrap();
+        split.unwrap();
+        let record = lib
+            .meeting_dir(&meeting.id)
+            .unwrap()
+            .join(crate::paths::MEETING_JSON);
+        let refreshed = || {
+            let saved = lib.load_meeting(&meeting.id).unwrap();
+            let mut requests = saved.pending_confirmations.into_iter();
+            requests
+                .next()
+                .map(|request| request.input["speakers"].clone())
+        };
+        assert_eq!(refreshed(), Some(serde_json::json!(["S1", "S2"])));
+        for (person, left) in [
+            (&people[1], Some(serde_json::json!(["S1"]))),
+            (&people[0], None),
+        ] {
+            super::super::with_index(&lib, |tx, idx| {
+                super::super::forget_person(tx, idx, person.id.as_str())
+            })
+            .unwrap();
+            assert_eq!(refreshed(), left);
+            let saved = fs::read_to_string(&record).unwrap();
+            assert!(!saved.contains(person.id.as_str()));
+        }
     }
 
     #[test]

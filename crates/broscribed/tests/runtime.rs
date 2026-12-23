@@ -437,6 +437,18 @@ async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
             broscribe_core::schema::now(),
         );
         m.processing.status = ProcessingStatus::Done;
+        m.recording = Some(broscribe_core::schema::Recording {
+            state: broscribe_core::schema::RecordingState::Available,
+            handling: broscribe_core::schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "ab".repeat(32),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 1,
+            retention_override: None,
+            delete_after: None,
+        });
         for n in 1..=speakers {
             let id = SpeakerId::new(n).unwrap();
             let mut s = Speaker::new(id, "t0");

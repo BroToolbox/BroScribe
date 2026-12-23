@@ -52,6 +52,20 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
             "Linked {} in {} meetings.",
             outcome.person_name, outcome.meeting_count
         )?;
+        let warnings: std::collections::BTreeSet<_> = outcome
+            .named
+            .iter()
+            .flat_map(|named| named.followup_warnings.iter().copied())
+            .collect();
+        super::write::write_followups(out, &Vec::from_iter(warnings))?;
+        if let Some(error) = outcome.error {
+            writeln!(
+                out,
+                "Identification stopped ({error}). {} voices could not be verified as named. \
+                 Review again before retrying.",
+                outcome.incomplete.len()
+            )?;
+        }
         Ok(())
     })
 }
@@ -403,7 +417,6 @@ fn session_command(
     let thresholds = config.thresholds(model);
     let (result, edit) = ops::with_index_checked(lib, check, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
-            use broscribe_core::queue::Queue;
             use broscribe_core::schema::GroupOrigin;
 
             let current_fence =
@@ -633,31 +646,8 @@ fn session_command(
                     if let Some(fence) = fence {
                         ops::check_speaker_fence_at(tx, &meeting, &fence)?;
                     }
-                    let outcome = ops::name_speaker(
-                        tx,
-                        index,
-                        &meeting,
-                        speaker,
-                        &person,
-                        Vec::new(),
-                        model,
-                    )?;
-                    let input = broscribe_pipeline::worker::ConfirmInput {
-                        meeting_id: meeting.clone(),
-                        speaker_id: outcome.speaker_id,
-                        person_id: outcome.person_id.clone(),
-                        model: model.clone(),
-                    };
-                    let revision = TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?;
-                    Queue::open(tx.root())?.enqueue_confirmation(
-                        tx,
-                        &input.key(),
-                        input.to_json(),
-                        &revision,
-                    )?;
-                    if !outcome.separated.is_empty() {
-                        refresh = Some(meeting);
-                    }
+                    let outcome =
+                        ops::name_and_queue(tx, index, &meeting, speaker, &person, model)?;
                     publication = outcome
                         .retention
                         .as_ref()

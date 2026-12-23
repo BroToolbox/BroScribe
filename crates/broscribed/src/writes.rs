@@ -10,8 +10,8 @@ use std::path::Path;
 
 use broscribe_core::config::Config;
 use broscribe_core::ops;
-use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
-use broscribe_core::queue::{JobId, Queue};
+use broscribe_core::publication::RetentionTarget;
+use broscribe_core::queue::JobId;
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
 use serde_json::{Value, json};
 
@@ -90,38 +90,14 @@ pub fn speaker_name(
     let mid = MeetingId::parse(meeting)?;
     let sid = SpeakerId::parse(speaker)?;
     let model = config.profile.speaker_embedding.clone();
-    let (outcome, job, refresh) = ops::with_index(lib, |tx, index| {
-        let outcome = ops::name_speaker(tx, index, &mid, sid, person, Vec::new(), &model)?;
-        // The speaker actually named: the group's kept speaker for a member.
-        let named = outcome.speaker_id;
-        let key = format!("{mid}/{named}/{}/{model}", outcome.person_id);
-        let publication = match &outcome.retention {
-            Some(target) => target.revision().clone(),
-            None => TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
-        };
-        let job = Queue::open(tx.root())?.enqueue_confirmation(
-            tx,
-            &key,
-            json!({
-                "meeting_id": mid,
-                "speaker_id": named.to_string(),
-                "person_id": outcome.person_id,
-                "model": model,
-            }),
-            &publication,
-        )?;
-        let refresh = queue_vector_refresh(tx, &mid, &outcome.separated)?;
-        Ok((outcome, job, refresh))
+    let outcome = ops::with_index(lib, |tx, index| {
+        ops::name_and_queue(tx, index, &mid, sid, person, &model)
     })?;
     let people = lib.people_lookup_for_ids([&outcome.person_id])?;
     let mut value = to_value(&outcome)?;
     value["meeting_id"] = json!(mid);
     value["speaker_id"] = json!(outcome.speaker_id.to_string());
     value["person_name"] = json!(people.display_name(&outcome.person_id));
-    value["confirm_job_id"] = json!(job);
-    if let Some(refresh) = refresh {
-        value["refresh_vectors_job_id"] = json!(refresh);
-    }
     Ok(WriteOutcome {
         value,
         publications: outcome.retention.into_iter().collect(),
@@ -183,12 +159,14 @@ pub fn person_forget(
 /// Seeds a job for daemon tests.
 #[cfg(test)]
 pub fn enqueue(lib: &Library, kind: &str, key: &str, input: Value) -> Result<JobId> {
-    lib.write(|tx| Queue::open(tx.root())?.enqueue(tx, kind, key, input))
+    lib.write(|tx| broscribe_core::queue::Queue::open(tx.root())?.enqueue(tx, kind, key, input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_core::publication::TranscriptRevision;
+    use broscribe_core::queue::Queue;
 
     #[test]
     fn record_tag_changes_take_plus_minus_and_refuse_empty_tags() {
@@ -306,6 +284,18 @@ mod tests {
             broscribe_core::schema::now(),
         );
         m.processing.status = ProcessingStatus::Done;
+        m.recording = Some(broscribe_core::schema::Recording {
+            state: broscribe_core::schema::RecordingState::Available,
+            handling: broscribe_core::schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "ab".repeat(32),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 1,
+            retention_override: None,
+            delete_after: None,
+        });
         let config = Config::default();
         let model = config.profile.speaker_embedding.clone();
         for (n, talk) in [(1u32, 30.0), (2, 10.0)] {
