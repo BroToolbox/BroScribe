@@ -1,114 +1,170 @@
-//! Keeps the list of microphone users current over one connection, so that a
-//! poll reads memory instead of connecting to PipeWire. A list counts only
-//! while the server keeps confirming it: before the first answer, after a lost
-//! connection and while the server is silent the users are unknown (an error),
-//! never "nobody", which would end a running recording.
+//! Keeps one connection to the sound server that says who uses the microphone,
+//! instead of a new one for each poll. A poll asks the server again over it;
+//! only the idle check answers from memory. Before the first answer, after a
+//! lost connection and while the server is silent the users are unknown (an
+//! error), never "nobody", which would end a running recording.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use broscribe_platform::{Error, MicUser, Result};
 
+/// The longest a poll waits for the server.
+const ANSWER: Duration = Duration::from_secs(3);
 /// A quiet connection is asked again this often: a hung server reports nothing.
 const RESYNC: Duration = Duration::from_secs(5);
 /// Wait between two attempts to connect.
 const RETRY: Duration = Duration::from_secs(1);
-/// Age at which a list nobody confirmed is unknown: a resync and the longest
-/// the server may take to answer it.
+/// Age at which the idle check stops believing the last list: a resync and the
+/// longest the server may take to answer it.
 const MAX_AGE: Duration = Duration::from_secs(12);
 /// The worker and its connection end once nobody asked for this long.
 const KEEP: Duration = Duration::from_secs(10);
 
+/// The worker's last word.
+struct Last {
+    /// The polls made before the server was asked for it.
+    polls: u64,
+    at: Instant,
+    users: std::result::Result<Vec<MicUser>, String>,
+}
+
 #[derive(Default)]
 struct State {
     running: bool,
+    polls: u64,
     asked: Option<Instant>,
-    /// The worker's last word and when it had it; `None` before the first.
-    last: Option<(Instant, std::result::Result<Vec<MicUser>, String>)>,
+    /// Ends the worker's wait.
+    wake: Option<Box<dyn Fn() + Send>>,
+    last: Option<Last>,
 }
 
 impl State {
-    fn answer(&self, now: Instant) -> Result<Vec<MicUser>> {
-        let why = match &self.last {
-            Some((at, Ok(users))) if now.saturating_duration_since(*at) < MAX_AGE => {
-                return Ok(users.clone());
+    fn wanted(&self, now: Instant) -> bool {
+        self.asked
+            .is_some_and(|at| now.saturating_duration_since(at) < KEEP)
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            last.users.as_ref().is_ok_and(Vec::is_empty)
+                && now.saturating_duration_since(last.at) < MAX_AGE
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Watch {
+    state: Mutex<State>,
+    answered: Condvar,
+}
+
+impl Watch {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether no poll came since the `polls` this answers.
+    fn publish(&self, polls: u64, users: Result<Vec<MicUser>>) -> bool {
+        let mut state = self.lock();
+        state.last = Some(Last {
+            polls,
+            at: Instant::now(),
+            users: users.map_err(|e| e.to_string()),
+        });
+        self.answered.notify_all();
+        state.polls == polls
+    }
+
+    /// Follows one open connection until it fails or nobody asks any more.
+    /// `list` asks the server for the users; `wait` returns after a change, a
+    /// `wake` from another thread (also one made before it) or the given time.
+    pub fn follow(
+        &self,
+        wake: impl Fn() + Send + 'static,
+        mut wait: impl FnMut(Duration),
+        mut list: impl FnMut() -> Result<Vec<MicUser>>,
+    ) -> Result<()> {
+        self.lock().wake = Some(Box::new(wake));
+        while self.lock().wanted(Instant::now()) {
+            let polls = self.lock().polls;
+            if self.publish(polls, Ok(list()?)) {
+                wait(RESYNC);
             }
-            Some((_, Err(why))) => why,
-            _ => "the sound server does not answer",
+        }
+        Ok(())
+    }
+}
+
+/// Clears the worker's state however it ends, so the next poll starts another.
+struct Worker(Arc<Watch>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        *state = State {
+            polls: state.polls,
+            ..Default::default()
+        };
+        self.0.answered.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub struct MicWatch(Arc<Watch>);
+
+impl MicWatch {
+    /// Who uses the microphone, as the server confirms it after this call.
+    /// `connect` runs on the worker's thread: it opens a connection and hands
+    /// it to [`Watch::follow`].
+    pub fn users(
+        &self,
+        connect: impl Fn(&Watch) -> Result<()> + Send + 'static,
+    ) -> Result<Vec<MicUser>> {
+        let mut state = self.0.lock();
+        state.polls += 1;
+        state.asked = Some(Instant::now());
+        let poll = state.polls;
+        if !state.running {
+            let watch = self.0.clone();
+            std::thread::Builder::new()
+                .name("broscribe-mic-users".into())
+                .spawn(move || work(&Worker(watch).0, connect))?;
+            state.running = true;
+        } else if let Some(wake) = &state.wake {
+            wake();
+        }
+        let answers = |last: &Last| last.users.is_err() || last.polls >= poll;
+        let (state, _) = self
+            .0
+            .answered
+            .wait_timeout_while(state, ANSWER, |s| {
+                s.running && !s.last.as_ref().is_some_and(answers)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let why = match state.last.as_ref().filter(|last| answers(last)) {
+            Some(Last {
+                users: Ok(users), ..
+            }) => return Ok(users.clone()),
+            Some(Last {
+                users: Err(why), ..
+            }) => why,
+            None => "the sound server does not answer",
         };
         Err(Error::io(
             "finding who uses the microphone",
             std::io::Error::other(why.to_owned()),
         ))
     }
-}
 
-#[derive(Default)]
-struct Shared {
-    state: Mutex<State>,
-    answered: Condvar,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn publish(&self, users: Result<Vec<MicUser>>) {
-        self.lock().last = Some((Instant::now(), users.map_err(|e| e.to_string())));
-        self.answered.notify_all();
-    }
-
-    fn wanted(&self) -> bool {
-        self.lock().asked.is_some_and(|at| at.elapsed() < KEEP)
-    }
-}
-
-/// Clears the worker's state however it ends, so the next poll starts another.
-struct Worker(Arc<Shared>);
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        *self.0.lock() = State::default();
-        self.0.answered.notify_all();
-    }
-}
-
-#[derive(Default)]
-pub struct MicWatch(Arc<Shared>);
-
-impl MicWatch {
-    /// Who uses the microphone. `connect` opens a connection on the worker's
-    /// thread; what it returns waits up to the given time for a change and
-    /// then lists the users as the server confirms them, or fails for good.
-    pub fn users<N>(&self, connect: impl Fn() -> Result<N> + Send + 'static) -> Result<Vec<MicUser>>
-    where
-        N: FnMut(Duration) -> Result<Vec<MicUser>> + 'static,
-    {
-        let mut state = self.0.lock();
-        state.asked = Some(Instant::now());
-        if !state.running {
-            let shared = self.0.clone();
-            std::thread::Builder::new()
-                .name("broscribe-mic-users".into())
-                .spawn(move || work(&Worker(shared).0, connect))?;
-            state.running = true;
-        }
-        let (state, _) = self
-            .0
-            .answered
-            .wait_timeout_while(state, MAX_AGE, |s| s.running && s.last.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        state.answer(Instant::now())
-    }
-
-    /// Whether nobody uses the microphone, known without waiting.
+    /// Whether nobody uses the microphone, known without waiting: the last
+    /// list, which is good enough to go on idling and for nothing else.
     pub fn idle(&self) -> bool {
         let Ok(mut state) = self.0.state.try_lock() else {
             return false;
         };
         let now = Instant::now();
-        let idle = state.answer(now).is_ok_and(|users| users.is_empty());
+        let idle = state.idle(now);
         if idle {
             state.asked = Some(now);
         }
@@ -116,22 +172,10 @@ impl MicWatch {
     }
 }
 
-fn work<N>(shared: &Shared, connect: impl Fn() -> Result<N>)
-where
-    N: FnMut(Duration) -> Result<Vec<MicUser>>,
-{
-    let follow = || -> Result<()> {
-        let mut next = connect()?;
-        let mut wait = Duration::ZERO;
-        while shared.wanted() {
-            shared.publish(Ok(next(wait)?));
-            wait = RESYNC;
-        }
-        Ok(())
-    };
-    while shared.wanted() {
-        if let Err(error) = follow() {
-            shared.publish(Err(error));
+fn work(watch: &Watch, connect: impl Fn(&Watch) -> Result<()>) {
+    while watch.lock().wanted(Instant::now()) {
+        if let Err(error) = connect(watch) {
+            watch.publish(0, Err(error));
             std::thread::sleep(RETRY);
         }
     }
@@ -140,66 +184,68 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     type Users = Result<Vec<MicUser>>;
 
-    /// A sound server: `None` while it is down. A connection sees each change
-    /// sent to it and fails once its sender is gone.
+    /// A sound server: `None` while it is down.
     #[derive(Clone, Default)]
     struct Server {
         up: Arc<Mutex<Option<Vec<MicUser>>>>,
+        stalled: Arc<AtomicBool>,
         change: Arc<Mutex<Option<mpsc::Sender<()>>>>,
         connections: Arc<AtomicUsize>,
     }
 
     impl Server {
         fn set(&self, users: Option<Vec<MicUser>>) {
-            let up = users.is_some();
             *self.up.lock().unwrap() = users;
-            let mut change = self.change.lock().unwrap();
-            if up {
-                let _ = change.as_ref().map(|change| change.send(()));
-            } else {
-                *change = None;
-            }
+        }
+
+        /// Tells the open connection of a change.
+        fn announce(&self) {
+            let _ = self.change.lock().unwrap().as_ref().unwrap().send(());
         }
 
         fn poll(&self, watch: &MicWatch) -> Users {
             let server = self.clone();
-            watch.users(move || {
-                let lost = || Error::Internal("connection lost".into());
-                server.connections.fetch_add(1, Ordering::SeqCst);
-                server.up.lock().unwrap().as_ref().ok_or_else(lost)?;
-                let (sender, changed) = mpsc::channel();
-                *server.change.lock().unwrap() = Some(sender);
-                let up = server.up.clone();
-                Ok(move |wait| {
-                    if changed.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
-                        return Err(lost());
+            watch.users(move |watch| {
+                let list = || {
+                    while server.stalled.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    up.lock().unwrap().clone().ok_or_else(lost)
-                })
+                    let up = server.up.lock().unwrap().clone();
+                    up.ok_or_else(|| Error::Internal("connection lost".into()))
+                };
+                server.connections.fetch_add(1, Ordering::SeqCst);
+                list()?;
+                let (sender, changed) = mpsc::channel();
+                *server.change.lock().unwrap() = Some(sender.clone());
+                let wake = move || sender.send(()).unwrap_or_default();
+                let wait = |limit| changed.recv_timeout(limit).unwrap_or_default();
+                watch.follow(wake, wait, list)
             })
         }
 
-        /// Polls until `done`; every answer on the way must satisfy `allowed`.
-        fn until(&self, watch: &MicWatch, allowed: fn(&Users) -> bool, done: fn(&Users) -> bool) {
+        /// Waits until `done`.
+        fn until(&self, done: impl Fn() -> bool) {
             let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let users = self.poll(watch);
-                if done(&users) {
-                    return;
-                }
-                assert!(allowed(&users) && Instant::now() < deadline, "{users:?}");
+            while !done() {
+                assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
 
+    fn call() -> Vec<MicUser> {
+        vec![MicUser {
+            pid: 7,
+            ..Default::default()
+        }]
+    }
     fn in_call(users: &Users) -> bool {
-        users.as_ref().is_ok_and(|users| users.len() == 1)
+        users.as_ref().is_ok_and(|users| *users == call())
     }
     fn nobody(users: &Users) -> bool {
         users.as_ref().is_ok_and(Vec::is_empty)
@@ -214,47 +260,74 @@ mod tests {
         server.set(Some(Vec::new()));
         for _ in 0..60 {
             assert!(nobody(&server.poll(&watch)));
-            assert!(watch.idle());
         }
+        assert!(watch.idle());
+        server.set(Some(call()));
+        server.announce();
+        server.until(|| !watch.idle());
+        assert!(in_call(&server.poll(&watch)));
         assert_eq!(server.connections.load(Ordering::SeqCst), 1);
 
-        let call = vec![MicUser {
-            pid: 7,
-            ..Default::default()
-        }];
-        server.set(Some(call.clone()));
-        server.until(&watch, nobody, in_call);
-        assert!(!watch.idle());
-
         server.set(None);
-        server.until(&watch, in_call, Users::is_err);
+        assert!(server.poll(&watch).is_err());
         assert!(!watch.idle());
-        server.set(Some(call));
-        server.until(&watch, Users::is_err, in_call);
+        server.set(Some(call()));
+        server.until(|| {
+            let users = server.poll(&watch);
+            assert!(users.is_err() || in_call(&users), "{users:?}");
+            users.is_ok()
+        });
         assert_eq!(server.connections.load(Ordering::SeqCst), 2);
     }
 
+    /// The last seconds before an automatic stop: neither a call that took the
+    /// microphone back unannounced nor a server that hangs reads as the
+    /// "nobody" of a moment ago.
     #[test]
-    fn a_list_the_server_stopped_confirming_is_unknown() {
-        let now = Instant::now();
-        let state = State {
-            last: Some((now, Ok(Vec::new()))),
-            ..Default::default()
-        };
-        assert!(nobody(&state.answer(now + RESYNC)));
-        assert!(state.answer(now + MAX_AGE).is_err());
-        assert!(State::default().answer(now).is_err());
+    fn a_poll_asks_the_server_again_and_only_idling_answers_from_memory() {
+        let (server, watch) = (Server::default(), MicWatch::default());
+        server.set(Some(Vec::new()));
+        assert!(nobody(&server.poll(&watch)));
+        server.set(Some(call()));
+        assert!(watch.idle());
+        assert!(in_call(&server.poll(&watch)));
+
+        server.set(Some(Vec::new()));
+        assert!(nobody(&server.poll(&watch)));
+        server.stalled.store(true, Ordering::SeqCst);
+        assert!(server.poll(&watch).is_err());
+        server.stalled.store(false, Ordering::SeqCst);
+        assert!(nobody(&server.poll(&watch)));
     }
 
     #[test]
-    fn a_worker_that_died_is_replaced_at_the_next_poll() {
+    fn idling_does_not_believe_a_list_the_server_stopped_confirming() {
+        let at = Instant::now();
+        let state = State {
+            last: Some(Last {
+                polls: 0,
+                at,
+                users: Ok(Vec::new()),
+            }),
+            ..Default::default()
+        };
+        assert!(state.idle(at + RESYNC));
+        assert!(!state.idle(at + MAX_AGE));
+    }
+
+    #[test]
+    fn a_worker_that_ended_or_died_is_replaced_at_the_next_poll() {
         let (server, watch) = (Server::default(), MicWatch::default());
-        let died = watch.users(|| {
-            let connection = |_: Duration| -> Users { panic!("synthetic worker failure") };
-            Ok(connection)
-        });
+        let died = watch.users(|_| panic!("synthetic worker failure"));
         assert!(died.is_err());
         server.set(Some(Vec::new()));
-        server.until(&watch, Users::is_err, nobody);
+        assert!(nobody(&server.poll(&watch)));
+
+        // Nobody asked for a while: the next wake ends it.
+        watch.0.lock().asked = Instant::now().checked_sub(KEEP);
+        server.announce();
+        server.until(|| !watch.0.lock().running);
+        assert!(nobody(&server.poll(&watch)));
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
     }
 }

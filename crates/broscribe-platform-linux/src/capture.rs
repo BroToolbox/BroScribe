@@ -705,9 +705,8 @@ impl LiveGraph {
             }
         }
     }
-    /// The microphone users after a change, or after `wait` without one.
-    fn next_mic_users(&self, wait: Duration) -> Result<Vec<MicUser>> {
-        self.loop_.loop_().iterate(pw::loop_::Timeout::Finite(wait));
+    /// The microphone users as the server confirms them now.
+    fn mic_users(&self) -> Result<Vec<MicUser>> {
         self.settle()?;
         mic_users_from_graph(
             &self.graph.nodes.borrow(),
@@ -793,9 +792,16 @@ fn mic_users_from_graph(
 pub struct LinuxMicUsageMonitor(MicWatch);
 impl MicUsageMonitor for LinuxMicUsageMonitor {
     fn mic_users(&self) -> Result<Vec<MicUser>> {
-        let mut users = self.0.users(|| {
+        let mut users = self.0.users(|watch| {
             let live = LiveGraph::open()?;
-            Ok(move |wait| live.next_mic_users(wait))
+            let loop_ = live.loop_.loop_();
+            let (sender, receiver) = pw::channel::channel();
+            let _receiver = receiver.attach(loop_, |()| {});
+            let wake = move || sender.send(()).unwrap_or_default();
+            let wait = |limit| {
+                loop_.iterate(pw::loop_::Timeout::Finite(limit));
+            };
+            watch.follow(wake, wait, || live.mic_users())
         })?;
         // Read at each poll: a helper's parent can change while it records.
         attribute_helpers(&mut users, crate::process_tree::proc_info);
