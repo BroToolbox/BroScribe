@@ -89,6 +89,7 @@ pub(super) fn date(ctx: &mut Ctx<'_>, meeting: &str, date: &str) -> Result<()> {
     let out = ops::with_index(&lib, |tx, index| {
         ops::set_meeting_start(tx, index, ctx.data_dir(), &id, &start.into())
     })?;
+    super::write::note_followups(ctx, "Meeting date", &out.followup_warnings);
     ctx.emit(to_value(&out)?, |w| {
         writeln!(w, "{id}: started {}", out.started_at.to_rfc3339())?;
         if out.recording_kept {

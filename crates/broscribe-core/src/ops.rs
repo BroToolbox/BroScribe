@@ -6162,6 +6162,29 @@ fn save_and_index(tx: &mut WriteTx<'_>, index: &mut Index, meeting: &mut Meeting
     index.upsert_meeting(tx, meeting)
 }
 
+/// [`save_and_index`] for an edit with Undo. Once `meeting.json` holds the
+/// edit it counts, and what fails after that is returned as a warning.
+fn publish_and_index(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+) -> Result<Vec<&'static str>> {
+    meeting.updated_at = schema::now();
+    let mut followup_warnings = Vec::new();
+    if let Some(error) = tx.publish_meeting_edit(meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "edit published; meeting save incomplete"
+        );
+        followup_warnings.push("meeting_save_incomplete");
+    }
+    if let Err(error) = index.upsert_meeting(tx, meeting) {
+        tracing::warn!(code = error.code(), "edit saved; index refresh failed");
+        followup_warnings.push("index_refresh_failed");
+    }
+    Ok(followup_warnings)
+}
+
 /// Refuses `samples` that no longer come from `speaker` (a kept speaker) of
 /// `meeting` as stored now. [`name_speaker`] runs it before changing
 /// anything; a caller that changes something first runs it itself.

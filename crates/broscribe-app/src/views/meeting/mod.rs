@@ -6905,11 +6905,7 @@ impl MeetingView {
             |view, result, window, cx| match result {
                 Ok(outcome) => {
                     view.close_date(window, cx);
-                    Notice::Done(if outcome.recording_kept {
-                        Key::MeetingEditDateSavedKept
-                    } else {
-                        Key::MeetingEditDateSaved
-                    })
+                    Notice::Done(history::start_status(&outcome, Key::MeetingEditDateSaved))
                 }
                 Err(e) => Notice::failed(Key::MeetingFailureDate, &e),
             },

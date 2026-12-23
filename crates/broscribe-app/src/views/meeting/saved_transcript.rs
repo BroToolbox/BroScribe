@@ -140,7 +140,7 @@ const SPLIT_PREVIEW_FIRST_KEY: &str = "split-preview-first";
 const SPLIT_PREVIEW_SECOND_KEY: &str = "split-preview-second";
 
 /// What a saved edit left unfinished.
-fn unfinished(followup_warnings: &[&str]) -> Option<Key> {
+pub(super) fn unfinished(followup_warnings: &[&str]) -> Option<Key> {
     if followup_warnings.contains(&"meeting_save_incomplete") {
         Some(Key::MeetingVoiceIncomplete)
     } else if followup_warnings.contains(&"index_refresh_failed") {

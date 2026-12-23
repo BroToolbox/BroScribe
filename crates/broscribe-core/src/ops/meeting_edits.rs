@@ -22,6 +22,9 @@ pub struct StartOutcome {
     pub started_at: DateTime<FixedOffset>,
     /// The new date made the recording due for deletion, so it is kept.
     pub recording_kept: bool,
+    /// Problems with follow-up work after the date was saved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// A start to set: a corrected date, or the one Undo goes back to. It holds
@@ -100,11 +103,12 @@ pub fn set_meeting_start(
         if let Some(recording) = &mut meeting.recording {
             recording.delete_after = deadline;
         }
-        save_and_index(tx, index, &mut meeting)?;
+        let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(StartOutcome {
             meeting_id: id.clone(),
             started_at: meeting.started_at,
             recording_kept,
+            followup_warnings,
         })
     })
 }
@@ -451,6 +455,18 @@ mod tests {
         set(&lib, &before.id, MeetingStart::from(&before)).unwrap();
         let undone = lib.load_meeting(&before.id).unwrap();
         assert_eq!(choice(&undone), Some(RetentionOverride::Keep));
+    }
+
+    #[test]
+    fn a_saved_date_counts_when_its_markdown_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let id = imported(&lib, Source::Import).id;
+        let start = at("2026-01-10T09:30:00-03:00");
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let outcome = set(&lib, &id, start).unwrap();
+        assert_eq!(outcome.followup_warnings, ["meeting_save_incomplete"]);
+        assert_eq!(lib.load_meeting(&id).unwrap().known_start(), Some(start));
     }
 
     #[test]

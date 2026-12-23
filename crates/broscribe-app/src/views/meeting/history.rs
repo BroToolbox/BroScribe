@@ -73,6 +73,16 @@ pub(super) struct FieldEdit {
     restore: Value,
 }
 
+/// What to say about a saved date: `saved`, unless more has to be known.
+pub(super) fn start_status(outcome: &ops::StartOutcome, saved: Key) -> Key {
+    let kept = outcome
+        .recording_kept
+        .then_some(Key::MeetingEditDateSavedKept);
+    saved_transcript::unfinished(&outcome.followup_warnings)
+        .or(kept)
+        .unwrap_or(saved)
+}
+
 fn changed() -> Error {
     Error::Service {
         code: "meeting_edit_changed",
@@ -178,13 +188,20 @@ impl FieldEdit {
         }
     }
 
-    fn apply(&self, lib: &Library, data_dir: &Path, id: &MeetingId) -> Result<Value> {
+    /// The value afterwards, and for a date what its write did.
+    fn apply(
+        &self,
+        lib: &Library,
+        data_dir: &Path,
+        id: &MeetingId,
+    ) -> Result<(Value, Option<ops::StartOutcome>)> {
         if let Value::Title(title) = &self.restore {
             return restore_meeting_title_checked(lib, &journal_root(data_dir), id, title, || {
                 self.check(lib, id)
             })
-            .map(Value::Title);
+            .map(|title| (Value::Title(title), None));
         }
+        let mut date = None;
         ops::with_index_checked(
             lib,
             || self.check(lib, id),
@@ -199,7 +216,7 @@ impl FieldEdit {
                         index.upsert_meeting(tx, &meeting)?;
                     }
                     (Scope::Start, Value::Start(start)) => {
-                        ops::set_meeting_start(tx, index, data_dir, id, start)?;
+                        date = Some(ops::set_meeting_start(tx, index, data_dir, id, start)?);
                     }
                     (Scope::Action(action), Value::Action(previous)) => {
                         // Summary regeneration preserves user-edited statuses.
@@ -253,7 +270,7 @@ impl FieldEdit {
                     }
                     _ => return Err(changed()),
                 }
-                self.scope.load(lib, id)
+                Ok((self.scope.load(lib, id)?, date))
             },
         )
     }
@@ -428,9 +445,13 @@ impl MeetingView {
                 from.pop();
                 match result {
                     Ok((current, vector_err)) => {
-                        if let (Operation::Fields(edit), Some(current)) =
+                        let mut base = replay_status(redo);
+                        if let (Operation::Fields(edit), Some((current, date))) =
                             (&mut step.operation, current)
                         {
+                            if let Some(date) = &date {
+                                base = start_status(date, base);
+                            }
                             // Replaying a field write can assign a new timestamp.
                             for other in from.iter_mut().chain(to.iter_mut()) {
                                 if let Operation::Fields(other) = &mut other.operation
@@ -454,7 +475,6 @@ impl MeetingView {
                         if recheck {
                             view.state.update(cx, |state, cx| state.refresh_recheck(cx));
                         }
-                        let base = replay_status(redo);
                         if vector_err.is_some() || recheck {
                             view.finish_vector_refresh(vector_err, SavedEdit::Message(base), cx)
                         } else {
@@ -689,7 +709,8 @@ mod tests {
                 current: renamed.clone(),
                 restore: original.clone(),
             };
-            assert_eq!(undo.apply(&lib, dir.path(), &meeting.id).unwrap(), original);
+            let undone = undo.apply(&lib, dir.path(), &meeting.id).unwrap();
+            assert_eq!(undone.0, original);
             assert_eq!(scope.load(&lib, &meeting.id).unwrap(), original);
             let restored_sidecar = read_session_title(&journal).unwrap();
             assert_eq!(restored_sidecar.as_ref().map(|title| title.set_at), stamp);
@@ -702,7 +723,8 @@ mod tests {
                 current: original,
                 restore: renamed.clone(),
             };
-            assert_eq!(redo.apply(&lib, dir.path(), &meeting.id).unwrap(), renamed);
+            let redone = redo.apply(&lib, dir.path(), &meeting.id).unwrap();
+            assert_eq!(redone.0, renamed);
             assert_eq!(read_session_title(&journal).unwrap(), Some(renamed_sidecar));
         }
     }
