@@ -904,8 +904,7 @@ impl ProfileState {
             Err(Error::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        let prints = lib.load_voiceprints(id)?;
-        super::validate_voiceprints_owner(id, &prints)?;
+        let prints = lib.load_own_voiceprints(id)?;
         Ok(Self {
             details,
             prints,
@@ -2416,7 +2415,7 @@ impl ReviewEdit {
         let mut originals = BTreeMap::new();
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
-            let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
+            let mut meeting = tx.load_meeting(id).map_err(missing_as_changed)?;
             let (expected, restored) = change.speaker_forget_revisions.sides(redo);
             // An unnamed speaker can be named and then forgotten between the
             // edit and replay. No person tombstone was known at capture time.
@@ -2937,8 +2936,9 @@ impl ReviewEdit {
             }
             profiles.insert(id.clone(), profile);
         }
-        if self.merge.is_none() {
-            for id in self.meetings.keys() {
+        // Tags, notes, titles and text without a speaker change touch no sample.
+        for (id, change) in &self.meetings {
+            if self.merge.is_none() && change.affects_identity() {
                 super::check_sample_owners(&lib, &originals[id])?;
             }
         }

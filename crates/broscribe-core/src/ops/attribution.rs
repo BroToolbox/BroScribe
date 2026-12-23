@@ -288,6 +288,12 @@ pub fn set_utterance_people(
             Some(p.id)
         }
     };
+    // Refuses a misplaced voice file before any sample is withdrawn.
+    if let Some(person) = &person
+        && let Some(capture) = &mut tx.review_edit
+    {
+        capture.person(&lib, person)?;
+    }
 
     let targets: BTreeSet<(String, u64, u64, String)> = fingerprints
         .iter()
@@ -390,9 +396,6 @@ pub fn set_utterance_people(
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
-        if let Some(capture) = &mut tx.review_edit {
-            capture.person(&lib, person)?;
-        }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person
                 && targets.contains(&(

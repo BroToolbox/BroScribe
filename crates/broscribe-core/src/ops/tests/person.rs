@@ -1028,3 +1028,35 @@ fn an_unreadable_meeting_never_stops_a_person_edit() {
         assert_eq!(merged.is_ok(), name == "backup copy", "{name}: {merged:?}");
     }
 }
+
+#[test]
+fn a_conflicting_folder_stops_a_merge_replay_before_its_first_change() {
+    let people = [(ANA, "Ana Example"), (BIA, "Bia Example")]
+        .map(|(id, name)| (Person::new(pid(id), name), vec![]));
+    let (_tmp, lib) = setup(people.into(), vec![ana_named(MA, 1), ana_named(MB, 2)]);
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    let mut merge = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let second = dir.with_file_name("Copy of 0000b2-0000b2");
+    for redo in [false, true] {
+        fs::create_dir(&second).unwrap();
+        let before = library_files(&lib);
+        let refused = merge.replay(&lib, redo).unwrap_err();
+        assert_eq!(refused.code(), "invalid_input", "redo: {redo}");
+        assert_eq!(changed_files(&lib, &before), [""; 0], "redo: {redo}");
+        fs::remove_dir(&second).unwrap();
+        merge.replay(&lib, redo).unwrap();
+    }
+}

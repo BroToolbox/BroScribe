@@ -1721,9 +1721,7 @@ fn stage_weak_samples_with_base(
         let mut vps = if let Some(override_vps) = base_overrides.get(p) {
             (*override_vps).clone()
         } else {
-            let loaded = lib.load_voiceprints(p)?;
-            validate_voiceprints_owner(p, &loaded)?;
-            loaded
+            lib.load_own_voiceprints(p)?
         };
         let before = vps.clone();
         if let Some(speakers) = conflict_drops.get(p) {
@@ -6343,8 +6341,7 @@ fn drop_meeting_samples_detailed(
     speaker: SpeakerId,
     weak_only: bool,
 ) -> Result<(usize, BTreeSet<String>, BTreeSet<String>)> {
-    let mut vps = tx.library().load_voiceprints(person)?;
-    validate_voiceprints_owner(person, &vps)?;
+    let mut vps = tx.library().load_own_voiceprints(person)?;
     let auto_id = unique_weak_sample_id(meeting, speaker, person)?;
     let n = vps.embeddings.len();
     let mut models = BTreeSet::new();

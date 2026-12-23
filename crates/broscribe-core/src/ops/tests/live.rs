@@ -1398,19 +1398,25 @@ fn a_misplaced_voiceprints_file_suggests_no_duplicate() {
 
 #[test]
 fn an_edit_checks_automatic_speakers_before_its_first_write() {
-    for action in ["reject", "line"] {
+    for action in ["reject", "line", "target"] {
         let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
         for (speaker, person) in m.speakers.iter_mut().zip([ANA, CAI]) {
             speaker.assignment = Assignment::Auto;
             speaker.person_id = Some(pid(person));
         }
+        let auto = |m: &Meeting, n, person| weak_sample(m, sid(n), &pid(person)).unwrap().unwrap();
+        let (ana, cai) = (auto(&m, 1, ANA), auto(&m, 2, CAI));
+        if action == "target" {
+            // Only the line's new name brings the misplaced file into the edit.
+            m.speakers[1].assignment = Assignment::None;
+            m.speakers[1].person_id = None;
+        }
         let people = [(ANA, ANA_NAME), (BIA, BIA_NAME), (CAI, "Cai Example")]
             .map(|(id, name)| (Person::new(pid(id), name), vec![basis(3)]));
         let (_tmp, lib) = setup(people.into(), vec![m.clone()]);
-        let auto = |n, person| weak_sample(&m, sid(n), &pid(person)).unwrap().unwrap();
-        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![auto(1, ANA)]))
+        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![ana]))
             .unwrap();
-        misplace_prints(&lib, CAI, auto(2, CAI));
+        misplace_prints(&lib, CAI, cai);
         let files = || {
             let voice = |id| lib.person_dir(&pid(id)).join(paths::VOICEPRINTS_JSON);
             let record = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
@@ -1419,6 +1425,11 @@ fn an_edit_checks_automatic_speakers_before_its_first_write() {
         let before = files();
         let refused = with_index(&lib, |tx, index| match action {
             "reject" => reject_suggestion(tx, index, &m.id, sid(1), None, MODEL, None).map(drop),
+            "target" => record_review_edit(tx, index, MODEL, |tx, index| {
+                let line = segment_fingerprint(&m.segments[0]);
+                set_utterance_people(tx, index, &m.id, &[line], Some(CAI), MODEL)
+            })
+            .map(drop),
             _ => {
                 let line = segment_fingerprint(&m.segments[1]);
                 set_utterance_people(tx, index, &m.id, &[line], Some("Dan Example"), MODEL)
@@ -1429,5 +1440,48 @@ fn an_edit_checks_automatic_speakers_before_its_first_write() {
         assert_eq!(refused.code(), "invalid_input", "{action}");
         assert!(files() == before, "{action} changed a file");
         assert_eq!(lib.list_people().unwrap().len(), 3, "{action}");
+        assert!(
+            crate::learning::status(&lib, MODEL).unwrap().is_none(),
+            "{action} requested a recheck"
+        );
     }
+}
+
+#[test]
+fn only_a_replay_that_can_withdraw_samples_opens_voice_files() {
+    let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0)))]);
+    m.speakers[0].assignment = Assignment::Auto;
+    m.speakers[0].person_id = Some(pid(CAI));
+    let people = [(ANA, ANA_NAME), (BIA, BIA_NAME), (CAI, "Cai Example")]
+        .map(|(id, name)| (Person::new(pid(id), name), vec![basis(3)]));
+    let (_tmp, lib) = setup(people.into(), vec![m.clone()]);
+    let line = segment_fingerprint(&m.segments[0]);
+    let mut named = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            set_utterance_people(tx, index, &m.id, &[line], Some(ANA), MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let mut tagged = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            tag(tx, index, &m.id, &["plan".into()], &[])
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    misplace_prints(&lib, ANA, confirmed_print(&pid(BIA), &basis(0), 0.0));
+
+    let tags = || lib.load_meeting(&m.id).unwrap().effective_tags();
+    tagged.replay(&lib, false).unwrap();
+    assert!(tags().is_empty());
+    tagged.replay(&lib, true).unwrap();
+    assert_eq!(tags(), ["plan"]);
+    assert_eq!(
+        named.replay(&lib, false).unwrap_err().code(),
+        "invalid_input"
+    );
+    assert_eq!(lib.load_meeting(&m.id).unwrap().utterance_people.len(), 1);
 }
