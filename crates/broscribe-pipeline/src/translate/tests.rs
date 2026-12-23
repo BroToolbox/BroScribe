@@ -307,6 +307,56 @@ fn requests_are_bounded_and_oversized_segments_are_reassembled() {
 }
 
 #[test]
+fn translating_again_sends_only_the_lines_that_changed() {
+    let fx = Fixture::new();
+    let line =
+        |i: u32| format!("Synthetic line {i} about the plan, the budget and the next steps.");
+    let id = add_meeting(
+        &fx,
+        (0..500)
+            .map(|i| seg(i, Some(1), f64::from(i) * 5.0, &line(i)))
+            .collect(),
+    );
+    let translate = |model: &str| {
+        let job = enqueue(&fx, &id, "es").unwrap();
+        let llm = Echo {
+            inner: FakeLlm::new("fake").with_reported_model(model),
+        };
+        let (out, lease) = run_job(&fx, &job, &llm);
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(out.unwrap().segments, 500);
+        let saved = fx.lib.load_meeting(&id).unwrap();
+        let view = broscribe_core::translation::View::new(&saved, "es").unwrap();
+        assert_eq!(view.stale_lines(), 0);
+        assert_eq!(view.translation.model.as_deref(), Some(model));
+        (llm.inner.prompts(), saved)
+    };
+    let correct = |text: &str| {
+        let mut m = fx.lib.load_meeting(&id).unwrap();
+        m.segments[250].text = text.into();
+        fx.lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    };
+    let (all, first) = translate("model-a");
+    assert!(all.len() > 10, "{} requests", all.len());
+
+    correct("The corrected line.");
+    let (sent, second) = translate("model-a");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].matches("] S1: ").count(), 1);
+    assert!(sent[0].contains("[250] S1: The corrected line.\n"));
+    let (first, second) = (&first.translations["es"], &second.translations["es"]);
+    assert_eq!(second.segments[250].text, "es:The corrected line.");
+    assert_eq!(second.segments[..250], first.segments[..250]);
+    assert_eq!(second.segments[251..], first.segments[251..]);
+
+    // Nothing changed: the user wants a fresh translation of everything.
+    assert_eq!(translate("model-a").0.len(), all.len());
+    // Another model answers: its credit must hold for every line.
+    correct("Corrected once more.");
+    assert_eq!(translate("model-b").0.len(), 1 + all.len());
+}
+
+#[test]
 fn split_translation_is_joined_in_the_target_language() {
     let fx = Fixture::new();
     let id = add_meeting(
