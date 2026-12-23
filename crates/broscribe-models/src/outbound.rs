@@ -12,7 +12,7 @@ use broscribe_core::publication::TranscriptRevision;
 pub use broscribe_core::publication::transcript_revision;
 use broscribe_core::publication::{PROVIDER_APPROVAL_CHANGED, SEARCH_APPROVAL_CHANGED};
 use broscribe_core::queue::{JobId, LeaseHandle, Queue, VECTORS_KIND};
-use broscribe_core::schema::Meeting;
+use broscribe_core::schema::{Meeting, Source};
 use broscribe_core::{Error, Library, MeetingId, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,11 +69,60 @@ pub fn llm_confirmation(
     Ok((preview.label, preview.token))
 }
 
-pub fn llm_preview(
+/// Fingerprint of who receives a recorded meeting's summary request, in
+/// order: each provider's whole registry entry, whose arguments can name a
+/// server, and the consent given to it. Only the configured model is left out:
+/// another one keeps the approval, even where that server passes requests on.
+pub fn recorded_recipients(config: &Config, registry: &ProviderRegistry) -> Result<String> {
+    let destinations = llm_destinations(config, registry, None)?;
+    let who: Vec<_> = (destinations.iter())
+        .map(|(entry, grant, _)| (entry, grant))
+        .collect();
+    ProviderConsent::fingerprint(&who)
+}
+
+/// Whether meetings from `source` may be sent without asking each time: the
+/// user switched that on and, for recorded ones, did so for exactly the
+/// providers that would receive them now. The one policy check, for queueing,
+/// starting and sending alike.
+pub fn auto_approved(config: &Config, registry: &ProviderRegistry, source: Source) -> bool {
+    match source {
+        Source::Import => config.auto_enriches(source),
+        Source::Recording => config.recorded_approval().is_some_and(|(_, approved)| {
+            recorded_recipients(config, registry).is_ok_and(|now| now == approved)
+        }),
+    }
+}
+
+/// What a job must carry to send anything: the token of
+/// [`llm_confirmation`] and, when the setting for recorded meetings queued
+/// it, the opt-in it was queued under ([`Config::recorded_opt_in`]).
+pub fn job_confirmation(
     config: &Config,
     registry: &ProviderRegistry,
     only: Option<&str>,
-) -> Result<Preview<Vec<String>>> {
+    auto: AutoApproval<'_>,
+) -> Result<String> {
+    let (_, token) = llm_confirmation(config, registry, only)?;
+    match auto {
+        AutoApproval::Summary(Source::Recording) | AutoApproval::Template(Source::Recording, _) => {
+            (config.recorded_opt_in())
+                .filter(|_| auto_approved(config, registry, Source::Recording))
+                .map(|opt_in| token + &opt_in)
+                .ok_or_else(|| denied("recorded meetings are not summarized automatically"))
+        }
+        _ => Ok(token),
+    }
+}
+
+type LlmDestination<'a> = (&'a ProviderEntry, ProviderConsent, Option<&'a str>);
+
+/// The providers of [`llm_provider_ids`], each with its grant and model.
+fn llm_destinations<'a>(
+    config: &'a Config,
+    registry: &'a ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Vec<LlmDestination<'a>>> {
     let mut destinations = Vec::new();
     for id in llm_provider_ids(config, registry, only)? {
         let entry = registry.require(&id)?;
@@ -94,14 +143,29 @@ pub fn llm_preview(
             "no LLM destination is configured with consent".into(),
         ));
     }
+    Ok(destinations)
+}
+
+pub fn llm_preview(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Preview<Vec<String>>> {
     Preview::from_resolved(
-        &destinations,
+        &llm_destinations(config, registry, only)?,
         |destinations| {
             destinations
                 .iter()
-                .map(|(entry, grant, _)| match grant.origin() {
-                    Some(origin) => format!("{} ({origin})", entry.name),
-                    None => entry.name.clone(),
+                .map(|(entry, grant, _)| {
+                    // Nobody receives anything unnamed.
+                    let name = match entry.name.trim() {
+                        "" => &entry.id,
+                        name => name,
+                    };
+                    match grant.origin() {
+                        Some(origin) => format!("{name} ({origin})"),
+                        None => name.to_owned(),
+                    }
                 })
                 .collect()
         },
@@ -190,8 +254,8 @@ impl OutboundProvider {
                 || job.input["provider_confirmation"]
                     .as_str()
                     .is_some_and(|expected| {
-                        !llm_confirmation(&current, &registry, only)
-                            .is_ok_and(|(_, confirmation)| confirmation == expected)
+                        !job_confirmation(&current, &registry, only, auto)
+                            .is_ok_and(|confirmation| confirmation == expected)
                     })
             {
                 return Err(denied(
@@ -199,21 +263,28 @@ impl OutboundProvider {
                 ));
             }
         }
-        if !matches!(auto, AutoApproval::Manual)
-            && (current.auto_enrich != broscribe_core::config::AutoEnrich::New
-                || matches!(auto, AutoApproval::Template(id) if !current.templates.auto.iter().any(|entry| entry == id)))
-        {
+        let approved = match auto {
+            AutoApproval::Manual => true,
+            AutoApproval::Summary(source) => auto_approved(&current, &registry, source),
+            AutoApproval::Template(source, id) => {
+                auto_approved(&current, &registry, source)
+                    && current.templates.auto.iter().any(|a| a == id)
+            }
+        };
+        if !approved {
             return Err(denied("automatic generation approval changed"));
         }
         Ok(())
     }
 }
 
+/// Whether the user asked for a run, or a setting for meetings from this
+/// [`Source`] did.
 #[derive(Clone, Copy)]
 pub enum AutoApproval<'a> {
     Manual,
-    Summary,
-    Template(&'a str),
+    Summary(Source),
+    Template(Source, &'a str),
 }
 
 /// The approved input of a leased job, read again after waiting for the
@@ -562,7 +633,82 @@ pub(crate) fn provider_dispatch<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_core::schema::{Source, now};
+    use broscribe_core::schema::now;
+
+    #[test]
+    fn an_automatic_send_needs_the_setting_for_its_source() {
+        use broscribe_core::config::{AutoEnrich, ProviderConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+        );
+        config.templates.auto = vec!["bant".into()];
+        config.save(dir.path()).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.require("openai-http").unwrap();
+        let provider =
+            OutboundProvider::capture(dir.path(), &config, entry, Selection::LlmProfile, None)
+                .unwrap();
+        for (imports, recorded) in [(true, false), (false, true), (false, false)] {
+            config.auto_enrich = if imports {
+                AutoEnrich::New
+            } else {
+                AutoEnrich::Off
+            };
+            let to = recorded_recipients(&config, &registry).unwrap();
+            config.approve_recorded(recorded.then_some(&to));
+            config.save(dir.path()).unwrap();
+            for (source, on) in [(Source::Import, imports), (Source::Recording, recorded)] {
+                let sends = |auto| provider.check(None, auto, None).is_ok();
+                assert_eq!(sends(AutoApproval::Summary(source)), on);
+                assert_eq!(sends(AutoApproval::Template(source, "bant")), on);
+                assert!(!sends(AutoApproval::Template(source, "other")));
+                assert!(sends(AutoApproval::Manual));
+            }
+        }
+        // On, but for someone else.
+        config.approve_recorded(Some(&"0".repeat(64)));
+        config.save(dir.path()).unwrap();
+        for auto in [
+            AutoApproval::Summary(Source::Recording),
+            AutoApproval::Template(Source::Recording, "bant"),
+        ] {
+            assert!(provider.check(None, auto, None).is_err());
+        }
+        // Someone else is another server, argument or consent, not a model.
+        let to = recorded_recipients(&config, &registry).unwrap();
+        config.approve_recorded(Some(&to));
+        type Change = fn(&mut ProviderConfig, &mut ProviderEntry);
+        let changes: [(Change, bool); 4] = [
+            (|p, _| p.model = Some("another-model".into()), true),
+            (
+                |p, _| p.base_url = Some("http://127.0.0.1:8/v1".into()),
+                false,
+            ),
+            (
+                |p, _| p.consented_at = Some("2026-01-05T00:00:00Z".parse().unwrap()),
+                false,
+            ),
+            (|_, e| e.trailing_args.push("--server=b".into()), false),
+        ];
+        for (n, (change, on)) in changes.into_iter().enumerate() {
+            let (mut config, mut registry) = (config.clone(), registry.clone());
+            let entry = (registry.providers.iter_mut()).find(|e| e.id == "openai-http");
+            change(
+                config.providers.get_mut("openai-http").unwrap(),
+                entry.unwrap(),
+            );
+            let approved = auto_approved(&config, &registry, Source::Recording);
+            assert_eq!(approved, on, "change {n}");
+        }
+    }
 
     #[test]
     fn changed_transcript_and_search_approval_have_distinct_refusals() {

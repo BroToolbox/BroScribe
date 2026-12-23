@@ -539,10 +539,14 @@ fn run(
         provisional,
         encoder,
         calendar_authority,
+        &|| {},
     )
     .map(|(id, _)| id)
 }
 
+/// `saving` is called for a final transcript just before it is written, under
+/// the library lock ([`crate::enrich::ApprovalAtSave`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_publication(
     env: &Env<'_>,
     models: &mut ModelSet,
@@ -551,6 +555,7 @@ pub(crate) fn run_with_publication(
     provisional: bool,
     encoder: &dyn AudioEncoder,
     calendar_authority: &dyn CalendarAuthority,
+    saving: &dyn Fn(),
 ) -> Result<(MeetingId, Option<crate::vectors::SearchPublication>)> {
     match run_recording(
         env,
@@ -560,6 +565,7 @@ pub(crate) fn run_with_publication(
         provisional,
         encoder,
         calendar_authority,
+        saving,
     ) {
         // Finalization can remove the journal before this pass starts or
         // while it is reading audio. Only the exact final job's saved
@@ -587,6 +593,7 @@ pub(crate) fn run_with_publication(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_recording(
     env: &Env<'_>,
     models: &mut ModelSet,
@@ -595,6 +602,7 @@ fn run_recording(
     provisional: bool,
     encoder: &dyn AudioEncoder,
     calendar_authority: &dyn CalendarAuthority,
+    saving: &dyn Fn(),
 ) -> Result<(MeetingId, Option<crate::vectors::SearchPublication>)> {
     if provisional != input.cutoff.is_some() {
         return Err(Error::InvalidInput(
@@ -841,6 +849,7 @@ fn run_recording(
         encoded: scratch.as_ref(),
         evidence: &evidence,
         retained: &std::cell::RefCell::new(kept),
+        saving,
     };
     // Encoded and verified once; a pass analysed again reuses it.
     let mut recording = None;
@@ -1117,6 +1126,7 @@ struct Pass<'a> {
     encoded: Option<&'a crate::import::StagedAudio>,
     evidence: &'a JournalEvidence,
     retained: &'a std::cell::RefCell<Vec<cleanup::LeftItem>>,
+    saving: &'a dyn Fn(),
 }
 
 /// The journal's reader and calendar evidence: the exact bytes
@@ -1218,6 +1228,7 @@ fn publish_pass(
         encoded,
         evidence,
         retained: kept,
+        saving,
     } = *pass;
     let model = models.embedder.model_id().to_owned();
     let me = MeEvidence::load(env.lib, &model, &[])?;
@@ -1749,6 +1760,7 @@ fn publish_pass(
             crate::batch::failpoint(crate::batch::FailPoint::RecordAfterRename)?;
             ops::sync_live_promotions(tx, None, &meeting, &model)?;
             lease.record_recovery_in(tx, &retained)?;
+            saving();
         }
         if current.is_some() {
             tx.save_meeting(&meeting)?;
@@ -4411,6 +4423,7 @@ mod tests {
             true,
             &encoder,
             &NoQuery,
+            &|| {},
         )
         .unwrap();
         lease.release(&fixture.lib).unwrap();

@@ -44,6 +44,7 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let card = settings_card(cx)
             .child(settings_card_row(false, cx).child(self.render_auto_enrich_row(locale, cx)))
+            .child(settings_card_row(true, cx).child(self.render_auto_recorded_row(locale, cx)))
             .child(settings_card_row(true, cx).child(self.render_summary_instructions(locale, cx)));
         settings_section(
             "settings-summaries",
@@ -56,10 +57,7 @@ impl SettingsView {
 
     fn render_auto_enrich_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
-        let providers = self.providers.read(cx);
-        let no_active_provider = providers.is_loaded()
-            && !providers.has_error()
-            && !providers.has_active_summary_provider(config);
+        let destinations = self.state.read(cx).summary_receiver_names(locale);
         let enabled = config.auto_enrich == AutoEnrich::New;
         let control = Switch::new("settings-auto-enrich")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
@@ -85,21 +83,82 @@ impl SettingsView {
                 i18n::t_in(locale, Key::SettingsSummariesAutoTitle),
                 (
                     "settings-auto-enrich-note",
-                    i18n::t_in(locale, Key::SettingsSummariesAutoNote),
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsSummariesAutoNote,
+                        &[("destinations", &destinations)],
+                    ),
                 ),
                 enabled,
                 control,
                 cx,
             ))
             .children(self.setting_notice("summary-mode", cx))
-            .when(no_active_provider, |el| {
-                el.child(kit::status_line(
-                    "summary-no-provider",
-                    StatusKind::Attention,
-                    i18n::t_in(locale, Key::SettingsSummariesAutoNeedsProvider),
-                    cx,
-                ))
-            })
+    }
+
+    fn render_auto_recorded_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
+        let config = self.state.read(cx).config();
+        let state = self.state.read(cx);
+        let destinations = state.summary_receiver_names(locale);
+        let enabled = state.summarizes_recorded_meetings();
+        let consented = (config.providers.values()).any(|p| p.is_consented());
+        let receivers = state.known_summary_receivers();
+        // What the user agrees to is what is on screen. Nobody named there is
+        // no confirmation: that press is refused and reads the names again.
+        let shown = match receivers {
+            Some(Ok(Some(receivers))) => receivers.confirmation.clone(),
+            _ => String::new(),
+        };
+        let unnamed = match receivers {
+            None => Some(kit::status_line(
+                "summary-provider-unread",
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::SettingsSummariesRecordedChecking),
+                cx,
+            )),
+            Some(Err(_)) => Some(kit::status_line(
+                "summary-provider-unread",
+                StatusKind::Failed,
+                i18n::t_in(locale, Key::SettingsSummariesRecordedUnknown),
+                cx,
+            )),
+            Some(Ok(None)) => Some(kit::status_line(
+                "summary-no-provider",
+                StatusKind::Attention,
+                i18n::t_in(locale, Key::SettingsSummariesAutoNeedsProvider),
+                cx,
+            )),
+            Some(Ok(Some(_))) => None,
+        };
+        let control = Switch::new("settings-auto-recorded")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(enabled)
+            .disabled(self.saving.contains("summary-recorded") || !(enabled || consented))
+            .on_change(cx.listener(move |this, checked, _, cx| {
+                this.set_auto_enrich_recorded(*checked, &shown, cx);
+            }));
+        kit::stack()
+            .items_stretch()
+            .w_full()
+            .gap(kit::SPACE_2)
+            .child(switch_setting(
+                "settings-auto-recorded-title",
+                "settings-auto-recorded-state",
+                i18n::t_in(locale, Key::SettingsSummariesRecordedTitle),
+                (
+                    "settings-auto-recorded-note",
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsSummariesRecordedNote,
+                        &[("destinations", &destinations)],
+                    ),
+                ),
+                enabled,
+                control,
+                cx,
+            ))
+            .children(self.setting_notice("summary-recorded", cx))
+            .children(unnamed)
     }
 
     pub(super) fn render_summary_instructions(
@@ -389,9 +448,20 @@ mod tests {
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         config.save(&paths.data_dir).unwrap();
-        let cli = TestCli::fake(|req, _| {
+        // The command line reads the settings file; this one follows the test.
+        let excluded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nobody = excluded.clone();
+        let cli = TestCli::fake(move |req, _| {
             let words = req.words();
             let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+            if second == "automatic-summaries" && !nobody.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return crate::test_support::cli_result_json(serde_json::json!({
+                    "providers": ["Claude"],
+                    "provider_confirmation": "synthetic-grant",
+                    "recorded_recipients": "synthetic-recipients"
+                }));
+            }
             if second == "list" {
                 return crate::test_support::cli_result_json(serde_json::json!({
                     "providers": [{
@@ -453,6 +523,7 @@ mod tests {
         });
 
         // Excluding the consented provider via profile.llm shows summary-no-provider and disables Bulk summary.
+        excluded.store(true, std::sync::atomic::Ordering::SeqCst);
         visual.update(|_, cx| {
             state.update(cx, |s, cx| {
                 let mut cfg = s.config().clone();

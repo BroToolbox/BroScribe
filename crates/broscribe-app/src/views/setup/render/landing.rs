@@ -274,17 +274,32 @@ impl SetupAssistant {
                 ));
             }
         }
-        if !self.detection_off {
-            let policy = self
-                .meeting_apps
-                .as_ref()
-                .and_then(|apps| apps.as_ref().ok())
-                .and_then(|apps| {
-                    ["auto", "ask"].into_iter().find(|policy| {
-                        apps.iter()
-                            .any(|app| app.policy.as_deref() == Some(*policy))
-                    })
-                });
+        let apps = self
+            .meeting_apps
+            .as_ref()
+            .and_then(|apps| apps.as_ref().ok());
+        let apps = apps.map_or(&[][..], Vec::as_slice);
+        for app in apps {
+            if self.policies_waiting.contains(&app.id) {
+                let waits = i18n::t(Key::SettingsRecordingMeetingPolicySavedRestart, cx);
+                how = how.child(kit::status_line(
+                    format!("setup-ready-waiting-{}", app.id),
+                    Attention,
+                    i18n::fmt(
+                        Key::RetentionItem,
+                        &[("name", &app.name), ("words", waits)],
+                        cx,
+                    ),
+                    cx,
+                ));
+            }
+        }
+        // Only what the agent does now: it runs and has loaded every rule.
+        if running && !self.detection_off && self.policies_waiting.is_empty() {
+            let policy = ["auto", "ask"].into_iter().find(|policy| {
+                apps.iter()
+                    .any(|app| app.policy.as_deref() == Some(*policy))
+            });
             if let Some(policy) = policy {
                 how = how.child(text_line(
                     "setup-ready-detection",

@@ -5,7 +5,7 @@ mod editor;
 mod filter_picker;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::time::Duration;
 
@@ -106,6 +106,14 @@ impl Surface {
         };
         self.view
             .update(cx, |view, cx| view.arrive(filters, advanced, window, cx));
+    }
+
+    pub(crate) fn follow_day(&self, cx: &mut Context<MainWindow>) {
+        self.view.update(cx, |view, cx| {
+            if view.active {
+                view.read(true, false, cx);
+            }
+        });
     }
 
     pub(crate) fn open_count(&self, cx: &gpui::App) -> Option<String> {
@@ -226,9 +234,10 @@ struct ActionsView {
     resume_focus: Option<Pane>,
     active: bool,
     revisions: (u64, u64),
+    /// Who receives summaries, as last drawn.
+    receivers: String,
     results_revision: Option<(u64, u64)>,
     read: Option<Task<()>>,
-    day_watch: Option<Task<()>>,
     read_error: Option<CopyKey>,
     write: Option<Task<()>>,
     undo: Option<UndoOffer>,
@@ -296,6 +305,13 @@ impl ActionsView {
                         this.read(true, false, cx);
                     }
                 }
+                // The empty page names who receives summaries, which can
+                // change in Settings, another window.
+                let receivers = state.read(cx).summary_receiver_names(this.locale);
+                if receivers != this.receivers {
+                    this.receivers = receivers;
+                    cx.notify();
+                }
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
                 InputEvent::Change => this.words_changed(true, cx),
@@ -335,9 +351,9 @@ impl ActionsView {
             resume_focus: None,
             active: false,
             revisions,
+            receivers: String::new(),
             results_revision: None,
             read: None,
-            day_watch: None,
             read_error: None,
             write: None,
             undo: None,
@@ -399,26 +415,6 @@ impl ActionsView {
         self.active = active;
         if active {
             self.read(true, false, cx);
-            // A window can stay on Actions overnight. Only refresh the
-            // filters, labels and editor when the local date changes.
-            let mut day = chrono::Local::now().date_naive();
-            self.day_watch = Some(cx.spawn(async move |view, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    let now = chrono::Local::now().date_naive();
-                    if day != now {
-                        day = now;
-                        if view
-                            .update(cx, |view, cx| view.read(true, false, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }));
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
                     self.pane = pane;
@@ -428,7 +424,6 @@ impl ActionsView {
                 }
             }
         } else {
-            self.day_watch = None;
             self.read = None;
             self.source = None;
         }
@@ -532,6 +527,9 @@ impl ActionsView {
                             if let Some(editor) = this.editor.as_mut() {
                                 editor.initial_owner(&results.catalog);
                             }
+                        }
+                        if results.catalog.is_empty() {
+                            (this.state).update(cx, |state, cx| state.ask_summary_receivers(cx));
                         }
                         this.results = Some(results);
                         this.results_revision = Some(revision);

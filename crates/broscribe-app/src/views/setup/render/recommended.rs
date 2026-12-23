@@ -265,6 +265,24 @@ impl SetupAssistant {
             Role::Label,
             i18n::t(Key::SetupStepsAppsIntro, cx),
         ));
+        let failed = |e: &CliError, cx: &Context<Self>| {
+            kit::retry_line(
+                "meeting-apps-state",
+                failure_text(
+                    i18n::t(Key::SetupStepsAppsFailed, cx),
+                    &sentence(&e.user_text_in(i18n::locale(cx))),
+                    "",
+                ),
+                cx,
+                |this, _, cx| {
+                    if matches!(this.meeting_apps, Some(Err(_))) {
+                        this.meeting_apps = None;
+                    }
+                    this.load_meeting_apps(cx);
+                    cx.notify();
+                },
+            )
+        };
         match &self.meeting_apps {
             None => {
                 el = el.child(crate::ui::kit::status_line(
@@ -275,22 +293,10 @@ impl SetupAssistant {
                 ))
             }
             Some(Err(e)) => {
-                el = el.child(crate::ui::kit::retry_line(
-                    "meeting-apps-state",
-                    failure_text(
-                        i18n::t(Key::SetupStepsAppsFailed, cx),
-                        &sentence(&e.user_text_in(i18n::locale(cx))),
-                        "",
-                    ),
-                    cx,
-                    |this, _, cx| {
-                        this.meeting_apps = None;
-                        this.load_meeting_apps(cx);
-                        cx.notify();
-                    },
-                ))
+                el = el.child(failed(e, cx));
             }
             Some(Ok(apps)) => {
+                el = el.children(self.meeting_apps_error.as_ref().map(|e| failed(e, cx)));
                 if let Some(notice) =
                     meeting_apps_notice_in(i18n::locale(cx), apps, self.detection_off)
                 {
@@ -310,15 +316,24 @@ impl SetupAssistant {
                         });
                 }
                 for app in apps.clone() {
-                    el = el.child(self.detect_choices(&app, cx)).children(
-                        self.policy_errors.get(&app.id).map(|e| {
+                    let waits = self.policies_waiting.contains(&app.id).then(|| {
+                        kit::status_line(
+                            format!("detect-waiting-{}", app.id),
+                            kit::StatusKind::Attention,
+                            i18n::t(Key::SettingsRecordingMeetingPolicySavedRestart, cx),
+                            cx,
+                        )
+                    });
+                    el = el
+                        .child(self.detect_choices(&app, cx))
+                        .children(waits)
+                        .children(self.policy_errors.get(&app.id).map(|e| {
                             error_line(
                                 format!("detect-error-{}", app.id),
                                 e.text_in(i18n::locale(cx)),
                                 cx,
                             )
-                        }),
-                    );
+                        }));
                 }
             }
         }
@@ -430,7 +445,7 @@ impl SetupAssistant {
                         this.set_detect_policy(id.clone(), policy, cx)
                     }),
                 )
-                .disabled(self.busy),
+                .disabled(self.saving()),
             );
         }
         line

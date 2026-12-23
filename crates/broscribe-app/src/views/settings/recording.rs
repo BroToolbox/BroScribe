@@ -4,27 +4,10 @@
 use broscribe_core::config::UiSpeakerNaming;
 use broscribe_platform::{HostPlatform, SystemSettingsOpener as _};
 
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key};
 
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::*;
-
-fn meeting_apps_notice_in(
-    locale: Locale,
-    apps: &[MeetingApp],
-    detection_off: bool,
-) -> Option<&'static str> {
-    if detection_off {
-        Some(i18n::t_in(
-            locale,
-            Key::SettingsRecordingMeetingAppsDetectionOff,
-        ))
-    } else if apps.is_empty() {
-        Some(i18n::t_in(locale, Key::SettingsRecordingMeetingAppsEmpty))
-    } else {
-        None
-    }
-}
 
 impl SettingsView {
     pub(super) fn append_recording_pane(
@@ -453,6 +436,18 @@ impl SettingsView {
 
     pub(super) fn render_meeting_apps(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
+        let failed = |cause: &CliError, cx: &Context<Self>| {
+            kit::retry_line(
+                "meeting-apps-error",
+                failure_text(
+                    i18n::t_in(locale, Key::FeedbackSettingsMeetingApps),
+                    &cause.user_text_in(locale),
+                    "",
+                ),
+                cx,
+                |this, _, cx| this.load_meeting_apps(cx),
+            )
+        };
         let apps = match &self.meeting_apps {
             None => {
                 let card =
@@ -475,16 +470,7 @@ impl SettingsView {
             }
             Some(Err(cause)) => {
                 let card =
-                    settings_card(cx).child(settings_card_row(false, cx).child(kit::retry_line(
-                        "meeting-apps-error",
-                        failure_text(
-                            i18n::t_in(locale, Key::FeedbackSettingsMeetingApps),
-                            &cause.user_text_in(locale),
-                            "",
-                        ),
-                        cx,
-                        |this, _, cx| this.load_meeting_apps(cx),
-                    )));
+                    settings_card(cx).child(settings_card_row(false, cx).child(failed(cause, cx)));
                 return settings_section(
                     "recording-meeting-apps",
                     i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
@@ -498,7 +484,7 @@ impl SettingsView {
             }
             Some(Ok(apps)) => apps,
         };
-        let notice = meeting_apps_notice_in(locale, apps, self.detection_off);
+        let notice = setup::meeting_apps_notice_in(locale, apps, self.detection_off);
         let mut card = settings_card(cx);
         for (index, app) in apps.iter().enumerate() {
             let id = app.id.clone();
@@ -531,7 +517,7 @@ impl SettingsView {
                 },
             )
             .searchable(false)
-            .disabled(status.is_some_and(|(kind, _)| *kind == StatusKind::Pending));
+            .disabled(self.policy_saving());
             let installed_key = match app.installed {
                 Some(true) => Key::SettingsRecordingAppInstalled,
                 Some(false) => Key::SettingsRecordingAppNotInstalled,
@@ -577,6 +563,7 @@ impl SettingsView {
                     cx,
                 ))
             })
+            .children(self.meeting_apps_error.as_ref().map(|e| failed(e, cx)))
             .when(!apps.is_empty(), |stack| stack.child(card));
         kit::stack()
             .flex_none()

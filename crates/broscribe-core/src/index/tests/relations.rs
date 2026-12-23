@@ -333,3 +333,132 @@ fn one_meetings_actions_are_only_its_own() {
     assert_eq!(ids(Some(M1)), ["a1"]);
     assert!(ids(Some("m-00dead")).is_empty());
 }
+
+#[test]
+fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
+    use crate::schema::{ActionStatus, ImportKind, ProcessingStatus};
+    let (_tmp, lib) = setup();
+    let mut ms = related_meetings();
+    let action = |id: &str, status: ActionStatus| serde_json::json!({"id": id, "text": format!("Synthetic {id}"), "status": status});
+    ms[0].enrichment = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "synthetic", "created_at": "2026-11-10T14:00:00Z",
+            "actions": [
+                action("a1", ActionStatus::Done),
+                action("a2", ActionStatus::Open),
+                action("a3", ActionStatus::Open),
+                action("a4", ActionStatus::Open),
+                action("a5", ActionStatus::Open),
+            ],
+        }))
+        .unwrap(),
+    );
+    // Written after Caio's line was corrected.
+    let revision = crate::ops::attribution_revision(&ms[0]);
+    ms[0].enrichment.as_mut().unwrap().attribution_revision = revision;
+    for m in &mut ms {
+        m.processing.status = ProcessingStatus::Done;
+    }
+    // Bruno is the user, who counts nowhere.
+    ms[1].speakers[1] = speaker(2, Some(CAIO), Assignment::Confirmed, 30.0, None);
+    let index = |ms: &[Meeting]| {
+        save(&lib, ms);
+        rebuild(&lib);
+    };
+    index(&ms);
+    let last = |known: &[&str], guests| {
+        let known = known.iter().map(|person| pid(person)).collect();
+        let now = ts("2026-11-20T09:00:00Z");
+        let idx = reader(&lib);
+        idx.last_shared_meeting(&known, guests, &now).unwrap()
+    };
+    let id = |known: &[&str], guests| last(known, guests).map(|last| last.meeting_id);
+    // M2 was a one-to-one with Caio.
+    assert_eq!(id(&[CAIO], 1), Some(mid(M2)));
+    assert_eq!(id(&[CAIO], 2), None, "one known guest and a stranger");
+    // M1 identifies Ana and Caio. In the newer M2, Ana is only a live name waiting for
+    // review.
+    let shared = last(&[ANA, CAIO], 2).unwrap();
+    assert_eq!(shared.meeting_id, mid(M1));
+    assert_eq!(shared.title.as_deref(), Some("Roadmap review"));
+    let open: Vec<_> = shared.open_actions.iter().map(|a| &*a.action_id).collect();
+    assert_eq!(open, ["a2", "a3", "a4"]);
+    assert_eq!(id(&[ANA, CAIO], 4), None, "as many strangers");
+    assert_eq!(id(&[ANA], 1), None, "one of the two in M1");
+    assert_eq!(id(&[], 0), None);
+
+    // A newer summary no longer has this action.
+    ms[0].enrichment.as_mut().unwrap().actions[1].stale = true;
+    index(&ms);
+    let open = last(&[ANA, CAIO], 2).unwrap().open_actions;
+    let open: Vec<_> = open.iter().map(|a| &*a.action_id).collect();
+    assert_eq!(open, ["a3", "a4", "a5"]);
+    ms[0].enrichment.as_mut().unwrap().stale = true;
+    index(&ms);
+    assert_eq!(last(&[ANA, CAIO], 2).unwrap().open_actions, []);
+
+    let m2 = ms[1].clone();
+    let user = || speaker(1, Some(BRUNO), Assignment::Confirmed, 200.0, None);
+    let caio = || speaker(2, Some(CAIO), Assignment::Confirmed, 30.0, None);
+    let ana = || speaker(3, Some(ANA), Assignment::Confirmed, 30.0, None);
+    let unnamed = || speaker(3, None, Assignment::None, 20.0, None);
+    let guest = Participant {
+        name: Some("Caio Demo".into()),
+        ..Default::default()
+    };
+    for (what, speakers, participants, fits) in [
+        (
+            "an extra voice without a name",
+            vec![user(), caio(), unnamed()],
+            vec![],
+            true,
+        ),
+        (
+            "an import without the user's voice",
+            vec![caio()],
+            vec![],
+            true,
+        ),
+        (
+            "a guest who was named later",
+            vec![caio()],
+            vec![guest],
+            true,
+        ),
+        (
+            "two others, one of them invited now",
+            vec![caio(), ana()],
+            vec![],
+            false,
+        ),
+        ("nobody identified", vec![unnamed()], vec![], false),
+    ] {
+        (ms[1].speakers, ms[1].participants) = (speakers, participants);
+        ms[1].source = match what.contains("import") {
+            true => Source::Import,
+            false => Source::Recording,
+        };
+        ms[1].live_attributions.clear();
+        index(&ms);
+        assert_eq!(id(&[CAIO], 1), fits.then(|| mid(M2)), "{what}");
+    }
+    ms[1] = m2.clone();
+    for status in [
+        ProcessingStatus::Queued,
+        ProcessingStatus::Analyzed,
+        ProcessingStatus::Provisional,
+        ProcessingStatus::Failed,
+    ] {
+        ms[1].processing.status = status;
+        index(&ms);
+        assert_eq!(id(&[CAIO], 1), None, "{status:?}");
+    }
+    ms[1] = m2.clone();
+    ms[1].import_kind = ImportKind::OtherAudio;
+    index(&ms);
+    assert_eq!(id(&[CAIO], 1), None, "other audio");
+    ms[1] = m2;
+    ms[1].started_at = ts("2026-11-21T09:00:00Z");
+    index(&ms);
+    assert_eq!(id(&[CAIO], 1), None, "a date still to come");
+}

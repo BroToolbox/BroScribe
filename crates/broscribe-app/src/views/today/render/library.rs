@@ -511,6 +511,16 @@ impl TodayView {
         Some(section)
     }
 
+    pub(super) fn owner_label<'a>(
+        &'a self,
+        item: &'a broscribe_core::index::ActionItem,
+        locale: i18n::Locale,
+    ) -> Option<&'a str> {
+        let owner = item.owner.as_deref()?;
+        let known = self.rows.as_ref().zip(item.owner_person_id.as_ref());
+        Some(known.map_or(owner, |(rows, id)| rows.names.display(id, owner, locale)))
+    }
+
     fn action_row(
         &self,
         i: usize,
@@ -571,14 +581,7 @@ impl TodayView {
                             .flex_wrap()
                             .items_center()
                             .gap(kit::SPACE_2)
-                            .when_some(item.owner.as_deref(), |row, owner| {
-                                let label = self
-                                    .rows
-                                    .as_ref()
-                                    .zip(item.owner_person_id.as_ref())
-                                    .map_or(owner, |(rows, id)| {
-                                        rows.names.display(id, owner, locale)
-                                    });
+                            .when_some(self.owner_label(item, locale), |row, label| {
                                 row.child(caption(("today-action-owner", i), label.to_owned(), cx))
                             })
                             .children(item.due.map(|date| {

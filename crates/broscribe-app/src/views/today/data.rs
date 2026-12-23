@@ -8,7 +8,8 @@ use broscribe_core::index::{
 };
 use broscribe_core::render::PeopleLookup;
 use broscribe_core::schema::{Meeting, Person};
-use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
+use broscribe_core::{Error, Library, MeetingId, PersonId, Result, fold, ops};
+use broscribe_integrations::calendar::Attendee;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::views::actions::data::meeting_title;
@@ -30,6 +31,8 @@ pub(super) struct LibraryRows {
     pub action_error: bool,
     pub review: Vec<ReviewNeed>,
     pub names: ReviewNames,
+    /// Whose each e-mail address is. One in several profiles is nobody's.
+    pub addresses: HashMap<String, Invitee>,
 }
 
 #[derive(Default)]
@@ -264,6 +267,19 @@ impl LibraryRows {
                 .find(|p| p.is_self && p.name.trim().is_empty())
                 .map(|p| p.id.clone()),
         };
+        let mut addresses = HashMap::new();
+        for person in &profiles {
+            let who = match person.is_self {
+                true => Invitee::Me,
+                false => Invitee::Known(person.id.clone()),
+            };
+            for email in &person.emails {
+                let owner = addresses.entry(fold(email)).or_insert(who.clone());
+                if *owner != who {
+                    *owner = Invitee::Unknown;
+                }
+            }
+        }
         let people = PeopleLookup::new(profiles);
         // Resolve every card from one folder scan. A missing or unreadable
         // meeting still gets its indexed row, just without a preview.
@@ -316,7 +332,21 @@ impl LibraryRows {
             action_error,
             review,
             names,
+            addresses,
         })
+    }
+
+    /// Only the guest's address counts: the agent's match may rest on a name alone.
+    pub fn invitee(rows: Option<&Self>, invitee: &Attendee) -> Invitee {
+        if invitee.is_self {
+            return Invitee::Me;
+        }
+        let known = rows.zip(invitee.email.as_deref());
+        let known = known
+            .map(|(rows, email)| (rows, fold(email)))
+            .filter(|key| !key.1.is_empty());
+        let known = known.and_then(|(rows, address)| rows.addresses.get(&address).cloned());
+        known.unwrap_or(Invitee::Unknown)
     }
 }
 
@@ -362,6 +392,14 @@ fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
         due_count: today.len(),
         today,
     })
+}
+
+/// Who an invitee is to the open library.
+#[derive(Clone, PartialEq)]
+pub(super) enum Invitee {
+    Me,
+    Known(PersonId),
+    Unknown,
 }
 
 fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {

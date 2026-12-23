@@ -777,6 +777,14 @@ fn mount(
     (view, visual)
 }
 
+/// [`mount_in_shell`] for a test of another page.
+pub(crate) fn window_with_actions(
+    state: Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> VisualTestContext {
+    mount_in_shell(state, cx).1.clone()
+}
+
 /// The Actions page in the app's own window, its toolbar and sidebar
 /// around it, for the Tab-through tests: every lap crosses the shell's stops
 /// too (round 15, council: Astra B, Fable #5).
@@ -883,6 +891,57 @@ fn r13_empty_actions_page_tab_reveals_its_action(cx: &mut TestAppContext) {
             "actions-page",
             &[],
         );
+    }
+}
+
+/// The empty page suggests automatic summaries, so it says who then receives
+/// each transcript.
+#[gpui::test]
+fn the_empty_page_names_who_receives_automatic_summaries(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let app = state_with_fake_cli(cx, dir.path(), lib, |_, _| {
+        Ok(json!({
+            "providers": ["Synthetic AI"],
+            "provider_confirmation": "synthetic-grant",
+            "recorded_recipients": "synthetic-recipients"
+        }))
+    });
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _watch = visual.update(|_, cx| {
+        let repaints = repaints.clone();
+        cx.observe(&view, move |_, _| repaints.set(repaints.get() + 1))
+    });
+    // Settings is another window, so the page stays open while they change.
+    for (provider, named) in [(false, "your AI provider"), (true, "Synthetic AI")] {
+        repaints.set(0);
+        app.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            if provider {
+                config.providers.insert(
+                    "synthetic-ai".into(),
+                    broscribe_core::config::ProviderConfig {
+                        enabled: true,
+                        consented_at: Some(broscribe_core::schema::now()),
+                        ..Default::default()
+                    },
+                );
+            }
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(repaints.get() > 0, provider, "only new names repaint it");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let body = tree.read(tree.find("actions-empty-body")).1;
+            assert!(
+                body.contains(&format!(
+                    "transcript of each meeting to {named} without asking again"
+                )),
+                "{body}"
+            );
+        });
     }
 }
 

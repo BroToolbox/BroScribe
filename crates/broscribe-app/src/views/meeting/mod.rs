@@ -44,7 +44,7 @@ mod follow_up;
 mod header;
 mod history;
 mod overview;
-mod recording_actions;
+pub(crate) mod recording_actions;
 use recording_actions::RecordingResult;
 mod render;
 mod saved_transcript;
@@ -4644,10 +4644,7 @@ impl MeetingView {
             }
             return;
         };
-        if self.transcript_row(index).is_none() {
-            self.set_transcript_speaker("", window, cx);
-        }
-        let Some(row) = self.transcript_row(index) else {
+        let Some(row) = self.unhidden_row(index, window, cx) else {
             return;
         };
         self.transcript_cursor = Some(row);
@@ -15368,6 +15365,103 @@ mod tests {
     }
 
     #[gpui::test]
+    fn overlapped_lines_share_one_filter_and_are_copied_with_their_mark(cx: &mut TestAppContext) {
+        use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
+        use gpui::component::input::Copy;
+        // Voices 1 and 3 each start with an uncertain overlap; line 2 is a
+        // corrected one.
+        let (handle, _, _, _, _dir) = open_edited(cx, |m, s| {
+            header_meeting(m, s);
+            for (n, start) in [(0, 20.), (2, 25.)] {
+                let mut clean = m.segments[n].clone();
+                clean.id = 10 + n as u32;
+                (clean.start, clean.end) = (start, start + 3.);
+                m.segments.push(clean);
+            }
+            for segment in &mut m.segments[..3] {
+                segment.speech_overlap = vec![[segment.start, segment.end]];
+            }
+            m.translations.insert(
+                "fr".into(),
+                TranscriptTranslation {
+                    target_lang: "fr".into(),
+                    provider: "fixture".into(),
+                    model: None,
+                    translated_at: now(),
+                    source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+                    segments: m
+                        .segments
+                        .iter()
+                        .map(|s| TranslatedSegment {
+                            segment_id: s.id,
+                            track: s.track.clone(),
+                            start: s.start,
+                            end: s.end,
+                            source_text_sha256: sha256_hex(s.text.as_bytes()),
+                            text: format!("Traduction {}", s.id),
+                        })
+                        .collect(),
+                },
+            );
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let keys = view.data().unwrap().transcript_speaker_keys.clone();
+                let first_lines: Vec<_> = keys.iter().map(|(_, ix)| *ix).collect();
+                assert_eq!(first_lines, [0, 1, 3, 4]);
+                view.set_transcript_speaker(&keys[0].0, window, cx);
+                assert_eq!(
+                    view.transcript_line_rows,
+                    [Some(0), None, Some(1), None, None]
+                );
+                view.set_transcript_speaker(&keys[2].0, window, cx);
+                assert_eq!(view.transcript_line_rows, [None, None, None, Some(0), None]);
+                view.set_transcript_speaker("", window, cx);
+            })
+            .unwrap();
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let name = format!(
+                "Ana Silva ({})",
+                i18n::t_in(locale, Key::MeetingVoiceOverlap)
+            );
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.select_translation("", window, cx);
+                    view.select_transcript_row(1, window, cx);
+                })
+                .unwrap();
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            handle
+                .update(&mut visual, |_, window, cx| {
+                    window.dispatch_action(Box::new(Copy), cx)
+                })
+                .unwrap();
+            assert_eq!(
+                visual.read_from_clipboard().unwrap().text().unwrap(),
+                format!("0:10 {name}: line 2")
+            );
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.select_translation("fr", window, cx);
+                    view.copy_transcript(cx);
+                })
+                .unwrap();
+            let copied = visual.read_from_clipboard().unwrap().text().unwrap();
+            assert_eq!(
+                copied.lines().nth(1).unwrap(),
+                format!("[00:00:10] {name}: Traduction 2")
+            );
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("line-item-1")).1,
+                format!("0:10 {name} Traduction 2")
+            );
+        }
+    }
+
+    #[gpui::test]
     fn clicking_words_in_a_long_turn_seeks_to_their_segment(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("synthetic.m4a");
@@ -16234,7 +16328,10 @@ mod lane_tests {
     #[gpui::test]
     fn adjacent_line_merge_restores_both_lines_on_undo(cx: &mut TestAppContext) {
         let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
-        let before = meeting.read_with(visual, |v, _| v.data.as_ref().unwrap().lines.len());
+        let (before, third) = meeting.read_with(visual, |v, _| {
+            let lines = &v.data.as_ref().unwrap().lines;
+            (lines.len(), saved_transcript::line_speaker_key(&lines[2]))
+        });
         meeting.update_in(visual, |v, w, cx| {
             v.set_tab(MeetingTab::Transcript, cx);
             // In a wide window the speaker rail can be active while the
@@ -16256,9 +16353,12 @@ mod lane_tests {
             v.commit_merge(ops::MergeKeep::First, w, cx);
             // The focused button is gone even if the write later fails.
             assert_eq!(v.focused_transcript_row(w), Some(0));
+            // A filter chosen while the merge is being saved stays.
+            v.set_transcript_speaker(&third, w, cx);
         });
         visual.run_until_parked();
         meeting.read_with(visual, |v, _| {
+            assert_eq!(v.transcript_speaker, third);
             assert!(
                 v.last_notice().is_some_and(Notice::succeeded),
                 "{:?}",
@@ -17274,7 +17374,14 @@ mod lane_tests {
             assert_eq!(view.focused_transcript_row(window), Some(0));
         });
 
-        // Re-open, adjust split point with arrow keys, and split into a new voice.
+        // Re-open, adjust split point with arrow keys, and split into a new
+        // voice, which the filter on the line's own voice would hide.
+        meeting.update_in(visual, |view, window, cx| {
+            let key = saved_transcript::line_speaker_key(&view.data().unwrap().lines[0]);
+            view.set_transcript_speaker(&key, window, cx);
+            view.select_transcript_row(0, window, cx);
+        });
+        draw(visual);
         visual.simulate_keystrokes("s");
         visual.run_until_parked();
         draw(visual);

@@ -2801,9 +2801,11 @@ fn merge_metadata(
     if let Some(t) = &entry.title
         && m.title_source
             .is_none_or(|source| source == schema::TitleSource::File)
-        && m.title
-            .as_ref()
-            .is_none_or(|cur| derived_titles.contains(cur))
+        // A title without a source was suggested by a summary.
+        && (m.title_source.is_none()
+            || m.title
+                .as_ref()
+                .is_none_or(|cur| derived_titles.contains(cur)))
     {
         m.title = Some(t.clone());
         m.title_source = Some(schema::TitleSource::User);

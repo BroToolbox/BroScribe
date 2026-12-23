@@ -332,6 +332,77 @@ impl CalendarEvent {
     }
 }
 
+/// Whether the rest of a link starts with, or in a query has, the name of a meeting.
+type IsName = fn(&str) -> bool;
+
+/// What comes before that name in each service's links, and what it looks like, *verify*.
+const MEETINGS: [(&str, &str, IsName); 10] = [
+    ("meet", "/", |rest| {
+        first(rest).split('-').map(str::len).eq([3, 4, 3])
+    }),
+    ("teams", "/l/meetup-join/", named),
+    ("teams", "/meet/", named),
+    ("webex", "/j.php?", |rest| {
+        let mut query = rest.split('#').next().unwrap_or_default().split('&');
+        query.any(|part| part.strip_prefix("mtid=").is_some_and(named))
+    }),
+    ("webex", "/join/", named),
+    ("webex", "/meet/", named),
+    ("zoom", "/j/", numbered),
+    ("zoom", "/my/", named),
+    ("zoom", "/s/", numbered),
+    ("zoom", "/w/", numbered),
+];
+
+fn first(rest: &str) -> &str {
+    rest.split(['/', '?', '#', '&']).next().unwrap_or_default()
+}
+
+fn named(rest: &str) -> bool {
+    first(rest).bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn numbered(rest: &str) -> bool {
+    named(rest) && first(rest).bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The link a Join button may open for `app`. Anyone can send an invitation, so it must be
+/// `https` to a host of that service, with only URL characters, no user name and no other
+/// port. A link to a meeting comes before the service's other pages.
+pub(crate) fn join_link<'a>(links: &'a [String], app: &str) -> Option<&'a str> {
+    let parts = |link: &'a String| {
+        let (scheme, rest) = link.split_once("://")?;
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (host, path) = rest.split_at(end);
+        Some((scheme, host.strip_suffix(":443").unwrap_or(host), path))
+    };
+    let safe = |link: &&'a String| {
+        let only = |text: &str, marks: &[u8]| {
+            let mut bytes = text.bytes();
+            bytes.all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
+        };
+        parts(link).is_some_and(|(scheme, host, path)| {
+            scheme.eq_ignore_ascii_case("https")
+                && host
+                    .split('.')
+                    .all(|label| named(label) && only(label, b"-"))
+                && host_app(&host.to_ascii_lowercase()) == Some(app)
+                && only(path, b"-._~:/?#@!$&'()*+,;=%")
+        })
+    };
+    let meeting = |link: &&'a String| {
+        let path = parts(link).map_or(String::new(), |(.., path)| path.to_ascii_lowercase());
+        let mut known = MEETINGS.iter().filter(|(service, ..)| *service == app);
+        known.any(|(_, before, is_name)| {
+            let found = path.split_once(before);
+            found.is_some_and(|(site, rest)| !site.contains(['?', '#']) && is_name(rest))
+        })
+    };
+    let mut safe = links.iter().filter(safe);
+    let first = safe.clone().next();
+    safe.find(meeting).or(first).map(String::as_str)
+}
+
 pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
     links.iter().find_map(|l| {
         let authority = l.split_once("://")?.1.split(['/', '?', '#']).next()?;
@@ -341,19 +412,22 @@ pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
             .split(':')
             .next()?
             .to_ascii_lowercase();
-        if host == "teams.microsoft.com" || host == "teams.live.com" {
-            Some("teams")
-        } else if host == "meet.google.com" {
-            Some("meet")
-        } else if host == "zoom.us" || host.ends_with(".zoom.us") {
-            Some("zoom")
-        } else if host == "webex.com" || host.ends_with(".webex.com") {
-            Some("webex")
-        } else {
-            None
-        }
-        .map(str::to_owned)
+        host_app(&host).map(str::to_owned)
     })
+}
+
+fn host_app(host: &str) -> Option<&'static str> {
+    if host == "teams.microsoft.com" || host == "teams.live.com" {
+        Some("teams")
+    } else if host == "meet.google.com" {
+        Some("meet")
+    } else if host == "zoom.us" || host.ends_with(".zoom.us") {
+        Some("zoom")
+    } else if host == "webex.com" || host.ends_with(".webex.com") {
+        Some("webex")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

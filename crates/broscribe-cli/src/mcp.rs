@@ -936,7 +936,7 @@ enum TranscriptFormatParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TranscriptParams {
     meeting_id: String,
-    /// Filter by speaker ID (`S2`), person, or shown label (`Voice 2`).
+    /// Speaker ID (`S2`), person or shown label (`Voice 2`, `Overlapping speech`).
     #[serde(default)]
     speaker: Option<String>,
     /// Include lines ending after this time (hh:mm:ss, mm:ss, or seconds).

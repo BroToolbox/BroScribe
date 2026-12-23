@@ -44,7 +44,8 @@ use crate::jobs::{
 };
 use crate::learning::{Recheck, read_recheck_in};
 use crate::views::generate::{
-    GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, list_providers,
+    GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, ReceiversAnswer,
+    list_providers, read_summary_receivers,
 };
 use crate::views::library::pages::{MeetingSearch, PageJob, PageOutcome};
 use crate::views::removal_result::LeftInPlace;
@@ -644,6 +645,16 @@ impl MeetingDeletion {
     }
 }
 
+/// Who receives automatic summaries: the last answer, what the latest one was
+/// asked for (the `providers_revision` and their order), and the read in
+/// progress.
+#[derive(Default)]
+struct SummaryReceiversLookup {
+    last: Option<ReceiversAnswer>,
+    read_for: Option<(u64, Vec<String>)>,
+    reading: Option<Task<()>>,
+}
+
 pub struct AppState {
     paths: ResolvedPaths,
     config: Config,
@@ -707,6 +718,7 @@ pub struct AppState {
     generation_providers: Option<(u64, ProviderLookup)>,
     /// Counts changes of `config.providers`, so views need not compare them.
     providers_revision: u64,
+    summary_receivers: SummaryReceiversLookup,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
     model_catalog: Entity<crate::model_catalog::ModelCatalog>,
@@ -884,6 +896,7 @@ impl AppState {
             provider_writes: BTreeSet::new(),
             generation_providers: None,
             providers_revision: 0,
+            summary_receivers: SummaryReceiversLookup::default(),
             last_generation: None,
             model_downloads,
             model_catalog,
@@ -1122,6 +1135,11 @@ impl AppState {
             if self.search.generation() > 0 {
                 self.rerun_search_if_visible(cx);
             }
+        }
+        if (self.summary_receivers.read_for.as_ref()).is_some_and(|(providers, order)| {
+            *providers != self.providers_revision || *order != self.config.profile.llm
+        }) {
+            self.read_summary_receivers(cx);
         }
         cx.notify();
     }
@@ -1986,6 +2004,65 @@ impl AppState {
         {
             self.generation_providers = None;
         }
+    }
+
+    /// Reads again who receives automatic summaries, for every page that
+    /// names them. The last answer stays until the new one is there.
+    pub(crate) fn read_summary_receivers(&mut self, cx: &mut Context<Self>) {
+        self.summary_receivers.read_for =
+            Some((self.providers_revision, self.config.profile.llm.clone()));
+        if !(self.config.providers.values()).any(|p| p.is_consented()) {
+            self.summary_receivers.reading = None;
+            self.answer_summary_receivers(Ok(None), cx);
+            return;
+        }
+        let read = read_summary_receivers(self, cx);
+        self.summary_receivers.reading = Some(cx.spawn(async move |this, cx| {
+            let answer = read.await;
+            let _ = this.update(cx, |this, cx| this.answer_summary_receivers(answer, cx));
+        }));
+    }
+
+    pub(crate) fn answer_summary_receivers(
+        &mut self,
+        answer: ReceiversAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        self.summary_receivers.last = Some(answer);
+        cx.notify();
+    }
+
+    /// The same for a page that only names them: once, since later changes of
+    /// the settings and the registry read them again.
+    pub(crate) fn ask_summary_receivers(&mut self, cx: &mut Context<Self>) {
+        if self.summary_receivers.read_for.is_none() {
+            self.read_summary_receivers(cx);
+        }
+    }
+
+    /// The last answer, `None` before the first.
+    pub(crate) fn known_summary_receivers(&self) -> Option<&ReceiversAnswer> {
+        self.summary_receivers.last.as_ref()
+    }
+
+    /// Their names for a note, or "your AI provider" while none is known.
+    pub(crate) fn summary_receiver_names(&self, locale: i18n::Locale) -> String {
+        match self.known_summary_receivers() {
+            Some(Ok(Some(receivers))) => receivers.names.clone(),
+            _ => i18n::t_in(locale, i18n::Key::SettingsSummariesYourProvider).to_owned(),
+        }
+    }
+
+    /// Whether recorded meetings are summarized on their own: approved, and
+    /// for the providers that receive them now. While nobody can say who
+    /// those are, whether they are approved at all.
+    pub(crate) fn summarizes_recorded_meetings(&self) -> bool {
+        (self.config.recorded_approval()).is_some_and(|(_, approved)| {
+            match self.known_summary_receivers() {
+                Some(Ok(now)) => now.as_ref().is_some_and(|now| now.recipients == approved),
+                _ => true,
+            }
+        })
     }
 
     pub(crate) fn provider_name(&self, id: &str) -> Option<&str> {
@@ -3120,6 +3197,9 @@ impl AppState {
             self.model_catalog.update(cx, |catalog, cx| {
                 catalog.schedule_refresh_for_model_mutation(cx);
             });
+            if self.summary_receivers.read_for.is_some() {
+                self.read_summary_receivers(cx);
+            }
         }
         if changes.is_queue_records_only() {
             self.refresh_activity_queue_records(cx);
@@ -3346,6 +3426,10 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn deferred_wakeup_at(&self) -> Option<DateTime<FixedOffset>> {
         self.deferred_wakeup.as_ref().map(|w| w.at)
+    }
+
+    pub(crate) fn now(&self) -> DateTime<FixedOffset> {
+        (self.clock)()
     }
 
     #[cfg(test)]

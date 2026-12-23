@@ -1,11 +1,15 @@
+use std::collections::{BTreeSet, HashMap};
+
+use broscribe_core::PersonId;
 use broscribe_core::calendar::EventRecordingPolicy;
+use broscribe_core::index::Index;
 use broscribe_integrations::calendar::upcoming::UpcomingEvent;
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use gpui::component::ActiveTheme as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, AppContext as _, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    Role, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use super::{body, caption, column, label, row, section};
@@ -16,20 +20,43 @@ use crate::ui::kit::{
 };
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, format, text_line};
-use crate::views::today::{Calendar, Feedback, TodayView, data::attendee_hue};
+use crate::views::actions::data::meeting_title;
+use crate::views::today::data::{Invitee, LibraryRows, attendee_hue};
+use crate::views::today::{Calendar, Feedback, TodayView};
 
 impl Calendar {
-    fn upcoming(&self, now: chrono::DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
-        let events = match self {
-            Self::Current(calendar) => calendar.events.as_slice(),
-            _ => &[],
+    /// Today's events that have started, and the next one unless it hides behind them.
+    fn shown(&self, now: DateTime<Utc>) -> (Vec<&UpcomingEvent>, Option<&UpcomingEvent>) {
+        let today = |event: &&UpcomingEvent| {
+            event.start.with_timezone(&Local).date_naive() == now.with_timezone(&Local).date_naive()
         };
-        events.iter().filter(move |event| event.start >= now)
+        let earlier = self.events().iter();
+        let earlier = earlier.filter(|event| event.start < now && today(event));
+        let earlier: Vec<_> = earlier.collect();
+        let next = self.upcoming(now).next();
+        let next = next.filter(|event| earlier.is_empty() || today(event));
+        (earlier, next)
+    }
+
+    fn events(&self) -> &[UpcomingEvent] {
+        match self {
+            Self::Current(calendar) => &calendar.events,
+            _ => &[],
+        }
+    }
+
+    fn upcoming(&self, now: DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
+        self.events().iter().filter(move |event| event.start >= now)
     }
 }
 
 impl TodayView {
-    pub(super) fn dismiss_expired_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_expired_policy(
+        &mut self,
+        now: DateTime<Utc>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let open = self.policy_popover.is_open(cx);
         // A meeting can start while its override is in flight. Keep the
         // target until the reply tells us whether there is an alert to reveal.
@@ -38,7 +65,7 @@ impl TodayView {
         }
         let current = self
             .calendar
-            .upcoming(Utc::now())
+            .upcoming(now)
             .next()
             .and_then(|event| event.event_id.as_deref());
         if current.is_none() || current != self.policy_target.as_deref() {
@@ -56,33 +83,157 @@ impl TodayView {
         }
     }
 
-    pub(super) fn next(&self, window: &Window, cx: &Context<Self>) -> gpui::Stateful<Div> {
+    /// Follows what the agenda shows: a focus target per Join and guest, and "Last time".
+    pub(super) fn sync_next(
+        &mut self,
+        now: DateTime<Utc>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut old = std::mem::take(&mut self.agenda_focus);
+        let (earlier, next) = self.calendar.shown(now);
+        let guests = next.map(|event| self.guests(event)).unwrap_or_default();
+        let joins = earlier.into_iter().chain(next);
+        let joins = joins.filter(|event| event.end > now && event.join_link().is_some());
+        let buttons = joins.map(|event| join_id(&self.calendar, event));
+        let buttons = buttons.chain(guests.0.iter().map(guest_id));
+        let focus: HashMap<_, _> = buttons
+            .map(|id| {
+                let focus = old.remove(&id).unwrap_or_else(|| cx.focus_handle());
+                (id, focus)
+            })
+            .collect();
+        self.agenda_focus = focus;
+        if old.values().any(|focus| focus.is_focused(window)) {
+            self.next_focus.focus(window, cx);
+        }
+        // An answer about other guests goes at once, also one still to come. The same guests
+        // keep theirs while the library is read again, so that nothing on the page moves.
+        let asked = self.last_time_for.as_ref();
+        if asked.is_some_and(|(_, asked)| *asked != guests) {
+            (self.last_time, self.last_time_for, self.last_time_read) = (None, None, None);
+        }
+        // The rows, once read, prove that the index is current.
+        let wanted = self.rows.as_ref().map(|_| (self.library_reads, guests));
+        if self.library_read.is_some() || wanted == self.last_time_for {
+            return;
+        }
+        self.last_time_for = wanted.clone();
+        self.last_time_read = wanted
+            .filter(|(_, (known, guests))| 2 * known.len() > *guests)
+            .map(|(_, (known, guests))| {
+                let root = self.state.read(cx).library().root().to_owned();
+                let read = cx.background_spawn(async move {
+                    let index = Index::open_unmigrated(&root)?;
+                    index.last_shared_meeting(&known, guests, &now.fixed_offset())
+                });
+                cx.spawn(async move |view, cx| {
+                    let last = read.await.unwrap_or_else(|error| {
+                        tracing::warn!(code = error.code(), "reading the last shared meeting");
+                        None
+                    });
+                    let _ = view.update(cx, |view, cx| {
+                        view.last_time = last;
+                        cx.notify();
+                    });
+                })
+            });
+    }
+
+    /// The guests known to the library, and how many guests there are. The user is no guest.
+    fn guests(&self, event: &UpcomingEvent) -> (BTreeSet<PersonId>, usize) {
+        let (mut known, mut unknown) = (BTreeSet::new(), 0);
+        for invitee in &event.attendees {
+            match LibraryRows::invitee(self.rows.as_ref(), &invitee.attendee) {
+                Invitee::Known(person) => drop(known.insert(person)),
+                Invitee::Unknown => unknown += 1,
+                Invitee::Me => {}
+            }
+        }
+        let guests = known.len() + unknown;
+        (known, guests)
+    }
+
+    fn last_time(&self, cx: &Context<Self>) -> Option<Div> {
+        let last = self.last_time.as_ref()?;
+        let locale = i18n::locale(cx);
+        let title = meeting_title(last.title.as_deref(), locale);
+        let date = format::local_date_in(locale, &last.started_at);
+        let id = last.meeting_id.clone();
+        let link = kit::text_action(
+            format!("today-last-time-{id}"),
+            i18n::fmt(Key::TodayLastTime, &[("title", title), ("date", &date)], cx),
+            cx,
+            move |view, _, cx| view.open_meeting(id.clone(), cx),
+        );
+        let actions = last.open_actions.iter().enumerate().map(|(ix, item)| {
+            let text = match self.owner_label(item, locale) {
+                Some(owner) => format!("{} · {owner}", item.text),
+                None => item.text.clone(),
+            };
+            caption(("today-last-action", ix), text, cx).role(Role::ListItem)
+        });
+        let open = i18n::t(Key::TodayLastTimeOpen, cx);
+        Some(
+            column(kit::SPACE_1)
+                .child(link)
+                .when(!last.open_actions.is_empty(), |el| {
+                    el.child(caption("today-last-open", open, cx)).child(
+                        column(kit::SPACE_1)
+                            .id("today-last-actions")
+                            .role(Role::List)
+                            .aria_label(open)
+                            .children(actions),
+                    )
+                }),
+        )
+    }
+
+    fn join_action(&self, event: &UpcomingEvent, cx: &Context<Self>) -> Option<Div> {
+        let link = event.join_link()?.to_owned();
+        let id = join_id(&self.calendar, event);
+        let failed = self.join_failed.as_ref() == Some(&id);
+        let name = event_title(event, cx);
+        let name = i18n::fmt(Key::TodayJoinEvent, &[("event", name)], cx);
+        let style = ActionStyle {
+            size: ActionSize::Small,
+            ..ActionStyle::default()
+        };
+        let focus = self.agenda_focus.get(&id)?;
+        let words = i18n::t(Key::TodayJoin, cx);
+        let button = kit::design_button(id.clone(), words, style, cx, move |view, _, cx| {
+            view.join(id.clone(), link.clone(), cx)
+        });
+        Some(
+            column(kit::SPACE_1)
+                .child(button.track_focus(focus).accessibility_label(name))
+                .when(failed, |el| {
+                    el.child(kit::status_line(
+                        "today-join-failed",
+                        StatusKind::Failed,
+                        i18n::t(Key::TemplatesLinkFailed, cx),
+                        cx,
+                    ))
+                }),
+        )
+    }
+
+    pub(super) fn next(
+        &self,
+        now: DateTime<Utc>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
         let padding = if self.layout.compact() {
             kit::SPACE_3
         } else {
             kit::SPACE_4
         };
-        let now = Utc::now();
-        let mut events = self.calendar.upcoming(now);
-        let first = events.next();
-        let local_day = now.with_timezone(&chrono::Local).date_naive();
-        let earlier: Vec<_> = match &self.calendar {
-            Calendar::Current(calendar) => calendar
-                .events
-                .iter()
-                .filter(|event| {
-                    event.start < now && event.start.with_timezone(&Local).date_naive() == local_day
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let (earlier, first) = self.calendar.shown(now);
+        let local_day = now.with_timezone(&Local).date_naive();
         let agenda_today = !earlier.is_empty()
-            || first.is_some_and(|event| {
-                event.start.with_timezone(&chrono::Local).date_naive() == local_day
-            });
-        let first = first.filter(|event| {
-            earlier.is_empty() || event.start.with_timezone(&Local).date_naive() == local_day
-        });
+            || first
+                .is_some_and(|event| event.start.with_timezone(&Local).date_naive() == local_day);
         // A refresh after a refusal can fail or remove the event.
         // Keep that alert in Next, never on a different event's card.
         let (card, alert) = match &self.policy_feedback {
@@ -154,7 +305,9 @@ impl TodayView {
                                                     view.open_meeting(id.clone(), cx)
                                                 },
                                             ))
-                                        })),
+                                        }))
+                                        // People also join just after the start.
+                                        .children(self.join_action(event, cx)),
                                 )
                         })),
                 )
@@ -238,25 +391,43 @@ impl TodayView {
             );
         };
 
+        let mut buttons = BTreeSet::new();
         let attendees = first
             .attendees
             .iter()
             .enumerate()
             .filter_map(|(i, attendee)| {
-                let identity = if attendee.attendee.is_self {
-                    AvatarIdentity::Me
-                } else {
-                    AvatarIdentity::Person {
-                        name: attendee
-                            .attendee
-                            .name
-                            .as_deref()
-                            .filter(|name| !name.trim().is_empty())
-                            .or(attendee.attendee.email.as_deref())?,
-                        hue: attendee_hue(attendee.person_id.as_ref()),
-                    }
+                let label = |identity| {
+                    Some(kit::person_chip(("today-invitee", i), identity, cx).into_any_element())
                 };
-                Some(kit::person_chip(("today-invitee", i), identity, cx))
+                let person = match LibraryRows::invitee(self.rows.as_ref(), &attendee.attendee) {
+                    Invitee::Me => return label(AvatarIdentity::Me),
+                    Invitee::Known(person) => Some(person),
+                    Invitee::Unknown => None,
+                };
+                let name = attendee
+                    .attendee
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or(attendee.attendee.email.as_deref())?;
+                let identity = AvatarIdentity::Person {
+                    name,
+                    hue: attendee_hue(person.as_ref()),
+                };
+                // Someone invited under two addresses gets one button.
+                let Some(person) = person.filter(|person| buttons.insert(person.clone())) else {
+                    return label(identity);
+                };
+                let id = guest_id(&person);
+                let focus = self.agenda_focus.get(&id)?;
+                let open = i18n::fmt(Key::MeetingHeaderOpenPerson, &[("name", name)], cx);
+                let chip =
+                    kit::person_chip_button(id, identity, open, focus, cx, move |view, _, cx| {
+                        view.state
+                            .update(cx, |state, cx| state.open_person(person.clone(), cx));
+                    });
+                Some(chip.into_any_element())
             });
         let mut policy = div()
             .flex()
@@ -269,7 +440,10 @@ impl TodayView {
                 self.policy_trigger(first, id, window, cx),
             ));
         }
-        let later: Vec<_> = events
+        let later: Vec<_> = self
+            .calendar
+            .upcoming(now)
+            .skip(1)
             .take_while(|event| {
                 event.start.with_timezone(&chrono::Local).date_naive()
                     == first.start.with_timezone(&chrono::Local).date_naive()
@@ -313,6 +487,7 @@ impl TodayView {
                             )
                             .child(event_date("today-next-time", first, true, cx)),
                     )
+                    .children(self.join_action(first, cx))
                     .child(
                         div()
                             .id("today-invited")
@@ -329,6 +504,7 @@ impl TodayView {
                             })
                             .children(attendees),
                     )
+                    .children(self.last_time(cx))
                     .child(policy)
                     .children(card.map(line)),
             )
@@ -459,6 +635,24 @@ impl TodayView {
             cx,
         )
     }
+}
+
+/// The same button wherever the agenda lists the event, and never another's: calendar
+/// copies can share an ID with other starts, or have none.
+fn join_id(calendar: &Calendar, event: &UpcomingEvent) -> String {
+    fn name(event: &UpcomingEvent) -> &str {
+        let id = event.event_id.as_deref();
+        id.or(event.title.as_deref()).unwrap_or_default()
+    }
+    let (id, start) = (name(event), event.start);
+    let before = calendar.events().iter();
+    let before = before.take_while(|other| !std::ptr::eq(*other, event));
+    let copy = before.filter(|other| (name(other), other.start) == (id, start));
+    format!("today-join-{id}-{start}-{}", copy.count())
+}
+
+fn guest_id(person: &PersonId) -> String {
+    format!("today-guest-{person}")
 }
 
 fn event_title<'a>(event: &'a UpcomingEvent, cx: &App) -> &'a str {

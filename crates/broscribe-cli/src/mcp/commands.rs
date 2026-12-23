@@ -247,6 +247,21 @@ fn check_command(command: &Command) -> Result<()> {
             "That operation is unavailable through MCP.".into(),
         ));
     }
+    if matches!(
+        command,
+        Command::Settings {
+            action: SettingsCmd::AutomaticSummaries {
+                recorded: Some(OnOff::On),
+                ..
+            }
+        }
+    ) {
+        return Err(Error::Unsupported(
+            "Only the user can turn on automatic summaries of recorded meetings, in Settings > \
+             Summaries and AI or with `broscribe settings automatic-summaries --recorded on`."
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -416,6 +431,7 @@ mod tests {
             &["import", "./synthetic.wav", "--enrich"],
             &["settings", "import-handling", "move"],
             &["settings", "consent-reminder", "off"],
+            &["settings", "automatic-summaries", "--recorded", "on"],
             &["models", "pull", "synthetic", "--allow-unverified-license"],
             &["models", "remove", "synthetic", "--yes"],
         ] {
