@@ -2909,7 +2909,7 @@ impl SettingsView {
                         {
                             app.policy = Some(policy);
                         }
-                        if v["daemon_reloaded"] == false {
+                        if setup::policy_waits_for_restart(&v) {
                             Some((
                                 StatusKind::Attention,
                                 SettingNotice::Done(

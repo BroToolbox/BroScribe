@@ -2015,7 +2015,7 @@ pub fn detection_off(v: &serde_json::Value) -> bool {
 
 /// The line shown above the Meeting apps rule list, if any: detection being
 /// off takes precedence over an empty list.
-fn meeting_apps_notice_in(
+pub fn meeting_apps_notice_in(
     locale: Locale,
     apps: &[MeetingApp],
     detection_off: bool,
@@ -2030,6 +2030,12 @@ fn meeting_apps_notice_in(
     } else {
         None
     }
+}
+
+/// Whether a saved rule waits for the recording agent's next start: the
+/// running agent did not reload it.
+pub fn policy_waits_for_restart(v: &serde_json::Value) -> bool {
+    v["daemon_reloaded"].as_bool() == Some(false)
 }
 
 /// `detect policy <app> <policy>` (the CLI saves it and reloads the agent).
@@ -2678,6 +2684,8 @@ pub struct SetupAssistant {
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
     /// `detect status` answered `enabled: false`.
     detection_off: bool,
+    /// The newest `detect status` read; an older one's answer is dropped.
+    meeting_apps_generation: u64,
     policy_errors: BTreeMap<String, Outcome>,
 
     // Storage
@@ -2991,6 +2999,7 @@ impl SetupAssistant {
             providers,
             meeting_apps: None,
             detection_off: false,
+            meeting_apps_generation: 0,
             policy_errors: BTreeMap::new(),
             retention_days,
             retention,
@@ -5528,6 +5537,8 @@ impl SetupAssistant {
     // ---- Meeting apps ----
 
     fn load_meeting_apps(&mut self, cx: &mut Context<Self>) {
+        self.meeting_apps_generation += 1;
+        let generation = self.meeting_apps_generation;
         let task = self
             .state
             .read(cx)
@@ -5535,6 +5546,9 @@ impl SetupAssistant {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.meeting_apps_generation != generation {
+                    return;
+                }
                 this.detection_off = result.as_ref().is_ok_and(detection_off);
                 this.meeting_apps = Some(result.map(|v| parse_meeting_apps(&v)));
                 cx.notify();
@@ -5560,11 +5574,17 @@ impl SetupAssistant {
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(v) => {
                         if let Some(Ok(apps)) = this.meeting_apps.as_mut()
                             && let Some(row) = apps.iter_mut().find(|a| a.id == app)
                         {
                             row.policy = Some(policy.to_owned());
+                        }
+                        if policy_waits_for_restart(&v) {
+                            this.policy_errors.insert(
+                                app,
+                                Outcome::Done(Key::SettingsRecordingMeetingPolicySavedRestart),
+                            );
                         }
                     }
                     Err(e) => {
@@ -5577,6 +5597,8 @@ impl SetupAssistant {
                         );
                     }
                 }
+                // A read asked for before now may predate the change.
+                this.load_meeting_apps(cx);
                 cx.notify();
             })
             .ok();
@@ -12367,6 +12389,69 @@ mod tests {
                 Some(crate::ui::windows::title("Recording").as_str())
             );
         }
+        /// Each seed runs the read and the save in another order.
+        #[gpui::test(iterations = 20)]
+        fn a_saved_meeting_app_rule_stays_and_says_when_it_waits_for_a_restart(
+            cx: &mut TestAppContext,
+        ) {
+            use std::sync::Mutex;
+            let dir = tempfile::tempdir().unwrap();
+            // The saved rule, and whether the agent reloads it.
+            let agent = Arc::new(Mutex::new(("auto".to_owned(), false)));
+            let state = state_with_fake_cli(cx, dir.path(), {
+                let agent = agent.clone();
+                move |req, _| {
+                    let joined = req.joined();
+                    let mut agent = agent.lock().unwrap();
+                    if let Some((_, policy)) = joined.split_once("detect policy mock ") {
+                        agent.0 = policy.to_owned();
+                        Ok(serde_json::json!({"daemon_reloaded": agent.1}))
+                    } else if joined.contains("detect status") {
+                        Ok(serde_json::json!({"apps": [
+                            {"app_id": "mock", "name": "Synthetic Meet", "policy": agent.0}
+                        ]}))
+                    } else {
+                        Ok(serde_json::json!({}))
+                    }
+                }
+            });
+            cx.update(gpui::init);
+            let (view, visual) = cx.add_window_view(|window, cx| {
+                let mut view = SetupAssistant::new(state, fake_deps(), window, cx);
+                view.step = Step::MeetingApps;
+                view.load_meeting_apps(cx);
+                view
+            });
+            visual.simulate_resize(gpui::size(px(800.), px(900.)));
+            visual.run_until_parked();
+            for (policy, reloads) in [("ask", false), ("off", true)] {
+                agent.lock().unwrap().1 = reloads;
+                view.update(visual, |view, cx| {
+                    view.load_meeting_apps(cx);
+                    view.set_detect_policy("mock".into(), policy, cx);
+                });
+                visual.run_until_parked();
+                view.read_with(visual, |view, _| {
+                    let Some(Ok(apps)) = &view.meeting_apps else {
+                        panic!("the rules are listed");
+                    };
+                    assert_eq!(apps[0].policy.as_deref(), Some(policy));
+                });
+                let tree = visual.update(draw_and_read);
+                if reloads {
+                    assert!(tree.all("detect-error-mock").is_empty());
+                } else {
+                    assert_eq!(
+                        tree.read(tree.find("detect-error-mock")),
+                        (
+                            "Status",
+                            "Saved. BroScribe Agent applies this change when it next starts."
+                        )
+                    );
+                }
+            }
+        }
+
         #[gpui::test]
         fn cancel_actions_stop_each_transcription_without_saving(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();

@@ -312,8 +312,14 @@ impl SetupAssistant {
                 for app in apps.clone() {
                     el = el.child(self.detect_choices(&app, cx)).children(
                         self.policy_errors.get(&app.id).map(|e| {
-                            error_line(
+                            kit::status_line(
                                 format!("detect-error-{}", app.id),
+                                // Saved, but the agent still follows the old rule.
+                                if e.succeeded() {
+                                    kit::StatusKind::Attention
+                                } else {
+                                    kit::StatusKind::Failed
+                                },
                                 e.text_in(i18n::locale(cx)),
                                 cx,
                             )
