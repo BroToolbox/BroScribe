@@ -1420,7 +1420,7 @@ fn recording_session_id(job: &Job) -> Option<&str> {
 fn journal_issue_cause(info: &RecordingSessionState) -> Option<&'static str> {
     match info.issue_code.as_deref() {
         Some("journal_library_unknown") => Some(
-            "This recording was made before BroScribe tracked its library. Open the recording panel to save it in this library or discard it.",
+            "This recording was made before BroScribe tracked its library, so BroScribe can't save it. Open the recording panel to discard it.",
         ),
         Some("journal_library_mismatch") => {
             Some("This recording belongs to another library. Open that library to recover it.")

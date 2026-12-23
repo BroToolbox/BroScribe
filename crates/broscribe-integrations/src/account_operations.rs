@@ -1,28 +1,10 @@
 //! Account-qualified operations; network calls never hold the registry lock.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AccountRefreshMode {
-    /// Before an API call: refresh only when the access token is expired or within 5 minutes of expiry.
-    IfStale,
-    /// Background daily keep-alive: refresh only when the last refresh is missing or >= 24h old.
-    Daily,
-    /// After an API 401: force a refresh unless another caller already rotated credentials.
-    Forced,
-}
-
-fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
-}
-
 impl Integrations {
     fn account_tokens(&self, account: &AccountRef) -> Result<(StoredAccount, Tokens)> {
         self.registry_read(integration_id(account.integration), |dir, registry| {
-            let stored = registry
-                .accounts
-                .iter()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let stored = registry.account(account)?;
             if stored.view.access_error.as_deref() == Some("conditional_access_blocked") {
                 return Err(IntegrationError::ConditionalAccessBlocked);
             }
@@ -56,16 +38,16 @@ impl Integrations {
     fn account_access(
         &self,
         account: &AccountRef,
-        mode: AccountRefreshMode,
+        mode: RefreshMode,
         rejected: Option<&Tokens>,
     ) -> Result<(StoredAccount, Tokens)> {
         let (original, tokens) = self.account_tokens(account)?;
         let now = Utc::now();
         match mode {
-            AccountRefreshMode::IfStale if tokens.is_fresh(now.timestamp()) => {
+            RefreshMode::IfStale if tokens.is_fresh(now.timestamp()) => {
                 return Ok((original, tokens));
             }
-            AccountRefreshMode::Daily if !daily_refresh_due(original.view.last_refresh_at, now) => {
+            RefreshMode::Daily if !daily_refresh_due(original.view.last_refresh_at, now) => {
                 return Ok((original, tokens));
             }
             _ => {}
@@ -82,9 +64,8 @@ impl Integrations {
         }
         let now = Utc::now();
         if current.secret_key != original.secret_key
-            || (mode == AccountRefreshMode::IfStale && old_tokens.is_fresh(now.timestamp()))
-            || (mode == AccountRefreshMode::Daily
-                && !daily_refresh_due(current.view.last_refresh_at, now))
+            || (mode == RefreshMode::IfStale && old_tokens.is_fresh(now.timestamp()))
+            || (mode == RefreshMode::Daily && !daily_refresh_due(current.view.last_refresh_at, now))
             || rejected.is_some_and(|rejected| rejected != &old_tokens)
         {
             return Ok((current, old_tokens));
@@ -108,13 +89,7 @@ impl Integrations {
             }
             Err(error @ IntegrationError::ConditionalAccessBlocked) => {
                 self.registry(id, |_, r| {
-                    let stored = r
-                        .accounts
-                        .iter_mut()
-                        .find(|a| &a.view.account == account)
-                        .ok_or_else(|| {
-                            service_error("account_not_found", "account does not exist")
-                        })?;
+                    let stored = r.account_mut(account)?;
                     self.fence_account(stored, current.view.generation)?;
                     stored.view.access_error = Some("conditional_access_blocked".into());
                     stored.view.calendar = Capability::Denied;
@@ -169,12 +144,7 @@ impl Integrations {
             ));
         }
         self.registry(id, |dir, r| {
-            let mut stored = r
-                .accounts
-                .iter()
-                .find(|a| &a.view.account == account)
-                .cloned()
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let mut stored = r.account(account)?.clone();
             self.fence_account(&stored, current.view.generation)?;
             if stored.secret_key != current.secret_key {
                 return Err(IntegrationError::Superseded(id.to_string()));
@@ -261,13 +231,13 @@ impl Integrations {
         account: &AccountRef,
         request: impl Fn(&StoredAccount, &str) -> Result<T>,
     ) -> Result<(StoredAccount, Result<T>)> {
-        let (stored, tokens) = self.account_access(account, AccountRefreshMode::IfStale, None)?;
+        let (stored, tokens) = self.account_access(account, RefreshMode::IfStale, None)?;
         let result = request(&stored, &tokens.access_token);
         if !matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             return Ok((stored, result));
         }
         let (refreshed, tokens) =
-            self.account_access(account, AccountRefreshMode::Forced, Some(&tokens))?;
+            self.account_access(account, RefreshMode::Forced, Some(&tokens))?;
         if refreshed.view.generation != stored.view.generation {
             return Err(IntegrationError::Superseded(
                 integration_id(account.integration).to_string(),
@@ -296,17 +266,13 @@ impl Integrations {
         if !daily_refresh_due(stored.view.last_refresh_at, Utc::now()) {
             return Ok(());
         }
-        self.account_access(account, AccountRefreshMode::Daily, None)
+        self.account_access(account, RefreshMode::Daily, None)
             .map(|_| ())
     }
 
     fn account_reauth(&self, account: &AccountRef, generation: u64) -> Result<()> {
         let notify = self.registry(integration_id(account.integration), |_, r| {
-            let stored = r
-                .accounts
-                .iter_mut()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let stored = r.account_mut(account)?;
             self.require_account_current(stored)?;
             if stored.view.generation != generation
                 || stored.view.status == AccountStatus::SignedOut
@@ -334,11 +300,7 @@ impl Integrations {
         let account_dir = persistence::account_path(&self.data_dir, account);
         check_profile_directories(&self.data_dir, &account_dir)?;
         self.registry(integration_id(account.integration), |dir, r| {
-            let stored = r
-                .accounts
-                .iter_mut()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let stored = r.account_mut(account)?;
             if stored.view.generation != expected_generation {
                 return Err(IntegrationError::Superseded(
                     integration_id(account.integration).to_string(),
@@ -403,11 +365,7 @@ impl Integrations {
         })?;
         let (calendars, groups, groups_error) = result?;
         self.registry(id, |_, r| {
-            let current = r
-                .accounts
-                .iter_mut()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let current = r.account_mut(account)?;
             self.fence_account(current, stored.view.generation)?;
             if current.view.selection_generation != stored.view.selection_generation {
                 return Err(IntegrationError::Superseded(id.to_string()));
@@ -513,11 +471,7 @@ impl Integrations {
             }
         }
         self.registry(id, |dir, r| {
-            let stored = r
-                .accounts
-                .iter_mut()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let stored = r.account_mut(account)?;
             self.fence_account(stored, expected_generation)?;
             if stored.view.selection_generation != expected_selection_generation {
                 return Err(IntegrationError::Superseded(id.to_string()));
@@ -675,11 +629,7 @@ impl Integrations {
         let cache_path = persistence::account_path(&self.data_dir, account).join(CALENDAR_FILE);
         let current = self.authoritative(id)?;
         self.registry(id, |dir, r| {
-            let index = r
-                .accounts
-                .iter()
-                .position(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let index = r.account_index(account)?;
             let denied: Vec<&CalendarTarget> = targets
                 .iter()
                 .filter(|t| matches!(t.outcome, CalendarTargetOutcome::Denied { .. }))
@@ -809,12 +759,8 @@ impl Integrations {
         let cache_path = persistence::account_path(&self.data_dir, account).join(CALENDAR_FILE);
         // Saved explicitly below: the removal before the copy, and a best-effort route
         // status afterwards that never turns the committed removal into a failure.
-        self.registry_access(id, false, false, |dir, r| {
-            let index = r
-                .accounts
-                .iter()
-                .position(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+        self.registry_access(id, false, |dir, r| {
+            let index = r.account_index(account)?;
             let stored = &mut r.accounts[index];
             self.fence_account(stored, expected_generation)?;
             if stored.view.selection_generation != expected_selection_generation {
@@ -984,11 +930,7 @@ impl Integrations {
         // refresh or retirement that withdrew the directory permission meanwhile wins.
         let current_settings = self.authoritative(id)?;
         self.registry(id, |_, r| {
-            let current = r
-                .accounts
-                .iter_mut()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let current = r.account_mut(account)?;
             self.fence_account_in(current, stored.view.generation, &current_settings)?;
             let required = self.directory_scope_of(id, &current_settings)?;
             if result.is_ok()
@@ -1090,11 +1032,7 @@ impl Integrations {
         let id = integration_id(account.integration);
         let current = self.authoritative(id)?;
         self.registry_read(id, |_, r| {
-            let stored = r
-                .accounts
-                .iter()
-                .find(|a| &a.view.account == account)
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+            let stored = r.account(account)?;
             self.fence_account_in(stored, generation, &current)?;
             let required = self.directory_scope_of(id, &current)?;
             if !has_scope(&stored.view.granted_scopes, required)
