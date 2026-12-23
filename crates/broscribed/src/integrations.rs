@@ -488,6 +488,14 @@ impl IntegrationMaintenance for AccountMaintenance {
                 }
                 continue;
             }
+            // Nothing to read, and the service already recorded that; selecting a calendar
+            // clears that mark.
+            let idle = id == IntegrationId::Google
+                && state.native_calendar_ids.is_empty()
+                && state.capabilities.calendar == broscribe_integrations::Capability::NotRequested;
+            if idle && !report_requested {
+                continue;
+            }
             // Google's calendar reselection, like a new sign-in, starts its backoff afresh.
             let selection_generation = state.selection_generation;
             contexts.push((
@@ -1502,6 +1510,48 @@ mod tests {
         lock(&accounts.google).status = broscribe_integrations::AccountStatus::Active;
         maintenance.sync(Some("google"), true).unwrap();
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A Google account without a selected calendar is left alone by the minute pass, not
+    /// by a request, and is read by the first pass after a calendar is selected.
+    #[test]
+    fn google_without_a_selected_calendar_is_not_synced_every_minute() {
+        use broscribe_integrations::{AccountStatus, Capabilities, Capability};
+        let accounts = Arc::new(FakeAccounts {
+            google: Mutex::new(broscribe_integrations::AccountState {
+                status: AccountStatus::Active,
+                capabilities: Capabilities {
+                    calendar: Capability::NotRequested,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            syncs: Default::default(),
+            keeps: Default::default(),
+            google_authority: Default::default(),
+            google_authority_fails: Default::default(),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(accounts.clone());
+        let syncs = |force| {
+            maintenance.sync(None, force).unwrap();
+            accounts.syncs.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(syncs(false), 0);
+        assert_eq!(syncs(true), 1);
+        // What `configure_google_calendars` saves for a new selection.
+        {
+            let mut google = lock(&accounts.google);
+            google.native_calendar_ids = vec!["synthetic-work".into()];
+            google.capabilities.calendar = Capability::Unknown;
+            google.last_sync = None;
+        }
+        assert_eq!(syncs(false), 2);
     }
 
     /// A recording snapshot's Google authority is the service's live account and
