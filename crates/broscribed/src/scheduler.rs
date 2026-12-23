@@ -272,6 +272,13 @@ struct Scan {
     retry_gen: u64,
 }
 
+/// A snapshot of the queue with only the jobs of this agent's profile.
+pub(crate) fn own_jobs(s: &Shared, queue: &Queue) -> Result<QueueSnapshot> {
+    let mut snap = queue.snapshot()?;
+    snap.jobs.retain(|job| s.lib.can_run_job(job));
+    Ok(snap)
+}
+
 /// One snapshot of the queue: the next job, the counts, the next deadline
 /// and the stopped recordings' states. Unreadable job records are left out
 /// (the snapshot reports them); they never block healthy jobs.
@@ -279,20 +286,15 @@ fn next(s: &Shared) -> Result<Scan> {
     let queue = Queue::open(s.lib.root())?;
     let probe = s.probe.as_ref();
     let delay = |attempts| retry_delay(s, attempts);
-    let local_snapshot = || -> Result<_> {
-        let mut snap = queue.snapshot()?;
-        snap.jobs.retain(|job| s.lib.can_run_job(job));
-        Ok(snap)
-    };
     let mut retry_gen = s.retry_gen.load(Ordering::Acquire);
-    let mut snap = local_snapshot()?;
+    let mut snap = own_jobs(s, &queue)?;
     let mut pending = snap.pending_work(probe, &delay);
     if !pending.exhausted.is_empty() {
         // Crashed holders whose run was the last attempt: failed for good,
         // then read again so every state below sees it.
         s.lib.write(|tx| queue.fail_exhausted(tx, probe))?;
         retry_gen = s.retry_gen.load(Ordering::Acquire);
-        snap = local_snapshot()?;
+        snap = own_jobs(s, &queue)?;
         pending = snap.pending_work(probe, &delay);
     }
     let at = snap.at();
@@ -402,10 +404,9 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
     };
     let rerank_gen = s.rerank_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let scan_retry_gen = s.retry_gen.load(Ordering::Acquire);
-    let Ok(mut snap) = queue.snapshot() else {
+    let Ok(snap) = own_jobs(s, &queue) else {
         return (false, None);
     };
-    snap.jobs.retain(|job| s.lib.can_run_job(job));
     let (classifier, next_wake) = StoppedJobClassifier::new_readonly_with_wake(s, &queue, &snap);
     let mut ranks = HashMap::new();
     for j in &snap.jobs {
@@ -565,6 +566,22 @@ enum Exit {
         pid: Option<u32>,
         token: Option<String>,
     },
+}
+
+/// Ranks the waiting recordings again while a worker runs, and says in `wake`
+/// when that is due next.
+async fn rank_again(s: &Arc<Shared>, wake: &mut Option<Duration>) {
+    let s = s.clone();
+    let ranked = tokio::task::spawn_blocking(move || {
+        let (changed, wake) = rerank_queued_stopped(&s);
+        if changed {
+            s.publish_state();
+        }
+        wake
+    });
+    if let Ok(next) = ranked.await {
+        *wake = next;
+    }
 }
 
 async fn sleep_or_pending(wake: Option<Duration>) {
@@ -734,32 +751,10 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                         }
                         () = s.shutdown.wait() => break WaitOutcome::Shutdown,
                         () = s.rank_wake.notified() => {
-                            let s3 = s.clone();
-                            if let Ok(wake) = tokio::task::spawn_blocking(move || {
-                                let (changed, wake) = rerank_queued_stopped(&s3);
-                                if changed {
-                                    s3.publish_state();
-                                }
-                                wake
-                            })
-                            .await
-                            {
-                                next_rank_wake = wake;
-                            }
+                            rank_again(s, &mut next_rank_wake).await;
                         }
                         () = sleep_or_pending(next_rank_wake) => {
-                            let s3 = s.clone();
-                            if let Ok(wake) = tokio::task::spawn_blocking(move || {
-                                let (changed, wake) = rerank_queued_stopped(&s3);
-                                if changed {
-                                    s3.publish_state();
-                                }
-                                wake
-                            })
-                            .await
-                            {
-                                next_rank_wake = wake;
-                            }
+                            rank_again(s, &mut next_rank_wake).await;
                         }
                     }
                 }
@@ -1051,8 +1046,7 @@ fn ready_notification(
 
 pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
     let queue = Queue::open(shared.lib.root())?;
-    let mut snap = queue.snapshot()?;
-    snap.jobs.retain(|job| shared.lib.can_run_job(job));
+    let snap = own_jobs(shared, &queue)?;
     let recoveries = queue.pending_move_recoveries(&snap, shared.probe.as_ref());
     let due_moves: HashSet<_> = recoveries.runnable.into_iter().collect();
     Ok(snap
