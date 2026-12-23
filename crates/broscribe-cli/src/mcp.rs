@@ -3002,7 +3002,7 @@ impl Server {
                     &lib,
                     || cancel.check(),
                     |tx, index| {
-                        let current = tx.load_meeting(&saved)?;
+                        let current = tx.load_meeting_without_segments(&saved)?;
                         ops::check_speaker_fence(&current, &fence)?;
                         if let Some(expected) = &p.revision {
                             ops::check_speaker_revision(&current, speaker, expected)?;

@@ -97,7 +97,8 @@ pub(crate) struct ExportNotesOptions {
 /// then each template result.
 pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     let available = available_sections(meeting);
-    let enrichment_stale = meeting.enrichment.is_some() && ops::enrichment_is_stale(meeting);
+    let staleness = ops::Staleness::new(meeting);
+    let enrichment_stale = staleness.enrichment();
     let mut out: Vec<SectionChoice> = [
         (
             ExportSection::Transcript,
@@ -159,7 +160,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
             section,
             label: SectionLabel::Template(result.template_name.clone()),
             available: has,
-            stale: has && ops::template_is_stale(meeting, result),
+            stale: has && staleness.is_stale(result),
             checked: has,
             saved_notes_only: false,
         });

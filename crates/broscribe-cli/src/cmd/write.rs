@@ -1447,7 +1447,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             // meeting first) in the same write; the recheck itself runs in
             // the queue, never here.
             let outcome = ops::with_index(&lib, |tx, index| {
-                let saved = tx.load_meeting(&mid)?;
+                let saved = tx.load_meeting_without_segments(&mid)?;
                 ops::check_speaker_fence(&saved, &fence)?;
                 if let Some(expected) = &expect {
                     ops::check_speaker_revision(&saved, sid, expected)?;
@@ -2102,7 +2102,9 @@ fn fence_or_current(
 ) -> Result<ops::SpeakerFence> {
     match given {
         Some(fence) => Ok(fence),
-        None => Ok(ops::SpeakerFence::of(&tx.library().load_meeting(meeting)?)),
+        None => Ok(ops::SpeakerFence::of(
+            &tx.library().load_meeting_without_segments(meeting)?,
+        )),
     }
 }
 
@@ -2509,6 +2511,7 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn speakers_merge_auto_runs_after_identity_on_assignment_only_repair_and_partial_fatal() {
         use broscribe_core::config::{Config, Retention};

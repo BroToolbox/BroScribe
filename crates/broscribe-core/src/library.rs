@@ -48,6 +48,7 @@ thread_local! {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 thread_local! {
     static MEETING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static SCAN_MEETING_FOLDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MONTH_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -56,6 +57,13 @@ thread_local! {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn meeting_reads() -> usize {
     MEETING_READS.get()
+}
+
+/// How many segments and words this thread's meeting loads kept.
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn transcript_reads() -> (usize, usize) {
+    TRANSCRIPT_READS.get()
 }
 
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -79,6 +87,7 @@ pub fn month_listings_count() -> usize {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn reset_read_counters() {
     MEETING_READS.set(0);
+    TRANSCRIPT_READS.set((0, 0));
     SCAN_MEETING_FOLDERS.set(0);
     MONTH_LISTINGS.set(0);
 }
@@ -795,6 +804,19 @@ impl Library {
                 Error::Schema(why) => Error::Schema(format!("{}: {why}", path.display())),
                 error => error,
             })?;
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        {
+            let (segments, words) = TRANSCRIPT_READS.get();
+            TRANSCRIPT_READS.set((
+                segments + meeting.segments.len(),
+                words
+                    + meeting
+                        .segments
+                        .iter()
+                        .map(|s| s.words.len())
+                        .sum::<usize>(),
+            ));
+        }
         crate::ops::sanitize_overlay(&mut meeting);
         Ok(meeting)
     }
@@ -1463,6 +1485,12 @@ impl MeetingLookup<'_> {
         self.find_with(id, |dir| self.lib.load_meeting_without_words_at(dir))
     }
 
+    /// [`Self::find`] without retaining `segments`, for read-only consumers
+    /// that need only metadata.
+    pub fn find_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_with(id, |dir| self.lib.load_meeting_without_segments_at(dir))
+    }
+
     fn find_with(
         &self,
         id: &MeetingId,
@@ -1563,6 +1591,13 @@ impl TolerantMeetingLookup<'_> {
         }
     }
 
+    /// Loads `id` without retaining `segments`, for read-only views that need
+    /// only metadata (Activity, job titles).
+    pub fn load_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.or_skipped(self.lookup.find_without_segments(id))
+            .map(|(_, meeting)| meeting)
+    }
+
     /// Candidate folders on disk whose name matches `id`, from the single scan
     /// that built this lookup (zero extra directory walks or JSON parses).
     pub(crate) fn candidate_dirs(&self, id: &MeetingId) -> impl Iterator<Item = &Path> {
@@ -1576,7 +1611,8 @@ impl TolerantMeetingLookup<'_> {
 
     /// Returns the verified folder path for `id`.
     pub fn dir(&self, id: &MeetingId) -> Result<PathBuf> {
-        Ok(self.find(id)?.0)
+        self.or_skipped(self.lookup.find_without_segments(id))
+            .map(|(dir, _)| dir)
     }
 
     /// Loads `id` through `cache`, reading each candidate folder's
@@ -1730,6 +1766,20 @@ impl WriteTx<'_> {
     /// [`Self::meeting_dir`] finds it.
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
         Ok(self.find_meeting(id)?.1)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments[*].words`, for
+    /// checks that compare transcript text.
+    pub fn load_meeting_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
+            .map(|(_, meeting)| meeting)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments`, for checks that
+    /// need only metadata.
+    pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_segments(id)
+            .map(|(_, meeting)| meeting)
     }
 
     /// Authoritative folder and metadata-only record for `id` (skipping
