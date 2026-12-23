@@ -539,6 +539,10 @@ impl CanonicalIndex {
                 }
                 meta
             };
+            // What a copy holds must not decide what the meeting accepts.
+            if !broscribe_core::library::is_meeting_home(&dir, &meta.id) {
+                continue;
+            }
             if let Some(sha) = &meta.sha256 {
                 self.by_sha.entry(sha.clone()).or_insert_with(|| {
                     (

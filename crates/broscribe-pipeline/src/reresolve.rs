@@ -471,7 +471,7 @@ impl<'a> Meetings<'a> {
 /// changed it ([`Evidence::check`]) and plans it ([`plan_meeting`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
-    lib: &Library,
+    tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
     evidence: &mut Evidence,
@@ -481,7 +481,7 @@ pub(crate) fn visit(
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
     visit_with_active_jobs(
-        lib,
+        tx,
         meetings,
         id,
         evidence,
@@ -496,7 +496,7 @@ pub(crate) fn visit(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_with_active_jobs(
-    lib: &Library,
+    tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
     evidence: &mut Evidence,
@@ -507,6 +507,7 @@ pub(crate) fn visit_with_active_jobs(
     active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
     evidence_checked: bool,
 ) -> Result<Visit> {
+    let lib = tx.library();
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
         Ok(found) => found,
         Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
@@ -546,9 +547,10 @@ pub(crate) fn visit_with_active_jobs(
     ) {
         Ok(None) => Ok(Visit::Unchanged),
         Ok(Some(_)) => {
-            // Reload the complete canonical meeting (including `words`) before
+            // Reload the complete canonical meeting (including `words`) as a
+            // save finds it, refusing conflicting folders, before
             // producing a writable `Planned`, so saving never strips word timings.
-            let full = match lib.load_meeting_at(&dir) {
+            let full = match tx.load_meeting(id) {
                 Ok(m) => m,
                 Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
                 Err(e) if meeting_error(&e) => return Ok(Visit::Unreadable(e)),
@@ -1066,7 +1068,7 @@ fn re_resolve_remaining(
             let lib = tx.library().clone();
             let mut kept = None;
             let visit = visit(
-                &lib,
+                tx,
                 &meetings,
                 &id,
                 &mut evidence,
@@ -2616,6 +2618,23 @@ mod tests {
         config.profile.speaker_embedding = caption_models().embedder.model_id().to_owned();
         let meetings = plan(&fx.lib, &config.profile.speaker_embedding, None).unwrap();
         assert_eq!(ReresolveCounts::total(&meetings).auto_named, 2);
+
+        // A second folder ending with a meeting's ID, as an interrupted
+        // restore leaves it, stops that recheck before it creates anyone.
+        let blocked = [&first, &second].map(|id| {
+            let dir = fx.lib.meeting_dir(id).unwrap();
+            dir.with_file_name(format!("restored-{}", id.short_hex()))
+        });
+        for dir in &blocked {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let refused = re_resolve(&fx.lib, &config.profile.speaker_embedding, None);
+        assert_eq!(refused.unwrap_err().code(), "invalid_input");
+        assert!(fx.lib.list_people().unwrap().is_empty());
+        assert!(!fx.lib.root().join(super::RERESOLVE_IN_FLIGHT).exists());
+        for dir in &blocked {
+            std::fs::remove_dir(dir).unwrap();
+        }
 
         let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
             Ok(super::ReresolveAdmission {
