@@ -5995,7 +5995,7 @@
   "review.batch_restore_error": "Couldn't restore the selected voices.",
   "review.batch_partial": "{action} {changed}. {count} could not be updated. {first}",
   "review.name_saved": "{label}: name saved as {person}.",
-  "review.no_voice": "No voice was added: the speaker has no audio.",
+  "review.no_voice": "No voice was added yet.",
   "review.checking": "Checking other speakers, this meeting first.",
   "review.suggestion_changed": "The suggestion changed. Review the latest selection and try again.",
   "review.cannot_read": "The selected voice could not be read.",

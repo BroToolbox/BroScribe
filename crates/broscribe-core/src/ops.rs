@@ -211,7 +211,7 @@ pub struct NameOutcome {
     /// The person the speaker was named as before (`confirmed` or `auto`),
     /// when different; their samples from this meeting were removed.
     pub previous_person_id: Option<PersonId>,
-    /// `false` when the speaker had neither samples nor a centroid.
+    /// `false` without samples or a centroid that holds only their speech.
     pub voiceprint_added: bool,
     /// Weak samples attributable to this speaker promoted to confirmed.
     pub promoted: usize,
@@ -1893,7 +1893,6 @@ pub(super) fn name_speaker_with_revision(
     let before_speakers = meeting.speakers.clone();
 
     // Voiceprints from the samples, else from the centroid.
-    let own_centroid = centroid_holds_own_speech(&meeting, speaker_id);
     let mut prints = Vec::new();
     if !samples.is_empty() {
         for s in &samples {
@@ -1919,8 +1918,15 @@ pub(super) fn name_speaker_with_revision(
             prints.push(print);
         }
     } else if !conflicting_lines
-        && own_centroid
         && let Some(sample) = confirmation_centroid(&meeting, speaker_id, &pid)?
+        && holds_own_speech(
+            &meeting,
+            speaker_id,
+            speaker
+                .centroid
+                .iter()
+                .flat_map(|c| c.ranges.iter().copied()),
+        )
     {
         prints.push(sample);
     }
@@ -2034,8 +2040,9 @@ pub(super) fn name_speaker_with_revision(
     let auto_id = unique_weak_sample_id(&meeting, speaker_id, &pid)?;
     for e in &mut vps.embeddings {
         if e.strength == Strength::Weak
-            && (own_centroid || e.source.kind != VoiceprintKind::Auto)
             && sample_of_speaker(e, &meeting, speaker_id, auto_id.as_ref())
+            && (e.source.kind != VoiceprintKind::Auto
+                || holds_own_speech(&meeting, speaker_id, e.source.audio_ranges()))
             && e.source
                 .audio_ranges()
                 .all(|[a, b]| evidence.allows_sample(speaker_id, &pid, f64::from(a), f64::from(b)))
@@ -6579,20 +6586,27 @@ fn has_saved_speech(meeting: &Meeting, track: &str) -> bool {
     speakers.any(|s| s.track == track && !s.clean_speech.is_empty())
 }
 
-/// Whether naming may keep the centroid as a confirmed voice: the first
-/// analysis also averages stretches without a word, such as music on hold.
-/// Every stretch must hold [`learnable_speech`]. It need not lie inside, since
-/// the next speaker's first word often starts before the turn ends. Without
-/// saved clean speech or stretches there is nothing to check.
-fn centroid_holds_own_speech(meeting: &Meeting, speaker: SpeakerId) -> bool {
-    let Some(own) = meeting.speaker(speaker) else {
-        return false;
-    };
-    let own_speech = learnable_speech(meeting, speaker);
-    !has_saved_speech(meeting, &own.track)
-        || own.centroid.iter().flat_map(|c| &c.ranges).all(|r| {
-            let [start, end] = r.map(f64::from);
-            own_speech.iter().any(|&(a, b)| a < end && b > start)
+/// Whether audio in `ranges` may become a confirmed voice of `speaker`: the
+/// first analysis also averages stretches without a word, such as music on
+/// hold. Each range must lie in [`learnable_speech`], apart from half a second
+/// in all, since the next speaker's first word often starts before the turn
+/// ends. Without saved clean speech there is nothing to check.
+fn holds_own_speech(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    mut ranges: impl Iterator<Item = [f32; 2]>,
+) -> bool {
+    let analysed = meeting
+        .speaker(speaker)
+        .is_some_and(|own| has_saved_speech(meeting, &own.track));
+    let own = learnable_speech(meeting, speaker);
+    !analysed
+        || ranges.all(|range| {
+            let [start, end] = range.map(f64::from);
+            let inside = own
+                .iter()
+                .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
+            attribution::continues_turn(inside.sum(), end - start)
         })
 }
 

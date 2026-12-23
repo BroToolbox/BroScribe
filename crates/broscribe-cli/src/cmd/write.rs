@@ -1464,10 +1464,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
                 write_separations(out, &outcome.separated)?;
                 if !outcome.voiceprint_added {
-                    writeln!(
-                        out,
-                        "No voiceprint added: the speaker has no audio or centroid."
-                    )?;
+                    writeln!(out, "No voiceprint added: no usable speech.")?;
                 }
                 writeln!(
                     out,
