@@ -432,36 +432,16 @@ fn add_emails(person: &mut Person, emails: &[String]) -> bool {
     changed
 }
 
-/// Re-renders `meeting.md` of every meeting that references `person`
-/// (speakers, participants, line corrections or an enrichment's line
-/// people; after a rename); returns how many.
-pub(super) fn rerender_meetings_of(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    person: &Person,
-) -> Result<usize> {
-    let lib = tx.library().clone();
-    let mut n = 0;
-    for dir in lib.list_meeting_dirs()? {
-        let summary = lib.load_meeting_without_segments_at(&dir)?;
-        if ops::meeting_references_person(&summary, &person.id) {
-            let m = lib.load_meeting_at(&dir)?;
-            tx.save_meeting(&m)?;
-            index.upsert_meeting(tx, &m)?;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
 /// Creates or updates the Me person: the existing self person, else the
 /// person matching one of the e-mails or the name, else a new one. A name
-/// [`admit_me_name`] refuses changes nothing.
+/// [`admit_me_name`] refuses changes nothing, nor does a misplaced voice file
+/// when the caller goes on to `enroll`.
 pub(super) fn upsert_me(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     name: Option<&str>,
     emails: &[String],
+    enroll: bool,
 ) -> Result<(Person, bool)> {
     let name = admit_me_name(name)?;
     let lib = tx.library().clone();
@@ -481,22 +461,22 @@ pub(super) fn upsert_me(
     }
     let created = found.is_none();
     let mut me = found.unwrap_or_else(|| Person::new(lib.new_person_id(), name.unwrap_or("")));
+    if enroll {
+        lib.load_own_voiceprints(&me.id)?;
+    }
     let before = me.clone();
     me.is_self = true;
-    let renamed = match name {
-        Some(n) if n != me.name => {
-            me.name = n.to_owned();
-            true
-        }
-        _ => false,
-    };
+    if let Some(n) = name {
+        n.clone_into(&mut me.name);
+    }
     add_emails(&mut me, emails);
     if created || me != before {
+        // No meeting names a person created here.
+        let known = (!created).then_some((&before, &me));
+        let refresh = ops::meetings_to_refresh(tx, known)?;
         tx.save_person(&me)?;
         index.upsert_person(tx, &me)?;
-        if renamed && !created {
-            rerender_meetings_of(tx, index, &me)?;
-        }
+        ops::rerender_meetings(tx, index, &refresh)?;
     }
     Ok((me, created))
 }
@@ -612,14 +592,16 @@ fn seed_people(
     if !dirty.is_empty() {
         let dirty_indices: Vec<usize> = dirty.into_iter().collect();
         let mut notes: Vec<String> = Vec::with_capacity(dirty_indices.len());
+        let mut known = Vec::new();
         for &idx in &dirty_indices {
             if idx < existing_count {
-                let (_, existing_notes) = match lib.load_person_with_notes(&people[idx].id) {
+                let (before, existing_notes) = match lib.load_person_with_notes(&people[idx].id) {
                     Ok(pair) => pair,
                     Err(Error::NotFound(_)) => (people[idx].clone(), String::new()),
                     Err(e) => return Err(e),
                 };
                 notes.push(existing_notes);
+                known.push((before, &people[idx]));
             } else {
                 notes.push(String::new());
             }
@@ -629,8 +611,10 @@ fn seed_people(
             .zip(notes.iter())
             .map(|(&idx, note)| (&people[idx], note.as_str()))
             .collect();
+        let refresh = ops::meetings_to_refresh(tx, known.iter().map(|(a, b)| (a, *b)))?;
         let saved = tx.save_people_batch_returning(&batch)?;
         index.upsert_saved_people(tx, &saved)?;
+        ops::rerender_meetings(tx, index, &refresh)?;
     }
     Ok((created, updated))
 }
@@ -720,7 +704,7 @@ fn enroll_me(
     // Enrollment always has its audio: key by the recording.
     let origin = VoiceprintOrigin::Recording { sha256: &sha };
     let (me, created) = ops::with_index(lib, |tx, index| {
-        let (me, created) = upsert_me(tx, index, name, emails)?;
+        let (me, created) = upsert_me(tx, index, name, emails, true)?;
         let prints: Vec<Voiceprint> = samples
             .iter()
             .map(|s| {
@@ -755,7 +739,7 @@ fn enroll_me(
                 }
             })
             .collect();
-        let before = tx.library().load_voiceprints(&me.id)?;
+        let before = tx.library().load_own_voiceprints(&me.id)?;
         let mut voiceprints = before.clone();
         voiceprints.upsert(prints);
         ops::cap_confirmed_voiceprints(&mut voiceprints, &model)?;
@@ -1124,7 +1108,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
-            |tx, index| upsert_me(tx, index, name, &a.emails),
+            |tx, index| upsert_me(tx, index, name, &a.emails, a.enroll_me.is_some()),
         )?;
         self_present = true;
         config = Config::update(&data_dir, |c| {
@@ -1451,5 +1435,95 @@ mod seed_tests {
         assert!(loaded_a.emails.contains(&"b@example.test".to_owned()));
         assert!(loaded_a.emails.contains(&"c@example.test".to_owned()));
         assert!(!loaded_b.emails.contains(&"c@example.test".to_owned()));
+    }
+
+    #[test]
+    fn setup_me_refreshes_every_meeting_and_lists_every_kept_template() {
+        use broscribe_core::schema::{Assignment, Meeting, Source, Speaker};
+        use broscribe_core::{SpeakerId, paths};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library"))
+            .unwrap()
+            .with_cleanup_profile(tmp.path());
+        let mut me = Person::new(PersonId::parse("p-000001").unwrap(), "Alpha Example");
+        me.is_self = true;
+        let guest = Person::new(PersonId::parse("p-000002").unwrap(), "Beta Example");
+        let meetings = ["m-0000a1", "m-0000b2"].map(|id| {
+            let mut m = Meeting::new(MeetingId::parse(id).unwrap(), Source::Import, now());
+            for (n, person) in [(1, &me), (2, &guest)] {
+                let mut speaker = Speaker::new(SpeakerId::new(n).unwrap(), "t0");
+                speaker.assignment = Assignment::Confirmed;
+                speaker.person_id = Some(person.id.clone());
+                m.speakers.push(speaker);
+            }
+            m.template_results.push(
+                serde_json::from_value(json!({
+                    "template_id": "notes", "template_name": "Notes", "instructions_sha256": "",
+                    "provider": "synthetic", "created_at": m.started_at, "markdown": "Rendered",
+                }))
+                .unwrap(),
+            );
+            m
+        });
+        let dirs = ops::with_index(&lib, |tx, index| {
+            for person in [&me, &guest] {
+                tx.save_person(person)?;
+                index.upsert_person(tx, person)?;
+            }
+            let mut dirs = Vec::new();
+            for m in &meetings {
+                dirs.push(tx.create_meeting_dir(m)?);
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(dirs)
+        })
+        .unwrap();
+        // A meeting that cannot be read keeps nobody from being edited.
+        let damaged = dirs[0].with_file_name("damaged-0000c3");
+        std::fs::create_dir(&damaged).unwrap();
+        std::fs::write(damaged.join(paths::MEETING_JSON), "{ not json").unwrap();
+        let templates: Vec<_> = dirs
+            .iter()
+            .map(|dir| dir.join(paths::MEETING_TEMPLATES_DIR).join("notes.md"))
+            .collect();
+        for file in &templates {
+            std::fs::write(file, "Edited by hand").unwrap();
+        }
+        let shows = |text: &str| {
+            dirs.iter().all(|dir| {
+                std::fs::read_to_string(dir.join(paths::MEETING_MD))
+                    .unwrap()
+                    .contains(text)
+            })
+        };
+
+        let emails = ["alpha@example.test".to_owned()];
+        ops::with_index(&lib, |tx, index| upsert_me(tx, index, None, &emails, false)).unwrap();
+        assert!(shows("alpha@example.test"), "a first e-mail, same name");
+
+        let contacts = [Contact {
+            name: Some("Beta Example".into()),
+            emails: vec!["beta@example.test".into()],
+        }];
+        ops::with_index(&lib, |tx, index| seed_people(tx, index, &contacts)).unwrap();
+        assert!(shows("beta@example.test"), "an imported first e-mail");
+
+        ops::with_index(&lib, |tx, index| {
+            upsert_me(tx, index, Some("Alpha Renamed"), &[], false)
+        })
+        .unwrap();
+        assert!(shows("Alpha Renamed"));
+        let activity = broscribe_core::activity::snapshot(
+            &lib,
+            &broscribe_platform::fakes::FakeProcessProbe::new(1),
+            now(),
+        )
+        .unwrap();
+        let kept = &activity.cleanup_details["template-files"].text;
+        for file in &templates {
+            assert!(kept.contains(&file.display().to_string()), "{kept}");
+        }
     }
 }

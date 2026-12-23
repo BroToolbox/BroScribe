@@ -1208,10 +1208,10 @@ fn enroll_passage(
         {
             return Ok(None);
         }
-        let (me, _) = upsert_me(tx, index, input.name, input.emails)?;
+        let (me, _) = upsert_me(tx, index, input.name, input.emails, true)?;
         let person_dir = tx.library().person_dir(&me.id);
         // Redo: earlier passage enrollments and kept passages go.
-        let before = tx.library().load_voiceprints(&me.id)?;
+        let before = tx.library().load_own_voiceprints(&me.id)?;
         let mut vps = before.clone();
         let mut affected_models = std::collections::BTreeSet::from([model.clone()]);
         vps.embeddings.retain(|e| {
@@ -1381,7 +1381,8 @@ fn voice_from_meeting(
             return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
         }
         ops::check_confirmation_samples(&saved, kept, &samples)?;
-        let (me, _) = upsert_me(tx, index, name, emails)?;
+        ops::check_replaced_owners(tx.library(), &saved, sid)?;
+        let (me, _) = upsert_me(tx, index, name, emails, true)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {
             remember_me(config, name, emails);
