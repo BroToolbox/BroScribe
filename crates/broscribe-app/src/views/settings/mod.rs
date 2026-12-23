@@ -399,32 +399,42 @@ impl RetentionGuard {
         }
     }
 
-    /// What the user typed into the days field, if they did: leaving it
-    /// untouched is not a choice.
-    pub(crate) fn edited_days(&self, cx: &App) -> Option<String> {
+    fn edited_days(&self, cx: &App) -> Option<String> {
         self.days_text(cx)
             .filter(|text| text != self.days_asked.as_ref().unwrap_or(&self.days_saved))
     }
 
-    /// An untouched days field follows a policy saved elsewhere.
-    pub(crate) fn follow_days(&mut self, config: &Config, window: &mut Window, cx: &mut App) {
-        let saved = retention_days_text(config);
+    /// The number to save when the user leaves the days field: only one they
+    /// typed. A confirmation dialog takes the focus from a number that may be
+    /// half typed.
+    pub(crate) fn days_to_save(&self, cx: &App) -> Option<String> {
+        if self.confirming {
+            return None;
+        }
+        self.edited_days(cx)
+    }
+
+    /// A days field nobody typed in follows a policy saved elsewhere, also
+    /// while another choice is being checked.
+    pub(crate) fn follow_days(&mut self, saved: String, window: &mut Window, cx: &mut App) {
         if saved == self.days_saved {
             return;
         }
-        let untouched = self.days_asked.is_none() && self.edited_days(cx).is_none();
+        let untouched =
+            self.edited_days(cx).is_none() && self.days_text(cx).as_ref() == Some(&self.days_saved);
         self.days_saved = saved;
         if untouched {
+            self.days_asked = None;
             self.set_days_text(window, cx);
         }
     }
 
     /// A choice was saved or dropped: the days field shows the saved number
     /// again, unless the user typed another one since.
-    fn settle_days(&mut self, config: &Config, window: &mut Window, cx: &mut App) {
+    fn settle_days(&mut self, saved: String, window: &mut Window, cx: &mut App) {
         let untouched = self.edited_days(cx).is_none();
         self.days_asked = None;
-        self.days_saved = retention_days_text(config);
+        self.days_saved = saved;
         if untouched {
             self.set_days_text(window, cx);
         }
@@ -1070,8 +1080,8 @@ fn save_retention_change<V: 'static>(
                     let guard = (request.guard)(this);
                     if guard.generation == generation {
                         guard.status = None;
-                        let config = state.read(cx).config().clone();
-                        guard.settle_days(&config, window, cx);
+                        let saved = retention_days_text(state.read(cx).config());
+                        guard.settle_days(saved, window, cx);
                         (request.on_saved)(this, cx);
                     }
                     cx.notify();
@@ -1081,8 +1091,8 @@ fn save_retention_change<V: 'static>(
                     let guard = (request.guard)(this);
                     if guard.generation == generation {
                         guard.status = None;
-                        let config = state.read(cx).config().clone();
-                        guard.settle_days(&config, window, cx);
+                        let saved = retention_days_text(state.read(cx).config());
+                        guard.settle_days(saved, window, cx);
                         cx.notify();
                     }
                 }
@@ -1231,8 +1241,8 @@ fn open_retention_confirm_dialog<V: 'static>(
                 let guard = (cancel_request.guard)(this);
                 if guard.generation == generation {
                     guard.confirming = false;
-                    let config = cancel_request.state.read(cx).config().clone();
-                    guard.settle_days(&config, window, cx);
+                    let saved = retention_days_text(cancel_request.state.read(cx).config());
+                    guard.settle_days(saved, window, cx);
                     cx.notify();
                 }
             });
@@ -1928,8 +1938,8 @@ impl SettingsView {
                     }
                     this.seen_language = language;
                 }
-                let config = this.state.read(cx).config().clone();
-                this.retention.follow_days(&config, window, cx);
+                let saved = retention_days_text(this.state.read(cx).config());
+                this.retention.follow_days(saved, window, cx);
                 this.maybe_switch_library(cx);
             }),
         ];
@@ -3648,7 +3658,10 @@ impl SettingsView {
             trigger,
             |this, cx| {
                 this.setting_notices.remove("retention");
-                this.setting_notices.remove("retention-days");
+                // A number typed since keeps its own error.
+                if this.retention.days_to_save(cx).is_none() {
+                    this.setting_notices.remove("retention-days");
+                }
                 cx.notify();
             },
             window,
@@ -3660,7 +3673,7 @@ impl SettingsView {
         if self.setting_notices.remove("retention-days").is_some() {
             cx.notify();
         }
-        let Some(text) = self.retention.edited_days(cx) else {
+        let Some(text) = self.retention.days_to_save(cx) else {
             return;
         };
         match parse_retention_days(&text) {
@@ -12055,8 +12068,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
 
         // `processed` finds nothing to delete, so it saves at once; its write
         // is held back before it takes the config lock.
-        let (release, hold) = futures::channel::oneshot::channel();
-        HOLD_NEXT_RETENTION_WRITE.with(|next| *next.borrow_mut() = Some(hold));
+        let release = hold_next_retention_write();
         choose(vcx, &view, PROCESSED, RetentionTrigger::Immediate);
         vcx.run_until_parked();
         assert_eq!(dry_runs(dir.path()), 1);
