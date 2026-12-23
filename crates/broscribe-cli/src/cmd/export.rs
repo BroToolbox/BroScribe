@@ -95,6 +95,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
         a.include_saved_notes,
         a.include_timed_notes,
         a.translation.as_deref(),
+        a.saved_notes_revision.as_deref(),
     )?;
     for s in &doc.omitted {
         ctx.note(format!("note: {id} has no {s}; left out"));

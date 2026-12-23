@@ -340,6 +340,8 @@ pub(crate) fn template_hits(
 /// as timed cues: only `transcript` may be named, and `timestamps` is ignored.
 /// `translation` puts that saved translation in place of the original
 /// transcript; no provider is ever called.
+/// With `saved_notes_revision`, Saved Notes other than those the user agreed
+/// to include are `notes_changed`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn export_doc_with_notes_options(
     lib: &Library,
@@ -350,6 +352,7 @@ pub(crate) fn export_doc_with_notes_options(
     include_saved_notes: bool,
     include_timed_notes: Option<bool>,
     translation: Option<&str>,
+    saved_notes_revision: Option<&str>,
 ) -> Result<ExportDoc> {
     let mut m = if format == ExportFormat::Srt {
         lib.load_meeting(meeting)?
@@ -358,6 +361,11 @@ pub(crate) fn export_doc_with_notes_options(
     };
     if include.is_empty() || !include_saved_notes {
         m.notes_body = None;
+    } else if saved_notes_revision.is_some_and(|seen| seen != ops::notes_body_revision(&m)) {
+        return Err(Error::Service {
+            code: ops::NOTES_CHANGED,
+            message: "The saved notes changed. Check them, then export again.".into(),
+        });
     }
     if include_timed_notes == Some(false) {
         m.bookmarks.clear();

@@ -8069,96 +8069,102 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn settings_tab_reveals_controls_in_every_pane_at_both_sizes(cx: &mut TestAppContext) {
+    fn settings_tab_reveals_controls_in_every_pane(cx: &mut TestAppContext, size: ReadingSize) {
         use gpui::component::ActiveTheme as _;
 
-        for (size, rem) in [(ReadingSize::Standard, 16.), (ReadingSize::Largest, 32.)] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut config = Config::default();
-            config.appearance.reading_size = size;
-            let speaker_model = config.profile.speaker_embedding.clone();
-            config.set_speaker_grouping(
-                &speaker_model,
-                broscribe_core::config::SpeakerGrouping::custom(Some(0.5), Some(0.8)).unwrap(),
-            );
-            let (_, main, _view, visual) = settings_host_window_with(
-                cx,
-                dir.path(),
-                config,
-                retention_cli(dir.path(), "{}", false),
-            );
-            let [width, height] = [1440., 900.].map(gpui::Pixels::from);
-            visual.simulate_resize(gpui::size(width, height));
-            visual.update(|window, cx| {
-                crate::ui::apply_reading_size(size, cx);
-                window.set_rem_size(cx.theme().font_size);
-                window.refresh();
+        let rem = 16. * size.scale();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.appearance.reading_size = size;
+        let speaker_model = config.profile.speaker_embedding.clone();
+        config.set_speaker_grouping(
+            &speaker_model,
+            broscribe_core::config::SpeakerGrouping::custom(Some(0.5), Some(0.8)).unwrap(),
+        );
+        let (_, main, _view, visual) = settings_host_window_with(
+            cx,
+            dir.path(),
+            config,
+            retention_cli(dir.path(), "{}", false),
+        );
+        let [width, height] = [1440., 900.].map(gpui::Pixels::from);
+        visual.simulate_resize(gpui::size(width, height));
+        visual.update(|window, cx| {
+            crate::ui::apply_reading_size(size, cx);
+            window.set_rem_size(cx.theme().font_size);
+            window.refresh();
+        });
+        for page in SettingsPage::ALL {
+            let switched = main.update_in(visual, |main, window, cx| {
+                main.select_settings_page(page, false, window, cx)
             });
-            for page in SettingsPage::ALL {
-                let switched = main.update_in(visual, |main, window, cx| {
-                    main.select_settings_page(page, false, window, cx)
-                });
-                assert!(switched, "switching to {page:?} should succeed cleanly");
-                visual.run_until_parked();
-                crate::ui::kit::dialog_gate::draw(visual);
+            assert!(switched, "switching to {page:?} should succeed cleanly");
+            visual.run_until_parked();
+            crate::ui::kit::dialog_gate::draw(visual);
+            visual.update(|window, cx| {
+                assert_eq!(window.rem_size(), gpui::Pixels::from(rem));
+                assert_eq!(cx.theme().font_size, gpui::Pixels::from(rem));
+            });
+            if page == SettingsPage::SummaryTemplates {
                 visual.update(|window, cx| {
-                    assert_eq!(window.rem_size(), gpui::Pixels::from(rem));
-                    assert_eq!(cx.theme().font_size, gpui::Pixels::from(rem));
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(
+                        tree.read(tree.find("settings-templates-heading")),
+                        ("Heading", "Templates"),
+                    );
+                    let duplicate = gpui::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| node.label() == Some("Duplicate Meeting notes"))
+                        .expect("Duplicate is labelled with its template");
+                    let size = duplicate.bounds().size;
+                    assert!(
+                        size.width > size.height,
+                        "Duplicate button has space for its label"
+                    );
                 });
-                if page == SettingsPage::SummaryTemplates {
-                    visual.update(|window, cx| {
-                        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                        assert_eq!(
-                            tree.read(tree.find("settings-templates-heading")),
-                            ("Heading", "Templates"),
-                        );
-                        let duplicate = gpui::base::test_support::snapshots(window)
-                            .into_iter()
-                            .find(|node| node.label() == Some("Duplicate Meeting notes"))
-                            .expect("Duplicate is labelled with its template");
-                        let size = duplicate.bounds().size;
-                        assert!(
-                            size.width > size.height,
-                            "Duplicate button has space for its label"
-                        );
-                    });
-                }
-                let required: &[&str] = match page {
-                    SettingsPage::General => &["Refresh status"],
-                    SettingsPage::SpeechAndVoices => {
-                        &["Manage models", "Custom", "Preview changes"]
-                    }
-                    SettingsPage::SpeechModels => &["All models"],
-                    SettingsPage::SummariesAndAi => &["Preview summaries"],
-                    SettingsPage::SummaryTemplates => &[
-                        "Edit Meeting notes",
-                        "Duplicate Meeting notes",
-                        "Run after automatic summaries: Meeting notes",
-                        "New template…",
-                    ],
-                    SettingsPage::Notifications => &[
-                        "One of your actions is due or overdue",
-                        "Play a sound with notifications",
-                    ],
-                    SettingsPage::Storage => &["Preview retention"],
-                    SettingsPage::Privacy => &["Uninstall BroScribe…"],
-                    SettingsPage::About => &["Third-party licenses"],
-                    SettingsPage::Dictation => &[
-                        "Hold to talk",
-                        "Mute the computer while dictating",
-                        "Remove hesitations",
-                    ],
-                    _ => &[],
-                };
-                crate::ui::kit::assert_tab_region(
-                    visual,
-                    &format!("{} at {size:?}", page.title()),
-                    "settings-page-content",
-                    required,
-                );
             }
+            let required: &[&str] = match page {
+                SettingsPage::General => &["Refresh status"],
+                SettingsPage::SpeechAndVoices => &["Manage models", "Custom", "Preview changes"],
+                SettingsPage::SpeechModels => &["All models"],
+                SettingsPage::SummariesAndAi => &["Preview summaries"],
+                SettingsPage::SummaryTemplates => &[
+                    "Edit Meeting notes",
+                    "Duplicate Meeting notes",
+                    "Run after automatic summaries: Meeting notes",
+                    "New template…",
+                ],
+                SettingsPage::Notifications => &[
+                    "One of your actions is due or overdue",
+                    "Play a sound with notifications",
+                ],
+                SettingsPage::Storage => &["Preview retention"],
+                SettingsPage::Privacy => &["Uninstall BroScribe…"],
+                SettingsPage::About => &["Third-party licenses"],
+                SettingsPage::Dictation => &[
+                    "Hold to talk",
+                    "Mute the computer while dictating",
+                    "Remove hesitations",
+                ],
+                _ => &[],
+            };
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("{} at {size:?}", page.title()),
+                "settings-page-content",
+                required,
+            );
         }
+    }
+
+    #[gpui::test]
+    fn settings_tab_reveals_controls_in_every_pane_at_standard(cx: &mut TestAppContext) {
+        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Standard);
+    }
+
+    #[gpui::test]
+    fn settings_tab_reveals_controls_in_every_pane_at_largest(cx: &mut TestAppContext) {
+        settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Largest);
     }
 
     /// Round 13: the uninstall dialog's body and its list of steps scroll in

@@ -44,7 +44,8 @@ impl LibraryLock {
             root,
             deadline.saturating_duration_since(Instant::now()),
         );
-        drop(gate);
+        // A child forked by another thread may hold a copy of the open file.
+        let _ = gate.unlock();
         guard
     }
 }

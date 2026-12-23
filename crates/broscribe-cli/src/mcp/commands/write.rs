@@ -2310,6 +2310,7 @@ impl Server {
                 spec_stdin: false,
                 include_saved_notes: p.include_saved_notes.unwrap_or(false),
                 include_timed_notes: p.include_timed_notes,
+                saved_notes_revision: None,
             }),
             None,
         )
