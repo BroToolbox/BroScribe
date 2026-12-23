@@ -657,7 +657,8 @@ pub fn work_job(
 
 /// [`work_job`] for each of `ids` in turn, with the models and audio the
 /// earlier ones loaded. Ends after a failed job, or before the next one once
-/// `stop` says so. A job of a batch that is gone (cancelled) is skipped.
+/// `stop` says so. A later job that may not run now is skipped: cancelled, or
+/// taken by another worker and waiting for its retry.
 pub fn work_jobs(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -670,8 +671,16 @@ pub fn work_jobs(
     let mut models = WorkerModels::default();
     let mut summary = WorkerSummary::default();
     for (n, id) in ids.iter().enumerate() {
-        if summary.failed > 0 || (n > 0 && stop()) {
-            break;
+        if n > 0 {
+            let due = queue
+                .snapshot()?
+                .pending_work(env.probe, &broscribe_core::queue::default_retry_delay);
+            if summary.failed > 0 || stop() {
+                break;
+            }
+            if !due.runnable.contains(id) {
+                continue;
+            }
         }
         let job = match queue.get(id) {
             Err(Error::NotFound(_)) if ids.len() > 1 => continue,
@@ -683,7 +692,9 @@ pub fn work_jobs(
         if job.is_prepared_import() {
             return recover_and_report_moves(env, opts, std::slice::from_ref(&job), emit);
         }
-        discard_abandoned_setup_imports_logged(env);
+        if n == 0 {
+            discard_abandoned_setup_imports_logged(env);
+        }
         let before = summary.retention.len();
         dispatch(
             env,
@@ -7707,8 +7718,6 @@ mod follow_up_tests {
         assert!(!job.is_claimable(), "no endless retries");
     }
 
-    /// A checkpointed manifest entry whose resolve keeps failing (here the
-    /// models never load) counts an attempt per run and stops at the limit.
     #[test]
     fn a_voice_batch_loads_its_model_once_and_ends_at_a_failure_or_a_stop() {
         struct Counting(std::sync::atomic::AtomicUsize);
@@ -7779,8 +7788,34 @@ mod follow_up_tests {
         ids.insert(1, cancelled);
         assert_eq!(run(&ids, &models, false), (2, 0));
         assert_eq!(models.0.into_inner(), 2, "once for each batch");
+
+        // Another worker fails the second job while the first runs.
+        [1, 2].into_iter().for_each(name);
+        let ids = waiting();
+        let mut emit = |event: &WorkerEvent| {
+            if event.event == WorkerEventKind::JobDone {
+                let lease = queue.claim(&fx.lib, &ids[1], fx.env().probe);
+                let lease = lease.unwrap().unwrap();
+                lease.fail(&fx.lib, "synthetic").unwrap();
+                lease.release(&fx.lib).unwrap();
+            }
+        };
+        let models = FakeModelProvider::default();
+        let done = work_jobs(
+            &fx.env(),
+            &models,
+            &options(&fx),
+            &ids,
+            &|| false,
+            &mut emit,
+        );
+        assert_eq!(done.unwrap().done, 1);
+        let attempts = queue.get(&ids[1]).unwrap().attempts;
+        assert_eq!(attempts, 1, "it waits for its retry");
     }
 
+    /// A checkpointed manifest entry whose resolve keeps failing (here the
+    /// models never load) counts an attempt per run and stops at the limit.
     #[test]
     fn a_checkpointed_manifest_entry_failing_to_resolve_stops_at_the_limit() {
         let fx = Fixture::new();

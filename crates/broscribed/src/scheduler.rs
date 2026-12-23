@@ -10,7 +10,8 @@ use broscribe_core::{
     schema,
 };
 use broscribe_ipc::{
-    Event, JobProgress, NoticeKind, NotificationRequest, StoppedRecordingState, WorkerLine,
+    BATCH_JOBS_ENV, Event, JobProgress, NoticeKind, NotificationRequest, StoppedRecordingState,
+    WorkerLine,
 };
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
@@ -583,10 +584,10 @@ enum Exit {
     /// It exited on its own (`true`: successfully).
     Exited(bool),
     /// The agent shut down and stopped it (planned): `pid` was the child,
-    /// `held` its job and lease token as read while it was still alive.
+    /// `token` its lease as read while it was still alive.
     Stopped {
         pid: Option<u32>,
-        held: Option<(JobId, String)>,
+        token: Option<String>,
     },
 }
 
@@ -687,22 +688,21 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
     if !reserved {
         return false;
     }
-    let ids: Vec<JobId> = [&job]
-        .into_iter()
-        .chain(&batch)
-        .map(|j| j.id.clone())
-        .collect();
+    let id = job.id.to_string();
+    let rest: Vec<JobId> = batch.iter().map(|job| job.id.clone()).collect();
     let args: Vec<OsString> = if recover_moves {
         vec![OsString::from("recover-moves")]
     } else {
-        let ids = ids.iter().map(|id| OsString::from(id.as_str()));
-        [OsString::from("run-one")].into_iter().chain(ids).collect()
+        vec![OsString::from("run-one"), OsString::from(&id)]
     };
     let spawn_result = {
         let s = s.clone();
+        let rest: Vec<&str> = rest.iter().map(JobId::as_str).collect();
+        let rest = rest.join(" ");
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
             let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), &refs);
+            cmd.env(BATCH_JOBS_ENV, rest);
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
@@ -776,26 +776,31 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                         );
                     })
                     .await;
+                    if phase == "started" {
+                        // The next job of a batch no longer stands before
+                        // the recordings.
+                        s2.rank_wake.notify_one();
+                    }
                 }
             });
             let outcome = {
                 let mut child_wait = std::pin::pin!(child.wait());
+                let mut rank = false;
                 loop {
                     if s.is_recording() {
                         // The worker ends after the job that runs.
                         drop(stdin.take());
+                    }
+                    if std::mem::take(&mut rank) {
+                        rank_again(s, &mut next_rank_wake).await;
                     }
                     tokio::select! {
                         st = &mut child_wait => {
                             break WaitOutcome::Exited(st.is_ok_and(|st| st.success()));
                         }
                         () = s.shutdown.wait() => break WaitOutcome::Shutdown,
-                        () = s.rank_wake.notified() => {
-                            rank_again(s, &mut next_rank_wake).await;
-                        }
-                        () = sleep_or_pending(next_rank_wake) => {
-                            rank_again(s, &mut next_rank_wake).await;
-                        }
+                        () = s.rank_wake.notified() => rank = true,
+                        () = sleep_or_pending(next_rank_wake) => rank = true,
                     }
                 }
             };
@@ -804,10 +809,11 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                 WaitOutcome::Shutdown => {
                     // Read while the child is alive, so its PID is nobody
                     // else's and the token names exactly its claim.
-                    let held = match pid {
+                    let token = match pid {
                         Some(pid) => {
                             let s3 = s.clone();
-                            tokio::task::spawn_blocking(move || held_by(&s3, &ids, pid))
+                            let id = lock(&*current).0.id.clone();
+                            tokio::task::spawn_blocking(move || holder_token(&s3, &id, pid))
                                 .await
                                 .ok()
                                 .flatten()
@@ -816,7 +822,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                     };
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    Exit::Stopped { pid, held }
+                    Exit::Stopped { pid, token }
                 }
             };
             // Lines still in the pipe when the child exited are its last
@@ -839,10 +845,13 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
         let ended = match exit {
             // A planned stop is no crash: its claim is released without an
             // attempt, and no crash takeover runs.
-            Exit::Stopped { pid, held } => {
-                let (id, token) = held.unzip();
-                let id = id.as_ref().unwrap_or(&job2.id);
-                release_stopped(&s2, id, pid, token.as_deref())
+            Exit::Stopped { pid, token } => {
+                let ended = release_stopped(&s2, &job2.id, pid, token.as_deref());
+                // It may have taken the next job of its batch meanwhile.
+                for id in &rest {
+                    release_stopped(&s2, id, pid, None)?;
+                }
+                ended
             }
             // A recovery worker crash is never a transcription attempt.
             Exit::Exited(false) if recover_moves => {
@@ -934,13 +943,10 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
     true
 }
 
-/// The job of `ids` that process `pid` holds, with its lease's token.
-fn held_by(s: &Shared, ids: &[JobId], pid: u32) -> Option<(JobId, String)> {
-    let queue = Queue::open(s.lib.root()).ok()?;
-    ids.iter().find_map(|id| {
-        let lease = queue.get(id).ok()?.lease.filter(|l| l.pid == pid)?;
-        Some((id.clone(), lease.token))
-    })
+/// The token of job `id`'s lease when process `pid` holds it.
+fn holder_token(s: &Shared, id: &JobId, pid: u32) -> Option<String> {
+    let job = Queue::open(s.lib.root()).and_then(|q| q.get(id)).ok()?;
+    job.lease.filter(|l| l.pid == pid).map(|l| l.token)
 }
 
 /// After the agent stopped worker `pid` to shut down: releases its claim of
@@ -1866,37 +1872,45 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let daemon = daemon_with(
             tmp.path(),
-            script_worker(tmp.path(), "exec sleep 30", "Start-Sleep -Seconds 30"),
+            script_worker(
+                tmp.path(),
+                r#"echo '{"event":"progress","message":"'$$'"}'; exec sleep 30"#,
+                r#"Write-Output ('{"event":"progress","message":"' + $PID + '"}'); Start-Sleep -Seconds 30"#,
+            ),
         );
         let lib = &daemon.shared.lib;
         let queue = Queue::open(lib.root()).unwrap();
-        let id = lib
-            .write(|tx| queue.enqueue(tx, "synthetic", "stopped-run", serde_json::json!({})))
-            .unwrap();
-        let job = queue.get(&id).unwrap();
+        let job = enqueue_voice(&daemon.shared, "m-0000a1", "stopped-run");
+        let next = enqueue_voice(&daemon.shared, "m-0000a1", "next");
+        let (id, next_id) = (job.id.clone(), next.id.clone());
         let events = daemon.subscribe();
         let mut starting = daemon.subscribe();
-        // Shut down after reservation, when the worker may stop and hand
-        // the job back. A shut-down agent cannot reserve a new worker.
+        // Shut down when the worker just took the second job, before the
+        // agent heard of it.
         let stop = async {
             while let Some(event) = starting.next().await {
-                if matches!(event, Event::JobProgress(p) if p.job_id == id.as_str() && p.phase == "started")
+                if let Event::JobProgress(p) = event
+                    && let Some(pid) = p.message
                 {
+                    let worker = FakeProcessProbe::new(pid.parse().unwrap());
+                    drop(queue.claim(lib, &next_id, &worker).unwrap().unwrap());
                     daemon.trigger_shutdown();
                     return;
                 }
             }
         };
         tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(run_job(&daemon.shared, job, Vec::new(), false), stop)
+            tokio::join!(run_job(&daemon.shared, job, vec![next], false), stop)
         })
         .await
         .unwrap();
-        let after = queue.get(&id).unwrap();
-        assert_eq!(
-            (after.state, after.attempts, after.error),
-            (JobState::Queued, 0, None)
-        );
+        for id in [&id, &next_id] {
+            let after = queue.get(id).unwrap();
+            assert_eq!(
+                (after.state, after.attempts, after.lease, after.error),
+                (JobState::Queued, 0, None, None)
+            );
+        }
         assert_eq!(
             progress_of(&events, &id).last().map(|p| p.0.as_str()),
             Some("waiting")
@@ -1916,9 +1930,7 @@ pub(crate) mod tests {
         // stays behind, as the agent's kill leaves it.
         let child = FakeProcessProbe::new(4243);
         let lease = queue.claim(lib, &id, &child).unwrap().unwrap();
-        let ids = [JobId::for_key("synthetic", "another"), id.clone()];
-        let (held, token) = held_by(&daemon.shared, &ids, 4243).unwrap();
-        assert_eq!(held, id);
+        let token = holder_token(&daemon.shared, &id, 4243).unwrap();
         assert_eq!(token, lease.token());
         drop(lease);
         assert_eq!(
@@ -2339,7 +2351,11 @@ pub(crate) mod tests {
             tmp.path(),
             script_worker(
                 tmp.path(),
-                &format!("echo '{done}'; echo '{}'; exit 1", started("'$5'")),
+                // An older worker takes one job ID and no further argument.
+                &format!(
+                    "echo '{done}'; echo '{}'; [ $# -ne 4 ] || exit 1",
+                    started("'$BROSCRIBE_BATCH_JOBS'")
+                ),
                 &format!(
                     "Write-Output '{done}'; Write-Output '{}'; exit 1",
                     started(second.as_str())

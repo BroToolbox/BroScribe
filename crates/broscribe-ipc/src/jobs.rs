@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::ChunkCutoff;
 
+/// The IDs of the voice jobs a worker runs after the one in its arguments,
+/// separated by spaces. A variable, because an older worker (during a
+/// rollback) would refuse further arguments; it ignores this and leaves them.
+pub const BATCH_JOBS_ENV: &str = "BROSCRIBE_BATCH_JOBS";
+
 /// Input of [`broscribe_core::queue::RECORD_FINAL_KIND`] and
 /// [`broscribe_core::queue::RECORD_PROVISIONAL_KIND`] jobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

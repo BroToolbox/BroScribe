@@ -24,11 +24,10 @@ struct Args {
 enum Command {
     /// Serve warm dictation requests from stdin.
     Dictate,
-    /// Run a job, or several in turn. Closing stdin ends several after the
-    /// job that runs.
+    /// Run a job, then those in [`broscribe_ipc::BATCH_JOBS_ENV`]. Closing
+    /// stdin ends the worker after the job that runs.
     RunOne {
-        #[arg(required = true)]
-        job_ids: Vec<String>,
+        job_id: String,
     },
     /// Settle interrupted Move journals, including foreground-only imports.
     RecoverMoves,
@@ -96,7 +95,11 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         config.as_ref().and_then(|config| config.library.as_deref()),
     );
     let run_ids = match &args.command {
-        Command::RunOne { job_ids } => job_ids.iter().map(|id| JobId::parse(id)).collect(),
+        Command::RunOne { job_id } => {
+            let batch = std::env::var(broscribe_ipc::BATCH_JOBS_ENV).unwrap_or_default();
+            let ids = std::iter::once(job_id.as_str()).chain(batch.split_whitespace());
+            ids.map(JobId::parse).collect()
+        }
         _ => Ok(Vec::new()),
     }?;
     let translation = run_ids.first().is_some_and(|id| {
