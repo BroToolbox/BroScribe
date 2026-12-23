@@ -6764,6 +6764,72 @@ fn import_enrich_refuses_a_transcript_changed_before_summary_reservation() {
 }
 
 #[test]
+fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
+    let f = Fixture::new();
+    let wav = f.wav("undated.wav");
+    let id = f.json(&["import", wav.to_str().unwrap()])["meeting_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let summarise = || {
+        broscribe_core::ops::with_index(&f.library(), |tx, index| {
+            let mut m = tx.load_meeting(&MeetingId::parse(&id).unwrap())?;
+            m.enrichment = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider": "synthetic", "created_at": broscribe_core::schema::now(),
+                    "revision": broscribe_core::index::meeting_window_revision(&m),
+                    "summary": "Synthetic summary."
+                }))
+                .unwrap(),
+            );
+            tx.save_meeting(&m)?;
+            index.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+    };
+    let stale = || f.json(&["show", &id])["enrichment"]["stale"].clone();
+    summarise();
+    assert_eq!(stale(), false);
+    enable_http(&f, "openai-http", 9);
+    let manifest = f.tmp.path().join("dated.json");
+    let import = |start: &str| {
+        let content = serde_json::json!({
+            "format": "broscribe-import-manifest", "version": 1,
+            "meetings": [{"audio_path": wav, "started_at": start}],
+        });
+        std::fs::write(&manifest, content.to_string()).unwrap();
+        let args = [
+            "import",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--enrich",
+        ];
+        f.json(&args)["enrichment"]["queued"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let tuesday = "2026-11-24T22:30:00-03:00";
+    assert_eq!((import(tuesday), stale()), (1, serde_json::json!(true)));
+    let (_, refused) = json_fail(&f, &["enrich", "--all"]);
+    assert!(
+        refused
+            .to_string()
+            .contains("send the dates and transcripts of 1 meeting(s)"),
+        "{refused}"
+    );
+    // The same date again changes nothing for a summary written with it.
+    summarise();
+    assert_eq!((import(tuesday), stale()), (0, serde_json::json!(false)));
+    // Only the offset is corrected: the same instant, but a Wednesday.
+    let wednesday = "2026-11-25T02:30:00+01:00";
+    assert_eq!((import(wednesday), stale()), (1, serde_json::json!(true)));
+    assert_eq!(f.json(&["show", &id])["started_at"], wednesday);
+    summarise();
+    assert_eq!((import(wednesday), stale()), (0, serde_json::json!(false)));
+}
+
+#[test]
 fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
     use broscribe_core::config::{AutoEnrich, ProviderConfig};
     use broscribe_core::queue::{ENRICH_KIND, JobId, JobState};

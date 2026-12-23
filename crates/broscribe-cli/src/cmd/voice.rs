@@ -1605,6 +1605,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
             language: a.lang.clone(),
             title,
             started_at: None,
+            started_at_guessed: false,
             participants: Vec::new(),
             auto_language: false,
             setup_session: a
