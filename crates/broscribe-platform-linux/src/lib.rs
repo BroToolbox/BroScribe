@@ -1,6 +1,7 @@
 //! Linux implementations of the platform contracts. GPUI owns the UI loop.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod default_nodes;
 mod dictation_policy;
 
 #[cfg(target_os = "linux")]

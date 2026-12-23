@@ -1796,6 +1796,16 @@ fn setup_voice_from_file_commits_only_for_the_current_session() {
             .iter()
             .all(|e| e.source.sha256.as_deref() == kept.file_stem().and_then(|s| s.to_str()))
     );
+    // A sample of the kept passage exports exactly its stretch.
+    let sample = &vps.embeddings.last().unwrap().id;
+    let cut = f.tmp.path().join("passage-cut.wav");
+    let out = cut.to_str().unwrap();
+    let v = f.json(&["people", "clip", me.id.as_str(), sample, "--out", out]);
+    let frame = |key: &str| (v[key].as_f64().unwrap() * 16_000.0).round() as usize;
+    let whole = broscribe_pipeline::audio::decode_16k(&f.deps.decoder, &kept).unwrap();
+    let stretch = &whole.samples[frame("from_s")..frame("to_s")];
+    let expected = broscribe_pipeline::worker::wav_16k_bytes(stretch).unwrap();
+    assert!(std::fs::read(&cut).unwrap() == expected);
     let config = Config::load(&f.data_dir()).unwrap();
     assert!(config.setup.completed_steps.iter().any(|s| s == "voice"));
 
@@ -6902,6 +6912,50 @@ fn providers_list_shows_consent_text_and_key_presence_only() {
     assert_eq!(provider_row(&f, "claude-cli")["enabled"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn providers_list_asks_the_installed_agent_clis_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new();
+    let bin = f.tmp.path().join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Each fake CLI tells its version only once the other one has started too.
+    for (name, other) in [("claude", "codex"), ("codex", "claude")] {
+        let cli = bin.join(name);
+        let started = |name: &str| f.tmp.path().join(format!("started-{name}"));
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -e '{}' ]; do\n\
+                 n=$((n+1)); [ $n -gt 100 ] && exit 1; /bin/sleep 0.1\ndone\necho 'fake 1.0'\n",
+                started(name).display(),
+                started(other).display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
+
+    let v = f.json(&["providers", "list"]);
+    let rows = v["providers"].as_array().unwrap();
+    let registry = broscribe_models::llm::ProviderRegistry::builtin().unwrap();
+    assert!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .eq(registry.providers.iter().map(|entry| entry.id.as_str())),
+        "the list keeps the registry's order"
+    );
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let version = ["claude-cli", "codex-cli"]
+            .contains(&id)
+            .then_some("fake 1.0");
+        assert_eq!(row["detection"]["version"].as_str(), version, "{row}");
+    }
+}
+
 #[test]
 fn providers_delete_key_is_idempotent_and_set_key_refuses_agent_clis() {
     let f = Fixture::new();
@@ -9207,6 +9261,86 @@ fn reprocess_queue_pins_the_speech_models_across_settings_changes() {
             Some(resolved.speaker_embedding.as_str())
         );
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+    }
+}
+
+/// `reprocess --lang`: a language the chosen model takes is queued, one it
+/// ignores is queued with a note, and one it does not know queues nothing.
+#[test]
+fn reprocess_checks_the_language_against_the_chosen_model() {
+    use broscribe_core::queue::REPROCESS_KIND;
+
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "reprocess-language.wav");
+    // The app offers what this list names.
+    let models = f.json(&["models", "list"]);
+    let choices = |id: &str| {
+        let mut rows = models["models"].as_array().unwrap().iter();
+        rows.find(|row| row["id"] == id).unwrap()["language_choices"].clone()
+    };
+    let whisper = choices("whisper-small");
+    let whisper = whisper.as_array().unwrap();
+    assert!(whisper.contains(&"he".into()) && !whisper.contains(&"yue".into()));
+    assert!(!whisper.contains(&"*".into()));
+    assert!(choices("parakeet-tdt-0.6b-v3").is_null());
+
+    let queue = Queue::open(f.lib()).unwrap();
+    for (profile, lang) in [
+        ("cohere-transcribe-2.0-nano", "hi"),
+        ("whisper-small", "tlh"),
+        ("whisper-small", "yue"),
+        ("whisper-small", "Portuguese"),
+        ("default", "ja"),
+    ] {
+        let args = [
+            "reprocess",
+            &id,
+            "--queue",
+            "--profile",
+            profile,
+            "--lang",
+            lang,
+        ];
+        let (_, v) = json_fail(&f, &args);
+        assert_eq!(v["error"]["code"], "invalid_input", "{profile} {lang}: {v}");
+    }
+    // Without its registry entry nobody knows what the active model can do.
+    let mut settings = Config::load(&f.data_dir()).unwrap();
+    let active = std::mem::replace(&mut settings.profile.asr, "synthetic-missing-asr".into());
+    settings.save(&f.data_dir()).unwrap();
+    let (_, v) = json_fail(&f, &["reprocess", &id, "--queue", "--lang", "pt-BR"]);
+    assert_eq!(v["error"]["code"], "model_missing", "{v}");
+    settings.profile.asr = active;
+    settings.save(&f.data_dir()).unwrap();
+    assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+
+    for (profile, lang, saved, ignored) in [
+        ("whisper-small", "PT-br", &["pt-BR"][..], false),
+        ("default", "Auto", &[], false),
+        ("default", "pt-PT", &["pt-PT"], true),
+    ] {
+        let v = f.json(&[
+            "reprocess",
+            &id,
+            "--queue",
+            "--profile",
+            profile,
+            "--lang",
+            lang,
+        ]);
+        let notes = v["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), usize::from(ignored), "{notes:?}");
+        if ignored {
+            assert!(
+                notes[0].as_str().unwrap().contains("no effect"),
+                "{notes:?}"
+            );
+        }
+        f.json(&["queue", "work"]);
+        let id = MeetingId::parse(&id).unwrap();
+        let meeting = f.library().load_meeting(&id).unwrap();
+        let languages: Vec<_> = meeting.languages.iter().map(|l| l.lang.as_str()).collect();
+        assert_eq!(languages, saved);
     }
 }
 

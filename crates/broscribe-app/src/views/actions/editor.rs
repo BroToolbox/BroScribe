@@ -1,5 +1,8 @@
 //! Inline manual action form and checked owner/deadline corrections for summary rows.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use broscribe_core::index::{ActionItem, ActionSource};
 use broscribe_core::manual_actions::{self, Create};
 use broscribe_core::{MeetingId, PersonId, ops};
@@ -7,14 +10,15 @@ use chrono::{Days, Local, NaiveDate};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Role, Styled as _, Subscription, Window, div, rems,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Role, Styled as _, Subscription, Window, div, rems,
 };
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
 use super::filter_picker::FilterPicker;
 use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
+use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::{kit, text_line};
 
@@ -27,10 +31,12 @@ pub(super) struct Editor {
     unlinked_owner: bool,
     default_owner: bool,
     meeting: Option<MeetingId>,
-    // Keep an explicit relative choice until submit. Without a choice,
-    // an existing item's date stays fixed even across a local day change.
-    preset: Option<Key>,
-    _input: Subscription,
+    // Keep an explicit relative choice until submit. Without one, or with
+    // Choose a date, the day in `date` stays fixed across a local day change.
+    pub(super) preset: Option<Key>,
+    pub(super) date: Entity<DateField>,
+    pub(super) due_focus: Rc<RefCell<Option<gpui::FocusHandle>>>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Editor {
@@ -51,12 +57,8 @@ impl Editor {
             .is_none_or(|item| item.source == ActionSource::Manual)
     }
 
-    fn fields(&self, today: NaiveDate, cx: &App) -> Result<Create, Key> {
-        let due = deadline(
-            self.preset,
-            self.shown.as_ref().and_then(|item| item.due),
-            today,
-        );
+    pub(super) fn fields(&self, today: NaiveDate, cx: &App) -> Result<Create, Key> {
+        let due = deadline(self.preset, self.date.read(cx).date(cx).start(), today);
         let text = self.text.read(cx).value().trim().to_owned();
         if self.manual()
             && (text.is_empty()
@@ -64,6 +66,9 @@ impl Editor {
                 || text.chars().any(broscribe_core::names::is_name_control))
         {
             return Err(Key::ActionsTextRequired);
+        }
+        if self.preset == Some(Key::MeetingActionChooseDate) && due.is_none() {
+            return Err(Key::MeetingActionChooseDate);
         }
         if let Some(item) = &self.shown
             && (!self.manual() || item.text == text)
@@ -83,11 +88,11 @@ impl Editor {
     }
 }
 
-fn deadline(preset: Option<Key>, stored: Option<NaiveDate>, today: NaiveDate) -> Option<NaiveDate> {
+fn deadline(preset: Option<Key>, fixed: Option<NaiveDate>, today: NaiveDate) -> Option<NaiveDate> {
     presets(today)
         .into_iter()
         .find(|(key, _)| Some(*key) == preset)
-        .map_or(stored, |(_, date)| date)
+        .map_or(fixed, |(_, date)| date)
 }
 
 fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
@@ -151,6 +156,37 @@ impl ActionsView {
             InputEvent::Change => cx.notify(),
             _ => {}
         });
+        let date = cx.new(|cx| {
+            let mut date = DateField::single(
+                "action-edit-date",
+                i18n::t(Key::ActionsDue, cx),
+                i18n::t(Key::MeetingActionChooseDate, cx),
+                window,
+                cx,
+            );
+            let due = shown.as_ref().and_then(|item| item.due);
+            date.set_date(DateSelection::Single(due), window, cx);
+            date
+        });
+        let picked = cx.subscribe_in(
+            &date,
+            window,
+            |this, date, _: &DateFieldEvent, window, cx| {
+                if let Some(editor) = &mut this.editor {
+                    if date.read(cx).date(cx).start().is_some() {
+                        // Even a day a preset names stays in the field.
+                        editor.preset = Some(Key::MeetingActionChooseDate);
+                    } else {
+                        // Clear removes the field: the picker takes over.
+                        editor.preset = Some(Key::ActionsNoDue);
+                        if let Some(focus) = editor.due_focus.borrow().as_ref() {
+                            focus.focus(window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
         // The row menu restores its trigger before dispatching Edit. A
         // Meeting command navigates away from its original button, so return
         // to the equivalent toolbar action on this page.
@@ -173,7 +209,9 @@ impl ActionsView {
             default_owner: shown.is_none(),
             meeting: meeting.or_else(|| shown.as_ref().and_then(|item| item.meeting_id.clone())),
             shown,
-            _input: input,
+            date,
+            due_focus: Rc::default(),
+            _subscriptions: [input, picked],
         };
         if let Some(catalog) = self.editor_catalog(cx) {
             editor.initial_owner(catalog);
@@ -193,6 +231,17 @@ impl ActionsView {
         }
     }
 
+    /// Escape closes an open calendar, back to its button, before the form.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor
+            && editor.date.update(cx, |date, cx| date.close(window, cx))
+        {
+            editor.date.focus_handle(cx).focus(window, cx);
+        } else {
+            self.cancel_editor(window, cx);
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.write.is_some() || self.editor_catalog(cx).is_none() || self.read_error.is_some() {
             return;
@@ -201,6 +250,7 @@ impl ActionsView {
         let Ok(fields) = editor.fields(Local::now().date_naive(), cx) else {
             return;
         };
+        editor.date.update(cx, |date, cx| date.close(window, cx));
         let shown = editor.shown.clone();
         let clear_unlinked = !editor.unlinked_owner;
         let success = if shown.is_none() {
@@ -344,10 +394,12 @@ impl ActionsView {
         }
         let today = Local::now().date_naive();
         let choices = presets(today);
-        let stored = editor.shown.as_ref().and_then(|item| item.due);
-        let mut dates: Vec<_> = choices
+        let stored = editor.date.read(cx).date(cx).start();
+        let dates = choices
             .iter()
-            .map(|(key, _)| OptionItem::new(key_id(*key), t(*key)))
+            .map(|(key, _)| *key)
+            .chain([Key::MeetingActionChooseDate])
+            .map(|key| OptionItem::new(key_id(key), t(key)))
             .collect();
         let selected = editor
             .preset
@@ -357,15 +409,7 @@ impl ActionsView {
                     .find(|(_, date)| *date == stored)
                     .map(|entry| entry.0)
             })
-            .unwrap_or(Key::ActionsDue);
-        if selected == Key::ActionsDue
-            && let Some(date) = stored
-        {
-            dates.push(OptionItem::new(
-                key_id(selected),
-                crate::ui::format::due_in(self.locale, date, today, false).0,
-            ));
-        }
+            .unwrap_or(Key::MeetingActionChooseDate);
         let reason = if busy {
             Some(Key::CommonSaving)
         } else if self.read_error.is_some() {
@@ -394,12 +438,12 @@ impl ActionsView {
             .py(kit::SPACE_3)
             .on_action(
                 cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
-                    this.cancel_editor(window, cx);
+                    this.escape(window, cx);
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    this.cancel_editor(window, cx);
+                    this.escape(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -451,20 +495,54 @@ impl ActionsView {
                                 dates,
                                 key_id(selected),
                                 cx,
-                                move |this, value, _, cx| {
+                                move |this, value, window, cx| {
                                     if let Some(editor) = &mut this.editor {
+                                        // A preset removes the field.
+                                        editor.date.update(cx, |date, cx| date.close(window, cx));
                                         let chosen =
                                             choices.iter().find(|entry| key_id(entry.0) == value);
-                                        editor.preset = chosen.map(|entry| entry.0);
+                                        if chosen.is_none() {
+                                            // Start from the deadline in effect.
+                                            let today = Local::now().date_naive();
+                                            editor.date.update(cx, |date, cx| {
+                                                let due = deadline(
+                                                    editor.preset,
+                                                    date.date(cx).start(),
+                                                    today,
+                                                );
+                                                date.set_date(
+                                                    DateSelection::Single(due),
+                                                    window,
+                                                    cx,
+                                                );
+                                                date.open(window, cx);
+                                            });
+                                        }
+                                        editor.preset = Some(
+                                            chosen.map_or(Key::MeetingActionChooseDate, |entry| {
+                                                entry.0
+                                            }),
+                                        );
                                         cx.notify();
                                     }
                                 },
                             )
+                            .track_control_focus(editor.due_focus.clone())
                             .compact()
                             .searchable(false)
                             .disabled(busy),
                         ),
                     )
+                    .when(selected == Key::MeetingActionChooseDate, |row| {
+                        // The field has no disabled state: only its date
+                        // stays while a save runs.
+                        if busy {
+                            let date = editor.date.read(cx).shown_label(cx);
+                            row.child(text_line("action-edit-date-saving", Role::Label, date))
+                        } else {
+                            row.child(editor.date.clone())
+                        }
+                    })
                     .when(editor.manual(), |row| {
                         row.child(FilterPicker {
                             id: "action-edit-meeting",

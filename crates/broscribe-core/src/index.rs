@@ -1655,12 +1655,9 @@ impl Index {
         self.read_snapshot_without_vectors(f)
     }
 
-    /// Internal snapshot helper for non-vector reads so they never touch
-    /// `vectors.sqlite` when no semantic query runs.
-    pub(super) fn read_snapshot_without_vectors<T>(
-        &self,
-        f: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
+    /// [`Self::read_snapshot`] for reads without a semantic query: never
+    /// touches `vectors.sqlite`.
+    pub fn read_snapshot_without_vectors<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return f();
         }

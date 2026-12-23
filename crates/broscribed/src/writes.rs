@@ -113,7 +113,7 @@ pub fn speaker_name(
         let refresh = queue_vector_refresh(tx, &mid, &outcome.separated)?;
         Ok((outcome, job, refresh))
     })?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_ids([&outcome.person_id])?;
     let mut value = to_value(&outcome)?;
     value["meeting_id"] = json!(mid);
     value["speaker_id"] = json!(outcome.speaker_id.to_string());

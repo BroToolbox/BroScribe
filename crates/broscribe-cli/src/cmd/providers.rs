@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
+use std::panic::resume_unwind;
 use std::time::{Duration, Instant};
 
 use broscribe_core::config::{Config, ProviderConfig};
@@ -63,14 +64,27 @@ fn runtime_str(r: ProviderRuntime) -> &'static str {
 pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
     let reg = registry(ctx)?;
-    let search = ctx.deps.agents.search.clone();
+    let search = &ctx.deps.agents.search;
     let execution = &ctx.deps.execution;
+    // Detection runs only `--version` / `--help`; nothing is sent. The CLIs are
+    // slow to start, so all are asked at once.
+    let detections: Vec<_> = std::thread::scope(|scope| {
+        let probes: Vec<_> = reg
+            .providers
+            .iter()
+            .map(|e| {
+                (e.runtime == ProviderRuntime::AgentCli)
+                    .then(|| scope.spawn(move || detect(e, search, execution)))
+            })
+            .collect();
+        probes
+            .into_iter()
+            .map(|probe| probe.map(|p| p.join().unwrap_or_else(|e| resume_unwind(e))))
+            .collect()
+    });
     let mut rows: Vec<Value> = Vec::new();
-    for e in &reg.providers {
+    for (e, detection) in reg.providers.iter().zip(detections) {
         let pc = config.provider(&e.id);
-        // Detection runs only `--version` / `--help`; nothing is sent.
-        let detection =
-            (e.runtime == ProviderRuntime::AgentCli).then(|| detect(e, &search, execution));
         // Whether a key is stored, never the key; an unreadable store shows
         // as unknown rather than failing the list.
         let has_key = match e.runtime {

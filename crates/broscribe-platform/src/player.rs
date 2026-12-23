@@ -125,6 +125,12 @@ pub trait AudioPlayer {
     fn position_s(&self) -> Option<f64>;
     /// Whether playback was started and not paused (also while `Loading`).
     fn is_playing(&self) -> bool;
+    /// Whether the backend ends a clip at `end_s` by itself. Its position then
+    /// also counts the time it takes to start, so callers wait for `Finished`
+    /// instead of timing the end.
+    fn ends_clips(&self) -> bool {
+        false
+    }
     /// Updates and returns the state; stops at `end_s`.
     fn poll(&mut self) -> PlayerState;
 }

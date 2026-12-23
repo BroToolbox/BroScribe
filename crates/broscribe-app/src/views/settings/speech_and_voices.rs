@@ -16,7 +16,7 @@ fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
         .whitespace_normal()
 }
 
-pub(crate) fn format_hotword_note_in(locale: Locale, note: &HotwordNote) -> String {
+pub(super) fn format_hotword_note_in(locale: Locale, note: &HotwordNote) -> String {
     match note.profiles.as_slice() {
         [] => i18n::fmt_in(
             locale,

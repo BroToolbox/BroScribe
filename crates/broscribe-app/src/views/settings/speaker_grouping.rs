@@ -1353,10 +1353,7 @@ mod tests {
                 v.request_page(SettingsPage::General, true, window, cx)
             });
             assert!(!switched);
-            assert_eq!(
-                view.read(cx).window_page,
-                Some(SettingsPage::SpeechAndVoices)
-            );
+            assert_eq!(view.read(cx).window_page, SettingsPage::SpeechAndVoices);
         });
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -1365,7 +1362,7 @@ mod tests {
                 Config::load(data_dir).unwrap().speaker_grouping(&model),
                 SpeakerGrouping::custom(Some(68.0), Some(80.0)).unwrap()
             );
-            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert_eq!(view.read(cx).window_page, SettingsPage::General);
             assert!(!view.read(cx).has_unsaved_edits(cx));
 
             view.update(cx, |v, cx| {
@@ -1873,7 +1870,7 @@ mod tests {
                 v.request_page(SettingsPage::General, true, window, cx)
             });
             assert!(switched);
-            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert_eq!(view.read(cx).window_page, SettingsPage::General);
             assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
             assert!(!matches!(
                 view.read(cx).library_switch,
@@ -2108,7 +2105,7 @@ mod tests {
                 v.request_page(SettingsPage::General, true, window, cx)
             });
             assert!(switched);
-            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert_eq!(view.read(cx).window_page, SettingsPage::General);
             assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
             assert!(!matches!(
                 view.read(cx).library_switch,

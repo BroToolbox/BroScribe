@@ -7,7 +7,7 @@ use broscribe_core::index::{
     ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
 };
 use broscribe_core::render::PeopleLookup;
-use broscribe_core::schema::Meeting;
+use broscribe_core::schema::{Meeting, Person};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
 
 use crate::i18n::{self, Key, Locale, PluralKey};
@@ -217,14 +217,20 @@ impl LibraryRows {
         }
         // An interrupted manual write can be repaired on this read. If it
         // can't, leave recent meetings and review work available.
-        let (index, actions) = match Index::open_for_actions(lib) {
+        let opened = Index::open_for_actions(lib);
+        // One read of the profiles says who "Me" is and names people below.
+        let profiles = lib.list_people();
+        let (index, actions) = match opened {
             Ok(index) => {
-                let actions = index.read_snapshot(|| read_actions(lib, &index));
+                let actions = profiles.as_ref().ok().and_then(|people| {
+                    let read = || read_actions(&index, people);
+                    index.read_snapshot_without_vectors(read).ok()
+                });
                 (index, actions)
             }
-            Err(error) => (
+            Err(_) => (
                 Index::open_unmigrated(lib.root()).map_err(IndexProblem::unreadable)?,
-                Err(error),
+                None,
             ),
         };
         let index = index.with_review_config(config);
@@ -251,7 +257,7 @@ impl LibraryRows {
         } else {
             recent_hits(&index).map_err(IndexProblem::unreadable)?
         };
-        let profiles = lib.list_people().unwrap_or_default();
+        let profiles = profiles.unwrap_or_default();
         let names = ReviewNames {
             unnamed_self: profiles
                 .iter()
@@ -285,7 +291,7 @@ impl LibraryRows {
                 }
             })
             .collect();
-        let action_error = actions.is_err();
+        let action_error = actions.is_none();
         let (review, speakers_to_check) = if include_review {
             ops::review_work(lib, config)
                 .map(|work| {
@@ -343,10 +349,11 @@ fn preview(text: &str) -> String {
     )
 }
 
-fn read_actions(lib: &Library, index: &Index) -> Result<ActionPreview> {
-    let today = index.open_actions_due_on(chrono::Local::now().date_naive())?;
-    let (total, items) = match lib.self_person()? {
-        Some(me) => index.open_action_preview(me.id, ACTION_PREVIEW_LIMIT)?,
+fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
+    let day = chrono::Local::now().date_naive();
+    let today = index.open_actions_due_between(day, day)?;
+    let (total, items) = match people.iter().find(|person| person.is_self) {
+        Some(me) => index.open_action_preview(me.id.clone(), ACTION_PREVIEW_LIMIT)?,
         None => (0, Vec::new()),
     };
     Ok(ActionPreview {

@@ -3,10 +3,13 @@
 use super::*;
 use crate::i18n::{self, Key, MenuKey};
 use crate::state::{AppEvent, SettingsPage};
+use crate::ui::format::{LANGUAGE_NAMES, language_display_name_in};
+use crate::ui::select::{AUTO_LANGUAGE_TAG, OptionItem, Picker};
 use crate::views::removal_result::LeftInPlace;
 use broscribe_core::cleanup::PendingEntry;
 use broscribe_core::config::Retention;
 use broscribe_core::confirmation::Preview;
+use broscribe_core::model_languages::supports_language;
 use broscribe_core::retention::{
     self, KeepReason, ReprocessRetention, RetentionStatus, Verdict, reprocess_preview,
 };
@@ -38,6 +41,78 @@ impl TranscriptionMode {
     }
 }
 
+/// An installed speech model offered to transcribe the meeting again.
+struct SpeechChoice {
+    profile: Option<String>,
+    name: Option<String>,
+    fingerprint: String,
+    /// The languages it can be told to recognise; `None` when it ignores the
+    /// choice.
+    languages: Option<Vec<String>>,
+}
+
+/// The spoken language to transcribe again in. Nothing chosen keeps the
+/// languages saved on the meeting.
+struct SpokenLanguage {
+    supported: Vec<String>,
+    preferred: Vec<String>,
+    chosen: String,
+}
+
+impl SpokenLanguage {
+    /// The app's named languages and the user's own, as far as the model knows
+    /// them.
+    fn options(&self, locale: Locale) -> Vec<OptionItem> {
+        let text = |key| i18n::t_in(locale, key);
+        let mut options = vec![
+            // Every empty value answers to "auto", which is the next one here.
+            OptionItem::new("", text(Key::MeetingReprocessLanguageKeep)).searchable(false),
+            OptionItem::new(AUTO_LANGUAGE_TAG, text(Key::SelectLanguageAutomatic)),
+        ];
+        for tag in self
+            .preferred
+            .iter()
+            .map(String::as_str)
+            .chain(LANGUAGE_NAMES.iter().map(|(tag, _)| *tag))
+        {
+            if supports_language(&self.supported, tag) && !options.iter().any(|o| o.value == tag) {
+                options.push(OptionItem::new(tag, language_display_name_in(locale, tag)));
+            }
+        }
+        options
+    }
+}
+
+impl Render for SpokenLanguage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let text = |key| i18n::t_in(locale, key);
+        let options = self.options(locale);
+        kit::field(
+            "transcribe-again-language-label",
+            text(Key::LiveSpokenLanguage),
+            Some((
+                "transcribe-again-language-help".into(),
+                text(Key::MeetingReprocessLanguageHelp).into(),
+            )),
+            |label| {
+                Picker::new(
+                    "transcribe-again-language",
+                    label,
+                    options,
+                    &self.chosen,
+                    cx,
+                    |this, value, _, cx| {
+                        this.chosen = value.to_owned();
+                        cx.notify();
+                    },
+                )
+            },
+            cx,
+        )
+    }
+}
+
 #[derive(Clone)]
 struct TranscriptionConfirmation {
     profile: Option<String>,
@@ -45,6 +120,8 @@ struct TranscriptionConfirmation {
     expected_profile: String,
     search: Preview<Option<String>>,
     mode: TranscriptionMode,
+    /// `None` when the model ignores the choice.
+    language: Option<Entity<SpokenLanguage>>,
     retention: Preview<ReprocessRetention>,
 }
 
@@ -1358,25 +1435,21 @@ impl MeetingView {
                             .filter_map(|(profile, entry)| {
                                 let asr = entry["asr"].as_str()?;
                                 let fingerprint = entry["speech_profile_fingerprint"].as_str()?;
-                                (installed(asr) && used.insert(asr)).then(|| {
-                                    (
-                                        profile.map(str::to_owned),
-                                        list.registry_name(asr).map(str::to_owned),
-                                        fingerprint.to_owned(),
-                                    )
+                                (installed(asr) && used.insert(asr)).then(|| SpeechChoice {
+                                    profile: profile.map(str::to_owned),
+                                    name: list.registry_name(asr).map(str::to_owned),
+                                    fingerprint: fingerprint.to_owned(),
+                                    languages: list
+                                        .rows
+                                        .iter()
+                                        .find(|model| model.id == asr)
+                                        .and_then(|model| model.language_choices.clone()),
                                 })
                             })
                             .collect();
                     if options.len() == 1 {
-                        let (profile, name, fingerprint) = options.pop().unwrap();
-                        view.prepare_transcription_confirmation(
-                            profile,
-                            name,
-                            fingerprint,
-                            search,
-                            window,
-                            cx,
-                        );
+                        let choice = options.pop().unwrap();
+                        view.prepare_transcription_confirmation(choice, search, window, cx);
                         return None;
                     }
                     if options.is_empty() {
@@ -1390,8 +1463,8 @@ impl MeetingView {
                     }
                     let buttons: Vec<_> =
                         std::iter::once(gpui::PromptButton::cancel(i18n::t(Key::CommonCancel, cx)))
-                            .chain(options.iter().map(|(_, name, _)| {
-                                gpui::PromptButton::new(name.clone().unwrap_or_else(|| {
+                            .chain(options.iter().map(|choice| {
+                                gpui::PromptButton::new(choice.name.clone().unwrap_or_else(|| {
                                     i18n::t(Key::SetupUnnamedModel, cx).to_owned()
                                 }))
                             }))
@@ -1411,17 +1484,10 @@ impl MeetingView {
                 let choice = prompt.await.ok().and_then(|choice| choice.checked_sub(1));
                 let _ = this.update_in(cx, |view, window, cx| {
                     if view.on_current_meeting(cx) && !window.has_active_dialog(cx) {
-                        if let Some((profile, name, fingerprint)) =
+                        if let Some(choice) =
                             choice.and_then(|choice| options.into_iter().nth(choice))
                         {
-                            view.prepare_transcription_confirmation(
-                                profile,
-                                name,
-                                fingerprint,
-                                search,
-                                window,
-                                cx,
-                            );
+                            view.prepare_transcription_confirmation(choice, search, window, cx);
                             return;
                         }
                         view.delete_focus.focus(window, cx);
@@ -1436,9 +1502,7 @@ impl MeetingView {
 
     fn prepare_transcription_confirmation(
         &mut self,
-        profile: Option<String>,
-        name: Option<String>,
-        expected_profile: String,
+        choice: SpeechChoice,
         search: Preview<Option<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1465,12 +1529,21 @@ impl MeetingView {
             cx.notify();
             return;
         };
+        let mode = TranscriptionMode::for_meeting(&data.meeting);
+        let preferred = self.state.read(cx).config().effective_preferred_languages();
         let approval = TranscriptionConfirmation {
-            profile,
-            name,
-            expected_profile,
+            profile: choice.profile,
+            name: choice.name,
+            expected_profile: choice.fingerprint,
             search,
-            mode: TranscriptionMode::for_meeting(&data.meeting),
+            mode,
+            language: choice.languages.map(|supported| {
+                cx.new(|_| SpokenLanguage {
+                    supported,
+                    preferred,
+                    chosen: String::new(),
+                })
+            }),
             retention,
         };
         self.confirm_transcription(approval, false, window, cx);
@@ -1514,6 +1587,13 @@ impl MeetingView {
             "transcribe-again-model",
             i18n::fmt_in(locale, Key::MeetingReprocessModel, &[("model", name)]),
         ));
+        match &approval.language {
+            Some(language) => spec.footer_controls = Some(language.clone().into()),
+            None => spec.changes.push(kit::confirm_line(
+                "transcribe-again-language-ignored",
+                text(Key::MeetingReprocessLanguageIgnored),
+            )),
+        }
         spec.changes.push(kit::confirm_line(
             "transcribe-again-corrections",
             text(Key::MeetingReprocessCorrections),
@@ -1627,6 +1707,11 @@ impl MeetingView {
                                 view.confirm_transcription(approval, true, window, cx);
                                 return;
                             }
+                            let language = approval
+                                .language
+                                .as_ref()
+                                .map(|language| language.read(cx).chosen.clone())
+                                .filter(|language| !language.is_empty());
                             view.queue_transcription(
                                 approval.profile.as_deref(),
                                 Some((
@@ -1635,6 +1720,7 @@ impl MeetingView {
                                     &approval.retention.token,
                                 )),
                                 mode == TranscriptionMode::WordsOnly,
+                                language.as_deref(),
                                 window,
                                 cx,
                             );
@@ -2245,7 +2331,8 @@ mod tests {
     use broscribe_core::queue::{JobState, Queue};
     use broscribe_core::schema::{Source, Track};
     use broscribe_pipeline::reprocess::{
-        ReprocessJobInput, SpeechProfile, enqueue_reprocess_request, profile_named,
+        ReprocessJobInput, ReprocessOptions, SpeechProfile, enqueue_reprocess_request,
+        profile_named,
     };
     use gpui::{TestAppContext, VisualTestContext};
 
@@ -3993,6 +4080,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spoken_language_offers_only_what_the_model_knows() {
+        let language = SpokenLanguage {
+            supported: ["pt", "he", "no"].map(str::to_owned).to_vec(),
+            preferred: ["tlh", "he", "pt-BR"].map(str::to_owned).to_vec(),
+            chosen: String::new(),
+        };
+        let options = language.options(Locale::EnUs);
+        let values: Vec<_> = options.iter().map(|option| option.value.as_str()).collect();
+        assert_eq!(
+            values,
+            ["", "auto", "he", "pt-BR", "pt", "pt-PT", "nb", "no"]
+        );
+    }
+
     #[gpui::test]
     fn transcribe_again_confirms_the_mode_the_queue_accepts(cx: &mut TestAppContext) {
         for paired in [true, false] {
@@ -4066,7 +4168,10 @@ mod tests {
                             &saved.id,
                             None,
                             &SpeechProfile::from(&active),
-                            true,
+                            ReprocessOptions {
+                                asr_only: true,
+                                ..Default::default()
+                            },
                             None,
                         )
                     })
@@ -4091,10 +4196,9 @@ mod tests {
                 },
             });
             if paired {
-                models["models"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(model("whisper-small", "Whisper Small"));
+                let mut whisper = model("whisper-small", "Whisper Small");
+                whisper["language_choices"] = json!(["en", "pt"]);
+                models["models"].as_array_mut().unwrap().push(whisper);
                 let named = profile_named(&active, Some("whisper-small")).unwrap();
                 models["profiles"] = json!([{
                     "id": "whisper-small",
@@ -4274,6 +4378,36 @@ mod tests {
                 assert!(focused(&mut visual, "transcribe-again-cancel"));
                 assert!(!calls().contains(" reprocess "));
             }
+            let ignored = i18n::t_in(Locale::PtBr, Key::MeetingReprocessLanguageIgnored);
+            let tree = visual.update(draw_and_read);
+            assert_eq!(tree.nodes.iter().any(|node| node.name == ignored), !paired);
+            if paired {
+                let label = i18n::t_in(Locale::PtBr, Key::LiveSpokenLanguage);
+                let brazilian = language_display_name_in(Locale::PtBr, "pt-BR");
+                for (typed, shown) in [
+                    ("pt-BR", brazilian.as_str()),
+                    (
+                        "auto",
+                        i18n::t_in(Locale::PtBr, Key::SelectLanguageAutomatic),
+                    ),
+                ] {
+                    click(&mut visual, "transcribe-again-language", Role::ComboBox);
+                    visual.simulate_input(typed);
+                    visual.simulate_keystrokes("enter");
+                    visual.run_until_parked();
+                    assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                    let picked = visual.update(|window, cx| {
+                        draw_and_read(window, cx);
+                        gpui::base::test_support::snapshots(window)
+                            .iter()
+                            .find(|node| {
+                                node.role() == Some(Role::ComboBox) && node.label() == Some(label)
+                            })
+                            .and_then(|node| node.value().map(str::to_owned))
+                    });
+                    assert_eq!(picked.as_deref(), Some(shown), "{typed}");
+                }
+            }
             click(&mut visual, "transcribe-again-confirm", Role::Button);
             for locale in [Locale::PtBr, Locale::FrFr] {
                 visual.update(|_, cx| i18n::apply_locale(locale, cx));
@@ -4304,6 +4438,8 @@ mod tests {
                 .map(|args| args[1]);
             assert_eq!(asr_only, !paired);
             assert_eq!(profile, paired.then_some("whisper-small"));
+            let language = args.windows(2).find(|args| args[0] == "--lang");
+            assert_eq!(language.map(|args| args[1]), paired.then_some("auto"));
             let resolved = SpeechProfile::from(&profile_named(&active, profile).unwrap());
             assert!(args.windows(2).any(|args| {
                 args == ["--expect-speech-profile", resolved.fingerprint().as_str()]
@@ -4327,7 +4463,10 @@ mod tests {
                         &saved.id,
                         profile,
                         &resolved,
-                        asr_only,
+                        ReprocessOptions {
+                            asr_only,
+                            ..Default::default()
+                        },
                         Some(&expected_search),
                     )
                 })

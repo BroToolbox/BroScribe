@@ -44,7 +44,10 @@ pub(super) fn pin_status(ctx: &mut Ctx<'_>) -> Result<()> {
 
 pub(super) fn check_status(ctx: &mut Ctx<'_>) -> Result<()> {
     let checks = ctx.config()?.audio_checks;
-    let last = checks.last();
+    // A check saved under a stand-in for "the default" is never used again.
+    let last = checks
+        .iter()
+        .rfind(|c| broscribe_platform::devices::is_known_pair(&c.input_uid, &c.output_uid));
     let devices = broscribe_platform_native::NativePlatform::device_info()
         .devices()
         .unwrap_or_default();

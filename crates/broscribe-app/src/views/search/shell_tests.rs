@@ -432,4 +432,327 @@ mod tests {
             );
         });
     }
+
+    /// A consented search server at `address`, named with stray spaces.
+    fn search_server(address: &str) -> Config {
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        config.profile.text_embedding = " synthetic-server ".into();
+        config.providers.insert(
+            "synthetic-server".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                base_url: Some(address.into()),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    const SERVER: &str = "https://search.example.test/v1";
+    const TOGGLES: [&str; 2] = ["toolbar-keywords-only", "library-keywords-only"];
+
+    /// What the keywords-only buttons said in the last frame: whether on. A
+    /// frame is drawn only if the app asked for one.
+    fn shown(visual: &mut gpui::VisualTestContext) -> Vec<bool> {
+        visual.run_until_parked();
+        visual.update(|window, _| {
+            let on = i18n::t_in(Locale::EnUs, Key::SearchKeywordsOnlyOn);
+            let mut buttons = gpui::base::test_support::snapshots(window);
+            buttons.retain(|node| node.visible() && node.label() == Some("Keywords only"));
+            // The toolbar's is above the one in Meetings.
+            buttons.sort_by_key(|node| node.bounds().top());
+            buttons
+                .iter()
+                .map(|node| node.description() == Some(on))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn both_keywords_only_buttons_follow_the_choice_before_typing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        split_meeting(&state, "Synthetic orbit planning", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data).unwrap();
+        cx.update(|cx| crate::ui_state::install(&data, cx));
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        assert_eq!(shown(visual), [] as [bool; 0]);
+        let configure = |visual: &mut gpui::VisualTestContext, config| {
+            state.update(visual, |state, cx| state.set_config(config, cx));
+            shown(visual)
+        };
+        // Nothing leaves for a server on this computer.
+        let local = search_server("http://127.0.0.1:8080/v1");
+        assert_eq!(configure(visual, local), [] as [bool; 0]);
+        assert_eq!(configure(visual, search_server(SERVER)), [false, false]);
+
+        // By keyboard, on and off again; the other field follows.
+        visual.update(|window, cx| {
+            main.read(cx).keywords_only_focus.clone().focus(window, cx);
+        });
+        for (key, on) in [("space", true), ("enter", false), ("space", true)] {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            visual.simulate_keystrokes(key);
+            visual.simulate_event(gpui::KeyUpEvent { keystroke });
+            assert_eq!(shown(visual), [on, on], "{key}");
+        }
+        // Still there to be turned off, whatever the settings say.
+        assert_eq!(configure(visual, Config::default()), [true, true]);
+        visual.update(|_, cx| crate::ui_state::install(&data, cx));
+        assert!(state.read_with(visual, |state, cx| state.keywords_only(cx)));
+        let button = visual.debug_bounds(TOGGLES[1]).unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        assert_eq!(shown(visual), [] as [bool; 0]);
+
+        // A narrow window shows the field only while it has focus, which its
+        // button must not lose to its own click.
+        configure(visual, search_server(SERVER));
+        visual.simulate_resize(size(px(720.), px(720.)));
+        visual.run_until_parked();
+        let search = visual.debug_bounds("toolbar-show-search").unwrap();
+        visual.simulate_click(search.center(), Default::default());
+        for on in [true, false] {
+            visual.run_until_parked();
+            let button = visual.debug_bounds(TOGGLES[0]).unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            assert_eq!(state.read_with(visual, |s, cx| s.keywords_only(cx)), on);
+        }
+    }
+
+    #[gpui::test]
+    fn nothing_typed_under_keywords_only_is_ever_sent(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        let state = shell_state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            if words[0] != "search" {
+                return Ok(serde_json::json!({}));
+            }
+            let mode = words.iter().position(|word| word == "--mode").unwrap() + 1;
+            let more = words.iter().any(|word| word == "--cursor");
+            let input: serde_json::Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+            seen.lock().unwrap().push(format!(
+                "{} {}{}",
+                words[mode],
+                input["query"].as_str().unwrap(),
+                if more { " +" } else { "" }
+            ));
+            // A list with rows would page by itself, forever.
+            let next = (input["query"] != "orbit").then_some("c1");
+            Ok(serde_json::json!({"mode": "keyword", "results": [], "next_cursor": next}))
+        });
+        let calls = || std::mem::take(&mut *calls.lock().unwrap());
+        split_meeting(&state, "Synthetic orbit planning", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data).unwrap();
+        cx.update(|cx| crate::ui_state::install(&data, cx));
+        let clock = cx.executor();
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        state.update(visual, |state, cx| {
+            state.set_config(search_server(SERVER), cx);
+            state.toggle_keywords_only(cx);
+        });
+        visual.run_until_parked();
+
+        let focus = |visual: &mut gpui::VisualTestContext, toolbar: bool| {
+            visual.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    if toolbar {
+                        main.focus_toolbar_search(window, cx);
+                    } else {
+                        main.library
+                            .update(cx, |view, cx| view.focus_search(window, cx));
+                    }
+                });
+            });
+        };
+        let type_words = |visual: &mut gpui::VisualTestContext, toolbar, words: &str| {
+            focus(visual, toolbar);
+            visual.simulate_input(words);
+        };
+        let settle = |visual: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                clock.advance_clock(crate::views::search::DEBOUNCE);
+                visual.run_until_parked();
+            }
+        };
+        let press = |visual: &mut gpui::VisualTestContext, toggle| {
+            kit::dialog_gate::draw(visual);
+            let button = visual.debug_bounds(toggle).unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            visual.run_until_parked();
+        };
+        let travel = |visual: &mut gpui::VisualTestContext, forward| {
+            visual.update(|window, cx| {
+                main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
+            });
+            visual.run_until_parked();
+        };
+        // Every call made meanwhile, in one mode for one text.
+        let only = |calls: Vec<String>, expected: &str| {
+            assert!(!calls.is_empty(), "{expected} was not searched");
+            let stray: Vec<_> = calls
+                .iter()
+                .filter(|call| call.trim_end_matches(" +") != expected)
+                .collect();
+            assert!(stray.is_empty(), "{stray:?} instead of {expected}");
+        };
+        // The words in both fields, the ones searched for, and the focus.
+        let fields = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let main = main.read(cx);
+                let toolbar = main.toolbar_search.read(cx);
+                (
+                    toolbar.value().to_string(),
+                    main.library.read(cx).filters(cx).text,
+                    state.read(cx).search().query().text.clone(),
+                    toolbar.focus_handle(cx).is_focused(window),
+                    main.library.read(cx).search_has_focus(window, cx),
+                )
+            })
+        };
+        let empty = |toolbar: bool| (String::new(), String::new(), None, toolbar, !toolbar);
+        let route = |visual: &gpui::VisualTestContext| {
+            state.read_with(visual, |state, _| state.route().clone())
+        };
+        // Everything that reads a search again without new words.
+        let replay = |visual: &mut gpui::VisualTestContext| {
+            for step in [None, Some(false), Some(true), Some(true), Some(false)] {
+                if let Some(forward) = step {
+                    travel(visual, forward);
+                }
+                state.update(visual, |state, cx| state.refresh_all(cx));
+                settle(visual);
+                state.update(visual, |state, cx| state.load_more_meetings(cx));
+                settle(visual);
+            }
+        };
+
+        let global_has_more = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let label = i18n::t_in(Locale::EnUs, Key::LibraryWaitingLoadMore);
+                tree.nodes.iter().any(|node| node.name == label)
+            })
+        };
+
+        // Searched in both fields, each with more to load, then replaced in
+        // the toolbar and turned off there before the new words are searched.
+        type_words(visual, false, "violet");
+        settle(visual);
+        calls();
+        assert!(state.update(visual, |state, cx| state.load_more_meetings(cx)));
+        settle(visual);
+        let more = calls();
+        assert!(more[0].ends_with(" +"), "{more:?}");
+        only(more, "keyword violet");
+        type_words(visual, true, "schedule");
+        settle(visual);
+        only(calls(), "keyword schedule");
+        assert!(global_has_more(visual));
+        type_words(visual, true, "budget");
+        press(visual, TOGGLES[0]);
+        let query = String::new();
+        assert_eq!(route(visual), Route::Search { query });
+        assert_eq!(fields(visual), empty(true));
+        assert!(!global_has_more(visual));
+        assert!(!state.read_with(visual, |state, _| state.search().has_more()));
+        replay(visual);
+        assert_eq!(calls(), [] as [String; 0]);
+
+        // New words may go. Turned on, they are searched here at once.
+        type_words(visual, true, "agenda");
+        settle(visual);
+        only(calls(), "auto agenda");
+        press(visual, TOGGLES[0]);
+        only(calls(), "keyword agenda");
+
+        // The same from the Meetings field, with a Search in the history.
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        type_words(visual, false, "violet");
+        settle(visual);
+        only(calls(), "keyword violet");
+        type_words(visual, false, "budget");
+        main.update(visual, |main, cx| {
+            // What a deletion can leave behind when Settings stays open.
+            main.history_target = Some(HistoryEntry {
+                route: Route::Meetings,
+                review_tab: None,
+                list: Some(main.library.read(cx).place(cx)),
+            });
+        });
+        press(visual, TOGGLES[1]);
+        assert!(main.read_with(visual, |main, _| main.history_target.is_none()));
+        assert_eq!(route(visual), Route::Meetings);
+        assert_eq!(fields(visual), empty(false));
+        assert_eq!(shown(visual), [false, false]);
+        replay(visual);
+        assert_eq!(calls(), [] as [String; 0]);
+
+        // The matches go at once, not when the whole list has been read.
+        state.update(visual, |state, cx| {
+            state.toggle_keywords_only(cx);
+            state.navigate(Route::Meetings, cx);
+        });
+        type_words(visual, false, "orbit");
+        settle(visual);
+        only(calls(), "keyword orbit");
+        let listed = |visual: &gpui::VisualTestContext| {
+            main.read_with(visual, |main, cx| {
+                let search = state.read(cx).search();
+                (search.results().len(), main.library.read(cx).has_meetings())
+            })
+        };
+        assert_eq!(listed(visual), (1, true));
+        state.update(visual, |state, cx| state.toggle_keywords_only(cx));
+        assert_eq!(listed(visual), (0, false));
+        settle(visual);
+        assert_eq!(listed(visual), (1, true));
+
+        // The lock stays closed while an input method composes a word in
+        // either field, so the word cannot arrive after it opened.
+        press(visual, TOGGLES[0]);
+        let word = "\u{4e88}\u{5b9a}";
+        let compose = |visual: &mut gpui::VisualTestContext, toolbar, commit| {
+            visual.update(|window, cx| {
+                use gpui::EntityInputHandler as _;
+                let main = main.read(cx);
+                let input = if toolbar {
+                    main.toolbar_search.clone()
+                } else {
+                    main.library.read(cx).test_search_input().clone()
+                };
+                input.update(cx, |input, cx| {
+                    if commit {
+                        input.replace_text_in_range(None, word, window, cx);
+                    } else {
+                        input.replace_and_mark_text_in_range(None, word, None, window, cx);
+                    }
+                });
+            });
+        };
+        for toolbar in [false, true] {
+            focus(visual, toolbar);
+            compose(visual, toolbar, false);
+            press(visual, TOGGLES[0]);
+            settle(visual);
+            assert!(state.read_with(visual, |state, cx| state.keywords_only(cx)));
+            compose(visual, toolbar, true);
+            settle(visual);
+            only(calls(), &format!("keyword {word}"));
+        }
+        press(visual, TOGGLES[0]);
+        assert!(!state.read_with(visual, |state, cx| state.keywords_only(cx)));
+        replay(visual);
+        assert_eq!(calls(), [] as [String; 0]);
+    }
 }

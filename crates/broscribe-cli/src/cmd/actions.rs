@@ -78,7 +78,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     let page = page_request(a.page.page_size, a.page.cursor.as_deref(), now)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let q = action_query(
+    let mut q = action_query(
         &lib,
         &ActionFilters {
             source: a.source.map(Into::into),
@@ -94,6 +94,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
+    q.prefix = a.typing.prefix;
     let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(ctx.json);
     let (items, value) = action_list(&index, &q, page.as_ref())?;
     let next = value["next_cursor"].as_str().map(str::to_owned);
@@ -353,7 +354,7 @@ pub(super) fn decisions(ctx: &mut Ctx<'_>, mut a: DecisionsArgs) -> Result<()> {
     }
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let q = decision_query(
+    let mut q = decision_query(
         &DecisionFilters {
             topic: a.topic.as_deref(),
             since: a.since.as_deref(),
@@ -364,6 +365,7 @@ pub(super) fn decisions(ctx: &mut Ctx<'_>, mut a: DecisionsArgs) -> Result<()> {
         },
         ctx.deps.clock.now(),
     )?;
+    q.prefix = a.typing.prefix;
     let items = Index::open_readonly(lib.root())?
         .with_json_enrichment_labels(ctx.json)
         .list_decisions(&q)?;
