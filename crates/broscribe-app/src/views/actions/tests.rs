@@ -472,6 +472,17 @@ fn coming_back_to_actions_reads_the_library_again_only_after_a_change(cx: &mut T
     };
     let shown = catalog(visual);
     assert!(Arc::ptr_eq(&shown, &come_back(visual)));
+    // Another page opens Actions with its filters.
+    view.update_in(visual, |view, window, cx| {
+        let filters = Filters {
+            due: Due::Today,
+            ..Default::default()
+        };
+        view.arrive(filters, false, window, cx);
+        assert!(view.results.is_none(), "the rows before go at once");
+    });
+    visual.run_until_parked();
+    assert!(Arc::ptr_eq(&shown, &catalog(visual)));
     // The file watcher did not report this change.
     ops::with_index(&lib, |tx, index| {
         ops::set_title(tx, index, &first, "Renamed trial")
@@ -484,6 +495,25 @@ fn coming_back_to_actions_reads_the_library_again_only_after_a_change(cx: &mut T
             .iter()
             .any(|option| option.label.as_ref() == "Renamed trial")
     );
+}
+
+/// The labels of two meetings with one title say Today and Yesterday.
+#[test]
+fn the_catalog_is_read_again_on_another_local_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    seed(&lib, 0);
+    let read = |catalog| {
+        let read = data::read(&lib, &Filters::default(), catalog);
+        read.unwrap().catalog
+    };
+    let mut catalog = read(None);
+    let version = &mut Arc::get_mut(&mut catalog).unwrap().version;
+    let day = &mut version.as_mut().unwrap().2.0;
+    *day = day.pred_opt().unwrap();
+    let today = read(Some(catalog.clone()));
+    assert!(!Arc::ptr_eq(&catalog, &today));
+    assert!(Arc::ptr_eq(&today, &read(Some(today.clone()))));
 }
 
 #[test]

@@ -6,6 +6,7 @@ mod render;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use broscribe_core::schema::ActionStatus;
@@ -18,7 +19,7 @@ use gpui::{
     ListAlignment, ListState, Subscription, Task, Window,
 };
 
-use self::data::{Due, Edit, Filters, Key, Results, Source, Status};
+use self::data::{Catalog, Due, Edit, Filters, Key, Results, Source, Status};
 use crate::i18n::{self, Key as CopyKey, PluralKey};
 use crate::state::{AppEvent, AppState, Route, SpokenLine, SummarySettingsSection};
 use crate::ui::{MainWindow, kit};
@@ -245,6 +246,8 @@ struct ActionsView {
     outcome: Option<(kit::StatusKind, CopyKey)>,
     reveal_after_edit: bool,
     edit_pane: Option<Pane>,
+    /// Kept while other filters arrive: it is checked at every read.
+    catalog: Option<Arc<Catalog>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -360,6 +363,7 @@ impl ActionsView {
             outcome: None,
             reveal_after_edit: false,
             edit_pane: None,
+            catalog: None,
             _subscriptions: subscriptions,
         };
         // A list that takes focus shows its selected row: Enter and Space
@@ -491,7 +495,7 @@ impl ActionsView {
         let revision = self.revisions;
         let pending = Some((kit::StatusKind::Attention, CopyKey::ActionsSavedPending));
         let check_repair = *self.last_write_notice() == pending;
-        let catalog = self.results.as_ref().map(|results| results.catalog.clone());
+        let catalog = self.catalog.clone();
         let executor = cx.background_executor().clone();
         let locale = self.locale;
         self.read = Some(cx.spawn(async move |weak, cx| {
@@ -524,6 +528,7 @@ impl ActionsView {
                         if results.catalog.is_empty() {
                             (this.state).update(cx, |state, cx| state.ask_summary_receivers(cx));
                         }
+                        this.catalog = Some(results.catalog.clone());
                         this.results = Some(results);
                         this.results_revision = Some(revision);
                         this.rebuild();
