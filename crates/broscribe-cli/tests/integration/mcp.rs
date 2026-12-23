@@ -1904,6 +1904,109 @@ fn a_write_cancelled_after_its_commit_still_runs_its_follow_ups() {
     assert_eq!(person["error"]["code"], "not_found", "{person}");
 }
 
+/// Undoing a name given while recording updates Search and applies
+/// retention, like `speakers undo-live-name`, and takes IDs as the CLI does.
+#[test]
+fn mcp_undo_live_name_refreshes_search_and_applies_retention() {
+    use broscribe_core::config::Retention;
+    use broscribe_core::live_identity::LivePromotion;
+    use broscribe_core::schema::{Assignment, Handling, Person, Recording, RecordingState};
+    let tmp = tempfile::tempdir().unwrap();
+    let lib_dir = tmp.path().join("library");
+    let data = tmp.path().join("data");
+    let id = seed(&lib_dir);
+    let lib = Library::open_existing(&lib_dir).unwrap();
+    let audio = lib.meeting_dir(&id).unwrap().join("audio.wav");
+    std::fs::write(&audio, b"synthetic").unwrap();
+    broscribe_core::ledger::Store::library(lib.root())
+        .record(
+            &broscribe_core::ledger::Owner::Meeting(id.clone()),
+            &audio,
+            broscribe_core::ledger::Kind::Recording,
+        )
+        .unwrap();
+    let person = Person::new(lib.new_person_id(), "Pia Invented");
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        tx.save_person(&person)?;
+        let mut meeting = tx.load_meeting(&id)?;
+        let speaker = &mut meeting.speakers[0];
+        speaker.assignment = Assignment::Confirmed;
+        speaker.person_id = Some(person.id.clone());
+        speaker.live_promotion = Some(LivePromotion {
+            person_id: person.id.clone(),
+            decision_ids: vec![1, 2],
+            line_count: 2,
+            required_lines: 2,
+            at: broscribe_core::schema::now(),
+        });
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 9,
+            retention_override: None,
+            delete_after: None,
+        });
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    let (base, _) = embedding_server();
+    use_embedding_server(&data, base);
+    Config::update(&data, |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    assert_ne!(pending(&lib_dir, &data, &id), 0);
+
+    opt_in(&data);
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let meeting = id.clone();
+    let client = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let client = ().serve(client_io).await.unwrap();
+                let undone = ok(
+                    &client,
+                    "undo_live_speaker_name",
+                    json!({ "meeting_id": format!(" {meeting} "), "speaker_id": "s1" }),
+                )
+                .await;
+                client.cancel().await.unwrap();
+                undone
+            })
+    });
+    let (reader, writer) = tokio::io::split(server_io);
+    serve_on(
+        &deps(tmp.path()),
+        lib_dir.clone(),
+        data.clone(),
+        reader,
+        writer,
+    )
+    .unwrap();
+    let undone = client.join().unwrap();
+
+    assert_eq!(undone["speaker_id"], "S1", "{undone}");
+    assert_eq!(
+        undone["retention"]["deleted"][0]["meeting_id"],
+        id.as_str(),
+        "{undone}"
+    );
+    assert!(!audio.exists());
+    assert_eq!(pending(&lib_dir, &data, &id), 0, "{undone}");
+}
+
 fn with_parity_client<F, Fut>(test: F)
 where
     F: FnOnce(Client, std::path::PathBuf, MeetingId) -> Fut + Send + 'static,
@@ -4488,7 +4591,11 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
             other.id.as_str()
         );
         let decision = checks["alerts"][0]["decision"].clone();
-        let _ = ok(&client, "keep_identification", decision.clone()).await;
+        // IDs as the CLI takes them: any case, spaces around them.
+        let mut typed = decision.clone();
+        typed["meeting_id"] = " m-009901 ".into();
+        typed["speaker_id"] = "s1".into();
+        let _ = ok(&client, "keep_identification", typed).await;
         let after_keep = ok(
             &client,
             "recheck_identifications",
@@ -4501,7 +4608,7 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         let reopened = ok(
             &client,
             "reopen_identification",
-            json!({"person": person.id, "meeting_id": "m-009901", "speaker_id": "S1"}),
+            json!({"person": person.id, "meeting_id": " m-009901 ", "speaker_id": "s1"}),
         )
         .await;
         assert_eq!(reopened["reopened"], 1);
