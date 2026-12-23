@@ -475,7 +475,7 @@ pub(crate) fn decode_confirmation_track(
     source: &TrackSource,
 ) -> Result<Option<Vec<f32>>> {
     let path = resolve_confirmation_track_path(lib, meeting, source)?;
-    if !path.is_file() {
+    if !broscribe_core::cleanup::is_file(&path)? {
         return Ok(None);
     }
     crate::audio::decode_meeting_track(lib, decoders, meeting, source).map(Some)

@@ -436,7 +436,7 @@ impl WorkerModels {
         source: &crate::audio::TrackSource,
     ) -> Result<Option<Arc<Vec<f32>>>> {
         let path = resolve_confirmation_track_path(lib, meeting, source)?;
-        if !path.is_file() {
+        if !broscribe_core::cleanup::is_file(&path)? {
             if self
                 .decoded_track
                 .as_ref()
@@ -3996,6 +3996,74 @@ endpoint = "embeddings"
         let unknown = confirm_stale_reason(&fx.lib, &confirm, &model);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
+    }
+
+    /// A folder that cannot be opened now is no deleted recording: the job
+    /// fails and learns the voice on its retry.
+    #[test]
+    #[cfg(unix)]
+    fn a_voice_job_retries_a_recording_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let model = fx.config.profile.speaker_embedding.clone();
+        let named = ops::with_index(&fx.lib, |tx, index| {
+            tx.update_meeting(&out.meeting_id, |m| {
+                let recording = m.recording.as_mut().unwrap();
+                recording.sources = vec![schema::RecordingSource {
+                    path: file.clone(),
+                    track_index: 0,
+                    offset_s: 0.0,
+                    sha256: recording.sha256.clone(),
+                }];
+                Ok(())
+            })?;
+            ops::name_speaker(
+                tx,
+                index,
+                &out.meeting_id,
+                s1,
+                "Di Example",
+                Vec::new(),
+                &model,
+            )
+        })
+        .unwrap();
+        let confirm = ConfirmInput {
+            meeting_id: out.meeting_id.clone(),
+            speaker_id: s1,
+            person_id: named.person_id.clone(),
+            model,
+        };
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
+        let prints = || fx.lib.load_voiceprints(&named.person_id).unwrap();
+        let fallback = prints();
+
+        let folder = |mode| {
+            std::fs::set_permissions(&fx.input, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let cache = fx._tmp.path().join("cache");
+        folder(0o000);
+        let (summary, _) = run(&fx, &cache);
+        let direct = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            models().embedder.as_ref(),
+            &out.meeting_id,
+            s1,
+        );
+        folder(0o700);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(queue.list(CONFIRM_KIND).unwrap()[0].state, JobState::Failed);
+        assert_eq!(direct.map_err(|e| e.code()).unwrap_err(), "io");
+        assert_eq!(prints(), fallback);
+
+        let _ = run(&fx, &cache);
+        assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
+        assert_ne!(prints(), fallback, "the retry learns the turns");
     }
 
     #[test]
