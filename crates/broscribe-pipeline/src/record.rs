@@ -2538,10 +2538,14 @@ pub(crate) fn plan_caption_names(
             continue;
         }
         // A person this meeting's captions already named keeps the naming
-        // even after the user renamed them.
-        let linked = caption_participant(meeting, naming)
-            .and_then(|p| p.person_id.as_ref())
-            .and_then(|id| people.iter().find(|p| p.id == *id));
+        // even after the user renamed them. A link to the local user counts only
+        // when the user merged that person into their own profile (marked self):
+        // earlier versions also linked other people's captions to them.
+        let linked = caption_participant(meeting, naming).and_then(|link| {
+            people
+                .iter()
+                .find(|p| link.person_id.as_ref() == Some(&p.id) && (link.is_self || !p.is_self))
+        });
         let matched = linked
             .or_else(|| alignment::match_person(naming, people, roster))
             .cloned();
@@ -3232,6 +3236,53 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.lib.list_people().unwrap().len(), 2);
         assert!(meeting.speakers[0].person_id.is_none());
+    }
+
+    /// A caption link to the local user holds only when they merged that person
+    /// into their own profile, never when an earlier version made it.
+    #[test]
+    fn record_caption_link_to_the_local_user_needs_their_merge() {
+        for merged in [false, true] {
+            let fixture = Fixture::new();
+            let speaker_id = SpeakerId::new(1).unwrap();
+            let mut me = Person::new(fixture.lib.new_person_id(), "Morgan Example");
+            me.is_self = true;
+            me.aliases = vec!["Alex Example".into()];
+            let mut meeting = Meeting::new(
+                fixture.lib.new_meeting_id().unwrap(),
+                Source::Recording,
+                schema::now(),
+            );
+            meeting
+                .speakers
+                .push(schema::Speaker::new(speaker_id, "system"));
+            meeting.participants.push(schema::Participant {
+                name: Some("Alex Example".into()),
+                person_id: Some(me.id.clone()),
+                evidence: vec!["captions".into()],
+                is_self: merged,
+                ..schema::Participant::default()
+            });
+            fixture
+                .lib
+                .write(|tx| {
+                    tx.save_person(&me)?;
+                    let mut index = Index::open(tx.root())?;
+                    apply_caption_names(
+                        tx,
+                        &mut index,
+                        &mut meeting,
+                        None,
+                        &[],
+                        &[caption_name(speaker_id)],
+                        &broscribe_readers::alignment::RangeEmbeddings::default(),
+                    )
+                })
+                .unwrap();
+            let named = meeting.speakers[0].person_id.as_ref();
+            assert_eq!(named, merged.then_some(&me.id), "merged={merged}");
+            assert_eq!(fixture.lib.list_people().unwrap().len(), 1);
+        }
     }
 
     #[test]
