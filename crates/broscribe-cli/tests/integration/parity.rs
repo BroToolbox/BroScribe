@@ -4023,6 +4023,75 @@ fn srt_export_reads_the_same_on_cli_and_mcp_and_in_files() {
 }
 
 #[test]
+fn a_saved_translation_exports_the_same_on_cli_and_mcp_or_says_what_changed() {
+    use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
+
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let save = |edit: &dyn Fn(&mut Meeting)| {
+        Library::open(f.lib())
+            .unwrap()
+            .write(|tx| {
+                let mut m = tx.load_meeting(&f.ids[0])?;
+                edit(&mut m);
+                tx.save_meeting(&m)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &m)
+            })
+            .unwrap();
+    };
+    save(&|m| {
+        let segments = m.segments.iter().map(|s| TranslatedSegment {
+            segment_id: s.id,
+            track: s.track.clone(),
+            start: s.start,
+            end: s.end,
+            source_text_sha256: sha256_hex(s.text.as_bytes()),
+            text: format!("Linha {}", s.id),
+        });
+        let translation = TranscriptTranslation {
+            target_lang: "pt-BR".into(),
+            provider: "synthetic".into(),
+            model: None,
+            translated_at: now(),
+            source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+            segments: segments.collect(),
+        };
+        m.translations.insert("pt-BR".into(), translation);
+    });
+    let dir = f.root.join("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = |format: &str| json!({ "meeting_id": id, "format": format, "include": ["transcript"], "translation": "pt-BR" });
+    let cli = |format| {
+        let include = ["--include", "transcript", "--translation", "pt-BR"];
+        f.cli(&[&["export", id, "--format", format][..], &include].concat())
+    };
+    for format in ["md", "srt"] {
+        let (code, v) = cli(format);
+        assert_eq!(code, 0, "{v}");
+        let text = v["content"].as_str().unwrap();
+        assert!(
+            text.contains("Linha 0") && !text.contains("pricing memo"),
+            "{text}"
+        );
+        let file = dir.join(format!("translated.{format}"));
+        let mut to_file = args(format);
+        to_file["out"] = json!(file);
+        let mcp = f.mcp(vec![
+            ("export_meeting", args(format)),
+            ("export_meeting_file", to_file),
+        ]);
+        assert_eq!(mcp[0]["content"], text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    save(&|m| m.segments[0].text = "An edited synthetic line".into());
+    let (_, v) = cli("srt");
+    assert_eq!(v["error"]["code"], "invalid_input", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("1 transcript line"), "{message}");
+    assert_eq!(f.mcp_error("export_meeting", args("md")), "invalid_input");
+}
+
+#[test]
 fn saved_notes_are_local_parity_across_cli_and_mcp() {
     let f = Fixture::new_small();
     let id = f.ids[0].as_str();

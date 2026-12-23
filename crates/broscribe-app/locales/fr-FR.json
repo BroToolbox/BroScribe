@@ -1972,7 +1972,6 @@
   "export.options": "Options d’exportation",
   "export.outside_library": "Choisissez un dossier existant en dehors de la bibliothèque BroScribe.",
   "export.privacy": "Le fichier contient la transcription. Il reste sur cet ordinateur, sauf si vous le déplacez ou le partagez.",
-  "export.privacy_original": "Le fichier contient la transcription originale. Les traductions restent dans BroScribe. Le fichier reste sur cet ordinateur sauf si vous le déplacez ou le partagez.",
   "export.retry": "Choisissez un autre dossier et réessayez.",
   "export.running": "Exportation en cours…",
   "export.save_dialog": "Impossible d’ouvrir la fenêtre d’enregistrement.",
@@ -1982,6 +1981,11 @@
   "export.subtitles": "Sous-titres (.{extension})",
   "export.text": "Texte brut (.{extension})",
   "export.timestamps": "Inclure les repères temporels",
+  "export.translation_changed": {
+    "one": "{n} ligne a changé depuis cette traduction. Mettez la traduction à jour dans Transcription, puis exportez.",
+    "other": "{n} lignes ont changé depuis cette traduction. Mettez la traduction à jour dans Transcription, puis exportez."
+  },
+  "export.translation_help": "Le Markdown et les sous-titres peuvent utiliser une traduction enregistrée.",
   "export.unavailable": "{section} (aucun contenu pour le moment)",
   "feedback.generation.restore_result": "Restaurer le résultat précédent",
   "feedback.generation.restore_summary": "Restaurer le résumé précédent",

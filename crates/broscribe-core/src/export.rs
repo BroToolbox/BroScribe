@@ -13,6 +13,8 @@
 //! - `.srt` ([`ExportFormat::Srt`]) holds the transcript only, as timed cues:
 //!   the requested sections other than the transcript are listed in
 //!   [`ExportDoc::omitted`] and `timestamps` does not apply.
+//! - Markdown and `.srt` can carry a saved translation instead of the original
+//!   transcript ([`render_export_in`]), whole or not at all.
 //! - [`write_export`] writes atomically with mode 0600: an export holds a
 //!   transcript.
 
@@ -21,10 +23,12 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::ops::{SegmentAttribution, effective_attribution};
 use crate::render::{
     NameStyle, PeopleLookup, enrichment_who, enrichment_who_as, format_hms, substitute_speakers_as,
 };
 use crate::schema::{Action, ActionStatus, Meeting, TemplateResult};
+use crate::translation::{Line, View};
 use crate::{Error, Result, fsutil};
 
 mod srt;
@@ -171,6 +175,57 @@ pub fn render_export(
     format: ExportFormat,
     timestamps: bool,
 ) -> Result<ExportDoc> {
+    render_export_in(meeting, people, sections, format, timestamps, None)
+}
+
+/// Whether `format` can carry a translation.
+pub fn exports_translation(format: ExportFormat) -> bool {
+    matches!(format, ExportFormat::Markdown | ExportFormat::Srt)
+}
+
+/// `meeting` with its saved translation into `lang` as its lines. The word
+/// times belong to the original, so the lines keep only their own. A line
+/// without a current translation refuses the export: it never mixes languages.
+fn translated(meeting: &Meeting, lang: &str) -> Result<Meeting> {
+    let view = View::new(meeting, lang)?;
+    let stale = view.stale_lines();
+    if stale > 0 {
+        let (id, lang) = (&meeting.id, &view.translation.target_lang);
+        return Err(Error::InvalidInput(format!(
+            "{stale} transcript line(s) changed after the {lang} translation. Update it first \
+             (run `broscribe transcript translate {id} --to {lang}`)"
+        )));
+    }
+    let mut out = meeting.clone();
+    for segment in &mut out.segments {
+        segment.words.clear();
+        if let Line::Current(text) = view.line(segment.id) {
+            segment.text = text.to_owned();
+        }
+    }
+    Ok(out)
+}
+
+/// [`render_export`] with the transcript in the saved translation into
+/// `translation` (Markdown and `.srt` only); `None` is the original.
+pub fn render_export_in(
+    meeting: &Meeting,
+    people: &PeopleLookup,
+    sections: &[ExportSection],
+    format: ExportFormat,
+    timestamps: bool,
+    translation: Option<&str>,
+) -> Result<ExportDoc> {
+    if translation.is_some() && !exports_translation(format) {
+        return Err(Error::InvalidInput(
+            "a translation is exported as md or srt only".into(),
+        ));
+    }
+    let translated = translation
+        .map(|lang| translated(meeting, lang))
+        .transpose()?;
+    // Who speaks and what is stale are the original's: both are keyed by its text.
+    let spoken = translated.as_ref().unwrap_or(meeting);
     let mut available = available_sections(meeting);
     if format == ExportFormat::Srt {
         available.retain(|s| *s == ExportSection::Transcript);
@@ -188,10 +243,10 @@ pub fn render_export(
         }
     }
     let content = match format {
-        ExportFormat::Markdown => markdown(meeting, people, &included, timestamps),
+        ExportFormat::Markdown => markdown(meeting, spoken, people, &included, timestamps),
         ExportFormat::Text => text(meeting, people, &included, timestamps),
         ExportFormat::Srt if included.is_empty() => String::new(),
-        ExportFormat::Srt => srt::render(meeting, people),
+        ExportFormat::Srt => srt::render(spoken, &effective_attribution(meeting), people),
         ExportFormat::Json => {
             let v = json_value(meeting, people, &included, timestamps);
             let mut s = serde_json::to_string(&v)
@@ -422,6 +477,7 @@ fn write_notes(out: &mut String, meeting: &Meeting, style: NameStyle) {
 
 fn markdown(
     meeting: &Meeting,
+    spoken: &Meeting,
     people: &PeopleLookup,
     sections: &[ExportSection],
     timestamps: bool,
@@ -488,7 +544,8 @@ fn markdown(
             }
             ExportSection::Transcript => {
                 out.push_str("## Transcript\n\n");
-                for line in transcript_lines(meeting, people, timestamps, md) {
+                let attribution = effective_attribution(meeting);
+                for line in attributed_lines(spoken, &attribution, people, timestamps, md) {
                     out.push_str(&line);
                     out.push_str("  \n");
                 }
@@ -506,8 +563,23 @@ pub fn transcript_lines(
     timestamps: bool,
     style: NameStyle,
 ) -> Vec<String> {
-    let attribution = crate::ops::effective_attribution(meeting);
-    crate::render::transcript_turns(meeting, &attribution, people)
+    attributed_lines(
+        meeting,
+        &effective_attribution(meeting),
+        people,
+        timestamps,
+        style,
+    )
+}
+
+fn attributed_lines(
+    meeting: &Meeting,
+    attribution: &[SegmentAttribution],
+    people: &PeopleLookup,
+    timestamps: bool,
+    style: NameStyle,
+) -> Vec<String> {
+    crate::render::transcript_turns(meeting, attribution, people)
         .into_iter()
         .map(|t| {
             let mut line = if timestamps {

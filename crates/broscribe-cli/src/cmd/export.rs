@@ -1,5 +1,5 @@
 //! `export <meeting> [--include …] [--format md|txt|json|srt] [--no-timestamps]
-//! [--out <file>|-]` (design §11): the transcript and generated content of
+//! [--translation tag] [--out <file>|-]` (design §11): the transcript and generated content of
 //! one meeting as one document, names filled in and stale sections marked.
 //! Without `--out` (or with `-`) the document goes to stdout; a file is
 //! written atomically with mode 0600 (it holds a transcript). Sections the
@@ -94,6 +94,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
         !a.no_timestamps,
         a.include_saved_notes,
         a.include_timed_notes,
+        a.translation.as_deref(),
     )?;
     for s in &doc.omitted {
         ctx.note(format!("note: {id} has no {s}; left out"));

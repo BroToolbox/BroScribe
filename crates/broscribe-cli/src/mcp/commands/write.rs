@@ -2305,6 +2305,7 @@ impl Server {
                 format: p.format,
                 include: p.include,
                 no_timestamps: p.no_timestamps,
+                translation: p.translation,
                 out: Some(p.out),
                 spec_stdin: false,
                 include_saved_notes: p.include_saved_notes.unwrap_or(false),

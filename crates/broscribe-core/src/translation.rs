@@ -175,6 +175,19 @@ impl<'a> View<'a> {
         }
     }
 
+    /// How many lines have no current translation: changed since, or
+    /// translated to nothing.
+    pub fn stale_lines(&self) -> usize {
+        self.segments
+            .keys()
+            .filter(|&&id| match self.line(id) {
+                Line::Current(text) => text.trim().is_empty(),
+                Line::Stale => true,
+                Line::Blank => false,
+            })
+            .count()
+    }
+
     /// The reading's header: the language, who translated and when, and how
     /// many of `shown` segment IDs are no longer current.
     pub fn header(&self, shown: impl IntoIterator<Item = u32>) -> serde_json::Value {

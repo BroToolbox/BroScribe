@@ -301,6 +301,9 @@ pub(crate) fn template_hits(
 /// empty means every section the meeting has except private Saved Notes
 /// (`notes_body`), which require the explicit section and opt-in. `srt` is the transcript
 /// as timed cues: only `transcript` may be named, and `timestamps` is ignored.
+/// `translation` puts that saved translation in place of the original
+/// transcript; no provider is ever called.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn export_doc_with_notes_options(
     lib: &Library,
     meeting: &MeetingId,
@@ -309,6 +312,7 @@ pub(crate) fn export_doc_with_notes_options(
     timestamps: bool,
     include_saved_notes: bool,
     include_timed_notes: Option<bool>,
+    translation: Option<&str>,
 ) -> Result<ExportDoc> {
     let mut m = if format == ExportFormat::Srt {
         lib.load_meeting(meeting)?
@@ -337,12 +341,13 @@ pub(crate) fn export_doc_with_notes_options(
             "an .srt export holds the transcript only (include: transcript)".into(),
         ));
     }
-    export::render_export(
+    export::render_export_in(
         &m,
         &lib.people_lookup_for_meeting(&m)?,
         &sections,
         format,
         timestamps,
+        translation,
     )
 }
 

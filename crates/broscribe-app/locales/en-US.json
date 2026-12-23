@@ -2026,7 +2026,6 @@
   "export.options": "Export options",
   "export.outside_library": "Choose an existing folder outside the BroScribe library.",
   "export.privacy": "The file contains the transcript. It stays on this computer unless you move or share it.",
-  "export.privacy_original": "The file includes the original transcript. Translations stay in BroScribe. The file stays on this computer unless you move or share it.",
   "export.retry": "Choose another folder and try again.",
   "export.running": "Exporting…",
   "export.save_dialog": "Couldn't open the save dialog.",
@@ -2036,6 +2035,11 @@
   "export.subtitles": "Subtitles (.{extension})",
   "export.text": "Plain text (.{extension})",
   "export.timestamps": "Include timestamps",
+  "export.translation_changed": {
+    "one": "{n} line changed after this translation. Update the translation in Transcript, then export.",
+    "other": "{n} lines changed after this translation. Update the translation in Transcript, then export."
+  },
+  "export.translation_help": "Markdown and subtitles can use a saved translation.",
   "export.unavailable": "{section} (none yet)",
   "feedback.generation.restore_result": "Restore previous result",
   "feedback.generation.restore_summary": "Restore previous summary",
