@@ -5584,21 +5584,37 @@ mod retry_tests {
     fn legacy_job_without_handling_resumes_with_current_defaults() {
         let mut fixture = Fixture::new();
         fixture.config.import_handling = Handling::Reference;
-        let path = fixture.wav("legacy.wav", &[(Some(0), 4.0)]);
-        let (sha, _) = file_sha256(&path).unwrap();
         let queue = Queue::open(fixture.lib.root()).unwrap();
-        fixture
-            .lib
-            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, serde_json::json!({"path": path})))
-            .unwrap();
-        let job = import_job(&fixture, &path);
-        let result =
-            resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap();
-        let meeting = fixture.lib.load_meeting(&result.meeting_id).unwrap();
-        assert!(path.exists());
-        assert_eq!(meeting.known_start(), None, "the file's own time");
-        assert_eq!(meeting.recording.unwrap().handling, Handling::Reference);
-        assert_eq!(meeting.title_source, Some(TitleSource::File));
+        // Unresolved, and resolved by a version that did not note who gave
+        // the start.
+        for (name, seconds, resolved) in [
+            ("legacy.wav", 4.0, serde_json::json!({})),
+            (
+                "resolved.wav",
+                5.0,
+                serde_json::json!({
+                    "handling": "reference", "title_is_user": false,
+                    "started_at": "2026-10-01T09:00:00Z",
+                }),
+            ),
+        ] {
+            let path = fixture.wav(name, &[(Some(0), seconds)]);
+            let (sha, _) = file_sha256(&path).unwrap();
+            let mut input = resolved;
+            input["path"] = serde_json::json!(path);
+            fixture
+                .lib
+                .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
+                .unwrap();
+            let job = import_job(&fixture, &path);
+            let result =
+                resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap();
+            let meeting = fixture.lib.load_meeting(&result.meeting_id).unwrap();
+            assert!(path.exists());
+            assert_eq!(meeting.known_start(), None, "{name}: nobody gave the date");
+            assert_eq!(meeting.recording.unwrap().handling, Handling::Reference);
+            assert_eq!(meeting.title_source, Some(TitleSource::File));
+        }
     }
 
     /// Files of import jobs' folders other than `job.json`.
