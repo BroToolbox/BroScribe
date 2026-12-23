@@ -1469,6 +1469,10 @@ impl MeetingView {
                                 }))
                             }))
                             .collect();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "choosing an installed model or cancelling"
+                    )]
                     let prompt = window.prompt(
                         gpui::PromptLevel::Info,
                         i18n::t(Key::MeetingReprocessChooseModel, cx),

@@ -81,6 +81,7 @@ fn should_close_window(window: &mut Window, cx: &mut App) -> bool {
 
 pub fn close_window_checked(window: &mut Window, cx: &mut App) {
     if should_close_window(window, cx) {
+        #[expect(clippy::disallowed_methods, reason = "the checked close path")]
         window.remove_window();
     }
 }

@@ -15177,155 +15177,74 @@ mod tests {
         assert!(draw(cx).is_empty());
     }
 
-    /// Every Rust source file that can contain shipping UI, with its path under `src`.
-    fn interface_sources() -> &'static [(String, String)] {
-        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-        SOURCES.get_or_init(|| rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")))
+    /// A source file as the text checks below read it, each form with
+    /// `#[cfg(test)]` items and log calls blanked.
+    struct Source {
+        /// Its path under the app's `src`, or `<crate>/<path>`.
+        name: String,
+        /// The source as it is, when it is the app's.
+        raw: Option<&'static str>,
+        /// Without comments, offsets and lines as in the original.
+        text: String,
+        /// Without comments and strings.
+        code: String,
+        /// `code` without whitespace.
+        compact: String,
+        /// Each string literal with its line.
+        literals: Vec<(usize, String)>,
     }
 
-    fn rust_sources(src: &Path) -> Vec<(String, String)> {
-        fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, found);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    found.push(path);
-                }
+    impl Source {
+        fn new(name: String, source: &str) -> Self {
+            let (text, code) = shipping_text(source);
+            Self {
+                name,
+                raw: None,
+                compact: code.chars().filter(|ch| !ch.is_whitespace()).collect(),
+                literals: shipping_literals(&text),
+                text,
+                code,
             }
         }
-        let mut files = Vec::new();
-        collect(src, &mut files);
-        files.sort();
-        files
-            .into_iter()
-            .filter_map(|path| {
-                let name = path
-                    .strip_prefix(src)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if matches!(
-                    name.as_str(),
-                    "test_support.rs"
-                        | "ui/tests/copy_gates.rs"
-                        | "ui/transient_editors.rs"
-                        | "ui/scroll_regions.rs"
-                        | "ui/tab_stop_rules.rs"
-                        | "ui/kit/focus_harness.rs"
-                        | "ui/kit/focus_probe_tests.rs"
-                        | "ui/u56_tests.rs"
-                ) {
-                    return None;
-                }
-                Some((name, std::fs::read_to_string(&path).unwrap()))
-            })
-            .collect()
     }
 
-    #[test]
-    fn app_window_removal_uses_the_checked_close_path() {
-        let mut removed = 0;
-        for (path, source) in interface_sources() {
-            let source = strip_comments_and_strings(&shipping_text(source));
-            let outside = if path == "ui/windows.rs" {
-                let (before, helper) = source.split_once("fn close_window_checked(").unwrap();
-                let (helper, after) = helper.split_once("\n}").unwrap();
-                removed += helper.matches(".remove_window(").count();
-                format!("{before}{after}")
-            } else {
-                source
-            };
-            let compact: String = outside.chars().filter(|ch| !ch.is_whitespace()).collect();
-            assert!(
-                !compact.contains(".remove_window(") && !compact.contains("::remove_window("),
-                "{path} bypasses the checked window close path"
-            );
-        }
-        assert_eq!(removed, 1, "the checked path owns window removal");
-    }
-
-    #[test]
-    fn app_messages_use_the_kit_instead_of_platform_prompts() {
-        for (path, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(source)
-                .chars()
-                .filter(|character| !character.is_whitespace())
+    /// The shipping sources of the app, then of the agent and the platform
+    /// crates, whose English texts the app can show.
+    fn sources() -> &'static [Source] {
+        static SOURCES: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
+        SOURCES.get_or_init(|| {
+            let mut sources: Vec<_> = scroll_regions::shipping()
+                .map(|(name, source)| Source {
+                    raw: Some(source),
+                    ..Source::new(name.clone(), source)
+                })
                 .collect();
-            let count = code.matches(".prompt(").count() + code.matches("::prompt(").count();
-            let interactive_choices = match path.as_str() {
-                // Quit can stop the named recording, leave it running, or cancel.
-                "ui/kit.rs" => 1,
-                // Retranscribing can choose an installed model or cancel.
-                "views/meeting/recording_actions.rs" => 1,
-                _ => 0,
-            };
-            assert!(count <= interactive_choices, "use a kit notice in {path}");
-        }
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            for entry in std::fs::read_dir(crates).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "broscribed" || name.starts_with("broscribe-platform-") {
+                    sources.extend(
+                        scroll_regions::rust_sources(&entry.path().join("src"))
+                            .iter()
+                            .filter(|(path, _)| scroll_regions::ships(path))
+                            .map(|(path, source)| Source::new(format!("{name}/{path}"), source)),
+                    );
+                }
+            }
+            sources
+        })
     }
 
-    #[test]
-    fn action_buttons_use_the_shared_component_and_only_links_use_a_hand_cursor() {
-        for (name, source) in interface_sources() {
-            let code = strip_comments_and_strings(source);
-            for retired in [
-                "control_chrome(",
-                "action_button(",
-                "fn action_button<",
-                "generate::control",
-            ] {
-                assert!(!code.contains(retired), "{retired} in {name}");
-            }
-            if name != "ui/rich_text.rs" {
-                assert!(!code.contains(".cursor_pointer("), "hand cursor in {name}");
-            }
-        }
+    fn app_sources() -> impl Iterator<Item = &'static Source> {
+        sources().iter().filter(|source| source.raw.is_some())
     }
 
     #[test]
     fn choice_labels_do_not_draw_radio_or_checkbox_glyphs() {
         let forbidden = ['\u{2611}', '\u{2610}', '\u{25c9}', '\u{25cb}'];
-        for (path, source) in interface_sources() {
-            assert!(
-                !source
-                    .chars()
-                    .any(|character| forbidden.contains(&character)),
-                "{path}"
-            );
-        }
-    }
-
-    /// Round 14, council (R14C-1, Fable #6): thirteen lists passed 1-based
-    /// positions to `aria_position_in_set`; AccessKit counts from 0 and its
-    /// Linux and Windows adapters add 1, so the first row was read as "2"
-    /// and the last as one past the end, and they read the set's size from
-    /// the container, which had none. Every place goes through
-    /// `kit::InSet::in_set` (from 0) and every size through the container's
-    /// `kit::SetSize::set_size`; a toolkit radio or tab's `set_position`
-    /// takes the index as it is.
-    #[test]
-    fn list_positions_count_from_zero_through_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
-            let raw = code.matches(".aria_position_in_set(").count()
-                + code.matches(".aria_size_of_set(").count();
-            // The two kit helpers themselves.
-            let allowed = if name == "ui/kit.rs" { 3 } else { 0 };
-            assert_eq!(
-                raw, allowed,
-                "{name}: set an item's place with kit::InSet::in_set (from 0) and its \
-                 list's size with kit::SetSize::set_size"
-            );
-            for tail in code.split(".set_position(").skip(1) {
-                let args = tail.split(')').next().unwrap_or_default();
-                assert!(
-                    !args.contains("+1"),
-                    "{name}: set_position({args}): AccessKit counts places from 0"
-                );
-            }
+        for Source { name, text, .. } in app_sources() {
+            assert!(!text.contains(forbidden), "{name}");
         }
     }
 
@@ -15361,8 +15280,7 @@ mod tests {
             // walks the dialog, and the harness fails on an unnamed one).
             ("views/generate.rs", "options_content"),
         ];
-        for (name, source) in interface_sources() {
-            let code = strip_comments_and_strings(&shipping_text(source));
+        for Source { name, code, .. } in app_sources() {
             for method in [".open_dialog(", ".open_alert_dialog("] {
                 for (start, _) in code.match_indices(method) {
                     let call = balanced(&code[start + method.len() - 1..], '(', ')');
@@ -15386,11 +15304,12 @@ mod tests {
     /// row, places it from 0 and names and sizes its list.
     #[test]
     fn every_dropdown_row_is_drawn_by_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for (start, _) in code.match_indices("implSearchableListDelegatefor") {
                 let body = balanced(&code[start..], '{', '}');
                 assert!(
@@ -15409,11 +15328,12 @@ mod tests {
     /// keeps it inside the window).
     #[test]
     fn every_dialog_takes_its_width_in_rems() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for method in [".open_dialog(", ".open_alert_dialog("] {
                 for (start, _) in code.match_indices(method) {
                     let call = balanced(&code[start + method.len() - 1..], '(', ')');
@@ -15460,11 +15380,12 @@ mod tests {
             "Role::MenuBar",
             "Role::MenuListPopup",
         ];
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for toolkit in TOOLKIT {
                 assert!(
                     !code.contains(toolkit),
@@ -15492,11 +15413,10 @@ mod tests {
     #[test]
     fn selection_reveals_on_focus_wait_for_the_keyboard() {
         const REVEALS: &[&str] = &["scroll_to", "reveal", "show_selection", "show_list_item"];
-        for (name, source) in interface_sources() {
+        for Source { name, code, .. } in app_sources() {
             if name == "ui/kit.rs" {
                 continue;
             }
-            let code = strip_comments_and_strings(&shipping_text(source));
             for (start, _) in code.match_indices(".on_focus(") {
                 let call = balanced(&code[start + ".on_focus".len()..], '(', ')');
                 assert!(
@@ -15514,11 +15434,12 @@ mod tests {
     /// clearly wider than a radio's own.
     #[test]
     fn radio_rows_space_their_options_through_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for (start, _) in code.match_indices("ChoiceGroup::new(") {
                 let call = balanced(&code[start..], '(', ')');
                 let after = &code[start + code[start..].find('(').unwrap_or(0) + call.len()..];
@@ -15551,11 +15472,12 @@ mod tests {
 
     #[test]
     fn custom_focus_styles_come_from_the_kit() {
-        for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
+        for Source {
+            name,
+            compact: code,
+            ..
+        } in app_sources()
+        {
             for method in [".focus(", ".focus_visible(", ".focus_within("] {
                 for tail in code.split(method).skip(1) {
                     // FocusHandle::focus moves focus. Builder calls style it.
@@ -15578,83 +15500,17 @@ mod tests {
         }
     }
 
+    /// A destructive action is an outline until its confirmation, whose own
+    /// button the kit fills.
     #[test]
-    fn only_region_actions_use_primary_and_destructive_openers_use_outline() {
-        for (name, source) in interface_sources() {
-            let production: String = strip_comments_and_strings(&shipping_text(source))
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
-            let expected = match name.as_str() {
-                "ui.rs" | "views/settings/update.rs" => 2,
-                "views/settings/integrations.rs" => 1,
-                // Pause/Resume and Stop share the visor's inverse primary style.
-                // Keep recording uses the standard primary in the expanded panel.
-                "views/panel/view/render.rs" => 8,
-                // One per state: submit, copy, confirm a save, or open a saved result.
-                "views/import_sheet/render.rs" => 4,
-                // Meeting shortcut help closes with one primary action.
-                "menu.rs" => 1,
-                // The run-options footer and own-voice chooser each confirm one action.
-                // The summary split button and the submit action inside its options.
-                "views/generate.rs" => 2,
-                "views/people/own_voice.rs" => 1,
-                // Setup's footer advance and safe discard action, and its contextual action builder.
-                "views/setup/render/chrome.rs" => 2,
-                "views/setup/render/mod.rs" => 1,
-                // The Settings close guard has a Save action. Transcription
-                // and Search have one primary action apiece.
-                "views/settings/mod.rs" => 1,
-                "views/settings/render.rs" => 2,
-                "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
-                // A confirmation's affirmative action and an empty state's action.
-                "ui/kit.rs" => 2,
-                // Export confirms the modal.
-                "views/export.rs" => 1,
-                // Save in the title editor and Save in the date editor.
-                "views/meeting/header.rs" => 2,
-                // The selected speaker has one primary decision.
-                "views/meeting/speakers.rs" => 1,
-                // Start identifying, Accept, focused confirmation and batch Link
-                // each lead their own state. Mounted Review tests check the fill.
-                "views/review/render.rs"
-                | "views/review/render/row.rs"
-                | "views/review/focus/render.rs"
-                | "views/review/identity/render.rs" => 1,
-                // Save is the affirmative action of the due-date editor.
-                "views/meeting/overview.rs" => 1,
-                // Save in the inline text editor and Split line in the inline split editor.
-                "views/meeting/saved_transcript.rs" => 2,
-                // Save in the editor and Keep editing in its discard prompt.
-                "views/people/editor.rs" => 2,
-                // Needs-you recovery (Try again / Review discard) and Unavailable worker retry.
-                "views/activity/render.rs" => 2,
-                _ => 0,
-            };
-            // Primary actions go through `kit::primary`, which mutes a
-            // disabled one and gives the rest the primary shadow; only that
-            // helper calls the component's own `.primary()`.
-            let raw = production.matches(".primary()").count();
-            assert_eq!(
-                raw,
-                usize::from(name == "ui/kit.rs"),
-                "{name}: raw .primary()"
-            );
-            let primaries = production.matches("kit::primary(").count()
-                + production.matches("self::primary(").count()
-                + if name.starts_with("views/review/")
-                    || name.starts_with("views/setup/render/")
-                    || name == "views/import_sheet/render.rs"
-                {
-                    production.matches("ActionVariant::Primary").count()
-                } else if name == "views/panel/view/render.rs" {
-                    production.matches("ActionVariant::VisorPrimary").count()
-                        + production.matches("ActionVariant::Primary").count()
-                } else {
-                    0
-                };
-            assert_eq!(primaries, expected, "{name}");
-            if name != "ui/kit.rs" && name != "views/settings/update.rs" {
+    fn destructive_openers_use_outline() {
+        for Source {
+            name,
+            compact: production,
+            ..
+        } in app_sources()
+        {
+            if name != "ui/kit.rs" {
                 assert!(
                     production
                         .split(".danger()")
@@ -16003,1328 +15859,9 @@ mod tests {
         bytes.len()
     }
 
-    mod motion_scan {
-        use std::collections::HashMap;
-
-        use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
-        use syn::ext::IdentExt as _;
-        use syn::parse::ParseStream;
-        use syn::punctuated::Punctuated;
-        use syn::visit::{self, Visit};
-        use syn::visit_mut::{self, VisitMut};
-        use syn::{
-            Attribute, Block, Expr, FnArg, ForeignItem, GenericParam, Ident, ImplItem, Item, Lit,
-            LitBool, Pat, Path, QSelf, Stmt, Token, TraitItem, Type, UseTree, parenthesized, token,
-        };
-
-        /// The motion in an app source that ships: animated loaders,
-        /// animations, direct frame requests and reduced-motion bypasses, and,
-        /// unless `theme` (the file is `ui/theme.rs`), GPUI or its motion set
-        /// up outside `ui::theme::init`. Each finding is a line and the needle
-        /// found there, once per line.
-        ///
-        /// The file is parsed with `syn`, and every node whose `#[cfg(…)]` can
-        /// only hold when `test` is set is left out: items (a `mod tests`
-        /// included, or the whole file under `#![cfg(test)]`), impl, trait and
-        /// foreign items, struct and enum fields and variants, generic, fn and
-        /// closure parameters, statements, match arms, struct-literal and pattern
-        /// fields, arguments and array or tuple elements. A test-only expression
-        /// anywhere else is emptied.
-        ///
-        /// What is left is read as a syntax tree (see `Finder`), never as
-        /// spelled:
-        /// - Every path (in an expression, call, type, pattern, struct literal,
-        ///   bound, macro or attribute name) is read as its names joined by
-        ///   `::`. Generic arguments are left out, and a qualified self stands
-        ///   for the type it names (`<Spinner>::new` and `<Spinner as T>::new`
-        ///   read `Spinner::new`).
-        /// - A path whose first name the file imports is also read as the path
-        ///   that name stands for, and after each glob the file imports
-        ///   (`init` after `use gpui::*` reads `gpui::init`). Imports are
-        ///   walked whole, grouped, nested, with `self` and renamed (`use
-        ///   gpui::{App, init as start}`), and a type alias counts as one. Each
-        ///   imported path is read too, on the line of its last name.
-        /// - A method call is read by its name, turbofish left out, and a
-        ///   needle that is one name (`Shimmer`, `set_reduce_motion`) by any
-        ///   identifier that contains it.
-        /// - Tokens `syn` keeps unparsed (macro bodies, attribute arguments) are
-        ///   printed back on their source lines with every literal as `0`, and
-        ///   the needles are matched on that text. A macro body that parses as
-        ///   expressions or statements is also read as code.
-        ///
-        /// So comments, doc comments and strings never match, and a finding's
-        /// line is the line it has in the file.
-        ///
-        /// Limits:
-        /// - A `#[cfg(test)]` inside a macro body (`vec![…]`, `div! { … }`) is
-        ///   not stripped, and what it gates is flagged: a false alarm at
-        ///   worst, never production code skipped.
-        /// - A cfg is test-only when it is false with `test` off whatever the
-        ///   other options are (`test`, `all(test, …)`, `any(test, all(test,
-        ///   …))`, `not(not(test))`, `any()`); anything less certain is scanned.
-        ///   `cfg_attr` is not expanded.
-        /// - A file whose `mod` declaration is test-only is still scanned unless
-        ///   `interface_sources` leaves it out, as it does `test_support.rs`.
-        /// - Names are followed by name, within the file and without scopes:
-        ///   an import, alias or glob anywhere in it applies to every path in
-        ///   it (a false alarm at worst). `Self`, an import or alias in another
-        ///   file (`pub use … Spinner as Wait` there) and a name a macro
-        ///   builds are not followed.
-        ///
-        /// Fails if the file doesn't parse.
-        pub(super) fn motion(source: &str, theme: bool) -> syn::Result<Vec<(usize, &'static str)>> {
-            let mut file = syn::parse_file(source)?;
-            LeaveOutTestOnly.visit_file_mut(&mut file);
-            let mut imports = Imports::default();
-            imports.visit_file(&file);
-            let imported = std::mem::take(&mut imports.paths);
-            let mut finder = Finder {
-                imports,
-                needles: PATHS
-                    .into_iter()
-                    .chain(if theme { [].iter() } else { THEME_PATHS.iter() }.copied())
-                    .collect(),
-                found: Vec::new(),
-            };
-            for (names, line) in &imported {
-                finder.path(names, *line);
-            }
-            finder.visit_file(&file);
-            finder.found.sort_unstable();
-            finder.found.dedup();
-            Ok(finder.found)
-        }
-
-        /// Parses a cfg predicate (`test`, `unix`, `feature = "x"`, `true`,
-        /// `false`, `all(…)`, `any(…)`, `not(…)`) and says what it is with
-        /// `test` off: `Some(false)` when it is false whatever the other
-        /// options are, `Some(true)` when it is true whatever they are, `None`
-        /// when it depends on them. That is Kleene's three-valued logic, so a
-        /// `Some` is never wrong.
-        fn holds_without_test(input: ParseStream) -> syn::Result<Option<bool>> {
-            if input.peek(LitBool) {
-                return Ok(Some(input.parse::<LitBool>()?.value));
-            }
-            let name = input.call(Ident::parse_any)?;
-            if input.peek(Token![=]) {
-                input.parse::<Token![=]>()?;
-                input.parse::<Lit>()?;
-                return Ok(None);
-            }
-            if !input.peek(token::Paren) {
-                return Ok((name == "test").then_some(false));
-            }
-            let args;
-            parenthesized!(args in input);
-            let values: Vec<Option<bool>> =
-                Punctuated::<_, Token![,]>::parse_terminated_with(&args, holds_without_test)?
-                    .into_iter()
-                    .collect();
-            let every = |value| values.iter().all(|&v| v == Some(value));
-            Ok(if name == "all" {
-                if values.contains(&Some(false)) {
-                    Some(false)
-                } else {
-                    every(true).then_some(true)
-                }
-            } else if name == "any" {
-                if values.contains(&Some(true)) {
-                    Some(true)
-                } else {
-                    every(false).then_some(false)
-                }
-            } else if name == "not" && values.len() == 1 {
-                values[0].map(|value| !value)
-            } else {
-                None
-            })
-        }
-
-        /// Whether `attrs` hold a `#[cfg(…)]` (or `#![cfg(…)]`) that can only
-        /// hold when `test` is set. A cfg that doesn't parse may ship.
-        fn test_only(attrs: &[Attribute]) -> bool {
-            attrs.iter().any(|attr| {
-                attr.path().is_ident("cfg")
-                    && attr.parse_args_with(holds_without_test).ok() == Some(Some(false))
-            })
-        }
-
-        /// The attributes of whichever variant `$node` is; none for a
-        /// variant `syn` keeps as raw tokens (`Verbatim`), which the
-        /// exhaustive enums don't have.
-        macro_rules! attrs_of {
-            ($node:expr, $kind:ident: $($variant:ident)*) => {
-                match $node {
-                    $($kind::$variant(node) => &node.attrs[..],)*
-                    #[allow(unreachable_patterns)]
-                    _ => &[],
-                }
-            };
-        }
-
-        fn item_attrs(item: &Item) -> &[Attribute] {
-            attrs_of!(item, Item: Const Enum ExternCrate Fn ForeignMod Impl Macro Mod Static
-                Struct Trait TraitAlias Type Union Use)
-        }
-
-        fn expr_attrs(expr: &Expr) -> &[Attribute] {
-            attrs_of!(expr, Expr: Array Assign Async Await Binary Block Break Call Cast Closure
-                Const Continue Field ForLoop Group If Index Infer Let Lit Loop Macro Match
-                MethodCall Paren Path Range RawAddr Reference Repeat Return Struct Try TryBlock
-                Tuple Unary Unsafe While Yield)
-        }
-
-        fn pat_attrs(pat: &Pat) -> &[Attribute] {
-            attrs_of!(pat, Pat: Const Ident Lit Macro Or Paren Path Range Reference Rest Slice
-                Struct Tuple TupleStruct Type Wild)
-        }
-
-        /// Whether an expression is test-only. `syn` puts the attributes of
-        /// an expression statement or list element on its leftmost operand
-        /// (`#[cfg(test)] a + b` on `a`), so they are looked for down that
-        /// side.
-        fn test_only_expr(mut expr: &Expr) -> bool {
-            loop {
-                if test_only(expr_attrs(expr)) {
-                    return true;
-                }
-                expr = match expr {
-                    Expr::Assign(e) => &e.left,
-                    Expr::Binary(e) => &e.left,
-                    Expr::Cast(e) => &e.expr,
-                    // `..` parses as a binary operator too: the attribute
-                    // of `#[cfg(test)] a..b` sits on the start `a`, not on
-                    // the range. (`syn` rejects one before a range with no
-                    // start, `#[cfg(test)] ..b`.)
-                    Expr::Range(syn::ExprRange {
-                        start: Some(start), ..
-                    }) => start,
-                    _ => return false,
-                };
-            }
-        }
-
-        fn test_only_stmt(stmt: &Stmt) -> bool {
-            match stmt {
-                Stmt::Local(local) => test_only(&local.attrs),
-                Stmt::Item(item) => test_only(item_attrs(item)),
-                Stmt::Expr(expr, _) => test_only_expr(expr),
-                Stmt::Macro(mac) => test_only(&mac.attrs),
-            }
-        }
-
-        fn retain<T, P>(list: &mut Punctuated<T, P>, test_only: impl Fn(&T) -> bool) {
-            *list = std::mem::take(list)
-                .into_pairs()
-                .filter(|pair| !test_only(pair.value()))
-                .collect();
-        }
-
-        /// Removes each test-only node from the list that holds it, then
-        /// visits what is left.
-        struct LeaveOutTestOnly;
-
-        impl VisitMut for LeaveOutTestOnly {
-            fn visit_file_mut(&mut self, file: &mut syn::File) {
-                if test_only(&file.attrs) {
-                    file.items.clear();
-                }
-                file.items.retain(|item| !test_only(item_attrs(item)));
-                visit_mut::visit_file_mut(self, file);
-            }
-
-            fn visit_item_mod_mut(&mut self, module: &mut syn::ItemMod) {
-                if let Some((_, items)) = &mut module.content {
-                    items.retain(|item| !test_only(item_attrs(item)));
-                }
-                visit_mut::visit_item_mod_mut(self, module);
-            }
-
-            fn visit_item_impl_mut(&mut self, block: &mut syn::ItemImpl) {
-                block
-                    .items
-                    .retain(|item| !test_only(attrs_of!(item, ImplItem: Const Fn Type Macro)));
-                visit_mut::visit_item_impl_mut(self, block);
-            }
-
-            fn visit_item_trait_mut(&mut self, block: &mut syn::ItemTrait) {
-                block
-                    .items
-                    .retain(|item| !test_only(attrs_of!(item, TraitItem: Const Fn Type Macro)));
-                visit_mut::visit_item_trait_mut(self, block);
-            }
-
-            fn visit_item_foreign_mod_mut(&mut self, block: &mut syn::ItemForeignMod) {
-                block
-                    .items
-                    .retain(|item| !test_only(attrs_of!(item, ForeignItem: Fn Static Type Macro)));
-                visit_mut::visit_item_foreign_mod_mut(self, block);
-            }
-
-            fn visit_block_mut(&mut self, block: &mut syn::Block) {
-                block.stmts.retain(|stmt| !test_only_stmt(stmt));
-                visit_mut::visit_block_mut(self, block);
-            }
-
-            fn visit_fields_named_mut(&mut self, fields: &mut syn::FieldsNamed) {
-                retain(&mut fields.named, |field| test_only(&field.attrs));
-                visit_mut::visit_fields_named_mut(self, fields);
-            }
-
-            fn visit_fields_unnamed_mut(&mut self, fields: &mut syn::FieldsUnnamed) {
-                retain(&mut fields.unnamed, |field| test_only(&field.attrs));
-                visit_mut::visit_fields_unnamed_mut(self, fields);
-            }
-
-            fn visit_item_enum_mut(&mut self, item: &mut syn::ItemEnum) {
-                retain(&mut item.variants, |variant| test_only(&variant.attrs));
-                visit_mut::visit_item_enum_mut(self, item);
-            }
-
-            fn visit_generics_mut(&mut self, generics: &mut syn::Generics) {
-                retain(&mut generics.params, |param| {
-                    test_only(attrs_of!(param, GenericParam: Type Lifetime Const))
-                });
-                visit_mut::visit_generics_mut(self, generics);
-            }
-
-            fn visit_bound_lifetimes_mut(&mut self, bound: &mut syn::BoundLifetimes) {
-                retain(&mut bound.lifetimes, |param| {
-                    test_only(attrs_of!(param, GenericParam: Type Lifetime Const))
-                });
-                visit_mut::visit_bound_lifetimes_mut(self, bound);
-            }
-
-            fn visit_signature_mut(&mut self, signature: &mut syn::Signature) {
-                retain(&mut signature.inputs, |arg| {
-                    test_only(attrs_of!(arg, FnArg: Receiver Typed))
-                });
-                if signature
-                    .variadic
-                    .as_ref()
-                    .is_some_and(|variadic| test_only(&variadic.attrs))
-                {
-                    signature.variadic = None;
-                }
-                visit_mut::visit_signature_mut(self, signature);
-            }
-
-            fn visit_type_bare_fn_mut(&mut self, ty: &mut syn::TypeBareFn) {
-                retain(&mut ty.inputs, |arg| test_only(&arg.attrs));
-                if ty
-                    .variadic
-                    .as_ref()
-                    .is_some_and(|variadic| test_only(&variadic.attrs))
-                {
-                    ty.variadic = None;
-                }
-                visit_mut::visit_type_bare_fn_mut(self, ty);
-            }
-
-            fn visit_expr_closure_mut(&mut self, closure: &mut syn::ExprClosure) {
-                retain(&mut closure.inputs, |pat| test_only(pat_attrs(pat)));
-                visit_mut::visit_expr_closure_mut(self, closure);
-            }
-
-            fn visit_expr_match_mut(&mut self, expr: &mut syn::ExprMatch) {
-                expr.arms.retain(|arm| !test_only(&arm.attrs));
-                visit_mut::visit_expr_match_mut(self, expr);
-            }
-
-            fn visit_expr_struct_mut(&mut self, expr: &mut syn::ExprStruct) {
-                retain(&mut expr.fields, |field| test_only(&field.attrs));
-                visit_mut::visit_expr_struct_mut(self, expr);
-            }
-
-            fn visit_expr_call_mut(&mut self, expr: &mut syn::ExprCall) {
-                retain(&mut expr.args, test_only_expr);
-                visit_mut::visit_expr_call_mut(self, expr);
-            }
-
-            fn visit_expr_method_call_mut(&mut self, expr: &mut syn::ExprMethodCall) {
-                retain(&mut expr.args, test_only_expr);
-                visit_mut::visit_expr_method_call_mut(self, expr);
-            }
-
-            fn visit_expr_array_mut(&mut self, expr: &mut syn::ExprArray) {
-                retain(&mut expr.elems, test_only_expr);
-                visit_mut::visit_expr_array_mut(self, expr);
-            }
-
-            fn visit_expr_tuple_mut(&mut self, expr: &mut syn::ExprTuple) {
-                retain(&mut expr.elems, test_only_expr);
-                visit_mut::visit_expr_tuple_mut(self, expr);
-            }
-
-            fn visit_expr_mut(&mut self, expr: &mut Expr) {
-                if test_only(expr_attrs(expr)) {
-                    *expr = Expr::Verbatim(TokenStream::new());
-                } else {
-                    visit_mut::visit_expr_mut(self, expr);
-                }
-            }
-
-            fn visit_pat_struct_mut(&mut self, pat: &mut syn::PatStruct) {
-                retain(&mut pat.fields, |field| test_only(&field.attrs));
-                visit_mut::visit_pat_struct_mut(self, pat);
-            }
-
-            fn visit_pat_tuple_mut(&mut self, pat: &mut syn::PatTuple) {
-                retain(&mut pat.elems, |pat| test_only(pat_attrs(pat)));
-                visit_mut::visit_pat_tuple_mut(self, pat);
-            }
-
-            fn visit_pat_tuple_struct_mut(&mut self, pat: &mut syn::PatTupleStruct) {
-                retain(&mut pat.elems, |pat| test_only(pat_attrs(pat)));
-                visit_mut::visit_pat_tuple_struct_mut(self, pat);
-            }
-
-            fn visit_pat_slice_mut(&mut self, pat: &mut syn::PatSlice) {
-                retain(&mut pat.elems, |pat| test_only(pat_attrs(pat)));
-                visit_mut::visit_pat_slice_mut(self, pat);
-            }
-        }
-
-        /// Loaders, animations and reduced-motion bypasses, matched as text
-        /// in a path's names joined by `::`; a needle that is one name is
-        /// also matched in every identifier.
-        const PATHS: [&str; 5] = [
-            "Spinner::new",
-            "Skeleton::new",
-            "Shimmer",
-            "Animation::new",
-            "ReducedMotion::Continue",
-        ];
-
-        /// GPUI and motion set up, allowed only in `ui/theme.rs`; matched as
-        /// `PATHS` are.
-        const THEME_PATHS: [&str; 3] = ["gpui::init", "gpui_kit::init", "set_reduce_motion"];
-
-        /// Methods and functions that animate or request frames, called or
-        /// named, whatever their arguments, with the needle reported.
-        const CALLS: [(&str, &str); 4] = [
-            ("with_animation", "with_animation("),
-            ("with_animations", "with_animations("),
-            ("with_spring", "with_spring("),
-            ("request_animation_frame", "request_animation_frame("),
-        ];
-
-        /// The needles for `loading`, which shows a loader when it takes an
-        /// argument and reads a state when it doesn't (`search.loading()`).
-        const LOADING_METHOD: &str = ".loading(";
-        const LOADING_FN: &str = "::loading(";
-
-        /// The names of `path`, generic arguments left out. With a qualified
-        /// self, the names of its type come first and the trait's are left
-        /// out (`<Spinner as T>::new` is `Spinner`, `new`).
-        fn path_names(qself: Option<&QSelf>, path: &Path) -> Vec<String> {
-            let mut names = Vec::new();
-            let mut skip = 0;
-            if let Some(qself) = qself {
-                let mut ty = &*qself.ty;
-                while let Type::Paren(syn::TypeParen { elem, .. })
-                | Type::Group(syn::TypeGroup { elem, .. }) = ty
-                {
-                    ty = elem;
-                }
-                if let Type::Path(ty) = ty {
-                    names = path_names(ty.qself.as_ref(), &ty.path);
-                }
-                skip = qself.position;
-            }
-            names.extend(
-                path.segments
-                    .iter()
-                    .skip(skip)
-                    .map(|segment| segment.ident.to_string()),
-            );
-            names
-        }
-
-        /// The line of `path`'s last name.
-        fn line_of(path: &Path) -> usize {
-            path.segments
-                .last()
-                .map_or(0, |segment| segment.ident.span().start().line)
-        }
-
-        /// What the names a file imports stand for, wherever the `use` or
-        /// type alias is in it.
-        #[derive(Default)]
-        struct Imports {
-            /// Each name, with the paths (names joined by `::`) it stands for.
-            names: HashMap<String, Vec<String>>,
-            /// The path before each glob (`gpui` for `use gpui::*`).
-            globs: Vec<String>,
-            /// Each imported path, with the line of its last name.
-            paths: Vec<(Vec<String>, usize)>,
-        }
-
-        impl Imports {
-            fn add(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
-                match tree {
-                    UseTree::Path(tree) => {
-                        prefix.push(tree.ident.to_string());
-                        self.add(&tree.tree, prefix);
-                        prefix.pop();
-                    }
-                    UseTree::Name(tree) => self.add_name(prefix, &tree.ident, &tree.ident),
-                    UseTree::Rename(tree) => self.add_name(prefix, &tree.ident, &tree.rename),
-                    UseTree::Glob(_) => self.globs.push(prefix.join("::")),
-                    UseTree::Group(group) => {
-                        for tree in &group.items {
-                            self.add(tree, prefix);
-                        }
-                    }
-                }
-            }
-
-            /// `item` imported from `prefix` as `name` (`self` is `prefix`
-            /// itself, and `_` names nothing).
-            fn add_name(&mut self, prefix: &[String], item: &Ident, name: &Ident) {
-                let mut path = prefix.to_vec();
-                if item != "self" {
-                    path.push(item.to_string());
-                }
-                let name = if name == "self" {
-                    prefix.last().cloned()
-                } else {
-                    Some(name.to_string())
-                };
-                if let Some(name) = name.filter(|name| name != "_") {
-                    self.names.entry(name).or_default().push(path.join("::"));
-                }
-                self.paths.push((path, item.span().start().line));
-            }
-
-            /// The paths `names` may stand for: as written, through the
-            /// import of its first name, and after each glob.
-            fn resolve(&self, names: &[String]) -> Vec<String> {
-                let path = names.join("::");
-                let mut paths = Vec::new();
-                if let Some((first, rest)) = names.split_first() {
-                    for imported in self.names.get(first).into_iter().flatten() {
-                        paths.push(if rest.is_empty() {
-                            imported.clone()
-                        } else {
-                            format!("{imported}::{}", rest.join("::"))
-                        });
-                    }
-                }
-                paths.extend(self.globs.iter().map(|glob| format!("{glob}::{path}")));
-                paths.push(path);
-                paths
-            }
-        }
-
-        impl<'ast> Visit<'ast> for Imports {
-            fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-                self.add(&item.tree, &mut Vec::new());
-            }
-
-            fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
-                if let Type::Path(ty) = &*item.ty {
-                    let path = path_names(ty.qself.as_ref(), &ty.path).join("::");
-                    self.names
-                        .entry(item.ident.to_string())
-                        .or_default()
-                        .push(path);
-                }
-                visit::visit_item_type(self, item);
-            }
-        }
-
-        /// Finds the needles in what a file ships, on its syntax tree (see
-        /// `motion`).
-        struct Finder {
-            imports: Imports,
-            /// `PATHS`, and `THEME_PATHS` outside `ui/theme.rs`.
-            needles: Vec<&'static str>,
-            found: Vec<(usize, &'static str)>,
-        }
-
-        impl Finder {
-            /// Matches a path, given as its names, on `line`.
-            fn path(&mut self, names: &[String], line: usize) {
-                let mut found = Vec::new();
-                for path in self.imports.resolve(names) {
-                    let needles = self.needles.iter().copied();
-                    found.extend(needles.filter(|&needle| path.contains(needle)));
-                    let last = path.rsplit("::").next();
-                    found.extend(
-                        CALLS
-                            .into_iter()
-                            .filter(|&(name, _)| Some(name) == last)
-                            .map(|(_, needle)| needle),
-                    );
-                }
-                self.found
-                    .extend(found.into_iter().map(|needle| (line, needle)));
-            }
-
-            /// A path with a qualified self (`<Spinner>::new`), which is also
-            /// read as written (`visit_path`).
-            fn qualified_path(&mut self, qself: Option<&QSelf>, path: &Path) {
-                if qself.is_some() {
-                    self.path(&path_names(qself, path), line_of(path));
-                }
-            }
-
-            /// Matches the needles as text on `tokens` printed back (see
-            /// `print`), for what `syn` doesn't parse.
-            fn text(&mut self, tokens: TokenStream) {
-                let Some(first) = tokens.clone().into_iter().next() else {
-                    return;
-                };
-                let first_line = first.span().start().line;
-                let mut text = String::new();
-                print(tokens, &mut text, &mut first_line.clone());
-                let line = |at: usize| first_line + text[..at].matches('\n').count();
-                let needles = self.needles.iter().copied();
-                for needle in needles.chain(CALLS.map(|(_, needle)| needle)) {
-                    for (at, _) in text.match_indices(needle) {
-                        self.found.push((line(at), needle));
-                    }
-                }
-                for needle in [LOADING_METHOD, LOADING_FN] {
-                    for (at, _) in text.match_indices(needle) {
-                        let reads_a_state = text[at + needle.len()..].trim_start().starts_with(')');
-                        if !reads_a_state {
-                            self.found.push((line(at), needle));
-                        }
-                    }
-                }
-            }
-        }
-
-        impl<'ast> Visit<'ast> for Finder {
-            fn visit_path(&mut self, path: &'ast Path) {
-                self.path(&path_names(None, path), line_of(path));
-                visit::visit_path(self, path);
-            }
-
-            fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-                self.qualified_path(expr.qself.as_ref(), &expr.path);
-                visit::visit_expr_path(self, expr);
-            }
-
-            fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-                self.qualified_path(ty.qself.as_ref(), &ty.path);
-                visit::visit_type_path(self, ty);
-            }
-
-            fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
-                self.qualified_path(expr.qself.as_ref(), &expr.path);
-                visit::visit_expr_struct(self, expr);
-            }
-
-            fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
-                self.qualified_path(pat.qself.as_ref(), &pat.path);
-                visit::visit_pat_struct(self, pat);
-            }
-
-            fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
-                self.qualified_path(pat.qself.as_ref(), &pat.path);
-                visit::visit_pat_tuple_struct(self, pat);
-            }
-
-            fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-                let line = call.method.span().start().line;
-                for (name, needle) in CALLS {
-                    if call.method == name {
-                        self.found.push((line, needle));
-                    }
-                }
-                if call.method == "loading" && !call.args.is_empty() {
-                    self.found.push((line, LOADING_METHOD));
-                }
-                visit::visit_expr_method_call(self, call);
-            }
-
-            fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-                let mut callee = &*call.func;
-                while let Expr::Paren(syn::ExprParen { expr, .. })
-                | Expr::Group(syn::ExprGroup { expr, .. }) = callee
-                {
-                    callee = expr;
-                }
-                if let Expr::Path(callee) = callee
-                    && !call.args.is_empty()
-                    && self
-                        .imports
-                        .resolve(&path_names(callee.qself.as_ref(), &callee.path))
-                        .iter()
-                        .any(|path| path.ends_with("::loading"))
-                {
-                    self.found.push((line_of(&callee.path), LOADING_FN));
-                }
-                visit::visit_expr_call(self, call);
-            }
-
-            fn visit_ident(&mut self, ident: &'ast Ident) {
-                let name = ident.to_string();
-                let line = ident.span().start().line;
-                for &needle in &self.needles {
-                    if !needle.contains("::") && name.contains(needle) {
-                        self.found.push((line, needle));
-                    }
-                }
-            }
-
-            fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-                // Its tokens are matched as text (`visit_token_stream`); a
-                // body that parses is read as code too.
-                if let Ok(exprs) =
-                    mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-                {
-                    for expr in &exprs {
-                        visit::visit_expr(self, expr);
-                    }
-                } else if let Ok(stmts) = mac.parse_body_with(Block::parse_within) {
-                    for stmt in &stmts {
-                        visit::visit_stmt(self, stmt);
-                    }
-                }
-                visit::visit_macro(self, mac);
-            }
-
-            /// A macro body, attribute arguments, or syntax `syn` keeps as
-            /// raw tokens (`Verbatim`).
-            fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
-                self.text(tokens.clone());
-            }
-        }
-
-        /// Prints `tokens` into `out`, each on the line where it starts in
-        /// the source (`line` is the line `out` ends on): words are kept
-        /// apart by a space, everything else is glued (`Spinner::new(`), and
-        /// a literal prints as `0`.
-        fn print(tokens: TokenStream, out: &mut String, line: &mut usize) {
-            for token in tokens {
-                match token {
-                    TokenTree::Group(group) => {
-                        let (open, close) = match group.delimiter() {
-                            Delimiter::Parenthesis => ("(", ")"),
-                            Delimiter::Brace => ("{", "}"),
-                            Delimiter::Bracket => ("[", "]"),
-                            Delimiter::None => ("", ""),
-                        };
-                        print_at(out, line, group.span_open(), open);
-                        print(group.stream(), out, line);
-                        print_at(out, line, group.span_close(), close);
-                    }
-                    TokenTree::Ident(ident) => {
-                        print_at(out, line, ident.span(), &ident.to_string())
-                    }
-                    TokenTree::Punct(punct) => {
-                        print_at(
-                            out,
-                            line,
-                            punct.span(),
-                            punct.as_char().encode_utf8(&mut [0; 4]),
-                        );
-                    }
-                    TokenTree::Literal(literal) => print_at(out, line, literal.span(), "0"),
-                }
-            }
-        }
-
-        fn print_at(out: &mut String, line: &mut usize, span: Span, text: &str) {
-            // Tokens `syn` made up (no source line) stay on the current one.
-            while *line < span.start().line {
-                out.push('\n');
-                *line += 1;
-            }
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            if out.ends_with(word) && text.starts_with(word) {
-                out.push(' ');
-            }
-            out.push_str(text);
-        }
-    }
-
-    /// The motion in the source `name` (see `motion_scan::motion`); panics,
-    /// naming `name`, if it doesn't parse.
-    fn motion_in(name: &str, source: &str, theme: bool) -> Vec<(usize, &'static str)> {
-        motion_scan::motion(source, theme).unwrap_or_else(|error| {
-            let at = error.span().start();
-            panic!("{name}:{}:{}: {error}", at.line, at.column + 1)
-        })
-    }
-
-    /// The motion found in the fixture `file` once its test-only code is
-    /// left out, as in `ui/theme.rs` if `allow_theme_init`.
-    fn scan_as(file: &str, allow_theme_init: bool) -> Vec<(usize, &'static str)> {
-        motion_in(file, file, allow_theme_init)
-    }
-
-    fn scan(file: &str) -> Vec<(usize, &'static str)> {
-        scan_as(file, true)
-    }
-
-    /// `body` (statements or an expression) inside a function, each line
-    /// where it would be alone.
-    fn in_fn(body: &str) -> String {
-        format!("fn fixture() {{ {body}\n}}")
-    }
-
-    /// Redraw budget (§4.2): a wait is a status line with words, never a
-    /// loader or an animation, each of which requests frames for as long as
-    /// it shows, and every entry point goes through `ui::theme::init`.
-    #[test]
-    fn no_view_shows_an_animated_loader_or_animates() {
-        let sources = interface_sources();
-        for scanned in [
-            "ui.rs",
-            "ui/kit.rs",
-            "ui/theme.rs",
-            "views/library/mod.rs",
-            "daemon.rs",
-            "main.rs",
-        ] {
-            assert!(
-                sources.iter().any(|(name, _)| name == scanned),
-                "{scanned} was not read"
-            );
-        }
-        let found: Vec<String> = sources
-            .iter()
-            .flat_map(|(name, source)| {
-                motion_in(name, source, name == "ui/theme.rs")
-                    .into_iter()
-                    .map(move |(line, what)| format!("{name}:{line} uses {what}"))
-            })
-            .collect();
-        assert!(
-            found.is_empty(),
-            "show a wait as a status line with words and initialise GPUI via ui::theme::init:\n{}",
-            found.join("\n")
-        );
-        // The scan sees what ships: read as any other file, ui/theme.rs
-        // sets GPUI and its motion up.
-        let (_, theme) = sources
-            .iter()
-            .find(|(name, _)| name == "ui/theme.rs")
-            .unwrap();
-        let found = motion_in("ui/theme.rs", theme, false);
-        for needle in ["gpui::init", "set_reduce_motion"] {
-            assert!(
-                found.iter().any(|&(_, what)| what == needle),
-                "{needle}: {found:?}"
-            );
-        }
-    }
-
-    /// Paths, method calls and imports are read on the syntax tree, however
-    /// they are spelled: generic arguments and turbofish are left out, a
-    /// qualified self stands for its type, and a name the file imports
-    /// (grouped, glob, `self`, renamed, or a type alias) for its path.
-    #[test]
-    fn the_motion_scan_reads_paths_calls_and_imports_however_spelled() {
-        for (code, what) in [
-            ("<Spinner>::new()", "Spinner::new"),
-            ("<Spinner as Wait>::new()", "Spinner::new"),
-            ("Spinner::<u8>::new()", "Spinner::new"),
-            ("<Skeleton<u8>>::new()", "Skeleton::new"),
-            (
-                "div().with_spring::<f32>(\"opacity\", spring, |this, _| this)",
-                "with_spring(",
-            ),
-            (
-                "div().with_animation::<Div>(\"a\", anim, |x, _| x)",
-                "with_animation(",
-            ),
-            ("button.loading::<u8>(true)", ".loading("),
-            ("<Progress>::loading(progress, true)", "::loading("),
-            (
-                "AnimationExt::with_animation(div(), \"a\", anim, |x, _| x)",
-                "with_animation(",
-            ),
-            (
-                "let start = Window::request_animation_frame;",
-                "request_animation_frame(",
-            ),
-            ("let wait: <Shimmer as Text>::Out = make();", "Shimmer"),
-            // A macro body that parses is read as code too.
-            ("let items = vec![<Spinner>::new()];", "Spinner::new"),
-        ] {
-            assert_eq!(scan(&in_fn(code)), [(1, what)], "{code}");
-        }
-        // The accessor is spared whatever its turbofish.
-        assert!(scan(&in_fn("let busy = search.loading::<u8>();")).is_empty());
-
-        for (file, found) in [
-            // The gpui::init that only ui/theme.rs may call, imported in a
-            // group, a glob, renamed, or through `self`.
-            (
-                "use gpui::{App, init};\nfn start(cx: &mut App) {\n    init(cx);\n}\n",
-                &[(1, "gpui::init"), (3, "gpui::init")][..],
-            ),
-            (
-                "use gpui::*;\nfn start(cx: &mut App) {\n    init(cx);\n}\n",
-                &[(3, "gpui::init")],
-            ),
-            (
-                "use gpui::{App, init as setup};\nfn start(cx: &mut App) {\n    setup(cx);\n}\n",
-                &[(1, "gpui::init"), (3, "gpui::init")],
-            ),
-            (
-                "use gpui::{self as ui, App};\nfn start(cx: &mut App) {\n    cx.update(ui::init);\n}\n",
-                &[(3, "gpui::init")],
-            ),
-            (
-                "use gpui::base::{self, set_reduce_motion_preference as reduce};\nfn start(cx: &mut App) {\n    reduce(base::ReduceMotionPreference::Allow, cx);\n}\n",
-                &[(1, "set_reduce_motion"), (3, "set_reduce_motion")],
-            ),
-        ] {
-            assert_eq!(scan_as(file, false), found, "{file}");
-            assert!(scan(file).is_empty(), "{file}");
-        }
-
-        for (file, found) in [
-            // ReducedMotion::Continue, imported in a group with `self`, in
-            // a nested glob, or renamed.
-            (
-                "use gpui::ReducedMotion::{self, Continue};\nfn view() -> Div {\n    div().reduced_motion(Continue)\n}\n",
-                &[
-                    (1, "ReducedMotion::Continue"),
-                    (3, "ReducedMotion::Continue"),
-                ][..],
-            ),
-            (
-                "use gpui::{ReducedMotion::*, div};\nfn view() -> Div {\n    div().reduced_motion(Continue)\n}\n",
-                &[(3, "ReducedMotion::Continue")],
-            ),
-            (
-                "use gpui::ReducedMotion as Motion;\nfn view() -> Div {\n    div().reduced_motion(Motion::Continue)\n}\n",
-                &[(3, "ReducedMotion::Continue")],
-            ),
-            // A loader under another name: a renamed import, a type alias.
-            (
-                "use gpui_component::spinner::Spinner as Wait;\nfn view() {\n    Wait::new();\n}\n",
-                &[(3, "Spinner::new")],
-            ),
-            (
-                "type Wait = gpui_component::Skeleton;\nfn view() {\n    let _ = <Wait>::new();\n}\n",
-                &[(3, "Skeleton::new")],
-            ),
-        ] {
-            assert_eq!(scan(file), found, "{file}");
-        }
-    }
-
-    #[test]
-    fn the_motion_scan_finds_each_loader_and_spares_the_loading_accessor() {
-        for (code, what) in [
-            ("Spinner::new().small()", "Spinner::new"),
-            ("Skeleton::new().w_full()", "Skeleton::new"),
-            ("ShimmerText::new(\"Loading\")", "Shimmer"),
-            ("Button::new(\"save\").loading(true)", ".loading("),
-            ("Progress::new(\"download\").loading(busy)", ".loading("),
-            (
-                "Progress::loading(Progress::new(\"job\"), true)",
-                "::loading(",
-            ),
-            (
-                "div().with_animation(\"pulse\", animation, |this, _| this)",
-                "with_animation(",
-            ),
-            (
-                "div().with_animations([anim], |this, _| this)",
-                "with_animations(",
-            ),
-            (
-                "div().with_spring(\"id\", spring, |this, _| this)",
-                "with_spring(",
-            ),
-            ("Animation::new(Duration::from_secs(1))", "Animation::new"),
-            (
-                "window.request_animation_frame()",
-                "request_animation_frame(",
-            ),
-            (
-                "div().reduced_motion(ReducedMotion::Continue)",
-                "ReducedMotion::Continue",
-            ),
-            // The tokens are matched, not their spacing.
-            ("Spinner :: new()", "Spinner::new"),
-            ("button . loading (true)", ".loading("),
-        ] {
-            assert_eq!(scan(&in_fn(code)), [(1, what)], "{code}");
-        }
-        for (code, what) in [
-            ("gpui::init(cx);", "gpui::init"),
-            ("cx.update(gpui::init);", "gpui::init"),
-            (
-                "set_reduce_motion_preference(Allow, cx);",
-                "set_reduce_motion",
-            ),
-        ] {
-            assert_eq!(scan_as(&in_fn(code), false), [(1, what)], "{code}");
-            assert!(scan(&in_fn(code)).is_empty(), "{code}");
-        }
-        assert_eq!(scan_as("use gpui::init;\n", false), [(1, "gpui::init")]);
-        // rustfmt may put the flag on its own line; the line is the call's.
-        assert_eq!(
-            scan(&in_fn(
-                "Progress::new(\"download\")\n    .loading(\n        busy,\n    )"
-            )),
-            [(2, ".loading(")]
-        );
-        // The library reads its search's state through an accessor of the
-        // same name.
-        for code in [
-            "summary(count, search.loading(), search.has_more())",
-            "count == 0 && search.loading().is_none()",
-            "let loading = search.loading(\n);",
-        ] {
-            assert!(scan(&in_fn(code)).is_empty(), "{code}");
-        }
-        // Comments, doc comments, string literals and #[cfg(test)] items are
-        // skipped while preserving exact line numbers and scanning
-        // #[cfg(not(test))].
-        let source = "\
-fn wait() {}\n\
-fn done() {} // Never Shimmer here\n\
-const LABEL: &str = \"Never Spinner::new or Shimmer here\";\n\
-#[cfg(test)]\n\
-mod fixtures {\n\
-    fn f() { Spinner::new(); }\n\
-}\n\
-#[cfg(all(test, unix))]\n\
-fn helper() { Skeleton::new(); }\n\
-#[cfg(not(test))]\n\
-fn real_after_tests() {\n\
-    ShimmerText::new();\n\
-}\n\
-#[cfg(test)]\n\
-pub(crate) mod tests {\n\
-    fn t() { with_animation(\"a\", anim, |x, _| x); }\n\
-}\n\
-/// Never Spinner::new here.\n\
-/* Nor Skeleton::new() */\n\
-fn documented() { let _ = r#\"Spinner::new()\"#; }\n";
-        assert_eq!(scan(source), [(12, "Shimmer")]);
-    }
-
-    /// A `#[cfg(test)]` field, struct-literal field, argument, match arm or
-    /// statement is left out on its own: the production code after it is
-    /// still scanned.
-    #[test]
-    fn the_motion_scan_keeps_the_code_after_a_test_only_field() {
-        // As `TranscriptView` in views/panel/view.rs: a test-only counter as
-        // the last field, then the production constructor.
-        let view = "\
-pub(super) struct TranscriptView {\n\
-    panel: WeakEntity<RecordingPanel>,\n\
-    #[cfg(test)]\n\
-    renders: usize,\n\
-}\n\
-\n\
-impl TranscriptView {\n\
-    fn new(panel: WeakEntity<RecordingPanel>) -> Self {\n\
-        let _wait = Spinner::new();\n\
-        Self {\n\
-            panel,\n\
-            #[cfg(test)]\n\
-            renders: 0,\n\
-        }\n\
-    }\n\
-}\n";
-        assert_eq!(scan(view), [(9, "Spinner::new")]);
-
-        for (file, found) in [
-            // The last field, without a comma.
-            (
-                "struct View {\n#[cfg(test)]\nrenders: usize\n}\nfn wait() { Spinner::new(); }\n",
-                (5, "Spinner::new"),
-            ),
-            // A test-only argument, then the body.
-            (
-                "fn f(#[cfg(test)] probe: u8) {\nSpinner::new();\n}\n",
-                (2, "Spinner::new"),
-            ),
-            // A test-only block and binding, then the tail expression.
-            (
-                "fn render() {\n#[cfg(test)]\n{\nSpinner::new();\n}\n#[cfg(test)]\nlet _probe = Probe { s: Skeleton::new() };\ndiv().with_animation(\"a\", anim, |x, _| x)\n}\n",
-                (8, "with_animation("),
-            ),
-            // A test-only fn returning `impl Iterator<Item = u8>`.
-            (
-                "#[cfg(test)]\nfn probe() -> impl Iterator<Item = u8> { Skeleton::new() }\nfn wait() { Spinner::new(); }\n",
-                (3, "Spinner::new"),
-            ),
-            // A test-only generic parameter, nested generics included.
-            (
-                "fn view<#[cfg(test)] T>() { Spinner::new(); }",
-                (1, "Spinner::new"),
-            ),
-            (
-                "fn f<#[cfg(test)] const N: usize>() {\nSpinner::new();\n}\n",
-                (2, "Spinner::new"),
-            ),
-            (
-                "struct S<A, #[cfg(test)] B> {\nwait: [A; { Spinner::new(); 1 }],\n}\n",
-                (2, "Spinner::new"),
-            ),
-            (
-                "fn f<#[cfg(test)] T: Into<Vec<u8>>, U>() {\nSpinner::new();\n}\n",
-                (2, "Spinner::new"),
-            ),
-            // An inline const block.
-            (
-                "fn view() { #[cfg(test)] const { () } Spinner::new(); }",
-                (1, "Spinner::new"),
-            ),
-            // Arrows, comparisons and shifts in a test-only signature or
-            // body.
-            (
-                "#[cfg(test)]\nfn probe<T: Into<u8>>(n: u8) -> bool { n >= 2 && n << 1 <= 4 && n >> 1 > 0 && { Skeleton::new(); true } }\nfn wait() { Spinner::new(); }\n",
-                (3, "Spinner::new"),
-            ),
-            // A test-only field whose type has generics, with commas and
-            // blocks in them, on one line or several.
-            (
-                "struct View {\n#[cfg(test)]\nprobe: Probe<u8, { Skeleton::new(); 1 }>,\nwait: [u8; { Spinner::new(); 1 }],\n}\n",
-                (4, "Spinner::new"),
-            ),
-            (
-                "struct View {\n#[cfg(test)]\nprobe: HashMap<\n    u8,\n    Probe<{ Skeleton::new(); 1 }>,\n>,\nwait: [u8; { Spinner::new(); 1 }],\n}\n",
-                (7, "Spinner::new"),
-            ),
-        ] {
-            assert_eq!(scan(file), [found], "{file}");
-        }
-
-        for (body, found) in [
-            // A struct-literal field, then a production one.
-            (
-                "View {\n#[cfg(test)]\nrenders: 0,\nlabel: ShimmerText::new(),\n}\n",
-                (4, "Shimmer"),
-            ),
-            // The literal's last field, then production code.
-            (
-                "let v = View { #[cfg(test)] renders: 0 };\nSkeleton::new();\n",
-                (2, "Skeleton::new"),
-            ),
-            // A test-only match arm, then a production one.
-            (
-                "match kind {\n#[cfg(test)]\nKind::Probe => Skeleton::new(),\nKind::Wait => Spinner::new(),\n}\n",
-                (4, "Spinner::new"),
-            ),
-            // A comparison in a test-only arm.
-            (
-                "match n {\n#[cfg(test)]\n0 => a < b,\n_ => Spinner::new(),\n}\n",
-                (4, "Spinner::new"),
-            ),
-        ] {
-            assert_eq!(scan(&in_fn(body)), [found], "{body}");
-        }
-    }
-
-    /// Each kind of node a `#[cfg(test)]` can sit on is left out whole, and
-    /// only that node: the test-only `Skeleton::new` is never found, the
-    /// production `Spinner::new` after it always is.
-    #[test]
-    fn the_motion_scan_leaves_out_each_kind_of_test_only_node() {
-        for (file, found) in [
-            // A where clause on a test-only fn.
-            (
-                "#[cfg(test)]\nfn probe<T>(value: T) -> u8\nwhere\n    T: Into<u8>,\n{\n    Skeleton::new();\n    value.into()\n}\nfn wait() { Spinner::new(); }\n",
-                (9, "Spinner::new"),
-            ),
-            // Impl and trait items.
-            (
-                "impl View {\n#[cfg(test)]\nfn probe() { Skeleton::new(); }\nfn wait() { Spinner::new(); }\n}\n",
-                (4, "Spinner::new"),
-            ),
-            (
-                "trait Wait {\n#[cfg(test)]\nconst PROBE: u8 = { Skeleton::new(); 1 };\nfn wait() { Spinner::new(); }\n}\n",
-                (4, "Spinner::new"),
-            ),
-            // Enum variants and their fields, tuple fields.
-            (
-                "enum Kind {\n#[cfg(test)]\nProbe = { Skeleton::new(); 1 },\nWait = { Spinner::new(); 2 },\n}\n",
-                (4, "Spinner::new"),
-            ),
-            (
-                "enum Kind {\nWait {\n#[cfg(test)]\nprobe: [u8; { Skeleton::new(); 1 }],\nwait: [u8; { Spinner::new(); 1 }],\n},\n}\n",
-                (5, "Spinner::new"),
-            ),
-            (
-                "struct Row(\n#[cfg(test)] [u8; { Skeleton::new(); 1 }],\n[u8; { Spinner::new(); 1 }],\n);\n",
-                (3, "Spinner::new"),
-            ),
-            // A generic parameter with a default, a fn parameter.
-            (
-                "struct S<\n#[cfg(test)] T = [u8; { Skeleton::new(); 1 }],\nU = [u8; { Spinner::new(); 1 }],\n>(U);\n",
-                (3, "Spinner::new"),
-            ),
-            (
-                "fn f(\n#[cfg(test)] probe: [u8; { Skeleton::new(); 1 }],\nwait: [u8; { Spinner::new(); 1 }],\n) {}\n",
-                (3, "Spinner::new"),
-            ),
-            // A module that says it is test-only from inside.
-            (
-                "mod probe {\n#![cfg(test)]\nfn f() { Skeleton::new(); }\n}\nfn wait() { Spinner::new(); }\n",
-                (5, "Spinner::new"),
-            ),
-        ] {
-            assert_eq!(scan(file), [found], "{file}");
-        }
-        // A file that says it is test-only.
-        assert!(scan("#![cfg(test)]\nfn f() { Skeleton::new(); }\n").is_empty());
-
-        for (body, found) in [
-            // A test-only closure parameter, whatever its type.
-            (
-                "let make = |#[cfg(test)] _test: bool| Spinner::new();",
-                (1, "Spinner::new"),
-            ),
-            (
-                "let make = |#[cfg(test)] _test: Option<u8>| Spinner::new();",
-                (1, "Spinner::new"),
-            ),
-            (
-                "let make = |#[cfg(test)] _probe, wait: u8| Spinner::new();",
-                (1, "Spinner::new"),
-            ),
-            // A test-only match arm with a guard.
-            (
-                "match n {\n#[cfg(test)]\nx if x < LIMIT => Skeleton::new(),\n_ => Spinner::new(),\n}\n",
-                (4, "Spinner::new"),
-            ),
-            // Statements: an expression whose attribute `syn` puts on its
-            // left operand, a macro call, an item.
-            (
-                "#[cfg(test)]\nprobe = Skeleton::new() + 1;\nSpinner::new();\n",
-                (3, "Spinner::new"),
-            ),
-            (
-                "#[cfg(test)]\nprintln!(\"{:?}\", Skeleton::new());\nSpinner::new();\n",
-                (3, "Spinner::new"),
-            ),
-            (
-                "#[cfg(test)]\nfn probe() { Skeleton::new(); }\nSpinner::new();\n",
-                (3, "Spinner::new"),
-            ),
-            // Arguments and array and tuple elements.
-            (
-                "call(\n#[cfg(test)] Skeleton::new(),\nSpinner::new(),\n);\n",
-                (3, "Spinner::new"),
-            ),
-            (
-                "view.call(#[cfg(test)] Skeleton::new(), Spinner::new());",
-                (1, "Spinner::new"),
-            ),
-            (
-                "let all = [#[cfg(test)] Skeleton::new(), Spinner::new()];",
-                (1, "Spinner::new"),
-            ),
-            (
-                "let pair = (#[cfg(test)] Skeleton::new(), Spinner::new());",
-                (1, "Spinner::new"),
-            ),
-        ] {
-            assert_eq!(scan(&in_fn(body)), [found], "{body}");
-        }
-    }
-
-    /// A cfg is test-only when it can't hold with `test` off; anything else
-    /// may ship and is scanned.
-    #[test]
-    fn the_motion_scan_leaves_out_only_cfgs_that_need_test() {
-        for (predicate, test_only) in [
-            ("test", true),
-            ("all(test, unix)", true),
-            ("all(unix, any(test, all(test, feature = \"probe\")))", true),
-            ("not(not(test))", true),
-            ("not(any(not(test), windows))", true),
-            ("any()", true),
-            ("false", true),
-            ("not(test)", false),
-            ("any(test, unix)", false),
-            ("all(not(test), unix)", false),
-            ("feature = \"test\"", false),
-            ("all()", false),
-            ("unix", false),
-        ] {
-            let file = format!("#[cfg({predicate})]\nfn f() {{ Spinner::new(); }}\n");
-            let expected: &[_] = if test_only {
-                &[]
-            } else {
-                &[(2, "Spinner::new")]
-            };
-            assert_eq!(scan(&file), expected, "{predicate}");
-        }
-        // `cfg_attr` is not expanded.
-        assert_eq!(
-            scan("#[cfg_attr(test, allow(dead_code))]\nfn f() { Spinner::new(); }\n"),
-            [(2, "Spinner::new")]
-        );
-    }
-
-    /// A macro body is a token stream `syn` doesn't parse: it is scanned
-    /// whole, test-only attributes included (a false alarm at worst).
-    #[test]
-    fn the_motion_scan_reads_macro_bodies_whole() {
-        for (body, found) in [
-            ("let items = vec![Spinner::new()];", (1, "Spinner::new")),
-            (
-                "let items = vec![\n    label(),\n    Spinner::new(),\n];",
-                (3, "Spinner::new"),
-            ),
-            ("div! { ShimmerText::new(\"Loading\") }", (1, "Shimmer")),
-            // The documented limit: a test-only element is flagged.
-            (
-                "let items = vec![#[cfg(test)] Skeleton::new(), label()];",
-                (1, "Skeleton::new"),
-            ),
-            // Shapes rustfmt leaves alone in a macro body: a comparison glued
-            // to its operands before production code, however the field,
-            // list or statement ends.
-            (
-                "fields!(\n#[cfg(test)] flag: a<b, widget: Spinner::new(),\n);\n",
-                (2, "Spinner::new"),
-            ),
-            (
-                "fields!(#[cfg(test)] flag: a<b, widget: Spinner::new())",
-                (1, "Spinner::new"),
-            ),
-            (
-                "fields! {\n#[cfg(test)] flag: a<b, widget: Spinner::new();\n}\n",
-                (2, "Spinner::new"),
-            ),
-            (
-                "fields![#[cfg(test)] flag: a<b, widget: Spinner::new(),]",
-                (1, "Spinner::new"),
-            ),
-            (
-                "fields!(#[cfg(test)] flag: a<b, widget: W { s: Spinner::new() })",
-                (1, "Spinner::new"),
-            ),
-            (
-                "m!(#[cfg(test)] if a<b { probe(); } Spinner::new();)",
-                (1, "Spinner::new"),
-            ),
-            (
-                "fields!(#[cfg(test)] flag: a<b, widget: Spinner::new() > c)",
-                (1, "Spinner::new"),
-            ),
-        ] {
-            assert_eq!(scan(&in_fn(body)), [found], "{body}");
-        }
-        // An item macro, and a test-only one left out whole.
-        assert_eq!(
-            scan("#[cfg(test)]\nprobes! { Skeleton::new() }\nwaits! { Spinner::new() }\n"),
-            [(3, "Spinner::new")]
-        );
-    }
-
-    /// Byte ranges of `source` taken by items gated under `#[cfg(test)]`
-    /// (or `#[cfg(all(test, ...))]`).
-    fn test_item_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
-        let clean = strip_comments_and_strings(source);
+    /// Byte ranges of `clean` (a source without comments and strings) taken by
+    /// items gated under `#[cfg(test)]` (or `#[cfg(all(test, ...))]`).
+    fn test_item_ranges(clean: &str) -> Vec<std::ops::Range<usize>> {
         let bytes = clean.as_bytes();
         let mut ranges = Vec::new();
         let mut i = 0;
@@ -17343,61 +15880,9 @@ impl TranscriptView {\n\
         ranges
     }
 
-    fn unnamed_text_children(source: &str, kit: bool) -> Vec<usize> {
-        let text = shipping_text(source);
-        let code = strip_comments_and_strings(&text);
-        code.match_indices(".child")
-            .filter_map(|(offset, prefix)| {
-                let args = text[offset + prefix.len()..]
-                    .trim_start()
-                    .strip_prefix('(')?
-                    .trim_start();
-                let literal = if let Some(format_args) = args.strip_prefix("format!") {
-                    format_args.trim_start().strip_prefix('(')?.trim_start()
-                } else {
-                    args
-                }
-                .strip_prefix('"')?;
-                let starts_with_capital = literal.starts_with(char::is_uppercase);
-                let mascot = kit && literal.starts_with("Bro_\"");
-                (starts_with_capital && !mascot)
-                    .then(|| text[..offset].bytes().filter(|&byte| byte == b'\n').count() + 1)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn visible_sentence_children_use_named_text_nodes() {
-        let errors: Vec<_> = interface_sources()
-            .iter()
-            .filter(|(name, _)| {
-                name == "ui.rs" || name == "ui/kit.rs" || name.starts_with("views/")
-            })
-            .flat_map(|(name, source)| {
-                unnamed_text_children(source, name == "ui/kit.rs")
-                    .into_iter()
-                    .map(move |line| format!("{name}:{line}"))
-            })
-            .collect();
-        assert!(errors.is_empty(), "use named text nodes at: {errors:?}");
-    }
-
-    #[test]
-    fn the_named_text_check_reads_multiline_children_and_format_calls() {
-        let source = r#"div().child("A label")
-            .child(
-                format!("From {}", supplier),
-            )
-            .child(" · ")
-            .child("Bro_");"#;
-        assert_eq!(unnamed_text_children(source, false), [1, 2, 6]);
-        assert_eq!(unnamed_text_children(source, true), [1, 2]);
-    }
-
-    /// Byte ranges of `source` taken by `tracing::…!(…)` calls: the log may
+    /// Byte ranges of `clean` taken by `tracing::…!(…)` calls: the log may
     /// carry an error's code (WRT-04), visible text may not.
-    fn log_call_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
-        let clean = strip_comments_and_strings(source);
+    fn log_call_ranges(clean: &str) -> Vec<std::ops::Range<usize>> {
         let bytes = clean.as_bytes();
         let mut ranges = Vec::new();
         for (at, _) in clean.match_indices("tracing::") {
@@ -17424,107 +15909,36 @@ impl TranscriptView {\n\
         ranges
     }
 
-    /// `source` as it ships, with its words: comments, `#[cfg(test)]` items
-    /// and log calls blanked, string literals kept, offsets and lines as in
+    /// `source` as it ships, without comments, `#[cfg(test)]` items and log
+    /// calls, then the same without strings. Offsets and lines are those of
     /// the original.
-    fn shipping_text(source: &str) -> String {
+    fn shipping_text(source: &str) -> (String, String) {
         let mut text = strip_comments(source);
-        for range in test_item_ranges(source)
+        let mut code = strip_comments_and_strings(source);
+        for range in test_item_ranges(&code)
             .into_iter()
-            .chain(log_call_ranges(source))
+            .chain(log_call_ranges(&code))
         {
             let mut blank = String::with_capacity(range.len());
             push_blanked(&mut blank, &text[range.clone()]);
-            text.replace_range(range, &blank);
+            text.replace_range(range.clone(), &blank);
+            code.replace_range(range, &blank);
         }
-        text
+        (text, code)
     }
 
-    #[test]
-    fn views_use_the_shared_type_scale() {
-        let mut findings = Vec::new();
-        for (path, source) in interface_sources() {
-            if path == "ui/type_scale.rs" {
-                continue;
-            }
-            let shipping = shipping_text(source);
-            let mut code: String = shipping.chars().filter(|ch| !ch.is_whitespace()).collect();
-            if path == "ui/kit.rs" {
-                // The fixed-size mouth glyphs are part of the mascot artwork.
-                code = code.replacen(".text_size(px(9.)).line_height(px(10.))", "", 2);
-            }
-            for method in [
-                ".text_xs(",
-                ".text_sm(",
-                ".text_base(",
-                ".text_lg(",
-                ".text_xl(",
-                ".text_2xl(",
-                ".text_3xl(",
-                ".text_4xl(",
-                ".text_size(",
-                ".line_height(px(",
-            ] {
-                if code.contains(method) {
-                    findings.push(format!("{path}: {method}"));
-                }
-            }
-        }
-        assert!(
-            findings.is_empty(),
-            "Use a shared TextRole for visible text:\n{}",
-            findings.join("\n")
-        );
-    }
-
-    fn shipping_literals(source: &str) -> Vec<(usize, String)> {
-        let shipping = shipping_text(source);
+    /// The string literals of `text`, each with its line and its whitespace
+    /// folded.
+    fn shipping_literals(text: &str) -> Vec<(usize, String)> {
         let mut literals = Vec::new();
-        // Preserve the original line number before normalising multiline copy.
-        strip_source(&shipping, true, |range| {
-            let line = shipping[..range.start]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            let words = shipping[range].replace("\\\n", " ");
+        let (mut line, mut counted) = (1, 0);
+        strip_source(text, true, |range| {
+            line += text[counted..range.start].matches('\n').count();
+            counted = range.start;
+            let words = text[range].replace("\\\n", " ");
             literals.push((line, words.split_whitespace().collect::<Vec<_>>().join(" ")));
         });
         literals
-    }
-
-    fn copy_sources() -> &'static [(String, String)] {
-        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-        SOURCES.get_or_init(|| {
-            let mut sources = interface_sources().to_vec();
-            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-            for entry in std::fs::read_dir(crates).unwrap() {
-                let entry = entry.unwrap();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == "broscribed" || name.starts_with("broscribe-platform-") {
-                    sources.extend(
-                        rust_sources(&entry.path().join("src"))
-                            .into_iter()
-                            .filter(|(path, _)| !path.ends_with("/tests.rs"))
-                            .map(|(path, source)| (format!("{name}/{path}"), source)),
-                    );
-                }
-            }
-            sources
-        })
-    }
-
-    type ShippingLiteralsEntry = (String, Vec<(usize, String)>);
-
-    fn copy_shipping_literals() -> &'static [ShippingLiteralsEntry] {
-        static LITERALS: std::sync::OnceLock<Vec<ShippingLiteralsEntry>> =
-            std::sync::OnceLock::new();
-        LITERALS.get_or_init(|| {
-            copy_sources()
-                .iter()
-                .map(|(path, source)| (path.clone(), shipping_literals(source)))
-                .collect()
-        })
     }
 
     fn retired_words(words: &str) -> Option<&'static str> {
@@ -17579,68 +15993,6 @@ impl TranscriptView {\n\
         })
     }
 
-    fn glossary_protocol_literal(path: &str, words: &str) -> bool {
-        // Match the CLI's earlier terminology on input only. Display text
-        // comes from the current glossary in the locale catalogues.
-        if (path == "views/settings/providers.rs" && words == "vendor")
-            || (path == "views/activity/model.rs"
-                && matches!(
-                    words,
-                    "embedding the speaker's turns"
-                        | "embedding the named transcript lines"
-                        | "embedding split speakers"
-                ))
-            || (path == "views/activity/receipts.rs" && words == "Finished processing a recording.")
-            || (path == "views/activity/cleanup.rs"
-                && matches!(
-                    words,
-                    "needs readable voiceprints to plan a speaker recheck"
-                        | "need readable voiceprints to plan a speaker recheck"
-                ))
-            || (path == "views/settings/uninstall.rs"
-                && words
-                    == "The helper folder {path} is missing. Applying this plan clears the obsolete reference.")
-        {
-            return true;
-        }
-        // Existing disk names, session purposes, setting IDs and CLI flags.
-        (matches!(
-            path,
-            "views/settings/mod.rs"
-                | "views/settings/render.rs"
-                | "views/setup/mod.rs"
-                | "views/people/mod.rs"
-                | "broscribed/sample.rs"
-        ) && matches!(
-            words,
-            "enrollment" | "--delete-enrollment" | "--keep-as-enrollment"
-        )) || (matches!(path, "views/settings/mod.rs" | "views/settings/render.rs")
-            && (words.starts_with("enrollment-") || words.starts_with("settings-enrollment-"))
-            && words
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'-'))
-    }
-
-    #[test]
-    fn copy_uses_glossary() {
-        let findings: Vec<_> = copy_shipping_literals()
-            .iter()
-            .flat_map(|(path, literals)| {
-                literals.iter().filter_map(move |(line, words)| {
-                    if glossary_protocol_literal(path, words) {
-                        return None;
-                    }
-                    retired_words(words).map(|retired| format!("{path}:{line}: {retired}: {words}"))
-                })
-            })
-            .collect();
-        assert!(
-            findings.is_empty(),
-            "Use the words in docs/design.md §4.4:\n{}",
-            findings.join("\n")
-        );
-    }
-
     #[test]
     fn glossary_reads_literals_and_spares_identifiers_tests_and_tracing() {
         let source = r#"
@@ -17652,7 +16004,8 @@ impl TranscriptView {\n\
             let email = "email";
             let wrong_case = "BroScribe agent";
         "#;
-        let findings: Vec<_> = shipping_literals(source)
+        let findings: Vec<_> = Source::new("probe.rs".into(), source)
+            .literals
             .into_iter()
             .filter_map(|(line, words)| retired_words(&words).map(|word| (line, word)))
             .collect();
@@ -17662,11 +16015,12 @@ impl TranscriptView {\n\
     #[test]
     fn visible_units_use_the_shared_formatters() {
         let mut findings = Vec::new();
-        for (path, literals) in copy_shipping_literals() {
+        for source in sources() {
+            let path = &source.name;
             if path == "ui/format.rs" {
                 continue;
             }
-            for (line, words) in literals {
+            for (line, words) in &source.literals {
                 if words.contains("}%")
                     || words.contains("} %")
                     || words.contains("(s)")
@@ -17692,8 +16046,9 @@ impl TranscriptView {\n\
     #[test]
     fn no_debug_format_in_views() {
         let mut findings = Vec::new();
-        for (path, source) in interface_sources() {
-            for (line, words) in shipping_literals(source) {
+        for source in app_sources() {
+            let path = &source.name;
+            for (line, words) in &source.literals {
                 // These are element IDs. Their names are stable for snapshots.
                 if matches!(
                     (path.as_str(), words.as_str()),
@@ -17746,105 +16101,11 @@ impl TranscriptView {\n\
     }
 
     #[test]
-    fn reading_captions_and_tabular_figures_are_wired_into_their_views() {
-        let compact = |source: &str| {
-            shipping_text(source)
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>()
-        };
-        // These are the production element builders, including the inline role
-        // on table cells and the tabular wrappers around changing positions.
-        for (source, patterns) in [
-            (
-                include_str!("views/meeting/overview.rs"),
-                &[
-                    ".text_role(TextRole::Reading).child(text)",
-                    ".id((\"action-text\",ix)).spoken(Role::Label,spoken).text_role(TextRole::Reading)",
-                    ".link().small().map(tabular)",
-                ][..],
-            ),
-            (
-                include_str!("views/generate.rs"),
-                &[
-                    ".id(\"enrichment-credit\").aria_label(spoken).role(Role::Label).text_role(TextRole::Caption)",
-                ][..],
-            ),
-            (
-                include_str!("views/meeting/saved_transcript.rs"),
-                &[
-                    "tabular(div()).id((\"line-time\",ix)).font_family(mono).text_role(TextRole::Mono)",
-                    ".text_role(TextRole::Reading).when(current_hit||library_match.is_some()",
-                ][..],
-            ),
-            (
-                include_str!("views/setup/render/voice.rs"),
-                &[
-                    "kit::inset_box(\"passage\",cx).role(Role::Article).aria_label(aria).max_w(gpui::rems(36.)).text_role(TextRole::Reading)",
-                ][..],
-            ),
-            (
-                include_str!("views/meeting/templates.rs"),
-                &[
-                    ".id((rcx.id(\"p\"),j)).spoken(Role::Label,text.spoken_in(i18n::locale(cx))).text_role(TextRole::Reading)",
-                ][..],
-            ),
-            (
-                include_str!("views/panel/view/render.rs"),
-                &[
-                    ".py(SPACE_1).text_role(TextRole::Reading)",
-                    ".font_family(cx.theme().mono_font_family.clone()).text_role(TextRole::Mono)",
-                    "text_line(\"visor-context\",Role::Label,context).text_role(TextRole::Caption)",
-                    "timer_line(\"visor-elapsed\",i18n::t_in(locale,Key::FeedbackGenerationElapsed),crate::ui::format::spoken_position_in(locale,elapsed)",
-                ][..],
-            ),
-            (
-                include_str!("views/library/render.rs"),
-                &[".text_role(TextRole::Caption)", "tabular(div())"][..],
-            ),
-            (
-                include_str!("views/people/sections.rs"),
-                &["kit::meeting_row_content("][..],
-            ),
-            (
-                include_str!("views/people/render.rs"),
-                &[".text_role(TextRole::Caption)"][..],
-            ),
-            (
-                include_str!("views/settings/mod.rs"),
-                &["text_line(id,Role::Label,text).text_role(TextRole::Caption)"][..],
-            ),
-            (
-                include_str!("ui/kit.rs"),
-                &[
-                    ".text_role(TextRole::Caption).text_color(words)",
-                    "ifmono{TextRole::Mono}else{TextRole::Body}",
-                ][..],
-            ),
-            (
-                include_str!("views/activity/render.rs"),
-                &[
-                    ".text_role(TextRole::Caption)",
-                    "tabular(text_line(\"job-progress-words\"",
-                ][..],
-            ),
-        ] {
-            let code = compact(source);
-            for pattern in patterns {
-                assert!(
-                    code.contains(pattern),
-                    "typography wiring missing: {pattern}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn text_containers_follow_rem_height_and_use_bundled_inter_weights() {
         let mut findings = Vec::new();
-        for (path, source) in interface_sources() {
-            let shipping = strip_comments_and_strings(&shipping_text(source));
-            let mut code: String = shipping.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for source in app_sources() {
+            let path = &source.name;
+            let mut code = source.compact.clone();
             if path == "ui/kit.rs" {
                 // The decorative visor face and meter segments pack art, not text.
                 code = code
@@ -18007,9 +16268,9 @@ impl TranscriptView {\n\
         arguments
     }
 
-    /// [`raw_errors_in`] of `source` as it ships, but the lines marked
+    /// [`raw_errors_in`] of `text` (`source` as it ships), but the lines marked
     /// [`RAW_TEXT_ALLOWED`] (on the line, or alone on the line above).
-    fn raw_errors(source: &str) -> Vec<(usize, &'static str)> {
+    fn raw_errors(source: &str, text: &str) -> Vec<(usize, &'static str)> {
         let lines: Vec<&str> = source.lines().collect();
         let allowed = |line: usize| {
             let marked = |n: usize| {
@@ -18020,7 +16281,7 @@ impl TranscriptView {\n\
             };
             marked(line) || (marked(line - 1) && lines[line - 2].trim_start().starts_with("//"))
         };
-        raw_errors_in(&shipping_text(source))
+        raw_errors_in(text)
             .into_iter()
             .filter(|&(line, _)| !allowed(line))
             .collect()
@@ -18032,28 +16293,12 @@ impl TranscriptView {\n\
     /// the log, Copy details and Diagnostics.
     #[test]
     fn views_show_no_raw_error_or_code() {
-        let sources = interface_sources();
-        let views: Vec<_> = sources
-            .iter()
-            .filter(|(name, _)| name.starts_with("views/") || name == "state.rs")
-            .collect();
-        for scanned in [
-            "views/setup/mod.rs",
-            "views/meeting/mod.rs",
-            "views/panel/mod.rs",
-            "state.rs",
-        ] {
-            assert!(
-                views.iter().any(|(name, _)| name == scanned),
-                "{scanned} was not read"
-            );
-        }
-        let found: Vec<String> = views
-            .iter()
-            .flat_map(|(name, source)| {
-                raw_errors(source)
+        let found: Vec<String> = app_sources()
+            .filter(|Source { name, .. }| name.starts_with("views/") || name == "state.rs")
+            .flat_map(|source| {
+                raw_errors(source.raw.unwrap(), &source.text)
                     .into_iter()
-                    .map(move |(line, what)| format!("{name}:{line} shows {what}"))
+                    .map(|(line, what)| format!("{}:{line} shows {what}", source.name))
             })
             .collect();
         assert!(
@@ -18066,6 +16311,8 @@ impl TranscriptView {\n\
 
     #[test]
     fn the_raw_error_scan_finds_interpolations_and_spares_logs_and_tests() {
+        let shipped = |code: &str| shipping_text(code).0;
+        let marked = |code: &str| raw_errors(code, &shipped(code));
         for (code, what) in [
             ("format!(\"Cannot read people: {e}\")", "{e}"),
             ("format!(\"Search failed: {error}\")", "{error}"),
@@ -18106,11 +16353,11 @@ impl TranscriptView {\n\
             ("format!(\"Couldn't read it: {error:?}\")", "{error:"),
             ("format!(\"Couldn't read it: {err:#?}\")", "{err:"),
         ] {
-            assert_eq!(raw_errors_in(&shipping_text(code)), [(1, what)], "{code}");
+            assert_eq!(raw_errors_in(&shipped(code)), [(1, what)], "{code}");
         }
         // Debug of an error is found once, as before.
         assert_eq!(
-            raw_errors_in(&shipping_text("format!(\"Group catalog: {:?}\", error)")),
+            raw_errors_in(&shipped("format!(\"Group catalog: {:?}\", error)")),
             [(1, "an error as a format argument"), (1, "{:?}")]
         );
         // A reviewed use is marked on its line or alone on the line above.
@@ -18118,15 +16365,15 @@ impl TranscriptView {\n\
             "SharedString::from(format!(\"x-{kind:?}\")) // raw-text-allowed: an element id",
             "// raw-text-allowed: SYS-63 (U20) words it.\nformat!(\"Google \u{b7} {:?}\", s)",
         ] {
-            assert!(raw_errors(code).is_empty(), "{code}");
+            assert!(marked(code).is_empty(), "{code}");
         }
         // A marker covers its own line and the next one only.
         assert_eq!(
-            raw_errors("// raw-text-allowed: x\nfine()\nformat!(\"{:?}\", s)"),
+            marked("// raw-text-allowed: x\nfine()\nformat!(\"{:?}\", s)"),
             [(3, "{:?}")]
         );
         assert_eq!(
-            raw_errors("let a = 1; // raw-text-allowed: x\nformat!(\"{:?}\", s)"),
+            marked("let a = 1; // raw-text-allowed: x\nformat!(\"{:?}\", s)"),
             [(2, "{:?}")]
         );
         for code in [
@@ -18146,7 +16393,7 @@ impl TranscriptView {\n\
             "format!(\"{{literal}}\")",
             "if let Some(x) = y.ok()? {}",
         ] {
-            assert!(raw_errors_in(&shipping_text(code)).is_empty(), "{code}");
+            assert!(raw_errors_in(&shipped(code)).is_empty(), "{code}");
         }
         let source = "\
 fn shown() -> String { failure_text(\"Couldn\u{2019}t\", &cause, \"\") }\n\
@@ -18161,7 +16408,7 @@ struct S {\n\
     fake: u8,\n\
 }\n\
 fn late() -> String { format!(\"{error}\") }\n";
-        assert_eq!(raw_errors_in(&shipping_text(source)), [(12, "{error}")]);
+        assert_eq!(raw_errors_in(&shipped(source)), [(12, "{error}")]);
     }
 
     #[gpui::test]

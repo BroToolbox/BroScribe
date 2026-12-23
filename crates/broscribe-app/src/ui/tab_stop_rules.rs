@@ -278,7 +278,7 @@ impl<'ast> Visit<'ast> for Scan {
 }
 
 /// The calls GPUI ignores in `sources` (file name, text).
-fn ignored_tab_calls(sources: &[(String, String)]) -> Vec<String> {
+fn ignored_tab_calls<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<String> {
     // Functions by name, with the file that defines each.
     let mut functions: BTreeMap<String, Vec<(String, Function)>> = BTreeMap::new();
     let mut candidates = Vec::new();

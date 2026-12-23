@@ -248,13 +248,7 @@ impl<'ast> Visit<'ast> for Openers {
 /// Every opener in the shipping sources.
 fn found_openers() -> Vec<Found> {
     let mut all = Vec::new();
-    for (name, source) in super::scroll_regions::all_sources() {
-        if name.ends_with("_tests.rs")
-            || name == "test_support.rs"
-            || name == "ui/transient_editors.rs"
-        {
-            continue;
-        }
+    for (name, source) in super::scroll_regions::shipping() {
         let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut openers = Openers::default();
         openers.visit_file(&file);

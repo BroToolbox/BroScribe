@@ -116,13 +116,13 @@ fn on_button_press<V: 'static>(
 pub fn primary(button: Button, disabled: bool, cx: &App) -> Button {
     let theme = cx.theme();
     let (muted, label) = (theme.muted, theme.muted_foreground);
-    button.primary().map(|button| {
-        if disabled {
-            button.bg(muted).border_color(muted).text_color(label)
-        } else {
-            button.shadow(brand(cx).primary_shadow())
-        }
-    })
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let button = button.primary();
+    if disabled {
+        button.bg(muted).border_color(muted).text_color(label)
+    } else {
+        button.shadow(brand(cx).primary_shadow())
+    }
 }
 
 // The solid danger style is for the action inside a confirmation.
@@ -545,7 +545,10 @@ fn choice_radio(
     let choose = option.choose.clone();
     let allow_reselect = option.allow_reselect && checked && !disabled;
     let reselect_click = choose.clone();
-    let radio = gpui::base::Radio::new(id)
+    // Counted from 1, unlike `InSet`: the toolkit takes one off for AccessKit.
+    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
+    let radio = gpui::base::Radio::new(id).set_position(index + 1, size);
+    let radio = radio
         .accessibility_label(
             option
                 .accessibility_label
@@ -556,8 +559,6 @@ fn choice_radio(
         .disabled(disabled)
         .track_focus(focus)
         .tab_stop(tab_stop)
-        // From 0, as AccessKit counts (see `InSet`).
-        .set_position(index, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
             radio.on_click(move |_, window, cx| reselect_click(window, cx))
@@ -627,7 +628,10 @@ fn segmented_choice(
     let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
     let choose = option.choose;
     let reselect_click = choose.clone();
-    let radio = gpui::base::Radio::new(option.id)
+    // Counted from 1, as in `choice_radio`.
+    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
+    let radio = gpui::base::Radio::new(option.id).set_position(index + 1, size);
+    let radio = radio
         .accessibility_label(
             option
                 .accessibility_label
@@ -637,9 +641,6 @@ fn segmented_choice(
         .disabled(option.disabled)
         .track_focus(focus)
         .tab_stop(tab_stop == Some(index))
-        // From 0, as AccessKit counts (see `InSet`), though gpui-base's
-        // documentation says one-based.
-        .set_position(index, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
             radio.on_click(move |_, window, cx| reselect_click(window, cx))
@@ -760,6 +761,7 @@ pub(crate) fn on_keyboard_focus<V: 'static>(
 /// size from the container, not the item: give the container
 /// [`SetSize::set_size`] too.
 pub(crate) trait InSet: gpui::StatefulInteractiveElement + Sized {
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
     fn in_set(self, index: usize, count: usize) -> Self {
         self.aria_position_in_set(index).aria_size_of_set(count)
     }
@@ -770,6 +772,7 @@ impl<E: gpui::StatefulInteractiveElement + Sized> InSet for E {}
 /// The number of items in the list, group or tab list this container owns
 /// (see [`InSet`]).
 pub(crate) trait SetSize: gpui::StatefulInteractiveElement + Sized {
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
     fn set_size(self, count: usize) -> Self {
         self.aria_size_of_set(count)
     }
@@ -4554,20 +4557,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn review_rows_have_no_outer_bordered_frame() {
-        let source = include_str!("../views/review/render/list.rs");
-        let list = source
-            .split_once("let list = div()")
-            .unwrap()
-            .1
-            .split_once(".children(content)")
-            .unwrap()
-            .0;
-        assert!(!list.contains(".border_"));
-        assert!(include_str!("../views/review/render/row.rs").contains("kit::selected_row("));
-    }
-
     /// SYS-40: one `Label` node named "label: value" (its parts write none),
     /// "None" for an empty value, and the label beside the value from 32 rem
     /// of width, above it below that.
@@ -4627,6 +4616,38 @@ mod tests {
         assert_eq!(value.left(), label.left(), "stacked: {label:?} {value:?}");
         assert!(value.top() >= label.bottom(), "{label:?} {value:?}");
         assert_eq!(value.size.width, px(31.5 * rem));
+    }
+
+    /// AccessKit counts places from 0; its Linux and Windows adapters add 1. The
+    /// toolkit's `set_position` counts from 1.
+    #[gpui::test]
+    fn choices_are_placed_from_zero(cx: &mut TestAppContext) {
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let group = |id: &'static str| {
+                    (0..3usize).fold(ChoiceGroup::new(stack(), id, "Size"), |group, index| {
+                        let id = (id, index);
+                        group.option(radio_option(
+                            id,
+                            "Option",
+                            index == 0,
+                            true,
+                            cx,
+                            |_, _, _| {},
+                        ))
+                    })
+                };
+                stack()
+                    .child(group("choices"))
+                    .child(group("segments").segmented())
+            }
+        }
+        cx.update(crate::ui::theme::init);
+        let (_, visual) = cx.add_window_view(|_, _| Probe);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        tree.assert_set("choices", 3, None);
+        tree.assert_set("segments", 3, None);
     }
 
     #[gpui::test]

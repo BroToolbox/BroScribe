@@ -13391,7 +13391,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "Privacy at Largest should keep its first control focused after one more frame"
         );
 
-        // 2. "Open Voices settings" (show_your_voice: Voices + focus_first_control +
+        // 2. "Open voice settings" (show_your_voice: Voices + focus_first_control +
         // scroll_to_your_voice) keeps the Your voice scroll and speaker-model
         // picker focus at both Standard and Largest, in the arrival frame and
         // after one more frame.
@@ -13407,23 +13407,23 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let y_first = view.read_with(visual, |view, _| view.page_scroll.offset().y);
             assert!(
                 y_first < gpui::Pixels::ZERO,
-                "{size:?}: Open Voices settings should scroll to Your voice (got y={y_first:?})"
+                "{size:?}: Open voice settings should scroll to Your voice (got y={y_first:?})"
             );
             assert_eq!(
                 focused_element_id(visual).as_deref(),
                 Some("Name(\"settings-speaker-model-picker\")"),
-                "{size:?}: Open Voices settings should focus the speaker-model picker"
+                "{size:?}: Open voice settings should focus the speaker-model picker"
             );
             step_frame(visual);
             let y_next = view.read_with(visual, |view, _| view.page_scroll.offset().y);
             assert_eq!(
                 y_next, y_first,
-                "{size:?}: Open Voices settings should keep Your voice scroll after one more frame"
+                "{size:?}: Open voice settings should keep Your voice scroll after one more frame"
             );
             assert_eq!(
                 focused_element_id(visual).as_deref(),
                 Some("Name(\"settings-speaker-model-picker\")"),
-                "{size:?}: Open Voices settings should keep picker focus after one more frame"
+                "{size:?}: Open voice settings should keep picker focus after one more frame"
             );
         }
     }
