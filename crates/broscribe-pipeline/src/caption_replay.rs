@@ -1661,6 +1661,75 @@ pub(crate) mod tests {
         assert_ne!(second_voice(&fx, &id).person_id.as_ref(), Some(&person.id));
     }
 
+    /// Links the caption participant of `id` to `me`, as v0.6.0 did.
+    fn link_captions_to(fx: &Fixture, id: &MeetingId, me: &Person, evidence: &[&str]) {
+        ops::with_index(&fx.lib, |tx, index| {
+            let mut meeting = tx.library().load_meeting(id)?;
+            for p in &mut meeting.participants {
+                p.person_id = Some(me.id.clone());
+                p.is_self = evidence.contains(&"calendar");
+                p.evidence = evidence.iter().map(|e| (*e).to_owned()).collect();
+            }
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+    }
+
+    fn local_user(fx: &Fixture) -> Person {
+        let mut me = Person::new(fx.lib.new_person_id(), "Morgan Example");
+        me.is_self = true;
+        fx.lib.write(|tx| tx.save_person(&me)).unwrap();
+        me
+    }
+
+    #[test]
+    fn reprocess_leaves_an_unproven_caption_link_to_the_local_user_alone() {
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let (me, person) = (local_user(&fx), niko(&fx));
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::forget_voice(tx, index, person.id.as_str())
+        })
+        .unwrap();
+        // The link hides the forgotten profile of the same name.
+        link_captions_to(&fx, &id, &me, &["captions"]);
+        let linked = fx.lib.load_meeting(&id).unwrap().participants;
+        reprocess_captions(&fx, &id);
+        assert!(second_voice(&fx, &id).person_id.is_none());
+        for profile in [&me, &person] {
+            let prints = fx.lib.load_voiceprints(&profile.id).unwrap();
+            assert!(prints.embeddings.is_empty(), "{}", profile.name);
+        }
+        assert_eq!(fx.lib.load_meeting(&id).unwrap().participants, linked);
+    }
+
+    #[test]
+    fn reprocess_keeps_a_caption_person_the_user_merged_into_themselves() {
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let (me, person) = (local_user(&fx), niko(&fx));
+        let model = caption_models().embedder.model_id().to_owned();
+        let pair = ops::PersonPair::new(me.id.clone(), person.id.clone());
+        let request = ops::MergePeople {
+            keep: me.id.clone(),
+            source: person.id,
+            revision: ops::preview_person_merge(&fx.lib, &pair, &model)
+                .unwrap()
+                .revision,
+        };
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::merge_people(tx, index, &request, &model, None)
+        })
+        .unwrap();
+        reprocess_captions(&fx, &id);
+        assert_eq!(second_voice(&fx, &id).person_id.as_ref(), Some(&me.id));
+        // The user's own calendar row, tagged by v0.6.0, is no such proof.
+        link_captions_to(&fx, &id, &me, &["calendar", "captions"]);
+        reprocess_captions(&fx, &id);
+        assert!(second_voice(&fx, &id).person_id.is_none());
+    }
+
     #[test]
     fn reprocess_keeps_a_renamed_caption_person_without_duplicating_it() {
         let fx = Fixture::new();
