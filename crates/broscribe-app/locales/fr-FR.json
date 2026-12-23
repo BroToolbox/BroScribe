@@ -5871,6 +5871,8 @@
   "dictation.change_limit": "Modifier la limite",
   "dictation.recent.empty": "Rien dicté pour l’instant. Utilisez un raccourci ou cliquez sur Essayer.",
   "dictation.recent.failed": "Impossible de lire les dictées récentes.",
+  "dictation.recent.damaged": "L’historique des dictées est illisible. Il est endommagé ou vient d’un BroScribe plus récent. Les nouvelles dictées échoueront tant que vous ne l’effacez pas ou ne mettez pas l’app à jour.",
+  "dictation.recent.open_clear": "L’effacer dans les Réglages",
   "dictation.recent.this_test": "Ce test",
   "dictation.recent.translated_into": "Traduit en {language}",
   "dictation.copy": "Copier",

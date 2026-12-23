@@ -418,3 +418,38 @@ fn the_recorder_pauses_shortcuts_and_ends_when_focus_or_the_page_moves(cx: &mut 
     visual.run_until_parked();
     assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
 }
+
+#[gpui::test]
+fn a_damaged_history_is_not_an_empty_one_and_can_be_cleared(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    save_recent(&data_dir, "Synthetic one.", Some("Example Notes"), None);
+    let recents = data_dir.join("dictation/recents.json");
+    std::fs::write(&recents, b"[{").unwrap();
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+    visual.run_until_parked();
+    view.update(visual, |_, cx| cx.notify());
+    let damaged = "The dictation history can't be read. It is damaged or from a newer BroScribe. New dictations will fail until you clear it or update.";
+    assert_eq!(text(visual, "settings-dictation-clear-count"), damaged);
+    click_id(visual, "settings-dictation-clear");
+    click_id(visual, "dictation-clear-cancel");
+    visual.run_until_parked();
+    assert_eq!(std::fs::read(&recents).unwrap(), b"[{", "cancel keeps it");
+    click_id(visual, "settings-dictation-clear");
+    click_id(visual, "dictation-clear-confirm");
+    visual.run_until_parked();
+    assert!(DictationStore::new(&data_dir).list().unwrap().is_empty());
+    view.update(visual, |_, cx| cx.notify());
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "0 in the list now"
+    );
+}

@@ -1261,7 +1261,11 @@ buffered. Recents are read from and removed in the profile's store directly,
 so they work without the agent; a tighter history or audio setting applies at
 once through `DictationStore::prune_retained`, which prunes committed entries
 and their audio under the store lock and never touches the agent's scratch
-WAVs, so it is safe while a dictation records. A Recent clip plays through the
+WAVs, so it is safe while a dictation records. A
+history that could not be read is never shown as empty: a failure that may pass
+offers to read it again, and a file that is damaged or from a newer
+BroScribe, which also fails every new dictation, says so and is recovered with
+the confirmed Clear, whose count is unknown. A Recent clip plays through the
 app's player with a Stop button; removing it, clearing Recents or leaving the
 tab stops it, and a clip that cannot play says so. The popup is a
 nonactivating panel (pill at the bottom or top following the theme, or black

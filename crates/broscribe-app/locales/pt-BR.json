@@ -5871,6 +5871,8 @@
   "dictation.change_limit": "Alterar limite",
   "dictation.recent.empty": "Nada ditado ainda. Use um atalho em qualquer app ou clique em Testar.",
   "dictation.recent.failed": "Não foi possível ler os ditados recentes.",
+  "dictation.recent.damaged": "Não é possível ler o histórico de ditados. Ele está danificado ou é de um BroScribe mais novo. Novos ditados vão falhar até você apagá-lo ou atualizar o app.",
+  "dictation.recent.open_clear": "Apagar em Configurações",
   "dictation.recent.this_test": "Este teste",
   "dictation.recent.translated_into": "Traduzido para {language}",
   "dictation.copy": "Copiar",

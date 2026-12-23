@@ -610,3 +610,38 @@ fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
     );
     assert_eq!(text(vcx, "dictation-recent-play-0"), "Play");
 }
+
+#[gpui::test]
+fn an_unread_history_is_never_called_empty(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    save_recent(&data, "Synthetic one.", None, None);
+    let recents = data.join("dictation/recents.json");
+    std::fs::write(&recents, b"[{").unwrap();
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    let retry = "dictation-recent-failed-retry";
+    let shown = |vcx: &mut VisualTestContext| {
+        [
+            "dictation-recent-count",
+            "dictation-recent-empty",
+            "dictation-recent-clear",
+            retry,
+        ]
+        .map(|id| has(vcx, id))
+    };
+    // Damaged: reading again cannot help, clearing does.
+    assert_eq!(shown(vcx), [false, false, true, false]);
+    // Any other failure may pass.
+    std::fs::remove_file(&recents).unwrap();
+    std::fs::create_dir(&recents).unwrap();
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_recents(cx));
+    vcx.run_until_parked();
+    assert_eq!(shown(vcx), [false, false, false, true]);
+    std::fs::remove_dir(&recents).unwrap();
+    click_id(vcx, retry);
+    assert_eq!(shown(vcx), [true, true, false, false]);
+}

@@ -6075,6 +6075,8 @@
   "dictation.change_limit": "Change limit",
   "dictation.recent.empty": "Nothing dictated yet. Use a shortcut in any app or click Try it.",
   "dictation.recent.failed": "Couldn't read recent dictations.",
+  "dictation.recent.damaged": "The dictation history can't be read. It is damaged or from a newer BroScribe. New dictations will fail until you clear it or update.",
+  "dictation.recent.open_clear": "Clear it in Settings",
   "dictation.recent.this_test": "This test",
   "dictation.recent.translated_into": "Translated into {language}",
   "dictation.copy": "Copy",

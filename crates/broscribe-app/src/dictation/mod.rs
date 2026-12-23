@@ -119,6 +119,16 @@ pub enum RecentIssue {
     Remove,
 }
 
+/// Why Recent could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentsFailure {
+    /// The history file is damaged or from a newer BroScribe: nothing can be
+    /// read or added until the user clears it or updates.
+    Damaged,
+    /// Reading may work later.
+    Unavailable,
+}
+
 pub struct Session {
     serial: u64,
     pub origin: Origin,
@@ -214,7 +224,7 @@ pub struct DictationController {
     serial: u64,
     last_failure: Option<Failure>,
     recents: Option<Vec<DictationEntry>>,
-    recents_failed: bool,
+    recents_failure: Option<RecentsFailure>,
     recents_generation: u64,
     fresh: Option<DictationId>,
     recent_issue: Option<RecentIssue>,
@@ -261,7 +271,7 @@ impl DictationController {
             serial: 0,
             last_failure: None,
             recents: None,
-            recents_failed: false,
+            recents_failure: None,
             recents_generation: 0,
             fresh: None,
             recent_issue: None,
@@ -335,8 +345,10 @@ impl DictationController {
         self.recents.as_deref()
     }
 
-    pub fn recents_failed(&self) -> bool {
-        self.recents_failed
+    /// Why the last read of Recent failed. [`Self::recents`] then still holds
+    /// what an earlier read found, if any.
+    pub fn recents_failure(&self) -> Option<RecentsFailure> {
+        self.recents_failure
     }
 
     /// The entry the last dictation saved, highlighted in Recent.
@@ -1190,11 +1202,14 @@ impl DictationController {
                     Ok(mut entries) => {
                         entries.truncate(RECENTS_CAP);
                         this.recents = Some(entries);
-                        this.recents_failed = false;
+                        this.recents_failure = None;
                     }
                     Err(error) => {
                         tracing::warn!(code = error.code(), "reading dictation Recent");
-                        this.recents_failed = true;
+                        this.recents_failure = Some(match error {
+                            broscribe_core::Error::Schema(_) => RecentsFailure::Damaged,
+                            _ => RecentsFailure::Unavailable,
+                        });
                     }
                 }
                 cx.notify();

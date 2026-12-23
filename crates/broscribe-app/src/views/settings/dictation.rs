@@ -11,7 +11,7 @@ use broscribe_platform::{HostPlatform, HotkeyModifiers};
 use gpui::{KeyDownEvent, rems};
 
 use crate::dictation::shortcuts::{self, RecordRefusal, Shortcut};
-use crate::dictation::{DictationController, Phase};
+use crate::dictation::{DictationController, Phase, RecentsFailure};
 use crate::i18n::{self, Key, Locale};
 use crate::ui::kit::ChoiceGroup;
 use crate::ui::select::{OptionItem, Picker};
@@ -1304,10 +1304,26 @@ impl SettingsView {
         let config = self.state.read(cx).config().dictation.clone();
         let saving = self.saving.contains(RECENT);
         let vertical = self.use_vertical_fields(cx);
-        let count = self
-            .dictation_controller(cx)
-            .and_then(|ctl| ctl.read(cx).recents().map(<[_]>::len))
-            .unwrap_or(0);
+        let (count, failure) = self.dictation_controller(cx).map_or((None, None), |ctl| {
+            let ctl = ctl.read(cx);
+            (ctl.recents().map(<[_]>::len), ctl.recents_failure())
+        });
+        let damaged = failure == Some(RecentsFailure::Damaged);
+        // An unread history has no count to state.
+        let state: String = match (failure, count) {
+            (Some(RecentsFailure::Damaged), _) => {
+                i18n::t_in(locale, Key::DictationRecentDamaged).into()
+            }
+            (Some(RecentsFailure::Unavailable), _) => {
+                i18n::t_in(locale, Key::DictationRecentFailed).into()
+            }
+            (None, Some(n)) => i18n::fmt_in(
+                locale,
+                Key::SettingsDictationClearCount,
+                &[("n", &n.to_string())],
+            ),
+            (None, None) => i18n::t_in(locale, Key::CommonLoading).into(),
+        };
         let keep_label = i18n::t_in(locale, Key::SettingsDictationKeepTitle);
         let keep = Picker::new(
             "settings-dictation-keep",
@@ -1371,7 +1387,7 @@ impl SettingsView {
             .label(i18n::t_in(locale, Key::SettingsDictationClearButton))
             .outline()
             .track_focus(&self.dictation.clear_focus)
-            .disabled(count == 0 || saving)
+            .disabled(saving || !(damaged || count.is_some_and(|n| n > 0)))
             .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_recents(window, cx)));
         let card = settings_card(cx)
             .child(settings_card_row(false, cx).child(kit::field_row(
@@ -1396,24 +1412,14 @@ impl SettingsView {
                 move |_| div().w(rems(12.)).max_w_full().child(audio),
                 cx,
             )))
-            .child(
-                settings_card_row(true, cx).child(kit::field_row(
-                    "settings-dictation-clear-title",
-                    i18n::t_in(locale, Key::SettingsDictationClearTitle),
-                    Some((
-                        "settings-dictation-clear-count".into(),
-                        i18n::fmt_in(
-                            locale,
-                            Key::SettingsDictationClearCount,
-                            &[("n", &count.to_string())],
-                        )
-                        .into(),
-                    )),
-                    vertical,
-                    |_| clear,
-                    cx,
-                )),
-            );
+            .child(settings_card_row(true, cx).child(kit::field_row(
+                "settings-dictation-clear-title",
+                i18n::t_in(locale, Key::SettingsDictationClearTitle),
+                Some(("settings-dictation-clear-count".into(), state.into())),
+                vertical,
+                |_| clear,
+                cx,
+            )));
         settings_section(
             "settings-dictation-recent-heading",
             i18n::t_in(locale, Key::SettingsDictationRecentHeading),
