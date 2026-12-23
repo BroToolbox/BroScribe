@@ -1979,6 +1979,10 @@ fn commit_locked(
     progress: &mut CommitProgress,
 ) -> Result<Committed> {
     writer.write(|tx| {
+        #[cfg(test)]
+        if let Some(hook) = IN_MEETING_COMMIT.take() {
+            hook();
+        }
         let root = tx.root().to_owned();
         cleanup::fenced(&root, || {
             let mut fresh = None;
@@ -2249,6 +2253,10 @@ fn policy_now<'c>(
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once inside a meeting commit, with the library lock held.
+    static IN_MEETING_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
     /// Runs once after a successful meeting commit in a retention pass.
     pub(crate) static AFTER_MEETING_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
@@ -2650,7 +2658,7 @@ mod tests {
 
     use super::*;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{Fixture, models};
+    use crate::testutil::{Fixture, models, wait_for_queued_writer};
     use broscribe_core::PersonId;
     use broscribe_core::config::Retention;
     use broscribe_core::ops;
@@ -2822,55 +2830,39 @@ mod tests {
 
     #[test]
     fn waiting_writer_gets_a_turn_during_retention() {
-        use std::{
-            sync::atomic::{AtomicBool, Ordering},
-            time::Duration,
-        };
-
-        for n in [40_usize, 160] {
-            let mut fx = Fixture::new();
-            let seed = import(&fx, "seed.wav", 0, Handling::Copy, None);
-            let audio = fs::read(audio(&fx, &seed)).unwrap();
-            let mut meeting = fx.lib.load_meeting(&seed).unwrap();
-            let path = meeting.recording.as_ref().unwrap().path.clone();
-            fx.lib
-                .write(|tx| {
-                    let store = ledger::Store::library(tx.root());
-                    for i in 1..n {
-                        meeting.id = MeetingId::parse(&format!("m-{i:06x}"))?;
-                        let file = tx.create_meeting_dir(&meeting)?.join(&path);
-                        fs::write(&file, &audio).unwrap();
-                        store.record(
-                            &ledger::Owner::Meeting(meeting.id.clone()),
-                            &file,
-                            ledger::Kind::Recording,
-                        )?;
-                        tx.save_meeting(&meeting)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            let stop = AtomicBool::new(false);
-            let report = std::thread::scope(|scope| {
-                let other = scope.spawn(|| {
-                    let mut writes = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        fx.lib.write(|_| Ok(())).expect("waiting writer got a turn");
-                        writes += 1;
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    writes
-                });
-                let report = apply(&fx.lib, &fx.config, &fx.probe, &Default::default());
-                stop.store(true, Ordering::Relaxed);
-                assert!(other.join().unwrap() > 0);
-                report.unwrap()
+        let mut fx = Fixture::new();
+        let ids = [1, 2].map(|month| {
+            import(
+                &fx,
+                &format!("recording-{month}.wav"),
+                month - 1,
+                Handling::Copy,
+                Some(&format!("2026-0{month}-01T00:00:00Z")),
+            )
+        });
+        let recordings = ids.clone().map(|id| audio(&fx, &id));
+        let writer = fx.lib.clone();
+        let (started, queued) = std::sync::mpsc::channel();
+        IN_MEETING_COMMIT.set(Some(Box::new(move || {
+            let root = writer.root().to_owned();
+            let turn = std::thread::spawn(move || {
+                writer.write(|_| Ok(recordings.map(|recording| recording.exists())))
             });
-            assert_eq!(report.deleted.len(), n);
-        }
+            wait_for_queued_writer(&root);
+            started.send(turn).unwrap();
+        })));
+
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let report = apply_to(&fx.lib, &fx.config, &fx.probe, None, &ids).unwrap();
+        let turn = queued.try_recv().expect("a meeting commit ran");
+        assert_eq!(
+            turn.join().unwrap().unwrap(),
+            [false, true],
+            "the queued writer's turn comes between the two deletions"
+        );
+        assert_eq!(report.deleted.len(), 2);
     }
 
     #[test]

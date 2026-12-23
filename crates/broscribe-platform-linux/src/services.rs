@@ -2232,8 +2232,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut daemon, _) = fake_daemon(tmp.path(), 0);
         let script = tmp.path().join("fake-systemctl");
-        fs::write(&script, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&script, "#!/bin/sh\nexec /bin/sleep 30\n");
         daemon.systemctl = user_systemctl(script, Duration::from_millis(100));
         assert_eq!(
             daemon.login_job(Path::new("/synthetic"), || unreachable!()),

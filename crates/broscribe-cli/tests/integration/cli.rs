@@ -600,12 +600,37 @@ fn library_busy_when_the_lock_is_held() {
         .to_owned();
     let guard = LibraryLock::acquire(&f.lib(), Duration::ZERO).unwrap();
     let (code, out, _) = f.run(&["--json", "tag", &id, "+x"]);
-    drop(guard);
     assert_eq!(code, 1);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["error"]["code"], "library_busy", "{out}");
     // Reads never take the lock.
-    let _ = f.json(&["show", &id]);
+    let shown = f.json(&["show", &id]);
+    drop(guard);
+    assert_eq!(shown["id"], id, "{shown}");
+    assert_eq!(shown["tags"], serde_json::json!([]), "{shown}");
+}
+
+/// Waits until a command is queued for the library lock at `root`: it holds
+/// `.lock-waiters` shared from then until it gets its turn.
+fn wait_for_queued_writer(root: &Path) {
+    let gate = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(".lock-waiters"))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match gate.try_lock() {
+            Ok(()) => gate.unlock().unwrap(),
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Err(e) => panic!("checking the queued writer: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no writer queued for the lock"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -6931,7 +6956,7 @@ fn setup_keeps_config_written_by_another_process_meanwhile() {
         );
         (code, String::from_utf8(out).unwrap())
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_queued_writer(&f.lib());
     // Another process (the app) stores a setting meanwhile.
     let data = f.data_dir();
     let mut c = Config::load(&data).unwrap();
@@ -9077,8 +9102,6 @@ fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
 #[cfg(unix)]
 #[test]
 fn providers_models_lists_only_with_consent() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9088,8 +9111,7 @@ fn providers_models_lists_only_with_consent() {
         calls.display()
     );
     let grok = bin.join("grok");
-    std::fs::write(&grok, script).unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(&grok, script);
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
 
     let (code, v) = json_fail(&f, &["providers", "models", "grok-cli"]);
@@ -9169,14 +9191,14 @@ fn seed_enrichment(
 #[cfg(unix)]
 #[test]
 fn providers_models_shows_what_requests_last_resolved_to() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
     let grok = bin.join("grok");
-    std::fs::write(&grok, "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n").unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(
+        &grok,
+        "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n",
+    );
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
     f.json(&["providers", "enable", "grok-cli", "--accept"]);
 
@@ -9310,8 +9332,6 @@ fn providers_models_asks_an_http_server_with_the_stored_key() {
 #[cfg(unix)]
 #[test]
 fn providers_test_names_only_the_model_that_ran() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9331,8 +9351,7 @@ fn providers_test_names_only_the_model_that_ran() {
             argv = f.tmp.path().join(format!("{name}.argv")).display(),
         );
         let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        broscribe_platform::fakes::write_script(&path, script);
     }
     f.deps.agents.search =
         broscribe_models::llm::SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()]);
@@ -10445,22 +10464,18 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
     );
 
     let (code, answer) = std::thread::scope(|scope| {
-        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
         let mut command = None;
         lib.write(|tx| {
             let f = &f;
             let id = &id;
             let token = &preview.token;
             command = Some(scope.spawn(move || {
-                ready.send(()).unwrap();
                 json_fail(
                     f,
                     &["reprocess", id, "--queue", "--expect-retention", token],
                 )
             }));
-            waiting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!command.as_ref().unwrap().is_finished());
+            wait_for_queued_writer(tx.root());
             let mut saved = tx.load_meeting(&meeting)?;
             saved.recording.as_mut().unwrap().retention_override =
                 Some(RetentionOverride::DeleteNow);

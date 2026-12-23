@@ -157,7 +157,7 @@ pub(crate) fn native_cli_path(stem: &Path) -> PathBuf {
 
 /// Writes a synthetic CLI at [`native_cli_path`]`(stem)` and returns that
 /// path. `sh` is everything after `#!/bin/sh\n` of the Unix script (written
-/// verbatim, mode 0700); `ps` is the one-line PowerShell body of the
+/// verbatim); `ps` is the one-line PowerShell body of the
 /// Windows fixture, which ends with exit code 0 unless it exits itself.
 pub(crate) fn write_cli(stem: &Path, sh: &str, ps: &str) -> PathBuf {
     let path = native_cli_path(stem);
@@ -166,10 +166,8 @@ pub(crate) fn write_cli(stem: &Path, sh: &str, ps: &str) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let _ = ps;
-        std::fs::write(&path, format!("#!/bin/sh\n{sh}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&path, format!("#!/bin/sh\n{sh}"));
     }
     #[cfg(windows)]
     {

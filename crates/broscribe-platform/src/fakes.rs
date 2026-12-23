@@ -27,6 +27,21 @@ use crate::{
 
 use broscribe_core::lock;
 
+/// Writes an executable script at `path` for a test to start. A child process
+/// writes it: a descriptor open for writing in this process could leak into a
+/// child that another test thread forks, and Linux would refuse to start the
+/// script while that copy is open (`ExecutableFileBusy`).
+#[cfg(unix)]
+pub fn write_script(path: &Path, script: impl AsRef<std::ffi::OsStr>) {
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(written.success(), "writing {}", path.display());
+}
+
 /// Decodes every path to the same samples. `failing` decoders emit `chunks`
 /// chunks first and then fail, to exercise the chain's fallback rules.
 pub struct FakeDecoder {
