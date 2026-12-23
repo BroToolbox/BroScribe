@@ -693,7 +693,7 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
             );
         }
         if mcp {
-            import_media_without_moves(&env, models, path, &opts)
+            import_media_without_moves(&env, models, path, &opts, &|| ctx.check_request_cancelled())
         } else {
             import_file_with_recoveries(&env, models, path, &opts, &mut completed)
         }
