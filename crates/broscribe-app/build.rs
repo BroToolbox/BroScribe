@@ -418,78 +418,51 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
     write_key_enum(&mut code, "PluralKey", &plural_keys);
     write_key_enum(&mut code, "MenuKey", &menu_keys);
 
-    // t_in
     code.push_str("/// Looks up a plain translated string in the specified locale.\n");
     code.push_str("pub fn t_in(locale: Locale, key: Key) -> &'static str {\n");
-    code.push_str("    match (locale, key) {\n");
-    for (_, locale_expr, entries) in catalogs {
-        for (key, variant) in &plain_keys {
-            if let CatalogValue::Plain(text) = &entries[*key] {
-                let _ = writeln!(
-                    code,
-                    "        ({locale_expr}, Key::{variant}) => {},",
-                    rust_str(text)
-                );
-            }
-        }
-    }
-    code.push_str("    }\n}\n\n");
+    write_table(
+        &mut code,
+        catalogs,
+        &plain_keys,
+        "&str",
+        |value| match value {
+            CatalogValue::Plain(text) => rust_str(text),
+            _ => unreachable!("validated plain"),
+        },
+    );
+    code.push_str("    table[key as usize]\n}\n\n");
 
-    // t_menu_in
     code.push_str("/// Looks up a host-cased menu label (`mac_title_case` on macOS, sentence case elsewhere in `en-US`).\n");
     code.push_str(
         "pub fn t_menu_in(locale: Locale, key: MenuKey, mac_title_case: bool) -> &'static str {\n",
     );
-    code.push_str("    match (locale, key, mac_title_case) {\n");
-    for (_, locale_expr, entries) in catalogs {
-        for (key, variant) in &menu_keys {
-            match &entries[*key] {
-                CatalogValue::HostCased { mac, other } => {
-                    let _ = writeln!(
-                        code,
-                        "        ({locale_expr}, MenuKey::{variant}, true) => {},",
-                        rust_str(mac)
-                    );
-                    let _ = writeln!(
-                        code,
-                        "        ({locale_expr}, MenuKey::{variant}, false) => {},",
-                        rust_str(other)
-                    );
-                }
-                CatalogValue::Plain(text) => {
-                    let _ = writeln!(
-                        code,
-                        "        ({locale_expr}, MenuKey::{variant}, _) => {},",
-                        rust_str(text)
-                    );
-                }
-                CatalogValue::Plural { .. } => unreachable!("validated non-plural"),
-            }
-        }
-    }
-    code.push_str("    }\n}\n\n");
+    write_table(&mut code, catalogs, &menu_keys, "[&str; 2]", |value| {
+        let (mac, other) = match value {
+            CatalogValue::HostCased { mac, other } => (mac, other),
+            CatalogValue::Plain(text) => (text, text),
+            CatalogValue::Plural { .. } => unreachable!("validated non-plural"),
+        };
+        format!("[{}, {}]", rust_str(mac), rust_str(other))
+    });
+    code.push_str("    let [mac, other] = table[key as usize];\n");
+    code.push_str("    if mac_title_case { mac } else { other }\n}\n\n");
 
-    // plural_template_in
     code.push_str("/// Looks up the plural template for the given locale and plural category.\n");
     code.push_str("pub fn plural_template_in(locale: Locale, key: PluralKey, form: PluralForm) -> &'static str {\n");
-    code.push_str("    match (locale, key, form) {\n");
-    for (_, locale_expr, entries) in catalogs {
-        for (key, variant) in &plural_keys {
-            if let CatalogValue::Plural { one, other } = &entries[*key] {
-                let _ = writeln!(
-                    code,
-                    "        ({locale_expr}, PluralKey::{variant}, PluralForm::One) => {},",
-                    rust_str(one)
-                );
-                let _ = writeln!(
-                    code,
-                    "        ({locale_expr}, PluralKey::{variant}, PluralForm::Other) => {},",
-                    rust_str(other)
-                );
+    write_table(
+        &mut code,
+        catalogs,
+        &plural_keys,
+        "[&str; 2]",
+        |value| match value {
+            CatalogValue::Plural { one, other } => {
+                format!("[{}, {}]", rust_str(one), rust_str(other))
             }
-        }
-    }
-    code.push_str("    }\n}\n\n");
+            _ => unreachable!("validated plural"),
+        },
+    );
+    code.push_str("    let [one, other] = table[key as usize];\n");
+    code.push_str("    match form {\n        PluralForm::One => one,\n        PluralForm::Other => other,\n    }\n}\n\n");
 
     // ALL_ENTRIES for copy gate verification across every locale and variant
     code.push_str("/// A single catalog string entry exposed for automated copy gates.\n");
@@ -498,6 +471,8 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
     code.push_str("pub struct CatalogEntry {\n");
     code.push_str("    pub locale: Locale,\n");
     code.push_str("    pub key: &'static str,\n");
+    code.push_str("    /// The typed key as sources name it, such as `Key::CommonCancel`.\n");
+    code.push_str("    pub path: &'static str,\n");
     code.push_str("    pub variant: &'static str,\n");
     code.push_str("    pub text: &'static str,\n");
     code.push_str("}\n\n");
@@ -506,7 +481,16 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
     code.push_str("pub const ALL_ENTRIES: &[CatalogEntry] = &[\n");
     for (_, locale_expr, entries) in catalogs {
         for (key, value) in entries {
-            let k = rust_str(key);
+            let kind = match master[key] {
+                CatalogValue::Plain(_) => "Key",
+                CatalogValue::Plural { .. } => "PluralKey",
+                CatalogValue::HostCased { .. } => "MenuKey",
+            };
+            let k = format!(
+                "{}, path: \"{kind}::{}\"",
+                rust_str(key),
+                validate_key_format(key)
+            );
             match value {
                 CatalogValue::Plain(text) => {
                     let _ = writeln!(
@@ -555,24 +539,28 @@ fn write_key_enum(code: &mut String, name: &str, items: &[(&str, String)]) {
         let _ = writeln!(code, "    {variant},");
     }
     code.push_str("}\n\n");
-    let _ = writeln!(code, "impl {name} {{");
-    let _ = writeln!(code, "    pub const ALL: &[{name}] = &[");
-    for (_, variant) in items {
-        let _ = writeln!(code, "        {name}::{variant},");
+}
+
+/// Binds `table` to the locale's strings in `keys` order, the order `write_key_enum` declares
+/// the variants in, so `key as usize` indexes it.
+fn write_table(
+    code: &mut String,
+    catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)],
+    keys: &[(&str, String)],
+    cell_type: &str,
+    cell: impl Fn(&CatalogValue) -> String,
+) {
+    let _ = writeln!(
+        code,
+        "    let table: &'static [{cell_type}; {}] = match locale {{",
+        keys.len()
+    );
+    for (_, locale_expr, entries) in catalogs {
+        let _ = writeln!(code, "        {locale_expr} => &[");
+        for (key, _) in keys {
+            let _ = writeln!(code, "            {},", cell(&entries[*key]));
+        }
+        code.push_str("        ],\n");
     }
-    code.push_str("    ];\n\n");
-    code.push_str("    pub const fn id(self) -> &'static str {\n        match self {\n");
-    for (key, variant) in items {
-        let _ = writeln!(code, "            Self::{variant} => {},", rust_str(key));
-    }
-    code.push_str("        }\n    }\n\n");
-    code.push_str("    pub const fn variant_name(self) -> &'static str {\n        match self {\n");
-    for (_, variant) in items {
-        let _ = writeln!(
-            code,
-            "            Self::{variant} => {},",
-            rust_str(variant)
-        );
-    }
-    code.push_str("        }\n    }\n}\n\n");
+    code.push_str("    };\n");
 }
