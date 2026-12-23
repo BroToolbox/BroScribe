@@ -35,11 +35,8 @@ class ReleaseWorkflow(unittest.TestCase):
             seen.add(match.group(1))
         self.assertEqual(allowed, seen)
         self.assertIn('RUST_TOOLCHAIN: "1.100.0"', self.header)
-        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["preflight"])
-        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
-        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
-        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["draft"])
-        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["publish_nightly"])
+        for job in ("preflight", "build", "verify", "draft", "publish_nightly"):
+            self.assertIn("          scripts/install-rust.sh", self.jobs[job])
         self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
         self.assertNotIn("private-signer-linux-x86_64", self.workflow)
         self.assertIn("name: release-symbols-${{ matrix.platform }}", self.jobs["build"])
@@ -219,7 +216,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('RUSTUP_AUTO_INSTALL: "0"', refresh)
         self.assertIn('CARGO_INCREMENTAL: "0"', refresh)
         self.assertIn('PYTHONUTF8: "1"', refresh)
-        self.assertIn('rust-toolchain.toml', refresh)
+        self.assertIn('run: scripts/install-rust.sh\n', refresh)
         self.assertIn('timeout-minutes:', refresh)
         self.assertIn(
             "    if: github.repository == 'BroToolbox/BroScribe' && "
@@ -396,13 +393,12 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_ci_windows_uses_the_release_msvc_setup_and_prioritizes_the_linker(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8").split("\n  windows:\n", 1)[1]
         win_dev, win_rel = ci.split("\n  windows-release:\n", 1)
-        marker = "      - name: Native Windows prerequisites\n"
-        release_setup = self.jobs["build"].split(marker, 1)[1].split("      - name:", 1)[0]
-        expected_setup = release_setup.replace("        if: runner.os == 'Windows'\n", "", 1)
-        for section in (win_dev, win_rel):
-            ci_setup = section.split(marker, 1)[1].split("      - name:", 1)[0]
-            self.assertEqual(ci_setup, expected_setup)
-            self.assertIn("CMAKE_GENERATOR=Ninja", ci_setup)
+        only_windows = "        if: runner.os == 'Windows'\n"
+        for job, condition in ((win_dev, ""), (win_rel, ""),
+                               (self.jobs["build"], only_windows), (self.jobs["verify"], only_windows)):
+            self.assertIn("      - name: Native Windows prerequisites\n" + condition
+                          + "        shell: pwsh\n        run: ./scripts/windows-msvc-env.ps1\n", job)
+            self.assertIn("scripts/install-rust.sh", job)
         dev_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
                                 r' +export PATH="\$msvc_bin:\$PATH"\n'
                                 r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_dev)
@@ -414,10 +410,6 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertEqual(dev_builds, ["clippy", "test", "check"])
         self.assertEqual(rel_builds, ["build"])
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", win_rel)
-        self.assertIn("bin/rust-lld.exe", win_dev)
-        self.assertIn("bin/rust-lld.exe", win_rel)
-        self.assertIn("bin/rust-lld.exe", self.jobs["build"])
-        self.assertIn("bin/rust-lld.exe", self.jobs["verify"])
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])
 
     def test_windows_timestamp_is_optional_and_a_missing_requested_timestamp_fails(self):

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from support import SCRIPTS
+from support import REPO, SCRIPTS
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell scripts")
@@ -44,6 +45,32 @@ class BuildScriptTests(unittest.TestCase):
                 self.assertIn("unknown release profile", run.stderr)
                 self.assertTrue(keep.exists())
                 self.assertEqual(results.read_text(), "synthetic")
+
+    def test_rust_install_retries_and_links_with_rust_lld_only_on_windows(self):
+        pin = re.search(r'channel = "(.+)"', (REPO / "rust-toolchain.toml").read_text())[1]
+        lld = self.root / "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+        lld.parent.mkdir(parents=True)
+        lld.touch()
+        calls, github_env = self.root / "calls", self.root / "github-env"
+        # The first download fails.
+        self.fake("rustup", f'echo "$@" >>"{calls}"; [ "$(wc -l <"{calls}")" -gt 1 ]')
+        self.fake("sleep", "")
+        self.fake("cargo", f'echo "cargo {pin} (synthetic)"')
+        self.fake("rustc", f'[ "$1" = --print ] && echo "{self.root}" || echo "rustc {pin} (synthetic)"')
+        self.fake("cygpath", 'echo "$2"')
+        install = f"toolchain install {pin} --profile minimal --component rustfmt --component clippy\n"
+        for system in ("Linux", "Windows"):
+            calls.write_text("")
+            github_env.write_text("")
+            run = self.run_script("install-rust.sh", "rustfmt", "clippy", RUST_TOOLCHAIN=pin,
+                                  RUNNER_OS=system, GITHUB_ENV=str(github_env))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(calls.read_text(), install * 2)
+            self.assertEqual(github_env.read_text(), "" if system == "Linux" else
+                             f"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER={lld}\n")
+        calls.write_text("")
+        self.assertNotEqual(self.run_script("install-rust.sh", RUST_TOOLCHAIN="1.0.0").returncode, 0)
+        self.assertEqual(calls.read_text(), "")
 
 
 if __name__ == "__main__":
