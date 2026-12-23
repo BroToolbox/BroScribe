@@ -498,7 +498,6 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
             AppCmd::OpenAtLogin { state } => app::open_at_login(ctx, state),
             AppCmd::StatusItem { state } => app::status_item(ctx, state),
-            AppCmd::PanelCompact { state } => app::panel_compact(ctx, state),
             AppCmd::HideControlsFromScreenSharing { state } => {
                 app::hide_controls_from_screen_sharing(ctx, state)
             }

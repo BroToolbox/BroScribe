@@ -5338,9 +5338,6 @@ mod tests {
     ) {
         use crate::ui::kit::dialog_gate::{click, draw};
         let mut h = Harness::new(cx);
-        let data = h
-            .state
-            .read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut event = recording("synthetic");
         let Event::State(snapshot) = &mut event else {
             panic!("a state snapshot")
@@ -5380,12 +5377,6 @@ mod tests {
         click(vcx, "panel-compact", Role::MenuItem);
         vcx.update(|window, cx| window.simulate_next_frame(cx));
         vcx.run_until_parked();
-        assert!(
-            !broscribe_core::config::Config::load(&data)
-                .unwrap()
-                .panel
-                .compact
-        );
         let after = a11y(vcx);
         assert!(after.all("live-transcript").is_empty());
         assert!(after.all("panel-title-row").is_empty());
@@ -5418,16 +5409,11 @@ mod tests {
             })
             .unwrap();
 
-        // A legacy persisted value cannot start a new window in compact mode.
-        h.state.update(cx, |state, cx| {
-            let (config, ()) = broscribe_core::config::Config::update(&data, |config| {
-                config.panel.compact = true;
-                Ok(())
-            })
-            .unwrap();
-            state.set_config(config, cx);
+        // Compact belongs to its window: the next one starts expanded.
+        h.act(cx, |panel, window, _| {
+            panel.compact = true;
+            window.remove_window();
         });
-        h.act(cx, |_, window, _| window.remove_window());
         assert!(h.agent.calls().is_empty());
         h.reopen(cx);
         h.act(cx, |panel, _, _| assert!(!panel.compact_layout()));

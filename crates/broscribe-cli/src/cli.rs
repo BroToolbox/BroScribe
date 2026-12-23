@@ -1381,11 +1381,6 @@ pub(crate) enum AppCmd {
         #[arg(value_enum)]
         state: SwitchArg,
     },
-    /// Show recording controls in compact mode.
-    PanelCompact {
-        #[arg(value_enum)]
-        state: SwitchArg,
-    },
     /// Hide Recording controls from supported screen sharing and screenshots.
     HideControlsFromScreenSharing {
         #[arg(value_enum)]

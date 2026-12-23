@@ -149,9 +149,6 @@ pub struct Config {
     /// App behaviour (`[app]`).
     #[serde(skip_serializing_if = "AppConfig::is_unset")]
     pub app: AppConfig,
-    /// Recording controls presentation (`[panel]`).
-    #[serde(skip_serializing_if = "PanelConfig::is_unset")]
-    pub panel: PanelConfig,
     /// What runs alongside a recording's live transcript (`[live]`).
     #[serde(skip_serializing_if = "LiveConfig::is_unset")]
     pub live: LiveConfig,
@@ -566,19 +563,6 @@ impl<'de> Deserialize<'de> for AppLanguage {
             );
             Ok(Self::Unknown(raw))
         }
-    }
-}
-
-/// `[panel]`: recording controls presentation.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PanelConfig {
-    pub compact: bool,
-}
-
-impl PanelConfig {
-    fn is_unset(&self) -> bool {
-        !self.compact
     }
 }
 
@@ -3695,6 +3679,21 @@ mod tests {
         assert!(cleared.update_skips.is_empty());
         let cleared_text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
         assert!(!cleared_text.contains("[update_skips]"), "{cleared_text}");
+    }
+
+    /// `[panel] compact` was saved up to 0.6.0 and never read by the app.
+    #[test]
+    fn a_file_with_the_retired_panel_table_loads_and_the_next_save_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Config::path(dir.path());
+        std::fs::write(&path, "revision = 3\n[panel]\ncompact = true\n").unwrap();
+        let (config, ()) = Config::update(dir.path(), |config| {
+            config.app.open_at_login = Some(false);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(config.revision(), 4);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("panel"));
     }
 }
 
