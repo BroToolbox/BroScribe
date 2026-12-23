@@ -134,6 +134,10 @@ fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
+#[cfg(target_os = "windows")]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Balances COM initialization, including when GPUI already owns an STA.
 #[cfg(target_os = "windows")]

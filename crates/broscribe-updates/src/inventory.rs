@@ -9,7 +9,7 @@ use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Cancel, Limits, codes, fail, manifest::hex_digest};
+use crate::{Cancel, Limits, codes, fail, settings::hex};
 
 pub(crate) type Inventory = BTreeMap<PathBuf, Entry>;
 
@@ -111,7 +111,7 @@ fn capture_with_exceptions(
             let bytes = target.as_os_str().as_encoded_bytes();
             Kind::Symlink {
                 size: bytes.len() as u64,
-                sha256: hex_digest(&Sha256::digest(bytes)[..]),
+                sha256: hex(&Sha256::digest(bytes)[..]),
             }
         } else if meta.is_dir() && !reparse {
             for child in fs::read_dir(&path).map_err(|e| Error::io_at(&path, e))? {
@@ -154,7 +154,7 @@ fn capture_with_exceptions(
             }
             Kind::File {
                 size,
-                sha256: hex_digest(&digest.finalize()[..]),
+                sha256: hex(&digest.finalize()[..]),
             }
         } else {
             return Err(fail(

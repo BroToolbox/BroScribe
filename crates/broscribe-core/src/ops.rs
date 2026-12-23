@@ -4950,7 +4950,7 @@ pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
 fn key_digest(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(fold(key).as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    schema::hex(&digest[..8])
 }
 
 /// Marks the list a forget leaves in the person ID's tombstone while hint

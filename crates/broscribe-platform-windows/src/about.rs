@@ -73,7 +73,6 @@ pub use native::inspect;
 
 #[cfg(target_os = "windows")]
 mod native {
-    use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
     use broscribe_platform::about::{
@@ -98,18 +97,12 @@ mod native {
     use windows::core::PCWSTR;
 
     use super::{Verdict, translated, verdict};
+    use crate::{hex, wide};
 
     /// `GetDriveTypeW`: a remote (network) drive.
     const DRIVE_REMOTE: u32 = 4;
     /// `GetVolumeInformationW` file-system flag of a read-only volume.
     const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
 
     /// The WinVerifyTrust result for `path` and, when it verified, the
     /// SHA-256 fingerprint of the leaf signing certificate.
@@ -180,7 +173,7 @@ mod native {
             )
         }
         .ok()?;
-        (length == 32).then(|| digest.iter().map(|b| format!("{b:02x}")).collect())
+        (length == 32).then(|| hex(&digest))
     }
 
     fn signature(executable: &Path) -> SignatureFacts {

@@ -555,16 +555,6 @@ impl Drop for ModelLock {
     }
 }
 
-/// Lowercase hex of `bytes`.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 /// Reads `r` to the end, returning its length and lowercase hex SHA-256;
 /// `on_bytes` sees every chunk's length.
 pub(crate) fn hash_reader(
@@ -596,7 +586,7 @@ pub(crate) fn copy_hashing(
         on_bytes(n as u64);
     }
     w.flush()?;
-    Ok((total, hex(&hasher.finalize())))
+    Ok((total, broscribe_core::schema::hex(&hasher.finalize())))
 }
 
 #[cfg(test)]

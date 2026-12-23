@@ -980,7 +980,7 @@ fn download(
             None => {
                 let w = file.take().expect("partial file opened");
                 finish(w, dest)?;
-                return Ok((written, crate::store::hex(&hasher.finalize())));
+                return Ok((written, broscribe_core::schema::hex(&hasher.finalize())));
             }
             Some(err) => {
                 if written > 0
@@ -1146,7 +1146,7 @@ mod tests {
     fn plain(name: &str, bytes: &[u8]) -> ModelFile {
         ModelFile {
             url: format!("https://models.invalid/files/{name}"),
-            sha256: crate::store::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            sha256: broscribe_core::schema::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
             bytes: bytes.len() as u64,
             archive: false,
             path_in_archive_root: None,

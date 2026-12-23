@@ -2481,7 +2481,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&sha256_bytes(bytes))
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+/// Lowercase hex of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

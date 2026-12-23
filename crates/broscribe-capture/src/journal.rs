@@ -1053,15 +1053,6 @@ fn recover_created_chunk(
     Ok(Some((frames, full_bytes_mark(&bytes), bytes_mark(&stamp))))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 /// Removes the `session.wal` this writer created at `path`, only while the
 /// path still names that exact file identity. Drops `created` before unlinking
 /// so Windows permits removal.
@@ -1971,7 +1962,7 @@ impl JournalWriter {
         {
             Some(Mark::FullFile {
                 len: open.frames * 4,
-                sha256: hex_lower(&open.full_hasher.clone().finalize()),
+                sha256: broscribe_core::schema::hex(&open.full_hasher.clone().finalize()),
             })
         } else {
             Some(full_handle_mark(&open.path, &mut open.file)?)

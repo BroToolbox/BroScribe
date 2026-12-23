@@ -25,7 +25,6 @@
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use broscribe_platform::about::install_folder;
@@ -49,6 +48,8 @@ use windows::Win32::Security::WinTrust::{
 };
 use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::core::PCWSTR;
+
+use crate::{hex, wide};
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
@@ -82,17 +83,6 @@ fn service(code: &'static str, message: impl Into<String>) -> Error {
         code,
         message: message.into(),
     }
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn host_machine() -> Result<u16> {
