@@ -45,7 +45,6 @@ use crate::jobs::{
 use crate::learning::{Recheck, read_recheck_in};
 use crate::views::generate::{
     GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, list_providers,
-    providers_fingerprint,
 };
 use crate::views::library::pages::{MeetingSearch, PageJob, PageOutcome};
 use crate::views::removal_result::LeftInPlace;
@@ -664,6 +663,8 @@ pub struct AppState {
     /// Meetings is not visible, so hidden text queries do not spawn cold
     /// `broscribe search` subprocesses off-route.
     search_refresh_pending: bool,
+    /// Settings covers the Meetings list; the route stays.
+    search_covered: bool,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -701,7 +702,9 @@ pub struct AppState {
     /// Providers currently undergoing a configuration, key, enable, disable,
     /// preference or default-model write in any window.
     provider_writes: BTreeSet<String>,
-    generation_providers: Option<(String, ProviderLookup)>,
+    generation_providers: Option<(u64, ProviderLookup)>,
+    /// Counts changes of `config.providers`, so views need not compare them.
+    providers_revision: u64,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
     model_catalog: Entity<crate::model_catalog::ModelCatalog>,
@@ -847,6 +850,7 @@ impl AppState {
             route_visit: 0,
             search: MeetingSearch::default(),
             search_refresh_pending: false,
+            search_covered: false,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -877,6 +881,7 @@ impl AppState {
             provider_key_revision: 0,
             provider_writes: BTreeSet::new(),
             generation_providers: None,
+            providers_revision: 0,
             last_generation: None,
             model_downloads,
             model_catalog,
@@ -1080,6 +1085,9 @@ impl AppState {
         let language_changed = self.config.app.language != config.app.language;
         let hide_titles = self.config.notifications.show_meeting_title
             && !config.notifications.show_meeting_title;
+        if self.config.providers != config.providers {
+            self.providers_revision += 1;
+        }
         self.config = config;
         if hide_titles && let Some(host) = self.notifications() {
             host.update(cx, |host, cx| host.hide_meeting_titles(cx));
@@ -1110,7 +1118,7 @@ impl AppState {
         if review_changed {
             self.refresh_review_count(cx);
             if self.search.generation() > 0 {
-                self.rerun_search(cx);
+                self.rerun_search_if_visible(cx);
             }
         }
         cx.notify();
@@ -1908,7 +1916,7 @@ impl AppState {
     /// recheck's counts are read again.
     fn recheck_committed(&mut self, cx: &mut Context<Self>) {
         self.meetings_revision += 1;
-        self.rerun_search(cx);
+        self.rerun_search_if_visible(cx);
         self.refresh_review_count(cx);
         self.refresh_meetings_count(cx);
         self.refresh_recheck(cx);
@@ -1916,14 +1924,13 @@ impl AppState {
 
     /// The complete provider catalog, including providers that are now off.
     pub(crate) fn generation_providers(&mut self, cx: &App) -> ProviderLookup {
-        let fingerprint = providers_fingerprint(&self.config);
         if let Some((cached, list)) = &self.generation_providers
-            && cached == &fingerprint
+            && *cached == self.providers_revision
         {
             return list.clone();
         }
         let list = list_providers(self, cx);
-        self.generation_providers = Some((fingerprint, list.clone()));
+        self.generation_providers = Some((self.providers_revision, list.clone()));
         list
     }
 
@@ -1953,6 +1960,10 @@ impl AppState {
             .find(|row| row.id == id)
             .filter(|row| row.name != row.id)
             .map(|row| row.name.as_str())
+    }
+
+    pub(crate) fn providers_revision(&self) -> u64 {
+        self.providers_revision
     }
 
     /// The cached model list of a provider under one config.
@@ -2717,9 +2728,7 @@ impl AppState {
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
-            if self.search_refresh_pending
-                && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
-            {
+            if self.search_refresh_pending && self.search_shown() {
                 self.rerun_search(cx);
                 return;
             }
@@ -2728,6 +2737,19 @@ impl AppState {
     }
 
     // ---- search ----
+
+    fn search_shown(&self) -> bool {
+        !self.search_covered && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    }
+
+    /// Settings covers or uncovers the Meetings list; a refresh that waited
+    /// runs once it is shown again.
+    pub(crate) fn cover_search(&mut self, covered: bool, cx: &mut Context<Self>) {
+        self.search_covered = covered;
+        if self.search_refresh_pending && self.search_shown() {
+            self.rerun_search(cx);
+        }
+    }
 
     /// Starts a bounded, cancellable read of the first search page.
     pub fn search_meetings(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
@@ -2752,12 +2774,10 @@ impl AppState {
     }
 
     /// Refreshes the Meetings search, deferring text searches while Meetings
-    /// is off-route so background library churn never spawns hidden CLI
-    /// `broscribe search` subprocesses.
-    fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.search.query().text.is_some()
-            && !matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
-        {
+    /// is off-route or under Settings, so background library churn never
+    /// spawns hidden CLI `broscribe search` subprocesses.
+    pub(crate) fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.search.query().text.is_some() && !self.search_shown() {
             self.search.cancel();
             self.search_refresh_pending = true;
         } else {
@@ -4529,5 +4549,41 @@ license = "MIT"
         cx.run_until_parked();
         assert_eq!(search_calls.load(Ordering::SeqCst), 2);
         assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Speaker rechecks, review settings and imports defer it too.
+        let import = |s: &mut AppState, cx: &mut Context<AppState>| {
+            let runs = crate::views::import_sheet::ImportRuns::global(cx);
+            let request = crate::views::import_sheet::ImportRequest {
+                kind: broscribe_core::schema::ImportKind::Meeting,
+                path: "/synthetic/one.wav".into(),
+                handling: broscribe_core::schema::Handling::Copy,
+                language: None,
+                title: None,
+                date: None,
+                participants: Vec::new(),
+                manifest: false,
+            };
+            s.start_imports(vec![request], &runs, cx);
+        };
+        let review = |s: &mut AppState, cx: &mut Context<AppState>| {
+            let mut config = s.config().clone();
+            config.set_review_min_speech_s(9.0).unwrap();
+            s.set_config(config, cx);
+        };
+        type Refresh<'a> = &'a dyn Fn(&mut AppState, &mut Context<AppState>);
+        let refreshes: [(&str, Refresh<'_>); 3] = [
+            ("recheck", &|s, cx| s.recheck_committed(cx)),
+            ("review setting", &review),
+            ("import", &import),
+        ];
+        for (index, (what, refresh)) in refreshes.into_iter().enumerate() {
+            state.update(cx, |s, cx| s.navigate(Route::Today, cx));
+            state.update(cx, refresh);
+            cx.run_until_parked();
+            assert_eq!(search_calls.load(Ordering::SeqCst), 2 + index, "{what}");
+            state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
+            cx.run_until_parked();
+            assert_eq!(search_calls.load(Ordering::SeqCst), 3 + index, "{what}");
+        }
     }
 }

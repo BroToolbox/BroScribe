@@ -1081,14 +1081,16 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(settings) = &self.settings {
-            settings.update(cx, |view, cx| view.set_embedded_active(true, cx));
-        }
         if self.settings_open {
             return;
         }
         self.enter_settings(window, cx);
-        if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
+        if let Some(settings) = self.settings.clone() {
+            let page = settings.update(cx, |view, cx| {
+                let follow_up = crate::views::settings::SettingsPageFollowUp::None;
+                view.on_enter_embedded(None, follow_up, false, window, cx);
+                view.current_page()
+            });
             self.reveal_settings_page_if_changed(page, window);
         }
         self.sync_sidebar_targets(cx);
@@ -1173,9 +1175,6 @@ impl MainWindow {
         self.state.update(cx, |state, _| {
             state.cover_meeting(window.window_handle(), false)
         });
-        self.library.update(cx, |view, cx| {
-            view.set_covered_by_settings(false, window, cx)
-        });
         let route = self.state.read(cx).route().clone();
         self.activity.sync(&route, window, cx);
         self.sync_live_active(window, cx);
@@ -1192,15 +1191,24 @@ impl MainWindow {
         self.update_window_title(window, cx);
         cx.notify();
         if let Some(action) = pending {
+            // The destination first: a Meetings list it replaces is not shown.
             self.run_pending_leave_action(action, window, cx);
+            self.uncover_library(window, cx);
             return;
         }
+        self.uncover_library(window, cx);
         if let Some(focus) = prior_focus {
             focus.focus(window, cx);
             Self::restore_missing_focus(window, cx);
         } else {
             self.focus_on_open(window, cx);
         }
+    }
+
+    fn uncover_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library.update(cx, |view, cx| {
+            view.set_covered_by_settings(false, window, cx)
+        });
     }
 
     fn restore_missing_focus(window: &mut Window, cx: &mut Context<Self>) {
@@ -1247,6 +1255,7 @@ impl MainWindow {
             }
             PendingLeaveAction::Route(route) => {
                 self.go(route, cx);
+                self.uncover_library(window, cx);
                 self.sync_sidebar_targets(cx);
                 self.sync_route(window, cx);
                 self.focus_on_open(window, cx);

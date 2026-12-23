@@ -463,7 +463,7 @@ pub(crate) fn action_list(
     query: &ActionQuery,
     page: Option<&CursorRequest>,
 ) -> Result<(Vec<ActionItem>, Value)> {
-    let (items, mut value) = index.read_snapshot(|| {
+    let (items, mut value) = index.read_snapshot_without_vectors(|| {
         let mut value =
             json!({ "meetings_without_summary": index.count_meetings_without_summary()? });
         let items = if let Some(request) = page {

@@ -7,7 +7,7 @@ use crate::i18n::{self, Key, Locale};
 
 use super::agents::AiToolsPrivacyState;
 use super::integrations::CalendarsPrivacyState;
-use super::providers::{CloudAiPrivacyState, cloud_ai_privacy_state};
+use super::providers::{CloudAiPrivacyState, cloud_ai_privacy};
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::update::UpdatesPrivacyState;
 use super::*;
@@ -171,17 +171,6 @@ impl SettingsView {
             ))
     }
 
-    #[cfg(test)]
-    pub(super) fn render_privacy_sections(&self, cx: &mut Context<Self>) -> Div {
-        let locale = i18n::locale(cx);
-        kit::stack()
-            .items_stretch()
-            .gap(kit::SPACE_6)
-            .child(self.render_privacy_local_section(locale, cx))
-            .child(self.render_privacy_optional_section(locale, cx))
-            .child(self.render_privacy_people_section(locale, cx))
-    }
-
     fn render_privacy_local_section(&self, locale: Locale, cx: &App) -> Div {
         let card = settings_card(cx)
             .child(privacy_local_row(
@@ -270,11 +259,7 @@ impl SettingsView {
 
     fn render_privacy_optional_section(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
-        let cloud_ai = cloud_ai_privacy_state(
-            config,
-            self.providers.read(cx),
-            self.search_providers.read(cx),
-        );
+        let (cloud_ai, providers_page) = cloud_ai_privacy(config, self.providers.read(cx));
         let tools_state = self.agents.read(cx).privacy_summary();
         let calendars_state = self.integrations.read(cx).privacy_summary();
         let updates_state = self
@@ -296,11 +281,6 @@ impl SettingsView {
             i18n::t_in(locale, Key::SettingsPrivacyBadgeWhenAsked),
         );
 
-        let providers_page = super::providers::cloud_ai_privacy_target(
-            config,
-            self.providers.read(cx),
-            self.search_providers.read(cx),
-        );
         let providers_open = self.privacy_open_button(
             Button::new("privacy-open-providers"),
             providers_page,

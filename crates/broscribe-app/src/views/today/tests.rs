@@ -133,6 +133,54 @@ mod cases {
         }
     }
 
+    #[test]
+    fn my_items_follow_the_profile_files_before_the_index() {
+        use broscribe_core::schema::{Meeting, Person, Source};
+        use broscribe_core::{PersonId, index::Index, paths::PERSON_MD};
+
+        let (dir, edited) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lib = Library::open(dir.path()).unwrap();
+        let edited = Library::open(edited.path()).unwrap();
+        let mut people =
+            ["Arden Example", "Robin Example"].map(|name| Person::new(PersonId::random(), name));
+        people[0].is_self = true;
+        let now = Utc::now().fixed_offset();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now);
+        meeting.enrichment = serde_json::from_value(json!({
+            "provider": "synthetic",
+            "created_at": now,
+            "actions": [
+                {"id": "a", "text": "Water the garden", "owner_name": "Arden Example"},
+                {"id": "b", "text": "Order seeds", "owner_name": "Robin Example"},
+                {"id": "c", "text": "Paint the gate", "owner_name": "Robin Example"},
+            ],
+        }))
+        .unwrap();
+        lib.write(|tx| {
+            for person in &people {
+                tx.save_person(person)?;
+            }
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+        let mine = || {
+            let rows = LibraryRows::read(&lib, &Config::default(), false).unwrap();
+            rows.actions.total
+        };
+        assert_eq!(mine(), 1);
+
+        // The profiles change outside BroScribe, so nothing asks for a repair.
+        for person in &mut people {
+            person.is_self = !person.is_self;
+            edited.write(|tx| tx.save_person(person)).unwrap();
+            let file = |lib: &Library| lib.person_dir(&person.id).join(PERSON_MD);
+            std::fs::copy(file(&edited), file(&lib)).unwrap();
+        }
+        assert_eq!(mine(), 2);
+    }
+
     #[gpui::test]
     fn fresh_profile_mounts_today_in_the_main_window(cx: &mut TestAppContext) {
         use crate::ui::MainWindow;
