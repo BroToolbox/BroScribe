@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use broscribe_core::activity::CleanupReceipt;
 use broscribe_core::config::{Config, Thresholds, UiSpeakerNaming};
@@ -39,7 +40,7 @@ use broscribe_core::learning::{InFlight, evidence_fingerprint};
 use broscribe_core::library::MeetingLookup;
 use broscribe_core::ops::SpeakerState;
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
+use broscribe_core::queue::{ActiveJobSnapshot, CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
 use broscribe_core::schema::{Assignment, Meeting, Person, ProcessingStatus};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, ops};
 use broscribe_readers::alignment::RangeEmbeddings;
@@ -273,6 +274,11 @@ fn normalize_new_people<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EVIDENCE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The voice evidence of one model, held in memory between short writes.
 pub(crate) struct Evidence {
     model: String,
@@ -297,6 +303,8 @@ impl Evidence {
     /// promotion, forget…) since it was read or this run last wrote.
     /// Returns whether it was reloaded.
     pub(crate) fn check(&mut self, lib: &Library) -> Result<bool> {
+        #[cfg(test)]
+        EVIDENCE_CHECKS.set(EVIDENCE_CHECKS.get() + 1);
         if evidence_fingerprint(lib)? == self.expected {
             return Ok(false);
         }
@@ -465,47 +473,26 @@ impl<'a> Meetings<'a> {
     }
 }
 
+/// How long one write goes on visiting meetings that need no change: others
+/// can write soon, and unchanged sweeps take few locks.
+pub(crate) const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
+
 /// Under the caller's library write: reads meeting `id` as stored now
 /// (found through the pass's `meetings`), checks it is `done` and idle
-/// (ignoring [`IGNORED_BUSY`] jobs), refreshes `evidence` when someone else
-/// changed it ([`Evidence::check`]) and plans it ([`plan_meeting`]).
+/// (ignoring [`IGNORED_BUSY`] jobs) and plans it ([`plan_meeting`]). The
+/// caller read `active_jobs` and checked `evidence` ([`Evidence::check`]) in
+/// this same write, which has changed nothing since.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
     tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
-    evidence: &mut Evidence,
+    evidence: &Evidence,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
-) -> Result<Visit> {
-    visit_with_active_jobs(
-        tx,
-        meetings,
-        id,
-        evidence,
-        thresholds,
-        live,
-        activity_mode,
-        kept_captions,
-        None,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn visit_with_active_jobs(
-    tx: &WriteTx<'_>,
-    meetings: &Meetings<'_>,
-    id: &MeetingId,
-    evidence: &mut Evidence,
-    thresholds: Option<&Thresholds>,
-    live: &broscribe_core::config::LiveConfig,
-    activity_mode: UiSpeakerNaming,
-    kept_captions: &mut Option<PathBuf>,
-    active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
-    evidence_checked: bool,
+    active_jobs: &ActiveJobSnapshot,
 ) -> Result<Visit> {
     let lib = tx.library();
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
@@ -517,17 +504,10 @@ pub(crate) fn visit_with_active_jobs(
     if meeting.processing.status != ProcessingStatus::Done {
         return Ok(Visit::Skipped);
     }
-    let idle = match active_jobs {
-        Some(snapshot) => snapshot.check_meeting_idle_except(&meeting, IGNORED_BUSY),
-        None => Queue::open(lib.root())?.check_meeting_idle_except(&meeting, IGNORED_BUSY),
-    };
-    match idle {
+    match active_jobs.check_meeting_idle_except(&meeting, IGNORED_BUSY) {
         Ok(()) => {}
         Err(Error::LibraryBusy(_)) => return Ok(Visit::Busy),
         Err(e) => return Err(e),
-    }
-    if !evidence_checked {
-        evidence.check(lib)?;
     }
     let invitees = lib.invitees_for_suggestions();
     let mut vp_cache = HashMap::new();
@@ -1063,90 +1043,105 @@ fn re_resolve_remaining(
     let mut evidence = Evidence::load(lib, model)?;
     let mut bindings = CaptionBindings::new();
     let meetings = Meetings::list(lib)?;
-    for (id, approved) in targets {
-        let done = lib.write(|tx| {
+    let mut targets = targets.into_iter().peekable();
+    while targets.peek().is_some() {
+        lib.write(|tx| {
             let lib = tx.library().clone();
-            let mut kept = None;
-            let visit = visit(
-                tx,
-                &meetings,
-                &id,
-                &mut evidence,
-                thresholds,
-                live,
-                activity_mode,
-                &mut kept,
-            )?;
-            kept_captions.extend(kept);
-            if let Some(approved) = &approved {
-                bindings.retain(|_, bound| {
-                    lib.load_person(&bound.profile.id)
-                        .as_ref()
-                        .is_ok_and(|p| *p == bound.profile)
-                });
-                let unchanged = match &visit {
-                    Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
-                    // Report the job or the folder that prevents this write.
-                    Visit::Busy | Visit::Unreadable(_) => true,
-                    _ => false,
-                };
-                if !unchanged {
-                    return Ok(Some(MeetingPlan::preview_changed(id.clone())));
-                }
-            }
-            match visit {
-                Visit::Skipped | Visit::Unchanged => Ok(None),
-                Visit::Busy => Ok(Some(MeetingPlan::busy(id.clone()))),
-                Visit::Unreadable(e) => Err(e),
-                Visit::Planned(plan) => {
-                    let mut summary = plan.summary();
-                    // Recorded before any file is written (see
-                    // `repair_interrupted`).
-                    let checkpoint = in_flight_path(lib.root());
-                    if checkpoint
-                        .try_exists()
-                        .map_err(|e| Error::io_at(&checkpoint, e))?
-                    {
-                        // Another command may have crashed after admission.
-                        // Leave its durable checkpoint for the next recovery.
-                        return Err(Error::LibraryBusy(
-                            "an interrupted speaker recheck needs recovery".into(),
-                        ));
-                    }
-                    fsutil::write_json_atomic(
-                        &checkpoint,
-                        &InFlight {
-                            meeting_id: id.clone(),
-                            source: false,
-                            changes: plan.changes.clone(),
-                            search_confirmation: search_confirmation.map(str::to_owned),
-                            search_revision: Some(plan.window_revision()),
-                            publication: Some(plan.publication()?),
-                        },
-                    )?;
-                    let mut index = Index::open(tx.root())?;
-                    let created = approved.is_some().then(|| plan.captions.created.clone());
-                    publish(tx, &mut index, *plan, search_confirmation)?;
-                    if let Some(created) = created {
-                        bind_created_people(
-                            &mut bindings,
-                            &id,
-                            created.iter().map(|p| lib.load_person(&p.id)),
-                        )?;
-                    }
-                    summary.search_publication =
-                        crate::vectors::indexed_publication(tx, &index, &id)?;
-                    summary.retention_publication = Some(match &summary.search_publication {
-                        Some(revision) => revision.clone(),
-                        None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+            // No one else writes during this write: one read of the queue and
+            // of the voice evidence serves its visits.
+            let active_jobs = Queue::open(lib.root())?.active_jobs()?;
+            evidence.check(&lib)?;
+            let mut started: Option<Instant> = None;
+            while started.is_none_or(|at| at.elapsed() < MAX_FAST_BATCH_TIME)
+                && let Some((id, approved)) = targets.next()
+            {
+                started.get_or_insert_with(Instant::now);
+                let mut kept = None;
+                let visit = visit(
+                    tx,
+                    &meetings,
+                    &id,
+                    &evidence,
+                    thresholds,
+                    live,
+                    activity_mode,
+                    &mut kept,
+                    &active_jobs,
+                )?;
+                kept_captions.extend(kept);
+                if let Some(approved) = &approved {
+                    bindings.retain(|_, bound| {
+                        lib.load_person(&bound.profile.id)
+                            .as_ref()
+                            .is_ok_and(|p| *p == bound.profile)
                     });
-                    remove_in_flight(&checkpoint)?;
-                    evidence.own_write(&lib)?;
-                    Ok(Some(summary))
+                    let unchanged = match &visit {
+                        Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
+                        // Report the job or the folder that prevents this write.
+                        Visit::Busy | Visit::Unreadable(_) => true,
+                        _ => false,
+                    };
+                    if !unchanged {
+                        out.push(MeetingPlan::preview_changed(id));
+                        continue;
+                    }
+                }
+                match visit {
+                    Visit::Skipped | Visit::Unchanged => {}
+                    Visit::Busy => out.push(MeetingPlan::busy(id)),
+                    Visit::Unreadable(e) => return Err(e),
+                    Visit::Planned(plan) => {
+                        let mut summary = plan.summary();
+                        // Recorded before any file is written (see
+                        // `repair_interrupted`).
+                        let checkpoint = in_flight_path(lib.root());
+                        if checkpoint
+                            .try_exists()
+                            .map_err(|e| Error::io_at(&checkpoint, e))?
+                        {
+                            // Another command may have crashed after admission.
+                            // Leave its durable checkpoint for the next recovery.
+                            return Err(Error::LibraryBusy(
+                                "an interrupted speaker recheck needs recovery".into(),
+                            ));
+                        }
+                        fsutil::write_json_atomic(
+                            &checkpoint,
+                            &InFlight {
+                                meeting_id: id.clone(),
+                                source: false,
+                                changes: plan.changes.clone(),
+                                search_confirmation: search_confirmation.map(str::to_owned),
+                                search_revision: Some(plan.window_revision()),
+                                publication: Some(plan.publication()?),
+                            },
+                        )?;
+                        let mut index = Index::open(tx.root())?;
+                        let created = approved.is_some().then(|| plan.captions.created.clone());
+                        publish(tx, &mut index, *plan, search_confirmation)?;
+                        if let Some(created) = created {
+                            bind_created_people(
+                                &mut bindings,
+                                &id,
+                                created.iter().map(|p| lib.load_person(&p.id)),
+                            )?;
+                        }
+                        summary.search_publication =
+                            crate::vectors::indexed_publication(tx, &index, &id)?;
+                        summary.retention_publication = Some(match &summary.search_publication {
+                            Some(revision) => revision.clone(),
+                            None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                        });
+                        remove_in_flight(&checkpoint)?;
+                        evidence.own_write(&lib)?;
+                        out.push(summary);
+                        // The queue and the evidence are no longer those read.
+                        break;
+                    }
                 }
             }
+            Ok(())
         })?;
-        out.extend(done);
     }
     CleanupReceipt::publish_saved_captions(lib, &kept_captions);
     // The recovered row, when present, stays first.
@@ -1180,6 +1175,17 @@ mod tests {
             merge: None,
             auto_merge: None,
         }
+    }
+
+    #[test]
+    fn meetings_that_need_no_change_share_one_check_of_the_voice_evidence() {
+        let fx = Fixture::new();
+        crate::testutil::add_other_meetings(&fx.lib, 12);
+        let before = super::EVIDENCE_CHECKS.get();
+        let plans = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert!(plans.is_empty());
+        // One per write; a slow machine may need more than one write.
+        assert!(super::EVIDENCE_CHECKS.get() - before < 12);
     }
 
     /// Every folder (`None`) and file (its bytes) under `root`.
