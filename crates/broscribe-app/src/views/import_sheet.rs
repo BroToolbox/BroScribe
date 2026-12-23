@@ -1970,11 +1970,9 @@ impl ImportSheet {
             return;
         }
         let before = self.paths.len();
-        for path in paths {
-            if !self.paths.contains(&path) {
-                self.paths.push(path);
-            }
-        }
+        let mut seen: std::collections::HashSet<_> = self.paths.iter().cloned().collect();
+        self.paths
+            .extend(paths.into_iter().filter(|path| seen.insert(path.clone())));
         if before != self.paths.len() {
             if before == 0 {
                 // Settings can change while the empty page is open. Start a
@@ -2747,6 +2745,40 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn only_a_changed_run_rebuilds_the_activity_rows(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let feed = state.read_with(cx, |state, _| state.activity().clone());
+        let runs = cx.update(ImportRuns::global);
+        let add = |path: &str, cx: &mut gpui::TestAppContext| {
+            let request = ImportRequest {
+                kind: broscribe_core::schema::ImportKind::Meeting,
+                path: path.into(),
+                handling: Handling::Copy,
+                title: None,
+                date: None,
+                language: None,
+                participants: Vec::new(),
+                manifest: false,
+            };
+            runs.update(cx, |runs, cx| runs.add(request, cx));
+            cx.run_until_parked();
+        };
+        let rows = |cx: &mut gpui::TestAppContext| feed.read_with(cx, |feed, _| feed.items().len());
+        add("one.wav", cx);
+        assert_eq!(rows(cx), 1);
+        // Without its rows, the feed shows whether they are built again.
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items("imports", Vec::new(), cx)
+        });
+        cx.update(|cx| ImportRuns::request_dialog(vec!["dropped.wav".into()], cx));
+        cx.run_until_parked();
+        assert_eq!(rows(cx), 0);
+        add("two.wav", cx);
+        assert_eq!(rows(cx), 2);
     }
 
     #[gpui::test]
