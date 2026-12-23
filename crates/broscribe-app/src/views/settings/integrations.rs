@@ -734,10 +734,19 @@ pub struct IntegrationsModel {
     /// The Google catalog, valid for the account generation it names; a newer
     /// selection keeps it.
     pub google_catalog: Option<GoogleCalendarCatalog>,
+    /// The Google sign-in, by generation, that the open question to sign out and revoke
+    /// is about.
+    google_revoke: Option<u64>,
     generation: u64,
     ticket: u64,
 }
 impl IntegrationsModel {
+    /// The generation of the current Google sign-in.
+    fn google_sign_in(&self) -> Option<u64> {
+        let state = &self.statuses.get(&IntegrationId::Google)?.state;
+        (state.status != AccountStatus::SignedOut).then_some(state.generation)
+    }
+
     /// Saves the Google client secret for the configured client; the secret goes
     /// only on stdin.
     pub fn save_secret_command(secret: &str) -> Result<(Vec<OsString>, Vec<u8>), Key> {
@@ -1502,12 +1511,13 @@ impl IntegrationsView {
         self.advanced = false;
         self.drop_drafts();
     }
-    /// Typed credentials never outlive the page being shown.
+    /// Typed credentials and the question to revoke never outlive the page being shown.
     fn drop_drafts(&mut self) {
         self.clients.clear();
         self.instructions_open.clear();
         self.details.clear();
         self.google_secret = None;
+        self.model.google_revoke = None;
     }
     /// Direct-provider inputs, created only while their forms are shown.
     fn direct_open(&self) -> bool {
@@ -1626,7 +1636,6 @@ impl IntegrationsView {
         .detach();
         cx.notify();
     }
-    /// A browser sign-in of `card` under a new attempt ID the view can cancel.
     /// Runs a command that was built, or tells its card why it could not be.
     fn run_built(
         &mut self,
@@ -1642,6 +1651,7 @@ impl IntegrationsView {
             }
         }
     }
+    /// A browser sign-in of `card` under a new attempt ID the view can cancel.
     fn sign_in(
         &mut self,
         card: Card,
@@ -3160,6 +3170,7 @@ impl IntegrationsView {
                 if window.has_active_dialog(cx) {
                     return;
                 }
+                this.model.google_revoke = this.model.google_sign_in();
                 this.open_confirmation(
                     |locale| {
                         let mut spec = ConfirmSpec::new(
@@ -3186,6 +3197,11 @@ impl IntegrationsView {
                     window,
                     cx,
                     move |this, cx| {
+                        // The dialog can outlive its page and its sign-in.
+                        let asked = this.model.google_revoke.take();
+                        if asked.is_none() || asked != this.model.google_sign_in() {
+                            return;
+                        }
                         this.run(
                             Operation::new(Card::provider(id), Action::SignOutRevoke),
                             ["integrations", "logout", id.as_str(), "--revoke-at-google"]
@@ -5374,6 +5390,32 @@ mod tests {
         cx.simulate_click(cancel.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!marker.exists(), "Cancel sends nothing");
+
+        for replaced in [false, true] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let open = cx.debug_bounds("integration-revoke-open-google").unwrap();
+            cx.simulate_click(open.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            view.update(cx, |this, cx| {
+                if replaced {
+                    let mut status = google_secret_status("active", Some(true));
+                    status["integrations"][0]["state"]["generation"] = json!(4);
+                    this.model.apply_statuses(status).unwrap();
+                } else {
+                    this.deactivate(cx);
+                }
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let confirm = cx
+                .debug_bounds("integration-revoke-confirm-google")
+                .unwrap();
+            cx.simulate_click(confirm.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                !marker.exists(),
+                "A question about a hidden page or another sign-in sends nothing"
+            );
+        }
 
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let open = cx.debug_bounds("integration-revoke-open-google").unwrap();

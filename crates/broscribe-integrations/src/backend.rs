@@ -361,10 +361,12 @@ impl Backend<'_> {
             |url| {
                 let condition = if_none_match.filter(|_| first_page);
                 let (page, tag) = self.get_json_conditional(url, token, condition)?;
-                etag = tag
-                    .filter(valid)
-                    .or_else(|| page.as_ref().and_then(|p| text(p, "etag")).filter(valid))
-                    .filter(|_| first_page);
+                etag = if first_page {
+                    tag.filter(valid)
+                        .or_else(|| page.as_ref().and_then(|p| text(p, "etag")).filter(valid))
+                } else {
+                    None
+                };
                 first_page = false;
                 not_modified = page.is_none();
                 Ok(page)
