@@ -1283,23 +1283,41 @@ fn refuse_indexing(lib: &Library, id: &str) {
         .unwrap();
 }
 
+/// The meetings whose index rows still link Ana or hold a voice vector.
+fn indexed(lib: &Library) -> BTreeSet<MeetingId> {
+    let db = index_db(lib);
+    let mut rows = db
+        .prepare(
+            "SELECT meeting_id FROM speakers WHERE person_id = ?1 OR check_evidence IS NOT NULL
+             UNION SELECT meeting_id FROM utterances WHERE person_id = ?1",
+        )
+        .unwrap();
+    rows.query_map([ANA], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|id| mid(&id.unwrap()))
+        .collect()
+}
+
+fn ana_heard(meeting_id: &str, day: u32) -> Meeting {
+    let mut meeting = ana_named(meeting_id, day);
+    meeting.speakers[0].centroid = Some(Centroid::new(MODEL, &basis(0), 3));
+    meeting
+}
+
 #[test]
 fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
     for step in ["meeting.json", "meeting.md", "index commit"] {
-        for retry_first in [false, true] {
-            let case = format!("{step}, retry first {retry_first}");
-            let (_tmp, lib) = three_meetings();
-            let indexed = || -> BTreeSet<MeetingId> {
-                let db = index_db(&lib);
-                let mut rows = db
-                    .prepare("SELECT meeting_id FROM speakers WHERE person_id = ?1")
-                    .unwrap();
-                rows.query_map([ANA], |row| row.get::<_, String>(0))
-                    .unwrap()
-                    .map(|id| mid(&id.unwrap()))
-                    .collect()
-            };
-            assert_eq!(indexed().len(), 3);
+        for (repair_first, rebuild_due) in [(false, false), (false, true), (true, false)] {
+            let case = format!("{step}, repair {repair_first}, rebuild due {rebuild_due}");
+            let ana = Person::new(pid(ANA), "Ana Example");
+            let (_tmp, lib) = setup(
+                vec![(ana, vec![basis(0)])],
+                vec![ana_heard(MA, 1), ana_heard(MB, 2), ana_heard(MC, 3)],
+            );
+            if rebuild_due {
+                keep_a_rebuild_due(&lib);
+            }
+            assert_eq!(indexed(&lib).len(), 3);
             if step == "index commit" {
                 refuse_indexing(&lib, MC);
             } else {
@@ -1307,30 +1325,65 @@ fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
             }
             let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
             forget().unwrap_err();
-            let exposed = || &showing(&lib, "Ana Example") | &indexed();
+            let exposed = || &showing(&lib, "Ana Example") | &indexed(&lib);
             assert!(!exposed().is_empty(), "{case}");
             assert!(listed(&lib).is_superset(&exposed()), "{case}");
-            let target = crate::cleanup::Target::Person(pid(ANA));
-            let entry = crate::cleanup::pending_entry(lib.root(), &target).unwrap();
-            assert!(entry.is_some(), "{case}: the forget can be retried");
 
             if step == "index commit" {
                 index_db(&lib).execute_batch("DROP TRIGGER stop").unwrap();
             }
-            let repair = || lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
-            if !retry_first {
-                repair();
+            if repair_first {
+                lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
             }
             forget().unwrap();
-            assert!(listed(&lib).is_superset(&exposed()), "{case}");
-            repair();
             assert_eq!(exposed(), BTreeSet::new(), "{case}");
-            assert!(Index::health(lib.root()).unwrap().is_current(), "{case}");
+            assert_eq!(listed(&lib), BTreeSet::new(), "{case}");
             for (file, bytes) in library_files(&lib) {
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
             }
         }
+    }
+}
+
+#[test]
+fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
+    // The second group of 20 is the one that cannot be indexed.
+    let ids: Vec<_> = (0..21).map(|n| format!("m-{n:06x}")).collect();
+    for voice_only in [false, true] {
+        let ana = Person::new(pid(ANA), "Ana Example");
+        let meetings = ids.iter().map(|id| ana_heard(id, 1)).collect();
+        let (_tmp, lib) = setup(vec![(ana, vec![basis(0)])], meetings);
+        let vectors = || -> i64 {
+            index_db(&lib)
+                .query_row(
+                    "SELECT COUNT(*) FROM speakers WHERE check_evidence IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(vectors(), 21);
+        let forget = || {
+            with_index(&lib, |tx, index| {
+                if voice_only {
+                    forget_voice(tx, index, ANA)
+                } else {
+                    forget_person(tx, index, ANA)
+                }
+            })
+        };
+        refuse_indexing(&lib, &ids[20]);
+        for _ in 0..2 {
+            assert_eq!(forget().unwrap_err().code(), crate::cleanup::PENDING);
+            assert_eq!(vectors(), 1, "voice only {voice_only}");
+            assert_eq!(listed(&lib), BTreeSet::from([mid(&ids[20])]));
+        }
+        index_db(&lib).execute_batch("DROP TRIGGER stop").unwrap();
+        forget().unwrap();
+        assert_eq!(vectors(), 0, "voice only {voice_only}");
+        assert_eq!(indexed(&lib).is_empty(), !voice_only, "a name stays");
+        assert!(Index::health(lib.root()).unwrap().is_current());
     }
 }
 

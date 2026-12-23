@@ -5307,6 +5307,8 @@ fn forget(
     let lib = tx.library().clone();
     let root = tx.root().to_owned();
     crate::cleanup::fenced(&root, || {
+        // Read before this forget lists its own meetings.
+        let left_listed = Index::pending_review_meetings(&root);
         let planned =
             crate::cleanup::decide(|| plan_forget(&lib, id, person, anonymise, true, photos))?;
         let (removal, rest) = planned.unzip(|plan| {
@@ -5361,6 +5363,20 @@ fn forget(
                 crate::manual_actions::after_owner_change(tx, index);
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
+            // An earlier attempt can have stopped between a meeting's record
+            // and its Markdown or index rows. The record may no longer name
+            // the person, so only the repair list finds it. One that cannot
+            // be repaired keeps the forget pending.
+            for left in &left_listed? {
+                if outcome.meetings_changed.contains(left) {
+                    continue;
+                }
+                match tx.meeting_dir(left) {
+                    Ok(dir) => Index::repair_meeting(tx, &lib.load_meeting_at(&dir)?, &dir)?,
+                    Err(Error::NotFound(_)) => drop(index.remove_meeting(tx, left)?),
+                    Err(error) => return Err(error),
+                }
+            }
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
             outcome.left_in_place = copies;
             outcome.voiceprints_deleted = voiceprints;
