@@ -808,8 +808,9 @@ impl PeopleView {
         .detach();
     }
 
-    /// The Undo `undo_id` of `person` finished: its offer ends either way,
-    /// and the outcome shows only while that person is still shown.
+    /// The Undo `undo_id` of `person` finished. Its offer ends, unless it
+    /// failed and can be tried again. The outcome shows only while that person
+    /// is still shown.
     pub(super) fn finish_undo(
         &mut self,
         person: &PersonId,
@@ -822,9 +823,18 @@ impl PeopleView {
             .as_ref()
             .is_some_and(|undo| undo.undo_id == undo_id && &undo.person == person);
         if current {
-            self.undo = None;
+            let retry = result.as_ref().is_err_and(|error| {
+                // Core refuses these for good.
+                !matches!(
+                    error.code.as_str(),
+                    "stale_person" | "undo_unavailable" | "not_found"
+                )
+            });
+            // With its full time: the first timer can have run out meanwhile.
+            self.undo = retry.then(|| Self::offer_undo(person.clone(), undo_id.to_owned(), cx));
         }
         let restored = result.is_ok();
+        let stale = matches!(&result, Err(e) if e.code == "stale_person");
         if current && self.selected.as_ref() == Some(person) {
             self.message_kind = if restored {
                 StatusKind::Done
@@ -836,7 +846,7 @@ impl PeopleView {
                 Err(error) => PeopleMessage::UndoFailed(error),
             });
         }
-        if restored {
+        if restored || stale {
             self.reload(cx);
         }
         cx.notify();

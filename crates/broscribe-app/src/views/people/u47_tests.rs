@@ -827,6 +827,55 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_contact_undo_stays_until_it_worked_or_never_can(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let a = Person::new(PersonId::random(), "Amira Fiction");
+    save_people(&lib, &[&a]);
+    let answers = Arc::new(std::sync::Mutex::new(vec![
+        Err("undo_unavailable"),
+        Ok(()),
+        Err("busy"),
+    ]));
+    let next = answers.clone();
+    let state = state_with_fake_cli(
+        dir.path(),
+        lib,
+        move |req, _| {
+            if req.joined().contains("people undo-edit")
+                && let Err(code) = next.lock().unwrap().pop().unwrap()
+            {
+                return Err(CliError::new(code, "synthetic"));
+            }
+            Ok(serde_json::json!({}))
+        },
+        cx,
+    );
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1040.)));
+    select(&people, &a, &mut visual);
+    let offer = |visual: &mut VisualTestContext| {
+        people.update(visual, |view, cx| {
+            view.undo = Some(PeopleView::offer_undo(a.id.clone(), "pu-u47".into(), cx));
+            view.message = Some(PeopleMessage::Saved(PersonLabel::Name(a.name.clone())));
+            cx.notify();
+        })
+    };
+    let offered =
+        |visual: &VisualTestContext| people.read_with(visual, |view, _| view.undo.is_some());
+    offer(&mut visual);
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(offered(&visual), "busy");
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(!offered(&visual), "done");
+    offer(&mut visual);
+    click(&mut visual, "person-undo-edit", Role::Button);
+    assert!(!offered(&visual), "refused for good");
+    assert!(answers.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
 fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
