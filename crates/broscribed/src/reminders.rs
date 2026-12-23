@@ -25,6 +25,7 @@ use chrono::{DateTime, Days, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Shared, config_or_default_shared, lock};
+use crate::integrations::CalendarRead;
 
 /// Watermarks of fired reminders inside the data folder.
 pub const STATE_FILE: &str = "notification-state.json";
@@ -171,26 +172,57 @@ fn withdraw(s: &Shared, mut stale: impl FnMut(&CalendarReminder) -> bool) {
     }
 }
 
-/// An occurrence a reminder of `lead` minutes is due for at `now`.
+/// A meeting a reminder is due for.
 #[derive(Debug, PartialEq)]
 struct Due<'a> {
-    key: String,
-    event_id: String,
     event: &'a CalendarEvent,
+    /// Its event IDs ([`CalendarRead::ids`]).
+    ids: Vec<String>,
 }
 
-/// The occurrences due at `now`: from `lead` minutes before the start to
+impl Due<'_> {
+    /// The watermarks of a reminder `lead` minutes ahead, one per ID.
+    fn keys(&self, lead: u8) -> impl Iterator<Item = String> {
+        let start = self.event.start.timestamp();
+        self.ids
+            .iter()
+            .map(move |id| format!("{id}|{start}|{lead}"))
+    }
+}
+
+/// The copy that speaks for every copy of an occurrence: one naming the app, if
+/// any does. `None` when copies disagree on the app or the times, or none is left.
+fn agreed_copy<'a>(events: &'a [CalendarEvent], event_id: &str) -> Option<&'a CalendarEvent> {
+    let mut copies = events
+        .iter()
+        .filter(|event| event.recording_policy_id().as_deref() == Some(event_id));
+    let mut agreed = copies.next()?;
+    for copy in copies {
+        if (copy.start, copy.end) != (agreed.start, agreed.end)
+            || (copy.app.is_some() && agreed.app.is_some() && copy.app != agreed.app)
+        {
+            return None;
+        }
+        if agreed.app.is_none() && copy.app.is_some() {
+            agreed = copy;
+        }
+    }
+    Some(agreed)
+}
+
+/// The meetings due at `now`: from `lead` minutes before the start to
 /// [`CALENDAR_GRACE`] after it (never past the end), one per occurrence and
-/// start, never one already fired.
+/// start, never one already fired or whose copies disagree. Marks them as
+/// fired under every ID, also when one of its IDs already was.
 fn due<'a>(
-    events: &'a [CalendarEvent],
+    read: &'a CalendarRead,
     lead: u8,
     now: DateTime<Utc>,
-    fired: &BTreeMap<String, DateTime<Utc>>,
+    fired: &mut BTreeMap<String, DateTime<Utc>>,
 ) -> Vec<Due<'a>> {
     let lead_delta = TimeDelta::minutes(i64::from(lead));
     let mut out: Vec<Due<'a>> = Vec::new();
-    for event in events {
+    for event in &read.cache.events {
         if event.end <= event.start
             || now < event.start - lead_delta
             || now >= (event.start + CALENDAR_GRACE).min(event.end)
@@ -200,15 +232,19 @@ fn due<'a>(
         let Some(event_id) = event.recording_policy_id() else {
             continue;
         };
-        let key = format!("{event_id}|{}|{lead}", event.start.timestamp());
-        if fired.contains_key(&key) || out.iter().any(|due| due.key == key) {
+        let ids = read.ids(&event_id);
+        if out.iter().any(|due| due.ids == ids) {
             continue;
         }
-        out.push(Due {
-            key,
-            event_id,
-            event,
-        });
+        let Some(event) = agreed_copy(&read.cache.events, &event_id) else {
+            continue;
+        };
+        let due = Due { event, ids };
+        let repeated = due.keys(lead).any(|key| fired.contains_key(&key));
+        fired.extend(due.keys(lead).map(|key| (key, event.start)));
+        if !repeated {
+            out.push(due);
+        }
     }
     out
 }
@@ -233,17 +269,9 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
             .marks
             .calendar
             .retain(|_, start| now < *start + CALENDAR_KEEP);
-        let mut changed = reminders.marks.calendar.len() != before_len;
-        let due: Vec<_> = due(&read.cache.events, lead, now, &reminders.marks.calendar);
-        for due in &due {
-            let prev = reminders
-                .marks
-                .calendar
-                .insert(due.key.clone(), due.event.start);
-            if prev != Some(due.event.start) {
-                changed = true;
-            }
-        }
+        let kept = reminders.marks.calendar.len();
+        let due = due(&read, lead, now, &mut reminders.marks.calendar);
+        let changed = kept != before_len || reminders.marks.calendar.len() != kept;
         if changed {
             reminders.save();
         }
@@ -253,7 +281,7 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
         // Decide once per due key. Recheck the policy if the user presses Record.
         if s.capturing()
             || s.has_detection_ask()
-            || check_reminder_policy(s, &due.event_id, due.event.app.as_deref(), read.incomplete)
+            || check_reminder_policy(s, &due.ids, due.event.app.as_deref(), read.incomplete)
                 .is_err()
         {
             continue;
@@ -261,7 +289,7 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
         let reminder = CalendarReminder {
             data_dir: s.cfg.data_dir.clone(),
             library: s.lib.root().to_owned(),
-            event_id: due.event_id.clone(),
+            event_id: due.ids[0].clone(),
             title: due.event.title.clone(),
             app: due.event.app.clone(),
             start: due.event.start,
@@ -297,11 +325,11 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
 /// Only an explicit choice with a complete calendar read can lift app Off.
 fn check_reminder_policy(
     s: &Shared,
-    event_id: &str,
+    ids: &[String],
     app: Option<&str>,
     incomplete: bool,
 ) -> Result<(), IpcError> {
-    let choice = crate::calendar::read_policy(s, event_id).map_err(|_| {
+    let choice = crate::calendar::read_policy(s, ids).map_err(|_| {
         IpcError::new(
             "event_policy_unavailable",
             "BroScribe couldn't check this meeting's recording choice. Start the recording yourself.",
@@ -333,18 +361,19 @@ fn app_off(s: &Shared, app: Option<&str>) -> bool {
 }
 
 /// The reminder's occurrence as the calendar cache has it now: same
-/// occurrence, same start, not yet ended. A cancelled occurrence has left
-/// the cache; a moved one starts elsewhere.
+/// occurrence and start, still naming the app the reminder showed, not yet
+/// ended, its copies agreeing.
+/// A cancelled occurrence has left the cache; a moved one starts elsewhere.
 fn current_occurrence<'a>(
-    events: &'a [CalendarEvent],
+    read: &'a CalendarRead,
     reminder: &CalendarReminder,
     now: DateTime<Utc>,
 ) -> Option<&'a CalendarEvent> {
-    events.iter().find(|event| {
+    agreed_copy(&read.cache.events, &read.ids(&reminder.event_id)[0]).filter(|event| {
         event.start == reminder.start
+            && (reminder.app.is_none() || event.app == reminder.app)
             && now < event.end
             && event.end > event.start
-            && event.recording_policy_id().as_deref() == Some(reminder.event_id.as_str())
     })
 }
 
@@ -404,9 +433,9 @@ fn calendar_notice(
 
 /// Checks a Record answer to `reminder` again and gives the start it makes.
 /// A reminder of another profile or library, an expired one, one answered
-/// while something records or starts, one whose occurrence was cancelled or
-/// moved in the calendar cache, or one whose effective policy is now "Don't
-/// record" starts nothing. Install and maintenance holds are checked by the
+/// while something records or starts, one whose occurrence was cancelled,
+/// moved or no longer names the same app in the calendar cache, or one whose
+/// effective policy is now "Don't record" starts nothing. Install and maintenance holds are checked by the
 /// start itself. Reads the calendar cache: call it off the async runtime.
 pub(crate) fn admit_reminder_start(
     s: &Shared,
@@ -441,13 +470,14 @@ pub(crate) fn admit_reminder_start(
             )
         })?
         .0;
-    let Some(event) = current_occurrence(&read.cache.events, reminder, now) else {
+    let Some(event) = current_occurrence(&read, reminder, now) else {
         return Err(IpcError::new(
             "event_changed",
-            "This meeting was cancelled or moved. Start the recording yourself.",
+            "This meeting was cancelled or changed. Start the recording yourself.",
         ));
     };
-    check_reminder_policy(s, &reminder.event_id, event.app.as_deref(), read.incomplete)?;
+    let ids = read.ids(&reminder.event_id);
+    check_reminder_policy(s, &ids, event.app.as_deref(), read.incomplete)?;
     Ok(RecordStartParams {
         title: event.title.clone(),
         app: event.app.clone(),
@@ -742,6 +772,13 @@ mod tests {
         .unwrap()
     }
 
+    fn read(events: &[CalendarEvent]) -> CalendarRead {
+        let mut read = CalendarRead::default();
+        read.cache.events = events.to_vec();
+        read.copies = read.cache.join_sources();
+        read
+    }
+
     fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, 2, h, m, s).unwrap()
     }
@@ -749,29 +786,31 @@ mod tests {
     #[test]
     fn calendar_reminders_fire_once_per_occurrence_and_lead_inside_their_window() {
         let start = at(10, 0, 0);
-        let events = vec![
+        let events = read(&[
             event("synthetic-a", start, 30),
             // A copy of the same occurrence counts once.
             event("synthetic-a", start, 30),
             event("synthetic-b", start + TimeDelta::hours(1), 30),
-        ];
+        ]);
         let mut fired = BTreeMap::new();
-        assert!(due(&events, 5, at(9, 54, 59), &fired).is_empty());
-        let first = due(&events, 5, at(9, 55, 0), &fired);
+        assert!(due(&events, 5, at(9, 54, 59), &mut fired).is_empty());
+        let first = due(&events, 5, at(9, 55, 0), &mut fired);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].event.ical_uid.as_deref(), Some("synthetic-a"));
-        fired.insert(first[0].key.clone(), start);
-        assert!(due(&events, 5, at(9, 58, 0), &fired).is_empty());
+        assert!(due(&events, 5, at(9, 58, 0), &mut fired).is_empty());
         // Another lead is another reminder; "at start" waits for the start.
-        assert!(due(&events, 0, at(9, 59, 59), &fired).is_empty());
-        assert_eq!(due(&events, 0, at(10, 0, 0), &fired).len(), 1);
+        assert!(due(&events, 0, at(9, 59, 59), &mut fired).is_empty());
+        assert_eq!(due(&events, 0, at(10, 0, 0), &mut fired).len(), 1);
         // A late pass still fires within the grace, never after it.
-        assert_eq!(due(&events, 1, at(10, 1, 59), &BTreeMap::new()).len(), 1);
-        assert!(due(&events, 1, at(10, 2, 0), &BTreeMap::new()).is_empty());
+        assert_eq!(
+            due(&events, 1, at(10, 1, 59), &mut BTreeMap::new()).len(),
+            1
+        );
+        assert!(due(&events, 1, at(10, 2, 0), &mut BTreeMap::new()).is_empty());
         // No stable occurrence ID, no reminder.
         let mut unstable = event("synthetic-c", start, 30);
         unstable.ical_uid = None;
-        assert!(due(&[unstable], 5, at(9, 57, 0), &BTreeMap::new()).is_empty());
+        assert!(due(&read(&[unstable]), 5, at(9, 57, 0), &mut BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -912,22 +951,117 @@ mod tests {
             expires_at: start + REMINDER_VALID,
         };
         assert!(
-            current_occurrence(std::slice::from_ref(&current), &reminder, at(10, 5, 0)).is_some()
+            current_occurrence(
+                &read(std::slice::from_ref(&current)),
+                &reminder,
+                at(10, 5, 0)
+            )
+            .is_some()
         );
         // Shortened to already ended: ignored as no longer active.
         let mut shortened = current.clone();
         shortened.end = start + TimeDelta::minutes(5);
-        assert!(current_occurrence(&[shortened], &reminder, at(10, 5, 0)).is_none());
+        assert!(current_occurrence(&read(&[shortened]), &reminder, at(10, 5, 0)).is_none());
         // Cancelled: gone from the cache.
-        assert!(current_occurrence(&[], &reminder, at(10, 5, 0)).is_none());
+        assert!(current_occurrence(&read(&[]), &reminder, at(10, 5, 0)).is_none());
         // Moved: same occurrence, another start.
         let mut moved = current.clone();
         moved.start += TimeDelta::minutes(30);
         moved.end += TimeDelta::minutes(30);
-        assert!(current_occurrence(&[moved], &reminder, at(10, 5, 0)).is_none());
+        assert!(current_occurrence(&read(&[moved]), &reminder, at(10, 5, 0)).is_none());
         // Another occurrence at the same time.
         let other = event("synthetic-b", start, 30);
-        assert!(current_occurrence(&[other], &reminder, at(10, 5, 0)).is_none());
+        assert!(current_occurrence(&read(&[other]), &reminder, at(10, 5, 0)).is_none());
+    }
+
+    #[test]
+    fn a_meeting_in_two_sources_reminds_once_whichever_can_be_read() {
+        let start = at(10, 0, 0);
+        let google = event("synthetic-a", start, 30);
+        let mac = CalendarEvent {
+            integration: broscribe_integrations::IntegrationId::SystemCalendar,
+            ical_uid: None,
+            ..event("local-a", start, 30)
+        };
+        let both = [mac.clone(), google.clone()];
+        // Whichever sources come and go, one reminder.
+        for reads in [
+            [&both[..1], &both[..], &both[1..]],
+            [&both[1..], &both[..], &both[..1]],
+            [&both[..], &both[..1], &both[1..]],
+        ] {
+            let mut fired = BTreeMap::new();
+            let posted = reads.map(|events| due(&read(events), 5, at(9, 57, 0), &mut fired).len());
+            assert_eq!(posted, [1, 0, 0]);
+        }
+        // Its Record still finds the meeting once the other source lists it.
+        let reminder = CalendarReminder {
+            data_dir: "data".into(),
+            library: "library".into(),
+            event_id: mac.recording_policy_id().unwrap(),
+            title: None,
+            app: Some("zoom".into()),
+            start,
+            expires_at: start + REMINDER_VALID,
+        };
+        assert!(current_occurrence(&read(&both), &reminder, at(10, 1, 0)).is_some());
+        // The provider's own copies disagree: the Mac's event still reminds.
+        let mut stale = google.clone();
+        stale.start -= TimeDelta::hours(1);
+        let events = read(&[google, stale, mac]);
+        let posted = due(&events, 5, at(9, 57, 0), &mut BTreeMap::new());
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].event.id, "local-a");
+    }
+
+    #[test]
+    fn copies_disagreeing_on_the_app_or_times_neither_remind_nor_record() {
+        let start = at(10, 0, 0);
+        let zoom = event("synthetic-a", start, 30);
+        let reminder = CalendarReminder {
+            data_dir: "data".into(),
+            library: "library".into(),
+            event_id: zoom.recording_policy_id().unwrap(),
+            title: None,
+            app: Some("zoom".into()),
+            start,
+            expires_at: start + REMINDER_VALID,
+        };
+        let reminded = |events: &[CalendarEvent]| -> Vec<Option<String>> {
+            due(&read(events), 5, at(9, 57, 0), &mut BTreeMap::new())
+                .iter()
+                .map(|due| due.event.app.clone())
+                .collect()
+        };
+        let recordable = |events: &[CalendarEvent]| {
+            current_occurrence(&read(events), &reminder, at(10, 1, 0)).is_some()
+        };
+        let copy = |change: fn(&mut CalendarEvent)| {
+            let mut copy = zoom.clone();
+            change(&mut copy);
+            [[zoom.clone(), copy.clone()], [copy, zoom.clone()]]
+        };
+        for conflict in [
+            copy(|copy| copy.app = Some("teams".into())),
+            copy(|copy| copy.end += TimeDelta::minutes(30)),
+            copy(|copy| copy.start -= TimeDelta::minutes(1)),
+        ] {
+            for events in conflict {
+                assert!(reminded(&events).is_empty(), "{events:?}");
+                assert!(!recordable(&events), "{events:?}");
+            }
+        }
+        // A copy without a meeting link contradicts nothing.
+        for events in copy(|copy| copy.app = None) {
+            assert_eq!(reminded(&events), [Some("zoom".to_owned())]);
+            assert!(recordable(&events));
+        }
+        // The app changed, or its copy is gone, after the reminder was posted.
+        for app in [Some("teams".to_owned()), None] {
+            let mut changed = zoom.clone();
+            changed.app = app;
+            assert!(!recordable(&[changed]));
+        }
     }
 
     #[test]
