@@ -6193,44 +6193,6 @@ fn system_audio_instructions(locale: Locale, host: HostPlatform) -> &'static str
     i18n::t_in(locale, key)
 }
 
-/// Saves the distinct non-empty lines of `text` to the word list, in order.
-pub(crate) fn save_word_list(
-    state: &Entity<AppState>,
-    text: &str,
-    cx: &App,
-) -> Option<Task<Result<Value, SetupCause>>> {
-    let words = terms(text);
-    if words.is_empty() {
-        return None;
-    }
-    let body = words.join("\n") + "\n";
-    let state = state.read(cx);
-    let cache_dir = state.paths().cache_dir.clone();
-    let cli = state.cli().clone();
-    Some(cx.background_executor().spawn(async move {
-        let dir = private_dir(&cache_dir, &unique_name("words", 0)).map_err(SetupCause::io)?;
-        let file = dir.join("words.txt");
-        let result = write_private_file(&file, body.as_bytes())
-            .map_err(SetupCause::io)
-            .and_then(|()| {
-                let mut a = args(["setup", "--non-interactive", "--words-file"]);
-                a.push(file.into());
-                cli.run_blocking(&a, ChildKind::Command)
-                    .map_err(SetupCause::Command)
-            });
-        remove_dir(&dir);
-        result
-    }))
-}
-
-fn terms(text: &str) -> Vec<&str> {
-    let mut seen = BTreeSet::new();
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && seen.insert(*l))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8466,15 +8428,6 @@ mod tests {
         }
         assert_eq!(r.samples.len(), 2000);
         assert!(r.full());
-    }
-
-    #[test]
-    fn terms_are_the_distinct_non_empty_lines() {
-        assert_eq!(
-            terms(" Synthetica \n\nKubernetes\nSynthetica\n  \n"),
-            ["Synthetica", "Kubernetes"]
-        );
-        assert!(terms("\n \n").is_empty());
     }
 
     /// Draws the window's current state.

@@ -161,6 +161,15 @@ pub(crate) fn try_update_config_result<T: Send + 'static>(
     })
 }
 
+/// Adds `words` to the word list by the config's own rules; how many were new.
+pub(crate) fn add_words(
+    state: &Entity<AppState>,
+    words: Vec<String>,
+    cx: &mut App,
+) -> Task<std::result::Result<usize, setup::SetupCause>> {
+    try_update_config_cause(state, move |config| config.add_hotwords(&words), cx)
+}
+
 const PREFERRED_LANGUAGES_CONTROL: &str = "preferred-languages";
 
 /// Even a refused removal must publish the fresh list to both windows.
@@ -3151,21 +3160,24 @@ impl SettingsView {
     }
 
     fn save_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.words.read(cx).value().to_string();
+        // A pasted list separates its words in any of these ways, and the
+        // config takes no control character inside one.
+        let words: Vec<String> = text
+            .split(|c: char| matches!(c, ',' | ';' | '\u{2028}' | '\u{2029}') || c.is_control())
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if words.is_empty() {
+            let notice = SettingNotice::Failed(Key::SettingsSpeechWordEmpty);
+            self.report_setting("word-list", notice, cx);
+            return;
+        }
         if !self.begin_save("word-list", cx) {
             return;
         }
-        let text = self.words.read(cx).value().to_string();
-        // A pasted list separates its words in any of these ways.
-        let lines = text.replace([',', ';'], "\n");
-        let Some(task) = setup::save_word_list(&self.state, &lines, cx) else {
-            self.saving.remove("word-list");
-            self.setting_notices.insert(
-                "word-list",
-                SettingNotice::Failed(Key::SettingsSpeechWordEmpty),
-            );
-            cx.notify();
-            return;
-        };
+        let task = add_words(&self.state, words, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -3177,11 +3189,8 @@ impl SettingsView {
                             this.words
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
                         }
-                        reload_config(&this.state, cx).detach();
-                        this.setting_notices.insert(
-                            "word-list",
-                            SettingNotice::WordsAdded(saved["words_added"].as_u64().unwrap_or(0)),
-                        );
+                        this.setting_notices
+                            .insert("word-list", SettingNotice::WordsAdded(added as u64));
                     }
                     Err(cause) => {
                         this.setting_notices.insert(
@@ -13988,29 +13997,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 }
             ]
         });
-        let data_for_cli = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
         let list_for_cli = listing.clone();
         let cli = TestCli::fake(move |req, _| {
             let joined = req.full_joined();
             if joined.contains("models list") {
                 return Ok(list_for_cli.clone());
-            }
-            if joined.contains("--words-file")
-                && let Some(pos) = req.args.iter().position(|a| a == "--words-file")
-                && let Some(path) = req.args.get(pos + 1)
-            {
-                let text = std::fs::read_to_string(path).unwrap();
-                let (_, added) = Config::update(&data_for_cli, |c| {
-                    let saved = c.hotwords.len();
-                    for w in text.lines() {
-                        if !c.hotwords.iter().any(|existing| existing == w) {
-                            c.hotwords.push(w.to_owned());
-                        }
-                    }
-                    Ok(c.hotwords.len() - saved)
-                })
-                .unwrap();
-                return Ok(serde_json::json!({ "words_added": added }));
             }
             Ok(serde_json::json!({}))
         });
@@ -14054,10 +14045,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             assert_eq!(view.read(cx).words.read(cx).value(), "");
         });
 
-        // A pasted list keeps its lines and is one word per item.
+        // A pasted list is one word per item, and none is taken for a comment.
         for (pasted, saved) in [
-            ("Acorn Labs\nKite, Quill;Juniper", "3 words added."),
-            ("Kite", "Already in the word list."),
+            (
+                "Acorn Labs\nKite, Quill;Juniper\u{2028}#ops\tInfra",
+                "5 words added.",
+            ),
+            ("Kite, #OPS", "Already in the word list."),
         ] {
             visual.update(|window, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.into()));
@@ -14070,7 +14064,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 let data_dir = &state.read(cx).paths().data_dir;
                 assert_eq!(
                     Config::load(data_dir).unwrap().hotwords,
-                    ["Juniper", "Acorn Labs", "Kite", "Quill"]
+                    ["Juniper", "Acorn Labs", "Kite", "Quill", "#ops", "Infra"]
                 );
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert_eq!(tree.read(tree.find("status-word-list")).1, saved);

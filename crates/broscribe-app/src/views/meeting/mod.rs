@@ -18357,7 +18357,7 @@ mod lane_tests {
             "Call ACRON.",
             "Acrons wait for Acron.",
         ];
-        let (meeting, visual, _app, lib, s, dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
             for (segment, text) in meeting.segments.iter_mut().zip(said) {
                 segment.text = text.into();
             }
@@ -18410,10 +18410,22 @@ mod lane_tests {
         });
         assert_eq!(counted(visual), (0, 1));
 
-        // The new word reaches the Word list, and never a command line. Only
-        // an addition is announced.
-        for (added, said) in [(0, "Replaced 3 matches."), (1, "Word added.")] {
-            fixture::reply(dir.path(), json!({ "words_added": added }));
+        // The new word reaches the Word list. Only an addition is announced.
+        let data = app.read_with(visual, |state, _| state.paths().data_dir.clone());
+        for (words, said) in [
+            (&["acorn"][..], "Replaced 3 matches."),
+            (&[], "Word added."),
+        ] {
+            // Another window added it meanwhile, then took it out again.
+            let (config, ()) = Config::update(&data, |config| {
+                config.hotwords = words.iter().map(|&word| word.to_owned()).collect();
+                Ok(())
+            })
+            .unwrap();
+            if words.is_empty() {
+                app.update(visual, |state, cx| state.set_config(config, cx));
+                visual.run_until_parked();
+            }
             fixture::click_meeting_control(visual, "replace-add-word");
             visual.run_until_parked();
             meeting.read_with(visual, |view, cx| {
@@ -18421,12 +18433,7 @@ mod lane_tests {
                 assert_eq!(view.notice_text(notice, cx), said);
             });
         }
-        let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
-        assert!(
-            args.contains("setup --non-interactive --words-file"),
-            "{args}"
-        );
-        assert!(!args.contains("Acorn"), "{args}");
+        assert_eq!(Config::load(&data).unwrap().hotwords, ["Acorn"]);
 
         meeting.update_in(visual, |view, window, cx| {
             view.replay_edit(false, window, cx)

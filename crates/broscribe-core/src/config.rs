@@ -2205,6 +2205,18 @@ impl Config {
         self.hotwords.len() != count
     }
 
+    /// Adds recognition hints that aren't listed yet, without regard to case;
+    /// how many were new.
+    pub fn add_hotwords(&mut self, words: &[String]) -> Result<usize> {
+        let folded = |word: &String| word.trim().to_lowercase();
+        let mut listed: HashSet<String> = self.hotwords.iter().map(folded).collect();
+        let mut new = Self::normalize_hotwords(words)?;
+        new.retain(|word| listed.insert(folded(word)));
+        let added = new.len();
+        self.hotwords.append(&mut new);
+        Ok(added)
+    }
+
     /// Checks what [`Config::load`] would refuse, so no write leaves an
     /// unreadable file.
     fn validate(&self, path: &Path) -> Result<()> {
