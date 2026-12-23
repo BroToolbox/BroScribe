@@ -3862,6 +3862,9 @@ impl MeetingView {
             &form,
             window,
             move |view, _, ev: &ExportEvent, window, cx| {
+                if matches!(ev, ExportEvent::NotesChanged) {
+                    return view.reload(window, cx);
+                }
                 if let ExportEvent::Saved(path) = ev {
                     view.export_result = Some(path.clone());
                 }
@@ -16215,12 +16218,12 @@ mod lane_tests {
     #[gpui::test]
     fn export_modal_cancel_and_success_restore_the_export_opener(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
             fixture::fake_cli(dir.path()),
         );
-        fixture::reply(dir.path(), json!({ "sections":["transcript"] }));
+        let mut saved = lib.load_meeting(&synthetic.meeting).unwrap();
         app.update(cx, |state, cx| state.open_meeting(synthetic.meeting, cx));
         let (main, window) = fixture::meeting_test_shell(cx, app, gpui::size(px(1500.), px(650.)));
         let meeting = main.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
@@ -16257,6 +16260,28 @@ mod lane_tests {
             })
         });
         let out = dir.path().join("Synthetic export.md");
+        // Refused notes reload the page behind the dialog, without a watcher.
+        saved.notes_body = Some("Synthetic replacement".into());
+        lib.write(|tx| tx.save_meeting(&saved)).unwrap();
+        fixture::reply(
+            dir.path(),
+            json!({ "error": { "code": "notes_changed", "message": "changed" } }),
+        );
+        cx.simulate_new_path_selection({
+            let out = out.clone();
+            move |_| Some(out)
+        });
+        cx.run_until_parked();
+        visual.update(|_, cx| {
+            let page = meeting.read(cx);
+            assert_eq!(
+                page.data.as_ref().unwrap().meeting.notes_body,
+                saved.notes_body
+            );
+            assert!(page.export_form().is_some());
+        });
+        fixture::reply(dir.path(), json!({ "sections":["transcript"] }));
+        visual.update(|_, cx| form.update(cx, |form, cx| form.export(cx)));
         cx.simulate_new_path_selection(move |_| Some(out));
         cx.run_until_parked();
         draw(&mut visual);

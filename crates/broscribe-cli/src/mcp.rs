@@ -1775,6 +1775,7 @@ impl Server {
                     p.timestamps.unwrap_or(true),
                     p.include_saved_notes.unwrap_or(false),
                     p.include_timed_notes,
+                    None,
                 )?;
                 Ok(json!({
                     "content": doc.content,

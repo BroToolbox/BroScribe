@@ -2021,6 +2021,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Couldn't find an existing folder outside the BroScribe library.",
+  "export.notes_changed": "The saved notes changed or were deleted after you opened this window. Read them on the meeting's page, then open Export again.",
   "export.options": "Export options",
   "export.outside_library": "Choose an existing folder outside the BroScribe library.",
   "export.privacy": "The file contains the transcript. It stays on this computer unless you move or share it.",

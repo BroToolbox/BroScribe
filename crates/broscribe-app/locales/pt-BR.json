@@ -1967,6 +1967,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Não foi possível encontrar uma pasta existente fora da biblioteca do BroScribe.",
+  "export.notes_changed": "As notas salvas mudaram ou foram excluídas depois que você abriu esta janela. Leia-as na página da reunião e abra Exportar de novo.",
   "export.options": "Opções de exportação",
   "export.outside_library": "Escolha uma pasta existente fora da biblioteca do BroScribe.",
   "export.privacy": "O arquivo contém a transcrição. Ele fica neste computador, a menos que você o mova ou compartilhe.",

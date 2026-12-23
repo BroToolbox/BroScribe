@@ -4378,6 +4378,29 @@ fn export_spec_stdin_isolates_timed_and_saved_notes() {
         assert_eq!(&std::fs::read_to_string(&out).unwrap(), expected);
     }
 
+    // The app sends the revision it showed. Notes replaced meanwhile are refused
+    // and the destination keeps its content.
+    let args = ["export", id.as_str(), "--include", "notes", "--spec-stdin"];
+    let shown = f.cli_ok(&["show", id.as_str()])["notes_revision"].clone();
+    let spec =
+        json!({ "out": saved_only_out, "include_saved_notes": true, "saved_notes_revision": shown })
+            .to_string();
+    f.cli_stdin_ok(&args, &spec);
+    std::fs::write(&saved_only_out, "Earlier export").unwrap();
+    f.cli_stdin_ok(
+        &["meeting", "notes", id.as_str(), "--stdin"],
+        "Replacement private notes",
+    );
+    let (code, refused) = f.cli_stdin(&args, &spec);
+    assert_eq!(
+        (code, &refused["error"]["code"]),
+        (1, &json!("notes_changed"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved_only_out).unwrap(),
+        "Earlier export"
+    );
+
     // Default export (empty `include`) must still omit `notes_body` even if stdin
     // sends `include_saved_notes: true`.
     let default_out = out_dir.join("default.md");
@@ -4387,10 +4410,9 @@ fn export_spec_stdin_isolates_timed_and_saved_notes() {
     );
     let default_md = std::fs::read_to_string(&default_out).unwrap();
     assert!(default_md.contains("Timed observation"), "{default_md}");
-    assert!(
-        !default_md.contains(PRIVATE_SAVED_NOTE_SENTINEL),
-        "{default_md}"
-    );
+    for private in [PRIVATE_SAVED_NOTE_SENTINEL, "Replacement private notes"] {
+        assert!(!default_md.contains(private), "{default_md}");
+    }
 }
 
 #[test]
