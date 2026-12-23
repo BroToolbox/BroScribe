@@ -20,7 +20,7 @@ use chrono::{DateTime, FixedOffset};
 
 use crate::manifest::fold;
 
-pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
+fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
     let path = dir.join(broscribe_core::paths::MEETING_JSON);
     if !broscribe_core::cleanup::regular_file(&path).unwrap_or(false) {
         return None;
@@ -31,8 +31,9 @@ pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
 
 /// What a lookup compares of one meeting to find an import's or recording's
 /// own.
+#[derive(PartialEq)]
 pub(crate) struct KnownMeeting {
-    pub(crate) dir: PathBuf,
+    dir: PathBuf,
     /// `None` when the file changed while it was read: read it again.
     version: Option<FileVersion>,
     /// What a copy holds must not decide what the meeting accepts.
@@ -55,6 +56,23 @@ pub(crate) struct KnownMeetings {
     unreadable: Vec<(PathBuf, broscribe_core::Error)>,
 }
 
+impl KnownMeeting {
+    fn of(dir: PathBuf, version: Option<FileVersion>, meeting: &Meeting) -> Self {
+        let recording = meeting.recording.as_ref();
+        Self {
+            version,
+            home: is_meeting_home(&dir, &meeting.id),
+            dir,
+            id: meeting.id.clone(),
+            source: meeting.source,
+            source_id: meeting.source_id.clone(),
+            started_at: meeting.started_at,
+            sha256: recording.map(|r| r.sha256.clone()),
+            source_sha256: recording.and_then(|r| r.source_sha256.clone()),
+        }
+    }
+}
+
 impl KnownMeetings {
     pub(crate) fn refresh(&mut self, lib: &Library) -> Result<()> {
         let dirs = lib.list_meeting_dirs()?;
@@ -74,19 +92,8 @@ impl KnownMeetings {
             }
             match lib.load_meeting_without_segments_at(&dir) {
                 Ok(m) => {
-                    let (sha256, source_sha256) =
-                        m.recording.map(|r| (r.sha256, r.source_sha256)).unzip();
-                    self.meetings.push(KnownMeeting {
-                        version: version.filter(|v| meeting_json_version(&dir) == Some(*v)),
-                        home: is_meeting_home(&dir, &m.id),
-                        dir,
-                        id: m.id,
-                        source: m.source,
-                        source_id: m.source_id,
-                        started_at: m.started_at,
-                        sha256,
-                        source_sha256: source_sha256.flatten(),
-                    });
+                    let version = version.filter(|v| meeting_json_version(&dir) == Some(*v));
+                    self.meetings.push(KnownMeeting::of(dir, version, &m));
                 }
                 Err(error) => self.unreadable.push((dir, error)),
             }
@@ -94,9 +101,27 @@ impl KnownMeetings {
         Ok(())
     }
 
-    /// The first meeting `matches` accepts, in its own folder.
-    pub(crate) fn first(&self, matches: impl Fn(&KnownMeeting) -> bool) -> Option<&KnownMeeting> {
-        self.meetings.iter().find(|m| m.home && matches(m))
+    /// The first meeting `matches` accepts, in its own folder, and its place.
+    pub(crate) fn first(
+        &self,
+        matches: impl Fn(&KnownMeeting) -> bool,
+    ) -> Option<(usize, &KnownMeeting)> {
+        let mut meetings = self.meetings.iter().enumerate();
+        meetings.find(|(_, m)| m.home && matches(m))
+    }
+
+    /// Loads the meeting at `place`. `None` when its file no longer holds what
+    /// was compared: an equal version cannot prove that where file times are
+    /// coarse. The place then holds what the file does, to look again.
+    pub(crate) fn load(&mut self, lib: &Library, place: usize) -> Result<Option<Meeting>> {
+        let known = &self.meetings[place];
+        let meeting = lib.load_meeting_at(&known.dir)?;
+        let now = KnownMeeting::of(known.dir.clone(), known.version, &meeting);
+        if now == *known {
+            return Ok(Some(meeting));
+        }
+        self.meetings[place] = now;
+        Ok(None)
     }
 
     /// The first unreadable folder that may be the meeting sought: `judge`
@@ -126,8 +151,10 @@ impl KnownMeetings {
         judge: impl Fn(&Path) -> Result<Option<Suspicion>>,
     ) -> Result<Option<Meeting>> {
         self.refresh(lib)?;
-        if let Some(known) = self.first(matches) {
-            return lib.load_meeting_at(&known.dir).map(Some);
+        while let Some((place, _)) = self.first(&matches) {
+            if let Some(meeting) = self.load(lib, place)? {
+                return Ok(Some(meeting));
+            }
         }
         match self.suspect(judge)? {
             Some((dir, error, why)) => Err(why.refusal(dir, error, "this meeting")),
@@ -1487,6 +1514,18 @@ pub(crate) mod unreadable_lookup_tests {
         ] {
             assert_eq!(found.unwrap().unwrap().title.as_deref(), Some("Current"));
         }
+    }
+
+    #[test]
+    fn a_match_is_compared_again_with_the_file_it_loads() {
+        let fixture = Fixture::new();
+        crate::testutil::add_other_meetings(&fixture.lib, 1);
+        let mut known = KnownMeetings::default();
+        known.refresh(&fixture.lib).unwrap();
+        // As if the file had changed under an equal version.
+        known.meetings[0].sha256 = Some("a".repeat(64));
+        let found = known.find_by_sha(&fixture.lib, &"a".repeat(64), 1);
+        assert_eq!(found.unwrap(), None);
     }
 
     #[test]

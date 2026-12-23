@@ -470,13 +470,14 @@ fn check_canonical_match(
     }
 }
 
-/// The meeting of manifest entry `hash` and `source_id` among `known`, refusing
-/// one that conflicts with another meeting or that an unreadable folder may be.
-fn entry_meeting<'k>(
-    known: &'k KnownMeetings,
+/// The place among `known` of the meeting of manifest entry `hash` and
+/// `source_id`, refusing one that conflicts with another meeting or that an
+/// unreadable folder may be.
+fn entry_meeting(
+    known: &KnownMeetings,
     hash: &EntryHash,
     source_id: Option<&str>,
-) -> Result<Option<&'k KnownMeeting>> {
+) -> Result<Option<usize>> {
     let hashes: Vec<&str> = std::iter::once(&hash.sha256)
         .chain(&hash.legacy)
         .map(String::as_str)
@@ -485,12 +486,12 @@ fn entry_meeting<'k>(
     let by_sha = known.first(|m| same(&m.sha256) || same(&m.source_sha256));
     let by_source = source_id.and_then(|sid| known.first(|m| manifest_source_id(m) == Some(sid)));
     check_canonical_match(
-        by_sha.map(|m| (&m.id, manifest_source_id(m))),
-        by_source.map(|m| &m.id),
+        by_sha.map(|(_, m)| (&m.id, manifest_source_id(m))),
+        by_source.map(|(_, m)| &m.id),
         source_id,
         known.suspect(|dir| unreadable_suspicion(dir, hash, &hashes, source_id))?,
     )?;
-    Ok(by_sha)
+    Ok(by_sha.map(|(place, _)| place))
 }
 
 /// The model of a speaker centroid that is not `model`, if any.
@@ -1611,9 +1612,12 @@ impl Run<'_, '_> {
     ) -> Result<Option<Meeting>> {
         let mut known = self.known.borrow_mut();
         known.refresh(lib)?;
-        entry_meeting(&known, hash, source_id)?
-            .map(|found| lib.load_meeting_at(&found.dir))
-            .transpose()
+        while let Some(place) = entry_meeting(&known, hash, source_id)? {
+            if let Some(meeting) = known.load(lib, place)? {
+                return Ok(Some(meeting));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a live process holds the job's lease.
