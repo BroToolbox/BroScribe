@@ -1676,6 +1676,53 @@ fn sources_entry(fx: &Fixture, track: Option<usize>) -> ManifestMeeting {
     e
 }
 
+/// Without its track, a hint of several files stays on the old voice model.
+#[test]
+fn hints_of_several_files_name_their_track() {
+    let fx = Fixture::new();
+    let mut e = sources_entry(&fx, None);
+    for (source, name) in e.sources.iter_mut().zip(["Ana Example", "Bea Example"]) {
+        source.person_hint = Some(crate::manifest::SourcePersonHint {
+            name: Some(name.into()),
+            email: None,
+            is_self: false,
+        });
+    }
+    let m = manifest(Vec::new(), vec![e]);
+    import_manifest(&fx.env(), &mut models(), &m, &BatchOptions::default()).unwrap();
+    let mut tracks = BTreeSet::new();
+    for person in fx.lib.list_people().unwrap() {
+        for print in fx.lib.load_voiceprints(&person.id).unwrap().embeddings {
+            tracks.insert((person.name.clone(), print.source.speaker_track));
+        }
+    }
+    let expected = [("Ana Example", "t0"), ("Bea Example", "t1")];
+    let expected = expected.map(|(name, track)| (name.into(), Some(track.into())));
+    assert_eq!(tracks, expected.into());
+}
+
+/// Transcript turns join two stretches of speech over whatever is between them.
+#[test]
+fn hints_of_a_saved_meeting_use_its_saved_speech() {
+    let fx = Fixture::new();
+    let file = fx.wav("call.wav", &[(Some(1), 6.0), (Some(2), 4.0)]);
+    let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+    let mut meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+    meeting.speakers[0].clean_speech = vec![[0.0, 2.0], [4.0, 6.0]];
+    fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let hints = [("Ana Example", (0.0, 6.0)), ("Bea Example", (6.0, 10.0))];
+    let hints = hints.map(|(name, range)| hint(Some(name), false, &[range]));
+    let mut e = entry(0, &file, 1, hints.into());
+    e.source_id = None;
+    let m = manifest(Vec::new(), vec![e]);
+    let s = import_manifest(&fx.env(), &mut models(), &m, &BatchOptions::default()).unwrap();
+    assert_eq!(s.existing, 1, "{:?}", s.failed);
+    let prints = hint_prints(&fx.lib).into_iter();
+    let ana = prints.filter(|(name, ..)| name == "Ana Example");
+    let ranges: Vec<_> = ana.map(|(_, _, start, end, _)| (start, end)).collect();
+    assert_eq!(ranges, [(0, 2000), (4000, 6000)]);
+}
+
 #[test]
 fn null_and_zero_default_track_are_one_recording_including_legacy_hashes() {
     let fx = Fixture::new();
@@ -1860,6 +1907,7 @@ fn me_forgotten_during_pair_analysis_is_never_published_from_the_stale_pass() {
             sha: "synthetic-me".into(),
             start: 0.0,
             end: 4.0,
+            track: None,
         },
     );
     fx.lib
