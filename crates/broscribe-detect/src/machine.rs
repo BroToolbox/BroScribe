@@ -98,7 +98,8 @@ struct Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rearm {
     AppRule,
-    Occurrence(String),
+    /// Every event ID of the occurrence.
+    Occurrence(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -223,8 +224,15 @@ pub enum PolicyChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicySample {
     pub choice: PolicyChoice,
-    pub occurrence_id: Option<String>,
+    /// Every event ID of the linked occurrence; empty without one.
+    pub occurrence_ids: Vec<String>,
     pub detected_at: SystemTime,
+}
+
+/// Whether two ID lists name one occurrence. A calendar source that appears or goes
+/// away during a call changes its list, but leaves one ID to recognise it by.
+pub fn same_occurrence(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|id| b.contains(id))
 }
 
 #[derive(Debug, Default)]
@@ -273,7 +281,7 @@ impl DetectionMachine {
     pub fn update_off_held(
         &mut self,
         app_id: &str,
-        occurrence: &str,
+        occurrence: &[String],
         choice: Option<PolicyChoice>,
     ) {
         let Some(state) = self.states.get_mut(app_id) else {
@@ -290,11 +298,9 @@ impl DetectionMachine {
         };
         // A later calendar window must not take over a call already associated
         // with another occurrence. An early join can still have no ID.
-        if sample
-            .as_ref()
-            .and_then(|s| s.occurrence_id.as_deref())
-            .is_some_and(|id| id != occurrence)
-        {
+        if sample.as_ref().is_some_and(|s| {
+            !s.occurrence_ids.is_empty() && !same_occurrence(&s.occurrence_ids, occurrence)
+        }) {
             return;
         }
         match choice {
@@ -304,9 +310,10 @@ impl DetectionMachine {
                 };
             }
             Some(PolicyChoice::Override(_)) => {
-                *rearm = Some(Rearm::Occurrence(occurrence.to_owned()))
+                *rearm = Some(Rearm::Occurrence(occurrence.to_vec()))
             }
-            _ if matches!(rearm, Some(Rearm::Occurrence(id)) if id == occurrence) => {
+            _ if matches!(rearm, Some(Rearm::Occurrence(ids)) if same_occurrence(ids, occurrence)) =>
+            {
                 *rearm = rule_raised.then_some(Rearm::AppRule);
             }
             _ => {}
@@ -622,7 +629,7 @@ fn advance(
                         if current.choice == PolicyChoice::IncompleteCalendar {
                             return None;
                         }
-                        let eligible = current.occurrence_id.as_deref() == Some(expected.as_str())
+                        let eligible = same_occurrence(&current.occurrence_ids, expected)
                             && matches!(current.choice, PolicyChoice::Override(_));
                         if !eligible {
                             *rearm = rule_raised.then_some(Rearm::AppRule);
@@ -643,14 +650,16 @@ fn advance(
                             {
                                 Some(sample.clone())
                             }
-                            Some(original) if original.occurrence_id.is_some() => {
+                            Some(original) if !original.occurrence_ids.is_empty() => {
                                 // Apply the app rule to the existing call. A different
                                 // meeting's Auto must never lift this call above it.
                                 match event_policy(&rule.id) {
                                     Some(current)
-                                        if current.occurrence_id == original.occurrence_id
-                                            || current.choice
-                                                == PolicyChoice::IncompleteCalendar =>
+                                        if same_occurrence(
+                                            &current.occurrence_ids,
+                                            &original.occurrence_ids,
+                                        ) || current.choice
+                                            == PolicyChoice::IncompleteCalendar =>
                                     {
                                         Some(current)
                                     }
@@ -1210,8 +1219,10 @@ mod tests {
                 .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
                     choice.map(|choice| PolicySample {
                         choice,
-                        occurrence_id: (choice != PolicyChoice::IncompleteCalendar)
-                            .then(|| "synthetic-occurrence".into()),
+                        occurrence_ids: match choice {
+                            PolicyChoice::IncompleteCalendar => Vec::new(),
+                            _ => vec!["synthetic-occurrence".into()],
+                        },
                         detected_at: SystemTime::UNIX_EPOCH,
                     })
                 });
@@ -1335,7 +1346,7 @@ mod tests {
                         calls.set(calls.get() + 1);
                         choice.map(|choice| PolicySample {
                             choice,
-                            occurrence_id: Some("synthetic-occ".into()),
+                            occurrence_ids: vec!["synthetic-occ".into()],
                             detected_at: SystemTime::UNIX_EPOCH,
                         })
                     },
@@ -1438,8 +1449,11 @@ mod tests {
             Some(PolicyChoice::Cap(Policy::Auto)),
             false,
         );
-        tl.machine
-            .update_off_held("teams", "next", Some(PolicyChoice::Override(Policy::Auto)));
+        tl.machine.update_off_held(
+            "teams",
+            &["next".into()],
+            Some(PolicyChoice::Override(Policy::Auto)),
+        );
         let sightings = BTreeMap::from([("teams".into(), held(TitleState::NotRequired))]);
         let events = tl.machine.step_with_event_policy(
             tl.t0 + S * 3600,
@@ -1449,7 +1463,7 @@ mod tests {
             |_| {
                 Some(PolicySample {
                     choice: PolicyChoice::Override(Policy::Auto),
-                    occurrence_id: Some("next".into()),
+                    occurrence_ids: vec!["next".into()],
                     detected_at: SystemTime::UNIX_EPOCH + S * 3600,
                 })
             },
@@ -1473,14 +1487,14 @@ mod tests {
             }
             tl.machine.update_off_held(
                 "teams",
-                "synthetic-occurrence",
+                &["synthetic-occurrence".into()],
                 Some(PolicyChoice::Override(Policy::Auto)),
             );
             if !rule_first {
                 assert!(reclassify(&mut tl, &[("teams", Policy::Ask)], None).is_empty());
             }
             tl.machine
-                .update_off_held("teams", "synthetic-occurrence", None);
+                .update_off_held("teams", &["synthetic-occurrence".into()], None);
             assert_eq!(tl.machine.pending_rearm("teams"), Some(&Rearm::AppRule));
             let sightings = BTreeMap::from([("teams".into(), held(TitleState::NotRequired))]);
             let events = tl.machine.step_with_event_policy(
@@ -1491,7 +1505,7 @@ mod tests {
                 |_| {
                     Some(PolicySample {
                         choice: PolicyChoice::Override(Policy::Auto),
-                        occurrence_id: Some("next".into()),
+                        occurrence_ids: vec!["next".into()],
                         detected_at: SystemTime::UNIX_EPOCH + S,
                     })
                 },
@@ -1536,7 +1550,7 @@ mod tests {
         let (mut tl, _) = start_with("zoom", Policy::Off, TitleState::NotRequired, None, false);
         tl.machine.update_off_held(
             "zoom",
-            "synthetic-occurrence",
+            &["synthetic-occurrence".into()],
             Some(PolicyChoice::Override(Policy::Auto)),
         );
         tl.machine.dismiss("zoom");
@@ -1571,7 +1585,7 @@ mod tests {
                         calls.set(calls.get() + 1);
                         choice.map(|choice| PolicySample {
                             choice,
-                            occurrence_id: Some("synthetic-occ".into()),
+                            occurrence_ids: vec!["synthetic-occ".into()],
                             detected_at: SystemTime::UNIX_EPOCH,
                         })
                     },
@@ -1623,7 +1637,7 @@ policy = "{policy}"
                     .step_with_event_policy(at, &tl.rules, &tl.overrides, &map, |_| {
                         Some(PolicySample {
                             choice: PolicyChoice::Override(Policy::Auto),
-                            occurrence_id: Some("synthetic-occurrence".into()),
+                            occurrence_ids: vec!["synthetic-occurrence".into()],
                             detected_at: SystemTime::UNIX_EPOCH,
                         })
                     })

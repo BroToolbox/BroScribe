@@ -1280,6 +1280,7 @@ impl broscribed::integrations::IntegrationMaintenance for CalendarTicks {
                 events: self.1.lock().unwrap().clone(),
             },
             incomplete: false,
+            copies: Vec::new(),
         })
     }
     fn reload(&self) -> std::result::Result<(), IpcError> {
