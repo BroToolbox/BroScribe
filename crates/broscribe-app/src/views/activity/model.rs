@@ -1879,8 +1879,9 @@ pub(crate) enum PendingPhase {
         cause: Option<String>,
         conflict_paths: Option<String>,
     },
-    /// Tier B: journal cannot be queued in this library until the user chooses
-    /// a library (`unknown == true`) or opens its owning library (`false`).
+    /// Tier B: journal cannot be queued in this library: it names none and can
+    /// only be discarded (`unknown == true`), or its owning library is not the
+    /// open one (`false`).
     /// Never presented as "Retrying" or "tries again automatically".
     LibraryBlocked {
         unknown: bool,
