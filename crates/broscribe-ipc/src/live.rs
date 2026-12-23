@@ -728,8 +728,9 @@ pub enum SpeakersEvent {
         busy_ms: u64,
     },
     Window(SpeakerWindow),
-    /// Audio of `track` in this range was never analysed (backlog skipped,
-    /// journal gap); the recording itself is unaffected.
+    /// Audio of `track` in this range was never analysed: backlog skipped, or
+    /// a chunk that is gone or no longer the one recorded. It promises
+    /// nothing about the recording, whose final pass leaves out such a chunk.
     Gap {
         track: Track,
         from_sample: u64,
@@ -877,7 +878,7 @@ pub enum LiveIdentityStatus {
         elapsed_ms: u64,
     },
     Ready,
-    /// Running, but older audio was skipped to catch up.
+    /// Running, but some audio was skipped ([`SpeakersEvent::Gap`]).
     Behind,
     /// The worker failed and restarts; turns are track-only meanwhile.
     Restarting {

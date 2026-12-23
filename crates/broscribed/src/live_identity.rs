@@ -529,7 +529,6 @@ impl LivePreview {
                 }
             }
         }
-        *lock(&self.input) = None;
         self.set_identity(LiveIdentityStatus::Idle, self.epoch());
     }
 

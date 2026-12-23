@@ -495,7 +495,7 @@ pub(crate) struct WorkerProcess {
 impl WorkerProcess {
     pub(crate) fn spawn(mut cmd: Command) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
         #[cfg(test)]
-        test_support::may_start("process")?;
+        test_support::may_start(0)?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -520,7 +520,7 @@ impl WorkerProcess {
         work: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         #[cfg(test)]
-        test_support::may_start(name)?;
+        test_support::may_start(self.threads.len() + 1)?;
         let admission = Arc::clone(admission);
         self.threads.push(
             std::thread::Builder::new()
@@ -582,17 +582,6 @@ fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
     };
     let stdin = NonBlockingStdin::new(stdin)?;
 
-    let queue = Arc::clone(&run.queue);
-    let bus = run.bus.clone();
-    let session_id = run.session_id.clone();
-    let keepalive = run.settings.keepalive;
-    let stopped = Arc::clone(&worker.sender_stop);
-    worker
-        .process
-        .thread("live-sender", &run.admission, move || {
-            send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped);
-        })?;
-
     let bus = run.bus.clone();
     let session_id = run.session_id.clone();
     let life = Arc::clone(&worker.life);
@@ -610,6 +599,19 @@ fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
                 preview.as_deref(),
             );
             life.output_ended.notify_one();
+        })?;
+
+    // Last: from here on the queue's audio is this worker's, so nothing may
+    // fail after it.
+    let queue = Arc::clone(&run.queue);
+    let bus = run.bus.clone();
+    let session_id = run.session_id.clone();
+    let keepalive = run.settings.keepalive;
+    let stopped = Arc::clone(&worker.sender_stop);
+    worker
+        .process
+        .thread("live-sender", &run.admission, move || {
+            send_frames(stdin, &session_id, &queue, &bus, keepalive, &stopped);
         })?;
     Ok(worker)
 }
@@ -862,14 +864,17 @@ pub(crate) mod test_support {
     use super::WorkerCommand;
 
     thread_local! {
-        /// The start step that fails next on this thread.
-        pub(crate) static FAILS_TO_START: std::cell::Cell<&'static str> =
-            const { std::cell::Cell::new("") };
+        /// The launch that fails next on this thread: 0 for the process,
+        /// then its threads in the order they start.
+        pub(crate) static FAILS_TO_START: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
     }
 
-    pub(super) fn may_start(step: &str) -> std::io::Result<()> {
-        if FAILS_TO_START.get() == step {
-            FAILS_TO_START.set("");
+    pub(super) fn may_start(launch: usize) -> std::io::Result<()> {
+        if FAILS_TO_START.get() == Some(launch) {
+            FAILS_TO_START.set(None);
+            // What started before it gets to run.
+            std::thread::sleep(std::time::Duration::from_millis(100));
             return Err(std::io::Error::other("synthetic start failure"));
         }
         Ok(())
@@ -1345,21 +1350,24 @@ mod tests {
                 }
             }
             assert_eq!(gaps, [(0, 200), (200, 300), (300, 400)], "{language}");
-            let bytes = std::fs::read(path).unwrap();
-            let mut r = bytes.as_slice();
-            let audio: Vec<u64> =
-                std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap())
-                    .filter_map(|f| match f {
-                        Frame::Audio(f) => Some(f.start_sample),
-                        _ => None,
-                    })
-                    .collect();
-            assert_eq!(audio, [400], "{language}");
+            assert_eq!(audio_starts(&path), [400], "{language}");
         }
     }
 
-    /// A start that fails after the sender thread ran leaves no thread or
-    /// process behind to take the frames queued for the next worker.
+    /// Where each audio frame a `save-stdin` worker received starts.
+    fn audio_starts(received: &std::path::Path) -> Vec<u64> {
+        let bytes = std::fs::read(received).unwrap();
+        let mut r = bytes.as_slice();
+        std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap())
+            .filter_map(|f| match f {
+                Frame::Audio(f) => Some(f.start_sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A start that fails at its last thread leaves nothing behind and took
+    /// none of the audio already queued: the next worker gets all of it.
     #[test]
     fn record_live_failed_start_leaves_the_queue_to_the_next_worker() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1371,11 +1379,16 @@ mod tests {
             LiveSettings::default(),
             Arc::new(|_: &str, _| {}),
         );
-        test_support::FAILS_TO_START.set("live-reader");
+        for i in 0..3 {
+            run.queue.push(frame(Track::Mic, i * 100, 100));
+        }
+        test_support::FAILS_TO_START.set(Some(2));
         assert!(spawn_worker(&run).is_err());
         assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
-        run.queue.push(frame(Track::Mic, 0, 100));
-        assert_eq!(run.queue.queued_samples(Track::Mic), 100);
+        run.queue.close();
+        let mut next = spawn_worker(&run).unwrap();
+        assert!(next.process.child.wait().unwrap().success());
+        assert_eq!(audio_starts(&received), [0, 100, 200]);
     }
 
     /// The supervisor looks as soon as a worker's output ends, not at its
@@ -1413,7 +1426,7 @@ mod tests {
         let marker = tmp.path().join("started");
         std::fs::write(&marker, "").unwrap();
         let worker = fixture.command(&["stopped", marker.to_str().unwrap(), &ready]);
-        test_support::FAILS_TO_START.set("process");
+        test_support::FAILS_TO_START.set(Some(0));
         let run = supervised(worker, LiveSettings::default(), Some(fixture));
         run.until(Duration::from_secs(10), |p| {
             matches!(
@@ -1422,7 +1435,7 @@ mod tests {
             )
         })
         .await;
-        test_support::FAILS_TO_START.set("");
+        test_support::FAILS_TO_START.set(None);
         let shown = run.finish().await;
         assert!(shown.iter().any(|(_, p)| p.is_available()), "{shown:?}");
     }

@@ -946,7 +946,7 @@ async fn record_live_speakers_failed_start_leaves_no_worker_behind() {
         )
         .unwrap(),
     );
-    crate::live::test_support::FAILS_TO_START.set("speakers-reader");
+    crate::live::test_support::FAILS_TO_START.set(Some(2));
     assert!(preview.spawn(&worker, tmp.path(), 1, &admission).is_err());
     assert!(lock(&preview.input).is_none());
     assert_eq!(Arc::strong_count(&admission), 1, "a thread still runs");

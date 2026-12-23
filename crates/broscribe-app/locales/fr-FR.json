@@ -1388,7 +1388,7 @@
   "panel.scope": "Identifie la personne sur cette ligne. Après la réunion, BroScribe peut l’identifier et apprendre à reconnaître sa voix si au moins deux lignes portent le même nom.",
   "panel.share.hide_failed": "Impossible de masquer les contrôles d’enregistrement pendant le partage d’écran. La fenêtre risque d’être visible.",
   "panel.share.show_failed": "Impossible de désactiver le masquage pendant le partage d’écran. Les contrôles d’enregistrement restent masqués dans les partages compatibles.",
-  "panel.speaker.behind": "L’analyse des voix rattrape son retard. Une partie de l’audio précédent a été ignorée. L’enregistrement se poursuit normalement.",
+  "panel.speaker.behind": "L’analyse des voix en direct a ignoré une partie de l’audio. Les lignes concernées peuvent indiquer seulement Moi ou Autres.",
   "panel.speaker.loading": "Chargement des modèles de voix. En attendant, les lignes indiquent Moi ou Autres.",
   "panel.speaker.off": "L’identification en direct est désactivée dans les réglages. Les lignes indiquent seulement Moi ou Autres. L’enregistrement et la transcription en direct continuent.",
   "panel.speaker.restart": "L’analyse des voix s’est arrêtée et redémarre. {reason} En attendant, les lignes indiquent Moi ou Autres. L’enregistrement se poursuit normalement.",

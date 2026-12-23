@@ -1388,7 +1388,7 @@
   "panel.scope": "Names this line now. After the meeting, BroScribe can name the speaker and learn their voice when at least two lines agree.",
   "panel.share.hide_failed": "Couldn’t hide Recording controls from screen sharing. The window may be visible in the share.",
   "panel.share.show_failed": "Couldn’t turn off screen-sharing exclusion. Recording controls are still hidden in supported shares.",
-  "panel.speaker.behind": "Speaker analysis is catching up. Some older audio was skipped. Recording is unaffected.",
+  "panel.speaker.behind": "Live speaker analysis skipped some audio. Those lines may show only Me / Others.",
   "panel.speaker.loading": "Loading the speaker models. Lines show Me and Others until they’re ready.",
   "panel.speaker.off": "Live speaker identification is off in Settings. Lines show Me / Others only. Recording and the live transcript go on.",
   "panel.speaker.restart": "Speaker analysis stopped and is restarting. {reason} Lines show Me / Others meanwhile. Recording is unaffected.",

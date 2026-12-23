@@ -1056,28 +1056,17 @@ fn record_live_tail_reads_closed_chunks_only_and_caps_memory() {
     assert_eq!(tail.poll(&dir, chunks, &placed, 0).unwrap().appended, 0);
 }
 
-/// A closed chunk replaced before the worker reads it is a reported gap:
-/// no voice comes from it, and the chunks after it keep their place.
-#[test]
-fn record_live_driver_reports_a_replaced_chunk_as_a_gap() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut j = journal(tmp.path());
-    let dir = j.dir().to_owned();
-    append(&mut j, 0.0, &[(200.0, 15.0)]);
-    j.finish(15_000_000_000, "user").unwrap();
-    // The second chunk becomes another voice of the same length.
-    let path = broscribe_capture::journal::chunk_path(&dir, CaptureTrack::System, 1);
+/// Overwrites closed chunk `seq` with another voice of the same length.
+fn replace_chunk(dir: &Path, seq: u64) {
+    let path = broscribe_capture::journal::chunk_path(dir, CaptureTrack::System, seq);
     let len = std::fs::metadata(&path).unwrap().len() as usize;
     let other = tone(400.0, 5.0);
     let bytes: Vec<u8> = other.iter().flat_map(|s| s.to_le_bytes()).collect();
     std::fs::write(&path, &bytes[..len]).unwrap();
-    let person = Library::open(tmp.path().join("library"))
-        .unwrap()
-        .new_person_id();
-    let mut ev = evidence(std::slice::from_ref(&person), None);
-    let mut driver = Driver::new(&start(&dir)).unwrap();
-    let (events, last) = drain(&mut driver, &mut ev, &ToneEmbedder::new("tone", 16));
-    let gaps: Vec<_> = events
+}
+
+fn gaps(events: &[SpeakersEvent]) -> Vec<(u64, u64)> {
+    events
         .iter()
         .filter_map(|e| match e {
             SpeakersEvent::Gap {
@@ -1087,15 +1076,69 @@ fn record_live_driver_reports_a_replaced_chunk_as_a_gap() {
             } => Some((*from_sample, *to_sample)),
             _ => None,
         })
-        .collect();
-    assert_eq!(gaps, [(sample(5.0), sample(10.0))]);
+        .collect()
+}
+
+/// A closed chunk replaced before the worker reads it is a reported gap:
+/// no voice comes from it, and the chunks after it keep their place. A
+/// backlog skipped up to its middle is not reported twice.
+#[test]
+fn record_live_driver_reports_a_replaced_chunk_as_a_gap() {
+    for (seconds, expected) in [
+        (15.0, vec![(sample(5.0), sample(10.0))]),
+        (17.0, vec![(0, sample(7.0)), (sample(7.0), sample(10.0))]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut j = journal(tmp.path());
+        let dir = j.dir().to_owned();
+        append(&mut j, 0.0, &[(200.0, seconds)]);
+        j.finish((seconds * 1e9) as u64, "user").unwrap();
+        replace_chunk(&dir, 1);
+        let mut ev = evidence(&[], None);
+        let mut driver = Driver::new(&start(&dir)).unwrap();
+        let (events, last) = drain(&mut driver, &mut ev, &ToneEmbedder::new("tone", 16));
+        assert_eq!(gaps(&events), expected);
+        let seen = windows(&events);
+        assert_eq!(
+            voice_at(&seen, 7.5),
+            None,
+            "nothing from the replaced chunk"
+        );
+        assert!(voice_at(&seen, 12.5).is_some());
+        assert!(last.finished);
+    }
+}
+
+/// A replaced last chunk is no pending work while the recording is paused:
+/// the daemon would take the idle worker for a stalled one. After the pause
+/// the next chunk is analysed in its place.
+#[test]
+fn record_live_driver_is_idle_after_a_replaced_last_chunk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = journal(tmp.path());
+    let dir = j.dir().to_owned();
+    append(&mut j, 0.0, &[(200.0, 10.0)]);
+    j.pause(10_000_000_000).unwrap();
+    replace_chunk(&dir, 1);
+    let mut ev = evidence(&[], None);
+    let embedder = ToneEmbedder::new("tone", 16);
+    let mut driver = Driver::new(&start(&dir)).unwrap();
+    let (mut events, _) = drain(&mut driver, &mut ev, &embedder);
+    let (again, idle) = drain(&mut driver, &mut ev, &embedder);
+    assert_eq!((again, idle), (Vec::new(), Step::default()));
+    j.resume(60_000_000_000).unwrap();
+    append(&mut j, 60.0, &[(200.0, 5.0)]);
+    j.finish(65_000_000_000, "user").unwrap();
+    let (later, last) = drain(&mut driver, &mut ev, &embedder);
+    events.extend(later);
+    assert_eq!(gaps(&events), [(sample(5.0), sample(10.0))]);
     let seen = windows(&events);
+    assert!(voice_at(&seen, 2.0).is_some() && voice_at(&seen, 12.5).is_some());
     assert_eq!(
         voice_at(&seen, 7.5),
         None,
         "nothing from the replaced chunk"
     );
-    assert!(voice_at(&seen, 2.0).is_some() && voice_at(&seen, 12.5).is_some());
     assert!(last.finished);
 }
 

@@ -131,7 +131,7 @@ impl TrackTail {
             {
                 Ok(s) => s,
                 Err(Error::Io { .. } | Error::NotFound(_) | Error::InvalidInput(_)) => {
-                    polled.missing.push((p.start, p.end()));
+                    polled.missing.push((p.start.max(skip_before), p.end()));
                     continue;
                 }
                 Err(e) => return Err(e),

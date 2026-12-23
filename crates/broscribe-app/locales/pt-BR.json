@@ -1388,7 +1388,7 @@
   "panel.scope": "Identifica esta fala agora. Após a reunião, o BroScribe pode identificar a pessoa e aprender a reconhecer a voz dela se pelo menos duas falas tiverem o mesmo nome.",
   "panel.share.hide_failed": "Não foi possível ocultar os controles de gravação do compartilhamento de tela. A janela pode ficar visível para outras pessoas.",
   "panel.share.show_failed": "Não foi possível desativar a ocultação no compartilhamento de tela. Os controles de gravação continuam ocultos nos compartilhamentos compatíveis.",
-  "panel.speaker.behind": "A análise de vozes está recuperando o atraso. Alguns trechos anteriores foram ignorados. A gravação continua normalmente.",
+  "panel.speaker.behind": "A análise de vozes ao vivo ignorou parte do áudio. Essas falas podem mostrar apenas Eu e Outros.",
   "panel.speaker.loading": "Carregando os modelos de voz. Até lá, as falas mostram Eu e Outros.",
   "panel.speaker.off": "A identificação de vozes ao vivo está desativada em Configurações. As falas mostram apenas Eu e Outros. A gravação e a transcrição ao vivo continuam.",
   "panel.speaker.restart": "A análise de vozes parou e está reiniciando. {reason} Por enquanto, as falas mostram Eu e Outros. A gravação continua normalmente.",
