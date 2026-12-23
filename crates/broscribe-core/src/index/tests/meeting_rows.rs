@@ -330,6 +330,14 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
         shape.meetings
     );
 
+    let overview = ops::review_overview(&lib, &config).unwrap();
+    assert_eq!(overview.decision_count(), expected);
+    assert_eq!(
+        crate::library::meeting_reads() - reads_before,
+        1,
+        "the overview opens only the meeting with a live review"
+    );
+
     let detailed_before = crate::library::meeting_reads();
     let mut files = ops::ReviewFiles::new(&lib);
     let work = ops::review_work_using(&lib, &config, &mut files).unwrap();

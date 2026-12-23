@@ -674,8 +674,9 @@ fn brief(n: u32, seconds: f64, voice: Option<Vec<f32>>) -> Speaker {
     speaker
 }
 
-#[test]
-fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once() {
+/// Two meetings with every kind of waiting voice: long and short, one short
+/// voice in both, suggested, a placeholder's, conflicting and silent.
+fn mixed_review_library() -> (TempDir, Library, Config) {
     use crate::schema::Suggestion;
     let mut placeholder = Person::new(pid(ANA), "Rina Example");
     placeholder.needs_review = true;
@@ -710,9 +711,78 @@ fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once
     );
     a.segments.retain(|segment| segment.speaker != Some(sid(7)));
     let b = meeting(MB, 12, vec![brief(1, 1.6, Some(basis(0)))]);
-    let (_tmp, lib) = setup(vec![(placeholder, Vec::new())], vec![a, b]);
+    let (tmp, lib) = setup(vec![(placeholder, Vec::new())], vec![a, b]);
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
+    (tmp, lib, config)
+}
+
+#[test]
+fn review_overview_equals_the_detailed_work_and_opens_only_conflicts() {
+    let (_tmp, lib, config) = mixed_review_library();
+    let mut suggested = lib.load_meeting(&mid(MA)).unwrap();
+    suggested.id = mid(MC);
+    suggested.speakers.retain(|s| s.id == sid(4));
+    suggested.segments.retain(|s| s.speaker == Some(sid(4)));
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&suggested)?;
+        tx.save_meeting(&suggested)?;
+        index.upsert_meeting(tx, &suggested)
+    })
+    .unwrap();
+    let overview_reads = || {
+        let detailed = review_work(&lib, &config).unwrap();
+        let before = crate::library::meeting_reads();
+        let overview = review_overview(&lib, &config).unwrap();
+        let reads = crate::library::meeting_reads() - before;
+        let rows = |work: &ReviewWork| {
+            let rows = work.queue.entries.iter().map(|entry| {
+                let shown = entry.is_actionable().then(|| {
+                    let names = entry.conflict_names.clone();
+                    (entry.item.clone(), entry.identity_conflict.clone(), names)
+                });
+                let key = (entry.item.meeting_id.clone(), entry.item.speaker_id);
+                (key, entry.too_short, entry.without_transcript, shown)
+            });
+            rows.collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&overview), rows(&detailed));
+        let recurring = |work: ReviewWork| {
+            let mut groups = work.queue.groups.unwrap();
+            groups.retain(|group| group.occurrences.len() > 1);
+            groups
+        };
+        assert_eq!(overview.decision_count(), detailed.decision_count());
+        assert_eq!(recurring(overview), recurring(detailed));
+        reads
+    };
+    assert_eq!(overview_reads(), 1, "only the meeting with a conflict");
+
+    // An older build's rows don't tell: the voices with a name to doubt do.
+    rusqlite::Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute_batch(
+            "UPDATE speakers SET review_evidence =
+                 json_remove(review_evidence, '$[0].identity_conflict')",
+        )
+        .unwrap();
+    assert_eq!(overview_reads(), 2);
+
+    // A file newer than its rows is read, whatever they say.
+    let mut meeting = lib.load_meeting(&mid(MB)).unwrap();
+    meeting.speakers[0].identity_conflict = Some(IdentityConflict {
+        candidate: Some(pid(ANA)),
+        lines: Vec::new(),
+        rejected: true,
+        unlinked_caption: None,
+    });
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    assert_eq!(overview_reads(), 3);
+}
+
+#[test]
+fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once() {
+    let (_tmp, lib, mut config) = mixed_review_library();
     let queue = configured_review_queue(&lib, &config).unwrap();
     assert_eq!(queue.entries.last().unwrap().item.speaker_id, sid(1));
     let flags: Vec<_> = queue

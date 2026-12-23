@@ -282,7 +282,7 @@ pub(super) fn read_in(
         }
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let catalog = match catalog {
             Some(catalog) => catalog,
             None => Arc::new(Catalog::read(&index, locale)?),

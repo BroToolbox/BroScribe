@@ -267,7 +267,7 @@ pub(super) fn review_person_duplicate_count(
     Ok(count)
 }
 
-fn duplicates_using(
+pub(super) fn duplicates_using(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,

@@ -120,7 +120,18 @@ mod cases {
         }
 
         config.set_review_min_speech_s(2.0).unwrap();
+        let counters = || {
+            use broscribe_core::library::{meeting_reads, scan_meeting_folders_count};
+            (meeting_reads(), scan_meeting_folders_count())
+        };
+        let before = counters();
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        assert_eq!(
+            counters(),
+            (before.0 + 1, before.1),
+            "only today's meeting is opened, in its indexed folder"
+        );
+        assert!(rows.recent[0].preview.is_some());
         assert_eq!(rows.review.len(), 1);
         assert_eq!(rows.speakers_to_check, 2);
         assert_eq!(
@@ -131,6 +142,16 @@ mod cases {
             assert_eq!(recent.hit.row.unnamed_voice_count, Some(1));
             assert_eq!(recent.hit.row.short_voice_count, Some(0));
         }
+
+        // A folder moved since it was indexed still gives its preview.
+        let folder = lib.meeting_dir(&rows.recent[0].hit.meeting_id).unwrap();
+        let moved = folder.with_file_name(format!(
+            "moved-{}",
+            folder.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::rename(&folder, moved).unwrap();
+        let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        assert!(rows.recent[0].preview.is_some());
     }
 
     #[gpui::test]

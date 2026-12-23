@@ -3846,7 +3846,6 @@ fn read_review_entries(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(items.len());
-    let mut people = None;
     let mut evidence_by_meeting: HashMap<MeetingId, UserSpeakerEvidence> = HashMap::new();
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
@@ -3912,21 +3911,10 @@ fn read_review_entries(
             .ok()
             .and_then(|(_, meeting)| meeting.speaker(item.speaker_id));
         let live_suggestion_lines = speaker.and_then(|speaker| speaker.live_suggestion_lines);
-        let mut conflict_names = BTreeMap::new();
-        let identity_conflict = if let Some(conflict) =
-            speaker.and_then(|speaker| speaker.identity_conflict.as_ref())
-        {
-            if people.is_none() {
-                people = Some(lib.people_lookup()?);
-            }
-            conflict_names = identity_conflict::conflict_names(
-                conflict.people(),
-                people.as_ref().expect("loaded above"),
-            );
-            Some(conflict.message(item.speaker_id, &identity_conflict::labels(&conflict_names)))
-        } else {
-            None
-        };
+        let (identity_conflict, conflict_names) = speaker
+            .map(|speaker| review_conflict(lib, speaker))
+            .transpose()?
+            .unwrap_or_default();
         out.push(ReviewEntry {
             item,
             sample_text,
@@ -3940,6 +3928,20 @@ fn read_review_entries(
         });
     }
     Ok(out)
+}
+
+/// The speaker's conflicting names as Review words them.
+fn review_conflict(
+    lib: &Library,
+    speaker: &Speaker,
+) -> Result<(Option<String>, BTreeMap<PersonId, ConflictName>)> {
+    let Some(conflict) = &speaker.identity_conflict else {
+        return Ok(Default::default());
+    };
+    let people = lib.people_lookup_for_ids(conflict.people())?;
+    let names = identity_conflict::conflict_names(conflict.people(), &people);
+    let message = conflict.message(speaker.id, &identity_conflict::labels(&names));
+    Ok((Some(message), names))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3999,6 +4001,8 @@ pub(crate) struct ReviewEvidence {
     clean_sample: bool,
     without_transcript: bool,
     short_eligible: bool,
+    /// Absent from the rows older builds wrote.
+    identity_conflict: Option<bool>,
 }
 
 impl ReviewEvidence {
@@ -4038,7 +4042,18 @@ impl ReviewEvidence {
                 })
                 && !has_segment,
             short_eligible: review_short_eligible_with_evidence(meeting, id, user_evidence),
+            identity_conflict: Some(
+                meeting
+                    .speaker(id)
+                    .is_some_and(|speaker| speaker.identity_conflict.is_some()),
+            ),
         }
+    }
+
+    /// Whether the voice has conflicting names, or only its meeting's file
+    /// can tell. One that is `short_eligible` has none.
+    fn may_conflict(&self) -> bool {
+        !self.short_eligible && self.identity_conflict != Some(false)
     }
 
     pub(crate) fn needs_audio_presence(&self) -> bool {
@@ -4145,7 +4160,7 @@ fn indexed_review_queue(
     lib: &Library,
     index: &Index,
     config: &Config,
-    naming_only: bool,
+    conflicts: bool,
     pending: &BTreeSet<MeetingId>,
     files: &mut ReviewFiles<'_>,
 ) -> Result<ReviewQueue> {
@@ -4154,18 +4169,23 @@ fn indexed_review_queue(
         lib,
         index,
         config,
-        naming_only,
+        false,
+        conflicts,
         pending,
         files,
         &mut used_disk_probe,
     )
 }
 
+/// `conflicts`: also read the conflicting names, from the few meetings that
+/// may have them.
+#[allow(clippy::too_many_arguments)]
 fn indexed_review_queue_tracked(
     lib: &Library,
     index: &Index,
     config: &Config,
     naming_only: bool,
+    conflicts: bool,
     pending: &BTreeSet<MeetingId>,
     files: &mut ReviewFiles<'_>,
     used_disk_probe: &mut bool,
@@ -4219,6 +4239,16 @@ fn indexed_review_queue_tracked(
         if !without_transcript && let Some(evidence) = evidence {
             grouping.push((evidence, talk_s));
         }
+        let (identity_conflict, conflict_names) = if conflicts
+            && placement == ReviewPlacement::Primary
+            && (pending.contains(&item.meeting_id) || row.evidence.may_conflict())
+            && let Ok((_, meeting)) = files.find(&item.meeting_id)
+            && let Some(speaker) = meeting.speaker(item.speaker_id)
+        {
+            review_conflict(lib, speaker)?
+        } else {
+            Default::default()
+        };
         entries.push(ReviewEntry {
             item,
             sample_text: Vec::new(),
@@ -4227,8 +4257,8 @@ fn indexed_review_queue_tracked(
             too_short: placement == ReviewPlacement::TooShort,
             short_target: None,
             live_suggestion_lines: None,
-            identity_conflict: None,
-            conflict_names: BTreeMap::new(),
+            identity_conflict,
+            conflict_names,
         });
     }
     let model = &config.profile.speaker_embedding;
@@ -4319,14 +4349,23 @@ pub fn review_work_using(
     config: &Config,
     files: &mut ReviewFiles<'_>,
 ) -> Result<ReviewWork> {
-    let queue = match configured_review_queue_using(lib, config, files) {
-        Ok(queue) => queue,
-        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => ReviewQueue {
-            entries: Vec::new(),
-            groups: Ok(Vec::new()),
-        },
-        Err(error) => return Err(error),
-    };
+    read_review_work(lib, config, files, true)
+}
+
+/// [`review_work`] for a surface that counts and names what waits: the same
+/// rows from the index, without sample text, clips or the fences decisions
+/// need, and grouping only voices that recur. A library whose index lacks the
+/// evidence reads its files.
+pub fn review_overview(lib: &Library, config: &Config) -> Result<ReviewWork> {
+    read_review_work(lib, config, &mut ReviewFiles::new(lib), false)
+}
+
+fn read_review_work(
+    lib: &Library,
+    config: &Config,
+    files: &mut ReviewFiles<'_>,
+    detail: bool,
+) -> Result<ReviewWork> {
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
     let pending_state = Index::pending_review_state(lib.root())?;
@@ -4343,14 +4382,31 @@ pub fn review_work_using(
     } else {
         BTreeSet::new()
     };
+    let queue = match &index {
+        Some(index) if !detail => indexed_review_queue(lib, index, config, true, &pending, files)?,
+        _ => match configured_review_queue_using(lib, config, files) {
+            Ok(queue) => queue,
+            Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => ReviewQueue {
+                entries: Vec::new(),
+                groups: Ok(Vec::new()),
+            },
+            Err(error) => return Err(error),
+        },
+    };
     let identity_checks = match &index {
-        Some(index) => identity_checks::indexed_checks(lib, index, config, &pending, files, true),
+        Some(index) => identity_checks::indexed_checks(lib, index, config, &pending, files, detail),
         None => identity_checks(lib, None, config),
     };
     let (pending_merge, duplicates) = match pending_person_merge(lib) {
         Ok(pending) => (
             pending,
-            person_merge::review_person_duplicates(lib, model, thresholds.as_ref(), files),
+            person_merge::duplicates_using(
+                lib,
+                model,
+                thresholds.as_ref(),
+                review_voice_files::read,
+                |person, sample| detail.then(|| files.sample_clip(person, sample))?,
+            ),
         ),
         Err(error) => (None, Err(error)),
     };
@@ -4421,7 +4477,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         }
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
@@ -4478,7 +4534,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
@@ -4506,6 +4562,7 @@ pub(crate) fn indexed_meeting_naming_queue_tracked(
         index,
         config,
         true,
+        false,
         pending,
         &mut ReviewFiles::new(lib),
         &mut used_disk_probe,
@@ -4636,7 +4693,7 @@ fn indexed_voice_reviews(
         Err(error) => return Err(error),
     };
     index
-        .read_snapshot(|| {
+        .read_snapshot_without_vectors(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
                 indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
