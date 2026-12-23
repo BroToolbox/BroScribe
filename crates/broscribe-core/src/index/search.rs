@@ -3090,7 +3090,8 @@ impl Index {
     }
 
     /// The meeting read from the folder the index lists it in, without word
-    /// timestamps. `None` when that folder no longer holds it.
+    /// timestamps. `None` unless that is still its own folder, inside the
+    /// library and not reached through a link: then a folder scan decides.
     pub fn read_indexed_meeting(&self, lib: &Library, id: &MeetingId) -> Option<Meeting> {
         let dir: String = self
             .conn
@@ -3100,9 +3101,19 @@ impl Index {
                 |row| row.get(0),
             )
             .ok()?;
-        lib.load_meeting_candidate_without_words(&lib.root().join(dir))
-            .ok()?
-            .filter(|meeting| meeting.id == *id)
+        let dir = lib.root().join(dir);
+        crate::cleanup::StoreRoot::open(lib.root())
+            .ok()??
+            .check(
+                &dir.join(crate::paths::MEETING_JSON),
+                std::fs::Metadata::is_file,
+            )
+            .ok()??;
+        if !crate::library::is_meeting_home(&dir, id) {
+            return None;
+        }
+        let meeting = lib.load_meeting_without_words_at(&dir).ok()?;
+        (meeting.id == *id).then_some(meeting)
     }
 
     pub(crate) fn meeting_title(&self, id: &MeetingId) -> Result<Option<String>> {

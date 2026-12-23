@@ -1243,6 +1243,32 @@ fn resolved_models_newest_reported_per_request() {
 }
 
 #[test]
+fn a_meeting_is_read_directly_only_from_its_own_folder() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let read = || reader(&lib).read_indexed_meeting(&lib, &mid(M1));
+    assert_eq!(read().unwrap().id, mid(M1));
+    let home = lib.meeting_dir(&mid(M1)).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let (month, away) = (home.parent().unwrap(), outside.path().join("month"));
+        fs::rename(month, &away).unwrap();
+        std::os::unix::fs::symlink(&away, month).unwrap();
+        assert!(read().is_none(), "a link out of the library");
+        fs::remove_file(month).unwrap();
+        fs::rename(&away, month).unwrap();
+        assert!(read().is_some());
+    }
+    // A rebuild lists a restored copy whose name doesn't end with the ID.
+    fs::rename(&home, home.with_file_name("backup")).unwrap();
+    assert!(read().is_none(), "moved");
+    rebuild(&lib);
+    assert!(reader(&lib).meeting_title(&mid(M1)).unwrap().is_some());
+    assert!(read().is_none(), "a copy");
+}
+
+#[test]
 fn rebuild_skips_unreadable_files() {
     let (_tmp, lib) = setup();
     let dir = lib.meeting_dir(&mid(M2)).unwrap();
