@@ -3,9 +3,9 @@ use broscribe_platform::{
     system::{Notification, NotificationAction, NotificationAuthorization, NotificationDelivery},
 };
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -71,7 +71,19 @@ struct ActiveToast {
     toast: ToastNotification,
     done: Arc<AtomicBool>,
 }
-static ACTIVE: LazyLock<Mutex<HashMap<u64, ActiveToast>>> = LazyLock::new(Default::default);
+/// Toasts whose buttons still answer, oldest first. One that timed out stays:
+/// it can be clicked in the notification center, which keeps far fewer than
+/// [`MAX_ACTIVE`] per app.
+static ACTIVE: Mutex<BTreeMap<u64, ActiveToast>> = Mutex::new(BTreeMap::new());
+const MAX_ACTIVE: usize = 256;
+
+/// Adds an entry and returns the oldest one past the limit.
+fn keep<T>(active: &mut BTreeMap<u64, T>, key: u64, record: T) -> Option<(u64, T)> {
+    active.insert(key, record);
+    (active.len() > MAX_ACTIVE)
+        .then(|| active.pop_first())
+        .flatten()
+}
 fn remove(key: u64) {
     let removed = ACTIVE
         .lock()
@@ -79,7 +91,7 @@ fn remove(key: u64) {
         .remove(&key);
     drop(removed);
 }
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -102,7 +114,7 @@ pub(crate) fn withdraw(app_id: &HSTRING, id: &str) -> Result<()> {
     let records: Vec<_> = ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .extract_if(|_, record| &record.app_id == app_id && record.id == id)
+        .extract_if(.., |_, record| &record.app_id == app_id && record.id == id)
         .map(|(_, record)| {
             record.done.store(true, Ordering::Release);
             record
@@ -274,7 +286,8 @@ pub(crate) fn show(
     toast
         .Failed(&failed)
         .map_err(|e| crate::error("registering toast failure", e))?;
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+    let oldest = keep(
+        &mut ACTIVE.lock().unwrap_or_else(|e| e.into_inner()),
         key,
         ActiveToast {
             app_id,
@@ -283,6 +296,7 @@ pub(crate) fn show(
             done,
         },
     );
+    drop(oldest);
     if let Err(e) = native.Show(&toast) {
         remove(key);
         return Err(crate::error("showing actionable toast", e));
@@ -311,6 +325,16 @@ mod tests {
         );
         assert!(prepare_replacement(Err(missing()), || Ok(())).unwrap());
         assert!(when_present(Err(missing())).is_ok());
+    }
+
+    #[test]
+    fn timed_out_toasts_are_dropped_oldest_first_past_the_limit() {
+        let mut active = BTreeMap::new();
+        for key in 0..MAX_ACTIVE as u64 {
+            assert_eq!(keep(&mut active, key, ()), None);
+        }
+        assert_eq!(keep(&mut active, 900, ()), Some((0, ())));
+        assert_eq!(active.len(), MAX_ACTIVE);
     }
 
     #[test]
