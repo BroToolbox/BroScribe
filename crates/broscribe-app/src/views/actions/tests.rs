@@ -898,28 +898,35 @@ fn the_empty_page_names_who_receives_automatic_summaries(cx: &mut TestAppContext
             "enabled": true, "consented": true,
         }]}))
     });
-    app.update(cx, |state, cx| {
-        let mut config = state.config().clone();
-        config.providers.insert(
-            "synthetic-ai".into(),
-            broscribe_core::config::ProviderConfig {
-                enabled: true,
-                consented_at: Some(broscribe_core::schema::now()),
-                ..Default::default()
-            },
-        );
-        state.set_config(config, cx);
-    });
-    let (_, visual) = mount_in_shell(app, cx);
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-        let body = tree.read(tree.find("actions-empty-body")).1;
-        assert!(
-            body.contains("transcript of each meeting to Synthetic AI without asking again"),
-            "{body}"
-        );
-    });
+    let (_, visual) = mount_in_shell(app.clone(), cx);
+    // Settings is another window, so the page stays open while they change.
+    for (provider, named) in [(false, "your AI provider"), (true, "Synthetic AI")] {
+        app.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            if provider {
+                config.providers.insert(
+                    "synthetic-ai".into(),
+                    broscribe_core::config::ProviderConfig {
+                        enabled: true,
+                        consented_at: Some(broscribe_core::schema::now()),
+                        ..Default::default()
+                    },
+                );
+            }
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let body = tree.read(tree.find("actions-empty-body")).1;
+            assert!(
+                body.contains(&format!(
+                    "transcript of each meeting to {named} without asking again"
+                )),
+                "{body}"
+            );
+        });
+    }
 }
 
 #[gpui::test]

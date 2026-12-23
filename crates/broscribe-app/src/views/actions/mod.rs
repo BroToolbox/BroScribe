@@ -212,6 +212,7 @@ struct ActionsView {
     active: bool,
     revisions: (u64, u64),
     results_revision: Option<(u64, u64)>,
+    providers: (String, Vec<String>),
     read: Option<Task<()>>,
     day_watch: Option<Task<()>>,
     read_error: Option<CopyKey>,
@@ -274,6 +275,16 @@ impl ActionsView {
                         this.read(true, false, cx);
                     }
                 }
+                // Settings is another window: the page can stay open while the
+                // providers it names change there.
+                let providers = Self::provider_settings(state.read(cx));
+                if providers != this.providers {
+                    this.providers = providers;
+                    if this.results.as_ref().is_some_and(|r| r.catalog.is_empty()) {
+                        this.name_providers(cx);
+                        cx.notify();
+                    }
+                }
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
                 InputEvent::Change => this.words_changed(true, cx),
@@ -290,6 +301,7 @@ impl ActionsView {
                 }
             }),
         ];
+        let providers = Self::provider_settings(state.read(cx));
         let mut view = Self {
             state,
             new_action_focus: cx.focus_handle(),
@@ -314,6 +326,7 @@ impl ActionsView {
             active: false,
             revisions,
             results_revision: None,
+            providers,
             read: None,
             day_watch: None,
             read_error: None,
@@ -362,6 +375,15 @@ impl ActionsView {
 
     fn revisions(state: &AppState) -> (u64, u64) {
         (state.meetings_revision(), state.people_revision())
+    }
+
+    /// Every setting that decides who receives a summary.
+    fn provider_settings(state: &AppState) -> (String, Vec<String>) {
+        let config = state.config();
+        (
+            crate::views::generate::providers_fingerprint(config),
+            config.profile.llm.clone(),
+        )
     }
 
     fn show(
