@@ -262,7 +262,7 @@ fn usable_title(title: &str, ctx: &ReplyContext<'_>) -> Option<String> {
     let title = title.trim();
     let label = |word: &str| {
         let bare = word.trim_end_matches('?');
-        word == "S?"
+        (bare == "S" && word != bare)
             || ctx.line_labels.iter().any(|label| label == bare)
             || SpeakerId::parse(bare).is_ok_and(|id| ctx.speakers.contains(&id))
     };
@@ -586,6 +586,7 @@ mod tests {
             (json!("S1, S2: planning"), None),
             (json!("P1 reviews the plan"), None),
             (json!("Planning with S?"), None),
+            (json!("Who is S??"), None),
             (json!("Who is S2?"), None),
             (json!("Why AWS?"), Some("Why AWS?")),
             (json!(["Planning"]), None),
