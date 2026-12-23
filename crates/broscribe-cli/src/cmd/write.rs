@@ -794,7 +794,12 @@ fn transcript_followups(
     if !super::after_identity(ctx, lib, config, std::slice::from_ref(publication)) {
         warnings.push("search_refresh_failed");
     }
-    for warning in warnings.iter() {
+    note_followups(ctx, &format!("Transcript {action}"), warnings);
+}
+
+/// Says that `edit` was saved, once for each follow-up that failed.
+pub(super) fn note_followups(ctx: &mut Ctx<'_>, edit: &str, warnings: &[&'static str]) {
+    for warning in warnings {
         let detail = match *warning {
             "voice_refresh_pending" => {
                 "Voice confirmation will retry during recording maintenance."
@@ -805,7 +810,7 @@ fn transcript_followups(
             }
             _ => "The library index could not be refreshed.",
         };
-        ctx.note(format!("Transcript {action} saved. {detail}"));
+        ctx.note(format!("{edit} saved. {detail}"));
     }
 }
 

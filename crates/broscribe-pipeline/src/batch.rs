@@ -1496,7 +1496,7 @@ impl Run<'_, '_> {
             status: ProcessingStatus::Analyzed,
             duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
             error: None,
-            echo_report: None,
+            echo_report: analysis.echo_report,
         };
         let mut ext = crate::finish::audio_ext(path);
         let owned_audio = source_audio.filter(|_| handling != Handling::Reference);

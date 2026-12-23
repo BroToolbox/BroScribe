@@ -119,6 +119,7 @@ pub(crate) fn one_voice_transcript_with(
         speakers: Vec::new(),
         diar_segments: turns,
         duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+        echo_report: None,
     })
 }
 
@@ -173,6 +174,7 @@ pub(crate) fn single_person(
             speakers,
             diar_segments: turns,
             duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+            echo_report: None,
         });
     }
     let mut speaker = broscribe_core::schema::Speaker::new(SpeakerId::new(1)?, "t0");
@@ -201,6 +203,7 @@ pub(crate) fn single_person(
         speakers,
         diar_segments: turns,
         duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+        echo_report: None,
     })
 }
 
@@ -284,6 +287,7 @@ pub(crate) fn empty() -> Analysis {
         speakers: Vec::new(),
         diar_segments: Vec::new(),
         duration_s: 0.0,
+        echo_report: None,
     }
 }
 pub(crate) fn sort(out: &mut Analysis) {
@@ -549,7 +553,7 @@ fn analyze_mic_system_pair(
     let me = me.ok_or_else(|| {
         Error::Internal("a mic + system pair is analyzed against Me's evidence".into())
     })?;
-    let (mut analysis, _) = crate::record::analyze_tracks_with(
+    let (mut analysis, echo) = crate::record::analyze_tracks_with(
         env,
         &align_track(offsets[mic], mic_samples, frame_count),
         &align_track(offsets[system], sys_samples, frame_count),
@@ -560,6 +564,7 @@ fn analyze_mic_system_pair(
         languages,
         me,
     )?;
+    analysis.echo_report = Some(crate::record::echo_report_json(&echo)?);
     // Padding establishes a common DSP timeline, not extra source audio.
     // Constrain even ASR hallucinations in padding to the original support.
     for (track, i, samples) in [("mic", mic, mic_samples), ("system", system, sys_samples)] {

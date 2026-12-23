@@ -1245,6 +1245,9 @@ fn fresh_meeting(
     cur.segments = analysis.segments.clone();
     cur.duration_s = analysis.duration_s;
     cur.models = models_used.clone();
+    if analysis.echo_report.is_some() {
+        cur.processing.echo_report.clone_from(&analysis.echo_report);
+    }
     cur.speaker_groups.clear();
     cur.not_same.clear();
     // Grouping notes describe the previous analysis' groups.
@@ -2639,6 +2642,10 @@ mod tests {
         let out = reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
         assert_eq!(out.mapping.len(), 2);
         let m = fx.lib.load_meeting(&id).unwrap();
+        // This pass's own measurements, with the handling asked for before.
+        let echo: broscribe_dsp::EchoReport =
+            serde_json::from_value(m.processing.echo_report.clone().unwrap()).unwrap();
+        assert_eq!(echo.requested, broscribe_dsp::EchoHandling::None);
         assert!(m.translations.is_empty());
         let first_id = out
             .mapping

@@ -1,17 +1,18 @@
-//! Meeting lifecycle writes: `title` and `delete` (design §7.1, §11). Both run
-//! the shared core service under the library lock; neither has a path that
-//! puts a title or a name in argv.
+//! Meeting lifecycle writes: `title`, `date` and `delete` (design §7.1, §11).
+//! All run the shared core service under the library lock; none has a path
+//! that puts a title or a name in argv.
 
 use std::path::Path;
 
 use broscribe_core::cleanup::Doubt;
 use broscribe_core::config::MeetingDeleteActions;
 use broscribe_core::lifecycle::{self, DeleteOptions};
-use broscribe_core::{Library, MeetingId, Result};
+use broscribe_core::{Library, MeetingId, Result, ops};
 use broscribe_ipc::Call;
 use serde_json::{Value, json};
 
 use super::meeting_id;
+use crate::args::parse_start;
 use crate::query::checked_title;
 use crate::{Ctx, to_value};
 
@@ -77,6 +78,30 @@ pub(super) fn title(
     let lib = ctx.library_existing(&config)?;
     let value = set_title(&lib, ctx.data_dir(), &id, &title)?;
     ctx.emit(value, |out| writeln!(out, "{id}: renamed"))
+}
+
+/// `date <id> <date>`, for an imported meeting ([`ops::set_meeting_start`]).
+pub(super) fn date(ctx: &mut Ctx<'_>, meeting: &str, date: &str) -> Result<()> {
+    let id = meeting_id(meeting)?;
+    let start = parse_start(date)?;
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let out = ops::with_index(&lib, |tx, index| {
+        ops::set_meeting_start(tx, index, ctx.data_dir(), &id, &start.into())
+    })?;
+    super::write::note_followups(ctx, "Meeting date", &out.followup_warnings);
+    ctx.emit(to_value(&out)?, |w| {
+        writeln!(w, "{id}: started {}", out.started_at.to_rfc3339())?;
+        if out.recording_kept {
+            writeln!(
+                w,
+                "the recording is kept: the new date made it due for deletion"
+            )?;
+        } else if let Some(at) = out.delete_after {
+            writeln!(w, "the recording will be deleted after {}", at.to_rfc3339())?;
+        }
+        Ok(())
+    })
 }
 
 /// `delete <id> --dry-run | --yes`: the plan, or the deletion, as the core

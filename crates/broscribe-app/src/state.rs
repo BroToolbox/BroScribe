@@ -847,7 +847,13 @@ impl AppState {
         })
         .detach();
         let imports = crate::views::import_sheet::ImportRuns::global(cx);
-        cx.observe(&imports, |state, imports, cx| {
+        let mut shown = imports.read(cx).revision();
+        cx.observe(&imports, move |state, imports, cx| {
+            let revision = imports.read(cx).revision();
+            // Opening the file dialog notifies too, but changes no row.
+            if std::mem::replace(&mut shown, revision) == revision {
+                return;
+            }
             let items = imports.read(cx).activity_items();
             state
                 .activity

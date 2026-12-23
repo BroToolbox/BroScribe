@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -861,35 +860,28 @@ fn is_json(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// A drag starts with a bounded check. The CLI validates the complete manifest.
+/// What a drag looks like it holds. This runs on the window's thread: it goes
+/// by the names, and asks the disk only whether another path is a folder.
+/// [`inspect_paths`] reads the files after the drop.
 pub(crate) fn accepts_drop(paths: &[PathBuf]) -> bool {
-    paths.iter().any(|path| {
-        is_media(path) || path.is_dir() || (is_json(path) && inspect_manifest(path).is_some())
-    })
+    paths
+        .iter()
+        .any(|path| is_media(path) || is_json(path) || path.is_dir())
 }
 
+/// Reads only what the form shows, with the keys in any order. The CLI
+/// validates the complete manifest.
 fn inspect_manifest(path: &Path) -> Option<PathInfo> {
-    let mut prefix = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut prefix)
-        .ok()?;
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&prefix) {
-        return (value["format"].as_str() == Some(MANIFEST_FORMAT)).then(|| PathInfo::Manifest {
-            meetings: value["meetings"].as_array().map(Vec::len),
-        });
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format: String,
+        meetings: Option<Vec<serde::de::IgnoredAny>>,
     }
-    // For larger manifests, the format marker is in the top-level header.
-    // Full validation belongs to the importer.
-    let prefix = String::from_utf8_lossy(&prefix);
-    let (_, format) = prefix.split_once("\"format\"")?;
-    let format = format.trim_start().strip_prefix(':')?.trim_start();
-    format
-        .strip_prefix('"')?
-        .strip_prefix(MANIFEST_FORMAT)?
-        .starts_with('"')
-        .then_some(PathInfo::Manifest { meetings: None })
+    let file = std::fs::File::open(path).ok()?;
+    let header: Header = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    (header.format == MANIFEST_FORMAT).then_some(PathInfo::Manifest {
+        meetings: header.meetings.map(|m| m.len()),
+    })
 }
 
 fn inspect_paths(paths: &[PathBuf]) -> Vec<PathInfo> {
@@ -980,6 +972,16 @@ impl ImportRun {
         }
     }
 
+    /// Its indicator in lists, from the same state as Activity.
+    pub(crate) fn status_kind(&self) -> kit::StatusKind {
+        match self.activity_state() {
+            ActivityState::Queued | ActivityState::Running => kit::StatusKind::Pending,
+            ActivityState::DoneWithProblems => kit::StatusKind::Attention,
+            ActivityState::Failed => kit::StatusKind::Failed,
+            ActivityState::Stopped | ActivityState::DoneRecently => kit::StatusKind::Done,
+        }
+    }
+
     pub(crate) fn can_retry(&self) -> bool {
         if self.retry != Retry::Available {
             return false;
@@ -1055,18 +1057,17 @@ impl ActivityProvider for ImportRuns {
                     Vec::new()
                 };
                 let mut meeting = None;
-                let mut related_meetings = Vec::new();
                 if let ImportRunStatus::Done(outcome) = &run.status {
                     let name = (!run.is_manifest()).then(|| file_label(&run.path));
-                    let mut meetings = outcome.meetings_in(self.locale, name.as_deref());
-                    if let Some((id, title)) = meetings.next() {
+                    // The first one only: Show import lists all with their titles.
+                    let first = outcome.meetings_in(self.locale, name.as_deref()).next();
+                    if let Some((id, title)) = first {
                         actions.push(ActivityAction::cli(
                             ActivityVerb::Open,
                             ["show", id.as_str()],
                         ));
                         meeting = Some(ActivityMeeting { id, title });
                     }
-                    related_meetings.extend(meetings.map(|(id, _)| id));
                 }
                 let kind = ActivityKind::Import;
                 let label = match state {
@@ -1109,7 +1110,7 @@ impl ActivityProvider for ImportRuns {
                                 )
                         })
                         .map(broscribe_core::activity::done_today_expiry),
-                    related_meetings,
+                    related_meetings: Vec::new(),
                     import_path: Some(run.path.clone()),
                     session_id: None,
                     missing_model_id: None,
@@ -1970,11 +1971,9 @@ impl ImportSheet {
             return;
         }
         let before = self.paths.len();
-        for path in paths {
-            if !self.paths.contains(&path) {
-                self.paths.push(path);
-            }
-        }
+        let mut seen: std::collections::HashSet<_> = self.paths.iter().cloned().collect();
+        self.paths
+            .extend(paths.into_iter().filter(|path| seen.insert(path.clone())));
         if before != self.paths.len() {
             if before == 0 {
                 // Settings can change while the empty page is open. Start a
@@ -2252,6 +2251,34 @@ mod tests {
             handling: Handling::Copy,
             participants: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_manifest_is_known_wherever_its_format_field_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        let entry = r#"{"audio_path": "/synthetic/demo.wav", "format": "other"}"#;
+        let meetings = vec![entry; 100].join(",");
+        let inspect = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            inspect_paths(std::slice::from_ref(&path)).remove(0)
+        };
+        assert_eq!(
+            inspect(format!(
+                r#"{{"version": 1, "meetings": [{meetings}], "format": "{MANIFEST_FORMAT}"}}"#
+            )),
+            PathInfo::Manifest {
+                meetings: Some(100)
+            }
+        );
+        // The format of something inside is not the file's.
+        assert_eq!(
+            inspect(format!(r#"{{"data": {{"format": "{MANIFEST_FORMAT}"}}}}"#)),
+            PathInfo::Unsupported
+        );
+        // Dragging decides by name: it never opens the file.
+        assert!(accepts_drop(&[dir.path().join("not-there.json")]));
+        assert!(!accepts_drop(&[dir.path().join("notes.pdf")]));
     }
 
     #[gpui::test]
@@ -2722,6 +2749,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_a_changed_run_rebuilds_the_activity_rows(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let feed = state.read_with(cx, |state, _| state.activity().clone());
+        let runs = cx.update(ImportRuns::global);
+        let add = |path: &str, cx: &mut gpui::TestAppContext| {
+            let request = ImportRequest {
+                kind: broscribe_core::schema::ImportKind::Meeting,
+                path: path.into(),
+                handling: Handling::Copy,
+                title: None,
+                date: None,
+                language: None,
+                participants: Vec::new(),
+                manifest: false,
+            };
+            runs.update(cx, |runs, cx| runs.add(request, cx));
+            cx.run_until_parked();
+        };
+        let rows = |cx: &mut gpui::TestAppContext| feed.read_with(cx, |feed, _| feed.items().len());
+        add("one.wav", cx);
+        assert_eq!(rows(cx), 1);
+        // Without its rows, the feed shows whether they are built again.
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items("imports", Vec::new(), cx)
+        });
+        cx.update(|cx| ImportRuns::request_dialog(vec!["dropped.wav".into()], cx));
+        cx.run_until_parked();
+        assert_eq!(rows(cx), 0);
+        add("two.wav", cx);
+        assert_eq!(rows(cx), 2);
+    }
+
+    #[gpui::test]
     fn waiting_imports_cancel_without_stopping_the_active_run(cx: &mut gpui::TestAppContext) {
         let runs = cx.update(ImportRuns::global);
         runs.update(cx, |runs, cx| {
@@ -2796,13 +2857,18 @@ mod tests {
             runs.finish(
                 id,
                 ImportRunStatus::Done(ImportOutcome(serde_json::json!({
-                    "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
+                    "imported": [
+                        {"meeting_id": meeting, "title": "Synthetic meeting"},
+                        {"meeting_id": MeetingId::random(), "title": "Another meeting"},
+                    ],
                     "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
                 }))),
                 cx,
             );
+            assert_eq!(runs.runs()[0].status_kind(), kit::StatusKind::Attention);
             let items = runs.activity_items();
             let item = &items[0];
+            assert!(item.related_meetings.is_empty(), "one Open, not one a file");
             assert_eq!(item.state, ActivityState::DoneWithProblems);
             assert_eq!(item.label, "Import finished · some recordings skipped");
             assert_eq!(item.meeting.as_ref().unwrap().id, meeting);
@@ -3191,6 +3257,43 @@ mod tests {
             guidance.bottom() <= imports.bottom(),
             "guidance {guidance:?} is clipped by {imports:?}"
         );
+    }
+
+    #[gpui::test]
+    fn a_folder_without_one_success_is_announced_as_failed(cx: &mut gpui::TestAppContext) {
+        use crate::views::library::LibraryView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (view, visual) = kit::root_window(cx, 1440., 900., |window, cx| {
+            cx.new(|cx| LibraryView::new(state, window, cx))
+        });
+        let runs = visual.update(|_, cx| ImportRuns::global(cx));
+        let id = runs.update(visual, |runs, cx| {
+            runs.add(
+                ImportRequest {
+                    kind: broscribe_core::schema::ImportKind::Meeting,
+                    path: "synthetic-folder".into(),
+                    handling: Handling::Copy,
+                    language: None,
+                    title: None,
+                    date: None,
+                    participants: Vec::new(),
+                    manifest: false,
+                },
+                cx,
+            );
+            let id = runs.start_next(cx).unwrap().0;
+            let outcome = serde_json::json!({"imported": [], "failed": [{"code": "decode"}]});
+            runs.finish(id, ImportRunStatus::Done(ImportOutcome(outcome)), cx);
+            id
+        });
+        view.update_in(visual, |lib, window, cx| lib.focus_imports(window, cx));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let row = tree.find(&format!("library-import-{id}"));
+            assert_eq!(tree.read(row).0, "Alert");
+        });
     }
 
     #[gpui::test]

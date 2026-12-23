@@ -1953,7 +1953,8 @@ impl<'a> HardcodedUiVisitor<'a> {
             ),
             "views/meeting/header.rs" => matches!(
                 value,
-                "meeting-retention-write"
+                "meeting-date-status"
+                    | "meeting-retention-write"
                     | "meeting-tag-combobox"
                     | "meeting-tags-status"
                     | "meeting-title-status"

@@ -1841,22 +1841,7 @@ fn publish_with_confirmations(
 ) -> Result<(bool, Vec<&'static str>)> {
     let has_requests = !requests.is_empty();
     meeting.pending_confirmations.extend(requests);
-    meeting.updated_at = schema::now();
-    let mut followup_warnings = Vec::new();
-    if let Some(error) = tx.publish_meeting_edit(meeting)? {
-        tracing::warn!(
-            code = error.code(),
-            "transcript edit published; meeting save incomplete"
-        );
-        followup_warnings.push("meeting_save_incomplete");
-    }
-    if let Err(error) = index.upsert_meeting(tx, meeting) {
-        tracing::warn!(
-            code = error.code(),
-            "transcript edit saved; index refresh failed"
-        );
-        followup_warnings.push("index_refresh_failed");
-    }
+    let mut followup_warnings = super::publish_and_index(tx, index, meeting)?;
     let reembed_queued = match queue::dispatch_confirmations(tx, meeting) {
         Ok(()) => has_requests,
         Err(error) => {

@@ -2032,6 +2032,26 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
 }
 
 #[test]
+fn an_imported_meetings_date_changes_the_same_on_cli_and_mcp() {
+    let f = Fixture::new_small();
+    let (a, b) = (f.ids[0].to_string(), f.ids[1].to_string());
+    let date = "2026-02-03T09:30:00-03:00";
+    let mut cli = f.cli_ok(&["date", &a, date]);
+    let mut mcp = f.mcp(vec![(
+        "set_meeting_date",
+        json!({ "meeting_id": b, "date": date }),
+    )]);
+    assert_eq!(cli["meeting_id"].take(), json!(a));
+    assert_eq!(mcp[0]["meeting_id"].take(), json!(b));
+    assert_eq!(cli, mcp[0]);
+    for id in [&a, &b] {
+        assert_eq!(f.cli_ok(&["show", id])["started_at"], json!(date));
+    }
+    let (code, v) = f.cli(&["date", &a, "yesterday"]);
+    assert_eq!((code, &v["error"]["code"]), (1, &json!("invalid_input")));
+}
+
+#[test]
 fn titling_reads_the_same_on_cli_and_mcp_and_only_the_cli_deletes() {
     let f = Fixture::new_small();
     let (a, b) = (f.ids[0].to_string(), f.ids[1].to_string());
