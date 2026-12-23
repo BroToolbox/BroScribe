@@ -27,7 +27,6 @@ use crate::{
 
 pub(crate) const KEPT_FILE: &str = "identity-checks.json";
 const SAMPLE_KEY_PREFIX: &str = "sample/";
-const SAVED_VOICE: &str = "saved-voice";
 const MIN_REFERENCE_RECORDINGS: usize = 3;
 const MIN_STRONG_CLOSER_RECORDINGS: usize = 2;
 const UNCALIBRATED_CLOSER_FLOOR: f32 = 0.55;
@@ -570,9 +569,18 @@ fn sample_key(sample_id: &str, model: &str) -> String {
 }
 
 /// How a kept doubt of [`super::check_saved_voices`] is saved.
-pub(super) fn saved_voice_entry(kept: &SampleOutlierDecision) -> (String, KeptValue) {
-    let key = sample_key(&kept.sample_id, SAVED_VOICE);
-    (key, KeptValue::Legacy(kept.revision.clone()))
+pub(super) fn saved_voice_entry(print: &Voiceprint, revision: &str) -> (String, KeptValue) {
+    let key = sample_key(&print.id, &saved_voice_scope(&print.model));
+    (key, KeptValue::Legacy(revision.to_owned()))
+}
+
+/// Takes the place of the model in the key of a kept sample.
+fn saved_voice_scope(model: &str) -> String {
+    format!("saved-voice/{model}")
+}
+
+pub(super) fn sample_changed() -> Error {
+    Error::InvalidInput("The voice sample or its evidence changed. Check it again.".into())
 }
 
 /// Immutable meeting-side inputs to the confirmed-name comparison. The
@@ -2067,8 +2075,8 @@ pub fn keep_sample_outlier(
     let lib = tx.library().clone();
     super::check_profile_write(&lib, &decision.person_id)?;
     let model = &config.profile.speaker_embedding;
-    if super::saved_voices::keep(tx, decision, model)? {
-        return Ok(());
+    if (decision.revision).starts_with(super::saved_voices::REVISION) {
+        return super::saved_voices::keep(tx, decision, model);
     }
     let below = config.identity_checks.similarity_floor;
     let profile = load_profile(
@@ -2086,9 +2094,7 @@ pub fn keep_sample_outlier(
         .iter()
         .find(|(print, _, _)| print.id == decision.sample_id)
     else {
-        return Err(Error::InvalidInput(
-            "The voice sample or its evidence changed. Check it again.".into(),
-        ));
+        return Err(sample_changed());
     };
     let mut kept_map = (*profile.kept).clone();
     let skey = sample_key(&decision.sample_id, model);
@@ -2140,9 +2146,7 @@ pub fn keep_sample_outlier(
     let Some((outlier, base_revision, _)) =
         current.filter(|(outlier, _, _)| outlier.revision == decision.revision)
     else {
-        return Err(Error::InvalidInput(
-            "The voice sample or its evidence changed. Check it again.".into(),
-        ));
+        return Err(sample_changed());
     };
     let next_kept = KeptValue::from_parts(
         base_revision,
@@ -2183,7 +2187,7 @@ pub fn reopen_identification(
                 let key_model = parse_sample_key(k)
                     .map(|(_, m)| m)
                     .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
-                key_model != Some(model) && key_model != Some(SAVED_VOICE)
+                key_model != Some(model) && key_model != Some(&saved_voice_scope(model))
             });
         }
         _ => {
@@ -2217,7 +2221,7 @@ pub fn reopen_sample_outlier(
     let mut kept = read_kept(&lib, person_id)?;
     let before = kept.len();
     kept.remove(&sample_key(sample_id, model));
-    kept.remove(&sample_key(sample_id, SAVED_VOICE));
+    kept.remove(&sample_key(sample_id, &saved_voice_scope(model)));
     let removed = usize::from(kept.len() != before);
     if removed == 0 {
         return Ok(0);

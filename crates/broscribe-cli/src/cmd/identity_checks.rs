@@ -43,6 +43,16 @@ fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
         .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
 }
 
+/// Both ends of a stretch, with tenths when they fall in the same second.
+fn clock(stretch: [f64; 2]) -> [String; 2] {
+    let [from, to] = stretch.map(render::format_hms);
+    let tenths = |s: f64| (s * 10.0) as u64 % 10;
+    if from != to {
+        return [from, to];
+    }
+    stretch.map(|s| format!("{from}.{}", tenths(s)))
+}
+
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -165,7 +175,7 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
             found.saved_voices.checked
         )?;
         for sample in &found.saved_voices.samples {
-            let why = match (sample.doubt, sample.stretch.map(|s| s.map(render::format_hms))) {
+            let why = match (sample.doubt, sample.stretch.map(clock)) {
                 (ops::SavedVoiceDoubt::OtherVoice, Some([from, to])) => {
                     format!("someone else speaks from {from} to {to}")
                 }
@@ -178,7 +188,7 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 out,
                 "  {} · sample {} · {} · {why}{}",
                 sample.person_name,
-                sample.decision.sample_id,
+                sample.sample_id,
                 sample.meeting_id.as_ref().map_or("no meeting", |id| id.as_str()),
                 if sample.kept { " · kept" } else { "" }
             )?;
@@ -190,12 +200,10 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 checks.unreadable_meetings
             )?;
         }
-        if checks.unreadable_profiles > 0 {
-            writeln!(
-                out,
-                "{} profiles could not be read.",
-                checks.unreadable_profiles
-            )?;
+        // One broken profile can stop both checks, or only the second.
+        let unreadable = checks.unreadable_profiles.max(found.saved_voices.unreadable_profiles);
+        if unreadable > 0 {
+            writeln!(out, "{unreadable} profiles could not be read.")?;
         }
         Ok(())
     })

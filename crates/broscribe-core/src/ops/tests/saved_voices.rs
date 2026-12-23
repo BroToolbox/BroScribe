@@ -79,23 +79,39 @@ fn library(m: &Meeting, sources: &[VoiceprintSource]) -> (TempDir, Library) {
     (tmp, lib)
 }
 
-fn doubts(lib: &Library) -> Vec<(SavedVoiceDoubt, Option<[f64; 2]>)> {
-    let found = check_saved_voices(lib, None, MODEL).unwrap();
-    found.samples.iter().map(|s| (s.doubt, s.stretch)).collect()
+type Doubt = Option<(SavedVoiceDoubt, Option<[f64; 2]>)>;
+
+/// What the check says about each sample, read with its meeting.
+fn assert_doubts<const N: usize>(cases: [(&str, VoiceprintSource, &Meeting, Doubt); N]) {
+    let mut wrong = Vec::new();
+    for (name, sample, meeting, expected) in cases {
+        let (_tmp, lib) = library(meeting, &[sample]);
+        let found = check_saved_voices(&lib, None, MODEL).unwrap();
+        let unchecked = matches!(expected, Some((SavedVoiceDoubt::Unchecked, _)));
+        let doubt = found.samples.first().map(|s| (s.doubt, s.stretch));
+        if doubt != expected || found.checked != usize::from(!unchecked) {
+            wrong.push((name, doubt, found.checked));
+        }
+    }
+    assert_eq!(wrong, []);
+}
+
+fn two_tracks(m: &Meeting) -> Meeting {
+    let track = |id: &str| schema::Track {
+        id: id.into(),
+        role: schema::TrackRole::Participant,
+    };
+    Meeting {
+        tracks: ["t0", "t1"].map(track).into(),
+        ..m.clone()
+    }
 }
 
 #[test]
-fn saved_voices_are_checked_against_their_meeting() {
-    use SavedVoiceDoubt::{OtherVoice, Pause, Unchecked};
-    use VoiceprintKind::{Auto, Confirmation, Hint, LiveConfirmation};
+fn a_saved_voice_is_in_doubt_only_where_naming_would_refuse_it() {
+    use SavedVoiceDoubt::{OtherVoice, Pause};
+    use VoiceprintKind::{Auto, Confirmation, LiveConfirmation};
     let m = mixed_meeting();
-    let mut two_tracks = m.clone();
-    two_tracks.tracks = ["t0", "t1"]
-        .map(|id| schema::Track {
-            id: id.into(),
-            role: schema::TrackRole::Participant,
-        })
-        .into();
     // The voice at 2-4 s has a line here, and the user joined it with Ana's.
     let mut joined = m.clone();
     joined.segments[0].end = 2.0;
@@ -108,114 +124,231 @@ fn saved_voices_are_checked_against_their_meeting() {
         origin: GroupOrigin::User,
         at: schema::now(),
     }];
-    let on = |track: &str, start, end| VoiceprintSource {
-        speaker_track: Some(track.into()),
-        ..source(&m, Hint, start, end)
-    };
-    let mut elsewhere = source(&m, Confirmation, 10.0, 20.0);
-    elsewhere.meeting_id = Some(mid(MB));
-    let mut replaced = source(&m, Confirmation, 10.0, 20.0);
-    replaced.sha256 = Some("ab".repeat(32));
-    let mut turns = source(&m, Auto, 0.0, 42.0);
-    turns.ranges = vec![[0.0, 2.0], [10.0, 20.0], [40.0, 42.0]];
-    // Each sample, the meeting it is read with and what the check says.
-    let cases = [
-        // A corrected line, a voice without words, a long silence.
-        (
-            source(&m, Confirmation, 60.0, 70.0),
-            &m,
-            Some((OtherVoice, Some([64.0, 66.0]))),
-        ),
-        (
-            source(&m, LiveConfirmation, 0.0, 6.0),
-            &m,
-            Some((OtherVoice, Some([2.0, 4.0]))),
-        ),
-        (
-            source(&m, Confirmation, 30.0, 42.0),
-            &m,
-            Some((Pause, Some([32.0, 40.0]))),
-        ),
-        (source(&m, Confirmation, 0.0, 6.0), &joined, None),
-        // Two seconds of twelve are no reason to ask.
-        (source(&m, Confirmation, 10.0, 22.0), &m, None),
-        (turns, &m, None),
-        // A hint is refuted by a name the user gave, and only there.
-        (
-            source(&m, Hint, 50.0, 52.0),
-            &m,
-            Some((OtherVoice, Some([50.0, 52.0]))),
-        ),
-        (source(&m, Hint, 0.0, 6.0), &m, None),
-        (source(&m, Hint, 90.0, 92.0), &m, None),
-        (
-            source(&m, Hint, 50.0, 52.0),
-            &two_tracks,
-            Some((Unchecked, None)),
-        ),
-        (
-            on("t0", 50.0, 52.0),
-            &two_tracks,
-            Some((OtherVoice, Some([50.0, 52.0]))),
-        ),
-        (on("t1", 50.0, 52.0), &two_tracks, None),
-        // Its meeting is gone, or has another recording now.
-        (elsewhere, &m, Some((Unchecked, None))),
-        (replaced, &m, Some((Unchecked, None))),
-    ];
-    for (i, (sample, meeting, expected)) in cases.into_iter().enumerate() {
-        let (_tmp, lib) = library(meeting, &[sample]);
-        assert_eq!(doubts(&lib), Vec::from_iter(expected), "case {i}");
+    // Six turns of Ana, each with the next speaker's first word 0.1 s early.
+    let mut talk = m.clone();
+    talk.utterance_people.clear();
+    talk.segments.clear();
+    talk.speakers
+        .iter_mut()
+        .for_each(|s| s.clean_speech.clear());
+    for i in 0..6 {
+        let at = f64::from(i) * 20.0;
+        for (speaker, start, end) in [(1, at, at + 9.8), (2, at + 9.9, at + 19.0)] {
+            let line = seg(i * 2 + speaker, speaker, start, "Line");
+            talk.segments.push(Segment { end, ..line });
+        }
+        talk.speakers[0].clean_speech.push([at, at + 10.0]);
+        talk.speakers[1].clean_speech.push([at + 10.0, at + 19.0]);
     }
-
-    // What naming learns today is never in doubt.
-    let evidence = UserSpeakerEvidence::of(&m);
-    let learned: Vec<_> = learnable_speech(&m, sid(1))
-        .into_iter()
-        .filter(|&(a, b)| evidence.allows_sample(sid(1), &pid(ANA), a, b))
-        .map(|(a, b)| source(&m, Confirmation, a, b))
+    let mut turns = source(&talk, Auto, 0.0, 110.0);
+    turns.ranges = (0..6)
+        .map(|i| [i as f32 * 20.0, i as f32 * 20.0 + 10.0])
         .collect();
-    let (_tmp, lib) = library(&m, &learned);
-    let found = check_saved_voices(&lib, Some(&pid(ANA)), MODEL).unwrap();
-    assert_eq!((found.checked, found.samples), (5, vec![]));
+    // A track taken as one voice has no saved speech, only lines.
+    let mut alone = m.clone();
+    alone.speakers.truncate(1);
+    alone.speakers[0].clean_speech.clear();
+    alone.segments = vec![seg(0, 1, 1.0, "Line")];
+    // Two people at once are nobody's line.
+    let mut both = alone.clone();
+    both.segments = vec![seg(0, 1, 0.0, "Line"), seg(1, 1, 18.0, "Line")];
+    both.segments.push(Segment {
+        speaker: None,
+        end: 12.0,
+        speech_overlap: vec![[8.0, 12.0]],
+        ..seg(2, 1, 8.0, "Line")
+    });
+    both.speakers[0].clean_speech = vec![[0.0, 8.0], [12.0, 20.0]];
+
+    let sample = |start, end| source(&m, Confirmation, start, end);
+    let doubt = |doubt, start, end| Some((doubt, Some([start, end])));
+    let live = source(&m, LiveConfirmation, 0.0, 6.0);
+    assert_doubts([
+        (
+            "corrected line",
+            sample(60.0, 70.0),
+            &m,
+            doubt(OtherVoice, 64.0, 66.0),
+        ),
+        ("voice without words", live, &m, doubt(OtherVoice, 2.0, 4.0)),
+        (
+            "two voices at once",
+            sample(0.0, 20.0),
+            &both,
+            doubt(OtherVoice, 8.0, 12.0),
+        ),
+        (
+            "long silence",
+            sample(30.0, 42.0),
+            &m,
+            doubt(Pause, 32.0, 40.0),
+        ),
+        ("two seconds of twelve", sample(10.0, 22.0), &m, None),
+        ("a breath at the end", sample(30.9, 32.45), &m, None),
+        ("joined voice", sample(0.0, 6.0), &joined, None),
+        ("early first words", turns, &talk, None),
+        (
+            "one voice, few words",
+            source(&alone, Auto, 0.0, 4.0),
+            &alone,
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn a_saved_voice_of_unknown_origin_is_never_accused() {
+    use SavedVoiceDoubt::{OtherVoice, Unchecked};
+    use VoiceprintKind::{Confirmation, Hint};
+    let mut m = mixed_meeting();
+    let digest = |c: &str| Some(c.repeat(64));
+    m.recording = Some(schema::Recording {
+        sha256: "c".repeat(64),
+        source_sha256: digest("a"),
+        ..serde_json::from_value(serde_json::json!({
+            "state": "available", "handling": "copy", "path": "audio.m4a",
+            "sha256": "", "bytes": 1,
+        }))
+        .unwrap()
+    });
+    let two = two_tracks(&m);
+    // Bia's line at 50-52 s, under each digest and track mark.
+    let hint = |sha256: Option<String>, track: Option<&str>| VoiceprintSource {
+        sha256,
+        speaker_track: track.map(Into::into),
+        ..source(&m, Hint, 50.0, 52.0)
+    };
+    let mut gone = source(&m, Confirmation, 10.0, 20.0);
+    gone.meeting_id = Some(mid(MB));
+    // From an earlier analysis: the track that has a line there is a guess.
+    let mut earlier = source(&m, Confirmation, 50.0, 52.0);
+    earlier.speaker_namespace = "earlier".into();
+    earlier.speaker_track = None;
+    let other = Some((OtherVoice, Some([50.0, 52.0])));
+    let unchecked = Some((Unchecked, None));
+    assert_doubts([
+        ("only track", hint(None, None), &m, other),
+        ("the copy", hint(digest("c"), None), &m, other),
+        ("the original file", hint(digest("a"), None), &m, other),
+        ("another recording", hint(digest("b"), None), &m, unchecked),
+        ("marked track", hint(None, Some("t0")), &two, other),
+        ("the other track", hint(None, Some("t1")), &two, None),
+        ("unmarked track", hint(None, None), &two, unchecked),
+        ("earlier analysis", earlier, &two, unchecked),
+        ("meeting gone", gone, &m, unchecked),
+        // Only a name the user gave refutes a hint.
+        ("unnamed voice", source(&m, Hint, 0.0, 6.0), &m, None),
+        ("line given to her", source(&m, Hint, 90.0, 92.0), &m, None),
+    ]);
+}
+
+fn keep(lib: &Library, sample: &SavedVoice, model: &str) -> Result<Option<ReviewEdit>> {
+    let mut config = Config::default();
+    config.profile.speaker_embedding = model.into();
+    let decision = SampleOutlierDecision {
+        person_id: sample.person_id.clone(),
+        sample_id: sample.sample_id.clone(),
+        revision: sample.revision.clone().unwrap_or_default(),
+    };
+    let kept = with_index(lib, |tx, index| {
+        record_review_edit(tx, index, model, |tx, _| {
+            keep_sample_outlier(tx, &decision, &config)
+        })
+    });
+    kept.map(|((), edit)| edit)
+}
+
+fn only_sample(lib: &Library, model: &str) -> SavedVoice {
+    let mut found = check_saved_voices(lib, None, model).unwrap().samples;
+    assert_eq!(found.len(), 1);
+    found.remove(0)
 }
 
 #[test]
 fn a_kept_saved_voice_stays_kept_until_its_doubt_changes() {
     let mut m = mixed_meeting();
-    let (_tmp, lib) = library(&m, &[source(&m, VoiceprintKind::Confirmation, 60.0, 70.0)]);
-    let mut config = Config::default();
-    config.profile.speaker_embedding = MODEL.into();
+    // An unnamed voice inside Ana's sample.
+    let (_tmp, lib) = library(&m, &[source(&m, VoiceprintKind::Confirmation, 0.0, 6.0)]);
     let ana = pid(ANA);
-    let sample = || {
-        let found = check_saved_voices(&lib, Some(&ana), MODEL).unwrap();
-        found.samples.into_iter().next().unwrap()
-    };
-    let keep = |decision: &SampleOutlierDecision| {
-        with_index(&lib, |tx, index| {
-            record_review_edit(tx, index, MODEL, |tx, _| {
-                keep_sample_outlier(tx, decision, &config)
-            })
-        })
-    };
-    let first = sample().decision;
-    let mut undo = keep(&first).unwrap().1.unwrap();
-    assert!(!sample().is_open());
+    let first = only_sample(&lib, MODEL);
+    let mut undo = keep(&lib, &first, MODEL).unwrap().unwrap();
+    assert!(only_sample(&lib, MODEL).kept);
+    assert!(keep(&lib, &first, MODEL).unwrap().is_none());
     undo.replay(&lib, false).unwrap();
-    assert!(sample().is_open());
+    assert!(!only_sample(&lib, MODEL).kept);
     undo.replay(&lib, true).unwrap();
-    assert!(!sample().is_open());
-    lib.write(|tx| reopen_sample_outlier(tx, &ana, &first.sample_id, MODEL))
-        .unwrap();
-    assert!(sample().is_open());
 
-    keep(&first).unwrap();
-    give_line(&mut m, 7, BIA);
+    // The same seconds, but now the user says whose they are.
+    m.speakers[1].person_id = Some(pid(BIA));
+    m.speakers[1].assignment = Assignment::Confirmed;
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
-    assert!(sample().is_open());
-    assert_eq!(keep(&first).err().unwrap().code(), "invalid_input");
-    keep(&sample().decision).unwrap();
+    let named = only_sample(&lib, MODEL);
+    assert_eq!((named.stretch, named.kept), (first.stretch, false));
+    let stale = keep(&lib, &first, MODEL).err().unwrap();
+    assert_eq!(stale.code(), "invalid_input");
+    keep(&lib, &named, MODEL).unwrap();
     lib.write(|tx| remove_voice_sample(tx, &ana, &first.sample_id))
         .unwrap();
     assert!(identity_checks::read_kept(&lib, &ana).unwrap().is_empty());
+}
+
+#[test]
+fn reopening_a_kept_saved_voice_leaves_other_models_alone() {
+    let m = mixed_meeting();
+    let (_tmp, lib) = library(&m, &[source(&m, VoiceprintKind::Confirmation, 0.0, 6.0)]);
+    let ana = pid(ANA);
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&ana)?;
+        let copy = Voiceprint {
+            id: "vp-other".into(),
+            model: "other".into(),
+            ..prints.embeddings[0].clone()
+        };
+        prints.embeddings.push(copy);
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    for model in [MODEL, "other"] {
+        keep(&lib, &only_sample(&lib, model), model).unwrap();
+    }
+    lib.write(|tx| reopen_identification(tx, &ana, None, None, MODEL))
+        .unwrap();
+    assert!(!only_sample(&lib, MODEL).kept);
+    lib.write(|tx| reopen_sample_outlier(tx, &ana, "vp-other", MODEL))
+        .unwrap();
+    assert!(only_sample(&lib, "other").kept);
+    lib.write(|tx| reopen_sample_outlier(tx, &ana, "vp-other", "other"))
+        .unwrap();
+    assert!(!only_sample(&lib, "other").kept);
+}
+
+#[test]
+fn saved_voices_read_each_meeting_once_and_keep_only_its_own() {
+    use crate::library::meeting_reads;
+    let m = mixed_meeting();
+    let mut other = m.clone();
+    other.id = mid(MB);
+    let sources = [&m, &other].map(|m| source(m, VoiceprintKind::Confirmation, 0.0, 6.0));
+    let (_tmp, lib) = library(&m, &sources);
+    lib.write(|tx| {
+        tx.create_meeting_dir(&other)?;
+        tx.save_meeting(&other)?;
+        let prints = tx.library().load_voiceprints(&pid(ANA))?.embeddings;
+        tx.upsert_voiceprints(&pid(BIA), prints)
+    })
+    .unwrap();
+    let before = meeting_reads();
+    let found = check_saved_voices(&lib, None, MODEL).unwrap().samples;
+    assert_eq!((found.len(), meeting_reads() - before), (4, 2));
+    let decision = SampleOutlierDecision {
+        person_id: found[0].person_id.clone(),
+        sample_id: found[0].sample_id.clone(),
+        revision: found[0].revision.clone().unwrap(),
+    };
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let before = meeting_reads();
+    lib.write(|tx| keep_sample_outlier(tx, &decision, &config))
+        .unwrap();
+    assert_eq!(meeting_reads() - before, 1);
 }

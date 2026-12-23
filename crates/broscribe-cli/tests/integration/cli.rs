@@ -2414,7 +2414,7 @@ fn people_recheck_lists_saved_voices_to_keep_or_remove() {
     speaker.person_id = Some(ana.id.clone());
     speaker.assignment = Assignment::Confirmed;
     meeting.speakers.push(speaker);
-    meeting.segments = [(0.0, 64.0), (64.0, 66.0)]
+    meeting.segments = [(0.0, 64.1), (64.1, 64.8)]
         .into_iter()
         .enumerate()
         .map(|(id, (start, end))| {
@@ -2449,14 +2449,18 @@ fn people_recheck_lists_saved_voices_to_keep_or_remove() {
     assert_eq!(found["checked"], 1);
     let sample = &found["samples"][0];
     assert_eq!(sample["doubt"], "other_voice");
-    assert_eq!(sample["stretch"], serde_json::json!([64.0, 66.0]));
+    assert_eq!(sample["stretch"], serde_json::json!([64.1, 64.8]));
     let text = f.run(&["people", "recheck", "Ana Example"]).1;
-    let row =
-        "Ana Example · sample vp-old · m-000001 · someone else speaks from 00:01:04 to 00:01:06";
+    let row = "Ana Example · sample vp-old · m-000001 · someone else speaks from 00:01:04.1 to 00:01:04.8";
     assert!(text.contains(row), "{text}");
+    let spec = serde_json::json!({
+        "person_id": sample["person_id"],
+        "sample_id": sample["sample_id"],
+        "revision": sample["revision"],
+    });
     f.json_stdin(
         &["people", "keep-sample", "--spec-stdin"],
-        &sample["decision"].to_string(),
+        &spec.to_string(),
     );
     let kept = f.json(&["people", "recheck"]);
     assert_eq!(kept["saved_voices"]["samples"][0]["kept"], true);
