@@ -36,8 +36,8 @@ pub(crate) use accounts::microsoft_photo_roots;
 pub use accounts::{
     AccountCalendarSync, AccountDirectoryResult, AccountDirectorySource, AccountPermission,
     AccountSyncOutcome, CalendarDescriptor, CalendarRouteRead, CalendarTargetOutcome,
-    CalendarTargetRemoval, CalendarTargetResult, LegacyMicrosoftStatus, MicrosoftAccount,
-    MicrosoftCalendarCatalog, RouteCopy, VerifiedMicrosoftIdentity, integration_id,
+    CalendarTargetRemoval, CalendarTargetResult, MicrosoftAccount, MicrosoftCalendarCatalog,
+    RouteCopy, VerifiedMicrosoftIdentity, integration_id,
 };
 #[path = "login.rs"]
 mod login;
@@ -222,6 +222,10 @@ enum RefreshMode {
     Forced,
 }
 
+fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
+}
+
 /// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus
 /// generation-, selection-, fence- and window-scoped per-calendar ETags for conditional
 /// `If-None-Match` reads. Callers that deserialize `CalendarCache` directly ignore
@@ -358,8 +362,6 @@ pub struct IntegrationStatus {
     pub system_calendar: Option<SystemCalendarStatus>,
     #[serde(default)]
     pub microsoft_accounts: Vec<MicrosoftAccount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_microsoft: Option<LegacyMicrosoftStatus>,
     /// Google only: whether its OAuth client secret is stored (`None` elsewhere, or when
     /// the secret store could not be read). Sign-out keeps it; see
     /// [`Integrations::clear_client_secret`].
@@ -877,8 +879,9 @@ impl Integrations {
 
     /// The durable account state alone: no OS permission query (cheap for schedulers).
     pub fn account_state(&self, id: IntegrationId) -> Result<AccountState> {
+        // Microsoft signs in per registered account; nothing provider-wide is one.
         if id.is_graph() {
-            self.legacy_microsoft_status(id)?;
+            return Ok(AccountState::default());
         }
         self.state(id, |_, s| Ok(s.clone()))
     }
@@ -921,11 +924,6 @@ impl Integrations {
                 self.list_accounts(Some(id))?
             } else {
                 Vec::new()
-            },
-            legacy_microsoft: if id.is_graph() {
-                Some(self.legacy_microsoft_status(id)?)
-            } else {
-                None
             },
             client_secret_stored: self.client_secret_stored(id),
         })
@@ -1553,11 +1551,7 @@ impl Integrations {
             RefreshMode::IfStale if original.tokens.is_fresh(now.timestamp()) => {
                 return Ok(original);
             }
-            RefreshMode::Daily
-                if original
-                    .last_refresh_at
-                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY) =>
-            {
+            RefreshMode::Daily if !daily_refresh_due(original.last_refresh_at, now) => {
                 return Ok(original);
             }
             _ => {}
@@ -1584,10 +1578,7 @@ impl Integrations {
         let now = Utc::now();
         if current.tokens != original.tokens
             || (mode == RefreshMode::IfStale && current.tokens.is_fresh(now.timestamp()))
-            || (mode == RefreshMode::Daily
-                && current
-                    .last_refresh_at
-                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY))
+            || (mode == RefreshMode::Daily && !daily_refresh_due(current.last_refresh_at, now))
         {
             return Ok(current);
         }
@@ -1709,10 +1700,7 @@ impl Integrations {
                 Ok(())
             };
         }
-        let daily = state
-            .last_refresh_at
-            .is_none_or(|t| Utc::now().signed_duration_since(t).num_seconds() >= DAY);
-        if !daily {
+        if !daily_refresh_due(state.last_refresh_at, Utc::now()) {
             return Ok(());
         }
         self.access(id, RefreshMode::Daily).map(|_| ())

@@ -1,13 +1,11 @@
 # Candidate structural anchors only. Owner must verify these in a synthetic call.
-# Brave (Chromium). Unobserved: no rule here is verified in Brave.
-id = "meet-brave"
-# macOS bundle ids, Linux PipeWire application ids / binary names and Windows
-# executable file names, matched case-insensitively. Detection covers this
-# browser once its identities are in detect.toml (user-configurable).
-bundle_ids = ["com.brave.Browser", "brave-browser", "brave-browser-stable", "brave", "brave.exe"]
+# One set of selectors for every browser. `MEET_BROWSERS` in src/rules.rs makes
+# one rule per browser from it: id, bundle_ids, verified and manual_accessibility
+# come from there and the values here are replaced.
+id = "meet"
+bundle_ids = []
 verified = false
 structural_verified = false
-manual_accessibility = true
 visual_fallback = true
 
 [self_labels]
@@ -40,6 +38,9 @@ selector = 'AXStaticText'
 attribute = "value"
 index = 1
 
+# Candidate participant tile rule (Meet): verify in a live call. Visual/OCR
+# fallback inspects tile regions in memory when Screen Recording is already
+# granted and AX alone does not expose speaking cues or tile names.
 [tiles]
 items = 'AXWebArea AXGroup[identifier^="tile-"]'
 [tiles.name]
@@ -47,8 +48,8 @@ selector = 'AXStaticText'
 attribute = "value"
 index = 0
 
-# Call state (plan H): Chrome's Meet candidates, same Chromium accessibility
-# structure; unobserved in this browser, to be verified in a synthetic call. In call: the web content's Leave button. Post
+# Call state (plan H): candidates from Meet's public accessible names, to be
+# verified in a synthetic call. In call: the web content's Leave button. Post
 # call: the left-the-meeting heading together with its Rejoin button. Chat and
 # captions never match (static text, no heading, no button). Other locales
 # read as unknown. Each web area is read on its own, and a post-call page ends
