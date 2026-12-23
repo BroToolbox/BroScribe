@@ -1990,7 +1990,8 @@ fn name_with_history_checked(
             work(tx, index).map(|outcome| (outcome, None))
         }
     })?;
-    let people = lib.people_lookup_for_ids([&outcome.person_id])?;
+    let separated = outcome.separated.iter().map(|s| &s.person_id);
+    let people = lib.people_lookup_for_ids(std::iter::once(&outcome.person_id).chain(separated))?;
     Ok((
         Naming {
             speaker_id: outcome.speaker_id,
@@ -10617,6 +10618,48 @@ mod tests {
         .unwrap();
         assert!(!queued);
         assert!(refresh_jobs(&lib).is_empty());
+    }
+
+    /// The receipt names everyone it mentions, also the other person whom the captions
+    /// identified in a separated voice.
+    #[test]
+    fn a_naming_receipt_names_the_person_of_a_separated_voice() {
+        use broscribe_core::schema::VoiceprintKind;
+        let ana = Person::new(PersonId::random(), "Synthetic Ana");
+        let bia = Person::new(PersonId::random(), "Synthetic Bia");
+        // S3, merged into S1, was named Ana by the captions.
+        let mut m = grouped(GroupOrigin::User);
+        let s3 = m.speaker_mut(sid(3)).unwrap();
+        s3.assignment = Assignment::Auto;
+        s3.person_id = Some(ana.id.clone());
+        let (_dir, lib) = library_with(&m);
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_person(&bia)
+        })
+        .unwrap();
+        fixtures::confirmed_in(&lib, &ana.id, &m.id);
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&ana.id)?;
+            let source = &mut prints.embeddings[0].source;
+            source.kind = VoiceprintKind::Captions;
+            source.set_speaker(&m, sid(3));
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+
+        let fence = SpeakerFence::of(&m);
+        let naming =
+            name_speaker_and_queue(&lib, &m.id, sid(1), bia.id.as_str(), MODEL, &fence).unwrap();
+        assert_eq!(naming.person_name, PersonLabel::Name(bia.name));
+        assert_eq!(
+            naming.separated,
+            [(
+                sid(3),
+                ops::SeparationReason::Captions,
+                PersonLabel::Name(ana.name)
+            )]
+        );
     }
 
     #[test]

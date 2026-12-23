@@ -320,12 +320,8 @@ pub(super) fn attribute(
             .person_id
     });
     let name = person_id.as_ref().and_then(|p| {
-        Some(
-            lib.people_lookup_for_ids([p])
-                .ok()?
-                .display_name(p)?
-                .to_owned(),
-        )
+        let people = lib.people_lookup_for_ids([p]).ok()?;
+        people.display_name(p).map(str::to_owned)
     });
     let list = ids
         .iter()
