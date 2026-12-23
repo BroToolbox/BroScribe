@@ -340,6 +340,15 @@ pub struct PersonMeetingCandidate {
     pub relations: Vec<PersonRelation>,
 }
 
+/// [`Index::last_shared_meeting`]'s answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedMeeting {
+    pub meeting_id: MeetingId,
+    pub title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+    pub open_actions: Vec<super::ActionItem>,
+}
+
 /// Turns user text into a safe FTS5 query: each whitespace-separated term is
 /// quoted (inner `"` doubled) and the terms are joined by `AND`, so operators,
 /// `*`, `-`, `^`, column filters and parentheses are plain text. Terms without
@@ -3480,6 +3489,80 @@ impl Index {
             .collect())
     }
 
+    fn require_relations(&self) -> Result<()> {
+        if !self.relations_ready()? {
+            return Err(Error::Schema(
+                "the index predates its person relations; run `broscribe index rebuild`".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The newest finished meeting before `now` that fits an event with `guests` guests, of
+    /// whom `known` are in the library: the known ones who were there are more than half of
+    /// the event's guests and more than half of the people that meeting identifies. Neither
+    /// count has the user. Voices and guests without a person are left out: naming one later
+    /// must not count it twice.
+    /// Returns its first three open actions, without those an outdated or older summary had.
+    /// Refused like [`Self::person_meeting_candidates`] while the index lacks relations.
+    pub fn last_shared_meeting(
+        &self,
+        known: &BTreeSet<PersonId>,
+        guests: usize,
+        now: &DateTime<FixedOffset>,
+    ) -> Result<Option<SharedMeeting>> {
+        self.read_snapshot_without_vectors(|| {
+            self.require_relations()?;
+            let kind = match self.version >= super::schema::IMPORT_KIND_VERSION {
+                true => "m.import_kind = 'meeting'",
+                false => "true",
+            };
+            let sql = format!(
+                "SELECT m.id, m.title, m.started_at FROM (
+                     SELECT meeting_id, 2 * count(DISTINCT person_id) AS twice
+                     FROM person_meetings
+                     WHERE relation != 'live_review' AND person_id IN ({})
+                     GROUP BY meeting_id HAVING twice > {guests}
+                 ) shared JOIN {} m ON m.id = shared.meeting_id
+                 WHERE m.processing_status = 'done' AND {kind} AND m.started_unix < ?
+                   AND twice > (
+                       SELECT count(DISTINCT r.person_id) FROM person_meetings r
+                       WHERE r.meeting_id = m.id AND r.relation != 'live_review'
+                         AND r.person_id NOT IN (SELECT id FROM people WHERE is_self)
+                   )
+                 ORDER BY m.started_unix DESC, m.id LIMIT 1",
+                vec!["?"; known.len()].join(","),
+                self.dated_meetings(),
+            );
+            let now = super::schema::start_key(now);
+            let bound = known.iter().map(PersonId::as_str).chain([now.as_str()]);
+            let row: Option<(String, Option<String>, String)> = self
+                .conn
+                .query_row(&sql, params_from_iter(bound), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()
+                .map_err(db)?;
+            let Some((id, title, started_at)) = row else {
+                return Ok(None);
+            };
+            let meeting_id = meeting_id(&id)?;
+            let mut open_actions = self.list_actions(&super::ActionQuery {
+                meeting: Some(meeting_id.clone()),
+                status: Some(crate::schema::ActionStatus::Open),
+                ..Default::default()
+            })?;
+            open_actions.retain(|action| !action.stale && !action.enrichment_stale);
+            open_actions.truncate(3);
+            Ok(Some(SharedMeeting {
+                meeting_id,
+                title,
+                started_at: timestamp(&started_at)?,
+                open_actions,
+            }))
+        })
+    }
+
     /// Like [`Self::person_meeting_candidates`], also returning each
     /// meeting's indexed relative `dir` so canonical readers can open
     /// candidates directly without walking the whole library tree.
@@ -3488,11 +3571,7 @@ impl Index {
         id: &PersonId,
     ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
-            if !self.relations_ready()? {
-                return Err(Error::Schema(
-                    "the index predates its person relations; run `broscribe index rebuild`".into(),
-                ));
-            }
+            self.require_relations()?;
             let meetings = self.dated_meetings();
             let rows: Vec<(String, String, String, String)> = {
                 let mut stmt = self

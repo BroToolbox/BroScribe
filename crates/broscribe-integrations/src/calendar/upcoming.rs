@@ -81,6 +81,11 @@ impl UpcomingEvent {
     pub fn allows_policy(&self, _choice: EventRecordingPolicy) -> bool {
         self.event_id.is_some()
     }
+
+    /// The link a Join button may open, always to the service shown as [`Self::app`].
+    pub fn join_link(&self) -> Option<&str> {
+        super::join_link(&self.join_links, self.app.as_deref()?)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,6 +689,136 @@ mod tests {
         assert_eq!(remote.recording_policy_id(), None);
         remote.ical_uid = Some(event.id.clone());
         assert_ne!(remote.recording_policy_id(), Some(id));
+    }
+
+    #[test]
+    fn only_a_plain_https_link_to_the_shown_service_can_be_joined() {
+        let join = |app: Option<&str>, links: &[&str]| {
+            let event: UpcomingEvent = serde_json::from_value(serde_json::json!({
+                "start": "2026-11-30T13:00:00Z", "end": "2026-11-30T13:30:00Z",
+                "join_links": links, "app": app, "meeting_app_detected": false,
+                "attendees": [], "policy_overridden": false, "policy_applies": false,
+                "policy_label": "",
+            }))
+            .unwrap();
+            event.join_link().map(str::to_owned)
+        };
+        let zoom = "https://us02web.zoom.us/j/1?pwd=synthetic#start";
+        let teams = "HTTPS://Teams.Microsoft.com:443/l/meetup-join/19%3ameeting_a%40thread.v2/0";
+        assert_eq!(join(Some("zoom"), &[zoom]).as_deref(), Some(zoom));
+        assert_eq!(join(Some("teams"), &[teams]).as_deref(), Some(teams));
+        for bad in [
+            "http://zoom.us/j/1",
+            "zoommtg://zoom.us/join?confno=1",
+            "file://zoom.us/j/1",
+            "javascript://zoom.us/%0aalert(1)",
+            "https://example.invalid/j/1",
+            "https://zoom.us@example.invalid/j/1",
+            "https://example.invalid@zoom.us/j/1",
+            // Browsers read a backslash as a slash, so this host is example.invalid.
+            r"https://example.invalid\.zoom.us/j/1",
+            "https://example.invalid%2f.zoom.us/j/1",
+            "https://zoom.us/j/1\" --synthetic-flag",
+            "https://zoom.us/j/1\n",
+            "https://zoom.us/j/\u{202e}1",
+            "https://z\u{43e}om.us/j/1",
+            "https://zoom.us:80/j/1",
+            "https://zoom.us:/j/1",
+            "https://zoom.us:bad/j/1",
+            "https://zoom.us:443:443/j/1",
+            "https://.zoom.us/j/1",
+            "https://zoom.us/j/[1]",
+            "zoom.us/j/1",
+            "",
+        ] {
+            assert_eq!(join(Some("zoom"), &[bad]), None, "{bad:?}");
+            assert_eq!(join(Some("zoom"), &[bad, zoom]).as_deref(), Some(zoom));
+        }
+        // The meeting comes before other pages of its service, in whatever order they are.
+        for (app, page, meeting) in [
+            (
+                "zoom",
+                "https://zoom.us/rec/share/a",
+                "https://zoom.us/j/1?pwd=synthetic",
+            ),
+            (
+                "zoom",
+                "https://zoom.us/download",
+                "https://us02web.zoom.us/my/synthetic",
+            ),
+            (
+                "teams",
+                "https://teams.microsoft.com/l/channel/19%3Aa/General?next=/meet/",
+                "https://teams.microsoft.com/l/meetup-join/19%3ameeting_a/0",
+            ),
+            (
+                "teams",
+                "https://teams.live.com",
+                "https://teams.live.com/meet/1",
+            ),
+            // A path without its meeting, or a home page, is no meeting.
+            ("zoom", "https://zoom.us/j/", "https://zoom.us/j/123456789"),
+            (
+                "zoom",
+                "https://zoom.us/j/../download",
+                "https://zoom.us/w/1?tk=a",
+            ),
+            ("zoom", "https://zoom.us?next=/j/1", "https://zoom.us/s/1"),
+            (
+                "zoom",
+                "https://zoom.us/j/new",
+                "https://zoom.us/my/synthetic",
+            ),
+            (
+                "teams",
+                "https://teams.live.com/meet/?p=a",
+                "https://teams.live.com/meet/1?p=a",
+            ),
+            (
+                "webex",
+                "https://a.webex.com/a/j.php",
+                "https://a.webex.com/meet/synthetic",
+            ),
+            // The query names the meeting at any place, the fragment does not.
+            (
+                "webex",
+                "https://a.webex.com/",
+                "https://a.webex.com/a/j.php?utm_source=a&MTID=1",
+            ),
+            (
+                "webex",
+                "https://a.webex.com/a/j.php?a=1#MTID=1",
+                "https://a.webex.com/a/j.php?MTID=1&a=1",
+            ),
+            (
+                "meet",
+                "https://meet.google.com/",
+                "https://meet.google.com/abc-defg-hij",
+            ),
+            (
+                "meet",
+                "https://meet.google.com/new",
+                "https://meet.google.com/abc-defg-hij?hs=1",
+            ),
+            (
+                "webex",
+                "https://synthetic.webex.com/webappng/sites/synthetic/recording/1",
+                "https://synthetic.webex.com/synthetic/j.php?MTID=1",
+            ),
+        ] {
+            let app = Some(app);
+            assert_eq!(join(app, &[page, meeting]).as_deref(), Some(meeting));
+            assert_eq!(join(app, &[meeting, page]).as_deref(), Some(meeting));
+            assert_eq!(join(app, &[page]).as_deref(), Some(page));
+        }
+        let meet = [
+            "https://meet.google.com/abc-defg-hij",
+            "https://meet.google.com/other",
+        ];
+        assert_eq!(join(Some("meet"), &meet).as_deref(), Some(meet[0]));
+        // Never another service than the one the event shows.
+        assert_eq!(join(Some("meet"), &[zoom]), None);
+        assert_eq!(join(None, &["https://example.invalid/j/1"]), None);
     }
 
     #[test]

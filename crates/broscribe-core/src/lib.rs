@@ -54,7 +54,7 @@ pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Case folding for name, alias, e-mail, tag, and speaker-text matching.
-pub(crate) fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
 

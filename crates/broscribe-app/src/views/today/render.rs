@@ -54,7 +54,9 @@ impl Layout {
 
 impl Render for TodayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.dismiss_expired_policy(window, cx);
+        let now = self.state.read(cx).now().to_utc();
+        self.dismiss_expired_policy(now, window, cx);
+        self.sync_next(now, window, cx);
         let empty = self
             .rows
             .as_ref()
@@ -77,7 +79,7 @@ impl Render for TodayView {
         let actions = self.actions(cx);
         let needs = self.needs(cx);
         let recent = self.recent(empty, cx);
-        let next = self.next(window, cx);
+        let next = self.next(now, window, cx);
         let layout = if wide && empty && needs.is_none() && actions.is_none() {
             div()
                 .grid()

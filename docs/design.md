@@ -474,7 +474,31 @@ occurrence suppress the link. A busy day reserves space for the next event.
 When the IPC byte budget would be exceeded, the agent omits guest lists and
 join links on earlier and then more distant events first. Each affected row
 has `details_omitted: true`. Older meetings without a key remain in
-the library. Changing a recording policy affects the selected
+the library.
+The next event, and an earlier one that has not ended, has a Join button when
+one of its links is safe: `https`, to a host of the meeting service the row
+names, with only URL characters, no user name and no port but 443. A link that
+names a meeting in one of that service's forms (*verify* against real
+invitations) comes before its other pages. The link opens through `BrowserLauncher`, and only
+while the current snapshot still holds it. A failure shows an alert without the
+link, which can contain the meeting's password. A guest is known when the
+guest's address belongs to exactly one profile in Today's own read of the
+library, and then opens that person. The agent's person ID does not count here,
+because it can rest on a name alone. Other guests and the user stay labels.
+Join and guest buttons are named by the occurrence and the person. When an
+event starts, focus stays with it or goes to the agenda, never to the next
+event's button.
+“Last time” links the newest finished meeting before now that fits, with up to
+three of its open actions, but none that an outdated summary has or a newer
+one dropped. It fits when the known guests who were there are more than half of
+the event's guests, known or not, and more than half of the people that meeting
+identifies. The user counts in neither, and voices or guests without a person
+do not count. Without such a meeting nothing is shown. It is one index read off
+the UI thread. Other guests, or deleting the meeting in the app, hide it at
+once, and drop an answer still on its way. With the same guests it stays until
+the next read of the library has its answer.
+It does not prove that the meeting was an earlier occurrence of the same event.
+Changing a recording policy affects the selected
 occurrence. The save message confirms the preference. The agenda shows the
 effective recording policy from the latest snapshot. Needs you shows counts
 for speakers to check, today's missing summaries and actions due today.

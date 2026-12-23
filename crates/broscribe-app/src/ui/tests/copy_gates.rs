@@ -3184,7 +3184,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             ) | (
                 "views/activity/model.rs",
                 "group_band_id" | "button_element_id"
-            ) | ("model_catalog.rs", "normalize_lang_tag")
+            ) | ("views/today/render/next.rs", "join_id" | "guest_id")
+                | ("model_catalog.rs", "normalize_lang_tag")
                 | ("i18n.rs", "component_tag")
                 | ("ui_state.rs", "display_key")
         ) {

@@ -5,10 +5,11 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use broscribe_core::PersonId;
 use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_integrations::calendar::upcoming::UpcomingCalendar;
 use broscribe_ipc::{
@@ -454,6 +455,7 @@ pub(crate) struct TodayView {
     action_feedback: Option<(StatusKind, Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
+    library_reads: usize,
     index_problem: Option<IndexProblem>,
     index_repair: Option<Feedback>,
     calendar: Calendar,
@@ -461,6 +463,14 @@ pub(crate) struct TodayView {
     calendar_tick: Option<Task<()>>,
     policy_target: Option<String>,
     next_focus: FocusHandle,
+    /// Each Join and guest button by what it opens, so focus never passes to another.
+    agenda_focus: HashMap<String, FocusHandle>,
+    /// The answer to `last_time_for`: the read of the library, and the known guests of how many.
+    last_time: Option<broscribe_core::index::SharedMeeting>,
+    last_time_for: Option<(usize, (BTreeSet<PersonId>, usize))>,
+    last_time_read: Option<Task<()>>,
+    /// The Join button whose link the browser could not open.
+    join_failed: Option<String>,
     policy_feedback: Option<(String, Feedback)>,
     policy_opener: FocusHandle,
     policy_popover: KitPopover,
@@ -496,6 +506,14 @@ impl TodayView {
                 view.sync_library(false, cx);
             }),
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
+            cx.subscribe(&state, |view: &mut Self, _, event, cx| {
+                if let AppEvent::MeetingDeleted(id) = event {
+                    view.last_time.take_if(|last| last.meeting_id == *id);
+                    // Its answer can still be about the deleted meeting.
+                    view.last_time_read = None;
+                    cx.notify();
+                }
+            }),
         ];
         if let Some(daemon) = &daemon {
             let mut updates = daemon.read(cx).activity_updates();
@@ -541,6 +559,7 @@ impl TodayView {
             action_feedback: None,
             library_version: None,
             library_read: None,
+            library_reads: 0,
             index_problem: None,
             index_repair: None,
             calendar: Calendar::default(),
@@ -548,6 +567,11 @@ impl TodayView {
             calendar_tick: None,
             policy_target: None,
             next_focus: cx.focus_handle(),
+            agenda_focus: HashMap::new(),
+            last_time: None,
+            last_time_for: None,
+            last_time_read: None,
+            join_failed: None,
             policy_feedback: None,
             policy_opener,
             policy_popover,
@@ -577,6 +601,7 @@ impl TodayView {
                 self.policy_popover.dismiss(window, cx);
             }
             self.policy_target = None;
+            self.join_failed = None;
             if matches!(self.policy_feedback, Some((_, Feedback::AgentFailed(..)))) {
                 self.policy_feedback = None;
             }
@@ -808,6 +833,7 @@ impl TodayView {
                     return;
                 }
                 view.library_read = None;
+                view.library_reads += 1;
                 match result {
                     Ok(rows) => {
                         // Opening the index can itself repair pending manual actions.
@@ -998,6 +1024,37 @@ impl TodayView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Opens an agenda link in the browser, off the UI thread. A link can hold the meeting's
+    /// password and a launcher's error can quote it, so neither is shown or logged.
+    fn join(&mut self, button: String, link: String, cx: &mut Context<Self>) {
+        cx.notify();
+        // The meeting can leave the calendar after this button was drawn.
+        let now = self.state.read(cx).now();
+        if !matches!(&self.calendar, Calendar::Current(calendar) if calendar
+            .events
+            .iter()
+            .any(|event| event.end > now && event.join_link() == Some(&*link)))
+        {
+            return;
+        }
+        self.join_failed = None;
+        let browser = self.state.read(cx).browser();
+        let opened = cx.background_spawn(async move { browser.map(|b| b.open(&link)) });
+        cx.spawn(async move |view, cx| {
+            let error = match opened.await {
+                Some(Ok(())) => return,
+                failed => failed.and_then(Result::err),
+            };
+            let code = error.as_ref().map(|error| error.code());
+            tracing::warn!(code, "a meeting link could not be opened");
+            let _ = view.update(cx, |view, cx| {
+                view.join_failed = Some(button);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_policy(&mut self, id: String, policy: EventRecordingPolicy, cx: &mut Context<Self>) {
