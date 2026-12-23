@@ -75,12 +75,9 @@ pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> R
                  forget again to remove it."
             )?;
         }
-        for dir in &outcome.left_in_place {
-            writeln!(
-                out,
-                "Left in place, may still name this person: {}",
-                dir.display()
-            )?;
+        if !outcome.left_in_place.is_empty() {
+            let details = broscribe_core::cleanup::LeftItem::details(&outcome.left_in_place);
+            writeln!(out, "Left in place:\n{details}")?;
         }
         Ok(())
     })
@@ -164,7 +161,7 @@ pub(crate) fn forget_preview(
     }
     if !plan.left_in_place.is_empty() {
         stays.push(format!(
-            "{} copied meeting folder(s) that may still name this person",
+            "{} copied meeting folder(s) that may still hold this person's data",
             plan.left_in_place.len()
         ));
     }

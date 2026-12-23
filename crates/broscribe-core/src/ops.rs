@@ -423,10 +423,10 @@ pub struct ForgetOutcome {
     /// automatic names and suggestions that relied on the forgotten voice
     /// are reassessed without it.
     pub learning: Vec<LearningRequest>,
-    /// Copies of meeting folders that may still name the person: only the
-    /// meeting itself is rewritten, and a copy is never deleted.
+    /// Copies of meeting folders that may still hold the person's data: only
+    /// the meeting itself is rewritten, and a copy is never deleted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub left_in_place: Vec<PathBuf>,
+    pub left_in_place: Vec<crate::cleanup::LeftItem>,
 }
 
 impl ForgetOutcome {
@@ -5099,7 +5099,7 @@ pub struct ForgetPreview {
     pub manual_actions: usize,
     /// As [`ForgetOutcome::left_in_place`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub left_in_place: Vec<PathBuf>,
+    pub left_in_place: Vec<crate::cleanup::LeftItem>,
 }
 
 /// Uses the same subject resolution and plan as the write: a forget whose
@@ -5148,7 +5148,7 @@ pub fn preview_forget(
 struct ForgetPlan {
     removal: crate::cleanup::Removal,
     meetings: Vec<Meeting>,
-    copies: Vec<PathBuf>,
+    copies: Vec<crate::cleanup::LeftItem>,
     models: BTreeSet<String>,
     voiceprints: bool,
     folder: bool,
@@ -5267,7 +5267,11 @@ fn plan_forget(
     for (meeting_dir, outcome) in meeting_dirs.iter().zip(scanned) {
         match outcome {
             Ok(Some(copy)) if !crate::library::is_meeting_home(meeting_dir, &copy.id) => {
-                copies.push(meeting_dir.clone());
+                copies.push(crate::cleanup::LeftItem {
+                    // JSON cannot carry a name that is not UTF-8.
+                    path: meeting_dir.to_string_lossy().into_owned().into(),
+                    reason: crate::cleanup::Left::MeetingCopy,
+                });
             }
             Ok(Some(full)) => {
                 let pf = preflight.get_or_insert_with(|| lib.prepare_meeting_update_preflight());

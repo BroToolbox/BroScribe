@@ -1246,8 +1246,8 @@ fn retained_after_forget(
         items.copies = true;
         details.push_str("\n\n");
         details.push_str(i18n::t_in(locale, Key::PeopleStateRetainedCopies));
-        for dir in &outcome.left_in_place {
-            details.push_str(&format!("\n{}", dir.display()));
+        for item in &outcome.left_in_place {
+            details.push_str(&format!("\n{}", item.path.display()));
         }
     }
     items.details = details;

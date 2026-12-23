@@ -781,13 +781,17 @@ fn a_copied_meeting_folder_never_replaces_the_current_meeting() {
                 }
             }
             _ => {
+                let left = [crate::cleanup::LeftItem {
+                    path: copy.clone(),
+                    reason: crate::cleanup::Left::MeetingCopy,
+                }];
                 let preview = preview_forget(&lib, ANA, true, |_, _| {}).unwrap();
-                assert_eq!(preview.left_in_place, std::slice::from_ref(&copy));
+                assert_eq!(preview.left_in_place, left);
                 assert_eq!(preview.named_meetings, 0);
                 let out = with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
                 assert!(out.person_deleted);
                 assert!(out.meetings_changed.is_empty());
-                assert_eq!(out.left_in_place, std::slice::from_ref(&copy));
+                assert_eq!(out.left_in_place, left);
             }
         }
         assert_eq!(files(), before, "{action} {copy_name}");
@@ -943,4 +947,32 @@ fn a_merge_shows_the_first_email_in_every_meeting_of_the_kept_profile() {
     fs::remove_dir(&file).unwrap();
     merge().unwrap();
     assert!(shows());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_forget_lists_a_copy_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_tmp, lib) = library();
+    let dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let copy = dir.with_file_name(std::ffi::OsStr::from_bytes(b"backup-\xff"));
+    // Some file systems refuse such a name (APFS does).
+    if fs::create_dir(&copy).is_err() {
+        return;
+    }
+    fs::copy(
+        dir.join(paths::MEETING_JSON),
+        copy.join(paths::MEETING_JSON),
+    )
+    .unwrap();
+    let preview = preview_forget(&lib, ANA, true, |_, _| {}).unwrap();
+    serde_json::to_value(&preview).unwrap();
+    let out = with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    let value = serde_json::to_value(&out).unwrap();
+    assert!(
+        value["left_in_place"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("backup-")
+    );
 }
