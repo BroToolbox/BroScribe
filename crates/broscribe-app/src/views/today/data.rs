@@ -265,20 +265,17 @@ impl LibraryRows {
                 .map(|p| p.id.clone()),
         };
         let people = PeopleLookup::new(profiles);
-        // Read each card from its indexed folder. One folder scan serves the
-        // cards that are elsewhere. A missing or unreadable meeting still gets
-        // its indexed row, just without a preview.
-        let mut lookup = None;
+        // Resolve every card from one folder scan. A missing or unreadable
+        // meeting still gets its indexed row, just without a preview.
+        let lookup = (!hits.is_empty())
+            .then(|| lib.meeting_lookup_tolerant().ok())
+            .flatten();
         let recent = hits
             .into_iter()
             .map(|hit| {
-                let id = &hit.meeting_id;
-                let loaded = index.read_indexed_meeting(lib, id).or_else(|| {
-                    lookup
-                        .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
-                        .as_ref()
-                        .and_then(|lookup| lookup.load_without_words(id).ok())
-                });
+                let loaded = lookup
+                    .as_ref()
+                    .and_then(|lookup| lookup.load_without_words(&hit.meeting_id).ok());
                 let recording_session = loaded
                     .as_ref()
                     .and_then(broscribe_core::lifecycle::recording_session)

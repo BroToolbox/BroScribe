@@ -23,7 +23,7 @@ use super::{Index, db, enum_str, fold, projection_json, text_hashes};
 use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
-use crate::schema::{Assignment, ImportKind, Meeting, ProcessingStatus, Source, sha256_hex};
+use crate::schema::{Assignment, ImportKind, ProcessingStatus, Source, sha256_hex};
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 
 /// Marks around matched terms in snippets.
@@ -3083,33 +3083,6 @@ impl Index {
             out.push(projection_from_json(&row.get::<_, String>(1).map_err(db)?)?);
         }
         Ok(out)
-    }
-
-    /// The meeting read from the folder the index lists it in, without word
-    /// timestamps. `None` unless that is still its own folder, inside the
-    /// library and not reached through a link: then a folder scan decides.
-    pub fn read_indexed_meeting(&self, lib: &Library, id: &MeetingId) -> Option<Meeting> {
-        let dir: String = self
-            .conn
-            .query_row(
-                "SELECT dir FROM meetings WHERE id = ?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )
-            .ok()?;
-        let dir = lib.root().join(dir);
-        crate::cleanup::StoreRoot::open(lib.root())
-            .ok()??
-            .check(
-                &dir.join(crate::paths::MEETING_JSON),
-                std::fs::Metadata::is_file,
-            )
-            .ok()??;
-        if !crate::library::is_meeting_home(&dir, id) {
-            return None;
-        }
-        let meeting = lib.load_meeting_without_words_at(&dir).ok()?;
-        (meeting.id == *id).then_some(meeting)
     }
 
     pub(crate) fn meeting_title(&self, id: &MeetingId) -> Result<Option<String>> {
