@@ -425,28 +425,37 @@ struct DownloadModel {
     name: Option<String>,
     bytes: u64,
     installed: bool,
+    unverified: bool,
 }
 
 // The registry's proper name while the catalog is unavailable.
 const LINUX_OCR_NAME: &str = "Ocrs Tile OCR (Linux)";
 
 impl DownloadModel {
+    fn new(list: &crate::model_catalog::ModelsList, row: &ModelRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            name: list.registry_name(&row.id).map(str::to_owned),
+            bytes: row.bytes,
+            installed: row.installed(),
+            unverified: !row.license_verified,
+        }
+    }
+
     fn linux_ocr(list: &crate::model_catalog::ModelsList) -> Self {
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        if let Some(row) = list.rows.iter().find(|row| row.id == LINUX_OCR_MODEL_ID) {
-            Self {
-                id: row.id.clone(),
-                name: list.registry_name(&row.id).map(str::to_owned),
-                bytes: row.bytes,
-                installed: row.installed(),
-            }
-        } else {
-            Self {
+        match list.rows.iter().find(|row| row.id == LINUX_OCR_MODEL_ID) {
+            Some(row) => Self {
+                unverified: false,
+                ..Self::new(list, row)
+            },
+            None => Self {
                 id: LINUX_OCR_MODEL_ID.into(),
                 name: Some(LINUX_OCR_NAME.into()),
                 bytes: LINUX_OCR_MODEL_BYTES,
                 installed: false,
-            }
+                unverified: false,
+            },
         }
     }
 }
@@ -562,6 +571,9 @@ async fn confirm_and_save_models_completion(
                     Err(err) => Some((fingerprint, Outcome::Failure(Key::SettingsSaveFailed, err))),
                 }
             } else {
+                if !fp_matches {
+                    cx.update(|cx| state.update(cx, |s, cx| s.schedule_config_reload(cx)));
+                }
                 None
             }
         }
@@ -632,6 +644,23 @@ impl ModelDownloads {
         profile: &broscribe_core::config::Profile,
     ) -> bool {
         matches!(self.status, DownloadStatus::Done(_)) && self.is_speech_profile(profile)
+    }
+
+    /// How the last download for `profile` ended, unless it finished.
+    pub(crate) fn stopped_for_speech_profile(
+        &self,
+        profile: &broscribe_core::config::Profile,
+        locale: i18n::Locale,
+    ) -> Option<(kit::StatusKind, String)> {
+        match &self.status {
+            _ if !self.is_speech_profile(profile) => None,
+            DownloadStatus::Cancelled => Some((
+                kit::StatusKind::Info,
+                i18n::t_in(locale, Key::SpeechCancelled).to_owned(),
+            )),
+            DownloadStatus::Failed(why) => Some((kit::StatusKind::Failed, why.words_in(locale))),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_linux_ocr(&self) -> bool {
@@ -751,6 +780,43 @@ impl ModelDownloads {
         self.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
     }
 
+    /// Downloads what the active speech profile lacks, for Setup and Settings
+    /// alike. `accepted`: the models whose unverified licence the user just
+    /// accepted; any other one starts nothing.
+    pub(crate) fn start_speech_profile(
+        &mut self,
+        state: Entity<AppState>,
+        accepted: &[String],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (purpose, models) = {
+            let app = state.read(cx);
+            let profile = &app.config().profile;
+            let catalog = app.model_catalog().read(cx);
+            if !catalog.list_matches_profile(profile) {
+                return false;
+            }
+            let Ok(rows) = required_profile_models(catalog.list()) else {
+                return false;
+            };
+            if rows
+                .iter()
+                .any(|row| !row.installed() && !row.license_verified && !accepted.contains(&row.id))
+            {
+                return false;
+            }
+            (
+                DownloadPurpose::SpeechProfile {
+                    fingerprint: profile.speech_profile_fingerprint(),
+                },
+                rows.iter()
+                    .map(|row| DownloadModel::new(catalog.list(), row))
+                    .collect(),
+            )
+        };
+        self.start(state, purpose, models, cx)
+    }
+
     fn start(
         &mut self,
         state: Entity<AppState>,
@@ -797,8 +863,12 @@ impl ModelDownloads {
                     end = DownloadStatus::Cancelled;
                     break;
                 }
-                let (task, mut progress, pull) =
-                    spawn_pull(cli.clone(), model.id, false, cx.background_executor());
+                let (task, mut progress, pull) = spawn_pull(
+                    cli.clone(),
+                    model.id,
+                    model.unverified,
+                    cx.background_executor(),
+                );
                 if this
                     .update(cx, |this, _| this.pull = Some(pull.clone()))
                     .is_err()
@@ -4575,55 +4645,33 @@ impl SetupAssistant {
         if self.model_action_busy(cx) {
             return false;
         }
-        let profile = self.state.read(cx).config().profile.clone();
-        let catalog = self.state.read(cx).model_catalog().clone();
-        let prepared = {
-            let c = catalog.read(cx);
-            if !c.list_matches_profile(&profile) {
+        let needed = {
+            let state = self.state.read(cx);
+            let catalog = state.model_catalog().read(cx);
+            if !catalog.list_matches_profile(&state.config().profile) {
                 return false;
             }
-            match setup_models(c.list()) {
-                Ok(rows) => {
-                    let needed: u64 = rows
-                        .iter()
-                        .filter(|row| !row.installed())
-                        .map(|row| row.bytes)
-                        .sum();
-                    if self.low_disk(needed)
-                        || rows
-                            .iter()
-                            .any(|row| !row.installed() && !row.license_verified)
-                    {
-                        return false;
-                    }
-                    Ok(rows
-                        .iter()
-                        .map(|row| DownloadModel {
-                            id: row.id.clone(),
-                            name: c.list().registry_name(&row.id).map(str::to_owned),
-                            bytes: row.bytes,
-                            installed: row.installed(),
-                        })
-                        .collect::<Vec<_>>())
-                }
-                Err(error) => Err(error),
-            }
+            setup_models(catalog.list()).map(|rows| {
+                rows.iter()
+                    .filter(|row| !row.installed())
+                    .map(|row| row.bytes)
+                    .sum::<u64>()
+            })
         };
-        let models = match prepared {
-            Ok(models) => models,
+        match needed {
+            Ok(needed) if self.low_disk(needed) => false,
+            Ok(_) => {
+                let state = self.state.clone();
+                self.download(cx).clone().update(cx, |downloads, cx| {
+                    downloads.start_speech_profile(state, &[], cx)
+                })
+            }
             Err(error) => {
                 self.profile_notice = Some(error);
                 cx.notify();
-                return false;
+                false
             }
-        };
-        let state = self.state.clone();
-        let purpose = DownloadPurpose::SpeechProfile {
-            fingerprint: profile.speech_profile_fingerprint(),
-        };
-        self.download(cx).clone().update(cx, |downloads, cx| {
-            downloads.start(state, purpose, models, cx)
-        })
+        }
     }
 
     pub(in crate::views::setup) fn download_linux_ocr(&mut self, cx: &mut Context<Self>) -> bool {
@@ -13330,7 +13378,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
         cx.update(gpui::init);
-        let settings = cx.add_window(|window, cx| {
+        let _settings = cx.add_window(|window, cx| {
             crate::views::settings::SettingsView::open_for_test(
                 state.clone(),
                 fake_deps(),
@@ -13415,18 +13463,18 @@ mod tests {
             );
         });
 
-        // When Settings owns an active batch (or any catalog action), Setup gates audio_check,
+        // While Settings has a model action running, Setup gates audio_check,
         // passage_language, Continue, and shows "Waiting for model actions in Settings…".
-        settings
-            .update(setup_vcx, |_, _, cx| {
-                let owner = cx.weak_entity();
-                state
-                    .read(cx)
-                    .model_catalog()
-                    .clone()
-                    .update(cx, |c, cx| c.set_batch_owner(Some(owner), cx));
-            })
-            .unwrap();
+        let set_pull = |cx: &mut App, pull: Option<PullState>| {
+            let catalog = state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.pulls_mut_for_tests().clear();
+                c.pulls_mut_for_tests()
+                    .extend(pull.map(|pull| ("custom-unverified".to_owned(), pull)));
+                cx.notify();
+            });
+        };
+        setup_vcx.update(|_, cx| set_pull(cx, Some(PullState::Running(None))));
         setup_vcx.update(|window, cx| {
             let s = setup.read(cx);
             assert!(s.model_action_busy(cx));
@@ -13439,13 +13487,8 @@ mod tests {
             );
         });
 
-        // Closing Settings automatically releases batch_owner via WeakEntity::upgrade == None.
-        settings
-            .update(setup_vcx, |_, window, _| window.remove_window())
-            .unwrap();
-        setup_vcx.run_until_parked();
         setup_vcx.update(|_, cx| {
-            assert!(!state.read(cx).model_catalog().read(cx).batch_active());
+            set_pull(cx, None);
             assert!(!setup.read(cx).model_action_busy(cx));
         });
     }

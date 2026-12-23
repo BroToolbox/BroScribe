@@ -799,47 +799,44 @@ impl SettingsView {
                 );
             }
         }
-        // Standalone pull failures/cancellations hidden by the active filter
-        // (batch failures are already reported by the batch status banner).
-        if self.models.batch.is_none() {
-            for (id, state) in pulls {
-                let is_asr = list
-                    .rows
-                    .iter()
-                    .any(|r| r.id == *id && r.has_role(ROLE_ASR));
-                if !is_asr || visible_ids.contains(&id.as_str()) {
-                    continue;
-                }
-                let name = list.model_name_in(i18n::locale(cx), id);
-                match state {
-                    PullState::Failed(msg) => {
-                        items.push(
-                            kit::status_line(
-                                format!("settings-speech-hidden-feedback-{id}"),
-                                StatusKind::Failed,
-                                i18n::fmt(
-                                    Key::SpeechModelsPullFailedHidden,
-                                    &[("model", &name), ("error", &msg.words_in(i18n::locale(cx)))],
-                                    cx,
-                                ),
+        // Pull failures/cancellations hidden by the active filter.
+        for (id, state) in pulls {
+            let is_asr = list
+                .rows
+                .iter()
+                .any(|r| r.id == *id && r.has_role(ROLE_ASR));
+            if !is_asr || visible_ids.contains(&id.as_str()) {
+                continue;
+            }
+            let name = list.model_name_in(i18n::locale(cx), id);
+            match state {
+                PullState::Failed(msg) => {
+                    items.push(
+                        kit::status_line(
+                            format!("settings-speech-hidden-feedback-{id}"),
+                            StatusKind::Failed,
+                            i18n::fmt(
+                                Key::SpeechModelsPullFailedHidden,
+                                &[("model", &name), ("error", &msg.words_in(i18n::locale(cx)))],
                                 cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    PullState::Cancelled => {
-                        items.push(
-                            kit::status_line(
-                                format!("settings-speech-hidden-feedback-{id}"),
-                                StatusKind::Info,
-                                i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    _ => {}
+                            ),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
+                PullState::Cancelled => {
+                    items.push(
+                        kit::status_line(
+                            format!("settings-speech-hidden-feedback-{id}"),
+                            StatusKind::Info,
+                            i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                _ => {}
             }
         }
         items
@@ -1023,7 +1020,6 @@ impl SettingsView {
                             this.request_model(
                                 id_use.clone(),
                                 Some(ROLE_ASR.into()),
-                                false,
                                 opener.clone(),
                                 window,
                                 cx,
@@ -1053,14 +1049,7 @@ impl SettingsView {
                         .track_focus(&opener)
                         .map(|b| kit::disable_with_reason(b, busy, busy_reason, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_model(
-                                id_dl.clone(),
-                                None,
-                                false,
-                                opener.clone(),
-                                window,
-                                cx,
-                            );
+                            this.request_model(id_dl.clone(), None, opener.clone(), window, cx);
                         })),
                 );
             }

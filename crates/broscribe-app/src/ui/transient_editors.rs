@@ -153,6 +153,8 @@ const SURFACES: &[Surface] = &[
     ("views/settings/mod.rs", "new_embedded", Field, 4, Persistent),
     ("views/settings/mod.rs", "open_retention_confirm_dialog", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "request_model", Confirm, 1, SharedConfirmation),
+    // Escape downloads nothing (download_all_asks_once_for_every_unverified_licence).
+    ("views/settings/mod.rs", "start_batch_download", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "resolve_exit_draft", AlertDialog, 1, Component),
     ("views/settings/speaker_grouping.rs", "new", Field, 2, In("Custom speaker grouping")),
     ("views/settings/speaker_naming.rs", "new", Field, 3, In("Custom speaker naming")),

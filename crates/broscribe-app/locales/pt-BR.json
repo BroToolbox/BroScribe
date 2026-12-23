@@ -2838,8 +2838,6 @@
   "feedback.settings.diagnostics": "Não foi possível copiar os diagnósticos.",
   "feedback.settings.dismiss_removal": "Não foi possível dispensar a solicitação de exclusão.",
   "feedback.settings.doctor": "Não foi possível verificar esta instalação.",
-  "feedback.settings.download_canceled": "Download cancelado. Os modelos já baixados foram mantidos.",
-  "feedback.settings.download_stopped": "O download parou em {name}. Os modelos já baixados foram mantidos.",
   "feedback.settings.exit_drafts": "Salve ou descarte suas alterações em Notas, Transcrição, Pessoas, Configurações ou Controles de gravação antes de continuar.",
   "feedback.settings.file_denied": "O BroScribe não tem permissão para ler o arquivo.",
   "feedback.settings.file_index": "Não foi possível indexar um arquivo da biblioteca.",

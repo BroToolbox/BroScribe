@@ -2838,8 +2838,6 @@
   "feedback.settings.diagnostics": "Impossible de copier les diagnostics.",
   "feedback.settings.dismiss_removal": "Impossible d’ignorer la demande de suppression.",
   "feedback.settings.doctor": "Impossible de vérifier cette installation.",
-  "feedback.settings.download_canceled": "Téléchargement annulé. Les modèles déjà téléchargés sont conservés.",
-  "feedback.settings.download_stopped": "Le téléchargement s’est arrêté à {name}. Les modèles déjà téléchargés sont conservés.",
   "feedback.settings.exit_drafts": "Enregistrez ou abandonnez vos modifications dans Notes, Transcription, Personnes, Réglages ou Contrôles d’enregistrement avant de continuer.",
   "feedback.settings.file_denied": "BroScribe n’a pas l’autorisation de lire le fichier.",
   "feedback.settings.file_index": "Impossible d’indexer un fichier de la bibliothèque.",

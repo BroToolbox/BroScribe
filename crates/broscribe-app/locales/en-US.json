@@ -2895,8 +2895,6 @@
   "feedback.settings.diagnostics": "Couldn't copy diagnostics.",
   "feedback.settings.dismiss_removal": "Couldn't dismiss the removal request.",
   "feedback.settings.doctor": "Couldn't check this installation.",
-  "feedback.settings.download_canceled": "Download canceled. Models already downloaded are kept.",
-  "feedback.settings.download_stopped": "Download stopped at {name}. Models already downloaded are kept.",
   "feedback.settings.exit_drafts": "Save or discard your edits in Notes, Transcript, People, Settings or Recording controls before continuing.",
   "feedback.settings.file_denied": "BroScribe doesn't have permission to read the file.",
   "feedback.settings.file_index": "A library file could not be indexed.",

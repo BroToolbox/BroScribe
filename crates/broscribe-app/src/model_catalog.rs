@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::future::Shared;
-use gpui::{App, AsyncApp, BackgroundExecutor, Context, Entity, Task, WeakEntity};
+use gpui::{App, BackgroundExecutor, Context, Entity, Task, WeakEntity};
 use serde_json::Value;
 
 use crate::i18n::{self, Key, Locale};
@@ -25,7 +25,7 @@ use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
 use crate::state::AppState;
 use crate::ui::format::bytes_in;
 use crate::ui::kit::StatusKind;
-use crate::views::settings::{SettingsView, args, role_label_in};
+use crate::views::settings::{args, role_label_in};
 use crate::views::setup::ModelDownloads;
 
 /// Debounce delay coalescing rapid watcher/activation refreshes.
@@ -892,15 +892,10 @@ pub(crate) enum AsrTestState {
 // Requests & shared entity
 // ---------------------------------------------------------------------------
 
-pub(crate) type PullDoneCallback = Box<dyn FnOnce(PullState, &mut AsyncApp) + 'static>;
-
 pub(crate) struct PullRequest {
     pub id: String,
     pub allow_unverified: bool,
     pub use_after_role: Option<String>,
-    pub for_batch: bool,
-    /// Invoked AFTER `ModelCatalog` releases its entity borrow.
-    pub on_done: Option<PullDoneCallback>,
 }
 
 pub(crate) struct UseModelRequest {
@@ -944,7 +939,6 @@ pub(crate) struct ModelCatalog {
     removing: Option<String>,
     removal: Option<(String, ModelOutcome)>,
     outcomes: BTreeMap<(String, String), ModelOutcome>,
-    batch_owner: Option<WeakEntity<SettingsView>>,
 
     doctor: Option<std::result::Result<Value, CliError>>,
     doctor_running: bool,
@@ -985,7 +979,6 @@ impl ModelCatalog {
             removing: None,
             removal: None,
             outcomes: BTreeMap::new(),
-            batch_owner: None,
             doctor: None,
             doctor_running: false,
             doctor_generation: 0,
@@ -1083,44 +1076,18 @@ impl ModelCatalog {
         self.pulls.values().any(PullState::in_progress)
     }
 
-    pub(crate) fn batch_active(&self) -> bool {
-        self.batch_owner
-            .as_ref()
-            .is_some_and(|owner| owner.upgrade().is_some())
-    }
-
-    pub(crate) fn set_batch_owner(
-        &mut self,
-        owner: Option<WeakEntity<SettingsView>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.batch_owner = owner;
-        cx.notify();
-    }
-
-    /// Whether a catalog-owned model action (switch, removal, pull, or
-    /// Settings batch) is currently in flight.
+    /// Whether a catalog-owned model action (switch, removal or pull) is
+    /// currently in flight.
     ///
     /// Invariant: must NEVER read `self.model_downloads`, because
     /// `ModelDownloads::start` and `ModelDownloads::retry_save_completion`
     /// call this while `ModelDownloads` is mid-update.
     pub(crate) fn has_action_in_flight(&self) -> bool {
-        self.using.is_some()
-            || self.removing.is_some()
-            || self.any_pull_in_progress()
-            || self.batch_active()
+        self.using.is_some() || self.removing.is_some() || self.any_pull_in_progress()
     }
 
     pub(crate) fn is_busy(&self, cx: &App) -> bool {
         self.has_action_in_flight() || self.model_downloads.read(cx).busy()
-    }
-
-    pub(crate) fn is_busy_for_pull(&self, for_batch: bool, cx: &App) -> bool {
-        self.using.is_some()
-            || self.removing.is_some()
-            || self.any_pull_in_progress()
-            || self.model_downloads.read(cx).busy()
-            || (!for_batch && self.batch_active())
     }
 
     pub(crate) fn list_matches_profile(&self, profile: &Profile) -> bool {
@@ -1341,15 +1308,13 @@ impl ModelCatalog {
     // ---- pull / cancel ----
 
     pub(crate) fn pull_model(&mut self, req: PullRequest, cx: &mut Context<Self>) -> bool {
-        if self.is_busy_for_pull(req.for_batch, cx) {
+        if self.is_busy(cx) {
             return false;
         }
         let PullRequest {
             id,
             allow_unverified,
             use_after_role,
-            for_batch: _,
-            on_done,
         } = req;
         if let Some(role) = &use_after_role {
             self.outcomes.retain(|(saved, _), _| saved != role);
@@ -1400,8 +1365,6 @@ impl ModelCatalog {
                                 id: retry_model.clone(),
                                 allow_unverified: false,
                                 use_after_role: retry_role.clone(),
-                                for_batch: false,
-                                on_done: None,
                             },
                             cx,
                         )
@@ -1452,13 +1415,8 @@ impl ModelCatalog {
             });
 
             let _ = this.update(cx, |this, cx| {
-                this.finish_pull(id, state.clone(), allow_unverified, use_after_role, cx);
+                this.finish_pull(id, state, allow_unverified, use_after_role, cx);
             });
-
-            // Invoke optional callback AFTER releasing `ModelCatalog`'s borrow.
-            if let Some(on_done) = on_done {
-                on_done(state, cx);
-            }
         })
         .detach();
         true
@@ -1540,7 +1498,7 @@ impl ModelCatalog {
         if self.removing.is_some()
             || self.model_downloads.read(cx).busy()
             || self.any_pull_in_progress()
-            || (!req.from_pull && (self.using.is_some() || self.batch_active()))
+            || (!req.from_pull && self.using.is_some())
         {
             return false;
         }
@@ -2429,18 +2387,12 @@ mod tests {
             c.asr_test_pending_cancel = Some(pending);
         });
 
-        let done_state = Arc::new(Mutex::new(None::<PullState>));
-        let done_c = Arc::clone(&done_state);
         let started = catalog.update(cx, |c, cx| {
             let ok = c.pull_model(
                 PullRequest {
                     id: "acorn".into(),
                     allow_unverified: false,
                     use_after_role: Some("asr".into()),
-                    for_batch: false,
-                    on_done: Some(Box::new(move |s, _| {
-                        *done_c.lock().unwrap() = Some(s);
-                    })),
                 },
                 cx,
             );
@@ -2464,7 +2416,6 @@ mod tests {
             0,
             "CLI pull child must never spawn when cancelled during reap wait"
         );
-        assert_eq!(*done_state.lock().unwrap(), Some(PullState::Cancelled));
         catalog.read_with(cx, |c, _| {
             assert_eq!(c.pulls().get("acorn"), Some(&PullState::Cancelled));
             assert!(c.pull_cancels_empty_for_tests());
