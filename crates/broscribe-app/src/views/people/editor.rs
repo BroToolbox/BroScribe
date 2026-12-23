@@ -18,32 +18,33 @@ pub struct PersonForm {
 }
 
 impl PersonForm {
-    /// The other names in the field. A `stored` name can contain a comma, for
-    /// example from a directory: it stays whole while it is still there.
+    /// The other names in the field: each `stored` one whose words stand there
+    /// one after the other, then every word that none of them covers. A stored
+    /// name can contain a comma, for example from a directory. One that is also
+    /// part of a longer name stays until that one goes.
     fn aliases(&self, stored: &[String]) -> Vec<String> {
         let words = |text: &str| -> Vec<String> {
             let words = text.split([',', '\n']).map(|word| word.trim().to_owned());
             words.filter(|word| !word.is_empty()).collect()
         };
-        let key = |words: &[String]| words.join(",").to_lowercase();
-        let typed = words(&self.aliases);
-        let mut rest = &typed[..];
-        let mut out: Vec<String> = Vec::new();
-        while let Some(first) = rest.first() {
-            let starts_here = |name: &&String| {
-                let name = words(name);
-                let typed = rest.get(..name.len());
-                !name.is_empty() && typed.is_some_and(|typed| key(typed) == key(&name))
-            };
-            // The longest one, but each only once while another fits.
-            let fitting = stored.iter().filter(starts_here);
-            let name = fitting.max_by_key(|name| (!out.contains(name), words(name).len()));
-            let name = name.unwrap_or(first);
-            let seen = |o: &String| o.to_lowercase() == name.to_lowercase();
-            if !out.iter().any(seen) {
-                out.push(name.clone());
+        let typed = words(&self.aliases.to_lowercase());
+        let mut covered = vec![false; typed.len()];
+        let mut out = Vec::new();
+        for name in stored {
+            let key = words(&name.to_lowercase());
+            let len = key.len().max(1);
+            for at in 0..typed.len() {
+                if typed.get(at..at + len) == Some(&key[..]) {
+                    covered[at..at + len].fill(true);
+                    out.push(name.clone());
+                }
             }
-            rest = &rest[words(name).len()..];
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (word, covered) in words(&self.aliases).into_iter().zip(covered) {
+            if !covered && seen.insert(word.to_lowercase()) {
+                out.push(word);
+            }
         }
         out
     }

@@ -360,6 +360,10 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &summary()));
         }
         assert_eq!(save(hint), size, "a change that keeps the size");
+        // Some clocks give two quick writes the same time.
+        let later = SystemTime::now() + std::time::Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
         assert_eq!(*summary(), (person.clone(), 1, false));
         fs::remove_file(&path).unwrap();
         assert_eq!(*summary(), (person.clone(), 0, false));

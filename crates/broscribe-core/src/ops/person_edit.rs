@@ -377,7 +377,7 @@ pub fn edit_person(
     history.entries.drain(..excess);
     write_history(&lib, id, &history)?;
 
-    let meetings_rerendered = save(tx, index, &next, &notes, &refresh)?;
+    let meetings_rerendered = save(tx, index, &next, &notes, &refresh, &mut false)?;
     Ok(PersonEditOutcome {
         person: next,
         revision: after,
@@ -432,19 +432,20 @@ pub fn undo_person_edit(
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
     let refresh = meetings_to_refresh(tx, [(&state.person, &next)])?;
 
-    let revision = PersonRevision::of(&next, &notes)?;
     let mut meetings_rerendered = 0;
     if !fields.is_empty() {
         next.hue = Some(state.person.hue());
-        match save(tx, index, &next, &notes, &refresh) {
+        let mut published = false;
+        match save(tx, index, &next, &notes, &refresh, &mut published) {
             Ok(count) => meetings_rerendered = count,
             // The profile is back, and what did not follow is listed for repair.
-            Err(e) if person_state(&lib, id).is_ok_and(|now| now.revision == revision) => {
+            Err(e) if published => {
                 tracing::warn!(code = e.code(), "an Undo left files to the index repair");
             }
             Err(e) => return Err(e),
         }
     }
+    let revision = PersonRevision::of(&next, &notes)?;
     // Used up only now, so an Undo that could not be saved can be tried again.
     history.entries.remove(pos);
     history.prune(now);
@@ -537,9 +538,10 @@ fn save(
     person: &Person,
     notes: &str,
     refresh: &[MeetingId],
+    published: &mut bool,
 ) -> Result<usize> {
     tx.mark_meetings(refresh)?;
-    tx.save_person_with_notes(person, notes)?;
+    tx.save_person_tracked(person, notes, published)?;
     index.upsert_person(tx, person)?;
     rerender_meetings(tx, index, refresh)?;
     Ok(refresh.len())

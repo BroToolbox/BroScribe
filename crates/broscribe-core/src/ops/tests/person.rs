@@ -107,9 +107,17 @@ fn an_undo_that_could_not_be_saved_can_be_tried_again() {
     // fails: it never takes back the same edit made again.
     for step in ["person.md", "meeting.md"] {
         let undo_id = edit(&lib, &spec).unwrap().undo_id.unwrap();
+        // A profile without a hue gets one in the same write.
+        let profile = lib.person_dir(&pid(ANA)).join(paths::PERSON_MD);
+        let text = fs::read_to_string(&profile).unwrap();
+        let without: Vec<_> = text.lines().filter(|l| !l.starts_with("hue:")).collect();
+        assert_eq!(without.len() + 1, text.lines().count());
+        fs::write(&profile, without.join("\n") + "\n").unwrap();
         stop_after(step);
-        undo(&lib, &undo_id).unwrap();
-        assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
+        let undone = undo(&lib, &undo_id).unwrap();
+        let now = person_state(&lib, &pid(ANA)).unwrap();
+        assert_eq!(now.person.name, "Ana Example");
+        assert_eq!(undone.revision, now.revision);
         assert_eq!(listed(&lib), BTreeSet::from([mid(MA)]), "{step}");
         let again = edit(&lib, &spec).unwrap().undo_id.unwrap();
         assert_eq!(code(undo(&lib, &undo_id)), "undo_unavailable");

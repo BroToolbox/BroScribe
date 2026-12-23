@@ -5087,13 +5087,52 @@ mod tests {
             spec.fields().into_iter().collect::<Vec<_>>(),
             [PersonField::Role]
         );
-        // Other names change around a stored one with a comma.
-        p.aliases.push("Ana B".into());
-        for (typed, add, remove) in [
-            ("Ana, Lima, Ana, Ana B, Ivy", vec!["Ivy"], vec![]),
-            ("lima, ana, Ivy, Ana", vec!["Ivy"], vec!["Ana B"]),
-            ("Ana B, Lima", vec!["Lima"], vec!["Ana", "Lima, Ana"]),
+        // A stored name stays while its words are in the field, whatever is
+        // around them, also when they are part of a longer name.
+        let stored = ["Ana", "Lima, Ana", "Ana B"];
+        for (stored, typed, add, remove) in [
+            (
+                &stored[..],
+                "Ana, Lima, Ana, Ana B, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (&stored, "lima, ana, Ivy, Ana", vec!["Ivy"], vec!["Ana B"]),
+            (
+                &stored,
+                "Ana B, Lima",
+                vec!["Lima"],
+                vec!["Ana", "Lima, Ana"],
+            ),
+            (&stored, "Ana, Lima, Ana", vec![], vec!["Ana B"]),
+            (&stored, "Ana, Ana B", vec![], vec!["Lima, Ana"]),
+            (&stored, "Lima, Ana, Ana B", vec![], vec![]),
+            (
+                &stored,
+                "Ana, Lima, Ana, Ana B, Ivy, ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (
+                &["Lima, Ana", "Lima", "Ana"],
+                "Lima, Ana, Lima, Ana, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
+            (
+                &["Lee, May", "Ann", "May, Ann", "Lee"],
+                "Lee, May, Lee, May, Ann, May, Ann, Lee",
+                vec![],
+                vec![],
+            ),
+            (
+                &["May", "Li, Kim", "May, Li"],
+                "May, Li, Kim, May, Li, Ivy",
+                vec!["Ivy"],
+                vec![],
+            ),
         ] {
+            p.aliases = stored.iter().map(|name| name.to_string()).collect();
             let form = PersonForm {
                 aliases: typed.into(),
                 ..only_role.clone()
@@ -5102,15 +5141,6 @@ mod tests {
             assert_eq!(spec.add_aliases, add, "{typed}");
             assert_eq!(spec.remove_aliases, remove, "{typed}");
         }
-        // Both parts are stored next to the whole name too.
-        p.aliases = ["Lima, Ana", "Lima", "Ana"].map(String::from).into();
-        let form = PersonForm {
-            aliases: "Lima, Ana, Lima, Ana, Ivy".into(),
-            ..only_role.clone()
-        };
-        let spec = edit_spec(&state_of(&p, "same"), &form).unwrap();
-        assert_eq!(spec.add_aliases, ["Ivy"]);
-        assert!(spec.remove_aliases.is_empty());
         let empty = PersonForm::default();
         assert!(edit_spec(&baseline, &empty).is_err());
     }
