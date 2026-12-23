@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Measure candidate release profiles before choosing one (Cargo.toml defines
 # release, release-thin-lto and release-cgu1). It records, per profile, the
-# clean build time and executable sizes, and optionally times a command you
-# supply against each profile's executables. It changes nothing in the
+# clean build time and the packaged executable sizes, and optionally times a
+# command you supply against each profile's executables. It changes nothing in the
 # repository and decides nothing: adopt a setting in [profile.release] only
 # from results recorded on the target hardware.
 #
@@ -32,6 +32,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then echo "--runs must be a positive integer" >&2; exit 2; fi
+# Each name becomes a folder that is deleted below: accept only the known ones.
+read -ra names <<<"$profiles"
+for profile in "${names[@]:-}"; do
+    case "$profile" in
+        release|release-thin-lto|release-cgu1) ;;
+        *) echo "unknown release profile: '$profile'" >&2; exit 2 ;;
+    esac
+done
 
 require_cargo_1_100
 out_root="${CARGO_TARGET_DIR:-$repo/target}/profile-comparison"
@@ -42,8 +50,17 @@ binaries=(broscribe-app broscribe broscribed broscribe-worker broscribe-transcri
 
 now() { python3 -c 'import time; print(f"{time.monotonic():.3f}")'; }
 elapsed() { python3 -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.3f}")' "$1" "$2"; }
+# Writes the executable as packaging ships it to $out_root/packaged. Windows
+# keeps its symbols in a separate file, so nothing is stripped there.
+packaged_copy() {
+    case "$(uname)" in
+        Darwin) strip -x -o "$out_root/packaged" "$1" ;;
+        Linux) strip --strip-unneeded -o "$out_root/packaged" "$1" ;;
+        *) cp "$1.exe" "$out_root/packaged" ;;
+    esac
+}
 
-for profile in $profiles; do
+for profile in "${names[@]}"; do
     target_dir="$out_root/$profile"
     rm -rf "$target_dir"
     start="$(now)"
@@ -52,7 +69,8 @@ for profile in $profiles; do
     printf '%s\tclean_build_seconds\t1\t%s\n' "$profile" "$(elapsed "$start" "$(now)")" >>"$results"
     bin_dir="$target_dir/$profile"
     for binary in "${binaries[@]}"; do
-        printf '%s\tbytes:%s\t1\t%s\n' "$profile" "$binary" "$(wc -c <"$bin_dir/$binary" | tr -d ' ')" >>"$results"
+        packaged_copy "$bin_dir/$binary"
+        printf '%s\tbytes:%s\t1\t%s\n' "$profile" "$binary" "$(wc -c <"$out_root/packaged" | tr -d ' ')" >>"$results"
     done
     if [[ ${#command[@]} -gt 0 ]]; then
         for run in $(seq 1 "$runs"); do
