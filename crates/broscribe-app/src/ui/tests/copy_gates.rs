@@ -2865,6 +2865,7 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
         | ("views/settings/mod.rs", "PREFERRED_LANGUAGES_CONTROL", Some("preferred-languages"))
         | ("views/setup/mod.rs", "ASSISTANT_DONE", Some("assistant"))
+        | ("views/setup/mod.rs", "LANGUAGES_STEP", Some("languages"))
         | ("views/setup/mod.rs", "CAPTURE_DIR", Some("setup-capture"))
         | ("views/setup/mod.rs", "LINUX_OCR_NAME", Some("Ocrs Tile OCR (Linux)"))
         | ("notify.rs", "RECORD", Some("record"))

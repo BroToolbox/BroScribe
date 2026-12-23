@@ -197,16 +197,14 @@ impl SetupAssistant {
                             ))
                         }),
                 )
-                .child(
-                    if matches!(step, Step::Languages | Step::Models | Step::Storage) {
-                        content
-                    } else {
-                        kit::card("setup-card", cx)
-                            .min_w_0()
-                            .child(content)
-                            .into_any_element()
-                    },
-                )
+                .child(if matches!(step, Step::Models | Step::Storage) {
+                    content
+                } else {
+                    kit::card("setup-card", cx)
+                        .min_w_0()
+                        .child(content)
+                        .into_any_element()
+                })
         };
         kit::stack()
             .relative()
@@ -296,7 +294,7 @@ impl Render for SetupAssistant {
         } else if action.is_none() && self.step_action_focus.is_focused(window) {
             self.continue_focus.focus(window, cx);
         }
-        let content = self.render_step(window, cx);
+        let content = self.render_step(cx);
         div()
             .id("setup-assistant")
             .track_focus(&self.assistant_focus)
@@ -327,8 +325,7 @@ impl Render for SetupAssistant {
                 cx.listener(|this, _: &gpui::component::input::Escape, window, cx| {
                     let owns_focus = [&this.name, &this.emails, &this.retention_days]
                         .into_iter()
-                        .any(|input| input.focus_handle(cx).is_focused(window))
-                        || this.words.focus_handle(cx).is_focused(window);
+                        .any(|input| input.focus_handle(cx).is_focused(window));
                     if owns_focus {
                         this.cancel_transient(window, cx);
                     }

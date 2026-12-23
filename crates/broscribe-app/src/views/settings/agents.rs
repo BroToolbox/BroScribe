@@ -1,4 +1,4 @@
-//! AI tools section for Settings and Setup: BroScribe skill, MCP access, and `Choose tools`.
+//! AI tools section for Settings: BroScribe skill, MCP access, and `Choose tools`.
 //!
 //! Every action runs `broscribe` off the UI thread (`agents status|install|uninstall`,
 //! `mcp enable|disable|register|unregister`, `mcp tools show|set --spec-stdin`).
@@ -1009,10 +1009,9 @@ fn has_warning(report: &McpToolsReport, flag: &str) -> bool {
     report.warnings.iter().any(|w| w == flag)
 }
 
-/// Interactive view for the AI tools Settings pane and Setup Assistant step.
+/// Interactive view for the AI tools Settings pane.
 pub struct AgentsView {
     state: Entity<AppState>,
-    in_setup: bool,
     status: Option<Result<AgentsStatus, AccessFailure>>,
     status_generation: u64,
     status_loading: bool,
@@ -1049,7 +1048,6 @@ impl AgentsView {
     pub fn new(state: Entity<AppState>) -> Self {
         Self {
             state,
-            in_setup: false,
             status: None,
             status_generation: 0,
             status_loading: false,
@@ -1078,12 +1076,6 @@ impl AgentsView {
             choose_tools_focus: None,
             tools_back_focus: None,
         }
-    }
-
-    /// Configures compact copy for the Setup Assistant step.
-    pub(crate) fn in_setup(mut self) -> Self {
-        self.in_setup = true;
-        self
     }
 
     /// Starts or refreshes the `agents status` read without blanking existing controls.
@@ -2270,11 +2262,6 @@ impl AgentsView {
             _ => None,
         };
         let mcp_on = status.is_some_and(|s| s.mcp.enabled);
-        let subtitle_key = if self.in_setup {
-            Key::SettingsAiToolsMcpSubtitleSetup
-        } else {
-            Key::SettingsAiToolsMcpSubtitle
-        };
 
         let mut switch_row = kit::stack().items_stretch();
         if status.is_some() {
@@ -2799,7 +2786,7 @@ impl AgentsView {
             i18n::t_in(locale, Key::SettingsAiToolsMcpHeading),
             Some((
                 "mcp-subtitle",
-                SharedString::from(i18n::t_in(locale, subtitle_key)),
+                SharedString::from(i18n::t_in(locale, Key::SettingsAiToolsMcpSubtitle)),
             )),
             card,
             cx,

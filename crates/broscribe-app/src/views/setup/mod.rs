@@ -76,7 +76,6 @@ use std::time::{Duration, Instant};
 
 use crate::ui::kit::Button;
 use crate::ui::kit::Input;
-use crate::ui::kit::Textarea;
 use broscribe_core::config::{
     CONFIRM_MAX_CAPTURE_S, CONFIRM_MIN_SPEECH_S, CONFIRM_TARGET_CAPTURE_S, Config, Retention,
 };
@@ -94,7 +93,7 @@ use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, Client, Endpoint};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
-use gpui::component::input::{InputEvent, InputState, TextareaState};
+use gpui::component::input::{InputEvent, InputState};
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::prelude::FluentBuilder as _;
 #[cfg(test)]
@@ -111,9 +110,8 @@ use serde_json::Value;
 use super::settings::parse_models_list;
 use super::settings::{
     ChoiceGroup, ModelRow, PullCancel, PullState, RetentionGuard, RetentionTrigger, args, choice,
-    error_line, hotword_note, mark_setup_completed, mark_step, muted, reload_config,
-    request_retention_change, required_profile_models, retention_days_text, row, spawn_pull,
-    storage_section, update_config,
+    error_line, mark_setup_completed, mark_step, muted, reload_config, request_retention_change,
+    required_profile_models, retention_days_text, row, spawn_pull, storage_section, update_config,
 };
 use crate::daemon::DaemonEvent;
 use crate::i18n::{self, Key, Locale};
@@ -128,7 +126,6 @@ use crate::state::{AppEvent, AppState, Route, SettingsPage};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, text_line};
 use crate::ui::{assets, kit};
-use crate::views::agents::AgentsView;
 use crate::views::providers::{ProviderScope, ProvidersView};
 use crate::views::settings::role_label_in;
 
@@ -173,16 +170,10 @@ pub(crate) fn unfinished_essentials(config: &Config) -> Option<usize> {
     if done.iter().any(|step| step == ASSISTANT_DONE) {
         return None;
     }
-    let complete = |step: Step| done.iter().any(|id| id == step.id());
-    let completed = [
-        complete(Step::Languages) && complete(Step::Models),
-        complete(Step::Permissions),
-        complete(Step::Voice),
-        complete(Step::TryIt),
-    ]
-    .into_iter()
-    .filter(|done| *done)
-    .count();
+    let completed = Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT]
+        .iter()
+        .filter(|step| step.completed(config))
+        .count();
     (completed < ESSENTIAL_SETUP_COUNT).then_some(completed)
 }
 
@@ -286,42 +277,25 @@ impl SetupRuns {
 // Steps
 // ---------------------------------------------------------------------------
 
+/// Saved with [`Step::Models`]: that step also picks the spoken languages.
+const LANGUAGES_STEP: &str = "languages";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Welcome,
     Ready,
     Overview,
-    Languages,
     Permissions,
     Models,
     Voice,
     AudioCheck,
     Summaries,
-    Words,
     MeetingApps,
     Storage,
-    Calendars,
-    Agents,
-    Existing,
     TryIt,
 }
 
 impl Step {
-    pub const ALL: [Step; 13] = [
-        Step::Languages,
-        Step::Models,
-        Step::Permissions,
-        Step::Voice,
-        Step::TryIt,
-        Step::AudioCheck,
-        Step::Summaries,
-        Step::MeetingApps,
-        Step::Words,
-        Step::Storage,
-        Step::Calendars,
-        Step::Agents,
-        Step::Existing,
-    ];
     const DISPLAYED: [Step; 8] = [
         Step::Models,
         Step::Permissions,
@@ -336,7 +310,7 @@ impl Step {
     fn completed(self, config: &Config) -> bool {
         let done = &config.setup.completed_steps;
         done.iter().any(|id| id == self.id())
-            && (self != Self::Models || done.iter().any(|id| id == Self::Languages.id()))
+            && (self != Self::Models || done.iter().any(|id| id == LANGUAGES_STEP))
     }
 }
 
@@ -350,18 +324,13 @@ impl Step {
     pub fn id(self) -> &'static str {
         match self {
             Step::Welcome | Step::Ready | Step::Overview => ASSISTANT_DONE,
-            Step::Languages => "languages",
             Step::Permissions => "permissions",
             Step::Models => "models",
             Step::Voice => "voice",
             Step::AudioCheck => "audio_check",
             Step::Summaries => "summaries",
-            Step::Words => "words",
             Step::MeetingApps => "meeting_apps",
             Step::Storage => "storage",
-            Step::Calendars => "calendars",
-            Step::Agents => "agents",
-            Step::Existing => "existing",
             Step::TryIt => "try",
         }
     }
@@ -371,17 +340,13 @@ impl Step {
             Step::Welcome => Key::SetupStepWelcome,
             Step::Ready => Key::SetupStepReady,
             Step::Overview => Key::SetupStepOverview,
-            Step::Languages | Step::Models => Key::SpeechTitle,
+            Step::Models => Key::SpeechTitle,
             Step::Permissions => Key::SetupStepPermissions,
             Step::Voice => Key::SettingsSpeechYourVoiceHeading,
             Step::AudioCheck => Key::SettingsRecordingAudioCheckTitle,
             Step::Summaries => Key::SettingsSummariesSectionHeading,
-            Step::Words => Key::SetupStepWords,
             Step::MeetingApps => Key::SettingsRecordingMeetingAppsHeading,
             Step::Storage => Key::SettingsPageStorageTitle,
-            Step::Calendars => Key::SettingsPageCalendarsTitle,
-            Step::Agents => Key::SettingsPageAiToolsTitle,
-            Step::Existing => Key::SetupStepExisting,
             Step::TryIt => Key::SetupStepTryIt,
         };
         i18n::t_in(locale, key)
@@ -394,7 +359,7 @@ impl Step {
     fn next(self) -> Step {
         match self {
             Self::Welcome => Self::Models,
-            Self::Languages | Self::Models => Self::Permissions,
+            Self::Models => Self::Permissions,
             Self::TryIt | Self::MeetingApps => Self::Ready,
             _ => self
                 .position()
@@ -407,7 +372,7 @@ impl Step {
         match self {
             Self::Welcome | Self::Overview => None,
             Self::Ready => Some(Self::TryIt),
-            Self::Models | Self::Languages => Some(Self::Welcome),
+            Self::Models => Some(Self::Welcome),
             Self::AudioCheck => Some(Self::Ready),
             _ => self
                 .position()
@@ -2440,7 +2405,6 @@ impl SetupCause {
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Done(Key),
-    WordsAdded(u64),
     NoAudio(HostPlatform),
     ProgressFailed(SetupCause),
     Models(crate::model_catalog::ProfileModelsError),
@@ -2451,13 +2415,12 @@ enum Outcome {
 
 impl Outcome {
     fn succeeded(&self) -> bool {
-        matches!(self, Self::Done(_) | Self::WordsAdded(_))
+        matches!(self, Self::Done(_))
     }
 
     fn text_in(&self, locale: Locale) -> String {
         match self {
             Self::Done(key) | Self::Invalid(key) => i18n::t_in(locale, *key).into(),
-            Self::WordsAdded(n) => i18n::plural_in(locale, i18n::PluralKey::SetupWordsAdded, *n),
             Self::NoAudio(host) => failure_text(
                 i18n::t_in(locale, Key::FeedbackAgentNoAudio),
                 "",
@@ -2699,11 +2662,6 @@ pub struct SetupAssistant {
     // step or closing drops its API-key draft and consent question.
     providers: Entity<ProvidersView>,
 
-    // 7 Words and people
-    words: Entity<TextareaState>,
-    /// Distinct terms in the field, kept by its change events.
-    words_count: usize,
-
     // 8 Meeting apps
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
     /// `detect status` answered `enabled: false`.
@@ -2713,10 +2671,6 @@ pub struct SetupAssistant {
     // 9 Storage
     retention_days: Entity<InputState>,
     retention: RetentionGuard,
-    calendars: Option<Entity<crate::views::integrations::IntegrationsView>>,
-
-    // 11 Agents: the shared view Settings shows too.
-    agents: Entity<AgentsView>,
 
     // 13 Try it
     try_state: TryState<TryResult>,
@@ -2751,11 +2705,6 @@ impl SetupAssistant {
                 .placeholder(i18n::t(Key::SetupEmailHint, cx))
                 .default_value(config.setup.emails.join(", "))
         });
-        let words = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(6)
-                .placeholder(i18n::t(Key::SetupWordsHint, cx))
-        });
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupDaysHint, cx))
@@ -2774,9 +2723,6 @@ impl SetupAssistant {
                         input.set_placeholder(i18n::t(key, cx), window, cx)
                     });
                 }
-                this.words.update(cx, |input, cx| {
-                    input.set_placeholder(i18n::t(Key::SetupWordsHint, cx), window, cx)
-                });
                 if this.identity_error.is_some() {
                     this.identity_error = this.voice_identity(cx).err();
                 }
@@ -2845,9 +2791,6 @@ impl SetupAssistant {
             // model store may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
                 if this.visible && window.is_window_active() {
-                    if this.step == Step::Agents {
-                        this.agents.update(cx, |agents, cx| agents.reload(cx));
-                    }
                     if this.step != Step::Welcome {
                         this.state.update(cx, |s, cx| s.schedule_config_reload(cx));
                         let catalog = this.state.read(cx).model_catalog().clone();
@@ -2863,15 +2806,6 @@ impl SetupAssistant {
                         this.load_meeting_apps(cx);
                     } else {
                         this.refresh_recording_access(cx);
-                    }
-                }
-            }),
-            cx.subscribe_in(&words, window, |this, words, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let count = terms(&words.read(cx).value()).len();
-                    if count != this.words_count {
-                        this.words_count = count;
-                        cx.notify();
                     }
                 }
             }),
@@ -2923,7 +2857,6 @@ impl SetupAssistant {
             Arc::from(NativePlatform::app_ui_reader());
         let providers =
             cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
-        let agents = cx.new(|_| AgentsView::new(state.clone()).in_setup());
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let step = resume_step(&config);
@@ -3044,15 +2977,11 @@ impl SetupAssistant {
             me_exists: None,
             confirmation_clip: None,
             providers,
-            words,
-            words_count: 0,
             meeting_apps: None,
             detection_off: false,
             policy_errors: BTreeMap::new(),
             retention_days,
             retention,
-            calendars: None,
-            agents,
             try_state: TryState::Idle,
             save_try_as_meeting: false,
             try_job: None,
@@ -3087,13 +3016,6 @@ impl SetupAssistant {
         if self.step == Step::Summaries {
             self.providers
                 .update(cx, |providers, cx| providers.reset_drafts(cx));
-        }
-        if self.step == Step::Calendars {
-            self.deactivate_calendars(cx);
-        }
-        if self.step == Step::Agents {
-            self.agents
-                .update(cx, |agents, cx| agents.reset_subview(cx));
         }
         self.accessibility_poll = None;
         self.cancel_capture(cx);
@@ -3154,7 +3076,7 @@ impl SetupAssistant {
                 self.load_me_exists(cx);
                 self.load_meeting_apps(cx);
             }
-            Step::Languages | Step::Models => {
+            Step::Models => {
                 self.load_machine(cx);
                 self.ensure_models_loaded(cx);
                 self.maybe_preselect_best_speech_model(cx);
@@ -3170,14 +3092,12 @@ impl SetupAssistant {
             Step::Summaries => self
                 .providers
                 .update(cx, |providers, cx| providers.reload(cx)),
-            Step::Words => self.ensure_models_loaded(cx),
             Step::MeetingApps => {
                 self.load_meeting_apps(cx);
                 if self.system_settings.host_platform() == HostPlatform::Linux {
                     self.ensure_models_loaded(cx);
                 }
             }
-            Step::Agents => self.agents.update(cx, |agents, cx| agents.reload(cx)),
             _ => {}
         }
     }
@@ -3196,7 +3116,7 @@ impl SetupAssistant {
         match self.step {
             Step::Welcome => self.skip(cx),
             Step::Ready | Step::Overview => self.finish(cx),
-            Step::Languages | Step::Models => self.save_language(true, cx),
+            Step::Models => self.save_language(true, cx),
             Step::Permissions => self.continue_recording_access(cx),
             Step::AudioCheck => self.save_audio_check(cx),
             Step::TryIt if !matches!(&self.try_state, TryState::Done(Ok(result)) if !result.text.trim().is_empty()) => {
@@ -3396,7 +3316,6 @@ impl SetupAssistant {
         self.discard_recordings(cx);
         self.providers
             .update(cx, |providers, cx| providers.reset_drafts(cx));
-        self.deactivate_calendars(cx);
         if let Some(task) = self.cancel_voice_job_task(cx) {
             self.pending_cancel = Some(task.clone());
             cx.spawn(async move |_| task.await).detach();
@@ -3494,7 +3413,7 @@ impl SetupAssistant {
                             let effective = c.effective_preferred_languages();
                             c.set_preferred_languages(effective)?;
                         }
-                        mark_setup_completed(c, Step::Languages.id());
+                        mark_setup_completed(c, LANGUAGES_STEP);
                         if let Some(expected_fp) = ready_fingerprint.as_deref()
                             && c.effective_profile(&data_dir).speech_profile_fingerprint()
                                 == expected_fp
@@ -4366,11 +4285,10 @@ impl SetupAssistant {
     }
 
     /// Shows (`true`) or hides the assistant, as the route or window holding
-    /// it changes. Hidden, it stops and discards its capture, cancels the
-    /// Calendars step's running browser sign-ins and stops re-reading the
-    /// Accessibility grant; processing already submitted (checks,
-    /// enrollment, Try it) carries on and its result is shown when it
-    /// comes back. Shown again, step 2 re-reads the grant once.
+    /// it changes. Hidden, it stops and discards its capture and stops
+    /// re-reading the Accessibility grant; processing already submitted
+    /// (checks, enrollment, Try it) carries on and its result is shown when
+    /// it comes back. Shown again, step 2 re-reads the grant once.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -4381,21 +4299,8 @@ impl SetupAssistant {
         } else {
             self.accessibility_poll = None;
             self.cancel_capture(cx);
-            self.deactivate_calendars(cx);
         }
         cx.notify();
-    }
-
-    /// The Calendars page stops being shown (its step left, the assistant
-    /// hidden, closed or released): its running browser sign-ins are
-    /// cancelled, so none completes unseen
-    /// ([`IntegrationsView::deactivate`]).
-    ///
-    /// [`IntegrationsView::deactivate`]: crate::views::integrations::IntegrationsView::deactivate
-    fn deactivate_calendars(&self, cx: &mut App) {
-        if let Some(calendars) = &self.calendars {
-            calendars.update(cx, |calendars, cx| calendars.deactivate(cx));
-        }
     }
 
     /// A finished capture. Its device ([`Self::captured_device`]) follows
@@ -4553,7 +4458,7 @@ impl SetupAssistant {
 
     fn maybe_preselect_best_speech_model(&mut self, cx: &mut Context<Self>) {
         self.observe_asr_change(cx);
-        if !matches!(self.step, Step::Languages | Step::Models)
+        if self.step != Step::Models
             || self.speech_model_manually_chosen
             || self.pending_auto_preselect_asr.is_some()
             || self.busy
@@ -5579,7 +5484,7 @@ impl SetupAssistant {
         cx.notify();
     }
 
-    // ---- 7 Words and people ----
+    // ---- 9 Storage ----
 
     fn clear_days_error(&mut self) {
         if matches!(
@@ -5610,40 +5515,6 @@ impl SetupAssistant {
                     Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid));
             }
         }
-    }
-
-    fn save_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.words.read(cx).value().to_string();
-        let Some(task) = save_word_list(&self.state, &text, cx) else {
-            self.legacy_outcome = Some(Outcome::Invalid(Key::SettingsSpeechWordEmpty));
-            cx.notify();
-            return;
-        };
-        self.busy = true;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.legacy_outcome = Some(match result {
-                    Ok(v) => {
-                        // Saved: the field empties unless it was edited since.
-                        if *this.words.read(cx).value() == *text {
-                            this.words
-                                .update(cx, |words, cx| words.set_value(String::new(), window, cx));
-                            this.words_count = 0;
-                        }
-                        let count = v["words_added"].as_u64().unwrap_or(0);
-                        Outcome::WordsAdded(count)
-                    }
-                    Err(e) => Outcome::Failure(Key::SettingsSpeechWordSaveFailed, e),
-                });
-                reload_config(&this.state, cx).detach();
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     // ---- 8 Meeting apps ----
@@ -5705,7 +5576,7 @@ impl SetupAssistant {
         .detach();
     }
 
-    // ---- 12 Existing recordings ----
+    // ---- Overview: import recordings ----
 
     fn choose_recordings(&mut self, cx: &mut Context<Self>) {
         let rx = crate::views::import_sheet::pick_import_paths(
@@ -5728,66 +5599,6 @@ impl SetupAssistant {
                 crate::views::import_sheet::ImportRuns::request_dialog(paths, cx);
                 this.state
                     .update(cx, |_, cx| cx.emit(crate::state::AppEvent::OpenMainWindow));
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn import_manifest(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(i18n::t(Key::SetupImportManifest, cx).into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                let spec = match manifest_import_spec(&path) {
-                    Ok(spec) => spec,
-                    Err(_) => {
-                        this.legacy_outcome = Some(Outcome::Invalid(Key::ExportInvalidName));
-                        cx.notify();
-                        return;
-                    }
-                };
-                this.busy = true;
-                cx.notify();
-                // The manifest's path goes on stdin, never in argv; the child reads it
-                // where it is, so the batch keeps its identity across runs.
-                let task = this.state.read(cx).cli().run_with_stdin(
-                    manifest_import_args(),
-                    ChildKind::Command,
-                    spec,
-                    cx.background_executor(),
-                );
-                cx.spawn(async move |this, cx| {
-                    let result = task.await;
-                    this.update(cx, |this, cx| {
-                        this.busy = false;
-                        this.legacy_outcome = Some(match result {
-                            Ok(_) => {
-                                let task = mark_step(&this.state, Step::Existing.id(), cx);
-                                this.report(task, cx);
-                                this.state.update(cx, |s, cx| s.kick_jobs(cx));
-                                Outcome::Done(Key::SetupManifestQueued)
-                            }
-                            Err(e) => Outcome::Failure(
-                                Key::FeedbackAgentImportManifest,
-                                SetupCause::Command(e),
-                            ),
-                        });
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
             })
             .ok();
         })
@@ -6042,7 +5853,7 @@ impl SetupAssistant {
                     return;
                 }
                 match result {
-                    Err(e) if matches!(step, Step::Words | Step::Storage | Step::Existing) => {
+                    Err(e) if step == Step::Storage => {
                         this.legacy_outcome = Some(Outcome::Failure(Key::SettingsSaveFailed, e));
                     }
                     Err(e) => this.progress_error = Some(Outcome::ProgressFailed(e)),
@@ -6541,20 +6352,22 @@ mod tests {
         use broscribe_core::config::ReadingSize;
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.set_preferred_languages(["en", "fr"]).unwrap();
+            state.set_config(config, cx);
+        });
         let (setup, visual) = crate::ui::kit::root_window(cx, 640., 480., |window, cx| {
             cx.new(|cx| SetupAssistant::new(state, fake_deps(), window, cx))
         });
         setup.update(visual, |setup, cx| {
-            setup.step = Step::Existing;
+            setup.step = Step::Models;
             cx.notify();
         });
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
             crate::ui::kit::use_text_size(visual, size);
             for (area, required) in [
-                (
-                    "setup-step-body",
-                    &["Choose recordings or a folder…", "Import a manifest…"][..],
-                ),
+                ("setup-step-body", &["Remove English"][..]),
                 ("setup-footer", &[][..]),
             ] {
                 crate::ui::kit::assert_tab_region(
@@ -6579,7 +6392,7 @@ mod tests {
             cx.new(|cx| SetupAssistant::new(state, fake_deps(), window, cx))
         });
         setup.update(visual, |setup, cx| {
-            setup.step = Step::Existing;
+            setup.step = Step::Overview;
             cx.notify();
         });
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
@@ -6777,7 +6590,7 @@ mod tests {
             cx.update(gpui::init);
             let (_, visual) = cx.add_window_view(|window, cx| {
                 let mut view = SetupAssistant::new(state, fake_deps(), window, cx);
-                view.step = Step::Languages;
+                view.step = Step::Models;
                 view
             });
             visual.simulate_resize(gpui::size(640_u32.into(), 600_u32.into()));
@@ -7778,7 +7591,14 @@ mod tests {
         config.setup.completed_steps.retain(|id| id == "languages");
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
         assert_eq!(resume_step(&config), Step::Overview);
-        assert_eq!(Step::ALL.len(), 13);
+        // Steps Setup no longer has: their saved IDs lead to a live step.
+        config.setup.completed_steps = ["words", "calendars", "agents", "existing"]
+            .map(String::from)
+            .into();
+        assert_eq!(resume_step(&config), Step::Models);
+        config.setup.completed_steps.push("languages".into());
+        config.setup.completed_steps.push("models".into());
+        assert_eq!(resume_step(&config), Step::Permissions);
     }
 
     #[test]
@@ -8302,19 +8122,19 @@ mod tests {
                 this.audio_checking = false;
                 this.continue_step(cx);
                 assert!(this.busy);
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 this.skip(cx);
                 this.start_audio_check(cx);
                 assert_eq!(this.step, Step::AudioCheck);
                 assert!(!this.audio_checking);
                 // An external route change must not be advanced by the old callback.
-                this.step = Step::Words;
+                this.step = Step::Storage;
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |this, _, _| {
-                assert_eq!(this.step, Step::Words);
+                assert_eq!(this.step, Step::Storage);
                 assert!(!this.busy);
             })
             .unwrap();
@@ -8582,92 +8402,15 @@ mod tests {
         assert!(terms("\n \n").is_empty());
     }
 
-    fn words_window<'a>(
-        cx: &'a mut TestAppContext,
-        dir: &Path,
-    ) -> (Entity<SetupAssistant>, &'a mut gpui::VisualTestContext) {
-        let state = state_with_fake_cli(
-            cx,
-            dir,
-            crate::views::settings::agents::tests::synthetic_agents_fake(dir),
-        );
-        cx.update(gpui::init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
-        cx.simulate_resize(gpui::size(px(800.), px(900.)));
-        (view, cx)
-    }
-
     /// Draws the window's current state.
     fn redraw(cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
+    /// CL02: the contacts file the user picks reaches its CLI child only as
+    /// the stdin spec; argv never names it.
     #[gpui::test]
-    fn words_count_live_and_the_field_clears_after_saving(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = words_window(cx, dir.path());
-        view.update(cx, |this, cx| this.go_to(Step::Words, cx));
-        cx.run_until_parked();
-        view.update_in(cx, |this, window, cx| {
-            assert_eq!(this.words_count, 0);
-            this.words.update(cx, |words, cx| {
-                words.replace_all("Synthetica\n\n Kubernetes \nSynthetica\n", window, cx)
-            });
-        });
-        // A language change updates the placeholder without replacing the draft.
-        cx.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, cx| {
-            assert_eq!(this.words_count, 2);
-            assert_eq!(
-                &*this.words.read(cx).value(),
-                "Synthetica\n\n Kubernetes \nSynthetica\n"
-            );
-        });
-        cx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
-        view.update_in(cx, |this, window, cx| {
-            this.save_words(window, cx);
-            assert!(this.busy);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |this, cx| {
-            assert!(!this.busy);
-            assert!(matches!(this.legacy_outcome, Some(Outcome::WordsAdded(_))));
-            assert!(this.words.read(cx).value().is_empty());
-            assert_eq!(this.words_count, 0);
-        });
-        let commands = crate::views::agents::tests::commands(dir.path());
-        assert!(
-            commands
-                .iter()
-                .any(|c| c.starts_with("setup --non-interactive --words-file ")),
-            "{commands:?}"
-        );
-        // A failed save keeps what was typed.
-        std::fs::write(dir.path().join("fail-cli"), b"").unwrap();
-        view.update_in(cx, |this, window, cx| {
-            this.words
-                .update(cx, |words, cx| words.replace_all("Synthetica", window, cx));
-            this.save_words(window, cx);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |this, cx| {
-            assert!(matches!(
-                this.legacy_outcome,
-                Some(Outcome::Failure(Key::SettingsSpeechWordSaveFailed, _))
-            ));
-            assert_eq!(&*this.words.read(cx).value(), "Synthetica");
-            assert_eq!(this.words_count, 1);
-        });
-    }
-
-    /// CL02: the contacts file and the manifest the user picks reach their CLI
-    /// children only as the stdin spec; argv names neither.
-    #[gpui::test]
-    fn picked_contacts_and_manifest_paths_reach_their_children_only_on_stdin(
-        cx: &mut TestAppContext,
-    ) {
+    fn picked_contacts_path_reaches_its_child_only_on_stdin(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let dir_buf = dir.path().to_path_buf();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
@@ -8681,27 +8424,16 @@ mod tests {
                     .map_err(|e| CliError::new("io", e.to_string()))?;
                     Ok(serde_json::json!({"people": {"contacts": 2, "created": 1, "updated": 1}}))
                 }
-                "import --spec-stdin" => {
-                    std::fs::write(
-                        dir_buf.join("import-spec.json"),
-                        req.stdin.unwrap_or_default(),
-                    )
-                    .map_err(|e| CliError::new("io", e.to_string()))?;
-                    Ok(serde_json::json!({}))
-                }
                 _ => Ok(serde_json::json!({})),
             }
         });
         cx.update(gpui::init);
-        let window =
-            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
         let people =
             cx.add_window(|window, cx| super::super::people::PeopleView::new(state, window, cx));
         cx.run_until_parked();
         let contacts = dir
             .path()
             .join("synthetic.owner@example.invalid contacts.vcf");
-        let manifest = dir.path().join("synthetic-private-manifest.json");
 
         people
             .update(cx, |this, _, cx| this.import_contacts(cx))
@@ -8729,27 +8461,6 @@ mod tests {
         }
         cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
 
-        window
-            .update(cx, |this, _, cx| this.import_manifest(cx))
-            .unwrap();
-        assert!(cx.did_prompt_for_paths());
-        let chosen = manifest.clone();
-        cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
-        cx.run_until_parked();
-        window
-            .update(cx, |this, _, _| {
-                assert!(!this.busy);
-                assert!(
-                    matches!(
-                        &this.legacy_outcome,
-                        Some(Outcome::Done(Key::SetupManifestQueued))
-                    ),
-                    "{:?}",
-                    this.legacy_outcome
-                );
-            })
-            .unwrap();
-
         let commands = crate::views::agents::tests::commands(dir.path());
         assert!(
             commands
@@ -8757,16 +8468,9 @@ mod tests {
                 .any(|c| c == "setup --non-interactive --spec-stdin"),
             "{commands:?}"
         );
-        assert!(
-            commands.iter().any(|c| c == "import --spec-stdin"),
-            "{commands:?}"
-        );
         let argv = crate::views::agents::tests::args_log(dir.path());
         assert!(
-            !argv.contains("synthetic.owner@example.invalid")
-                && !argv.contains("synthetic-private-manifest")
-                && !argv.contains("--people-file")
-                && !argv.contains("--manifest"),
+            !argv.contains("synthetic.owner@example.invalid") && !argv.contains("--people-file"),
             "{argv}"
         );
         let spec = |name: &str| -> serde_json::Value {
@@ -8776,86 +8480,6 @@ mod tests {
             spec("people-spec.json"),
             serde_json::json!({"people_file": contacts.to_str().unwrap()})
         );
-        assert_eq!(
-            spec("import-spec.json"),
-            serde_json::json!({"manifest": manifest.to_str().unwrap()})
-        );
-    }
-
-    #[gpui::test]
-    fn words_note_follows_the_registry_data(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let models = |active: &str| {
-            let row = |id: &str, hints: bool| {
-                let active_for: Vec<&str> = if id == active { vec!["asr"] } else { vec![] };
-                serde_json::json!({"id": id, "display_name": if hints { "Clover Voice" } else { "Acorn Voice" }, "roles": ["asr"], "accepts_hotwords": hints,
-                                   "active_for": active_for})
-            };
-            let profile = |id: &str, asr: &str| serde_json::json!({"id": id, "asr": asr, "active": asr == active});
-            serde_json::json!({
-                "models": [row("synthetic-asr-plain", false), row("synthetic-asr-hints", true)],
-                "profiles": [profile("synthetic-plain", "synthetic-asr-plain"),
-                             profile("synthetic-hints", "synthetic-asr-hints")]
-            })
-            .to_string()
-        };
-        std::fs::write(
-            dir.path().join("models.json"),
-            models("synthetic-asr-plain"),
-        )
-        .unwrap();
-        let (view, cx) = words_window(cx, dir.path());
-        view.update(cx, |this, cx| this.go_to(Step::Words, cx));
-        cx.run_until_parked();
-        view.read_with(cx, |this, cx| {
-            let catalog = this.state.read(cx).model_catalog().read(cx);
-            assert!(
-                catalog.loaded() && catalog.error().is_none(),
-                "models not listed"
-            );
-            let note = hotword_note(
-                Locale::EnUs,
-                catalog.list(),
-                &this.state.read(cx).config().profile.asr,
-            )
-            .unwrap();
-            assert_eq!(note.model, "Acorn Voice");
-            assert_eq!(note.profiles, ["Clover Voice"]);
-        });
-        redraw(cx);
-        assert!(cx.debug_bounds("words-model-note").is_some());
-
-        // A model that takes hints: no note.
-        std::fs::write(
-            dir.path().join("models.json"),
-            models("synthetic-asr-hints"),
-        )
-        .unwrap();
-        view.update(cx, |this, cx| {
-            this.go_to(Step::MeetingApps, cx);
-            this.go_to(Step::Words, cx);
-        });
-        cx.run_until_parked();
-        redraw(cx);
-        assert!(cx.debug_bounds("words-model-note").is_none());
-    }
-
-    #[gpui::test]
-    fn agents_step_shows_the_shared_view(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = words_window(cx, dir.path());
-        view.update(cx, |this, cx| this.go_to(Step::Agents, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            crate::views::agents::tests::commands(dir.path()),
-            ["agents status"]
-        );
-        view.read_with(cx, |this, cx| {
-            assert!(matches!(this.agents.read(cx).status(), Some(Ok(_))));
-        });
-        redraw(cx);
-        assert!(cx.debug_bounds("agents-actions").is_some());
-        assert!(cx.debug_bounds("mcp-actions").is_some());
     }
 
     #[test]
@@ -9080,7 +8704,7 @@ mod tests {
             gpui::component::Root::new(view, window, cx)
         });
         let view = entity.unwrap();
-        for step in Step::ALL {
+        for step in Step::DISPLAYED {
             view.update(cx, |view, cx| {
                 view.step = step;
                 cx.notify();
@@ -9179,7 +8803,7 @@ mod tests {
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
         cx.run_until_parked();
-        for step in Step::ALL {
+        for step in Step::DISPLAYED {
             window
                 .update(cx, |this, _, cx| {
                     this.step = step;
@@ -9193,7 +8817,7 @@ mod tests {
         }
         window
             .update(cx, |this, window, cx| {
-                for step in Step::ALL {
+                for step in Step::DISPLAYED {
                     {
                         this.step = step;
                         this.progress_error = Some(progress.clone());
@@ -9228,7 +8852,7 @@ mod tests {
                         assert_eq!((*shown_role, shown), (Role::Alert, &text), "{step:?}");
                     }
                 }
-                this.step = Step::Languages;
+                this.step = Step::Models;
                 this.progress_error = None;
                 let (_, named) = spoken_log::while_building(|| Render::render(this, window, cx));
                 let (_, role, first) = named
@@ -9888,7 +9512,7 @@ mod tests {
                 assert_eq!(c.generation, this.capture_generation);
                 assert!(c.running);
                 // Leaving the step stops and discards the capture.
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 assert!(this.capture.is_none());
             })
             .unwrap();
@@ -10011,7 +9635,7 @@ mod tests {
                 this.step = Step::Voice;
                 this.submit_voice(clip(), None, (String::new(), Vec::new()), cx);
                 let cancelled = this.voice_job.as_ref().unwrap().cancelled.clone();
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 assert!(cancelled.load(Ordering::SeqCst));
                 assert!(this.voice_job.is_none());
                 assert_eq!(this.step, Step::Voice);
@@ -10019,7 +9643,7 @@ mod tests {
                 this.save_try_as_meeting = true;
                 this.run_try(clip(), cx);
                 let cancelled = this.try_job.as_ref().unwrap().cancelled.clone();
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 assert!(cancelled.load(Ordering::SeqCst));
                 assert!(this.try_job.is_none());
                 assert_eq!(this.try_state, TryState::Idle);
@@ -10117,7 +9741,7 @@ mod tests {
                 this.submit_recordings(confirmation, cx);
                 assert!(this.voice_job.is_some());
                 assert!(this.passage_clip.is_none() && this.confirmation_clip.is_none());
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -10535,7 +10159,7 @@ mod tests {
                 // Leaving the step while checking: the check is dropped and
                 // the step changes only after its child is gone.
                 this.captured(CapturePurpose::Passage, clip(), cx);
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 assert!(this.reading_check.is_none() && this.passage_clip.is_none());
                 assert_eq!(this.step, Step::Voice);
             })
@@ -10543,7 +10167,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |this, _, _| {
-                assert_eq!(this.step, Step::Words);
+                assert_eq!(this.step, Step::Storage);
                 assert!(this.passage_clip.is_none() && this.reading_feedback.is_none());
             })
             .unwrap();
@@ -11127,13 +10751,13 @@ mod tests {
         window
             .update(cx, |this, _, cx| {
                 assert_held_after_unconfirmed(this);
-                this.go_to(Step::Words, cx);
+                this.go_to(Step::Storage, cx);
                 dropped(this);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, _, _| assert_eq!(this.step, Step::Words))
+            .update(cx, |this, _, _| assert_eq!(this.step, Step::Storage))
             .unwrap();
         // Closing: dropped at once, even before `Closed` is delivered.
         window.update(cx, submit_with_phrase).unwrap();
@@ -11241,7 +10865,7 @@ mod tests {
         std::fs::create_dir_all(data.join("config.toml")).unwrap();
         window
             .update(cx, |this, _, cx| {
-                this.go_to(Step::Languages, cx);
+                this.go_to(Step::Models, cx);
                 this.continue_step(cx);
                 assert!(this.advancing);
                 // A second Continue while saving does nothing.
@@ -11251,7 +10875,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |this, _, _| {
-                assert_eq!(this.step, Step::Languages);
+                assert_eq!(this.step, Step::Models);
                 assert!(!this.advancing);
                 assert!(this.progress_error.is_some());
             })
@@ -11502,97 +11126,6 @@ mod tests {
             "stopped, not just dropped"
         );
         assert_eq!(mic.drops.load(Ordering::SeqCst), 1, "nothing keeps it");
-    }
-
-    /// Clicks the element `selector` names without running background
-    /// work, so a child the click starts has not run yet.
-    fn click_without_running(cx: &mut gpui::VisualTestContext, selector: &'static str) {
-        let at = cx.debug_bounds(selector).expect(selector).center();
-        cx.update(|window, cx| {
-            for input in [
-                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                    position: at,
-                    modifiers: gpui::Modifiers::none(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                    position: at,
-                    modifiers: gpui::Modifiers::none(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                }),
-            ] {
-                window.dispatch_event(input, cx);
-            }
-        });
-    }
-
-    /// A browser sign-in started on the Calendars step is cancelled, under
-    /// its own attempt, when the assistant leaves the step or is hidden.
-    #[gpui::test]
-    fn leaving_or_hiding_calendars_cancels_its_running_sign_in(cx: &mut TestAppContext) {
-        cx.update(gpui::init);
-        for hide in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let log = dir.path().join("args.log");
-            let log_for_fake = log.clone();
-            let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
-                append_line(&log_for_fake, &req.full_joined());
-                let joined = req.joined();
-                if joined.contains("integrations cancel-login google") {
-                    Ok(serde_json::json!({"cancelled": true}))
-                } else if joined.contains("integrations login google") {
-                    cli_result_raw(
-                        1,
-                        br#"{"error":{"code":"login_cancelled","message":"Nothing from it was saved"}}"#,
-                    )
-                } else if joined.contains("integrations status") {
-                    Ok(serde_json::json!({
-                        "integrations": [{
-                            "integration": "google",
-                            "configured": true,
-                            "state": {"status": "signed_out"}
-                        }]
-                    }))
-                } else {
-                    Ok(serde_json::json!({}))
-                }
-            });
-            let (view, cx) = cx
-                .add_window_view(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
-            cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
-            view.update(cx, |this, cx| this.go_to(Step::Calendars, cx));
-            redraw(cx);
-            cx.run_until_parked();
-            redraw(cx);
-            // Linux and Windows show direct sign-in without a disclosure.
-            if let Some(advanced) = cx.debug_bounds("integrations-advanced") {
-                cx.simulate_click(advanced.center(), gpui::Modifiers::none());
-                redraw(cx);
-            }
-            click_without_running(cx, "integration-login-google");
-            if hide {
-                view.update(cx, |this, cx| this.set_visible(false, cx));
-            } else {
-                view.update(cx, |this, cx| this.go_to(Step::Agents, cx));
-            }
-            cx.run_until_parked();
-
-            let log = std::fs::read_to_string(&log).unwrap();
-            let login = log
-                .lines()
-                .find(|line| line.contains("integrations login google --attempt "))
-                .expect("the sign-in started");
-            let attempt = login.rsplit(' ').next().unwrap();
-            let cancel = format!("integrations cancel-login google --attempt {attempt}");
-            assert_eq!(
-                log.lines().filter(|line| line.ends_with(&cancel)).count(),
-                1,
-                "hide: {hide}\n{log}"
-            );
-        }
     }
 
     #[gpui::test]
