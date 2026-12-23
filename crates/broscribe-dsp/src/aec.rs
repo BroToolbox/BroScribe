@@ -834,46 +834,6 @@ mod tests {
         assert_eq!(*arrived.0.lock().unwrap(), 3);
     }
 
-    /// Non-default timing harness:
-    /// `cargo test -p broscribe-dsp --release -- --ignored --nocapture bench_parallel_aec`.
-    #[test]
-    #[ignore = "benchmark; run explicitly with --ignored"]
-    fn bench_parallel_aec_scales_across_workers() {
-        let rate = 16_000u32;
-        let frame = frame_len(rate);
-        let len = 480 * rate as usize; // 8 minutes -> 8 deterministic 60 s chunks
-        let system = crate::synth::noise(len, -20.0, 211);
-        let mut mic = crate::synth::noise(len, -65.0, 212);
-        let delay = 400usize;
-        for i in delay..len {
-            mic[i] += 0.4 * system[i - delay];
-        }
-        let sys_e = frame_energies(&system, frame);
-        let sys_active = energy_vad(&sys_e, &VadConfig::default());
-        let alignment = Alignment {
-            offset_s: delay as f64 / f64::from(rate),
-            drift_ppm: 0.0,
-            windows: Vec::new(),
-        };
-        let reference = AlignedReference::new(&system, mic.len(), rate, &alignment, 0.01);
-
-        let t1 = std::time::Instant::now();
-        let out_1 =
-            run_aec_aligned_with_plan(&mic, &reference, rate, 10, true, &sys_active, 8, 1).unwrap();
-        let d1 = t1.elapsed();
-
-        let t4 = std::time::Instant::now();
-        let out_4 =
-            run_aec_aligned_with_plan(&mic, &reference, rate, 10, true, &sys_active, 8, 4).unwrap();
-        let d4 = t4.elapsed();
-
-        assert_eq!(out_1.cancelled, out_4.cancelled);
-        eprintln!(
-            "8 min AEC (8 chunks): 1 worker {d1:?}, 4 workers {d4:?} ({:.2}x)",
-            d1.as_secs_f64() / d4.as_secs_f64()
-        );
-    }
-
     #[test]
     fn chunked_adaptive_aec_preserves_erle_across_delay_switch_and_worker_seams() {
         // 36 s track split into 3 chunks (seams at 12 s and 24 s) with a

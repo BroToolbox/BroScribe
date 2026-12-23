@@ -718,7 +718,7 @@ mod tests {
     fn r51_ffplay_inherits_verified_audio_and_refuses_a_replaced_cache_on_resume() {
         use broscribe_core::ledger::{Kind, Owner, Store};
         use broscribe_core::{Library, MeetingId, ops};
-        use std::{fs, os::unix::fs::PermissionsExt as _};
+        use std::fs;
 
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("library")).unwrap();
@@ -741,8 +741,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nprintf replacement > '{path_arg}.new' && mv '{path_arg}.new' '{path_arg}'\ncat > '{heard_arg}'"
         );
-        fs::write(&fake, script).unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fakes::write_script(&fake, script);
 
         let mut player = FfplayPlayer::with_binaries(Some(fake), None);
         let probe = Box::new(|_: &Path, _: &AtomicBool| {
@@ -1043,7 +1042,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn r55_ffplay_probes_cache_fd_once_and_requires_input_support() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
+        use std::fs;
 
         for (input, supported) in [("file", false), ("fd", true)] {
             let dir = tempfile::tempdir().unwrap();
@@ -1051,7 +1050,7 @@ mod tests {
             let calls = dir.path().join("probes");
             let wav = dir.path().join("cache.wav");
             fs::write(&wav, b"synthetic audio").unwrap();
-            fs::write(
+            crate::fakes::write_script(
                 &fake,
                 format!(
                     "#!/bin/sh\ncase \"$*\" in\n\
@@ -1060,9 +1059,7 @@ mod tests {
                      esac\n",
                     calls.display()
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let mut player = FfplayPlayer::with_binaries(Some(fake.clone()), Some(fake));
             player.cache_fd = Some(Arc::default());
             for _ in 0..2 {

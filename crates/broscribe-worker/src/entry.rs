@@ -37,42 +37,6 @@ enum Command {
     LiveSpeakers {
         session_id: String,
     },
-    /// Isolated measurement replay (plan D): raw mono little-endian f32 PCM
-    /// written into a synthetic journal block by block and analysed by the
-    /// live-speakers code with the profile's models; no capture, no daemon.
-    /// Prints the worker's events (`--events`) and a summary JSON line
-    /// (performance and end-to-end anchor checks; counts only).
-    LiveSpeakersReplay {
-        #[arg(long)]
-        pcm: PathBuf,
-        #[arg(long, default_value_t = 16_000)]
-        rate: u32,
-        /// `system` or `mic`.
-        #[arg(long, default_value = "system")]
-        track: String,
-        /// 0: as fast as possible; 1: real time.
-        #[arg(long, default_value_t = 1.0)]
-        pace: f64,
-        /// Synthetic device clock deviation (ppm).
-        #[arg(long, default_value_t = 0.0)]
-        drift_ppm: f64,
-        /// Insert a pause after this many seconds of audio…
-        #[arg(long)]
-        pause_at_s: Option<f64>,
-        /// …lasting this long.
-        #[arg(long, default_value_t = 0.0)]
-        pause_s: f64,
-        #[arg(long)]
-        window_s: Option<f64>,
-        #[arg(long)]
-        hop_s: Option<f64>,
-        /// Folder for the synthetic journal (default: a new temporary one,
-        /// removed afterwards).
-        #[arg(long)]
-        journal_root: Option<PathBuf>,
-        #[arg(long)]
-        events: bool,
-    },
     Retention {
         #[arg(long = "meeting")]
         meetings: Vec<String>,
@@ -226,61 +190,6 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                     config.profile.speaker_embedding.as_str(),
                 ),
                 &mut evidence,
-            )
-        }
-        Command::LiveSpeakersReplay {
-            pcm,
-            rate,
-            track,
-            pace,
-            drift_ppm,
-            pause_at_s,
-            pause_s,
-            window_s,
-            hop_s,
-            journal_root,
-            events,
-        } => {
-            let track = match track.as_str() {
-                "system" => broscribe_ipc::Track::System,
-                "mic" => broscribe_ipc::Track::Mic,
-                _ => {
-                    return Err(broscribe_core::Error::InvalidInput(
-                        "--track is system or mic".into(),
-                    ));
-                }
-            };
-            let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
-            provider.registry().migrate_profile(&mut config.profile);
-            let diarizer = provider.load_diarizer(
-                &config.profile.diarization,
-                &config.profile.speaker_embedding,
-            )?;
-            let embedder = provider.load_speaker_embedder(&config.profile.speaker_embedding)?;
-            let mut evidence = broscribe_pipeline::live_identity::LibraryEvidence::new(
-                lib.clone(),
-                Some(paths.data_dir.clone()),
-                config.profile.speaker_embedding.clone(),
-            );
-            crate::speakers::replay_file(
-                &crate::speakers::ReplayFile {
-                    pcm,
-                    rate,
-                    track,
-                    pace,
-                    drift_ppm,
-                    pause: pause_at_s.map(|at| (at, pause_s)),
-                    window_s,
-                    hop_s,
-                    journal_root,
-                    events,
-                },
-                &broscribe_pipeline::live_identity::SpeakerModels {
-                    diarizer: &diarizer,
-                    embedder: &embedder,
-                },
-                &mut evidence,
-                &mut std::io::stdout().lock(),
             )
         }
         Command::RunOne { .. } | Command::RecoverMoves => {

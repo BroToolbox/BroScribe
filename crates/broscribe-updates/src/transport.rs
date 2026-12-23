@@ -114,51 +114,22 @@ impl BodySink for Vec<u8> {
     }
 }
 
-struct WriteOnlySink<'a>(&'a mut dyn Write);
-
-impl Write for WriteOnlySink<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl BodySink for WriteOnlySink<'_> {}
-
 /// One GET transfer.
 pub trait Transport: Send + Sync {
-    /// Writes the body of `url` to `sink` and returns its length. More than
-    /// `limit` bytes is [`codes::SIZE_MISMATCH`]; a redirect outside the release
-    /// policy is [`codes::REDIRECT_REFUSED`]. A 404 from the built-in feed
-    /// reports [`broscribe_core::Error::NotFound`]; other HTTP or transport
-    /// failures use [`codes::TRANSFER_FAILED`]. `cancel` is honoured between
-    /// reads ([`codes::CANCELLED`]).
-    fn fetch(&self, url: &str, limit: u64, sink: &mut dyn Write, cancel: &Cancel) -> Result<u64>;
-
-    /// Performs a GET with optional gzip encoding, conditional validators
-    /// (`If-None-Match` / `If-Modified-Since`), or byte-range resume (`Range` /
-    /// `If-Range`). Default implementations fall back to [`Self::fetch`].
+    /// Writes the body of the request's URL to `sink`, with optional gzip
+    /// encoding, conditional validators (`If-None-Match` /
+    /// `If-Modified-Since`) or byte-range resume (`Range` / `If-Range`). More
+    /// than `limit` bytes is [`codes::SIZE_MISMATCH`]; a redirect outside the
+    /// release policy is [`codes::REDIRECT_REFUSED`]. A 404 from the built-in
+    /// feed reports [`broscribe_core::Error::NotFound`]; other HTTP or
+    /// transport failures use [`codes::TRANSFER_FAILED`]. `cancel` is honoured
+    /// between reads ([`codes::CANCELLED`]).
     fn fetch_with(
         &self,
         request: &FetchRequest<'_>,
         sink: &mut dyn BodySink,
         cancel: &Cancel,
-    ) -> Result<FetchOutcome> {
-        if request.range.is_some() {
-            sink.reset()?;
-        }
-        let bytes = self.fetch(request.url, request.limit, sink, cancel)?;
-        Ok(FetchOutcome::Body {
-            bytes,
-            validators: ResponseValidators::default(),
-            resource_id: None,
-            partial: false,
-            content_length: Some(bytes),
-        })
-    }
+    ) -> Result<FetchOutcome>;
 }
 
 const CHUNK: usize = 64 * 1024;
@@ -342,23 +313,6 @@ impl HttpsTransport {
 }
 
 impl Transport for HttpsTransport {
-    fn fetch(&self, url: &str, limit: u64, sink: &mut dyn Write, cancel: &Cancel) -> Result<u64> {
-        let request = FetchRequest {
-            url,
-            limit,
-            accept_gzip: false,
-            if_none_match: None,
-            if_modified_since: None,
-            expected_resource_id: None,
-            range: None,
-        };
-        let mut adapter = WriteOnlySink(sink);
-        match self.fetch_with(&request, &mut adapter, cancel)? {
-            FetchOutcome::Body { bytes, .. } => Ok(bytes),
-            FetchOutcome::NotModified => Err(status_error(url, 304)),
-        }
-    }
-
     fn fetch_with(
         &self,
         request: &FetchRequest<'_>,
@@ -1039,23 +993,6 @@ fn if_range_matches(if_range: &str, validators: &ResponseValidators) -> bool {
 }
 
 impl Transport for FakeTransport {
-    fn fetch(&self, url: &str, limit: u64, sink: &mut dyn Write, cancel: &Cancel) -> Result<u64> {
-        let request = FetchRequest {
-            url,
-            limit,
-            accept_gzip: false,
-            if_none_match: None,
-            if_modified_since: None,
-            expected_resource_id: None,
-            range: None,
-        };
-        let mut adapter = WriteOnlySink(sink);
-        match self.fetch_with(&request, &mut adapter, cancel)? {
-            FetchOutcome::Body { bytes, .. } => Ok(bytes),
-            FetchOutcome::NotModified => Err(status_error(url, 304)),
-        }
-    }
-
     fn fetch_with(
         &self,
         request: &FetchRequest<'_>,
@@ -1195,6 +1132,20 @@ impl Transport for FakeTransport {
 mod tests {
     use super::*;
 
+    /// A plain GET of up to 100 bytes.
+    fn get(fake: &FakeTransport, url: &str, body: &mut Vec<u8>) -> Result<FetchOutcome> {
+        let request = FetchRequest {
+            url,
+            limit: 100,
+            accept_gzip: false,
+            if_none_match: None,
+            if_modified_since: None,
+            expected_resource_id: None,
+            range: None,
+        };
+        fake.fetch_with(&request, body, &Cancel::new())
+    }
+
     #[test]
     fn only_github_release_redirects_reach_asset_hosts() {
         let feed = broscribe_core::config::RELEASE_FEED;
@@ -1207,7 +1158,7 @@ mod tests {
         fake.redirect_to(asset, second);
         fake.serve(second, b"verified downstream".to_vec());
         let mut body = Vec::new();
-        assert_eq!(fake.fetch(feed, 19, &mut body, &Cancel::new()).unwrap(), 19);
+        get(&fake, feed, &mut body).unwrap();
         assert_eq!(fake.requests(), [feed, tagged, asset, second]);
         assert_eq!(body, b"verified downstream");
 
@@ -1237,9 +1188,7 @@ mod tests {
         ] {
             let fake = FakeTransport::new();
             fake.redirect_to(start, end);
-            let err = fake
-                .fetch(start, 100, &mut Vec::new(), &Cancel::new())
-                .unwrap_err();
+            let err = get(&fake, start, &mut Vec::new()).unwrap_err();
             assert_eq!(err.code(), codes::REDIRECT_REFUSED, "{start} -> {end}");
             assert_eq!(fake.requests(), [start]);
         }
@@ -1252,9 +1201,7 @@ mod tests {
         let asset = "https://github-releases.githubusercontent.com/asset";
         fake.redirect_to(start, asset);
         fake.redirect_to(asset, asset);
-        let error = fake
-            .fetch(start, 100, &mut Vec::new(), &Cancel::new())
-            .unwrap_err();
+        let error = get(&fake, start, &mut Vec::new()).unwrap_err();
         assert_eq!(error.code(), codes::REDIRECT_REFUSED);
         assert_eq!(fake.requests().len(), 6);
     }

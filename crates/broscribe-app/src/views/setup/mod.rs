@@ -1908,7 +1908,7 @@ fn me_fields(
         .map(str::to_owned)
         .collect();
     if let Some(bad) = emails.iter().find(|e| {
-        !super::import_sheet::is_email(e) || e.chars().any(broscribe_core::names::is_name_control)
+        !broscribe_core::names::is_email(e) || e.chars().any(broscribe_core::names::is_name_control)
     }) {
         return Err(IdentityError::Email(i18n::fmt_in(
             locale,

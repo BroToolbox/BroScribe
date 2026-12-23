@@ -325,7 +325,8 @@ pub(super) fn permissions(
     request: Option<crate::cli::AppPermissionArg>,
 ) -> Result<()> {
     use crate::cli::AppPermissionArg;
-    use broscribe_platform::shell::{HANDOFF_TIMEOUT, HandoffRequest};
+    use broscribe_platform::shell::HandoffRequest;
+    let timeout = ctx.deps.agents.handoff_timeout;
     let channel = broscribe_platform_native::NativePlatform::instance_channel(ctx.data_dir());
     if let Some(permission) = request {
         channel.send(
@@ -333,7 +334,7 @@ pub(super) fn permissions(
                 AppPermissionArg::Notifications => HandoffRequest::RequestNotifications,
                 AppPermissionArg::Accessibility => HandoffRequest::RequestAccessibility,
             },
-            HANDOFF_TIMEOUT,
+            timeout,
         )?;
         return ctx.emit(
             json!({"requested": match permission {
@@ -343,8 +344,8 @@ pub(super) fn permissions(
             |out| writeln!(out, "Asked the desktop app to request permission."),
         );
     }
-    let notifications = channel.request(HandoffRequest::NotificationStatus, HANDOFF_TIMEOUT)?;
-    let accessibility = channel.request(HandoffRequest::AccessibilityStatus, HANDOFF_TIMEOUT)?;
+    let notifications = channel.request(HandoffRequest::NotificationStatus, timeout)?;
+    let accessibility = channel.request(HandoffRequest::AccessibilityStatus, timeout)?;
     if !matches!(
         notifications.as_str(),
         "granted" | "denied" | "unknown" | "unsupported" | "not_determined"

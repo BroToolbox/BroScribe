@@ -88,8 +88,7 @@ impl Fixture {
                 log.display(),
                 root.join(format!("{name}.registered")).display(),
             );
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            broscribe_platform::fakes::write_script(&path, script);
         }
         let deps = Deps {
             clock: broscribe_cli::system_clock(),
@@ -119,6 +118,7 @@ impl Fixture {
                 uninstall: Arc::new(broscribe_platform::uninstall::FakeDesktopUninstall::default()),
                 // Real symlinks in the temporary home.
                 links: broscribe_platform_native::NativePlatform::dir_link(),
+                handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
             },
             // The fake agent CLIs run through synthetic process-tree
             // control; no trust roots, so nothing reaches HTTPS.

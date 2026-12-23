@@ -29,6 +29,7 @@ pub(super) fn track_notes(state: &Entity<AppState>, token: u64, cx: &mut Context
     });
 }
 
+/// The next meeting with unsaved notes or transcript line text.
 pub(crate) fn pending_notes(cx: &App) -> Option<MeetingId> {
     let open = cx.try_global::<OpenNotes>()?;
     let state = open.state.upgrade()?;
@@ -41,7 +42,7 @@ pub(crate) fn pending_notes(cx: &App) -> Option<MeetingId> {
         .map(|view| view.read(cx))
         .filter(|view| state.meeting_view_active(open.token) && view.notes.initialized());
     if let Some(view) = loaded
-        && view.notes.dirty(cx)
+        && (view.notes.dirty(cx) || view.line_text_unsaved(cx))
     {
         return Some(view.meeting_id.clone());
     }
@@ -142,9 +143,13 @@ pub(crate) fn confirm_pending_notes(id: MeetingId, window: &mut Window, cx: &mut
                 if let Some(place) = &mut view.restore_place {
                     place.notes_draft = None;
                 }
+                view.finish_transcript_text_edit(false, window, cx);
                 cx.notify();
             });
-            let _ = state.update(cx, |state, _| state.discard_notes_draft(&id));
+            let _ = state.update(cx, |state, _| {
+                state.discard_notes_draft(&id);
+                state.retain_line_drafts(&id, |_| false);
+            });
             cx.defer(|cx| cx.dispatch_action(&crate::menu::QuitApp));
             true
         },
@@ -239,11 +244,20 @@ impl Notes {
 
 impl MeetingView {
     pub(crate) fn focus_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(MeetingTab::Notes, cx);
+        let tab = if self.line_text_unsaved(cx) {
+            MeetingTab::Transcript
+        } else {
+            MeetingTab::Notes
+        };
+        self.set_tab(tab, cx);
         if let Some(place) = self.restore_place.as_mut() {
-            place.tab = MeetingTab::Notes;
+            place.tab = tab;
         }
-        self.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+        if tab == MeetingTab::Transcript {
+            self.detail_focus().clone().focus(window, cx);
+        } else {
+            self.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+        }
     }
 
     pub(super) fn document_tabs(&self, cx: &Context<Self>) -> Div {
@@ -254,7 +268,9 @@ impl MeetingView {
             i18n::t(Key::NavMeeting, cx),
             options.iter().map(|(tab, key)| {
                 let name = i18n::t(*key, cx);
-                if *tab == MeetingTab::Notes && self.notes.dirty(cx) {
+                if (*tab == MeetingTab::Notes && self.notes.dirty(cx))
+                    || (*tab == MeetingTab::Transcript && self.line_text_unsaved(cx))
+                {
                     (
                         format!("{name} •").into(),
                         format!(
@@ -451,6 +467,7 @@ impl MeetingView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::type_in_line;
     use super::*;
     use broscribe_core::config::{ReadingSize, ThemeChoice};
 
@@ -582,5 +599,189 @@ mod tests {
             "notes-scroll",
             &["Save notes", "Discard edits"],
         );
+    }
+
+    #[gpui::test]
+    fn reopening_keeps_the_main_tab_shown_beside_the_rail(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        let id = meeting.update(visual, |view, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            view.meeting_id.clone()
+        });
+        kit::dialog_gate::click(visual, "speaker-details-1", gpui::Role::Button);
+        drop(meeting);
+        app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        app.update(visual, |state, cx| state.navigate(Route::meeting(id), cx));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("meeting-about").is_some());
+    }
+
+    #[gpui::test]
+    fn a_narrow_meeting_left_on_speakers_reopens_there(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        kit::resize(visual, 900., 900.);
+        kit::dialog_gate::draw(visual);
+        let id = meeting.update(visual, |view, cx| {
+            assert!(view.stacked);
+            view.set_tab(MeetingTab::Speakers, cx);
+            view.meeting_id.clone()
+        });
+        drop(meeting);
+        app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        // A meeting can load before its page is first measured. Until then
+        // the window alone looks wide enough for both panes.
+        let reopened =
+            visual.update(|window, cx| cx.new(|cx| MeetingView::new(app, id, window, cx)));
+        visual.run_until_parked();
+        reopened.update_in(visual, |view, window, cx| {
+            assert!(view.data.is_some());
+            view.prepare_render(window, cx);
+            assert!(!view.stacked);
+            view.content_size = Some(gpui::size(gpui::px(700.), gpui::px(900.)));
+            view.prepare_render(window, cx);
+            assert!(view.stacked);
+            assert_eq!(view.tab, MeetingTab::Speakers);
+        });
+    }
+
+    #[gpui::test]
+    fn typed_line_text_outlives_the_meeting_view_and_holds_quit(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        type_in_line(&meeting, visual, 0, "Synthetic correction");
+        let id = meeting.read_with(visual, |view, _| view.meeting_id.clone());
+        drop(meeting);
+        app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), Some(id.clone()));
+
+        app.update(visual, |state, cx| {
+            state.navigate(Route::meeting(id.clone()), cx)
+        });
+        visual.run_until_parked();
+        let meeting = visual.update(|_, cx| cx.global::<OpenNotes>().editor.upgrade().unwrap());
+        kit::dialog_gate::click(visual, "line-draft-edit-0", gpui::Role::Button);
+        meeting.read_with(visual, |view, cx| {
+            let edit = view.transcript_text_edit.as_ref().unwrap();
+            assert_eq!(
+                edit.textarea.read(cx).value().as_str(),
+                "Synthetic correction"
+            );
+        });
+
+        // The words changed elsewhere: the text can be copied, not saved over them.
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let mut changed = lib.load_meeting(&id).unwrap();
+        changed.segments[0].text = "Changed elsewhere".into();
+        lib.write(|tx| tx.save_meeting(&changed)).unwrap();
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "line-draft-copy-0", gpui::Role::Button);
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("Synthetic correction"));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("line-draft-edit-0").is_empty());
+
+        // Text typed over the new words is kept beside it.
+        type_in_line(&meeting, visual, 0, "Newer text");
+        meeting.update(visual, |view, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            view.set_tab(MeetingTab::Transcript, cx);
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(tree.all("line-draft-edit-1").len(), 1);
+        assert_eq!(tree.all("line-draft-copy-0").len(), 1);
+
+        visual.update(|window, cx| confirm_pending_notes(id.clone(), window, cx));
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "notes-quit-discard", gpui::Role::Button);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+    }
+
+    #[gpui::test]
+    fn line_text_discarded_on_a_failed_load_stays_discarded(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) = super::super::tests::open_edited_in_shell(cx, |_, _| {});
+        type_in_line(&meeting, visual, 0, "Synthetic correction");
+        let id = meeting.read_with(visual, |view, _| view.meeting_id.clone());
+        drop(meeting);
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let path = lib.meeting_dir(&id).unwrap().join("meeting.json");
+        let go = |visual: &mut gpui::VisualTestContext, route: Route| {
+            app.update(visual, |state, cx| state.navigate(route, cx));
+            visual.run_until_parked();
+        };
+        go(visual, Route::Today);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        go(visual, Route::meeting(id.clone()));
+        kit::dialog_gate::click(visual, "line-draft-discard-0", gpui::Role::Button);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+        go(visual, Route::Today);
+        assert_eq!(visual.update(|_, cx| pending_notes(cx)), None);
+
+        std::fs::write(&path, saved).unwrap();
+        go(visual, Route::meeting(id));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(!tree.all("transcript").is_empty());
+        assert!(tree.all("line-draft-row-0").is_empty());
+    }
+
+    #[gpui::test]
+    fn a_line_saved_after_leaving_the_meeting_is_not_unsaved(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, app, _dir) =
+            super::super::tests::open_edited_in_shell(cx, |meeting, _| {
+                for segment in &mut meeting.segments[..2] {
+                    segment.text = "Yes".into();
+                    segment.speaker = Some(crate::views::person_picker::fixtures::sid(1));
+                }
+            });
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let id = meeting.read_with(visual, |view, _| view.meeting_id.clone());
+        let words = || {
+            let meeting = lib.load_meeting(&id).unwrap();
+            [0, 1].map(|ix| meeting.segments[ix].text.clone())
+        };
+        let pending =
+            |visual: &mut gpui::VisualTestContext| visual.update(|_, cx| pending_notes(cx));
+        // Saves the open line and leaves before the write has started.
+        let save_and_leave = |meeting: Entity<MeetingView>,
+                              visual: &mut gpui::VisualTestContext| {
+            let gone = meeting.downgrade();
+            meeting.update_in(visual, |view, window, cx| {
+                view.submit_transcript_text_edit(window, cx)
+            });
+            drop(meeting);
+            app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+            kit::dialog_gate::draw(visual);
+            assert!(gone.upgrade().is_none());
+            assert_eq!(pending(visual), Some(id.clone()));
+        };
+
+        type_in_line(&meeting, visual, 0, "Yes");
+        save_and_leave(meeting, visual);
+        assert_eq!(words(), ["Yes", "Yes"]);
+        visual.run_until_parked();
+        assert_eq!(words(), ["Yes", ""]);
+        assert_eq!(pending(visual), None);
+        app.update(visual, |state, cx| {
+            state.navigate(Route::meeting(id.clone()), cx)
+        });
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(!tree.all("transcript").is_empty());
+        assert!(tree.all("line-draft-row-0").is_empty());
+
+        // A refused write saved nothing, so its text stays.
+        let meeting = visual.update(|_, cx| cx.global::<OpenNotes>().editor.upgrade().unwrap());
+        type_in_line(&meeting, visual, 0, "Refused");
+        let mut changed = lib.load_meeting(&id).unwrap();
+        changed.segments[0].text = "Changed elsewhere".into();
+        lib.write(|tx| tx.save_meeting(&changed)).unwrap();
+        save_and_leave(meeting, visual);
+        visual.run_until_parked();
+        assert_eq!(words()[0], "Changed elsewhere");
+        assert_eq!(pending(visual), Some(id.clone()));
     }
 }
