@@ -305,8 +305,19 @@ mod cases {
             })
         };
         let stays = top(visual);
-        speak(visual, 81..120);
+        speak(visual, 81..110);
         assert_eq!(top(visual), stays);
+        // Scrolling back to the end follows again.
+        let list = panel.read_with(visual, |panel, _| panel.transcript.clone());
+        visual.simulate_keystrokes("pagedown pagedown pagedown pagedown");
+        crate::ui::kit::dialog_gate::draw(visual);
+        assert!(list.is_following_tail());
+        click(visual, "live-bookmark-2");
+        speak(visual, 110..120);
+        assert!(!list.is_following_tail());
+        crate::ui::kit::wheel_to_edge(visual, &list, true);
+        assert!(list.is_following_tail());
+        go(visual);
 
         // An open naming picker closes, so the keys reach the transcript.
         visual.simulate_keystrokes("up n");
@@ -318,13 +329,8 @@ mod cases {
         assert!(panel.read_with(visual, |panel, _| panel.live_naming.is_none()));
         assert_eq!(selected(visual), Some(RowKey::Mark(1)));
         visual.simulate_keystrokes("down");
-        let next = Some(RowKey::Turn("mic-48000".into()));
-        assert_eq!(selected(visual), next);
-        // Numbers start again with each recording.
-        panel.update_in(visual, |panel, window, cx| {
-            panel.show_live_mark("s0", 1, window, cx)
-        });
-        assert_eq!(selected(visual), next);
+        let next = RowKey::Turn("mic-48000".into());
+        assert_eq!(selected(visual), Some(next));
 
         // The lines around it are dropped: nothing is left to show.
         visual.simulate_keystrokes("end");

@@ -1,5 +1,6 @@
 use broscribe_core::{
-    Error, Library, Result, config::Config, ops, publication::TranscriptRevision,
+    Error, Library, MeetingId, Result, config::Config, ops, publication::TranscriptRevision,
+    schema::Bookmark,
 };
 use serde_json::json;
 
@@ -296,10 +297,17 @@ enum SessionCommand {
 const CLI_UNDO_LIMIT: usize = 20;
 const MCP_UNDO_LIMIT: usize = 64;
 
+#[derive(Clone)]
+pub(crate) enum Edit {
+    Review(Box<ops::ReviewEdit>),
+    /// The meeting, and whether the edit removed the bookmark.
+    Bookmark(MeetingId, Bookmark, bool),
+}
+
 #[derive(Default)]
 pub(crate) struct EditHistory {
-    undo: Vec<ops::ReviewEdit>,
-    redo: Vec<ops::ReviewEdit>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl EditHistory {
@@ -391,8 +399,8 @@ fn session_command(
     lib: &Library,
     config: &Config,
     command: SessionCommand,
-    undo: &mut Vec<ops::ReviewEdit>,
-    redo: &mut Vec<ops::ReviewEdit>,
+    undo: &mut Vec<Edit>,
+    redo: &mut Vec<Edit>,
     undo_limit: usize,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<(
@@ -406,14 +414,25 @@ fn session_command(
         let mut edit = from
             .pop()
             .ok_or_else(|| Error::NotFound("identity edit".into()))?;
-        match edit.replay_checked(lib, redoing, check) {
+        let replayed = match &mut edit {
+            Edit::Review(edit) => edit
+                .replay_checked(lib, redoing, check)
+                .map(|warning| warning.map(|(code, _)| code)),
+            Edit::Bookmark(meeting, mark, removed) => {
+                ops::with_index_checked(lib, check, |tx, index| {
+                    ops::edit_bookmark(tx, index, meeting, mark, *removed == redoing)
+                })
+                .map(|(_, warnings)| warnings.first().copied())
+            }
+        };
+        match replayed {
             Ok(warning) => {
                 to.push(edit);
                 let result = if redoing { "redone" } else { "undone" };
-                return Ok((json!(result), None, warning.map(|(code, _)| code)));
+                return Ok((json!(result), None, warning));
             }
             Err(e) => {
-                if e.code() != "identity_edit_changed" {
+                if !matches!(e.code(), "identity_edit_changed" | "bookmark_changed") {
                     from.push(edit);
                 }
                 return Err(e);
@@ -422,6 +441,7 @@ fn session_command(
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
+    let mut marked = None;
     let (result, edit) = ops::with_index_checked(lib, check, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
             use broscribe_core::schema::GroupOrigin;
@@ -477,9 +497,10 @@ fn session_command(
                     label,
                     remove,
                 } => {
-                    let (bookmark, warnings) =
-                        ops::edit_bookmark(tx, index, &meeting, at_s, label.as_deref(), remove)?;
-                    json!({ "meeting_id": meeting, "bookmark": bookmark, "removed": remove, "followup_warnings": warnings })
+                    let mark = ops::bookmark(at_s, label.as_deref());
+                    let (mark, warnings) = ops::edit_bookmark(tx, index, &meeting, &mark, remove)?;
+                    marked = Some(Edit::Bookmark(meeting.clone(), mark.clone(), remove));
+                    json!({ "meeting_id": meeting, "bookmark": mark, "removed": remove, "followup_warnings": warnings })
                 }
                 SessionCommand::AttributeLines {
                     meeting,
@@ -810,7 +831,8 @@ fn session_command(
             Ok((value, publication))
         })
     })?;
-    if let Some(edit) = edit {
+    let edit = edit.map(|edit| Edit::Review(Box::new(edit)));
+    if let Some(edit) = edit.or(marked) {
         if undo.len() == undo_limit {
             undo.remove(0);
         }

@@ -357,19 +357,14 @@ pub(super) fn bookmark(
 ) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
-    let at = parse_clock(at)?;
-    let (bookmark, warnings) = ops::with_index(&lib, |tx, index| {
-        ops::edit_bookmark(tx, index, &id, at, label, remove)
+    let mark = ops::bookmark(parse_clock(at)?, label);
+    let (mark, warnings) = ops::with_index(&lib, |tx, index| {
+        ops::edit_bookmark(tx, index, &id, &mark, remove)
     })?;
-    for warning in &warnings {
-        ctx.note(format!("note: the bookmark was saved, but: {warning}"));
-    }
+    super::write::note_followups(ctx, "Bookmark", &warnings);
     ctx.emit(
-        json!({ "meeting_id": id, "bookmark": bookmark, "removed": remove, "followup_warnings": warnings }),
-        |out| {
-            let done = if remove { "Removed" } else { "Added" };
-            writeln!(out, "{done} the bookmark at {}.", position(bookmark.at_s))
-        },
+        json!({ "meeting_id": id, "bookmark": mark, "removed": remove, "followup_warnings": warnings }),
+        |out| writeln!(out, "Bookmarks saved."),
     )
 }
 

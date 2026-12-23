@@ -266,71 +266,56 @@ pub fn edit_action(
     Ok(action)
 }
 
-/// Longest label of an added bookmark, in characters.
-const BOOKMARK_LABEL_MAX_CHARS: usize = 500;
-
-fn clean_label(label: Option<&str>) -> String {
-    let words = label.unwrap_or_default().split_whitespace();
-    words.collect::<Vec<_>>().join(" ")
+/// A bookmark with a typed label, saved on one line and only when it has words.
+pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
+    let words = label.unwrap_or_default();
+    let words = words.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    let label = (!words.is_empty()).then(|| words.join(" "));
+    Bookmark { at_s, label }
 }
 
-/// The bookmark with this label at exactly `at_s`, else the only one in the
-/// same millisecond, which is what `meeting timeline` prints.
-fn find_bookmark(bookmarks: &[Bookmark], at_s: f64, label: &str) -> Option<usize> {
+/// The bookmark with this label at exactly this time, else the only one in
+/// the same millisecond, which is what `meeting timeline` prints.
+fn find_bookmark(marks: &[Bookmark], mark: &Bookmark) -> Option<usize> {
     let ms = |at_s: f64| (at_s * 1000.0).round();
-    let near: Vec<_> = (0..bookmarks.len())
-        .filter(|&i| ms(bookmarks[i].at_s) == ms(at_s))
-        .filter(|&i| clean_label(bookmarks[i].label.as_deref()) == label)
-        .collect();
-    let exact = near.iter().find(|&&i| bookmarks[i].at_s == at_s);
-    exact.or(near.first().filter(|_| near.len() == 1)).copied()
+    let shown = |mark: &Bookmark| bookmark(ms(mark.at_s), mark.label.as_deref());
+    let mut near = (0..marks.len()).filter(|&i| shown(&marks[i]) == shown(mark));
+    let exact = near.clone().find(|&i| marks[i].at_s == mark.at_s);
+    exact.or(near.next().filter(|_| near.next().is_none()))
 }
 
-/// Adds a bookmark at `at_s` of a finished meeting or, with `remove`, takes
-/// away the one there. Until then the recording journal is their only source.
-/// Generated results stay current: the next one reads the bookmarks as they are.
-/// Returns the bookmark and any problems after the edit was saved.
+/// Adds this bookmark to a finished meeting or, with `remove`, takes it away.
+/// Undo is the opposite call. Until the meeting is finished, the recording
+/// journal is the only source. Results stay current: the next one reads the
+/// bookmarks as they are. Returns the bookmark and what failed after the save.
 pub fn edit_bookmark(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     id: &MeetingId,
-    at_s: f64,
-    label: Option<&str>,
+    mark: &Bookmark,
     remove: bool,
 ) -> Result<(Bookmark, Vec<&'static str>)> {
-    let what = "changing its bookmarks";
-    let mut meeting = super::editable_meeting(tx, id, what, super::EditBusy::Nothing)?;
-    let label = clean_label(label);
-    let bookmark = if remove {
-        let i = find_bookmark(&meeting.bookmarks, at_s, &label).ok_or_else(|| Error::Service {
+    let mut meeting = super::processed_meeting(tx, id, "changing its bookmarks")?;
+    let mark = if remove {
+        let found = find_bookmark(&meeting.bookmarks, mark).ok_or_else(|| Error::Service {
             code: "bookmark_changed",
             message: "There is no single bookmark at this position with this label.".into(),
         })?;
-        meeting.bookmarks.remove(i)
+        meeting.bookmarks.remove(found)
     } else {
-        let end = meeting.segments.iter().map(|s| s.end);
-        let end = end.fold(meeting.duration_s, f64::max);
-        if !(0.0..=end).contains(&at_s) {
+        let ends = meeting.segments.iter().map(|s| s.end);
+        if !(0.0..=ends.fold(meeting.duration_s, f64::max)).contains(&mark.at_s) {
             return Err(Error::InvalidInput(
                 "The bookmark must be within the recording.".into(),
             ));
         }
-        if label.chars().count() > BOOKMARK_LABEL_MAX_CHARS || label.chars().any(char::is_control) {
-            return Err(Error::InvalidInput(format!(
-                "A bookmark label has at most {BOOKMARK_LABEL_MAX_CHARS} characters and no control characters."
-            )));
-        }
-        let bookmark = Bookmark {
-            at_s,
-            label: (!label.is_empty()).then_some(label),
-        };
-        let i = meeting.bookmarks.partition_point(|b| b.at_s <= at_s);
-        meeting.bookmarks.insert(i, bookmark.clone());
-        bookmark
+        let at = meeting.bookmarks.partition_point(|b| b.at_s <= mark.at_s);
+        meeting.bookmarks.insert(at, mark.clone());
+        mark.clone()
     };
-    let (_, warnings) =
-        super::transcript_edits::publish_with_confirmations(tx, index, &mut meeting, Vec::new())?;
-    Ok((bookmark, warnings))
+    let warnings = super::publish_and_index(tx, index, &mut meeting)?;
+    Ok((mark, warnings))
 }
 
 /// Largest Saved Notes body, in bytes.

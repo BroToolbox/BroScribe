@@ -41,6 +41,25 @@ fn mark_label_in(locale: Locale, kind: broscribe_ipc::protocol::RecordingMarkKin
     )
 }
 
+/// "Bookmark at 2 seconds", with its text when it has one.
+fn spoken_mark_in(locale: Locale, mark: &broscribe_ipc::protocol::RecordingMark) -> String {
+    let kind = mark_label_in(locale, mark.kind);
+    let position = spoken_position_in(locale, mark.at_s);
+    if mark.text.trim().is_empty() {
+        let key = Key::PanelLiveMarkAt;
+        return i18n::fmt_in(locale, key, &[("kind", kind), ("position", &position)]);
+    }
+    i18n::fmt_in(
+        locale,
+        Key::PanelLiveMarkText,
+        &[
+            ("kind", kind),
+            ("position", &position),
+            ("text", &mark.text),
+        ],
+    )
+}
+
 fn speaker_input_in(locale: Locale, shown: &ShownTurn) -> String {
     i18n::fmt_in(
         locale,
@@ -727,6 +746,7 @@ impl RecordingPanel {
             let panel = panel.clone();
             cx.defer(move |cx| {
                 let _ = panel.update(cx, |panel, cx| {
+                    panel.follow_from_end();
                     let following = panel.transcript.is_following_tail();
                     if panel.following_visible != following {
                         panel.following_visible = following;
@@ -973,12 +993,11 @@ impl RecordingPanel {
         if self.live_naming.is_none()
             && let Some(followed) = self.naming_followed.take()
         {
-            let top = self.transcript.logical_scroll_top();
-            self.transcript.set_follow_mode(FollowMode::Tail);
-            if !followed {
-                // The user was reading earlier lines: the view stays, and
-                // follows again once they scroll back to the bottom.
-                self.transcript.scroll_to(top);
+            if followed {
+                self.transcript.set_follow_mode(FollowMode::Tail);
+            } else {
+                // The user was reading earlier lines.
+                self.follow_from_end();
             }
             changed = true;
         }
@@ -1029,6 +1048,16 @@ impl RecordingPanel {
         self.transcript_view.update(cx, |_, cx| cx.notify());
     }
 
+    /// Leaves the view where it is, to follow again once the user scrolls
+    /// back to the bottom. Not while a naming picker holds it.
+    pub(super) fn follow_from_end(&self) {
+        if self.live_naming.is_none() && !self.transcript.is_following_tail() {
+            let top = self.transcript.logical_scroll_top();
+            self.transcript.set_follow_mode(FollowMode::Tail);
+            self.transcript.scroll_to(top);
+        }
+    }
+
     fn show_latest(&mut self, cx: &mut Context<Self>) {
         self.reveal_transcript_selection = false;
         self.transcript.set_follow_mode(FollowMode::Tail);
@@ -1051,18 +1080,10 @@ impl RecordingPanel {
     }
 
     /// Shows a bookmark's line and stays there, even at the end, until the
-    /// user goes to the latest line.
-    pub(super) fn show_live_mark(
-        &mut self,
-        session: &str,
-        number: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// user scrolls or goes to the latest line.
+    fn show_live_mark(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
         let key = RowKey::Mark(number);
-        let index = self.transcript_rows.iter().position(|row| row.key == key);
-        let current = self.model(cx).active_session() == Some(session);
-        let Some(index) = index.filter(|_| current) else {
+        let Some(index) = self.transcript_rows.iter().position(|row| row.key == key) else {
             return;
         };
         self.naming_followed = None;
@@ -1131,6 +1152,7 @@ impl RecordingPanel {
                 let page = self.transcript_page.get();
                 self.transcript
                     .scroll_by(if key == "pageup" { -page } else { page });
+                self.follow_from_end();
                 self.refresh_transcript_view(cx);
                 cx.stop_propagation();
                 return;

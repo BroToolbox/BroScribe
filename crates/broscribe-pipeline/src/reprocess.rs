@@ -2980,7 +2980,8 @@ mod tests {
                 .unwrap()
                 .meeting_id;
             ops::with_index(&fx.lib, |tx, index| {
-                ops::edit_bookmark(tx, index, &id, 5.0, Some("Invented moment"), false)?;
+                let mark = ops::bookmark(5.0, Some("Invented moment"));
+                ops::edit_bookmark(tx, index, &id, &mark, false)?;
                 ops::set_meeting_notes(tx, index, &id, Some("Invented follow-up list"), None)
             })
             .unwrap();

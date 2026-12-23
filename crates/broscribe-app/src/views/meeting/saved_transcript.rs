@@ -6,6 +6,7 @@ use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
 use broscribe_core::confirmation;
 use broscribe_core::names::fold_search_text;
+use broscribe_core::schema::Bookmark;
 use futures::channel::oneshot;
 use gpui::assets::IconName;
 use gpui::component::dialog::{Cancel, Confirm};
@@ -3113,7 +3114,7 @@ impl MeetingView {
             return;
         };
         let can_play = !matches!(self.playable(), Playable::Nothing);
-        let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
+        let can_edit_meeting = self.finished();
         let has_speakers = data.meeting.import_kind.is_meeting();
         let can_split = has_speakers
             && can_edit_meeting
@@ -3271,7 +3272,7 @@ impl MeetingView {
                     .separator()
                     .item(
                         command(
-                            i18n::t_in(locale, Key::MeetingLineMenuBookmark).into(),
+                            i18n::t_in(locale, Key::ShortcutsLabelAddBookmark).into(),
                             Self::bookmark_line,
                         )
                         .icon(IconName::Bookmark)
@@ -3470,12 +3471,16 @@ impl MeetingView {
                     let spoken = spoken_position_in(locale, at);
                     let stamp = format_clock(at);
                     let name = marker.label(locale, spoken.clone());
+                    type Run = dyn Fn(&mut MeetingView, &mut Window, &mut Context<MeetingView>);
                     let action = |button: Button, icon, verb| {
                         let verb = i18n::t_in(locale, verb);
                         let name = format!("{verb} · {name}");
                         let button = button.icon(icon).ghost().small().tooltip(verb);
                         button.accessibility_label(name)
                     };
+                    let show: Box<Run> =
+                        Box::new(move |this, window, cx| this.show_marker(index, window, cx));
+                    let show = button(("marker-show", index), "", true, cx, show);
                     let time = if matches!(self.playable(), Playable::Nothing) {
                         div()
                             .text_role(TextRole::Caption)
@@ -3545,32 +3550,18 @@ impl MeetingView {
                         )
                         .child(div().flex_none().child(time))
                         .child(action(
-                            button(
-                                ("marker-show", index),
-                                "",
-                                true,
-                                cx,
-                                move |this: &mut Self, window, cx| {
-                                    this.show_marker(index, window, cx)
-                                },
-                            ),
+                            show,
                             IconName::List,
                             Key::MeetingVoiceShowTranscript,
                         ))
                         .when(!marker.is_note(), |row| {
-                            let label = marker.text.clone();
-                            let remove = button(
-                                ("marker-remove", index),
-                                "",
-                                true,
-                                cx,
-                                move |this: &mut Self, window, cx| {
-                                    let target = EditTarget::Bookmarks;
-                                    this.edit_bookmark(target, at, label.clone(), window, cx)
-                                },
-                            );
-                            let remove =
-                                action(remove, IconName::Trash, Key::MeetingBookmarkRemove);
+                            let mark = ops::bookmark(at, marker.text.as_deref());
+                            let run: Box<Run> = Box::new(move |this, window, cx| {
+                                let target = EditTarget::Bookmarks;
+                                this.edit_bookmark(target, mark.clone(), window, cx)
+                            });
+                            let remove = button(("marker-remove", index), "", true, cx, run);
+                            let remove = action(remove, IconName::Trash, Key::PanelControlsRemove);
                             let reason = i18n::t_in(locale, Key::ActionsMeetingBusy);
                             row.child(kit::disable_with_reason(remove, busy, reason, cx))
                         })
@@ -3596,9 +3587,11 @@ impl MeetingView {
     }
 
     /// Asks for the optional label of a bookmark at this line. The dialog
-    /// keeps the text until the bookmark is saved.
+    /// keeps the text, and cannot be left, until its save has ended.
     fn bookmark_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open() || window.has_active_dialog(cx) || !self.finished() {
+        let editing = self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
+        let open = self.dialog_open() || window.has_active_dialog(cx);
+        if open || editing || self.translation.active() || !self.finished() {
             return;
         }
         let Some(line) = self.data.as_ref().and_then(|data| data.lines.get(ix)) else {
@@ -3611,25 +3604,25 @@ impl MeetingView {
         self.select_transcript_row(ix, window, cx);
         let input = cx.new(|cx| InputState::new(window, cx));
         let view = cx.weak_entity();
-        let initial = std::cell::Cell::new(true);
+        let focus = input.focus_handle(cx);
         self.bookmark_dialog = Some(window.open_dialog(cx, move |dialog, window, cx| {
-            if initial.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-            }
             let locale = i18n::locale(cx);
             let add = i18n::t_in(locale, Key::ShortcutsLabelAddBookmark);
-            let status = view.update(cx, |view, cx| {
-                view.edit_line(&target, "bookmark-status", cx)
-            });
+            let (saving, status) = view
+                .update(cx, |view, cx| {
+                    let saving = view.busy.as_ref().is_some_and(|(busy, _)| *busy == target);
+                    (saving, view.edit_line(&target, "bookmark-status", cx))
+                })
+                .unwrap_or_default();
             let field = kit::field(
                 "bookmark-label-title",
                 i18n::t_in(locale, Key::MeetingBookmarkLabel),
                 None,
-                |label| Input::new(&input).aria_label(label),
+                |label| Input::new(&input).aria_label(label).disabled(saving),
                 cx,
             );
             let (save, closed) = (view.clone(), view.clone());
-            let (target, input) = (target.clone(), input.clone());
+            let (target, line, input) = (target.clone(), target.clone(), input.clone());
             dialog
                 // BroScribe's dialogs stand on the popover ground, not the desk.
                 .bg(cx.theme().popover)
@@ -3639,43 +3632,46 @@ impl MeetingView {
                 .overlay_closable(false)
                 .close_button(false)
                 .on_ok(move |_, window, cx| {
-                    let label = Some(input.read(cx).value().to_string());
+                    let mark = ops::bookmark(at, Some(&input.read(cx).value()));
                     let _ = save.update(cx, |view, cx| {
-                        view.edit_bookmark(target.clone(), at, label, window, cx)
+                        view.edit_bookmark(target.clone(), mark, window, cx)
                     });
                     false
                 })
+                .on_cancel(move |_, _, _| !saving)
                 .on_close(move |_, _, cx| {
-                    let _ = closed.update(cx, |view, _| view.bookmark_dialog = None);
+                    let _ = closed.update(cx, |view, cx| {
+                        view.bookmark_dialog = None;
+                        view.edit_status.remove(&line);
+                        cx.notify();
+                    });
                 })
-                .scroll_body("bookmark-body", field.children(status.ok().flatten()))
+                .scroll_body("bookmark-body", field.children(status))
                 .footer(kit::confirm_actions(
                     Button::new("bookmark-cancel")
                         .label(i18n::t_in(locale, Key::CommonCancel))
                         .outline()
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(Cancel), cx)),
-                    Button::new("bookmark-save")
-                        .label(add)
-                        .map(|button| kit::primary(button, false, cx))
-                        .on_click(|_, window, cx| {
+                    kit::primary(Button::new("bookmark-save").label(add), false, cx).on_click(
+                        |_, window, cx| {
                             window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
-                        }),
+                        },
+                    ),
                     cx,
                 ))
         }));
+        focus.focus(window, cx);
     }
 
     /// Adds a bookmark at a line, or removes it from the list of them.
     fn edit_bookmark(
         &mut self,
         target: EditTarget,
-        at: f64,
-        label: Option<String>,
+        mark: Bookmark,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.meeting_id.clone();
-        let model = self.model_and_thresholds(cx).0;
         let remove = target == EditTarget::Bookmarks;
         let history_target = target.clone();
         self.run_write_then(
@@ -3685,29 +3681,23 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    ops::record_review_edit(tx, index, &model, |tx, index| {
-                        ops::edit_bookmark(tx, index, &id, at, label.as_deref(), remove)
-                    })
+                    ops::edit_bookmark(tx, index, &id, &mark, remove)
                 })
             },
             move |view, result, window, cx| match result {
-                Ok(((_, warnings), receipt)) => {
-                    view.remember_identity(history_target, MeetingEditKind::Bookmark, receipt);
-                    if let Some(dialog) = view.bookmark_dialog.take() {
-                        window.close_dialog_by_id(dialog, cx);
-                    }
-                    let done = if remove {
+                Ok((mark, warnings)) => {
+                    view.remember_bookmark(history_target, mark, remove);
+                    if remove {
                         // The button that had the focus goes with its row.
                         view.about_section_focus[about::Section::Timeline as usize]
                             .focus(window, cx);
-                        Key::MeetingEditBookmarkRemoved
-                    } else {
-                        Key::MeetingEditBookmarkAdded
-                    };
-                    Notice::Done(unfinished(&warnings).unwrap_or(done))
+                    } else if let Some(dialog) = view.bookmark_dialog.take() {
+                        window.close_dialog_by_id(dialog, cx);
+                    }
+                    let saved = Key::SettingsSummariesInstructionsSaved;
+                    Notice::Done(unfinished(&warnings).unwrap_or(saved))
                 }
-                Err(Error::InvalidInput(_)) => Notice::Failure(Key::MeetingBookmarkInvalid),
-                Err(e) => Notice::failed(Key::MeetingFailureBookmark, &e),
+                Err(e) => Notice::failed(Key::PeopleEditSaveFailed, &e),
             },
         );
     }
@@ -4544,9 +4534,9 @@ impl MeetingView {
             .aria_keyshortcuts(if self.translation.active() {
                 "ArrowUp ArrowDown Home End PageUp PageDown Enter"
             } else if has_speakers {
-                "ArrowUp ArrowDown Home End PageUp PageDown Enter N E S"
+                "ArrowUp ArrowDown Home End PageUp PageDown Enter N E S B"
             } else {
-                "ArrowUp ArrowDown Home End PageUp PageDown Enter E"
+                "ArrowUp ArrowDown Home End PageUp PageDown Enter E B"
             })
             .key_context("Transcript")
             .relative()
@@ -4585,8 +4575,6 @@ impl MeetingView {
             .on_action(cx.listener(|this, _: &BookmarkTranscriptLine, window, cx| {
                 if let Some(ix) = this.focused_transcript_row(window) {
                     this.bookmark_line(ix, window, cx);
-                } else {
-                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &PlayTranscriptLine, window, cx| {

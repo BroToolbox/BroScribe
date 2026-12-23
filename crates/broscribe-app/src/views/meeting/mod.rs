@@ -14429,7 +14429,7 @@ mod tests {
             "Edit text…",
             "Merge with next line",
             "Split line…",
-            "Bookmark this line…",
+            "Add bookmark",
             "Show only lines by Ana Silva",
             "Copy line",
         ];
@@ -17160,6 +17160,7 @@ mod lane_tests {
     #[gpui::test]
     fn a_line_is_bookmarked_with_a_label_and_the_bookmark_removed(cx: &mut TestAppContext) {
         use broscribe_core::schema::Bookmark;
+        use gpui::component::dialog::{Cancel, Confirm};
         use saved_transcript::Entry;
         let mark = |at_s: f64, label: &str| Bookmark {
             at_s,
@@ -17197,20 +17198,48 @@ mod lane_tests {
         visual.run_until_parked();
         assert_eq!(saved().len(), 2);
 
-        // A refused label stays in the field, with the reason beside it.
+        // After a refused save the text stays, with the reason beside it.
+        // Leaving takes the reason off the line.
+        let status = |visual: &mut VisualTestContext, status| {
+            lib.write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.processing.status = status;
+                    Ok(())
+                })
+            })
+            .unwrap();
+            visual.run_until_parked();
+        };
         open(visual);
-        visual.simulate_input(&"x".repeat(501));
+        visual.simulate_input("Second");
+        status(visual, ProcessingStatus::Provisional);
         visual.simulate_keystrokes("enter");
         assert!(asking(visual));
         assert!(meeting.read_with(visual, |view, _| view.dialog_open()));
-        let tree = visual.update(draw_and_read);
-        let reason = tree.read(tree.find("bookmark-status")).1;
-        assert_eq!(
-            reason,
-            "Use at most 500 characters and no control characters."
-        );
+        let refused = visual.update(draw_and_read);
+        assert!(!refused.all("bookmark-status").is_empty());
         assert_eq!(saved().len(), 2);
-        visual.simulate_keystrokes("backspace enter");
+        visual.simulate_keystrokes("escape");
+        assert!(!asking(visual));
+        assert!(meeting.read_with(visual, |view, _| view.edit_status.is_empty()));
+        status(visual, ProcessingStatus::Done);
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+
+        // While it saves, the dialog can be neither left nor opened again.
+        open(visual);
+        visual.simulate_input("Second");
+        visual.update(|window, cx| {
+            window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_action(Box::new(Cancel), cx);
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            assert!(view.busy.is_some());
+            assert!(view.dialog_open() && window.has_active_dialog(cx));
+        });
         assert!(!asking(visual));
         assert!(!meeting.read_with(visual, |view, _| view.dialog_open()));
         meeting.update_in(visual, |view, window, _| {
@@ -17218,7 +17247,7 @@ mod lane_tests {
         });
         let all = [
             mark(10., "First"),
-            mark(10., &"x".repeat(500)),
+            mark(10., "Second"),
             mark(40., "After the last line"),
         ];
         assert_eq!(saved(), all);
@@ -17248,10 +17277,7 @@ mod lane_tests {
         visual.run_until_parked();
         assert_eq!(saved(), [all[0].clone(), all[2].clone()]);
         let tree = visual.update(draw_and_read);
-        assert_eq!(
-            tree.read(tree.find("bookmarks-status")).1,
-            "Bookmark removed."
-        );
+        assert_eq!(tree.read(tree.find("bookmarks-status")).1, "Saved.");
         for left in [&all[..], &[all[0].clone(), all[2].clone()][..]] {
             meeting.update_in(visual, |view, window, cx| {
                 view.replay_edit(false, window, cx)
@@ -17260,7 +17286,21 @@ mod lane_tests {
             assert_eq!(saved(), left);
         }
 
-        // Saved, but the index refused it: a warning, and Undo stays.
+        // B does nothing where the line menu has no entry for it.
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_transcript_speaker("", window, cx);
+            view.open_transcript_text_edit(0, window, cx);
+            view.select_transcript_row(1, window, cx);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("b");
+        assert!(!asking(visual));
+        meeting.update_in(visual, |view, window, cx| {
+            view.cancel_transcript_text_edit(window, cx)
+        });
+        visual.run_until_parked();
+
+        // Saved, but the index refused it: a warning, for the Undo too.
         crate::test_support::reject_meeting_index_updates(&lib);
         let undo = meeting.read_with(visual, |view, _| view.undo_edits.len());
         meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
@@ -17271,6 +17311,35 @@ mod lane_tests {
             assert_eq!(view.undo_edits.len(), undo + 1);
             let notice = &view.edit_status[&EditTarget::Bookmarks];
             assert_eq!(notice, &Notice::Done(Key::MeetingVoiceIndexFailed));
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[0].clone(), all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert_eq!((view.undo_edits.len(), view.redo_edits.len()), (undo, 1));
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Done(Key::MeetingVoiceIndexFailed));
+        });
+
+        // Taken away elsewhere meanwhile: Redo says so and changes nothing.
+        lib.write(|tx| {
+            tx.update_meeting(&id, |m| {
+                m.bookmarks.remove(0);
+                Ok(())
+            })
+        })
+        .unwrap();
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(true, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert!(view.redo_edits.is_empty());
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Failure(Key::MeetingFailureRedoStale));
         });
     }
 

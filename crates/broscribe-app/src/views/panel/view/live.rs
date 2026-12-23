@@ -1001,38 +1001,26 @@ impl RecordingPanel {
                         .flex_col()
                         .gap(SPACE_1)
                         .children(marks.map(|mark| {
-                            let (number, at_s) = (mark.number, mark.at_s);
-                            let gone = at_s < kept_from;
+                            let number = mark.number;
+                            let gone = mark.at_s < kept_from;
                             let session = session.to_owned();
                             let label = if mark.text.trim().is_empty() {
                                 i18n::t_in(locale, Key::MeetingLineBookmark)
                             } else {
                                 &mark.text
                             };
-                            let spoken = i18n::fmt_in(
-                                locale,
-                                Key::PanelLiveMarkText,
-                                &[
-                                    ("kind", i18n::t_in(locale, Key::MeetingLineBookmark)),
-                                    ("position", &spoken_position_in(locale, at_s)),
-                                    ("text", label),
-                                ],
-                            );
-                            let button = kit::design_button(
+                            let button = kit::text_action(
                                 ("live-bookmark", number as usize),
-                                format!("{} · {label}", format_clock(at_s)),
-                                kit::ActionStyle {
-                                    variant: kit::ActionVariant::Ghost,
-                                    size: kit::ActionSize::Small,
-                                    ..Default::default()
-                                },
+                                format!("{} · {label}", format_clock(mark.at_s)),
                                 cx,
                                 move |this, window, cx| {
-                                    this.show_live_mark(&session, number, window, cx)
+                                    if this.model(cx).active_session() == Some(&session) {
+                                        this.show_live_mark(number, window, cx)
+                                    }
                                 },
                             )
                             .justify_start()
-                            .accessibility_label(spoken)
+                            .accessibility_label(spoken_mark_in(locale, mark))
                             .tooltip(i18n::t_in(locale, Key::MeetingVoiceShowTranscript));
                             let reason = i18n::t_in(locale, Key::LiveBookmarkGone);
                             div()

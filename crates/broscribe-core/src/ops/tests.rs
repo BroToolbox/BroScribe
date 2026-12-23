@@ -8289,7 +8289,7 @@ fn saved_notes_can_be_undone_and_redone() {
 // ---- Bookmarks ----
 
 #[test]
-fn bookmark_edits_can_be_undone_and_leave_results_and_jobs_alone() {
+fn bookmark_edits_leave_results_and_jobs_alone_and_their_undo_is_the_opposite() {
     let mut m = meeting(MA, 10, vec![spk(1, None)]);
     m.template_results.push(
         serde_json::from_value(serde_json::json!({
@@ -8303,60 +8303,64 @@ fn bookmark_edits_can_be_undone_and_leave_results_and_jobs_alone() {
         }))
         .unwrap(),
     );
+    let live = schema::Bookmark {
+        at_s: 9.0,
+        label: Some(format!("Live  moment {}", "x".repeat(1000))),
+    };
+    m.bookmarks.push(live.clone());
     let requested = TranscriptRevision::capture(&m).unwrap();
     let (_tmp, lib) = setup(Vec::new(), vec![m]);
-    let edit = |at_s: f64, label: Option<&str>, remove: bool| {
+    // A summary waits meanwhile.
+    lib.write(|tx| {
+        let input = serde_json::json!({ "meeting_id": MA });
+        crate::queue::Queue::open(tx.root())?.enqueue(tx, crate::queue::ENRICH_KIND, MA, input)?;
+        Ok(())
+    })
+    .unwrap();
+    let edit = |mark: &schema::Bookmark, remove: bool| {
         with_index(&lib, |tx, index| {
-            record_review_edit(tx, index, MODEL, |tx, index| {
-                edit_bookmark(tx, index, &mid(MA), at_s, label, remove)
-            })
+            edit_bookmark(tx, index, &mid(MA), mark, remove)
         })
-        .map(|((_, warnings), receipt)| (warnings, receipt.unwrap()))
     };
     let shown = || {
         let meeting = lib.load_meeting(&mid(MA)).unwrap();
         assert!(!meeting.template_results[0].stale);
         assert!(requested.matches(&meeting).unwrap());
-        let label = |b: &schema::Bookmark| b.label.clone().unwrap_or_default();
-        let marks = meeting.bookmarks.iter().map(|b| (b.at_s, label(b)));
-        marks.collect::<Vec<_>>()
+        meeting.bookmarks
     };
-    let mark = |at_s: f64, label: &str| (at_s, label.to_owned());
 
-    edit(4.0, Some("  Second\n moment "), false).unwrap();
+    let (second, _) = edit(&bookmark(4.0, Some("  Second\n moment\u{7} ")), false).unwrap();
+    assert_eq!(second.label.as_deref(), Some("Second moment"));
     // Two at the same time stay apart, and one after the last line is kept.
-    edit(4.0, None, false).unwrap();
-    edit(60.0, Some("End"), false).unwrap();
-    let all = vec![mark(4.0, "Second moment"), mark(4.0, ""), mark(60.0, "End")];
+    let (blank, _) = edit(&bookmark(4.0, Some(" ")), false).unwrap();
+    let (end, _) = edit(&bookmark(60.0, Some("End")), false).unwrap();
+    let all = [second.clone(), blank.clone(), live.clone(), end.clone()];
     assert_eq!(shown(), all);
     assert!(md(&lib, MA).contains("Bookmark: Second moment"));
 
-    let (_, mut removed) = edit(4.0, Some("Second  moment"), true).unwrap();
-    let left = vec![mark(4.0, ""), mark(60.0, "End")];
-    assert_eq!(shown(), left);
-    removed.replay(&lib, false).unwrap();
+    // Undo gives back the words of a live bookmark as they were.
+    let (removed, _) = edit(&bookmark(9.0, live.label.as_deref()), true).unwrap();
+    assert_eq!(removed, live);
+    assert_eq!(shown(), [second, blank, end]);
+    edit(&removed, false).unwrap();
     assert_eq!(shown(), all);
-    removed.replay(&lib, true).unwrap();
-    assert_eq!(shown(), left);
 
-    let long = "x".repeat(501);
-    let code = |at_s, label, remove| {
-        let refused = edit(at_s, label, remove).err().unwrap();
+    let code = |at_s, remove| {
+        let refused = edit(&bookmark(at_s, None), remove).err().unwrap();
         refused.code().to_owned()
     };
-    assert_eq!(code(4.0, Some("Second moment"), true), "bookmark_changed");
+    assert_eq!(code(9.0, true), "bookmark_changed");
     for at_s in [-1.0, 60.5, f64::NAN] {
-        assert_eq!(code(at_s, None, false), "invalid_input");
+        assert_eq!(code(at_s, false), "invalid_input");
     }
-    assert_eq!(code(1.0, Some(&long), false), "invalid_input");
-    assert_eq!(shown(), left);
+    assert_eq!(shown(), all);
 
-    // The meeting is on disk when a later step fails: Undo stays.
+    // The meeting is on disk when a later step fails: the edit still counts.
     crate::library::FAIL_AFTER_MEETING_JSON.set(true);
-    let (warnings, mut added) = edit(5.0, None, false).unwrap();
+    let (added, warnings) = edit(&bookmark(5.0, None), false).unwrap();
     assert_eq!(warnings, ["meeting_save_incomplete"]);
-    added.replay(&lib, false).unwrap();
-    assert_eq!(shown(), left);
+    edit(&added, true).unwrap();
+    assert_eq!(shown(), all);
 
     // Until the final pass, the recording journal is their only source.
     lib.write(|tx| {
@@ -8366,21 +8370,20 @@ fn bookmark_edits_can_be_undone_and_leave_results_and_jobs_alone() {
         })
     })
     .unwrap();
-    assert_eq!(code(4.0, None, true), "library_busy");
-    assert_eq!(code(5.0, None, false), "library_busy");
-    assert_eq!(shown(), left);
+    assert_eq!(code(4.0, true), "library_busy");
+    assert_eq!(code(5.0, false), "library_busy");
+    assert_eq!(shown(), all);
 }
 
 #[test]
 fn the_bookmark_removed_is_the_one_meant_or_none() {
     let marks = [1.0, 1.001, 1.0012, 2.0, 7.3451234];
     let mut m = meeting(MA, 10, vec![spk(1, None)]);
-    let bookmark = |at_s| schema::Bookmark { at_s, label: None };
-    m.bookmarks = marks.into_iter().map(bookmark).collect();
+    m.bookmarks = marks.into_iter().map(|at_s| bookmark(at_s, None)).collect();
     let (_tmp, lib) = setup(Vec::new(), vec![m]);
     let remove = |at_s: f64| {
         with_index(&lib, |tx, index| {
-            edit_bookmark(tx, index, &mid(MA), at_s, None, true).map(|(b, _)| b.at_s)
+            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), true).map(|(b, _)| b.at_s)
         })
         .ok()
     };

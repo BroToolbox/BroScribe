@@ -4395,7 +4395,8 @@ fn bookmarks_of_a_saved_meeting_are_edited_alike_in_cli_and_mcp() {
     assert_eq!(session[0]["result"]["bookmark"], second);
     assert_eq!(session[1]["result"]["removed"], true);
     assert_eq!(session[2]["result"], "undone");
-    assert_eq!(shown(), json!([first, second]));
+    // Two at the same time have no order of their own.
+    assert_eq!(shown(), json!([second, first]));
 
     f.cli_ok(&["meeting", "bookmark", id, "--at", "1.5", "--remove"]);
     assert_eq!(shown(), json!([first]));

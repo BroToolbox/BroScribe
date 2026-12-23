@@ -164,7 +164,7 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         (Key::ShortcutsMeetingNameLine, NameTranscriptLine, Some("n"), Some("Transcript")),
         (Key::ShortcutsLabelEditLineText, EditTranscriptLine, Some("e"), Some("Transcript && !Input")),
         (Key::ShortcutsLabelSplitLine, SplitTranscriptLine, Some("s"), Some("Transcript && !Input")),
-        (Key::MeetingLineMenuBookmark, BookmarkTranscriptLine, Some("b"), Some("Transcript && !Input")),
+        (Key::ShortcutsLabelAddBookmark, BookmarkTranscriptLine, Some("b"), Some("Transcript && !Input")),
     );
     group!(Key::ShortcutsGroupMeetingTags;
         (Key::ShortcutsLabelRemoveFocusedTag, RemoveMeetingTag, Some("backspace"), Some("MeetingTag")),

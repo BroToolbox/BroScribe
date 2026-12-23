@@ -815,11 +815,17 @@ impl PanelModel {
         self.turns.retain(|t| !gone.contains(&t.turn_id));
     }
 
-    /// Where the turns still held begin, once older ones were dropped.
+    /// Where the turns, or lines without them, still held begin once older
+    /// ones were dropped.
     pub fn kept_from_s(&self) -> f64 {
-        let dropped = self.arrivals.len() == live_turns_max();
-        let first = self.turns.first().filter(|_| dropped);
-        first.map_or(0.0, |turn| turn.start_s)
+        let (dropped, first) = if self.turns.is_empty() {
+            let dropped = self.lines.len() == PREVIEW_LINES_MAX;
+            (dropped, self.lines.front().map(PreviewLine::at_s))
+        } else {
+            let dropped = self.arrivals.len() == live_turns_max();
+            (dropped, self.turns.first().map(|turn| turn.start_s))
+        };
+        first.filter(|_| dropped).unwrap_or(0.0)
     }
 
     /// Asks for an authoritative `record.live` snapshot.
@@ -3152,6 +3158,23 @@ mod tests {
     use crate::views::person_picker::fixtures::{self, Synthetic};
 
     mod live_view;
+
+    #[test]
+    fn without_turns_the_oldest_line_says_what_is_kept() {
+        let mut panel = PanelModel::default();
+        let mut hear = |seconds: std::ops::Range<usize>| {
+            for second in seconds {
+                panel.push(PreviewLine::Gap {
+                    from_s: second as f64,
+                    to_s: second as f64 + 1.0,
+                    track: Track::Mic,
+                });
+            }
+            panel.kept_from_s()
+        };
+        assert_eq!(hear(5..50), 0.0);
+        assert_eq!(hear(50..PREVIEW_LINES_MAX + 15), 15.0);
+    }
 
     #[test]
     fn meters_throttle_to_ten_hz_and_ignore_unchanged_values() {
@@ -9309,6 +9332,8 @@ mod tests {
         let thumb = point(x, bar.bottom() - px(9.));
         let center = point(x, bar.center().y);
         vcx.simulate_mouse_move(thumb, None, Modifiers::none());
+        // As after a jump to a bookmark: dragging back to the end follows.
+        list.set_follow_mode(gpui::FollowMode::Normal);
         vcx.simulate_mouse_down(thumb, MouseButton::Left, Modifiers::none());
         assert!(list.is_scrollbar_dragging());
         vcx.simulate_mouse_move(center, MouseButton::Left, Modifiers::none());

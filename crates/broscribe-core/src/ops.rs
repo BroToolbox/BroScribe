@@ -105,7 +105,7 @@ pub use live_speaker::{
 };
 pub use meeting_edits::{
     ActionEdit, ActionOwnerExpectation, MeetingStart, NOTES_BODY_MAX_BYTES, NOTES_CHANGED,
-    StartOutcome, dismiss_review_note, edit_action, edit_bookmark, normalize_notes_body,
+    StartOutcome, bookmark, dismiss_review_note, edit_action, edit_bookmark, normalize_notes_body,
     notes_body_revision, review_note_revision, set_meeting_notes, set_meeting_start,
 };
 pub use person_edit::{
@@ -554,8 +554,6 @@ pub(crate) enum EditBusy {
     /// Only its enrichment: a line correction lets template jobs run
     /// (their result is stored stale).
     Enrichment,
-    /// No job depends on what is edited (bookmarks).
-    Nothing,
 }
 
 /// The jobs [`EditBusy::ExceptConfirmAndVectors`] lets run.
@@ -581,7 +579,6 @@ pub(crate) fn editable_meeting(
     }
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
-        EditBusy::Nothing => {}
         EditBusy::AnyMeetingJob => queue.check_meeting_idle(&meeting)?,
         EditBusy::ExceptVectors => {
             queue.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?
