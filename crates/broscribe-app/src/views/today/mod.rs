@@ -429,6 +429,11 @@ impl Surface {
         });
     }
 
+    pub fn follow_day(&self, cx: &mut Context<MainWindow>) {
+        self.view
+            .update(cx, |view, cx| view.sync_library(false, cx));
+    }
+
     // The shell's content slot only needs an element. GPUI supplies the
     // window to TodayView when it renders the mounted entity.
     pub fn render(&self, _cx: &Context<MainWindow>) -> AnyElement {
@@ -597,13 +602,6 @@ impl TodayView {
                 if view
                     .update(cx, |view, cx| {
                         view.sync_capture(cx);
-                        if view
-                            .library_version
-                            .as_ref()
-                            .is_some_and(|v| v.day != chrono::Local::now().date_naive())
-                        {
-                            view.sync_library(false, cx);
-                        }
                         view.refresh_calendar(cx);
                     })
                     .is_err()

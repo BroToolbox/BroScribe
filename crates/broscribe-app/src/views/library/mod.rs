@@ -685,6 +685,8 @@ fn summary_in(count: usize, loading: Option<Load>, more: bool, locale: Locale) -
 #[derive(Debug)]
 struct Shown {
     locale: Locale,
+    /// The local date the headings count from.
+    day: NaiveDate,
     revision: u64,
     filtering: bool,
     loading: Option<Load>,
@@ -1196,6 +1198,24 @@ impl LibraryView {
             self.models_check_pending = false;
             self.check_transcription_models(true, cx);
         }
+        self.follow_day(cx);
+    }
+
+    /// Moves the headings and the relative date filters to today's date. A
+    /// range of chosen dates stays as it is.
+    pub(crate) fn follow_day(&mut self, cx: &mut Context<Self>) {
+        if !self.is_visible(cx) {
+            return;
+        }
+        let filters = self.filters.query();
+        let search = self.state.read(cx).search().query();
+        if (filters.since, filters.until) != (search.since, search.until) {
+            self.search_now(cx);
+        }
+        let today = Local::now().date_naive();
+        if self.shown.as_ref().is_some_and(|shown| shown.day != today) {
+            self.sync_with_window(None, None, cx);
+        }
     }
 
     fn sync_missing_models(&mut self, cx: &mut Context<Self>) {
@@ -1698,12 +1718,15 @@ impl LibraryView {
             .shown
             .as_ref()
             .is_some_and(|shown| shown.locale != locale);
+        let today = Local::now().date_naive();
+        let day_changed = self.shown.as_ref().is_some_and(|shown| shown.day != today);
         // A refresh presents the same settled UI until any result changes.
         let visible_loading = loading.filter(|load| *load != Load::Refresh);
         let unchanged = self.shown.as_ref().is_some_and(|shown| {
             !now_changed
                 && !waiting_changed
                 && !locale_changed
+                && !day_changed
                 && shown.revision == revision
                 && shown.filtering == filtering
                 && shown.loading == visible_loading
@@ -1715,10 +1738,12 @@ impl LibraryView {
         let rebuild = self.now != now
             || waiting_changed
             || locale_changed
+            || day_changed
             || self.shown.as_ref().map(|shown| shown.revision) != Some(revision)
             || self.shown.as_ref().map(|shown| shown.filtering) != Some(filtering);
         let shown = (!unchanged).then(|| Shown {
             locale,
+            day: today,
             revision,
             filtering,
             loading: visible_loading,
@@ -1739,7 +1764,6 @@ impl LibraryView {
         self.waiting = waiting;
         self.daemon_connected = connected;
         if rebuild {
-            let today = Local::now().date_naive();
             let hits = search.results();
             let filtering = search.query().text.is_some() || self.filters.is_filtering();
             let mut hidden_sessions: std::collections::HashSet<&str> =
@@ -3950,6 +3974,60 @@ mod tests {
         let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         cx.run_until_parked();
         (dir, lib, state, window, view, ids)
+    }
+
+    /// A window left open past midnight still has yesterday's bounds and
+    /// headings.
+    #[gpui::test]
+    fn headings_and_relative_date_filters_follow_the_local_date(cx: &mut gpui::TestAppContext) {
+        let (_dir, _lib, state, window, _, ids) = setup_library_test(cx, &["Synthetic call"]);
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        for date in [
+            DateFilter::Today,
+            DateFilter::Week,
+            DateFilter::Year,
+            DateFilter::Custom(yesterday, today),
+        ] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.filters.date = Some(date);
+                    view.selected_id = Some(ids[0].clone());
+                    let (since, until) = date.bounds(yesterday);
+                    let query = SearchQuery {
+                        since,
+                        until,
+                        ..SearchQuery::default()
+                    };
+                    state.update(cx, |state, cx| state.search_meetings(query, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let searches = state.read_with(cx, |state, _| state.search().generation());
+            window
+                .update(cx, |view, _, cx| {
+                    view.shown.as_mut().unwrap().day = yesterday;
+                    view.rows = vec![LibraryRow::Day("Yesterday's heading".into())];
+                    view.follow_day(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, cx| {
+                    let search = state.read(cx).search();
+                    let query = search.query();
+                    assert_eq!((query.since, query.until), date.bounds(today), "{date:?}");
+                    let chosen = matches!(date, DateFilter::Custom(..));
+                    assert_eq!(search.generation() == searches, chosen, "{date:?}");
+                    assert_eq!(
+                        view.rows,
+                        [LibraryRow::Day("Today".into()), LibraryRow::Meeting(0)],
+                        "{date:?}"
+                    );
+                    assert_eq!(view.selected, Some(1), "{date:?}");
+                })
+                .unwrap();
+        }
     }
 
     fn take_prompt_options(
