@@ -914,7 +914,9 @@ pub(crate) fn turn_for(
                 if overlapping_speech {
                     crate::transcript::OVERLAP_LABEL.to_owned()
                 } else {
-                    speaker_label_as(meeting, first.speaker, people, style)
+                    // A line given to someone who cannot be read is not the speaker's.
+                    let speaker = first.speaker.filter(|_| who.line_person().is_none());
+                    speaker_label_as(meeting, speaker, people, style)
                 }
             },
             |name| style.apply(name),
@@ -1537,6 +1539,9 @@ mod tests {
                 "[01:01:01] Voice 2: Yes.",
             ]
         );
+        // Without the person's profile, the line is still not the speaker's.
+        let md = render_meeting_md(&corrected(), &PeopleLookup::new([ana()])).unwrap();
+        assert!(md.contains("[00:00:03] Unknown: Shall we start?"), "{md}");
         // A correction whose text no longer matches applies nowhere.
         let mut changed = corrected();
         changed.segments[1].text = "Shall we begin?".into();

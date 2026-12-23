@@ -3257,7 +3257,7 @@ fn ranges_overlap_any(ranges: impl Iterator<Item = [f32; 2]>, cut: &[(f64, f64)]
     })
 }
 
-fn subtract_ranges(base: &[[f64; 2]], cut: &[(f64, f64)]) -> Vec<[f64; 2]> {
+pub(super) fn subtract_ranges(base: &[[f64; 2]], cut: &[(f64, f64)]) -> Vec<[f64; 2]> {
     let mut current: Vec<[f64; 2]> = base
         .iter()
         .copied()

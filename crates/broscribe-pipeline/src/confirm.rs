@@ -14,7 +14,7 @@ use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
-use crate::analyze::{MIN_CLEAN_S, embed_ranges, segment_runs, speaker_ranges};
+use crate::analyze::{MIN_CLEAN_S, embed_ranges};
 use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
@@ -345,7 +345,7 @@ fn eligible_turns(
     excluded: &[Range],
     allowed: impl Fn(f64, f64) -> bool,
 ) -> Vec<Range> {
-    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
+    let mut turns = broscribe_core::ops::learnable_speech(meeting, speaker);
     if !excluded.is_empty() {
         turns = crate::ranges::subtract(&turns, excluded);
     }
@@ -374,7 +374,9 @@ pub(crate) fn speaker_centroid_turns(
     meeting: &Meeting,
     speaker: SpeakerId,
 ) -> Result<Vec<Range>> {
-    if let Some(person) = meeting.speaker(speaker).and_then(|s| s.named_person()) {
+    // A grouped member keeps its own frozen name; its group's owner decides.
+    let shown = broscribe_core::ops::effective_speaker(meeting, speaker);
+    if let Some(person) = meeting.speaker(shown).and_then(|s| s.named_person()) {
         let excluded = lib
             .load_voiceprints(person)?
             .removed_speaker_ranges(meeting, speaker);
@@ -475,7 +477,7 @@ pub(crate) fn decode_confirmation_track(
     source: &TrackSource,
 ) -> Result<Option<Vec<f32>>> {
     let path = resolve_confirmation_track_path(lib, meeting, source)?;
-    if !path.is_file() {
+    if !broscribe_core::cleanup::is_file(&path)? {
         return Ok(None);
     }
     crate::audio::decode_meeting_track(lib, decoders, meeting, source).map(Some)
@@ -593,6 +595,93 @@ mod tests {
         assert_eq!(
             confirmation_turns(&m, speaker, Some(&person), &[(3., 4.)]),
             [(last, last + 2.)]
+        );
+    }
+
+    /// A grouped member still carries the name it had. Its group's owner
+    /// decides which speech was removed and whose corrected lines stay out.
+    #[test]
+    fn a_grouped_members_turns_follow_the_groups_owner() {
+        use broscribe_core::ops;
+        use broscribe_core::schema::{self, Assignment, Person, Speaker, VoiceprintKind};
+        let fx = Fixture::new();
+        let [ana, bruno] = ["p-00000a", "p-00000b"].map(|id| PersonId::parse(id).unwrap());
+        let [kept, member] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000012").unwrap(),
+            schema::Source::Recording,
+            schema::now(),
+        );
+        for (id, assignment, person) in [
+            (kept, Assignment::Confirmed, &ana),
+            (member, Assignment::Auto, &bruno),
+        ] {
+            let mut speaker = Speaker::new(id, "t0");
+            speaker.assignment = assignment;
+            speaker.person_id = Some(person.clone());
+            m.speakers.push(speaker);
+        }
+        for (i, start) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+            m.segments.push(schema::Segment {
+                id: i as u32,
+                track: "t0".into(),
+                speaker: Some(member),
+                start,
+                end: start + 5.0,
+                text: format!("Synthetic {i}"),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+        }
+        let line = &m.segments[2];
+        m.utterance_people.push(schema::UtterancePerson {
+            track: "t0".into(),
+            start: line.start,
+            end: line.end,
+            text_sha256: schema::sha256_hex(line.text.as_bytes()),
+            person_id: bruno,
+            at: schema::now(),
+            live_decision: None,
+        });
+        m.speaker_groups.push(schema::SpeakerGroup::new(
+            kept,
+            [member],
+            schema::GroupOrigin::User,
+        ));
+        let sample = schema::Voiceprint {
+            id: "removed".into(),
+            model: "old".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[1.0, 0.0]),
+            source: schema::VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: None,
+                start: 10.0,
+                end: 15.0,
+                ranges: Vec::new(),
+                speaker_id: Some(member),
+                speaker_track: Some("t0".into()),
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: schema::Strength::Confirmed,
+            created_at: schema::now(),
+        };
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&Person::new(ana.clone(), "Ana Example"))?;
+                let mut prints = schema::Voiceprints::empty(ana.clone());
+                prints.upsert(vec![sample]);
+                tx.save_voiceprints(&prints)?;
+                ops::remove_voice_sample(tx, &ana, "removed")
+            })
+            .unwrap();
+        assert_eq!(
+            speaker_centroid_turns(&fx.lib, &m, member).unwrap(),
+            [(20.0, 25.0)]
         );
     }
 

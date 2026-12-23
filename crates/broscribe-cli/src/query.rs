@@ -206,13 +206,15 @@ pub(crate) fn people_rows(
         .collect()
 }
 
-/// Who produced the meeting's enrichment, for `show` and `meeting_view`:
+/// The meeting's summary with current names and who produced it, for `show`
+/// and `meeting_view`:
 /// `model` is the one the provider reported when `model_reported`, else the
 /// one requested (`null`: the provider's default); `null` without an
 /// enrichment.
-pub(crate) fn enrichment_view(m: &Meeting) -> Value {
+pub(crate) fn enrichment_view(m: &Meeting, people: &render::PeopleLookup) -> Value {
     m.enrichment.as_ref().map_or(Value::Null, |e| {
         json!({
+            "summary": export::summary_text(m, people, render::NameStyle::Json),
             "provider": e.provider,
             "instructions": e.instructions,
             "tags": e.tags,

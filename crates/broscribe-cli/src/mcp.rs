@@ -1406,7 +1406,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting metadata, tags, attendees, speakers, review notes and state.",
+        description = "Meeting metadata, summary text (enrichment.summary), tags, attendees, speakers, review notes and state.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_meeting(
@@ -3748,7 +3748,7 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "live_attributions": m.live_attributions,
         "review_note_positions": review_note_positions,
         "review_note_revisions": review_note_revisions,
-        "enrichment": query::enrichment_view(m),
+        "enrichment": query::enrichment_view(m, people),
         "transcript_uri": transcript_uri(&m.id),
     }))
 }
