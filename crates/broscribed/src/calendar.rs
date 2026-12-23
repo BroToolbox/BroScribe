@@ -59,13 +59,15 @@ pub(crate) fn upcoming(
         .filter_map(|event| event.identity_key())
         .collect();
     let mut starts = BTreeMap::new();
-    for event in &cache.events {
-        if event.identity_key().is_some_and(|key| needed.contains(key))
-            && let Some(id) = event.recording_policy_id()
-        {
-            let start = starts.entry(id).or_insert(Some(event.start));
-            if *start != Some(event.start) {
-                *start = None;
+    if !needed.is_empty() {
+        for event in &cache.events {
+            if event.identity_key().is_some_and(|key| needed.contains(key))
+                && let Some(id) = event.recording_policy_id()
+            {
+                let start = starts.entry(id).or_insert(Some(event.start));
+                if *start != Some(event.start) {
+                    *start = None;
+                }
             }
         }
     }
@@ -410,7 +412,19 @@ pub(crate) fn detection_policy(
     else {
         return (PolicyChoice::IncompleteCalendar, None);
     };
-    let Some(id) = cache.detection_event_id(app, at) else {
+    let id = cache.detection_event_id(app, at);
+    // Two sources' copies of one meeting have different IDs: Don't record on either wins,
+    // and a choice that cannot be read stops the detection here too.
+    let excluded = cache.detection_copy_ids(app, at).iter().any(|copy| {
+        id.as_ref() != Some(copy)
+            && read_policy(shared, copy).map_or(true, |choice| {
+                choice.is_some_and(|choice| choice.policy == EventPolicy::Never)
+            })
+    });
+    if excluded {
+        return (PolicyChoice::Cap(Policy::Off), id);
+    }
+    let Some(id) = id else {
         return (PolicyChoice::Cap(Policy::Auto), None);
     };
     (sampled_choice(read_policy(shared, &id)), Some(id))

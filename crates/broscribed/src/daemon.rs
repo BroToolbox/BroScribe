@@ -8464,6 +8464,96 @@ pub(crate) mod tests {
         assert_eq!(agenda().await["policy"], "never");
     }
 
+    /// One meeting read from the Mac's calendars and from Google has two event IDs.
+    /// Don't record on either wins for the reminder, its Record and a detected
+    /// call; otherwise the choice on the copy Today shows decides.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_choice_on_either_copy_of_a_meeting_in_two_sources_counts() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::upcoming::set_event_policy;
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(45);
+        let event = |integration: &str, link: &str| -> broscribe_integrations::CalendarEvent {
+            serde_json::from_value(json!({
+                "id": "synthetic",
+                "integration": integration,
+                "title": "Synthetic standup",
+                "start": start,
+                "end": start + chrono::TimeDelta::minutes(30),
+                "join_links": [link],
+                "app": "zoom",
+                "ical_uid": (integration == "google").then_some("synthetic-uid"),
+                "occurrence_id": start.to_rfc3339(),
+            }))
+            .unwrap()
+        };
+        let link = "https://zoom.us/j/1";
+        let setup =
+            |tmp: &std::path::Path, google_link: &str, rule, choices: [Option<Choice>; 2]| {
+                let d = daemon(tmp, Arc::new(Engine::default()));
+                let mut detector = broscribe_detect::Detector::new(
+                    broscribe_detect::DetectRules::builtin().unwrap(),
+                    Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::default()),
+                    Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+                    Box::new(broscribe_detect::FakeClock::default()),
+                );
+                let _ = detector.set_policies([("zoom".to_owned(), rule)].into(), None, false);
+                *lock(&d.shared.detector) = Some(detector);
+                let events = vec![event("system-calendar", link), event("google", google_link)];
+                for (event, choice) in events.iter().zip(choices) {
+                    if let Some(choice) = choice {
+                        let id = event.recording_policy_id().unwrap();
+                        set_event_policy(&d.shared.cfg.data_dir, &id, choice, true).unwrap();
+                    }
+                }
+                *lock(&d.shared.integrations) = Some(Arc::new(CachedCalendar(Mutex::new(events))));
+                crate::reminders::tick(&d.shared);
+                d
+            };
+        let detected = |d: &Daemon| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", start).0
+        };
+        let (auto, off) = (
+            PolicyChoice::Cap(Policy::Auto),
+            PolicyChoice::Cap(Policy::Off),
+        );
+        for (rule, choices, reminders, call) in [
+            (Policy::Auto, [None, None], 1, auto),
+            (Policy::Auto, [Some(Choice::Never), None], 0, off),
+            (Policy::Auto, [None, Some(Choice::Never)], 0, off),
+            (Policy::Off, [None, None], 0, auto),
+            // The card's explicit choice lifts the app rule on its own.
+            (Policy::Off, [Some(Choice::Ask), None], 1, auto),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = setup(tmp.path(), link, rule, choices);
+            let posted = d.state().pending_notifications;
+            assert_eq!(posted.len(), reminders, "{rule:?} {choices:?}");
+            assert_eq!(detected(&d), call, "{rule:?} {choices:?}");
+            // Excluded on the other copy after the reminder was posted.
+            if let Some(notice) = posted.first() {
+                let google = event("google", link).recording_policy_id().unwrap();
+                set_event_policy(&d.shared.cfg.data_dir, &google, Choice::Never, true).unwrap();
+                let answer = d.handle(call_record(&notice.id)).await.outcome;
+                assert_eq!(answer.unwrap_err().code, "event_not_recorded");
+            }
+        }
+        // Another meeting with the same title keeps its reminder, and the call
+        // stays ambiguous.
+        let tmp = tempfile::tempdir().unwrap();
+        let choices = [Some(Choice::Never), None];
+        let d = setup(tmp.path(), "https://zoom.us/j/2", Policy::Auto, choices);
+        assert_eq!(d.state().pending_notifications.len(), 1);
+        assert_eq!(detected(&d), auto);
+    }
+
+    fn call_record(notification_id: &str) -> Request {
+        call(Call::NotificationAction {
+            notification_id: notification_id.into(),
+            action: "record".into(),
+        })
+    }
+
     /// A calendar reminder is never a detection ask: its Record starts a
     /// recording only while the reminder is current, for its own profile and
     /// library, with nothing capturing and its occurrence unchanged in the

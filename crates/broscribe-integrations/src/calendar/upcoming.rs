@@ -130,6 +130,54 @@ impl CalendarEvent {
         Some(sha256_hex(&key))
     }
 
+    /// Whether these are one meeting read from the system calendar and from a provider:
+    /// same title and times, and meeting links that do not contradict each other. macOS
+    /// publishes no UID to match by, so this never merges events or their IDs.
+    pub fn is_copy_of(&self, other: &Self) -> bool {
+        fn title(event: &CalendarEvent) -> Option<&str> {
+            let title = event.title.as_deref().map(str::trim);
+            title.filter(|title| !title.is_empty())
+        }
+        if self.integration.is_native_calendar() == other.integration.is_native_calendar()
+            || (self.start, self.end) != (other.start, other.end)
+            || title(self).is_none()
+            || title(self) != title(other)
+        {
+            return false;
+        }
+        let (own, others) = (self.meeting_addresses(), other.meeting_addresses());
+        own.is_empty() || others.is_empty() || own.iter().any(|address| others.contains(address))
+    }
+
+    /// Host and path of each meeting link. The query holds passwords and account hints,
+    /// except on Webex, where it names the meeting.
+    fn meeting_addresses(&self) -> Vec<String> {
+        self.join_links
+            .iter()
+            .filter_map(|link| {
+                let app = super::meeting_app(std::slice::from_ref(link))?;
+                let address = link.split_once("://")?.1.split('#').next()?;
+                let end = address.find('?').filter(|_| app != "webex");
+                let address = &address[..end.unwrap_or(address.len())];
+                Some(address.trim_end_matches('/').to_ascii_lowercase())
+            })
+            .collect()
+    }
+
+    /// This event's ID, then those of its copies in another source.
+    pub fn meeting_ids(&self, events: &[Self]) -> Vec<String> {
+        std::iter::once(self)
+            .chain(events.iter().filter(|event| event.is_copy_of(self)))
+            .filter_map(Self::recording_policy_id)
+            .collect()
+    }
+
+    /// The agenda's order. Of one meeting's copies, the first is the one Today offers a
+    /// choice on, so it speaks for the others.
+    pub fn agenda_order(&self) -> (DateTime<Utc>, bool, IntegrationId, &str) {
+        (self.start, self.app.is_none(), self.integration, &self.id)
+    }
+
     /// This app could be the call for this event, including up to five minutes
     /// before the scheduled start. Other eligible events can make the link ambiguous.
     pub fn is_detection_candidate(&self, app: &str, at: DateTime<Utc>) -> bool {
@@ -185,14 +233,7 @@ impl CalendarCache {
                         && event.start.with_timezone(&chrono::Local).date_naive() == today)
             })
             .collect();
-        upcoming.sort_by_key(|event| {
-            (
-                event.start,
-                event.app.is_none(),
-                event.integration,
-                event.id.as_str(),
-            )
-        });
+        upcoming.sort_by_key(|event| event.agenda_order());
         let mut seen = BTreeSet::new();
         if !include_today {
             if limit == 0 {
@@ -254,6 +295,28 @@ impl CalendarCache {
             return None;
         }
         Some(id)
+    }
+
+    /// Every copy's event ID when a call in this app can only be one meeting read from two
+    /// sources; empty otherwise. [`Self::detection_event_id`] finds such copies ambiguous.
+    pub fn detection_copy_ids(&self, app: &str, at: DateTime<Utc>) -> Vec<String> {
+        let mut matches = self
+            .events
+            .iter()
+            .filter(|event| event.is_detection_candidate(app, at));
+        let Some(first) = matches.next() else {
+            return Vec::new();
+        };
+        let mut ids = first.meeting_ids(&self.events);
+        let one_meeting = matches.all(|event| {
+            event.is_copy_of(first)
+                || ((event.start, event.end) == (first.start, first.end)
+                    && event.recording_policy_id() == first.recording_policy_id())
+        });
+        if ids.len() < 2 || !one_meeting {
+            ids.clear();
+        }
+        ids
     }
 }
 
@@ -575,6 +638,52 @@ mod tests {
         assert_eq!(remote.recording_policy_id(), None);
         remote.ical_uid = Some(event.id.clone());
         assert_ne!(remote.recording_policy_id(), Some(id));
+    }
+
+    #[test]
+    fn only_two_sources_with_agreeing_links_hold_copies_of_one_meeting() {
+        let event = |integration: &str, link: &str| -> CalendarEvent {
+            serde_json::from_value(serde_json::json!({
+                "id": "synthetic",
+                "integration": integration,
+                "title": "Synthetic standup",
+                "start": "2026-11-30T13:00:00Z",
+                "end": "2026-11-30T13:30:00Z",
+                "join_links": [link],
+            }))
+            .unwrap()
+        };
+        let local = |link| event("system-calendar", link);
+        let google = |link| event("google", link);
+        let zoom = "https://zoom.us/j/1";
+        for (link, copy) in [
+            ("https://ZOOM.us/j/1/?pwd=synthetic#start", true),
+            ("https://zoom.us/j/2", false),
+            ("https://meet.google.com/abc-defg-hij", false),
+            // Not a meeting link, so it contradicts nothing.
+            ("https://example.invalid/agenda", true),
+        ] {
+            assert_eq!(local(link).is_copy_of(&google(zoom)), copy, "{link}");
+            assert_eq!(google(zoom).is_copy_of(&local(link)), copy, "{link}");
+        }
+        let webex = "https://synthetic.webex.com/j.php?MTID=1";
+        assert!(local(webex).is_copy_of(&google(webex)));
+        assert!(!local(webex).is_copy_of(&google("https://synthetic.webex.com/j.php?MTID=2")));
+        assert!(!local(zoom).is_copy_of(&local(zoom)));
+        assert!(!google(zoom).is_copy_of(&event("microsoft-graph", zoom)));
+        for change in [
+            |event: &mut CalendarEvent| event.title = Some("Synthetic review".into()),
+            |event: &mut CalendarEvent| event.end += TimeDelta::minutes(5),
+        ] {
+            let mut other = google(zoom);
+            change(&mut other);
+            assert!(!local(zoom).is_copy_of(&other));
+        }
+        let mut blank = [local(zoom), google(zoom)];
+        for event in &mut blank {
+            event.title = Some(" ".into());
+        }
+        assert!(!blank[0].is_copy_of(&blank[1]));
     }
 
     #[test]
