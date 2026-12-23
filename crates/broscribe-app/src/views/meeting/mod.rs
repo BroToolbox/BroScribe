@@ -3288,6 +3288,11 @@ impl MeetingView {
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
             }),
+            cx.observe_in(
+                &state.read(cx).activity().clone(),
+                window,
+                |this, _, window, cx| this.state_changed(window, cx),
+            ),
             cx.observe(
                 &state.read(cx).model_catalog().clone(),
                 |this, catalog, cx| {
@@ -4524,6 +4529,8 @@ impl MeetingView {
             }
         }
         self.data = Some(data);
+        // A job already running when the page opens: its end is a change too.
+        self.job_display = self.job_display(cx);
         for seg_ids in closed_editors {
             self.remeasure_transcript_line(&seg_ids);
         }
@@ -4694,12 +4701,14 @@ impl MeetingView {
         let mut completed_triggered = false;
         if completed != self.seen_jobs_completed {
             self.seen_jobs_completed = completed;
-            // A finished job may have been our playback cache.
+            // A finished job may have been our playback cache. While Activity
+            // still shows the meeting's job, its end below loads the page.
             completed_triggered = self.playback.cache_job.is_some()
-                || self.data.as_ref().is_some_and(|d| {
-                    d.processing_job.is_some()
-                        || d.meeting.processing.status != ProcessingStatus::Done
-                });
+                || self.job_display.processing.is_none()
+                    && self.data.as_ref().is_some_and(|d| {
+                        d.processing_job.is_some()
+                            || d.meeting.processing.status != ProcessingStatus::Done
+                    });
             reload |= completed_triggered;
         }
         if let Some(PlaybackCause::CacheJob(stored)) = failure
@@ -15094,6 +15103,127 @@ mod tests {
         );
     }
 
+    /// A job run by another process: only the queue knows its percent.
+    struct Elsewhere {
+        lease: broscribe_core::queue::LeaseHandle,
+        stored: std::sync::mpsc::Receiver<u8>,
+        _listener: broscribe_core::queue::StoredPercents,
+    }
+
+    impl Elsewhere {
+        fn run(lib: &Library, job: &broscribe_core::queue::JobId) -> Self {
+            let queue = Queue::open(lib.root())
+                .unwrap()
+                .with_heartbeat(Duration::from_millis(5));
+            let lease = queue
+                .claim(lib, job, &*NativePlatform::process_probe())
+                .unwrap()
+                .unwrap();
+            let (sender, stored) = std::sync::mpsc::channel();
+            let listener = std::sync::Arc::new(sender);
+            lease.report_to(&listener);
+            Self {
+                lease,
+                stored,
+                _listener: listener,
+            }
+        }
+
+        fn store(&self, percent: u8) {
+            self.lease.advance(percent);
+            let stored = self.stored.recv_timeout(Duration::from_secs(10));
+            assert_eq!(stored, Ok(percent));
+        }
+    }
+
+    #[gpui::test]
+    fn an_open_draft_shows_the_percent_of_its_final_pass(cx: &mut TestAppContext) {
+        let session = "s-20260109-120000-beef";
+        let (handle, app, lib, _, _dir) = open_edited(cx, |m, _| {
+            m.source = broscribe_core::schema::Source::Recording;
+            m.source_id = Some(format!("recording:{session}"));
+            m.processing.status = ProcessingStatus::Provisional;
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        // While the session still records, its own row is not the draft's job.
+        use crate::jobs::activity::{ActiveRecordingSnapshot, DaemonActivitySnapshot};
+        let feed = app.read_with(&visual, |app, _| app.activity().clone());
+        let recording = DaemonActivitySnapshot {
+            active: Some(ActiveRecordingSnapshot {
+                session_id: session.into(),
+                title: None,
+                paused: false,
+                started_at: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for snapshot in [recording, DaemonActivitySnapshot::default()] {
+            feed.update(&mut visual, |feed, cx| {
+                feed.authorize_daemon_for_tests(snapshot, cx);
+            });
+            handle
+                .update(&mut visual, |view, _, cx| {
+                    assert!(view.job_display(cx).processing.is_none());
+                })
+                .unwrap();
+        }
+        let job = lib
+            .write(|tx| {
+                Queue::open(lib.root())?.enqueue(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session, "journal_dir": "synthetic"}),
+                )
+            })
+            .unwrap();
+        let final_pass = Elsewhere::run(&lib, &job);
+        final_pass.store(42);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                let data = view.data.as_ref().unwrap();
+                assert_eq!(data.processing_job, Some(header::HeaderJob::Running));
+                assert!(view.transcribe_again_unavailable(data).is_some());
+            })
+            .unwrap();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for (id, expected) in [
+            (
+                "meeting-processing",
+                (
+                    "Status",
+                    "Draft transcript · the final transcript replaces it when it’s ready",
+                ),
+            ),
+            (
+                "meeting-processing-percent",
+                ("Label", "Transcribing · 42%"),
+            ),
+        ] {
+            assert_eq!(tree.read(tree.find(id)), expected);
+        }
+
+        // Opened while the pass runs, the page also notices that it failed.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.job_display = header::JobDisplay::default();
+                view.reload(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        final_pass.lease.fail_terminal(&lib, "synthetic").unwrap();
+        final_pass.lease.release(&lib).unwrap();
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.data.as_ref().unwrap().processing_job, None);
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn meeting_header_processing_and_load_states_offer_bound_recovery(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
@@ -15139,36 +15269,46 @@ mod tests {
             report(&mut visual, "meeting-processing").1,
             "Queued · 1 job ahead"
         );
-        app.update(&mut visual, |app, cx| {
-            app.daemon_progress(
-                &broscribe_ipc::JobProgress {
-                    job_id: job.as_str().into(),
-                    kind: broscribe_core::queue::REPROCESS_KIND.into(),
+        let elsewhere = Elsewhere::run(&lib, &job);
+        elsewhere.store(42);
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        assert_eq!(
+            report(&mut visual, "meeting-processing"),
+            ("Status".to_owned(), "Transcribing".to_owned()),
+            "the announced status must not change with the percentage"
+        );
+        // Without a library watcher, each event makes the page look again. Its
+        // own percent, here of a replaced worker, is never shown.
+        for (stored, told) in [(50, 0.7), (61, 0.8)] {
+            elsewhere.store(stored);
+            let mut batch = crate::jobs::WorkerBatch::default();
+            batch.push(crate::jobs::WorkerMsg::Progress(
+                crate::jobs::ProgressEvent {
+                    event: crate::jobs::ProgressEventKind::Progress,
+                    job_id: Some(job.to_string()),
+                    kind: Some(broscribe_core::queue::REPROCESS_KIND.into()),
                     meeting_id: Some(fixture.meeting.clone()),
-                    phase: "progress".into(),
-                    fraction: Some(0.42),
+                    fraction: Some(told),
                     failure_attempt: None,
                     message: None,
                 },
-                cx,
-            )
-        });
-        assert_eq!(
-            report(&mut visual, "meeting-processing").1,
-            "Transcribing · 42%"
-        );
+            ));
+            app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
+            visual.run_until_parked();
+            assert_eq!(
+                report(&mut visual, "meeting-processing-percent").1,
+                format!("· {stored}%")
+            );
+        }
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
             visual.run_until_parked();
-            let percent = crate::ui::format::percent_in(locale, 42);
+            let percent = crate::ui::format::percent_in(locale, 61);
             assert_eq!(
-                report(&mut visual, "meeting-processing").1,
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingTranscribingPercent,
-                    &[("percent", &percent)]
-                )
+                report(&mut visual, "meeting-processing-percent"),
+                ("Label".to_owned(), format!("· {percent}"))
             );
         }
         assert_eq!(calls(dir.path()).len(), commands);

@@ -243,27 +243,6 @@ impl JobEvents {
             .as_ref()
             .and_then(|f| f.missing_model_id.as_deref())
     }
-
-    /// Whether two `JobEvents` snapshots can produce the exact same accessible
-    /// announcements (ignoring running-job progress percentages, which never
-    /// enter `announcement_keys`).
-    pub(super) fn same_announcements(&self, other: &Self) -> bool {
-        self.worker_starting == other.worker_starting
-            && self.worker_notice == other.worker_notice
-            && self.job_failure == other.job_failure
-            && self.running_jobs.len() == other.running_jobs.len()
-            && self
-                .running_jobs
-                .iter()
-                .zip(&other.running_jobs)
-                .all(|(a, b)| {
-                    a.id == b.id
-                        && a.kind == b.kind
-                        && a.label == b.label
-                        && a.meeting == b.meeting
-                        && a.phase == b.phase
-                })
-    }
 }
 
 /// Progress events can arrive before their queue records or carry finer
@@ -275,7 +254,6 @@ struct JobLine {
     label: String,
     meeting: Option<ActivityMeeting>,
     phase: Option<SemanticText>,
-    percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,7 +414,6 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
                 .map(str::trim)
                 .filter(|words| !words.is_empty())
                 .map(worker_phase),
-            percent: job.fraction.and_then(format::progress_value),
         })
         .collect()
 }
@@ -685,7 +662,7 @@ impl Row {
 /// The ID prefix of a pending removal's row (`broscribe_core::activity`).
 pub(super) const CLEANUP_ROW: &str = "cleanup-";
 
-pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
+pub(crate) fn is_active_recording(item: &ActivityItem) -> bool {
     item.id.starts_with("daemon-recording:")
 }
 
@@ -1481,6 +1458,12 @@ fn format_import_detail(
     }
 }
 
+/// The rows Activity shows: the stored jobs with their latest events.
+pub(crate) fn shown_items(state: &AppState, cx: &App) -> Vec<ActivityItem> {
+    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
+    visible_items(state, &JobEvents::of(state, include_daemon), cx)
+}
+
 fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
     let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);
@@ -1782,13 +1765,11 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             }
         };
         // An event can arrive before the fresh queue snapshot. Use its
-        // finer detail while keeping durable terminal outcomes authoritative.
+        // phase while keeping durable terminal outcomes and the percent stored
+        // in the queue authoritative.
         // A recheck event has no display phase. Keep its saved counts
         // even when the queue snapshot is still one step behind.
         item.state = ActivityState::Running;
-        if let Some(percent) = job.percent {
-            item.progress.fraction = Some(f64::from(percent) / 100.);
-        }
         let words = job
             .phase
             .as_ref()
@@ -3564,7 +3545,8 @@ mod tests {
             if cached == ActivityState::Queued && !builtin {
                 assert!(row.from_queue);
                 assert_eq!(row.item.state, ActivityState::Running);
-                assert_eq!(row.item.progress.fraction, Some(0.43));
+                // Its event says 43 %, but the queue holds no percent.
+                assert_eq!(row.item.progress.fraction, None);
                 assert!(
                     row.announcement_label
                         .as_ref()

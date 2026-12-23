@@ -934,20 +934,10 @@ impl RecordingPanel {
                 kit::Face::Waiting,
                 stopped_summary_in(&entry.state, job_running, capture_active, locale),
             ),
-            Running { fraction } => (
+            // The visor is announced: its percentage is on the recording's row.
+            Running { .. } => (
                 kit::Face::Working,
-                fraction
-                    .and_then(|value| crate::ui::format::progress_percent_in(locale, value))
-                    .map_or_else(
-                        || i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
-                        |percent| {
-                            i18n::fmt_in(
-                                locale,
-                                Key::RecordSavingTranscribingPercent,
-                                &[("percent", &percent)],
-                            )
-                        },
-                    ),
+                i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
             ),
             Retrying { retry_in_s, .. } => {
                 let remaining = retry_countdown_remaining(

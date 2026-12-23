@@ -29,7 +29,8 @@ pub(crate) use cleanup::{pending_list_problem_in, pending_removal_label_in, remo
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{
     PendingPhase, PendingRecordingRow, TodayActivitySnapshot, generated_title, generated_title_in,
-    pending_recordings, stopped_tasks_ahead, today_activity_snapshot,
+    is_active_recording, pending_recordings, shown_items, stopped_tasks_ahead,
+    today_activity_snapshot,
 };
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
@@ -337,12 +338,8 @@ impl ActivityController {
                     let next = model::JobEvents::of(app, include_daemon);
                     let next_rev = app.model_display_names_revision();
                     if next != controller.events || next_rev != controller.model_names_revision {
-                        if !next.same_announcements(&controller.events)
-                            || next_rev != controller.model_names_revision
-                        {
-                            controller.announcement_revision =
-                                controller.announcement_revision.wrapping_add(1);
-                        }
+                        controller.announcement_revision =
+                            controller.announcement_revision.wrapping_add(1);
                         controller.events = next;
                         controller.model_names_revision = next_rev;
                         cx.notify();

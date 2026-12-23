@@ -1295,9 +1295,12 @@ impl Run<'_, '_> {
                 }
             }
         }
+        // One counter for every pass: a retry never shows a lower percent.
+        let progress = crate::recognition::JobProgress::new(self.env, lease);
+        let env = &progress.env(self.env);
         for pass in 1..=ME_PASSES {
             if let Some(forgotten) =
-                self.analyze_new_once(models, lease, entry, hash, copied_from_managed_storage)?
+                self.analyze_new_once(env, models, lease, entry, hash, copied_from_managed_storage)?
             {
                 if copied_from_managed_storage {
                     summary.notes.push(format!(
@@ -1320,15 +1323,16 @@ impl Run<'_, '_> {
 
     /// One analysis pass of [`Self::analyze_new`]: `None`, publishing
     /// nothing, when Me's evidence changed before the commit.
+    #[allow(clippy::too_many_arguments)]
     fn analyze_new_once(
         &self,
+        env: &Env<'_>,
         models: &mut ModelSet,
         lease: &LeaseHandle,
         entry: &ManifestMeeting,
         hash: &EntryHash,
         copied_from_managed_storage: bool,
     ) -> Result<Option<usize>> {
-        let env = self.env;
         let handling = if copied_from_managed_storage {
             Handling::Copy
         } else {
@@ -1358,6 +1362,7 @@ impl Run<'_, '_> {
                 models,
                 AnalyzeOptions::default(),
                 &languages,
+                env.progress,
             )?;
             let groups = group_hints(&entry.hints, &self.people);
             let (people, speakers) = embed_hints(

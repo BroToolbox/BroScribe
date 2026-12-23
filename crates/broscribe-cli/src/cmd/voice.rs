@@ -1461,7 +1461,7 @@ fn recognise_unsaved(
         })
         .into_iter()
         .collect();
-    analyze_with_languages(samples, models, AnalyzeOptions::default(), &languages)
+    analyze_with_languages(samples, models, AnalyzeOptions::default(), &languages, None)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]

@@ -47,12 +47,21 @@ pub trait Asr {
     /// order. Runtimes that support native multi-stream batching (such as
     /// sherpa-onnx transducers) override this to amortise encoder work across
     /// segments; the default delegates to [`Self::transcribe_with`]/[`Self::transcribe`].
-    fn transcribe_batch(&self, items: &[(&[f32], Option<&str>)]) -> Result<Vec<AsrOutput>> {
+    /// `done` gets the number of samples recognised since its last call.
+    fn transcribe_batch(
+        &self,
+        items: &[(&[f32], Option<&str>)],
+        done: &mut dyn FnMut(usize),
+    ) -> Result<Vec<AsrOutput>> {
         items
             .iter()
-            .map(|&(samples, lang)| match lang {
-                Some(l) => self.transcribe_with(samples, Some(l)),
-                None => self.transcribe(samples),
+            .map(|&(samples, lang)| {
+                let output = match lang {
+                    Some(l) => self.transcribe_with(samples, Some(l)),
+                    None => self.transcribe(samples),
+                }?;
+                done(samples.len());
+                Ok(output)
             })
             .collect()
     }

@@ -67,11 +67,13 @@ use broscribe_models::{Asr, ModelProvider, Vad};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
+use crate::Recognition;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
 use crate::audio::{CheckedFiles, TrackSource, decode_meeting_track, meeting_tracks};
 use crate::enrich::remap_speakers;
 use crate::finish::finish_meeting;
 use crate::import::ImportModels;
+use crate::recognition::JobProgress;
 use crate::record::{ME_EVIDENCE_PASSES, me_evidence_changed};
 use crate::{multitrack, ranges};
 
@@ -352,13 +354,10 @@ fn run_input(
     } else {
         config.profile = profile_named(&config.profile, input.profile.as_deref())?;
     }
+    let progress = JobProgress::new(env, lease);
     let env = Env {
-        lib: env.lib,
         config: &config,
-        decoders: env.decoders,
-        probe: env.probe,
-        progress: env.progress,
-        execution: env.execution,
+        ..progress.env(env)
     };
     // A replaced file is refused before any model is loaded.
     let mut checked = CheckedFiles::default();
@@ -601,6 +600,7 @@ fn transcribe_tracks(
     checked: &mut CheckedFiles,
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
     let mut tracks = Vec::with_capacity(sources.len());
+    env.recognition(Recognition::Tracks(sources.len()));
     for source in sources {
         let samples = decode_meeting_track(env.lib, env.decoders, meeting, source, checked)?;
         // As in the full analysis: speech from before the meeting is never
@@ -617,7 +617,7 @@ fn transcribe_tracks(
                 to_s: l.to_s - offset,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages)?;
+        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages, env.progress)?;
         for (range, words, _) in &mut regions {
             range.0 += offset;
             range.1 += offset;

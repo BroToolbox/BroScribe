@@ -62,7 +62,7 @@ use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{
     CONFIRM_KIND, ConfirmationRequest, IMPORT_KIND, IMPORT_OTHER_AUDIO_KIND, Job, JobId, JobState,
     LeaseHandle, MANIFEST_KIND, MergeVoiceFence, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND,
-    VECTORS_KIND,
+    StoredPercents, VECTORS_KIND,
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
@@ -88,6 +88,7 @@ use crate::import::{
     MoveOutcome, MoveRecovery, discard_abandoned_setup_imports, is_folder_import, is_setup_import,
     recover_due_moves, resume_import_job, setup_import_discarded,
 };
+use crate::recognition::JobProgress;
 use crate::record::{self, RecordInput};
 use crate::reidentify::{MEETINGS_PER_RUN, REIDENTIFY_KIND};
 use crate::template::TEMPLATE_KIND;
@@ -185,7 +186,32 @@ impl WorkerEvent {
 }
 
 /// Receives the worker's events in order.
-pub type EventSink<'a> = &'a mut dyn FnMut(&WorkerEvent);
+pub type EventSink<'a> = &'a mut (dyn FnMut(&WorkerEvent) + Send);
+
+/// Runs `run` while the percents its lease stores go to `emit`, from a thread
+/// of their own: the heartbeat never waits for the output.
+fn with_events<T>(job: &Job, emit: EventSink<'_>, run: impl FnOnce(&StoredPercents) -> T) -> T {
+    let (sender, stored) = std::sync::mpsc::channel();
+    let percents = Arc::new(sender);
+    std::thread::scope(|scope| {
+        let events = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for percent in stored {
+                emit(&WorkerEvent::job(
+                    WorkerEventKind::Progress,
+                    job,
+                    Some(f64::from(percent) / 100.0),
+                    None,
+                ));
+            }
+        });
+        if let Err(error) = events {
+            tracing::warn!(job = %job.id, %error, "running without progress events");
+        }
+        // Leases hold it weakly, so the thread ends with this run.
+        let percents = percents;
+        run(&percents)
+    })
+}
 
 #[derive(Clone)]
 pub struct WorkerOptions {
@@ -722,20 +748,6 @@ fn dispatch(
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
-    let mut observe = |event: &WorkerEvent| {
-        if matches!(event.event, WorkerEventKind::Progress)
-            && let Some(fraction) = event.fraction
-            && let Some(id) = event
-                .job_id
-                .as_deref()
-                .and_then(|raw| JobId::parse(raw).ok())
-            && let Err(e) = queue.report_progress(&id, env.probe, fraction)
-        {
-            tracing::debug!(code = e.code(), "could not store live job progress");
-        }
-        emit(event);
-    };
-    let emit: EventSink<'_> = &mut observe;
     if job.kind != CONFIRM_KIND {
         models.clear_decoded_track();
     }
@@ -745,28 +757,29 @@ fn dispatch(
         );
         return;
     }
+    // No fraction until something is measured.
     emit(&WorkerEvent::job(
         WorkerEventKind::JobStarted,
         job,
-        Some(0.0),
+        None,
         None,
     ));
     // The meeting the claimed input names: `job` is only the listing that
     // picked the job, its input may have changed before the claim.
     let mut meeting: Option<MeetingId> = None;
     let result = match job.kind.as_str() {
-        kind if broscribe_core::queue::is_import_kind(kind) => {
-            import_job(env, provider, opts, models, queue, job, summary)
-        }
+        kind if broscribe_core::queue::is_import_kind(kind) => with_events(job, emit, |percents| {
+            import_job(env, provider, opts, models, queue, job, percents, summary)
+        }),
         CONFIRM_KIND => leased_job(env, provider, opts, models, queue, job, emit, summary),
         PLAYBACK_KIND => {
             models.drop_all();
             leased_job(env, provider, opts, models, queue, job, emit, summary)
         }
         VECTORS_KIND => vectors_job(env, opts, models, queue, job, &mut meeting),
-        FINALIZE_KIND | PROVISIONAL_KIND => {
-            record_job(env, provider, opts, models, queue, job, summary)
-        }
+        FINALIZE_KIND | PROVISIONAL_KIND => with_events(job, emit, |percents| {
+            record_job(env, provider, opts, models, queue, job, percents, summary)
+        }),
         ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => processing_job(
             env,
             provider,
@@ -899,6 +912,7 @@ fn input_meeting(input: &serde_json::Value) -> Option<MeetingId> {
 /// Runs the final or provisional recording job from its claimed input.
 /// Loading the models happens under the lease: a failure is recorded on
 /// the job (counting an attempt) like any other.
+#[allow(clippy::too_many_arguments)]
 fn record_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -906,11 +920,13 @@ fn record_job(
     models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
+    percents: &StoredPercents,
     summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
     };
+    lease.report_to(percents);
     let claimed = lease.claimed_job();
     let provisional = claimed.kind == PROVISIONAL_KIND;
     let session_id = claimed
@@ -927,7 +943,7 @@ fn record_job(
             .recording_job_journal(claimed, &parsed.session_id)
             .ok_or_else(|| Error::InvalidInput("recording job has no local journal path".into()))?;
         record::run_with_publication(
-            env,
+            &JobProgress::new(env, &lease).env(env),
             models.meeting_for(provider, &env.config.profile)?,
             &lease,
             &parsed,
@@ -1062,13 +1078,16 @@ fn processing_job(
             Some(&lease),
         )
         .map(|_| QueuedRun::Ran(Vec::new())),
-        _ => crate::reprocess::run_reprocess_job_leased(
-            env,
-            &claimed_input,
-            provider,
-            Some(models),
-            &lease,
-        )
+        _ => with_events(job, emit, |percents| {
+            lease.report_to(percents);
+            crate::reprocess::run_reprocess_job_leased(
+                env,
+                &claimed_input,
+                provider,
+                Some(models),
+                &lease,
+            )
+        })
         .map(|out| {
             if let Some(publication) = out.publication {
                 reprocessed = Some(DeferredSearch {
@@ -1226,6 +1245,7 @@ fn completion_message(kind: &str, needs_review: &[String]) -> String {
 /// other files' moves the import's recovery completed, whatever this job's
 /// own outcome. Models that fail to load never hold interrupted moves
 /// back ([`import_without_models`]).
+#[allow(clippy::too_many_arguments)]
 fn import_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1233,6 +1253,7 @@ fn import_job(
     models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
+    percents: &StoredPercents,
     summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     // A missing source is left to the import: it first recovers an
@@ -1243,13 +1264,13 @@ fn import_job(
             Ok(speech) => speech,
             Err(e) => return import_without_models(env, opts, queue, job, e, summary),
         };
-        resume_import_job(env, speech, job, &mut completed)
+        resume_import_job(env, speech, job, &mut completed, percents)
     } else {
         let set = match models.meeting_for(provider, &env.config.profile) {
             Ok(set) => set,
             Err(e) => return import_without_models(env, opts, queue, job, e, summary),
         };
-        resume_import_job(env, set, job, &mut completed)
+        resume_import_job(env, set, job, &mut completed, percents)
     };
     // Their jobs are gone: these follow-ups are the only ones they get.
     let notes = follow_up_completed_moves(env, &opts.data_dir, &completed, summary);
@@ -1495,7 +1516,7 @@ fn manifest_jobs(
             emit(&WorkerEvent::job(
                 WorkerEventKind::JobStarted,
                 first,
-                Some(0.0),
+                None,
                 None,
             ));
             report(queue, first, Err(e), emit, summary);
@@ -1508,7 +1529,7 @@ fn manifest_jobs(
         emit(&WorkerEvent::job(
             WorkerEventKind::JobStarted,
             &job,
-            Some(0.0),
+            None,
             None,
         ));
         if queue.job_dir(&job.id).join(HINTS_JSON).is_file() {
@@ -1611,10 +1632,27 @@ fn leased_job(
         return not_claimed(queue, job);
     };
     let claimed = lease.claimed_job();
+    let mut emit = |event: &WorkerEvent| {
+        if event
+            .fraction
+            .is_none_or(|fraction| lease.advance((fraction * 100.0).round() as u8))
+        {
+            emit(event);
+        }
+    };
     let result = if claimed.kind == CONFIRM_KIND {
-        confirm_job(env, provider, models, &lease, claimed, &opts.data_dir, emit)
+        confirm_job(
+            env,
+            provider,
+            models,
+            &lease,
+            claimed,
+            &opts.data_dir,
+            &mut emit,
+        )
     } else {
-        playback_job(env, &opts.cache_dir, &lease, claimed, emit).map(|message| (message, None))
+        playback_job(env, &opts.cache_dir, &lease, claimed, &mut emit)
+            .map(|message| (message, None))
     };
     match result {
         Ok((message, revision)) => {
@@ -5935,6 +5973,144 @@ mod record_worker_tests {
         );
     }
 
+    /// The fake models with a [`crate::testutil::PacedAsr`].
+    struct Paced<'a>(&'a Library, &'a [Option<f64>]);
+
+    impl ModelProvider for Paced<'_> {
+        fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+            let mut models = FakeModelProvider::default().load(profile)?;
+            models.asr = crate::testutil::paced(self.0, self.1);
+            Ok(models)
+        }
+        fn load_vad(&self, model: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+            FakeModelProvider::default().load_vad(model)
+        }
+        fn load_asr(&self, model: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+            FakeModelProvider::default().load_asr(model)
+        }
+        fn load_embedder(
+            &self,
+            model: &str,
+        ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+            FakeModelProvider::default().load_embedder(model)
+        }
+    }
+
+    #[test]
+    fn recording_import_and_reprocessing_report_their_recognised_speech() {
+        let mut fx = Fixture::new();
+        fx.chain = broscribe_platform::DecoderChain::new(vec![
+            Box::new(broscribe_platform::encoder::FakeEncodedDecoder),
+            Box::new(broscribe_platform::symphonia_decoder::SymphoniaDecoder::new()),
+        ]);
+        let options = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let _beats = crate::testutil::FastHeartbeats::start();
+        // What the queue stores before each piece, and what the worker tells.
+        let run = |kind: &str, key: &str, input: serde_json::Value, script: &[Option<f64>]| {
+            let id = fx
+                .lib
+                .write(|tx| queue.enqueue(tx, kind, key, input))
+                .unwrap();
+            let mut told = Vec::new();
+            let summary = work_job(
+                &fx.env(),
+                &Paced(&fx.lib, script),
+                &options,
+                &id,
+                &mut |event| match event.event {
+                    WorkerEventKind::JobStarted => assert_eq!(event.fraction, None),
+                    WorkerEventKind::Progress => told.extend(event.fraction.map(Some)),
+                    WorkerEventKind::JobFailed => eprintln!("{event:?}"),
+                    _ => {}
+                },
+            )
+            .unwrap();
+            assert_eq!(summary.done, 1);
+            // The run may end before a heartbeat stores its last percent.
+            told.retain(|fraction| *fraction != Some(0.9));
+            let mut stored: Vec<_> = script.iter().copied().filter(Option::is_some).collect();
+            stored.dedup();
+            assert_eq!(told, stored);
+            summary.imported[0].clone()
+        };
+
+        let speech = [(Some(0), 2.0), (None, 2.0), (Some(0), 2.0)];
+        let path = fx.wav("progress.wav", &speech);
+        let half = [None, Some(0.45)];
+        let meeting = run(
+            IMPORT_KIND,
+            &crate::audio::file_sha256(&path).unwrap().0,
+            serde_json::json!({ "path": path, "handling": "copy" }),
+            &half,
+        );
+        run(
+            REPROCESS_KIND,
+            meeting.as_str(),
+            serde_json::json!({ "meeting_id": meeting }),
+            &half,
+        );
+        // An import without a worker, as the app runs it.
+        let mut models = crate::testutil::models();
+        models.asr = crate::testutil::paced(&fx.lib, &half);
+        crate::import::import_file(
+            &fx.env(),
+            &mut models,
+            &fx.wav("direct.wav", &[(Some(1), 2.0), (None, 2.0), (Some(1), 2.0)]),
+            &crate::import::ImportOptions::default(),
+        )
+        .unwrap();
+
+        // The number starts when both tracks are measured, with what is done.
+        let silence = [(None, 6.0)];
+        for (session, mic, expected) in [
+            ("s-20260109-120000-beef", &silence[..], &half[..]),
+            (
+                "s-20260109-130000-beef",
+                &speech[..],
+                &[None, None, Some(0.45), Some(0.67)][..],
+            ),
+        ] {
+            let mut writer = JournalWriter::create(
+                &fx._tmp.path().join("journal"),
+                session,
+                SessionMeta {
+                    library_root: Some(fx.lib.root().canonicalize().unwrap()),
+                    setup: Some("headphones".into()),
+                    ..Default::default()
+                },
+                2.0,
+                std::process::id(),
+            )
+            .unwrap();
+            for (track, turns) in [(Track::Mic, mic), (Track::System, &speech[..])] {
+                writer.begin_segment(track, 0, None, 16000, 0).unwrap();
+                writer
+                    .append(track, 0, &crate::testutil::conversation(turns))
+                    .unwrap();
+            }
+            let journal_dir = writer.dir().to_owned();
+            writer.finish(6_000_000_000, "user").unwrap();
+            run(
+                FINALIZE_KIND,
+                session,
+                serde_json::to_value(RecordInput {
+                    session_id: session.into(),
+                    journal_dir,
+                    cutoff: None,
+                })
+                .unwrap(),
+                expected,
+            );
+        }
+    }
+
     #[test]
     fn r42_moved_profile_prepares_its_playback_cache() {
         let fx = Fixture::new();
@@ -10145,7 +10321,7 @@ mod follow_up_tests {
         timing: MergeTiming,
         removed: &Voiceprint,
         person: &PersonId,
-        merge: impl Fn() -> broscribe_core::ops::ReviewEdit,
+        merge: impl Fn() -> broscribe_core::ops::ReviewEdit + Sync,
     ) -> broscribe_core::ops::ReviewEdit {
         let still_removed = || {
             fx.lib

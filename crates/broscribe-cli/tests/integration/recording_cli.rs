@@ -6058,6 +6058,20 @@ fn parity_queue_reports_live_progress_from_its_library() {
         .write(|tx| broscribe_core::queue::request_vectors(tx, &mid, None))
         .unwrap();
     let expected = job.clone();
+    // The agent still caches the 63 % of a worker that this claim replaced.
+    let lease = broscribe_core::queue::Queue::open(&root)
+        .unwrap()
+        .with_heartbeat(std::time::Duration::from_millis(5))
+        .claim(&lib, &job, deps.process.as_ref())
+        .unwrap()
+        .unwrap();
+    let (sender, stored) = std::sync::mpsc::channel();
+    let listener = std::sync::Arc::new(sender);
+    lease.report_to(&listener);
+    lease.advance(5);
+    stored
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     let server = spawn_agent(&deps, |mut listener| async move {
         let (_, mut writer, request) = next_request(&mut listener).await;
         assert_eq!(request.call, Call::Status);
@@ -6070,7 +6084,8 @@ fn parity_queue_reports_live_progress_from_its_library() {
     let row = &value["jobs"][0];
     assert_eq!(row["id"], expected.as_str());
     assert_eq!(row["meeting_id"], "m-000001");
-    assert_eq!(row["fraction"], 0.63);
+    assert_eq!(row["fraction"], 0.05);
+    assert_eq!(row["progress"]["fraction"], 0.05);
     server.join().unwrap();
 }
 

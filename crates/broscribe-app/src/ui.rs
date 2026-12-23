@@ -10731,7 +10731,8 @@ mod tests {
                 assert!(
                     tree.subtree(row)
                         .into_iter()
-                        .any(|i| { tree.read(i) == ("Label", "42% complete") })
+                        .any(|i| { tree.read(i) == ("Label", "In progress") }),
+                    "an event's own percent is not shown"
                 );
             }
             assert!(
@@ -12822,8 +12823,9 @@ mod tests {
         progress(visual, "In progress");
         publish(visual, None, Some("Chunk 3 of 9"), None);
         progress(visual, "Chunk 3 of 9");
+        // The queue has no percent for it, and the event's own is not shown.
         publish(visual, Some(id), None, Some(0.42));
-        progress(visual, "42% complete");
+        progress(visual, "In progress");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -15101,7 +15103,7 @@ mod tests {
                 (
                     "job-progress-words".to_owned(),
                     Role::Label,
-                    "Reading the transcript · 70% complete".to_owned()
+                    "Reading the transcript".to_owned()
                 ),
             ]
         );

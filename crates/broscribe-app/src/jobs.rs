@@ -436,8 +436,8 @@ pub enum ApplyOutcome {
     /// Untokened replay matched a retired failure; active jobs stay untouched
     /// and the caller should reconcile against the queue/daemon.
     ReconcileOnly,
-    /// Only an already-active job's `fraction` moved: repaint progress bars
-    /// without rescanning `.queue/` or rebuilding activity announcements.
+    /// Only an already-active job's `fraction` moved: read the queue records
+    /// again, because the percent shown is the stored one.
     ProgressOnly,
     /// Visible job status changed.
     Changed,

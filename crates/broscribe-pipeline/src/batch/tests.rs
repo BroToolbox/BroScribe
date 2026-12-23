@@ -1893,6 +1893,9 @@ fn me_forgotten_during_pair_analysis_is_never_published_from_the_stale_pass() {
             .unwrap();
         }))),
     });
+    let _beats = crate::testutil::FastHeartbeats::start();
+    // The second pass stays at the first one's percent.
+    m.asr = crate::testutil::paced(&fx.lib, &[None, Some(0.45), Some(0.9), Some(0.9)]);
     let s = import_manifest(
         &fx.env(),
         &mut m,
