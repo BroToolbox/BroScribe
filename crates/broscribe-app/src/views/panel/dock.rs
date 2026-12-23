@@ -138,7 +138,8 @@ impl DockPerson {
     pub(super) fn is(&self, person: &LivePerson) -> bool {
         match &self.person_id {
             Some(id) => *id == person.person_id,
-            None => same_name(&self.name, &person.name),
+            // An ambiguous name may be the other namesake's.
+            None => !self.ambiguous && same_name(&self.name, &person.name),
         }
     }
 }
@@ -206,9 +207,9 @@ fn merge(people: &mut Vec<DockPerson>, known: &[KnownPerson], c: Candidate) {
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
             || ((p.person_id.is_none() || c.person_id.is_none())
                 && (p.email.is_none() || c.email.is_none())
+                && same_name(&p.name, &c.name)
                 && !namesake(&c.person_id, &p.email)
-                && !namesake(&p.person_id, &c.email)
-                && same_name(&p.name, &c.name))
+                && !namesake(&p.person_id, &c.email))
     });
     match found {
         Some(p) => {
@@ -1148,6 +1149,16 @@ mod tests {
             tap(&people[1], &turns[0]),
             Some((LiveAction::Confirm, "p-1".into()))
         );
+        // Nor does the guest's chip show it, suggested, targeted or named.
+        let state =
+            |chip: usize, turns: &[LiveTurn], target| chip_state(&people[chip], turns, target);
+        assert_eq!(state(0, &turns, None), ChipState::NotHeard);
+        assert_eq!(state(1, &turns, None), ChipState::Suggested(1));
+        assert_eq!(state(0, &turns, Some(&turns[0])), ChipState::NotHeard);
+        assert_eq!(state(1, &turns, Some(&turns[0])), ChipState::TapToConfirm);
+        let turns = [named(turn("n", 5.0, Track::System), lp("p-1", "Sam Lee"))];
+        assert_eq!(state(0, &turns, None), ChipState::NotHeard);
+        assert_eq!(state(1, &turns, None), ChipState::Named(1));
     }
 
     #[test]
