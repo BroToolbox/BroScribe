@@ -495,7 +495,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                 "processing": m.processing,
                 "review_notes": review_notes,
                 "live_attributions": m.live_attributions,
-                "enrichment": enrichment_view(&m),
+                "enrichment": enrichment_view(&m, &people),
                 "path": dir,
             });
             if let Some(body) = &m.notes_body {
@@ -1680,7 +1680,6 @@ mod tests {
             admin_controlled_scopes: Vec::new(),
             system_calendar: None,
             microsoft_accounts: Vec::new(),
-            legacy_microsoft: None,
             client_secret_stored: None,
         }
     }

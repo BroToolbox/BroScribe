@@ -1249,7 +1249,7 @@ impl Index {
         let mut skipped_meetings = BTreeSet::new();
         if let Some(lookup) = lookup {
             for id in &health.meetings {
-                match lookup.load(id) {
+                match lookup.find_without_segments(id) {
                     Ok(_) | Err(Error::NotFound(_)) => {}
                     Err(_) => {
                         skipped_meetings.insert(id.clone());
@@ -1368,8 +1368,8 @@ impl Index {
             let mut skipped = PendingRepair::default();
             let mut updates = Vec::new();
             for id in ids.difference(&health.meetings) {
-                match lookup.load(id) {
-                    Ok(m) => updates.push((id, m.import_kind)),
+                match lookup.find_without_segments(id) {
+                    Ok((_, m)) => updates.push((id, m.import_kind)),
                     Err(error) => {
                         skipped.meetings.insert(id.clone());
                         report.skipped.push(SkippedFile {

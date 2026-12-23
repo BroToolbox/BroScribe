@@ -1415,7 +1415,7 @@ fn recording_session_id(job: &Job) -> Option<&str> {
 fn journal_issue_cause(info: &RecordingSessionState) -> Option<&'static str> {
     match info.issue_code.as_deref() {
         Some("journal_library_unknown") => Some(
-            "This recording was made before BroScribe tracked its library. Open the recording panel to save it in this library or discard it.",
+            "This recording was made before BroScribe tracked its library, so BroScribe can't save it. Open the recording panel to discard it.",
         ),
         Some("journal_library_mismatch") => {
             Some("This recording belongs to another library. Open that library to recover it.")
@@ -1602,7 +1602,7 @@ fn queue_activity<'a>(
                     lookup
                         .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
                         .as_ref()
-                        .and_then(|lookup| lookup.load(id).ok())
+                        .and_then(|lookup| lookup.load_without_segments(id).ok())
                 })
                 .as_ref()
         });
@@ -2031,7 +2031,7 @@ fn pending_removals<'a>(
                 lookup
                     .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
                     .as_ref()
-                    .and_then(|meetings| meetings.load(id).ok())
+                    .and_then(|meetings| meetings.load_without_segments(id).ok())
             });
         let meeting_loaded = saved.is_some();
         let mut generated_title = None;
@@ -3712,6 +3712,13 @@ fn p3a_snapshot_and_cleanup_batch_operations_are_o1_scans_and_linear_visits() {
         let id = MeetingId::parse(&format!("m-{i:06x}")).unwrap();
         let mut meeting = Meeting::new(id.clone(), Source::Import, crate::schema::now());
         meeting.title = Some(format!("Synthetic meeting {i}"));
+        meeting.segments = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 0, "track": "t0", "start": 0.0, "end": 1.0, "text": "synthetic",
+                "words": [{ "text": "synthetic", "start": 0.0, "end": 1.0 }]
+            }))
+            .unwrap(),
+        ];
         let rel_path = PathBuf::from("recording.wav");
         let abs_file = dir.path().join(format!("abs-{i}.wav"));
         if i % 3 == 1 {
@@ -3807,6 +3814,11 @@ fn p3a_snapshot_and_cleanup_batch_operations_are_o1_scans_and_linear_visits() {
         library::scan_meeting_folders_count() <= 1,
         "expected <= 1 scan_meeting_folders per Activity snapshot, got {}",
         library::scan_meeting_folders_count()
+    );
+    assert_eq!(
+        library::transcript_reads(),
+        (0, 0),
+        "a title and a state need no transcript"
     );
     // Verify relative, absolute, and multi-source playback failures all keep Retry.
     let playback_retries = snap

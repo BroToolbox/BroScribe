@@ -61,8 +61,8 @@ pub(crate) fn read_recheck_in(locale: Locale, lib: &Library, model: &str) -> Res
         let lookup = lib.meeting_lookup_tolerant().ok();
         for m in ordered(&report.meetings).take(LINKED_MEETINGS) {
             let loaded = match &lookup {
-                Some(lookup) => lookup.load_without_words(&m.meeting_id),
-                None => lib.load_meeting_without_words(&m.meeting_id),
+                Some(lookup) => lookup.load_without_segments(&m.meeting_id),
+                None => lib.load_meeting_without_segments(&m.meeting_id),
             };
             match loaded {
                 Ok(meeting) => titles.push((

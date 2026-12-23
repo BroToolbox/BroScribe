@@ -711,7 +711,7 @@ fn recording_sessions(root: &Path, hits: &[MeetingHit]) -> BTreeMap<MeetingId, S
         && let Ok(lookup) = library.meeting_lookup()
     {
         sessions.extend(legacy.filter_map(|hit| {
-            let meeting = lookup.load(&hit.meeting_id).ok()?;
+            let (_, meeting) = lookup.find_without_segments(&hit.meeting_id).ok()?;
             let session = meeting.source_id.as_deref()?.strip_prefix("recording:")?;
             Some((hit.meeting_id.clone(), session.to_owned()))
         }));

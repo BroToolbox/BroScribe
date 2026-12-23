@@ -1130,7 +1130,9 @@ impl Index {
                     continue;
                 }
                 let id = MeetingId::parse(&row.get::<_, String>(0).map_err(db)?)?;
-                let imported = lookup.as_ref().and_then(|lookup| lookup.load(&id).ok());
+                let imported = lookup
+                    .as_ref()
+                    .and_then(|lookup| lookup.load_without_segments(&id).ok());
                 if imported.is_none_or(|m| m.import_kind.is_meeting()) {
                     count += 1;
                 }
@@ -2876,7 +2878,7 @@ impl Index {
                     lookup
                         .get_or_init(|| lib.meeting_lookup_tolerant().ok())
                         .as_ref()
-                        .and_then(|lookup| lookup.load_without_words(&mid).ok())
+                        .and_then(|lookup| lookup.load_without_segments(&mid).ok())
                         .map_or(ImportKind::Meeting, |m| m.import_kind)
                 }
             };

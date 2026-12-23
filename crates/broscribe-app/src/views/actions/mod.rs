@@ -821,6 +821,11 @@ impl ActionsView {
     }
 }
 
+/// A picker value for the option or sentinel that `key` labels.
+fn key_id(key: CopyKey) -> String {
+    (key as usize).to_string()
+}
+
 fn date_presets(
     locale: i18n::Locale,
     today: chrono::NaiveDate,

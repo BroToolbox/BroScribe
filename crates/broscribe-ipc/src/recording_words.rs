@@ -36,7 +36,7 @@ pub fn conflicting_folders(error: Option<&str>) -> Option<&str> {
 pub fn journal_library_issue(code: &str) -> Option<&'static str> {
     match code {
         JOURNAL_LIBRARY_UNKNOWN => Some(
-            "This recording was made before BroScribe tracked its library. Save it in this library or discard the recording.",
+            "This recording was made before BroScribe tracked its library, so BroScribe can't save it. You can discard the recording.",
         ),
         JOURNAL_LIBRARY_MISMATCH => {
             Some("This recording belongs to another library. Open that library to recover it.")

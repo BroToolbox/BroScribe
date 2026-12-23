@@ -346,6 +346,7 @@ pub fn transcript_changed(snapshot: &Meeting, current: &Meeting) -> bool {
         || current.bookmarks != snapshot.bookmarks
         || current.grouping_revision() != snapshot.grouping_revision()
         || current.languages != snapshot.languages
+        || current.known_start_and_offset() != snapshot.known_start_and_offset()
 }
 
 /// One gate for every provider dispatch. Wait on source/approval locks
@@ -521,7 +522,7 @@ pub(crate) fn dispatch<T>(
         } => {
             let checked = library.write(|tx| {
                 check_job(tx, job)?;
-                let current = tx.load_meeting(&snapshot.id)?;
+                let current = tx.load_meeting_without_words(&snapshot.id)?;
                 if broscribe_core::translation::source_fingerprint(&current) != *source_fingerprint
                 {
                     return Err(broscribe_core::publication::stale_translation());
@@ -635,7 +636,11 @@ mod tests {
             end: 2.0,
             text: "Original line".into(),
             original_text: None,
-            words: Vec::new(),
+            words: vec![broscribe_core::schema::Word {
+                text: "Original".into(),
+                start: 0.0,
+                end: 1.0,
+            }],
             speech_overlap: Vec::new(),
         });
         library
@@ -657,6 +662,8 @@ mod tests {
         meeting.title = Some("Renamed meeting".into());
         library.write(|tx| tx.save_meeting(&meeting)).unwrap();
 
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
         let allowed = dispatch(
             None,
             None,
@@ -671,6 +678,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(allowed, "sent");
+        #[cfg(debug_assertions)]
+        assert_eq!(broscribe_core::library::transcript_reads(), (1, 0));
 
         meeting.segments[0].text = "Changed line".into();
         library.write(|tx| tx.save_meeting(&meeting)).unwrap();

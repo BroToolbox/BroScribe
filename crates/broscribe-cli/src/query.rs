@@ -172,13 +172,15 @@ pub(crate) fn people_rows(
         .collect()
 }
 
-/// Who produced the meeting's enrichment, for `show` and `meeting_view`:
+/// The meeting's summary with current names and who produced it, for `show`
+/// and `meeting_view`:
 /// `model` is the one the provider reported when `model_reported`, else the
 /// one requested (`null`: the provider's default); `null` without an
 /// enrichment.
-pub(crate) fn enrichment_view(m: &Meeting) -> Value {
+pub(crate) fn enrichment_view(m: &Meeting, people: &render::PeopleLookup) -> Value {
     m.enrichment.as_ref().map_or(Value::Null, |e| {
         json!({
+            "summary": export::summary_text(m, people, render::NameStyle::Json),
             "provider": e.provider,
             "instructions": e.instructions,
             "tags": e.tags,
@@ -211,6 +213,7 @@ pub(crate) fn templates_view(
         .collect::<Result<_>>()?;
     let mut value = json!({ "templates": rows });
     if let Some(m) = meeting {
+        let staleness = ops::Staleness::new(m);
         let results: Vec<Value> = m
             .template_results
             .iter()
@@ -219,7 +222,7 @@ pub(crate) fn templates_view(
                     "template_id": r.template_id,
                     "template_name": r.template_name,
                     "created_at": r.created_at,
-                    "stale": ops::template_is_stale(m, r),
+                    "stale": staleness.is_stale(r),
                     "defined": defined.iter().any(|t| t.id == r.template_id),
                 })
             })

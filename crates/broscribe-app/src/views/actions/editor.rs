@@ -13,7 +13,7 @@ use gpui::{
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
 use super::filter_picker::FilterPicker;
-use super::{ActionsView, Pane, data};
+use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::{kit, text_line};
@@ -332,11 +332,12 @@ impl ActionsView {
         let catalog = self.editor_catalog(cx);
         let owner = t(Key::ActionsOwner);
         let mut owners = catalog.map(|c| c.owners.clone()).unwrap_or_default();
+        let unlinked = key_id(Key::ActionsNoOwner);
         let mut chosen = editor.owner.as_ref().map_or("", PersonId::as_str);
         if editor.unlinked_owner
             && let Some(label) = editor.shown.as_ref().and_then(|item| item.owner.as_ref())
         {
-            chosen = Key::ActionsNoOwner.id();
+            chosen = &unlinked;
             owners = std::iter::once(OptionItem::new(chosen, label.clone()))
                 .chain(owners.iter().cloned())
                 .collect();
@@ -346,7 +347,7 @@ impl ActionsView {
         let stored = editor.shown.as_ref().and_then(|item| item.due);
         let mut dates: Vec<_> = choices
             .iter()
-            .map(|(key, _)| OptionItem::new(key.id(), t(*key)))
+            .map(|(key, _)| OptionItem::new(key_id(*key), t(*key)))
             .collect();
         let selected = editor
             .preset
@@ -356,13 +357,12 @@ impl ActionsView {
                     .find(|(_, date)| *date == stored)
                     .map(|entry| entry.0)
             })
-            .unwrap_or(Key::ActionsDue)
-            .id();
-        if selected == Key::ActionsDue.id()
+            .unwrap_or(Key::ActionsDue);
+        if selected == Key::ActionsDue
             && let Some(date) = stored
         {
             dates.push(OptionItem::new(
-                Key::ActionsDue.id(),
+                key_id(selected),
                 crate::ui::format::due_in(self.locale, date, today, false).0,
             ));
         }
@@ -438,7 +438,7 @@ impl ActionsView {
                             if let Some(editor) = &mut this.editor {
                                 editor.owner = PersonId::parse(value).ok();
                                 editor.default_owner = false;
-                                editor.unlinked_owner = value == Key::ActionsNoOwner.id();
+                                editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
                                 cx.notify();
                             }
                         },
@@ -449,12 +449,12 @@ impl ActionsView {
                                 "action-edit-due",
                                 t(Key::ActionsDue),
                                 dates,
-                                selected,
+                                key_id(selected),
                                 cx,
                                 move |this, value, _, cx| {
                                     if let Some(editor) = &mut this.editor {
                                         let chosen =
-                                            choices.iter().find(|entry| entry.0.id() == value);
+                                            choices.iter().find(|entry| key_id(entry.0) == value);
                                         editor.preset = chosen.map(|entry| entry.0);
                                         cx.notify();
                                     }

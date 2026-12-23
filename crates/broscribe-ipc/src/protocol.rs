@@ -396,7 +396,7 @@ pub enum Call {
         session_id: String,
         request_id: RequestId,
     },
-    /// Explicitly resolve one journal with no recorded library identity.
+    /// Discard one journal with no recorded library identity.
     #[serde(rename = "record.resolve_journal")]
     RecordResolveJournal {
         session_id: String,
@@ -1411,11 +1411,11 @@ pub enum WorkerProblem {
     ModelMissing,
 }
 
-/// What the user chose for a journal that predates library identity.
+/// What to do with a journal that predates library identity. An unknown value
+/// (older clients could send `adopt`) is refused, never read as a discard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalResolution {
-    Adopt,
     Discard,
 }
 
@@ -2913,7 +2913,7 @@ mod extension_tests {
             Call::RecordResolveJournal {
                 session_id: "s-1".into(),
                 request_id: rid.clone(),
-                resolution: JournalResolution::Adopt,
+                resolution: JournalResolution::Discard,
                 library_root: "chosen-library".into(),
                 confirmed: true,
             },
@@ -2926,6 +2926,17 @@ mod extension_tests {
                 request
             );
         }
+        // An older client's `adopt` is refused, never run as a discard.
+        let line = Request::new(Call::RecordResolveJournal {
+            session_id: "s-1".into(),
+            request_id: rid.clone(),
+            resolution: JournalResolution::Discard,
+            library_root: "chosen-library".into(),
+            confirmed: true,
+        })
+        .to_line()
+        .unwrap();
+        assert!(Request::parse(&line.replace("discard", "adopt")).is_err());
         // `record.tag` without a session is never run on whatever recording
         // happens to be active.
         let unfenced =

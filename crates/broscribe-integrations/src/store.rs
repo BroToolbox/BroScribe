@@ -26,7 +26,7 @@ pub fn account_dir(data_dir: &Path, id: IntegrationId) -> PathBuf {
     data_dir.join(INTEGRATIONS_DIR).join(id.as_str())
 }
 
-/// Google single-slot credentials, or the quarantined pre-registry Microsoft slot.
+/// Google single-slot credentials; Microsoft accounts have their own keys.
 pub fn tokens_secret_key(id: IntegrationId) -> String {
     format!("integration/{id}/tokens")
 }

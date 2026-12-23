@@ -375,8 +375,8 @@ pub(crate) struct Shared {
     journal_retry_wake: Notify,
     /// Monotonic generation for read-only queued stopped-recording rank updates.
     pub(crate) rerank_gen: AtomicU64,
-    /// Monotonic generation bumped on manual retry / adoption handover to fence
-    /// stale scheduler scans from overwriting fresher state.
+    /// Monotonic generation bumped on manual retry to fence stale scheduler
+    /// scans from overwriting fresher state.
     pub(crate) retry_gen: AtomicU64,
     pub integrations: Mutex<Option<Arc<dyn crate::integrations::IntegrationMaintenance>>>,
     pub integration_kick: Notify,
@@ -465,8 +465,8 @@ pub(crate) struct Shared {
 }
 
 /// Stopped recordings not saved yet (`DaemonState.stopped`), oldest first,
-/// together with per-session retry/discard/uncertain-adoption generation
-/// fences. Pruning per-session generation maps on entry removal relies on
+/// together with per-session retry/discard generation fences.
+/// Pruning per-session generation maps on entry removal relies on
 /// `refresh_stopped_locked` Arm 3 only removing proven-finished sessions so a
 /// later re-insertion reading generation 0 cannot collide.
 #[derive(Default)]
@@ -477,14 +477,12 @@ pub(crate) struct StoppedStore {
     discard_gen: u64,
     session_discard_gen: HashMap<String, u64>,
     pub(crate) session_retry_gen: HashMap<String, u64>,
-    uncertain_adoptions: HashMap<String, (u64, u64)>,
 }
 
 impl StoppedStore {
     fn prune_session_maps(&mut self, session_id: &str) {
         self.session_discard_gen.remove(session_id);
         self.session_retry_gen.remove(session_id);
-        self.uncertain_adoptions.remove(session_id);
     }
 
     fn remove_session(&mut self, session_id: &str) -> bool {
@@ -526,8 +524,7 @@ fn is_recovery_placeholder(state: &StoppedRecordingState) -> bool {
 
 /// Applies read-only queued stopped-recording ranks if `rerank_gen` is newer than
 /// the last applied rerank and each session's retry generation has not advanced past
-/// `scan_retry_gen` (and is not protected by `uncertain_adoptions`).
-/// Returns `(changed, applied)`.
+/// `scan_retry_gen`. Returns `(changed, applied)`.
 pub(crate) fn update_queued_stopped_ranks(
     s: &Shared,
     rerank_gen: u64,
@@ -545,9 +542,6 @@ pub(crate) fn update_queued_stopped_ranks(
         let StoppedRecordingState::Queued { ahead } = &mut entry.state else {
             continue;
         };
-        if store.uncertain_adoptions.contains_key(&entry.session_id) {
-            continue;
-        }
         if store
             .session_retry_gen
             .get(&entry.session_id)
@@ -987,7 +981,7 @@ impl Shared {
                 .meeting_id
                 .as_deref()
                 .and_then(|id| MeetingId::parse(id).ok())
-                && matches!(lookup.load(&id), Err(Error::NotFound(_)))
+                && matches!(lookup.find_without_segments(&id), Err(Error::NotFound(_)))
             {
                 let mut pending = lock(&self.pending);
                 if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created, _)) if *created == at)
@@ -1919,15 +1913,13 @@ impl Daemon {
             }
             Call::RecordResolveJournal {
                 session_id,
-                resolution,
+                resolution: JournalResolution::Discard,
                 library_root,
                 confirmed,
                 ..
             } => {
-                blocking(move || {
-                    resolve_legacy_journal(&s, &session_id, resolution, &library_root, confirmed)
-                })
-                .await
+                blocking(move || discard_legacy_journal(&s, &session_id, &library_root, confirmed))
+                    .await
             }
             call @ (Call::InstallAcquire
             | Call::ShutdownAcquire
@@ -2856,70 +2848,11 @@ fn discard_recording(s: &Arc<Shared>, session_id: &str) -> Result<Value, IpcErro
     Ok(discarded())
 }
 
-/// Atomically hands an adopted recording from capture reservation (`reserved`)
-/// into `s.stopped` under `s.session → s.stopped`, mutually exclusive with
-/// `InstallAcquire` / `LibrarySwitchAcquire`. Replaces an obsolete `Discarding`
-/// entry only when its per-session discard generation matches
-/// `session_discard_gen_before`. Bumps `s.retry_gen` and marks
-/// `uncertain_adoptions` strictly when this handover actually installed the
-/// placeholder.
-fn handover_adopt_placeholder(
-    s: &Shared,
-    session_id: &str,
-    placeholder: StoppedRecording,
-    session_discard_gen_before: u64,
-    uncertain: bool,
-    reserved: Reserved<'_>,
-) -> bool {
-    let _session = lock(&s.session);
-    let mut store = lock(&s.stopped);
-    let cur_discard_gen = store
-        .session_discard_gen
-        .get(session_id)
-        .copied()
-        .unwrap_or(0);
-    let mut installed = false;
-    match store
-        .entries
-        .iter_mut()
-        .find(|entry| entry.session_id == session_id)
-    {
-        None => {
-            store.entries.push(placeholder);
-            installed = true;
-        }
-        Some(entry)
-            if !entry.state.is_pending_save() && cur_discard_gen == session_discard_gen_before =>
-        {
-            *entry = placeholder;
-            installed = true;
-        }
-        Some(_) => {}
-    }
-    if installed {
-        let retry_gen = s.retry_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        store
-            .session_retry_gen
-            .insert(session_id.to_owned(), retry_gen);
-        if uncertain {
-            store
-                .uncertain_adoptions
-                .insert(session_id.to_owned(), (retry_gen, cur_discard_gen));
-        } else {
-            store.uncertain_adoptions.remove(session_id);
-        }
-    }
-    drop(store);
-    drop(reserved);
-    installed
-}
-
-/// Resolve a journal that predates library identity. The chosen library,
+/// Discard a journal that predates library identity. The open library,
 /// the manifest and capture ownership are rechecked before writing anything.
-fn resolve_legacy_journal(
+fn discard_legacy_journal(
     s: &Arc<Shared>,
     session_id: &str,
-    resolution: JournalResolution,
     library_root: &std::path::Path,
     confirmed: bool,
 ) -> Result<Value, IpcError> {
@@ -2942,16 +2875,8 @@ fn resolve_legacy_journal(
         let session = lock(&s.session);
         s.admit_capture(&session, "Recording recovery")?
     };
-    let session_discard_gen_before = lock(&s.stopped)
-        .session_discard_gen
-        .get(session_id)
-        .copied()
-        .unwrap_or(0);
-    let mut write_attempted = false;
-    let mut manifest_published = false;
-    let mut adopted_manifest: Option<journal::SessionManifest> = None;
     let mut discard_write_attempted = false;
-    let adopted = s.lib.write(|tx| {
+    let discarded = s.lib.write(|tx| {
         let manifest = journal::load_manifest(&dir)?;
         if manifest.session_id != session_id || lock(&s.stopping_sessions).contains(session_id) {
             return Err(lifecycle::stale_session(session_id));
@@ -2969,173 +2894,52 @@ fn resolve_legacy_journal(
                 "Another process may still be writing this recording.".into(),
             ));
         }
-        match resolution {
-            JournalResolution::Adopt => {
-                if lifecycle::discard_requested(tx.root(), &root, session_id)? {
-                    return Err(Error::Service {
-                        code: lifecycle::RECORDING_DISCARDED,
-                        message: "This recording already has a discard request. Choose Discard recording to finish it.".into(),
-                    });
-                }
-                let mut manifest = journal::recover(&dir)?;
-                manifest.meta.library_root = Some(tx.root().to_path_buf());
-                adopted_manifest = Some(manifest.clone());
-                write_attempted = true;
-                journal::write_manifest_tracked(&dir, &manifest, &mut manifest_published)?;
-                Ok(Some(manifest))
-            }
-            JournalResolution::Discard => {
-                discard_write_attempted = true;
-                lifecycle::replace_discard_intent(tx, &root, session_id, true)?;
-                Ok(None)
-            }
-        }
+        discard_write_attempted = true;
+        lifecycle::replace_discard_intent(tx, &root, session_id, true)
     });
-    let adopted = match adopted {
-        Ok(adopted) => adopted,
-        Err(error) => {
-            // A failed sync or write may have already published a binding or discard intent.
-            match resolution {
-                JournalResolution::Adopt
-                    if write_attempted
-                        && (manifest_published
-                            || matches!(
-                                journal::load_manifest(&dir)
-                                    .map(|m| journal::check_library(&m, s.lib.root())),
-                                Ok(Ok(())) | Err(_)
-                            )) =>
-                {
-                    let mut placeholder = match adopted_manifest.as_ref() {
-                        Some(manifest) => stopped_journal(s, &dir, manifest, false),
-                        None => StoppedRecording {
-                            session_id: session_id.to_owned(),
-                            title: lifecycle::display_recording_title(&s.lib, &dir, session_id),
-                            tags: Vec::new(),
-                            stopped_at: chrono::Utc::now(),
-                            stop_reason: None,
-                            frozen_journal_folder: None,
-                            state: StoppedRecordingState::Queued { ahead: 0 },
-                        },
-                    };
-                    placeholder.state = StoppedRecordingState::Retrying {
-                        attempts: 0,
-                        retry_in_s: s.cfg.journal_retry.as_secs().max(1),
-                        error: None,
-                    };
-                    handover_adopt_placeholder(
-                        s,
-                        session_id,
-                        placeholder,
-                        session_discard_gen_before,
-                        !manifest_published,
-                        reserved,
-                    );
-                    note_unqueued(s, session_id, error.code());
-                    sweep_due_within(s, Duration::ZERO);
-                    drop(journal_ops);
-                    retry_journal_recovery(s);
-                    return Err(error.into());
-                }
-                JournalResolution::Discard
-                    if discard_write_attempted
-                        && lifecycle::discard_fenced(s.lib.root(), &root, session_id) =>
-                {
-                    {
-                        let _session = lock(&s.session);
-                        set_discarding(s, session_id, None);
-                        drop(reserved);
-                    }
-                    withdraw_failed_recording(s, session_id);
-                    s.publish_state();
-                    sweep_due_within(s, Duration::ZERO);
-                    drop(journal_ops);
-                    retry_journal_recovery(s);
-                    return Err(error.into());
-                }
-                _ => {
-                    drop(reserved);
-                    sweep_due_within(s, Duration::ZERO);
-                    drop(journal_ops);
-                    return Err(error.into());
-                }
+    if let Err(error) = discarded {
+        // A failed sync or write may have already published the discard intent.
+        if discard_write_attempted && lifecycle::discard_fenced(s.lib.root(), &root, session_id) {
+            {
+                let _session = lock(&s.session);
+                set_discarding(s, session_id, None);
+                drop(reserved);
             }
-        }
-    };
-    lock(&s.journal_issues).retain(|issue| issue.session_id != session_id);
-    if let Some(manifest) = adopted {
-        let mut placeholder = stopped_journal(s, &dir, &manifest, false);
-        placeholder.state = StoppedRecordingState::Retrying {
-            attempts: 0,
-            retry_in_s: s.cfg.poll_every.as_secs(),
-            error: None,
-        };
-        handover_adopt_placeholder(
-            s,
-            session_id,
-            placeholder,
-            session_discard_gen_before,
-            false,
-            reserved,
-        );
-        let recovered = queue_recovered(
-            s,
-            vec![StoppedSession {
-                session_id: session_id.to_owned(),
-                journal_dir: dir.clone(),
-            }],
-        );
-        if let Some(issue) = recovered.issues.first() {
-            note_unqueued(s, session_id, &issue.code);
+            withdraw_failed_recording(s, session_id);
+            s.publish_state();
+            sweep_due_within(s, Duration::ZERO);
             drop(journal_ops);
             retry_journal_recovery(s);
-            kick_queue(s);
-        } else if recovered.ready.is_empty() {
-            if final_save_finished(s, session_id, &dir) {
-                let mut store = lock(&s.stopped);
-                if store.remove_session(session_id) {
-                    store.saved_gen += 1;
-                }
-            }
-            drop(journal_ops);
-            s.publish_state();
-            kick_queue(s);
         } else {
-            let reconcile = reconcile_recovered_stopped(s, &recovered.ready);
-            drop(journal_ops);
-            if recovered.mutated_queue || reconcile.requeued {
-                let _ = scheduler::rerank_queued_stopped(s);
-            }
-            s.publish_state();
-            if reconcile.retry {
-                retry_journal_recovery(s);
-            }
-            kick_queue(s);
-        }
-        Ok(json!({ "status": "adopted", "session_id": session_id }))
-    } else {
-        let legacy_journal =
-            lifecycle::journal_is_frozen_legacy(&s.lib, &root, session_id).unwrap_or(true);
-        {
-            let _session = lock(&s.session);
-            set_discarding(s, session_id, None);
             drop(reserved);
+            sweep_due_within(s, Duration::ZERO);
+            drop(journal_ops);
         }
-        withdraw_failed_recording(s, session_id);
-        s.publish_state();
-        drop(journal_ops);
-        spawn_discard_cleanup(s, session_id.to_owned());
-        if legacy_journal {
-            Ok(json!({
-                "status": "left_in_place",
-                "session_id": session_id,
-                "cleanup": "left_in_place",
-                "folder": dir,
-                "left_in_place": [{ "path": dir, "reason": "legacy_audio" }],
-                "message": broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE,
-            }))
-        } else {
-            Ok(json!({ "status": "discarded", "session_id": session_id, "cleanup": "pending" }))
-        }
+        return Err(error.into());
+    }
+    lock(&s.journal_issues).retain(|issue| issue.session_id != session_id);
+    let legacy_journal =
+        lifecycle::journal_is_frozen_legacy(&s.lib, &root, session_id).unwrap_or(true);
+    {
+        let _session = lock(&s.session);
+        set_discarding(s, session_id, None);
+        drop(reserved);
+    }
+    withdraw_failed_recording(s, session_id);
+    s.publish_state();
+    drop(journal_ops);
+    spawn_discard_cleanup(s, session_id.to_owned());
+    if legacy_journal {
+        Ok(json!({
+            "status": "left_in_place",
+            "session_id": session_id,
+            "cleanup": "left_in_place",
+            "folder": dir,
+            "left_in_place": [{ "path": dir, "reason": "legacy_audio" }],
+            "message": broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE,
+        }))
+    } else {
+        Ok(json!({ "status": "discarded", "session_id": session_id, "cleanup": "pending" }))
     }
 }
 
@@ -3150,9 +2954,7 @@ fn mark_discarding(s: &Shared, session_id: &str, entry: Option<StoppedRecording>
 /// [`mark_discarding`] without publishing: for callers holding the session
 /// mutex, which publish once they released it. Unconditionally advances
 /// `discard_gen` and `session_discard_gen[session_id]` across all arms so
-/// stale adoption or refresh checks never clobber a newer discard request.
-/// (`rebuild_stopped` only inserts for intents already on disk, which
-/// `resolve_legacy_journal`'s `LibraryLock` check rejects.)
+/// stale refresh checks never clobber a newer discard request.
 fn set_discarding(s: &Shared, session_id: &str, entry: Option<StoppedRecording>) {
     let mut store = lock(&s.stopped);
     store.discard_gen += 1;
@@ -3160,7 +2962,6 @@ fn set_discarding(s: &Shared, session_id: &str, entry: Option<StoppedRecording>)
     store
         .session_discard_gen
         .insert(session_id.to_owned(), discard_gen);
-    store.uncertain_adoptions.remove(session_id);
     match store
         .entries
         .iter_mut()
@@ -3215,7 +3016,6 @@ fn update_discard_inspection(s: &Shared, session_id: &str, problem: Option<Strin
             store
                 .session_discard_gen
                 .insert(session_id.to_owned(), discard_gen);
-            store.uncertain_adoptions.remove(session_id);
             store.entries.push(new_discarding(session_id, problem));
             true
         }
@@ -3685,7 +3485,6 @@ fn rebuild_stopped(s: &Shared) {
             .map(|entry| entry.session_id.clone())
             .collect();
         store.entries = stopped;
-        store.uncertain_adoptions.clear();
     }
     s.publish_state();
 }
@@ -3788,7 +3587,7 @@ thread_local! {
 fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> RefreshStoppedOutcome {
     let root = s.cfg.journal_root();
     let mut outcome = RefreshStoppedOutcome::default();
-    let snapshot: Vec<(String, bool, bool, bool, u64, u64)> = {
+    let snapshot: Vec<(String, bool, bool, u64, u64)> = {
         let store = lock(&s.stopped);
         store
             .entries
@@ -3806,12 +3605,10 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
                     .get(&r.session_id)
                     .copied()
                     .unwrap_or(0);
-                let uncertain = store.uncertain_adoptions.contains_key(&r.session_id);
                 (
                     r.session_id.clone(),
                     r.state.is_pending_save(),
                     is_recovery_placeholder(&r.state),
-                    uncertain,
                     retry_gen,
                     discard_gen,
                 )
@@ -3824,15 +3621,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
     let discards_before = DiscardStatusBatch::load(s.lib.root(), &root);
     let queue_before = Queue::open_existing(s.lib.root());
     let mut gone: Vec<(String, bool, bool, u64, u64)> = Vec::new();
-    for (id, is_pending, is_placeholder, is_uncertain, retry_gen, discard_gen) in snapshot {
-        if is_uncertain {
-            if final_save_finished_in(s, &queue_before, &id, &root.join(&id)) {
-                gone.push((id, false, is_placeholder, retry_gen, discard_gen));
-            } else {
-                outcome.retry = true;
-            }
-            continue;
-        }
+    for (id, is_pending, is_placeholder, retry_gen, discard_gen) in snapshot {
         let recovering = is_placeholder && lifecycle::has_discard_intent(&root, &id);
         let discarding = !is_pending || recovering;
         let resolved = if discarding {
@@ -3959,7 +3748,6 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
         let store = &mut *store_guard;
         let session_retry_gen = &store.session_retry_gen;
         let session_discard_gen = &store.session_discard_gen;
-        let uncertain_adoptions = &store.uncertain_adoptions;
         store.entries.retain_mut(|entry| {
             #[cfg(test)]
             REFRESH_STOPPED_VISITS.set(REFRESH_STOPPED_VISITS.get() + 1);
@@ -3979,11 +3767,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
                 } else {
                     !entry.state.is_pending_save()
                 };
-                if !uncertain_adoptions.contains_key(&entry.session_id)
-                    && state_ok
-                    && cur_discard_gen == *snap_discard
-                    && cur_retry_gen == *snap_retry
-                {
+                if state_ok && cur_discard_gen == *snap_discard && cur_retry_gen == *snap_retry {
                     *entry = row.clone();
                     stopped_mutated = true;
                 }
@@ -3997,11 +3781,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
                 } else {
                     !entry.state.is_pending_save()
                 };
-                if !uncertain_adoptions.contains_key(&entry.session_id)
-                    && state_ok
-                    && cur_discard_gen == snap_discard
-                    && cur_retry_gen == snap_retry
-                {
+                if state_ok && cur_discard_gen == snap_discard && cur_retry_gen == snap_retry {
                     actually_retired_obsolete.insert(entry.session_id.clone());
                     stopped_mutated = true;
                     return false;
@@ -4242,7 +4022,6 @@ pub(crate) fn restore_final_verifications(
             .iter()
             .filter_map(|(id, state)| {
                 if existing.contains(id.as_str())
-                    || store.uncertain_adoptions.contains_key(id)
                     || store.session_retry_gen.get(id).copied().unwrap_or(0) > scan_retry_gen
                 {
                     return None;
@@ -4286,7 +4065,6 @@ pub(crate) fn restore_final_verifications(
             let mut inserted_ids: HashSet<String> = HashSet::new();
             for row in to_insert {
                 if existing.contains(&row.session_id)
-                    || store.uncertain_adoptions.contains_key(&row.session_id)
                     || store
                         .session_retry_gen
                         .get(&row.session_id)
@@ -4313,8 +4091,8 @@ pub(crate) fn restore_final_verifications(
 }
 
 /// The scheduler's view of each stopped recording's final job (by
-/// session); entries being discarded, protected uncertain adoptions, freshly
-/// retried entries (`session_retry_gen > scan_retry_gen`) and sessions absent
+/// session); entries being discarded, freshly retried entries
+/// (`session_retry_gen > scan_retry_gen`) and sessions absent
 /// from `states` keep theirs. Returns whether anything shown changed;
 /// publishes nothing.
 pub(crate) fn set_stopped_states(
@@ -4329,7 +4107,6 @@ pub(crate) fn set_stopped_states(
         let store = &mut *store_guard;
         let mut rebuilt = lock(&s.rebuilt_stopped);
         let session_retry_gen = &store.session_retry_gen;
-        let uncertain_adoptions = &store.uncertain_adoptions;
         for entry in store
             .entries
             .iter_mut()
@@ -4337,12 +4114,11 @@ pub(crate) fn set_stopped_states(
         {
             #[cfg(test)]
             SET_STOPPED_VISITS.set(SET_STOPPED_VISITS.get() + 1);
-            if uncertain_adoptions.contains_key(&entry.session_id)
-                || session_retry_gen
-                    .get(&entry.session_id)
-                    .copied()
-                    .unwrap_or(0)
-                    > scan_retry_gen
+            if session_retry_gen
+                .get(&entry.session_id)
+                .copied()
+                .unwrap_or(0)
+                > scan_retry_gen
             {
                 continue;
             }
@@ -4585,7 +4361,6 @@ fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
             store
                 .session_retry_gen
                 .insert(session_id.to_owned(), retry_gen);
-            store.uncertain_adoptions.remove(session_id);
             Ok(job)
         })
         .map_err(IpcError::from)?;
@@ -5708,8 +5483,8 @@ fn resume_detections(s: &Arc<Shared>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Swept {
     /// A journal could not be recovered for a reason that may pass (I/O),
-    /// or its final job could not be queued, or an uncertain adoption could
-    /// not be inspected: sweep again later. Corrupt journals never ask for this.
+    /// or its final job could not be queued: sweep again later. Corrupt
+    /// journals never ask for this.
     retry: bool,
     mutated_queue: bool,
     issues_changed: bool,
@@ -5794,13 +5569,7 @@ fn sweep_orphans_locked(
     let discards = DiscardStatusBatch::load(s.lib.root(), &root);
     let mut issues: Vec<JournalIssue> = Vec::new();
     let mut seen_sessions: HashSet<String> = HashSet::new();
-    let mut failed_release_sessions: HashSet<String> = HashSet::new();
-    let mut sweep_issue_sessions: HashSet<String> = HashSet::new();
     for failure in &failed {
-        sweep_issue_sessions.insert(failure.session_id.clone());
-        if failure.corrupt || journal::library_blocked(&failure.code) {
-            failed_release_sessions.insert(failure.session_id.clone());
-        }
         if !lifecycle::is_legacy_discard(&root, &failure.session_id).unwrap_or(false)
             || !discards.discard_fenced(&failure.session_id)
         {
@@ -5814,7 +5583,6 @@ fn sweep_orphans_locked(
     }
     let queued = queue_recovered(s, recovered);
     for issue in queued.issues {
-        sweep_issue_sessions.insert(issue.session_id.clone());
         if seen_sessions.insert(issue.session_id.clone()) {
             issues.push(issue);
         }
@@ -5826,239 +5594,15 @@ fn sweep_orphans_locked(
     }
     let reconcile = reconcile_recovered_stopped(s, &queued.ready);
 
-    // Resolve any remaining uncertain_adoptions placeholders that were not
-    // handled by `queued.ready`.
-    let ready_sessions: HashSet<&str> =
-        queued.ready.iter().map(|r| r.session_id.as_str()).collect();
-    let pending_uncertain: Vec<(String, (u64, u64))> = {
-        let store = lock(&s.stopped);
-        store
-            .uncertain_adoptions
-            .iter()
-            .filter(|(id, _)| !ready_sessions.contains(id.as_str()))
-            .map(|(id, gens)| (id.clone(), *gens))
-            .collect()
-    };
-
-    enum UncertainAction {
-        Release,
-        ToDiscarding,
-        ToVerification(StoppedRecording, bool),
-    }
-
-    let mut had_uncertain_read_error = false;
-    let mut uncertain_actions: HashMap<String, ((u64, u64), UncertainAction)> = HashMap::new();
-    if !pending_uncertain.is_empty() {
-        let mut queue_res: Option<broscribe_core::Result<Option<Queue>>> = None;
-        let mut tolerant_lookup: Option<broscribe_core::Result<TolerantMeetingLookup<'_>>> = None;
-        let mut to_classify: Vec<(String, (u64, u64), Job, broscribe_core::schema::Meeting)> =
-            Vec::new();
-        for (id, gens) in pending_uncertain {
-            if failed_release_sessions.contains(&id) {
-                uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                continue;
-            }
-            if sweep_issue_sessions.contains(&id) {
-                continue;
-            }
-            let dir = match lifecycle::session_dir(&root, &id) {
-                Ok(dir) => dir,
-                Err(_) => {
-                    had_uncertain_read_error = true;
-                    continue;
-                }
-            };
-            // 1. Check discard_requested FIRST (before journal_gone) so
-            // external/CLI discard intents written while an uncertain manifest
-            // is still present also resolve cleanly.
-            match discards.discard_requested(&id) {
-                Ok(true) => {
-                    uncertain_actions.insert(id, (gens, UncertainAction::ToDiscarding));
-                    continue;
-                }
-                Err(_) => {
-                    had_uncertain_read_error = true;
-                    continue;
-                }
-                Ok(false) => {}
-            }
-            // 2. Check journal manifest presence.
-            match lifecycle::journal_manifest_present(&dir) {
-                Err(_) => {
-                    had_uncertain_read_error = true;
-                    continue;
-                }
-                Ok(true) => {
-                    let q_res = queue_res.get_or_insert_with(|| Queue::open_existing(s.lib.root()));
-                    if matches!(lifecycle::retained_journal_is_finished(&dir), Ok(true))
-                        && !unfinished_final_job_in(s, q_res, &id, &dir)
-                    {
-                        uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                    } else {
-                        had_uncertain_read_error = true;
-                    }
-                    continue;
-                }
-                Ok(false) => {
-                    // Journal manifest is gone: inspect queue + verification proof.
-                    let q_res = queue_res.get_or_insert_with(|| Queue::open_existing(s.lib.root()));
-                    let queue = match q_res {
-                        Ok(Some(queue)) => queue,
-                        Ok(None) => {
-                            uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                            continue;
-                        }
-                        Err(_) => {
-                            had_uncertain_read_error = true;
-                            continue;
-                        }
-                    };
-                    let job = match queue.get(&JobId::for_key(RECORD_FINAL_KIND, &id)) {
-                        Ok(job) => job,
-                        Err(Error::NotFound(_)) => {
-                            uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                            continue;
-                        }
-                        Err(_) => {
-                            had_uncertain_read_error = true;
-                            continue;
-                        }
-                    };
-                    if final_job_is_finished(&job)
-                        || !s.lib.can_run_job(&job)
-                        || !s.lib.matches_recording_job_journal(&job, &id, &dir)
-                    {
-                        uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                        continue;
-                    }
-                    let lookup_res =
-                        tolerant_lookup.get_or_insert_with(|| s.lib.meeting_lookup_tolerant());
-                    let meetings = match lookup_res {
-                        Ok(m) => m,
-                        Err(_) => {
-                            had_uncertain_read_error = true;
-                            continue;
-                        }
-                    };
-                    match verification_meeting_in(&s.lib, queue, &discards, meetings, &job, &dir) {
-                        Err(_) => {
-                            had_uncertain_read_error = true;
-                        }
-                        Ok(None) => {
-                            uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                        }
-                        Ok(Some(meeting)) => {
-                            to_classify.push((id, gens, job, meeting));
-                        }
-                    }
-                }
-            }
-        }
-        // Build at most ONE queue snapshot and ONE StoppedJobClassifier for all
-        // uncertain sessions promoted to verification in this sweep.
-        if !to_classify.is_empty()
-            && let Some(Ok(Some(queue))) = queue_res.as_ref()
-        {
-            match queue.snapshot() {
-                Ok(mut snap) => {
-                    snap.jobs.retain(|j| s.lib.can_run_job(j));
-                    let classifier = scheduler::StoppedJobClassifier::new_readonly(s, queue, &snap);
-                    for (id, gens, job, meeting) in to_classify {
-                        let Some(state) = classifier.classify(&job) else {
-                            uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                            continue;
-                        };
-                        let is_failed = matches!(state, StoppedRecordingState::Failed { .. });
-                        let row = verification_stopped(&job, meeting, state);
-                        uncertain_actions
-                            .insert(id, (gens, UncertainAction::ToVerification(row, is_failed)));
-                    }
-                }
-                Err(_) => {
-                    had_uncertain_read_error = true;
-                }
-            }
-        }
-    }
-
-    let mut uncertain_stopped_changed = false;
-    if !uncertain_actions.is_empty() {
-        let mut store_guard = lock(&s.stopped);
-        let store = &mut *store_guard;
-        let mut removed_ids: Vec<String> = Vec::new();
-        let mut clear_uncertain_ids: Vec<String> = Vec::new();
-        let mut mark_rebuilt_ids: Vec<String> = Vec::new();
-        let mut bump_saved_gen = false;
-        let session_retry_gen = &store.session_retry_gen;
-        let session_discard_gen = &store.session_discard_gen;
-        store.entries.retain_mut(|entry| {
-            let Some((expected_gens, action)) = uncertain_actions.get(&entry.session_id) else {
-                return true;
-            };
-            let cur_retry_gen = session_retry_gen
-                .get(&entry.session_id)
-                .copied()
-                .unwrap_or(0);
-            let cur_discard_gen = session_discard_gen
-                .get(&entry.session_id)
-                .copied()
-                .unwrap_or(0);
-            if !is_recovery_placeholder(&entry.state)
-                || (cur_retry_gen, cur_discard_gen) != *expected_gens
-            {
-                return true;
-            }
-            match action {
-                UncertainAction::Release => {
-                    removed_ids.push(entry.session_id.clone());
-                    bump_saved_gen = true;
-                    uncertain_stopped_changed = true;
-                    false
-                }
-                UncertainAction::ToDiscarding => {
-                    *entry = new_discarding(&entry.session_id, None);
-                    clear_uncertain_ids.push(entry.session_id.clone());
-                    bump_saved_gen = true;
-                    uncertain_stopped_changed = true;
-                    true
-                }
-                UncertainAction::ToVerification(row, is_failed) => {
-                    *entry = row.clone();
-                    clear_uncertain_ids.push(entry.session_id.clone());
-                    if *is_failed {
-                        mark_rebuilt_ids.push(entry.session_id.clone());
-                    }
-                    uncertain_stopped_changed = true;
-                    true
-                }
-            }
-        });
-        for id in &removed_ids {
-            store.prune_session_maps(id);
-        }
-        for id in &clear_uncertain_ids {
-            store.uncertain_adoptions.remove(id);
-        }
-        if bump_saved_gen {
-            store.saved_gen += 1;
-        }
-        if !mark_rebuilt_ids.is_empty() {
-            let mut rebuilt = lock(&s.rebuilt_stopped);
-            for id in mark_rebuilt_ids {
-                rebuilt.insert(id);
-            }
-        }
-    }
-
     let issues_need_retry = issues
         .iter()
         .any(|i| !i.corrupt && !journal::library_blocked(&i.code));
     let issues_changed = record_journal_issues(s, issues);
     Ok(Some(Swept {
-        retry: issues_need_retry || reconcile.retry || had_uncertain_read_error,
+        retry: issues_need_retry || reconcile.retry,
         mutated_queue: queued.mutated_queue,
         issues_changed,
-        stopped_changed: reconcile.stopped_changed || uncertain_stopped_changed,
+        stopped_changed: reconcile.stopped_changed,
         requeued: reconcile.requeued,
     }))
 }
@@ -6474,8 +6018,8 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
 }
 
 /// 3-step fenced reconciliation of `ready` recovered sessions into `s.stopped`
-/// (called under `_journal_ops` in `sweep_orphans_locked` and `resolve_legacy_journal`),
-/// strictly audited by `cleanup::unchecked_inspections`.
+/// (called under `_journal_ops` in `sweep_orphans_locked`), strictly audited by
+/// `cleanup::unchecked_inspections`.
 fn reconcile_recovered_stopped(s: &Shared, ready: &[RecoveredSession]) -> ReconcileOutcome {
     if ready.is_empty() {
         return ReconcileOutcome::default();
@@ -6611,7 +6155,6 @@ fn reconcile_recovered_stopped(s: &Shared, ready: &[RecoveredSession]) -> Reconc
                     let idx = store.entries.len();
                     store.entries.push(row);
                     stopped_idx.insert(id.clone(), idx);
-                    store.uncertain_adoptions.remove(&id);
                     if quiet_failed {
                         mark_rebuilt.push(id);
                     }
@@ -6619,24 +6162,12 @@ fn reconcile_recovered_stopped(s: &Shared, ready: &[RecoveredSession]) -> Reconc
                     outcome.requeued |= is_queued;
                 }
                 Some(idx) if is_recovery_placeholder(&store.entries[idx].state) => {
-                    let uncertain_ok = match store.uncertain_adoptions.get(&id).copied() {
-                        Some((u_retry, u_discard)) => {
-                            let cur_retry = store.session_retry_gen.get(&id).copied().unwrap_or(0);
-                            let cur_discard =
-                                store.session_discard_gen.get(&id).copied().unwrap_or(0);
-                            (cur_retry, cur_discard) == (u_retry, u_discard)
-                        }
-                        None => true,
-                    };
-                    if uncertain_ok {
-                        store.entries[idx] = row;
-                        store.uncertain_adoptions.remove(&id);
-                        if quiet_failed {
-                            mark_rebuilt.push(id);
-                        }
-                        outcome.stopped_changed = true;
-                        outcome.requeued |= is_queued;
+                    store.entries[idx] = row;
+                    if quiet_failed {
+                        mark_rebuilt.push(id);
                     }
+                    outcome.stopped_changed = true;
+                    outcome.requeued |= is_queued;
                 }
                 Some(_) => {}
             }
@@ -8387,12 +7918,15 @@ pub(crate) mod tests {
             &self,
             _: broscribe_integrations::IntegrationId,
         ) -> Result<Option<u64>, IpcError> {
-            Ok(None)
+            Ok(Some(1))
         }
         fn google_authority(
             &self,
         ) -> Result<Option<broscribe_core::calendar::GoogleCalendarStamp>, IpcError> {
-            Ok(None)
+            Ok(Some(broscribe_core::calendar::GoogleCalendarStamp {
+                generation: 1,
+                selection_generation: 1,
+            }))
         }
         fn remote_authority(
             &self,
@@ -8409,11 +7943,483 @@ pub(crate) mod tests {
             Ok(crate::integrations::CalendarRead {
                 cache: broscribe_integrations::CalendarCache { events },
                 incomplete: false,
+                copies: Vec::new(),
             })
         }
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
             Ok(Vec::new())
         }
+    }
+
+    /// A Mac calendar event has no iCalendar UID, yet it reminds and takes a choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_system_calendar_event_reminds_and_takes_a_recording_choice() {
+        use crate::integrations::IntegrationMaintenance as _;
+        use broscribe_ipc::SystemCalendarAction;
+        use broscribe_platform::{
+            CalendarAuthorization, CalendarProvider, FakeSystemCalendar, SystemCalendarEvent,
+            SystemCalendarInfo,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let start_s = chrono::Utc::now().timestamp() + 45;
+        let calendar = Arc::new(FakeSystemCalendar::default());
+        *lock(&calendar.request_result) = CalendarAuthorization::Granted;
+        *lock(&calendar.calendars) = vec![SystemCalendarInfo {
+            id: "synthetic-work".into(),
+            title: "Synthetic work".into(),
+            source: "Synthetic".into(),
+        }];
+        *lock(&calendar.events) = vec![SystemCalendarEvent {
+            id: format!("synthetic@{start_s}"),
+            calendar_id: "synthetic-work".into(),
+            ical_uid: None,
+            original_start_s: start_s,
+            title: Some("Synthetic sync".into()),
+            start_s,
+            end_s: start_s + 1800,
+            links: vec!["https://zoom.us/j/123".into()],
+            attendees: Vec::new(),
+        }];
+        let accounts = crate::integrations::AccountMaintenance::new(
+            d.shared.cfg.data_dir.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        )
+        .with_system_calendar(calendar);
+        accounts.reload().unwrap();
+        for action in [
+            SystemCalendarAction::Connect,
+            SystemCalendarAction::Configure {
+                calendar_ids: vec!["synthetic-work".into()],
+            },
+        ] {
+            accounts
+                .native_calendar(CalendarProvider::EventKit, action)
+                .unwrap();
+        }
+        accounts.sync(Some("system-calendar"), true).unwrap();
+        *lock(&d.shared.integrations) = Some(Arc::new(accounts));
+
+        let agenda = || async {
+            let read = d.handle(call(Call::CalendarUpcoming {
+                limit: 10,
+                include_active: false,
+                include_today: false,
+                library: None,
+            }));
+            read.await.outcome.unwrap()["events"][0].clone()
+        };
+        let event_id = agenda().await["event_id"].as_str().unwrap().to_owned();
+        crate::reminders::tick(&d.shared);
+        let posted = d.state().pending_notifications;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].id,
+            format!("calendar-reminder-{event_id}|{start_s}")
+        );
+        d.handle(call(Call::CalendarPolicyOverride {
+            event_id,
+            policy: broscribe_core::calendar::EventRecordingPolicy::Never,
+        }))
+        .await
+        .outcome
+        .unwrap();
+        assert_eq!(agenda().await["policy"], "never");
+    }
+
+    fn two_source_event(
+        start: chrono::DateTime<chrono::Utc>,
+        integration: &str,
+        id: &str,
+        uid: Option<&str>,
+        link: Option<&str>,
+    ) -> broscribe_integrations::CalendarEvent {
+        serde_json::from_value(json!({
+            "id": id,
+            "integration": integration,
+            "title": "Synthetic standup",
+            "start": start,
+            "end": start + chrono::TimeDelta::minutes(30),
+            "join_links": Vec::from_iter(link),
+            "app": link.map(|_| "zoom"),
+            "ical_uid": uid,
+            "occurrence_id": start.to_rfc3339(),
+            "account_generation": 1,
+            "google": { "generation": 1, "selection_generation": 1 },
+        }))
+        .unwrap()
+    }
+
+    /// Each source's own cache file, as its last sync left it.
+    fn store(d: &Daemon, events: &[&broscribe_integrations::CalendarEvent]) {
+        use broscribe_integrations::{AccountState, AccountStatus, IntegrationId};
+        for id in [IntegrationId::SystemCalendar, IntegrationId::Google] {
+            let dir = broscribe_integrations::account_dir(&d.shared.cfg.data_dir, id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = AccountState {
+                status: AccountStatus::Active,
+                generation: 1,
+                selection_generation: 1,
+                ..Default::default()
+            };
+            let events = events.iter().filter(|event| event.integration == id);
+            let cache = broscribe_integrations::CalendarCache {
+                events: events.copied().cloned().collect(),
+            };
+            broscribe_core::fsutil::write_json_atomic(&dir.join("state.json"), &state).unwrap();
+            cache.save_private(&dir.join("calendar.json")).unwrap();
+        }
+    }
+
+    /// An agent reading `events` from their caches, with Zoom at `rule`.
+    fn two_source_daemon(
+        tmp: &std::path::Path,
+        rule: broscribe_detect::Policy,
+        on_mic: Vec<broscribe_platform::MicUser>,
+        events: &[&broscribe_integrations::CalendarEvent],
+    ) -> Daemon {
+        let d = daemon(tmp, Arc::new(Engine::default()));
+        let mut detector = broscribe_detect::Detector::new(
+            broscribe_detect::DetectRules::builtin().unwrap(),
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(on_mic)),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        );
+        let _ = detector.set_policies([("zoom".to_owned(), rule)].into(), None, false);
+        *lock(&d.shared.detector) = Some(detector);
+        *lock(&d.shared.integrations) =
+            Some(Arc::new(CachedCalendar(Mutex::default(), Mutex::default())));
+        store(&d, events);
+        d
+    }
+
+    async fn agenda(d: &Daemon) -> Vec<broscribe_integrations::upcoming::UpcomingEvent> {
+        let read = d.handle(call(Call::CalendarUpcoming {
+            limit: 10,
+            include_active: false,
+            include_today: false,
+            library: None,
+        }));
+        let agenda = read.await.outcome.unwrap();
+        serde_json::from_value(agenda["events"].clone()).unwrap()
+    }
+
+    async fn choose(
+        d: &Daemon,
+        event_id: &str,
+        policy: broscribe_core::calendar::EventRecordingPolicy,
+    ) -> Value {
+        let event_id = event_id.to_owned();
+        let save = d.handle(call(Call::CalendarPolicyOverride { event_id, policy }));
+        save.await.outcome.unwrap()
+    }
+
+    /// When several meetings fit a call, a choice saved on any of them still counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_fits_several_meetings_takes_the_most_careful_choice() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let minutes = chrono::TimeDelta::minutes;
+        let detected = |d: &Daemon, at| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", at).0
+        };
+        // Two meetings back to back, the second one joined three minutes early.
+        let event =
+            |start, uid, link| two_source_event(start, "google", uid, Some(uid), Some(link));
+        let first = event(start, "first", "https://zoom.us/j/1");
+        let second = event(start + minutes(30), "second", "https://zoom.us/j/2");
+        let early = start + minutes(27);
+        for (choices, cap) in [
+            ([None, None], Policy::Auto),
+            ([None, Some(Choice::Auto)], Policy::Auto),
+            ([None, Some(Choice::Ask)], Policy::Ask),
+            ([None, Some(Choice::Never)], Policy::Ask),
+            ([Some(Choice::Never), Some(Choice::Never)], Policy::Off),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&first, &second]);
+            let data = &d.shared.cfg.data_dir;
+            for (event, choice) in [&first, &second].into_iter().zip(choices) {
+                if let Some(choice) = choice {
+                    set_event_policy(data, &id(event), choice, true).unwrap();
+                }
+            }
+            assert_eq!(detected(&d, early), PolicyChoice::Cap(cap), "{choices:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut unnamed = first.clone();
+        unnamed.ical_uid = None;
+        let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&unnamed, &second]);
+        // An event that can hold no choice is still one the call may be.
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&second), Choice::Never, true).unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+        // A choice that cannot be read may be a restriction.
+        store(&d, &[&first, &second]);
+        let file = format!("calendar-policies/{}.json", id(&second));
+        std::fs::write(data.join(file), "not json").unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+
+        // One meeting in two of the Mac's calendars and in Google, whichever of them
+        // names the call: Don't record saved on any one of them counts.
+        let link = Some("https://zoom.us/j/1");
+        let work = two_source_event(start, "system-calendar", "work", None, link);
+        let home = two_source_event(start, "system-calendar", "home", None, link);
+        let plain = |event: &CalendarEvent| CalendarEvent {
+            app: None,
+            join_links: Vec::new(),
+            ..event.clone()
+        };
+        for events in [
+            [&work, &home, &first],
+            [&plain(&work), &plain(&home), &first],
+            [&work, &plain(&home), &plain(&first)],
+            [&plain(&home), &work, &plain(&first)],
+        ] {
+            for excluded in events {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &events);
+                assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(excluded), Choice::Never, true).unwrap();
+                assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Off));
+                assert_eq!(agenda(&d).await.len(), 1);
+            }
+        }
+
+        // "Record automatically" saved for one meeting never starts another one with
+        // the same title and time. First a room that is only in the Mac's notes.
+        let mut other = work.clone();
+        other.join_links = ["https://zoom.us/j/111", "https://zoom.us/j/1"]
+            .map(Into::into)
+            .into();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&other, &first]);
+        set_event_policy(&d.shared.cfg.data_dir, &id(&first), Choice::Auto, true).unwrap();
+        assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+        // Then a Teams call, once the Zoom one it was saved for is listed twice.
+        let block = two_source_event(start, "system-calendar", "block", None, None);
+        let mut teams = event(start, "teams", "https://teams.microsoft.com/meet/123");
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&block, &first]);
+        choose(&d, &id(&block), Choice::Auto).await;
+        assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Auto));
+        for events in [
+            [&block, &work, &first, &teams],
+            [&work, &block, &teams, &first],
+        ] {
+            store(&d, &events);
+            let call =
+                crate::calendar::detection_policy(&d.shared, &Default::default(), "teams", start);
+            assert_eq!(call.0, PolicyChoice::Cap(Policy::Auto));
+        }
+    }
+
+    /// A source that appears or goes away during a call changes the ID its meeting is
+    /// listed under. The call keeps its meeting, and so its choices.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_on_the_mic_keeps_its_meeting_when_a_source_comes_or_goes() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let link = Some("https://zoom.us/j/1");
+        let mac = two_source_event(start, "system-calendar", "local", None, link);
+        let google = two_source_event(start, "google", "remote", Some("uid"), link);
+        let zoom = || {
+            vec![broscribe_platform::MicUser {
+                pid: 7,
+                bundle_id: Some("us.zoom.xos".into()),
+                ..Default::default()
+            }]
+        };
+        let poll = |d: &Daemon| {
+            crate::detection::poll(&d.shared).unwrap();
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom")
+        };
+        let raise = |d: &Daemon| {
+            let auto = [("zoom".to_owned(), Policy::Auto)].into();
+            let mut detector = lock(&d.shared.detector);
+            let _ = detector.as_mut().unwrap().set_policies(auto, None, false);
+        };
+        for (saved_here, choice, state) in [
+            (true, Choice::Never, DetectState::Ignored),
+            (true, Choice::Ask, DetectState::Asking),
+            // Only the app rule changes: the choice is read again, for the same call.
+            (false, Choice::Never, DetectState::Ignored),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Off, zoom(), &[&google]);
+            poll(&d);
+            store(&d, &[&mac, &google]);
+            if saved_here {
+                choose(&d, &id(&mac), choice).await;
+            } else {
+                set_event_policy(&d.shared.cfg.data_dir, &id(&google), choice, true).unwrap();
+            }
+            // Ask must reach the held call by itself, while Zoom is still off.
+            if choice == Choice::Never {
+                raise(&d);
+            }
+            assert_eq!(poll(&d), state, "{choice:?} saved here: {saved_here}");
+        }
+
+        // Detected under both IDs, then only Google can be read.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Auto, zoom(), &[&mac, &google]);
+        assert_eq!(poll(&d), DetectState::Active);
+        store(&d, &[&google]);
+        assert!(agenda(&d).await[0].meeting_app_detected);
+        let save = d.handle(call(Call::CalendarPolicyOverride {
+            event_id: id(&google),
+            policy: Choice::Never,
+        }));
+        assert_eq!(save.await.outcome.unwrap_err().code, "already_detected");
+    }
+
+    /// The agenda, its label, a saved choice, detection, the reminder and its Record
+    /// agree on one meeting read from the Mac's calendars and from a provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_meeting_in_two_sources_is_one_meeting_for_every_consumer() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let event =
+            |integration, uid, link| two_source_event(start, integration, "local", uid, link);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let link = Some("https://zoom.us/j/1");
+        let mac = event("system-calendar", None, link);
+        let google = event("google", Some("uid"), link);
+        let setup = |tmp: &std::path::Path, rule, events: &[&CalendarEvent]| {
+            two_source_daemon(tmp, rule, Vec::new(), events)
+        };
+        let detected = |d: &Daemon| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", start).0
+        };
+        let reminders = |d: &Daemon| {
+            crate::reminders::tick(&d.shared);
+            d.state().pending_notifications
+        };
+
+        // Ask saved while only the Mac lists the meeting still asks once a provider does:
+        // with a link of its own, without one, and without an ID.
+        for rule in [Policy::Auto, Policy::Off] {
+            for provider in [
+                &google,
+                &event("google", Some("uid"), None),
+                &event("google", None, link),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), rule, &[&mac]);
+                choose(&d, &id(&mac), Choice::Ask).await;
+                store(&d, &[&mac, provider]);
+                let rows = agenda(&d).await;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].app.as_deref(), Some("zoom"));
+                assert_eq!(rows[0].effective_policy, Some(Choice::Ask));
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Ask));
+                assert_eq!(reminders(&d).len(), 1, "{rule:?} {provider:?}");
+            }
+        }
+
+        // The more careful of two explicit choices counts, whichever ID it is under.
+        for (careful, call, posted) in [
+            (Choice::Never, Policy::Off, 0),
+            (Choice::Ask, Policy::Ask, 1),
+        ] {
+            for (limited, other) in [(&mac, &google), (&google, &mac)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), Policy::Auto, &[&mac, &google]);
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(other), Choice::Auto, true).unwrap();
+                set_event_policy(data, &id(limited), careful, true).unwrap();
+                let rows = agenda(&d).await;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].event_id, Some(id(&mac)));
+                assert_eq!(rows[0].other_event_ids, [id(&google)]);
+                assert_eq!(rows[0].effective_policy, Some(careful));
+                assert_eq!(detected(&d), PolicyChoice::Override(call));
+                assert_eq!(reminders(&d).len(), posted);
+            }
+        }
+
+        // "Record automatically" saved before the other source appeared leaves the app
+        // rule in force, and Today says so, until it is saved for the whole meeting.
+        for (rule, now) in [(Policy::Off, Choice::Never), (Policy::Ask, Choice::Ask)] {
+            for saved in [&mac, &google] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), rule, &[&mac, &google]);
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(saved), Choice::Auto, true).unwrap();
+                assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(now));
+                choose(&d, &id(saved), Choice::Auto).await;
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(Choice::Auto));
+            }
+        }
+
+        // A Zoom event cached before its link was recognised is not the Teams meeting
+        // beside it: a choice for that one leaves its own alone.
+        let mut stale = event("google", Some("uid"), Some("https://US02WEB.ZOOM.US/j/111"));
+        stale.app = None;
+        let mut teams = event(
+            "system-calendar",
+            None,
+            Some("https://teams.microsoft.com/meet/1"),
+        );
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = setup(tmp.path(), Policy::Auto, &[&teams, &stale]);
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&stale), Choice::Never, true).unwrap();
+        assert_eq!(agenda(&d).await.len(), 2);
+        choose(&d, &id(&teams), Choice::Auto).await;
+        assert_eq!(detected(&d), PolicyChoice::Override(Policy::Off));
+
+        // A choice saved under either ID holds for the reminder already posted and
+        // when one source goes away.
+        for saved in [&mac, &google] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = setup(tmp.path(), Policy::Auto, &[&mac, &google]);
+            let posted = reminders(&d);
+            assert_eq!(posted.len(), 1);
+            let answer = choose(&d, &id(saved), Choice::Never).await;
+            assert_eq!(answer["effective_policy"], "never");
+            let record = d.handle(call_record(&posted[0].id)).await.outcome;
+            assert_eq!(record.unwrap_err().code, "event_not_recorded");
+            for left in [&mac, &google] {
+                store(&d, &[left]);
+                assert_eq!(agenda(&d).await[0].effective_policy, Some(Choice::Never));
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Off));
+            }
+        }
+
+        // Another room is another meeting: two rows and two reminders.
+        let tmp = tempfile::tempdir().unwrap();
+        let other = event("google", Some("uid"), Some("https://zoom.us/j/2"));
+        let d = setup(tmp.path(), Policy::Auto, &[&mac, &other]);
+        choose(&d, &id(&other), Choice::Ask).await;
+        let rows = agenda(&d).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|row| row.policy_overridden).count(), 1);
+        assert_eq!(reminders(&d).len(), 2);
+    }
+
+    fn call_record(notification_id: &str) -> Request {
+        call(Call::NotificationAction {
+            notification_id: notification_id.into(),
+            action: "record".into(),
+        })
     }
 
     /// A slow read ends after a newer one, of the next recording or its own.
@@ -13697,30 +13703,28 @@ pub(crate) mod tests {
         };
         let legacy_dir = make_journal(legacy, None);
         let foreign_dir = make_journal(foreign, Some(other.root().to_path_buf()));
-        let request = |session: &str, resolution, target: &std::path::Path, confirmed| {
+        let request = |session: &str, target: &std::path::Path, confirmed| {
             call(Call::RecordResolveJournal {
                 session_id: session.into(),
                 request_id: broscribe_ipc::RequestId::random(),
-                resolution,
+                resolution: JournalResolution::Discard,
                 library_root: target.to_path_buf(),
                 confirmed,
             })
         };
-        for resolution in [JournalResolution::Adopt, JournalResolution::Discard] {
-            for (session, target, confirmed, code) in [
-                (legacy, library, false, "confirmation_required"),
-                (legacy, other.root(), true, "library_changed"),
-                (foreign, library, true, journal::LIBRARY_MISMATCH),
-            ] {
-                assert_eq!(
-                    d.handle(request(session, resolution, target, confirmed))
-                        .await
-                        .outcome
-                        .unwrap_err()
-                        .code,
-                    code
-                );
-            }
+        for (session, target, confirmed, code) in [
+            (legacy, library, false, "confirmation_required"),
+            (legacy, other.root(), true, "library_changed"),
+            (foreign, library, true, journal::LIBRARY_MISMATCH),
+        ] {
+            assert_eq!(
+                d.handle(request(session, target, confirmed))
+                    .await
+                    .outcome
+                    .unwrap_err()
+                    .code,
+                code
+            );
         }
         assert!(
             journal::load_manifest(&legacy_dir)
@@ -13745,22 +13749,6 @@ pub(crate) mod tests {
             foreign_dir
         );
 
-        let result = d
-            .handle(request(legacy, JournalResolution::Adopt, library, true))
-            .await
-            .outcome
-            .unwrap();
-        assert_eq!(result["status"], "adopted");
-        let manifest = journal::load_manifest(&legacy_dir).unwrap();
-        assert_eq!(manifest.meta.library_root.as_deref(), Some(library));
-        assert_eq!(manifest.state, journal::SessionState::Stopped);
-        assert_eq!(d.state().stopped[0].session_id, legacy);
-        assert_eq!(
-            d.state().stopped[0].frozen_journal_folder.as_deref(),
-            Some(legacy_dir.as_path())
-        );
-        assert_eq!(final_jobs(tmp.path()), 1);
-
         let discarded = "s-20260101-000002-abcd";
         let discarded_dir = make_journal(discarded, None);
         // A queued job in the current library is not proof it owns this journal.
@@ -13772,12 +13760,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let result = d
-            .handle(request(
-                discarded,
-                JournalResolution::Discard,
-                library,
-                true,
-            ))
+            .handle(request(discarded, library, true))
             .await
             .outcome
             .unwrap();
@@ -14616,80 +14599,18 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    #[cfg(debug_assertions)]
+    /// "Keep recording" while a capture runs leaves a placeholder: it holds
+    /// back an install until a sweep queues the recording's final job.
     #[tokio::test]
-    async fn p3a_legacy_adoption_post_rename_dir_sync_error_blocks_install_and_recovers() {
+    async fn p3a_recovery_placeholder_blocks_install_until_a_sweep_queues_it() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(dir.path(), engine.clone());
-        let session = "s-legacy-sync-err";
-        let jdir = create_unbound_legacy_journal(&d.shared.cfg.journal_root(), session);
-
-        // Inject a post-rename directory-sync error on session.json.
-        broscribe_core::fsutil::fail_next_dir_sync_for(Some(
-            broscribe_capture::journal::MANIFEST_FILE,
-        ));
-        let res = resolve_legacy_journal(
-            &d.shared,
-            session,
-            broscribe_ipc::JournalResolution::Adopt,
-            d.shared.lib.root(),
-            true,
-        );
-        assert!(res.is_err(), "dir sync error must propagate to caller");
-
-        // Manifest WAS published before sync error: normal placeholder installed
-        // (uncertain == false), blocking InstallAcquire with RECORDING_ACTIVE.
-        {
-            let store = lock(&d.shared.stopped);
-            assert!(store.entries.iter().any(|e| e.session_id == session));
-            assert!(!store.uncertain_adoptions.contains_key(session));
-        }
-        let install = d.connect().handle(call(Call::InstallAcquire)).await;
-        assert_eq!(
-            install.outcome.unwrap_err().code,
-            IpcError::RECORDING_ACTIVE
-        );
-
-        // Subsequent sweep (or background retry_journal_recovery) recovers and
-        // queues the bound journal cleanly into Queued { ahead: 0 }.
-        lock(&engine.orphans).push(broscribe_ipc::StoppedSession {
+        let session = "s-20260101-000000-abcd";
+        let journal_dir = journal(dir.path(), session);
+        lock(&d.shared.stopped).entries.push(StoppedRecording {
             session_id: session.into(),
-            journal_dir: jdir,
-        });
-        let _ = sweep_orphans_inner(&d.shared).unwrap();
-        let queue = Queue::open(d.shared.lib.root()).unwrap();
-        assert!(
-            queue
-                .get(&JobId::for_key(RECORD_FINAL_KIND, session))
-                .is_ok()
-        );
-        assert!(lock(&d.shared.stopped).entries.iter().any(|e| {
-            e.session_id == session && matches!(e.state, StoppedRecordingState::Queued { .. })
-        }));
-        assert!(lock(&d.shared.journal_issues).is_empty());
-        d.finish().await;
-    }
-
-    #[tokio::test]
-    async fn p3a_uncertain_adoption_protected_from_scheduler_and_released_on_sweep() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::default());
-        let d = daemon(dir.path(), engine.clone());
-        let session = "s-uncertain-a";
-        let jdir = create_unbound_legacy_journal(&d.shared.cfg.journal_root(), session);
-        lock(&engine.orphan_failures).push(broscribe_ipc::OrphanFailure {
-            session_id: session.into(),
-            journal_dir: jdir,
-            code: broscribe_capture::journal::LIBRARY_UNKNOWN.into(),
-            corrupt: false,
-        });
-
-        // Install an uncertain adoption placeholder directly (simulating unconfirmed
-        // write + failed reread).
-        let placeholder = StoppedRecording {
-            session_id: session.into(),
-            title: Some("Synthetic uncertain".into()),
+            title: None,
             tags: Vec::new(),
             stopped_at: chrono::Utc::now(),
             stop_reason: None,
@@ -14699,63 +14620,36 @@ pub(crate) mod tests {
                 retry_in_s: 30,
                 error: None,
             },
-        };
-        {
-            let mut store = lock(&d.shared.stopped);
-            store.entries.push(placeholder);
-            store.session_retry_gen.insert(session.into(), 1);
-            store.uncertain_adoptions.insert(session.into(), (1, 0));
-        }
-
-        // Ordinary scheduler::set_stopped_states must NOT overwrite an uncertain placeholder.
-        let mut fake_states = HashMap::new();
-        fake_states.insert(
-            session.to_owned(),
-            StoppedRecordingState::Failed {
-                error: Some("stale".into()),
-            },
-        );
-        assert!(!set_stopped_states(&d.shared, &fake_states, u64::MAX));
-        assert!(
-            lock(&d.shared.stopped)
-                .uncertain_adoptions
-                .contains_key(session)
-        );
-
-        // InstallAcquire is blocked while the uncertain placeholder is present.
-        let blocked = d.connect().handle(call(Call::InstallAcquire)).await;
+        });
+        let install = d.connect().handle(call(Call::InstallAcquire)).await;
         assert_eq!(
-            blocked.outcome.unwrap_err().code,
+            install.outcome.unwrap_err().code,
             IpcError::RECORDING_ACTIVE
         );
 
-        // Authoritative sweep discovers LIBRARY_UNKNOWN (Outcome A): releases
-        // uncertain placeholder, bumps saved_gen, leaves Tier B issue intact,
-        // and InstallAcquire now succeeds.
-        let saved_gen_before = lock(&d.shared.stopped).saved_gen;
-        let swept = sweep_orphans_inner(&d.shared).unwrap().unwrap();
-        assert!(swept.stopped_changed);
-        {
-            let store = lock(&d.shared.stopped);
-            assert!(store.entries.is_empty());
-            assert!(!store.uncertain_adoptions.contains_key(session));
-            assert!(store.saved_gen > saved_gen_before);
-        }
-        assert!(lock(&d.shared.journal_issues).iter().any(|i| {
-            i.session_id == session && i.code == broscribe_capture::journal::LIBRARY_UNKNOWN
-        }));
+        lock(&engine.orphans).push(StoppedSession {
+            session_id: session.into(),
+            journal_dir,
+        });
         assert!(
-            d.connect()
-                .handle(call(Call::InstallAcquire))
-                .await
-                .outcome
-                .is_ok()
+            sweep_orphans_inner(&d.shared)
+                .unwrap()
+                .unwrap()
+                .stopped_changed
         );
+        assert_eq!(final_jobs(dir.path()), 1);
+        assert!(matches!(
+            lock(&d.shared.stopped).entries[..],
+            [StoppedRecording {
+                state: StoppedRecordingState::Queued { .. },
+                ..
+            }]
+        ));
         d.finish().await;
     }
 
     #[tokio::test]
-    async fn p3a_legacy_discard_keep_recording_retires_obsolete_discarding_before_adoption() {
+    async fn p3a_legacy_discard_keep_recording_retires_obsolete_discarding() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path(), Arc::new(Engine::default()));
         let session = "s-legacy-keep";
@@ -14783,88 +14677,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn p3a_uncertain_adoption_outcomes_b_c1_c3_and_concurrent_notify_lock_order() {
+    async fn p3a_concurrent_notify_and_save_keep_the_lock_order() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path(), Arc::new(Engine::default()));
-        let queue = Queue::open(d.shared.lib.root()).unwrap();
-        let probe = d.shared.probe.as_ref();
-
-        let make_placeholder = |sid: &str| StoppedRecording {
-            session_id: sid.into(),
-            title: None,
-            tags: Vec::new(),
-            stopped_at: chrono::Utc::now(),
-            stop_reason: None,
-            frozen_journal_folder: None,
-            state: StoppedRecordingState::Retrying {
-                attempts: 0,
-                retry_in_s: 30,
-                error: None,
-            },
-        };
-
-        // Outcome B: discard intent present -> transitions uncertain placeholder to Discarding.
-        let s_b = "s-uncertain-b";
-        let jdir_b = create_unbound_legacy_journal(&d.shared.cfg.journal_root(), s_b);
-        lifecycle::write_discard_intent(&d.shared.cfg.journal_root(), s_b).unwrap();
-        assert!(jdir_b.is_dir());
-
-        // Outcome C1: journal manifest gone + no final job -> Release.
-        let s_c1 = "s-uncertain-c1";
-
-        // Outcome C3c: journal manifest gone + REVOKED final job -> Release.
-        let s_c3_revoked = "s-uncertain-c3-revoked";
-        let jdir_rev = d.shared.cfg.journal_root().join(s_c3_revoked);
-        let j_rev = d
-            .shared
-            .lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    s_c3_revoked,
-                    serde_json::json!({ "session_id": s_c3_revoked, "journal_dir": jdir_rev }),
-                )
-            })
-            .unwrap();
-        let lease = queue.claim(&d.shared.lib, &j_rev, probe).unwrap().unwrap();
-        lease
-            .fail_terminal(&d.shared.lib, broscribe_core::queue::REVOKED)
-            .unwrap();
-        lease.release(&d.shared.lib).unwrap();
-
-        {
-            let mut store = lock(&d.shared.stopped);
-            for sid in [s_b, s_c1, s_c3_revoked] {
-                store.entries.push(make_placeholder(sid));
-                store.session_retry_gen.insert(sid.into(), 1);
-                store.uncertain_adoptions.insert(sid.into(), (1, 0));
-            }
-        }
-
-        let swept = sweep_orphans_inner(&d.shared).unwrap().unwrap();
-        assert!(swept.stopped_changed);
-        {
-            let store = lock(&d.shared.stopped);
-            assert!(
-                !store.uncertain_adoptions.contains_key(s_b)
-                    && store
-                        .entries
-                        .iter()
-                        .any(|e| e.session_id == s_b && !e.state.is_pending_save()),
-                "Outcome B must transition uncertain adoption to Discarding"
-            );
-            assert!(
-                !store.uncertain_adoptions.contains_key(s_c1)
-                    && !store.entries.iter().any(|e| e.session_id == s_c1),
-                "Outcome C1 must release missing manifest with no job"
-            );
-            assert!(
-                !store.uncertain_adoptions.contains_key(s_c3_revoked)
-                    && !store.entries.iter().any(|e| e.session_id == s_c3_revoked),
-                "Outcome C3c must release journal-less REVOKED final job"
-            );
-        }
 
         // Concurrent Shared::notify(failed-*) + recording_saved_as exercises the
         // documented lock order (s.pending -> s.stopped -> s.saved) without deadlock.

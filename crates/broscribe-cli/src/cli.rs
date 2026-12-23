@@ -3520,7 +3520,7 @@ pub(crate) enum RecordCmd {
         #[arg(long)]
         session: String,
     },
-    /// Save a legacy recording in the open library or discard its journal.
+    /// Discard the journal of a legacy recording that names no library.
     #[command(group(ArgGroup::new("journal_confirmation").required(true).args(["yes", "dry_run"])))]
     ResolveJournal {
         #[arg(value_enum)]
@@ -3693,17 +3693,7 @@ pub(crate) enum RecordCmd {
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub(crate) enum JournalResolutionArg {
-    Adopt,
     Discard,
-}
-
-impl From<JournalResolutionArg> for broscribe_ipc::JournalResolution {
-    fn from(value: JournalResolutionArg) -> Self {
-        match value {
-            JournalResolutionArg::Adopt => Self::Adopt,
-            JournalResolutionArg::Discard => Self::Discard,
-        }
-    }
 }
 
 #[derive(
@@ -3807,16 +3797,6 @@ pub(crate) enum IntegrationsCmd {
         account: String,
         #[arg(long)]
         generation: u64,
-    },
-    /// Discard only the provider's quarantined, unidentified old sign-in and
-    /// its token/calendar/photo cache; registered accounts and library stay.
-    DiscardLegacy {
-        integration: IntegrationArg,
-        #[arg(long)]
-        generation: u64,
-        /// Required explicit confirmation of this limited deletion.
-        #[arg(long)]
-        yes: bool,
     },
     /// Discover readable calendars; discovery does not select or sync them.
     /// microsoft-graph needs `--account`; google has one provider-wide
@@ -4218,14 +4198,6 @@ mod recording_args_tests {
                 "11111111111111111111111111111111",
                 "--generation",
                 "3",
-            ],
-            vec![
-                "integrations",
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                "3",
-                "--yes",
             ],
             vec![
                 "integrations",

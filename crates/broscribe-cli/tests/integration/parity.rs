@@ -847,6 +847,7 @@ fn show_and_get_meeting_project_the_same_enrichment() {
     e.remove("requested_model");
     e.insert("model".into(), "old-alias".into());
     std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    f.cli_ok(&["speakers", "name", &legacy, "S1", "Ana Example"]);
 
     let ids: Vec<String> = f.ids[..3].iter().map(|id| id.as_str().to_owned()).collect();
     let mcp = f.mcp(
@@ -866,6 +867,8 @@ fn show_and_get_meeting_project_the_same_enrichment() {
         assert_eq!(shown["enrichment"], meeting["enrichment"], "{id}");
         let e = &shown["enrichment"];
         assert_eq!(e["provider"], "fake");
+        let first = if i == 0 { "Ana Example" } else { "Speaker 1" };
+        assert_eq!(e["summary"], format!("{first} and Speaker 2 met."));
         assert_eq!(
             e["topics"],
             json!([if i == 0 { "pricing" } else { "planning" }])
@@ -1851,9 +1854,17 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     // Definitions and a meeting's results, including one whose template
     // was deleted (R1.4): the same document on both sides.
     assert_eq!(f.cli_ok(&["templates", "list"]), mcp[0]);
+    #[cfg(debug_assertions)]
+    let hashed = broscribe_core::index::windows::window_revisions();
     assert_eq!(
         f.cli_ok(&["templates", "list", "--meeting", &first]),
         mcp[1]
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        broscribe_core::index::windows::window_revisions() - hashed,
+        1,
+        "two results share one hash of the transcript"
     );
     assert_eq!(
         rows(&mcp[1], "results")

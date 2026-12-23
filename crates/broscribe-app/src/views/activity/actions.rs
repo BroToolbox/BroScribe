@@ -94,10 +94,8 @@ pub(super) fn activate(
     window: &mut Window,
     cx: &mut Context<ActivityController>,
 ) {
-    let Some(row) = model::rows(view, cx)
-        .into_iter()
-        .find(|row| row.item.id == job_id)
-    else {
+    let rows = view.ensure_rows(cx);
+    let Some(row) = rows.iter().find(|row| row.item.id == job_id) else {
         return;
     };
     let item = &row.item;

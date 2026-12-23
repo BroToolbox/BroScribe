@@ -2667,6 +2667,11 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     let mut m = lib.load_meeting(&mid(M1)).unwrap();
     m.import_kind = ImportKind::OtherAudio;
     m.enrichment = None;
+    m.segments[0].words = vec![crate::schema::Word {
+        text: "synthetic".into(),
+        start: 1.0,
+        end: 2.0,
+    }];
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     rebuild(&lib);
     let at = Index::path(lib.root());
@@ -2680,6 +2685,7 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
          UPDATE meta SET value='15' WHERE key='schema_version';",
         )
         .unwrap();
+    crate::library::reset_read_counters();
     let preview = Index::repair_scope(&lib).unwrap();
     assert!(preview.health.needs_import_kind_backfill());
     assert!(preview.health.meetings.contains(&m.id));
@@ -2693,6 +2699,11 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
             })
             .unwrap();
         assert_eq!(rows[0].row.import_kind, ImportKind::OtherAudio);
+        assert_eq!(
+            crate::library::transcript_reads(),
+            (0, 0),
+            "the import kind needs no transcript"
+        );
         let hits = legacy.search(&text("começa")).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display_speaker_name(), "");
@@ -2735,8 +2746,10 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
          UPDATE meta SET value='15' WHERE key='schema_version';",
         )
         .unwrap();
+    crate::library::reset_read_counters();
     let report = lib.write(Index::repair_pending).unwrap();
     assert!(report.meetings > 0 && report.rebuilt.is_none());
+    assert_eq!(crate::library::transcript_reads().1, 0);
     assert_eq!(
         Index::open_unmigrated(lib.root())
             .unwrap()

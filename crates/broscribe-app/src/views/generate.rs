@@ -1862,7 +1862,7 @@ impl GeneratePanel {
             let found = read_job(&lib, &read, &meeting, &target, expected.as_deref())?;
             let current = match &found {
                 JobRead::Finished(created) => *created,
-                _ => target.result_created(&lib.load_meeting_without_words(&meeting)?),
+                _ => target.result_created(&lib.load_meeting_without_segments(&meeting)?),
             };
             Ok::<_, Error>((found, current))
         });
@@ -5484,7 +5484,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(text.contains(caption), "{text}");
-            assert!(text.ends_with("It receives the transcript, timestamped notes, bookmarks, template text and applicable instructions. Speaker labels use numbers instead of names. Audio and voice data stay on this computer."));
+            assert!(text.ends_with("It receives the meeting date, transcript, timestamped notes, bookmarks, template text and applicable instructions. Speaker labels use numbers instead of names. Audio and voice data stay on this computer."));
         }
     }
 

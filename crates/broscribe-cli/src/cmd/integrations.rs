@@ -476,29 +476,6 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
                 .map_err(core)?;
             (json!({"account":account,"removed":true}), true)
         }
-        IntegrationsCmd::DiscardLegacy {
-            integration,
-            generation,
-            yes,
-        } => {
-            let id: IntegrationId = integration.into();
-            if id != IntegrationId::MicrosoftGraph {
-                return Err(Error::Service {
-                    code: "account_required",
-                    message: "Only Microsoft providers have a quarantined old sign-in to discard."
-                        .into(),
-                });
-            }
-            if !yes {
-                return Err(Error::InvalidInput("discard-legacy requires explicit --yes to discard only this provider's quarantined old sign-in, token, calendar cache and photos; registered accounts and library data remain unchanged".into()));
-            }
-            let legacy = service(ctx)?
-                .discard_legacy_microsoft(id, generation)
-                .map_err(core)?;
-            // None means no quarantined slot remains, including an idempotent
-            // no-slot call. It does not claim this invocation deleted anything.
-            (json!({"integration":id,"legacy_microsoft":legacy}), true)
-        }
         IntegrationsCmd::Calendars {
             integration,
             account,

@@ -9,6 +9,7 @@
 //! and enrichment all read attribution through it, so `index rebuild`
 //! reproduces every derived row.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,17 @@ pub use crate::schema::SegmentFingerprint;
 
 /// Minimum duration in seconds for a clean voice sample.
 pub const MIN_CLEAN_S: f64 = 1.5;
+
+/// Longest silence in seconds inside a turn cut from stored segments: the
+/// pause the diarizer and VAD already bridge (`min_duration_off` and
+/// `min_silence_duration` in the model registry).
+const MAX_TURN_GAP_S: f64 = 0.5;
+
+/// Whether a segment starting at `start` continues the turn that ended at
+/// `end`.
+pub fn continues_turn(end: f64, start: f64) -> bool {
+    start - end <= MAX_TURN_GAP_S + live_identity::ROUNDING_S
+}
 
 /// The fingerprint of `segment`.
 pub fn segment_fingerprint(segment: &Segment) -> SegmentFingerprint {
@@ -167,38 +179,65 @@ pub fn attribution_revision(meeting: &Meeting) -> String {
     hex(&h.finalize())
 }
 
-/// [`generated_is_stale`] reusing caller-computed `window_rev` and `attr_rev`
-/// to avoid re-running windowing and SHA-256 per generated item during indexing.
-pub(crate) fn generated_is_stale_with(
-    g: &dyn GeneratedContent,
-    window_rev: &str,
-    attr_rev: &str,
-) -> bool {
-    g.marked_stale()
-        || (!g.revision().is_empty() && g.revision() != window_rev)
-        || g.attribution_revision() != attr_rev
-}
-
 /// Whether one piece of generated content (the enrichment or a template
 /// result) no longer matches the meeting's transcript: marked stale, or
-/// produced for another window or attribution revision.
-pub fn generated_is_stale(meeting: &Meeting, g: &dyn GeneratedContent) -> bool {
+/// produced for another window or attribution revision. Each revision is
+/// asked for only when it decides.
+pub(crate) fn generated_is_stale<'a>(
+    g: &dyn GeneratedContent,
+    window_rev: impl FnOnce() -> &'a str,
+    attr_rev: impl FnOnce() -> &'a str,
+) -> bool {
     g.marked_stale()
-        || (!g.revision().is_empty() && g.revision() != meeting_window_revision(meeting))
-        || g.attribution_revision() != attribution_revision(meeting)
+        || (!g.revision().is_empty() && g.revision() != window_rev())
+        || g.attribution_revision() != attr_rev()
+}
+
+/// [`generated_is_stale`] for several pieces of one meeting's content: each
+/// revision hashes the transcript or its corrections, so it is computed at
+/// most once, and only when a piece needs it.
+pub struct Staleness<'a> {
+    meeting: &'a Meeting,
+    window: OnceCell<String>,
+    attribution: OnceCell<String>,
+}
+
+impl<'a> Staleness<'a> {
+    pub fn new(meeting: &'a Meeting) -> Self {
+        Self {
+            meeting,
+            window: OnceCell::new(),
+            attribution: OnceCell::new(),
+        }
+    }
+
+    pub fn is_stale(&self, g: &dyn GeneratedContent) -> bool {
+        let window = || meeting_window_revision(self.meeting);
+        let attribution = || attribution_revision(self.meeting);
+        generated_is_stale(
+            g,
+            || self.window.get_or_init(window),
+            || self.attribution.get_or_init(attribution),
+        )
+    }
+
+    /// [`Self::is_stale`] for the meeting's enrichment; `false` without one.
+    pub fn enrichment(&self) -> bool {
+        self.meeting
+            .enrichment
+            .as_ref()
+            .is_some_and(|e| self.is_stale(e))
+    }
 }
 
 /// [`generated_is_stale`] for the meeting's enrichment; `false` without one.
 pub fn enrichment_is_stale(meeting: &Meeting) -> bool {
-    meeting
-        .enrichment
-        .as_ref()
-        .is_some_and(|e| generated_is_stale(meeting, e))
+    Staleness::new(meeting).enrichment()
 }
 
 /// [`generated_is_stale`] for one template result.
 pub fn template_is_stale(meeting: &Meeting, result: &TemplateResult) -> bool {
-    generated_is_stale(meeting, result)
+    Staleness::new(meeting).is_stale(result)
 }
 
 /// Marks each piece of generated content stale when [`generated_is_stale`]
@@ -207,7 +246,7 @@ pub fn mark_generated_stale(meeting: &mut Meeting) -> bool {
     let window = meeting_window_revision(meeting);
     let attribution = attribution_revision(meeting);
     for g in meeting.generated_mut() {
-        let stale = generated_is_stale_with(g, &window, &attribution);
+        let stale = generated_is_stale(g, || &window, || &attribution);
         g.set_stale(stale);
     }
     meeting.enrichment.as_ref().is_some_and(|e| e.stale)

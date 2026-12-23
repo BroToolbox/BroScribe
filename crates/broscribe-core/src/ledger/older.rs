@@ -342,7 +342,7 @@ fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
         }
         #[cfg(test)]
         MEETING_READS.with(|reads| reads.set(reads.get() + 1));
-        let meeting = match lib.load_meeting_candidate(dir) {
+        let meeting = match lib.load_meeting_candidate_without_segments(dir) {
             Ok(Some(meeting)) => meeting,
             Ok(None) => continue,
             Err(_) => {
@@ -409,7 +409,7 @@ fn legacy_file_present(
     dirs.iter()
         .filter(|dir| lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id))
         .any(|dir| {
-            let Ok(Some(meeting)) = lib.load_meeting_candidate(dir) else {
+            let Ok(Some(meeting)) = lib.load_meeting_candidate_without_segments(dir) else {
                 return false;
             };
             meeting.id == *id
@@ -446,6 +446,12 @@ mod tests {
             schema::now() - chrono::Duration::days(5),
         );
         meeting.title = Some(title.into());
+        meeting.segments = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 0, "track": "t0", "start": 0.0, "end": 1.0, "text": "synthetic"
+            }))
+            .unwrap(),
+        ];
         meeting.processing.status = ProcessingStatus::Done;
         meeting.recording = Some(Recording {
             path: PathBuf::from("audio.m4a"),
@@ -683,7 +689,9 @@ mod tests {
 
         // Restore a pre-upgrade meeting folder with audio and no ledger into the migrated library.
         let (_restored, _) = restore_meeting_without_ledger(&lib, "Restored pre-upgrade");
+        crate::library::reset_read_counters();
         let snap = activity::snapshot(&lib, &Idle, schema::now()).unwrap();
+        assert_eq!(crate::library::transcript_reads(), (0, 0));
         let row = snap
             .items
             .iter()
@@ -732,7 +740,9 @@ mod tests {
         let (_, audio) = make_meeting(&lib, "Restored audio", true);
         let backup = tmp.path().join("backup.m4a");
         fs::rename(&audio, &backup).unwrap();
+        crate::library::reset_read_counters();
         assert!(discover_notice(&lib, &config).unwrap().is_none());
+        assert_eq!(crate::library::transcript_reads(), (0, 0));
 
         fs::rename(backup, audio).unwrap();
         assert_eq!(
