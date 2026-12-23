@@ -1,7 +1,8 @@
-//! Standalone std-only subprocess for live watchdog and daemon tests.
-//! Compiled before supervision starts so interpreter initialization is not
-//! part of its silence.
+//! The fake worker of the live watchdog and daemon tests: the running test
+//! binary, started again for the ignored test below. The system has loaded and
+//! checked that file already, so a start adds only milliseconds of silence.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,44 @@ fn ended(eof: &Receiver<io::Result<()>>, period: Duration) -> io::Result<bool> {
     }
 }
 
-fn main() -> io::Result<()> {
-    let raw_args: Vec<_> = std::env::args().skip(1).collect();
+/// The program and first arguments that play `scenario`. The test harness
+/// prints two lines of its own first, which the daemon skips as unreadable.
+pub fn fake_worker(scenario: &[&str]) -> (PathBuf, Vec<OsString>) {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::live_timing_worker");
+    // On a single thread the harness would print the test's name on the same
+    // line as the first line of the scenario.
+    let harness = [
+        "--exact",
+        &test,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=2",
+        "--",
+    ];
+    let args = harness.iter().chain(scenario).map(OsString::from).collect();
+    (std::env::current_exe().unwrap(), args)
+}
+
+#[test]
+#[ignore = "the fake worker that other tests start"]
+fn live_timing_worker() {
+    let args: Vec<_> = std::env::args()
+        .skip_while(|arg| arg != "--")
+        .skip(1)
+        .collect();
+    if args.is_empty() {
+        return;
+    }
+    let played = play(&args);
+    if let Err(e) = &played {
+        eprintln!("fake worker: {e}");
+    }
+    // Ends here: the harness must not add its result to the worker's output.
+    std::process::exit(i32::from(played.is_err()));
+}
+
+fn play(raw_args: &[String]) -> io::Result<()> {
     let mut period_override: Option<Duration> = None;
     let mut busy_step_override: Option<u64> = None;
     let mut i = 0;
@@ -59,7 +96,7 @@ fn main() -> io::Result<()> {
     let args = &raw_args[i..];
     match args.first().map(String::as_str) {
         Some("warm-up") => {
-            // Launched once right after compilation, before any timing test.
+            // A worker that ends at once.
             return Ok(());
         }
         Some("profile-effect") => {
@@ -232,9 +269,10 @@ fn main() -> io::Result<()> {
                 Err(error) => return Err(error),
             };
             if first {
-                let mut helper = Command::new(std::env::current_exe()?);
+                let (program, harness) = fake_worker(&["gate-emit"]);
+                let mut helper = Command::new(program);
                 helper
-                    .arg("gate-emit")
+                    .args(harness)
                     .arg(gates.join(format!("{mode}.go")))
                     .arg(gates.join(format!("{mode}.abort")))
                     .args(late)

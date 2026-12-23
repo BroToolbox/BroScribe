@@ -772,7 +772,7 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
 }
 
 #[cfg(test)]
-#[path = "../tests/fixtures/compile_live_timing_worker.rs"]
+#[path = "../tests/fixtures/live_timing_worker.rs"]
 mod timing_fixture;
 
 /// Synthetic native-Rust children shared by the live protocol and daemon tests.
@@ -780,23 +780,20 @@ mod timing_fixture;
 pub(crate) mod test_support {
     use super::WorkerCommand;
 
-    /// Handle to the once-compiled, once-warmed std-only timing child.
+    /// The timing child: this test binary, started again.
     #[derive(Clone, Copy)]
-    pub(crate) struct TimingWorker {
-        program: &'static std::path::Path,
-    }
+    pub(crate) struct TimingWorker;
 
     impl TimingWorker {
         pub(crate) fn new() -> Self {
-            Self {
-                program: super::timing_fixture::compiled_live_timing_worker(),
-            }
+            Self
         }
 
         pub(crate) fn command(&self, args: &[&str]) -> WorkerCommand {
+            let (program, prefix) = super::timing_fixture::fake_worker(args);
             WorkerCommand {
-                program: self.program.to_path_buf(),
-                prefix: args.iter().map(|arg| (*arg).into()).collect(),
+                program,
+                prefix,
                 data_dir_override: None,
             }
         }
@@ -807,20 +804,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::TimingWorker;
     use super::*;
-
-    #[test]
-    fn fixture_finds_msvc_linker_beside_the_compiler() {
-        let git = tempfile::tempdir().unwrap();
-        let msvc = tempfile::tempdir().unwrap();
-        for path in [git.path().join("link.exe"), msvc.path().join("cl.exe")] {
-            std::fs::write(path, b"synthetic").unwrap();
-        }
-        let path = std::env::join_paths([git.path(), msvc.path()]).unwrap();
-        assert_eq!(timing_fixture::msvc_linker_on_path(&path), None);
-        let linker = msvc.path().join("link.exe");
-        std::fs::write(&linker, b"synthetic").unwrap();
-        assert_eq!(timing_fixture::msvc_linker_on_path(&path), Some(linker));
-    }
 
     fn frame(track: Track, start: u64, n: usize) -> LiveFrame {
         LiveFrame {
@@ -1360,61 +1343,67 @@ mod tests {
     /// when the worker exits right after the line and when it lingers.
     #[tokio::test]
     async fn record_live_terminal_worker_problem_is_unavailable_and_never_restarted() {
+        // Side by side: the supervisor looks at a worker once a second.
+        let mut cases = tokio::task::JoinSet::new();
+        for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
+            for mode in ["exit1", "exit0", "linger"] {
+                cases.spawn(check_terminal_problem(reason, mode));
+            }
+        }
+        cases.join_all().await;
+    }
+
+    async fn check_terminal_problem(reason: WorkerProblem, mode: &str) {
         let loading = LiveEvent::Loading {
             model: "synthetic".into(),
             elapsed_ms: 0,
         }
         .to_line()
         .unwrap();
+        let unavailable = LiveEvent::Unavailable { reason }.to_line().unwrap();
         let fixture = TimingWorker::new();
-        for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
-            let unavailable = LiveEvent::Unavailable { reason }.to_line().unwrap();
-            for mode in ["exit1", "exit0", "linger"] {
-                let spawns = tempfile::tempdir().unwrap();
-                let count = spawns.path().join("spawns");
-                let run = supervised(
-                    fixture.command(&[
-                        "terminal",
-                        count.to_str().unwrap(),
-                        mode,
-                        &loading,
-                        &unavailable,
-                    ]),
-                    LiveSettings {
-                        restart_backoff: Duration::from_millis(10),
-                        restart_backoff_max: Duration::from_millis(10),
-                        ..Default::default()
-                    },
-                    Some(fixture),
-                );
-                run.until(Duration::from_secs(10), |p| {
-                    matches!(p, PreviewState::Unavailable { .. })
-                })
-                .await;
-                let shown: Vec<PreviewState> =
-                    run.finish().await.into_iter().map(|(_, p)| p).collect();
-                let problems: Vec<&PreviewState> = shown
-                    .iter()
-                    .filter(|p| {
-                        matches!(
-                            p,
-                            PreviewState::Restarting { .. } | PreviewState::Unavailable { .. }
-                        )
-                    })
-                    .collect();
-                assert_eq!(
-                    problems,
-                    [&PreviewState::Unavailable { reason }],
-                    "{reason:?} {mode}: {shown:?}"
-                );
-                assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {mode}");
-                assert_eq!(
-                    std::fs::read_to_string(&count).unwrap(),
-                    "spawn\n",
-                    "{reason:?} {mode}"
-                );
-            }
-        }
+        let spawns = tempfile::tempdir().unwrap();
+        let count = spawns.path().join("spawns");
+        let run = supervised(
+            fixture.command(&[
+                "terminal",
+                count.to_str().unwrap(),
+                mode,
+                &loading,
+                &unavailable,
+            ]),
+            LiveSettings {
+                restart_backoff: Duration::from_millis(10),
+                restart_backoff_max: Duration::from_millis(10),
+                ..Default::default()
+            },
+            Some(fixture),
+        );
+        run.until(Duration::from_secs(10), |p| {
+            matches!(p, PreviewState::Unavailable { .. })
+        })
+        .await;
+        let shown: Vec<PreviewState> = run.finish().await.into_iter().map(|(_, p)| p).collect();
+        let problems: Vec<&PreviewState> = shown
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PreviewState::Restarting { .. } | PreviewState::Unavailable { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            problems,
+            [&PreviewState::Unavailable { reason }],
+            "{reason:?} {mode}: {shown:?}"
+        );
+        assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {mode}");
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap(),
+            "spawn\n",
+            "{reason:?} {mode}"
+        );
     }
 
     /// Before `ready`, warnings and unparseable lines are no sign of life:
