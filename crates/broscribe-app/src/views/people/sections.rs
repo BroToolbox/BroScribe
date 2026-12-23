@@ -21,6 +21,19 @@ fn sample_kind(kind: VoiceprintKind, cx: &App) -> &'static str {
     i18n::t(key, cx)
 }
 
+/// What a kept identification and a kept sample show in the same row.
+struct KeptRow<'a> {
+    label: String,
+    reason: String,
+    closer: Option<&'a ops::CloserPerson>,
+    /// Start of the playback keys.
+    key: String,
+    /// Start of the play buttons' IDs.
+    id: &'static str,
+    clips: [(&'static str, Key, Option<Clip>); 2],
+    meeting_id: Option<MeetingId>,
+}
+
 fn similarity_reason(below: usize, total: usize, cx: &App) -> String {
     let below = format::integer_in(i18n::locale(cx), below);
     i18n::fmt_plural(
@@ -730,128 +743,45 @@ impl PeopleView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let decision = &kept.decision;
+        let person = &decision.person_id;
         let meeting_title = kept
             .meeting_title
             .as_deref()
             .unwrap_or(i18n::t(Key::CommonUntitledMeeting, cx));
         let speaker_label = voice_label(decision.speaker_id, cx);
-        let label = format!("{speaker_label} · {meeting_title}");
-        let reason = similarity_reason(kept.recordings_below_floor, kept.reference_recordings, cx);
-        let closer_line = kept.closer_person.as_ref().map(|closer| {
-            crate::ui::format::closer_person_reason_in(&closer.person_name, closer.score, cx)
-        });
-        let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            self.kept_clip_button(
-                format!(
-                    "kept-{}-{}-{}-{}",
-                    decision.meeting_id, decision.speaker_id, suffix, ix
-                )
-                .into(),
-                format!("person-kept-{suffix}-{ix}").into(),
-                format!("person-kept-{suffix}-status-{ix}").into(),
-                action_label,
-                &label,
-                clip,
-                cx,
-            )
+        let occurrence = kept.occurrence_sample.as_ref();
+        let reference = kept.reference_clip.clone();
+        let row = KeptRow {
+            label: format!("{speaker_label} · {meeting_title}"),
+            reason: similarity_reason(kept.recordings_below_floor, kept.reference_recordings, cx),
+            closer: kept.closer_person.as_ref(),
+            key: format!("kept-{}-{}", decision.meeting_id, decision.speaker_id),
+            id: "person-kept",
+            clips: [
+                (
+                    "occurrence",
+                    Key::PeopleSectionPlayMeeting,
+                    occurrence.and_then(|source| clip_of(person, source)),
+                ),
+                (
+                    "reference",
+                    Key::PeopleSectionPlayReference,
+                    reference.or_else(|| clip_of(person, &kept.reference_sample)),
+                ),
+            ],
+            meeting_id: Some(decision.meeting_id.clone()),
         };
-        let person_id = decision.person_id.clone();
-        let meeting_id = decision.meeting_id.clone();
-        let open_meeting_id = decision.meeting_id.clone();
-        let speaker_id = decision.speaker_id;
-        div()
-            .id(("person-kept-row", ix))
-            .role(Role::ListItem)
-            .when(ix > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-            .p(kit::SPACE_2)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(text_line(
-                ("person-kept-label", ix),
-                Role::Label,
-                label.clone(),
-            ))
-            .child(muted(("person-kept-reason", ix), reason, cx))
-            .children(closer_line.map(|line| muted(("person-kept-closer", ix), line, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        kept.occurrence_sample
-                            .as_ref()
-                            .and_then(|src| clip_of(&decision.person_id, src))
-                            .map(|clip| {
-                                play_clip(
-                                    "occurrence",
-                                    i18n::t(Key::PeopleSectionPlayMeeting, cx),
-                                    clip,
-                                )
-                            }),
-                    )
-                    .children(
-                        kept.reference_clip
-                            .clone()
-                            .or_else(|| clip_of(&decision.person_id, &kept.reference_sample))
-                            .map(|clip| {
-                                play_clip(
-                                    "reference",
-                                    i18n::t(Key::PeopleSectionPlayReference, cx),
-                                    clip,
-                                )
-                            }),
-                    )
-                    .child(
-                        button(
-                            ("person-kept-reopen", ix),
-                            i18n::t(Key::PeopleSectionReopen, cx),
-                            can_mutate,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.reopen_kept_check(
-                                    person_id.clone(),
-                                    Some(meeting_id.clone()),
-                                    Some(speaker_id),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .small()
-                        .accessibility_label(i18n::fmt(
-                            Key::PeopleSectionReopenLabel,
-                            &[("label", &label)],
-                            cx,
-                        )),
-                    )
-                    .child(
-                        button(
-                            ("person-kept-meeting", ix),
-                            i18n::t(Key::PeopleSectionOpenMeeting, cx),
-                            true,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.open_meeting(open_meeting_id.clone(), cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .small()
-                        .accessibility_label(i18n::fmt(
-                            Key::PeopleSectionOpenLabel,
-                            &[("label", &label)],
-                            cx,
-                        )),
-                    ),
-            )
+        let decision = decision.clone();
+        let reopen = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.reopen_kept_check(
+                decision.person_id.clone(),
+                Some(decision.meeting_id.clone()),
+                Some(decision.speaker_id),
+                window,
+                cx,
+            );
+        };
+        self.kept_row(ix, row, can_mutate, reopen, cx)
     }
 
     fn kept_sample_row(
@@ -877,24 +807,58 @@ impl PeopleView {
             }
             None => kind.to_owned(),
         };
-        let reason = similarity_reason(kept.recordings_below_floor, kept.reference_recordings, cx);
-        let closer_line = kept.closer_person.as_ref().map(|closer| {
+        let (person_id, sample_id) = (kept.person_id.clone(), kept.sample_id.clone());
+        let sample = kept.source_clip.clone();
+        let reference = kept.reference_clip.clone();
+        let row = KeptRow {
+            label,
+            reason: similarity_reason(kept.recordings_below_floor, kept.reference_recordings, cx),
+            closer: kept.closer_person.as_ref(),
+            key: format!("kept-sample-{sample_id}"),
+            id: "person-kept-sample",
+            clips: [
+                (
+                    "sample",
+                    Key::PeopleSectionPlaySample,
+                    sample.or_else(|| clip_of(&person_id, &kept.source)),
+                ),
+                (
+                    "reference",
+                    Key::PeopleSectionPlayReference,
+                    reference.or_else(|| clip_of(&person_id, &kept.reference_sample)),
+                ),
+            ],
+            meeting_id: kept.source.meeting_id.clone(),
+        };
+        let reopen = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.reopen_sample_outlier(person_id.clone(), sample_id.clone(), window, cx);
+        };
+        self.kept_row(ix, row, can_mutate, reopen, cx)
+    }
+
+    fn kept_row(
+        &self,
+        ix: usize,
+        kept: KeptRow<'_>,
+        can_mutate: bool,
+        reopen: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let label = &kept.label;
+        let closer_line = kept.closer.map(|closer| {
             crate::ui::format::closer_person_reason_in(&closer.person_name, closer.score, cx)
         });
-        let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            self.kept_clip_button(
-                format!("kept-sample-{}-{suffix}-{ix}", kept.sample_id).into(),
-                format!("person-kept-sample-{suffix}-{ix}").into(),
-                format!("person-kept-sample-{suffix}-status-{ix}").into(),
-                action_label,
-                &label,
-                clip,
+        let clips = kept.clips.into_iter().filter_map(|(part, action, clip)| {
+            Some(self.kept_clip_button(
+                format!("{}-{part}-{ix}", kept.key).into(),
+                format!("{}-{part}-{ix}", kept.id).into(),
+                format!("{}-{part}-status-{ix}", kept.id).into(),
+                i18n::t(action, cx),
+                label,
+                clip?,
                 cx,
-            )
-        };
-        let person_id = kept.person_id.clone();
-        let sample_id = kept.sample_id.clone();
-        let open_meeting_id = kept.source.meeting_id.clone();
+            ))
+        });
         div()
             .id(("person-kept-row", ix))
             .role(Role::ListItem)
@@ -910,7 +874,7 @@ impl PeopleView {
                 Role::Label,
                 label.clone(),
             ))
-            .child(muted(("person-kept-reason", ix), reason, cx))
+            .child(muted(("person-kept-reason", ix), kept.reason, cx))
             .children(closer_line.map(|line| muted(("person-kept-closer", ix), line, cx)))
             .child(
                 div()
@@ -918,50 +882,24 @@ impl PeopleView {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .children(
-                        kept.source_clip
-                            .clone()
-                            .or_else(|| clip_of(&kept.person_id, &kept.source))
-                            .map(|clip| {
-                                play_clip("sample", i18n::t(Key::PeopleSectionPlaySample, cx), clip)
-                            }),
-                    )
-                    .children(
-                        kept.reference_clip
-                            .clone()
-                            .or_else(|| clip_of(&kept.person_id, &kept.reference_sample))
-                            .map(|clip| {
-                                play_clip(
-                                    "reference",
-                                    i18n::t(Key::PeopleSectionPlayReference, cx),
-                                    clip,
-                                )
-                            }),
-                    )
+                    .children(clips)
                     .child(
                         button(
                             ("person-kept-reopen", ix),
                             i18n::t(Key::PeopleSectionReopen, cx),
                             can_mutate,
                             cx,
-                            move |this: &mut Self, window, cx| {
-                                this.reopen_sample_outlier(
-                                    person_id.clone(),
-                                    sample_id.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
+                            reopen,
                         )
                         .outline()
                         .small()
                         .accessibility_label(i18n::fmt(
                             Key::PeopleSectionReopenLabel,
-                            &[("label", &label)],
+                            &[("label", label)],
                             cx,
                         )),
                     )
-                    .children(open_meeting_id.map(|meeting_id| {
+                    .children(kept.meeting_id.map(|meeting_id| {
                         button(
                             ("person-kept-meeting", ix),
                             i18n::t(Key::PeopleSectionOpenMeeting, cx),
@@ -978,7 +916,7 @@ impl PeopleView {
                         .small()
                         .accessibility_label(i18n::fmt(
                             Key::PeopleSectionOpenLabel,
-                            &[("label", &label)],
+                            &[("label", label)],
                             cx,
                         ))
                     })),
