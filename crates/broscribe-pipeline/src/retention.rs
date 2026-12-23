@@ -3067,6 +3067,69 @@ mod tests {
         );
     }
 
+    /// Only its own profile can queue a saved voice request. Merging from
+    /// another one would void it, and the recording would go with it.
+    #[test]
+    fn merging_waits_for_a_voice_request_of_another_profile() {
+        use broscribe_core::{ops, queue::ConfirmationRequest};
+
+        let mut fx = Fixture::new();
+        let id = import(&fx, "two-profiles.wav", 0, Handling::Copy, None);
+        let model = fx.config.profile.speaker_embedding.clone();
+        let speakers = fx.lib.load_meeting(&id).unwrap().speakers;
+        let (named, other) = (speakers[0].id, speakers[1].id);
+        let outcome = ops::with_index(&fx.lib, |tx, index| {
+            ops::name_and_queue(tx, index, &id, named, "Ana Example", &model)
+        })
+        .unwrap();
+        // As if that writer, on another profile, died before it asked the queue.
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.get(&outcome.confirm_job_id.unwrap()).unwrap();
+        let request: ConfirmationRequest = serde_json::from_value(serde_json::json!({
+            "key": job.key,
+            "revision": job.input["publication_revision"],
+            "input": job.input,
+            "profile": "another-profile",
+        }))
+        .unwrap();
+        fs::remove_dir_all(queue.job_dir(&job.id)).unwrap();
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.pending_confirmations.push(request);
+                    Ok(())
+                })
+            })
+            .unwrap();
+
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: true,
+        };
+        let fence = ops::SpeakerFence::of(&fx.lib.load_meeting(&id).unwrap());
+        let (automatic, merged) = ops::with_index(&fx.lib, |tx, index| {
+            let origin = schema::GroupOrigin::User;
+            Ok((
+                ops::auto_group_meeting(tx, index, &id, &model, None)?.skipped,
+                ops::group_speakers(
+                    tx,
+                    index,
+                    &id,
+                    named,
+                    &[other],
+                    origin,
+                    &fence,
+                    &model,
+                    None,
+                ),
+            ))
+        })
+        .unwrap();
+        run(&fx, None, false);
+        assert_eq!(state(&fx, &id), RecordingState::Available);
+        assert_eq!(merged.unwrap_err().code(), "library_busy");
+        assert!(automatic.is_some());
+    }
+
     #[test]
     fn confirmed_retention_reports_a_changed_second_plan_and_untouched_targets() {
         let mut fx = Fixture::new();

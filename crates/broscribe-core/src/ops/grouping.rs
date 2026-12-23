@@ -1178,11 +1178,14 @@ fn auto_group_meeting_inner(
     out.speakers_after = out.speakers_before;
     // As `editable_meeting`; the jobs read before do not list these.
     let queued = !meeting.pending_confirmations.is_empty();
-    if queued {
+    let waiting = if queued {
         let mut saved = tx.load_meeting(meeting_id)?;
-        crate::queue::dispatch_confirmations(tx, &mut saved)?;
-    }
+        super::queue_saved_requests(tx, &mut saved).err()
+    } else {
+        None
+    };
     let editable_err = match meeting.processing.status {
+        ProcessingStatus::Done if waiting.is_some() => waiting,
         ProcessingStatus::Done => match active_jobs.filter(|_| !queued) {
             Some(snapshot) => snapshot
                 .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])

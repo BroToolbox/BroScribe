@@ -3080,17 +3080,17 @@ fn save_confirmed_samples(
         }
         n += 1;
     }
+    let target = publication.finished_target(meeting)?;
     // Only retire the fallback if an authorized turn survived both
     // individual sample removals and the profile's size limit.
     if replacing_centroid && !vps.embeddings.iter().any(|p| replacements.contains(&p.id)) {
-        return Ok(("0 voice samples confirmed".into(), None));
+        return Ok(("0 voice samples confirmed".into(), target));
     }
     let message = format!("{n} voice samples confirmed");
-    let target = publication.finished_target(meeting)?;
     if &vps == before {
-        // A single clean turn is the audio naming already saved as its
-        // fallback: nothing to learn, and nothing left to keep it for.
-        return Ok((message, target.filter(|_| n > 0)));
+        // Already saved, or no room for it: nothing to learn, and nothing
+        // left to keep the recording for.
+        return Ok((message, target));
     }
     // Only a durable evidence change can request a recheck.
     let unchanged = publication.current_target(meeting)?;
@@ -12999,19 +12999,26 @@ mod follow_up_tests {
             .write(|tx| {
                 tx.save_person(&person)?;
                 tx.save_voiceprints(&existing)?;
-                let (message, _) = save_confirmed_samples(
-                    tx,
-                    &meeting,
-                    &model,
-                    existing.clone(),
-                    &existing,
-                    vec![candidate],
-                    &ConfirmationPublication {
-                        preserve_existing_samples: true,
-                        ..Default::default()
-                    },
-                )?;
-                assert_eq!(message, "0 voice samples confirmed");
+                // Also when the job would have replaced the naming's fallback.
+                let mut with_fallback = existing.clone();
+                with_fallback.embeddings.push(candidate.clone());
+                for before in [&existing, &with_fallback] {
+                    let (message, target) = save_confirmed_samples(
+                        tx,
+                        &meeting,
+                        &model,
+                        existing.clone(),
+                        before,
+                        vec![candidate.clone()],
+                        &ConfirmationPublication {
+                            preserve_existing_samples: true,
+                            publication_revision: Some(TranscriptRevision::capture(&meeting)?),
+                            ..Default::default()
+                        },
+                    )?;
+                    assert_eq!(message, "0 voice samples confirmed");
+                    assert!(target.is_some(), "the recording need not wait");
+                }
                 Ok(())
             })
             .unwrap();

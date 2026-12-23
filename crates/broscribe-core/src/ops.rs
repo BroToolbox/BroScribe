@@ -571,7 +571,7 @@ pub(crate) fn editable_meeting(
 ) -> Result<Meeting> {
     let mut meeting = processed_meeting(tx, meeting_id, what)?;
     if matches!(busy, EditBusy::AnyMeetingJob | EditBusy::ExceptVectors) {
-        queue::dispatch_confirmations(tx, &mut meeting)?;
+        queue_saved_requests(tx, &mut meeting)?;
     }
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
@@ -587,6 +587,20 @@ pub(crate) fn editable_meeting(
         }
     }
     Ok(meeting)
+}
+
+/// Queues the voice requests the meeting still keeps. One that stays, which
+/// only its own profile can queue, makes the meeting as busy as its job would.
+fn queue_saved_requests(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
+    queue::dispatch_confirmations(tx, meeting)?;
+    if meeting.pending_confirmations.is_empty() {
+        return Ok(());
+    }
+    Err(Error::LibraryBusy(format!(
+        "{} (voice samples requested by another profile are waiting; try again when it has \
+         learned them)",
+        meeting.id
+    )))
 }
 
 /// The meeting, if its processing is done.
@@ -2255,7 +2269,9 @@ fn name_speaker_locked(
         && let Err(error) = index.upsert_person(tx, &person)
     {
         tracing::warn!(code = error.code(), "name saved; index refresh failed");
-        followup_warnings.push("index_refresh_failed");
+        if !followup_warnings.contains(&"index_refresh_failed") {
+            followup_warnings.push("index_refresh_failed");
+        }
     }
     let changed = created
         || review_cleared
