@@ -2147,6 +2147,25 @@ fn mcp_permission_commands_fail_like_the_cli_when_no_app_is_running() {
     });
 }
 
+/// One second of sound for the two asked: the check ends at its deadline and
+/// reports what it heard.
+#[test]
+fn mcp_microphone_check_reports_too_little_sound_like_the_cli() {
+    fn short(root: &Path) -> Deps {
+        let mut deps = deps(root);
+        deps.mic = Box::new(FakeMicCapture::new(16_000));
+        deps
+    }
+    with_parity_deps(short, |client, root, _| async move {
+        // Side by side: each waits four seconds.
+        let cli = std::thread::spawn(move || cli_on(&short(&root), None, &["setup", "mic-test"]));
+        let answer = ok(&client, "check_microphone", json!({})).await;
+        assert_eq!(answer["status"], "good_level", "{answer}");
+        assert_eq!(cli.join().unwrap(), (0, answer));
+        client.cancel().await.unwrap();
+    });
+}
+
 #[test]
 fn dictation_status_requires_opt_in_and_reports_an_unavailable_daemon() {
     use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
