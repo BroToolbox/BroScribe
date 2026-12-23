@@ -4824,12 +4824,11 @@ impl Render for TranscriptView {
                 // follow footer updates after release, using the final offset.
                 if panel.upgrade().is_some_and(|p| {
                     let p = p.read(cx);
-                    let dragging = state_for_scroll.is_scrollbar_dragging();
-                    if dragging {
+                    if !p.reveal_transcript_selection {
                         p.follow_from_end();
                     }
                     p.reveal_transcript_selection
-                        || (!dragging
+                        || (!state_for_scroll.is_scrollbar_dragging()
                             && p.following_visible != state_for_scroll.is_following_tail())
                 }) {
                     window.defer(cx, move |_, cx| {

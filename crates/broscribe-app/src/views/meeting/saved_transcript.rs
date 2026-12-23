@@ -3471,16 +3471,28 @@ impl MeetingView {
                     let spoken = spoken_position_in(locale, at);
                     let stamp = format_clock(at);
                     let name = marker.label(locale, spoken.clone());
-                    type Run = dyn Fn(&mut MeetingView, &mut Window, &mut Context<MeetingView>);
                     let action = |button: Button, icon, verb| {
                         let verb = i18n::t_in(locale, verb);
                         let name = format!("{verb} · {name}");
                         let button = button.icon(icon).ghost().small().tooltip(verb);
                         button.accessibility_label(name)
                     };
-                    let show: Box<Run> =
-                        Box::new(move |this, window, cx| this.show_marker(index, window, cx));
-                    let show = button(("marker-show", index), "", true, cx, show);
+                    let show = button(("marker-show", index), "", true, cx, move |this, w, cx| {
+                        this.show_marker(index, w, cx);
+                    });
+                    let mark = ops::bookmark(at, marker.text.as_deref());
+                    let trash = button(
+                        ("marker-remove", index),
+                        "",
+                        true,
+                        cx,
+                        move |this, w, cx| {
+                            this.edit_bookmark(EditTarget::Bookmarks, mark.clone(), w, cx);
+                        },
+                    );
+                    let remove = action(trash, IconName::Trash, Key::PanelControlsRemove);
+                    let reason = i18n::t_in(locale, Key::ActionsMeetingBusy);
+                    let remove = kit::disable_with_reason(remove, busy, reason, cx);
                     let time = if matches!(self.playable(), Playable::Nothing) {
                         div()
                             .text_role(TextRole::Caption)
@@ -3554,17 +3566,7 @@ impl MeetingView {
                             IconName::List,
                             Key::MeetingVoiceShowTranscript,
                         ))
-                        .when(!marker.is_note(), |row| {
-                            let mark = ops::bookmark(at, marker.text.as_deref());
-                            let run: Box<Run> = Box::new(move |this, window, cx| {
-                                let target = EditTarget::Bookmarks;
-                                this.edit_bookmark(target, mark.clone(), window, cx)
-                            });
-                            let remove = button(("marker-remove", index), "", true, cx, run);
-                            let remove = action(remove, IconName::Trash, Key::PanelControlsRemove);
-                            let reason = i18n::t_in(locale, Key::ActionsMeetingBusy);
-                            row.child(kit::disable_with_reason(remove, busy, reason, cx))
-                        })
+                        .children((!marker.is_note()).then_some(remove))
                 }));
             kit::stack().items_stretch().child(list).children(status)
         })
@@ -3588,7 +3590,7 @@ impl MeetingView {
 
     /// Asks for the optional label of a bookmark at this line. The dialog
     /// keeps the text, and cannot be left, until its save has ended.
-    fn bookmark_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn bookmark_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let editing = self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
         let open = self.dialog_open() || window.has_active_dialog(cx);
         if open || editing || self.translation.active() || !self.finished() {
@@ -3621,7 +3623,7 @@ impl MeetingView {
                 |label| Input::new(&input).aria_label(label).disabled(saving),
                 cx,
             );
-            let (save, closed) = (view.clone(), view.clone());
+            let (save, left, closed) = (view.clone(), view.clone(), view.clone());
             let (target, line, input) = (target.clone(), target.clone(), input.clone());
             dialog
                 // BroScribe's dialogs stand on the popover ground, not the desk.
@@ -3638,7 +3640,8 @@ impl MeetingView {
                     });
                     false
                 })
-                .on_cancel(move |_, _, _| !saving)
+                // The save may have started after this was drawn.
+                .on_cancel(move |_, _, cx| left.upgrade().is_none_or(|v| v.read(cx).busy.is_none()))
                 .on_close(move |_, _, cx| {
                     let _ = closed.update(cx, |view, cx| {
                         view.bookmark_dialog = None;
@@ -3674,6 +3677,7 @@ impl MeetingView {
         let id = self.meeting_id.clone();
         let remove = target == EditTarget::Bookmarks;
         let history_target = target.clone();
+        let own = self.bookmark_dialog;
         self.run_write_then(
             target,
             Key::MeetingWaitSave,
@@ -3681,17 +3685,18 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    ops::edit_bookmark(tx, index, &id, &mark, remove)
+                    ops::edit_bookmark(tx, index, &id, &mark, remove, None)
                 })
             },
             move |view, result, window, cx| match result {
-                Ok((mark, warnings)) => {
-                    view.remember_bookmark(history_target, mark, remove);
+                Ok((mark, copies, warnings)) => {
+                    view.remember_bookmark(history_target, mark, copies, remove);
                     if remove {
                         // The button that had the focus goes with its row.
                         view.about_section_focus[about::Section::Timeline as usize]
                             .focus(window, cx);
-                    } else if let Some(dialog) = view.bookmark_dialog.take() {
+                    } else if let Some(dialog) = view.bookmark_dialog.take_if(|id| Some(*id) == own)
+                    {
                         window.close_dialog_by_id(dialog, cx);
                     }
                     let saved = Key::SettingsSummariesInstructionsSaved;

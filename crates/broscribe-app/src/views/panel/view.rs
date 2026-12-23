@@ -746,7 +746,6 @@ impl RecordingPanel {
             let panel = panel.clone();
             cx.defer(move |cx| {
                 let _ = panel.update(cx, |panel, cx| {
-                    panel.follow_from_end();
                     let following = panel.transcript.is_following_tail();
                     if panel.following_visible != following {
                         panel.following_visible = following;
@@ -995,9 +994,6 @@ impl RecordingPanel {
         {
             if followed {
                 self.transcript.set_follow_mode(FollowMode::Tail);
-            } else {
-                // The user was reading earlier lines.
-                self.follow_from_end();
             }
             changed = true;
         }
@@ -1048,13 +1044,17 @@ impl RecordingPanel {
         self.transcript_view.update(cx, |_, cx| cx.notify());
     }
 
-    /// Leaves the view where it is, to follow again once the user scrolls
-    /// back to the bottom. Not while a naming picker holds it.
+    /// Leaves the view where it is, to follow again once the user is back at
+    /// the end in any way. A list that may follow does so as soon as nothing is
+    /// below the view, so a bookmark shown there waits for the next line. Not
+    /// while a naming picker holds the view.
     pub(super) fn follow_from_end(&self) {
-        if self.live_naming.is_none() && !self.transcript.is_following_tail() {
-            let top = self.transcript.logical_scroll_top();
-            self.transcript.set_follow_mode(FollowMode::Tail);
-            self.transcript.scroll_to(top);
+        let list = &self.transcript;
+        let below = list.max_offset_for_scrollbar() + list.scroll_px_offset_for_scrollbar();
+        if self.live_naming.is_none() && !list.is_following_tail() && below.y > px(1.) {
+            let top = list.logical_scroll_top();
+            list.set_follow_mode(FollowMode::Tail);
+            list.scroll_to(top);
         }
     }
 
@@ -1152,7 +1152,6 @@ impl RecordingPanel {
                 let page = self.transcript_page.get();
                 self.transcript
                     .scroll_by(if key == "pageup" { -page } else { page });
-                self.follow_from_end();
                 self.refresh_transcript_view(cx);
                 cx.stop_propagation();
                 return;

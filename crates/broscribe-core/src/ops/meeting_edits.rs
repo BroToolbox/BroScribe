@@ -275,34 +275,53 @@ pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
     Bookmark { at_s, label }
 }
 
-/// The bookmark with this label at exactly this time, else the only one in
-/// the same millisecond, which is what `meeting timeline` prints.
+/// The bookmark with this typed label at exactly this time, else the only one
+/// in the same millisecond, which is what `meeting timeline` prints.
 fn find_bookmark(marks: &[Bookmark], mark: &Bookmark) -> Option<usize> {
     let ms = |at_s: f64| (at_s * 1000.0).round();
-    let shown = |mark: &Bookmark| bookmark(ms(mark.at_s), mark.label.as_deref());
-    let mut near = (0..marks.len()).filter(|&i| shown(&marks[i]) == shown(mark));
+    let mut near = (0..marks.len()).filter(|&i| {
+        ms(marks[i].at_s) == ms(mark.at_s)
+            && bookmark(0.0, marks[i].label.as_deref()).label == mark.label
+    });
     let exact = near.clone().find(|&i| marks[i].at_s == mark.at_s);
     exact.or(near.next().filter(|_| near.next().is_none()))
 }
 
 /// Adds this bookmark to a finished meeting or, with `remove`, takes it away.
-/// Undo is the opposite call. Until the meeting is finished, the recording
-/// journal is the only source. Results stay current: the next one reads the
-/// bookmarks as they are. Returns the bookmark and what failed after the save.
+/// Until the meeting is finished, the recording journal is the only source.
+/// Results stay current: the next one reads the bookmarks as they are.
+/// Returns the bookmark, how many there are like it, itself included, and
+/// what failed after the save. Undo is the opposite call with that number as
+/// `copies`: it takes this very bookmark, and only while the number is right.
 pub fn edit_bookmark(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     id: &MeetingId,
     mark: &Bookmark,
     remove: bool,
-) -> Result<(Bookmark, Vec<&'static str>)> {
-    let mut meeting = super::processed_meeting(tx, id, "changing its bookmarks")?;
-    let mark = if remove {
-        let found = find_bookmark(&meeting.bookmarks, mark).ok_or_else(|| Error::Service {
-            code: "bookmark_changed",
-            message: "There is no single bookmark at this position with this label.".into(),
-        })?;
-        meeting.bookmarks.remove(found)
+    copies: Option<usize>,
+) -> Result<(Bookmark, usize, Vec<&'static str>)> {
+    let changed = || Error::Service {
+        code: "bookmark_changed",
+        message: "There is no such bookmark, or there is more than one.".into(),
+    };
+    let mut meeting = match super::processed_meeting(tx, id, "changing its bookmarks") {
+        Err(Error::NotFound(_)) if copies.is_some() => return Err(changed()),
+        meeting => meeting?,
+    };
+    let marks = &mut meeting.bookmarks;
+    let mark = match copies {
+        None if remove => marks[find_bookmark(marks, mark).ok_or_else(changed)?].clone(),
+        _ => mark.clone(),
+    };
+    // Saving a time and reading it back can change its last bit.
+    let same = |b: &Bookmark| (b.at_s - mark.at_s).abs() < 1e-9 && b.label == mark.label;
+    let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
+    if copies.is_some_and(|copies| copies != like) {
+        return Err(changed());
+    }
+    if remove {
+        marks.remove(marks.iter().position(same).ok_or_else(changed)?);
     } else {
         let ends = meeting.segments.iter().map(|s| s.end);
         if !(0.0..=ends.fold(meeting.duration_s, f64::max)).contains(&mark.at_s) {
@@ -310,12 +329,11 @@ pub fn edit_bookmark(
                 "The bookmark must be within the recording.".into(),
             ));
         }
-        let at = meeting.bookmarks.partition_point(|b| b.at_s <= mark.at_s);
-        meeting.bookmarks.insert(at, mark.clone());
-        mark.clone()
-    };
+        let at = marks.partition_point(|b| b.at_s <= mark.at_s);
+        marks.insert(at, mark.clone());
+    }
     let warnings = super::publish_and_index(tx, index, &mut meeting)?;
-    Ok((mark, warnings))
+    Ok((mark, like, warnings))
 }
 
 /// Largest Saved Notes body, in bytes.

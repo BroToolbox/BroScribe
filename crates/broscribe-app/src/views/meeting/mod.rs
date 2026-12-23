@@ -17230,10 +17230,7 @@ mod lane_tests {
         open(visual);
         visual.simulate_input("Second");
         visual.update(|window, cx| {
-            window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
-        });
-        visual.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
             window.dispatch_action(Box::new(Cancel), cx);
         });
         meeting.update_in(visual, |view, window, cx| {

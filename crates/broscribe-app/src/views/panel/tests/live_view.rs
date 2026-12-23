@@ -305,18 +305,40 @@ mod cases {
             })
         };
         let stays = top(visual);
-        speak(visual, 81..110);
+        speak(visual, 81..90);
         assert_eq!(top(visual), stays);
-        // Scrolling back to the end follows again.
+        // Back at the end in any way, it follows again.
         let list = panel.read_with(visual, |panel, _| panel.transcript.clone());
-        visual.simulate_keystrokes("pagedown pagedown pagedown pagedown");
-        crate::ui::kit::dialog_gate::draw(visual);
-        assert!(list.is_following_tail());
-        click(visual, "live-bookmark-2");
-        speak(visual, 110..120);
-        assert!(!list.is_following_tail());
-        crate::ui::kit::wheel_to_edge(visual, &list, true);
-        assert!(list.is_following_tail());
+        for (way, seconds) in [90..95, 95..100, 100..105, 105..120]
+            .into_iter()
+            .enumerate()
+        {
+            match way {
+                0 => visual.simulate_keystrokes("pagedown pagedown pagedown pagedown"),
+                1 => crate::ui::kit::wheel_to_edge(visual, &list, true),
+                2 => {
+                    // Straight after the jump, without a new line.
+                    click(visual, "live-bookmark-2");
+                    visual.simulate_keystrokes(&["down"; 20].join(" "));
+                }
+                _ => {
+                    let bar = list.viewport_bounds();
+                    let end = gpui::point(bar.right() - px(7.), bar.bottom() - px(2.));
+                    visual.simulate_mouse_move(end, None, gpui::Modifiers::none());
+                    visual.simulate_click(end, gpui::Modifiers::none());
+                }
+            }
+            crate::ui::kit::dialog_gate::draw(visual);
+            assert!(list.is_following_tail(), "{way}");
+            // From there, or from the start for the track, back to the mark.
+            if way == 2 {
+                go(visual);
+            } else {
+                click(visual, "live-bookmark-2");
+            }
+            speak(visual, seconds);
+            assert!(!list.is_following_tail(), "{way}");
+        }
         go(visual);
 
         // An open naming picker closes, so the keys reach the transcript.
@@ -344,6 +366,28 @@ mod cases {
             }),
             "This part is no longer in the live transcript."
         );
+    }
+
+    #[gpui::test]
+    fn a_live_bookmark_drawn_for_an_earlier_recording_does_nothing(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let mark = json!({"number": 1, "at_s": 2., "kind": "bookmark", "text": ""});
+        h.event(visual, recording_with_marks("s1", json!([mark])));
+        let position = visual.debug_bounds("live-bookmark-1").unwrap().center();
+        visual.simulate_mouse_down(position, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual.update(|window, cx| {
+            h.daemon
+                .update(cx, |daemon, cx| daemon.received(recording("s2"), cx));
+            let up = gpui::MouseUpEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+            assert_eq!(panel.read(cx).transcript_selected, None);
+        });
     }
 
     #[gpui::test]

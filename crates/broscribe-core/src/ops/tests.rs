@@ -8319,7 +8319,8 @@ fn bookmark_edits_leave_results_and_jobs_alone_and_their_undo_is_the_opposite() 
     .unwrap();
     let edit = |mark: &schema::Bookmark, remove: bool| {
         with_index(&lib, |tx, index| {
-            edit_bookmark(tx, index, &mid(MA), mark, remove)
+            edit_bookmark(tx, index, &mid(MA), mark, remove, None)
+                .map(|(mark, _, warnings)| (mark, warnings))
         })
     };
     let shown = || {
@@ -8383,7 +8384,8 @@ fn the_bookmark_removed_is_the_one_meant_or_none() {
     let (_tmp, lib) = setup(Vec::new(), vec![m]);
     let remove = |at_s: f64| {
         with_index(&lib, |tx, index| {
-            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), true).map(|(b, _)| b.at_s)
+            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), true, None)
+                .map(|(b, ..)| b.at_s)
         })
         .ok()
     };
@@ -8394,6 +8396,48 @@ fn the_bookmark_removed_is_the_one_meant_or_none() {
     assert_eq!(remove(1.001), Some(1.0012));
     assert_eq!(remove(7.345), Some(7.3451234));
     assert_eq!(remove(2.001), None);
+}
+
+#[test]
+fn undo_of_a_bookmark_takes_that_very_one_or_none() {
+    // Saving this time and reading it back changes its last bit.
+    let long = 1_234.567_890_123_456_7;
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.duration_s = 2000.0;
+    m.bookmarks = [1.0, 1.0012, long].map(|at_s| bookmark(at_s, None)).into();
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let edit = |at_s: f64, remove, copies| {
+        with_index(&lib, |tx, index| {
+            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), remove, copies)
+                .map(|(_, copies, _)| copies)
+        })
+        .map_err(|e| e.code().to_owned())
+    };
+    let shown = || {
+        let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
+        marks.iter().map(|mark| mark.at_s).collect::<Vec<_>>()
+    };
+    let changed = Err("bookmark_changed".to_owned());
+
+    // Added and removed elsewhere: not the one beside it.
+    assert_eq!(edit(1.001, false, None), Ok(1));
+    edit(1.001, true, None).unwrap();
+    let before = std::fs::read(lib.meeting_dir(&mid(MA)).unwrap().join("meeting.json")).unwrap();
+    assert_eq!(edit(1.001, true, Some(1)), changed);
+    // Removed and restored elsewhere: not a second one.
+    assert_eq!(edit(1.0, false, Some(1)), changed);
+    let after = std::fs::read(lib.meeting_dir(&mid(MA)).unwrap().join("meeting.json")).unwrap();
+    assert_eq!(before, after);
+
+    // One of two alike comes back, and goes again.
+    assert_eq!(edit(1.0, false, None), Ok(2));
+    assert_eq!(edit(1.0, true, None), Ok(2));
+    assert_eq!(edit(1.0, false, Some(2)), Ok(2));
+    assert_eq!(edit(1.0, true, Some(2)), Ok(2));
+    assert_eq!(edit(long, true, Some(1)), Ok(1));
+    assert_eq!(edit(long, false, Some(1)), Ok(1));
+    assert_eq!(edit(long, true, Some(1)), Ok(1));
+    assert_eq!(shown(), [1.0, 1.0012]);
 }
 
 // ---- "N speakers to check" ----

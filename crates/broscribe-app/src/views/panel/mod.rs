@@ -9338,6 +9338,9 @@ mod tests {
         assert!(list.is_scrollbar_dragging());
         vcx.simulate_mouse_move(center, MouseButton::Left, Modifiers::none());
         assert!(!list.is_following_tail());
+        // A drag draws at most once per frame.
+        vcx.executor().advance_clock(Duration::from_millis(50));
+        vcx.run_until_parked();
         // The follow footer must not shrink the scrollbar mid-drag.
         crate::ui::kit::dialog_gate::draw(vcx);
         assert_eq!(list.viewport_bounds().size, bar.size);

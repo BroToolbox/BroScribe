@@ -64,8 +64,8 @@ enum Operation {
     Fields(FieldEdit),
     Identity(Box<ops::ReviewEdit>),
     RecordingKeep(Box<Recording>),
-    /// Whether the edit removed it.
-    Bookmark(Bookmark, bool),
+    /// How many were like it, and whether the edit removed it.
+    Bookmark(Bookmark, usize, bool),
 }
 
 #[derive(Clone)]
@@ -362,11 +362,17 @@ impl MeetingView {
         Some(receipt)
     }
 
-    pub(super) fn remember_bookmark(&mut self, target: EditTarget, mark: Bookmark, removed: bool) {
+    pub(super) fn remember_bookmark(
+        &mut self,
+        target: EditTarget,
+        mark: Bookmark,
+        copies: usize,
+        removed: bool,
+    ) {
         let step = Step::new(
             target,
             MeetingEditKind::Bookmark,
-            Operation::Bookmark(mark, removed),
+            Operation::Bookmark(mark, copies, removed),
         );
         self.undo_edits.push(step);
         self.redo_edits.clear();
@@ -443,11 +449,13 @@ impl MeetingView {
                     Operation::Identity(edit) => edit
                         .replay_with_followup(lib, redo)
                         .map(|vector_err| (None, vector_err)),
-                    Operation::Bookmark(mark, removed) => ops::with_index(lib, |tx, index| {
-                        let edit = ops::edit_bookmark(tx, index, &id, mark, *removed == redo)?;
-                        warnings = edit.1;
-                        Ok((None, None))
-                    }),
+                    Operation::Bookmark(mark, like, removed) => {
+                        ops::with_index(lib, |tx, index| {
+                            let (remove, copies) = (*removed == redo, Some(*like));
+                            warnings = ops::edit_bookmark(tx, index, &id, mark, remove, copies)?.2;
+                            Ok((None, None))
+                        })
+                    }
                     Operation::RecordingKeep(_) => {
                         unreachable!("recording history uses its checked write")
                     }

@@ -358,8 +358,8 @@ pub(super) fn bookmark(
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
     let mark = ops::bookmark(parse_clock(at)?, label);
-    let (mark, warnings) = ops::with_index(&lib, |tx, index| {
-        ops::edit_bookmark(tx, index, &id, &mark, remove)
+    let (mark, _, warnings) = ops::with_index(&lib, |tx, index| {
+        ops::edit_bookmark(tx, index, &id, &mark, remove, None)
     })?;
     super::write::note_followups(ctx, "Bookmark", &warnings);
     ctx.emit(
