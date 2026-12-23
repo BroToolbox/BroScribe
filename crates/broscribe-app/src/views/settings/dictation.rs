@@ -1427,10 +1427,29 @@ impl SettingsView {
             card,
             cx,
         )
-        .children(self.setting_notice(RECENT, cx))
+        .children(match self.setting_notices.get(RECENT) {
+            // Trying again cannot help a damaged history; clearing it does.
+            Some(notice @ SettingNotice::Failure(Key::SettingsDictationRetentionFailed, _))
+                if !damaged =>
+            {
+                Some(
+                    kit::retry_line(
+                        "status-dictation-recent",
+                        notice.text_in(locale),
+                        cx,
+                        |this, _, cx| this.save_retention(|_| {}, cx),
+                    )
+                    .into_any_element(),
+                )
+            }
+            _ => self
+                .setting_notice(RECENT, cx)
+                .map(IntoElement::into_any_element),
+        })
     }
 
-    /// Saves a history setting and applies a tighter one at once.
+    /// Saves a history setting and applies a tighter one at once, saying when
+    /// older dictations or their audio may have stayed.
     fn save_retention(
         &mut self,
         edit: impl FnOnce(&mut DictationConfig) + Send + 'static,
@@ -1448,14 +1467,28 @@ impl SettingsView {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            if let Err(cause) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.finish_save_cause(RECENT, Err(cause), cx);
+                });
+                return;
+            }
+            let applied = this.update(cx, |this, cx| {
+                let controller = this.dictation_controller(cx)?;
+                Some(controller.update(cx, |ctl, cx| ctl.apply_retention_now(cx)))
+            });
+            let result = match applied {
+                Ok(Some(applied)) => applied.await.map(drop),
+                _ => Ok(()),
+            };
             let _ = this.update(cx, |this, cx| {
-                if result.is_ok()
-                    && let Some(controller) = this.dictation_controller(cx)
-                {
-                    controller.update(cx, |ctl, cx| ctl.apply_retention_now(cx));
-                }
-                this.finish_save_cause(RECENT, result, cx);
+                let result = result.map_err(|error| match error {
+                    broscribe_core::Error::Schema(_) => {
+                        setup::SetupCause::Label(Key::DictationRecentDamaged)
+                    }
+                    error => setup::SetupCause::core(error),
+                });
+                this.finish_save(RECENT, Key::SettingsDictationRetentionFailed, result, cx);
             });
         })
         .detach();

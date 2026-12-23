@@ -453,3 +453,56 @@ fn a_damaged_history_is_not_an_empty_one_and_can_be_cleared(cx: &mut TestAppCont
         "0 in the list now"
     );
 }
+
+#[gpui::test]
+fn a_retention_choice_says_when_kept_audio_could_not_be_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    let store = DictationStore::new(&data_dir);
+    let mut entry = save_recent(&data_dir, "Synthetic one.", None, None);
+    store.remove(&entry.id).unwrap();
+    entry.id = broscribe_core::dictation::DictationId::generate();
+    let entry = store
+        .append(
+            entry,
+            Some(b"RIFF synthetic"),
+            10,
+            DictationAudioRetention::Months3,
+            chrono::Local::now().fixed_offset(),
+        )
+        .unwrap();
+    // Something other than a file under the audio's name: it cannot be removed.
+    let audio = store.audio_path(&entry).unwrap().unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+
+    view.update(visual, |view, cx| {
+        view.save_retention(|c| c.keep_audio = DictationAudioRetention::Never, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        saved(&state, visual).dictation.keep_audio,
+        DictationAudioRetention::Never
+    );
+    let notice = text(visual, "status-dictation-recent");
+    assert!(
+        notice.starts_with(
+            "Setting saved, but older dictations or audio may still be on this computer."
+        ),
+        "{notice}"
+    );
+    assert!(!notice.contains(data_dir.to_str().unwrap()), "{notice}");
+
+    std::fs::remove_dir(&audio).unwrap();
+    std::fs::write(&audio, b"RIFF synthetic").unwrap();
+    click_id(visual, "status-dictation-recent-retry");
+    visual.run_until_parked();
+    assert!(!audio.exists());
+    assert!(!has(visual, "status-dictation-recent"));
+}

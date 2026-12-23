@@ -1261,7 +1261,9 @@ buffered. Recents are read from and removed in the profile's store directly,
 so they work without the agent; a tighter history or audio setting applies at
 once through `DictationStore::prune_retained`, which prunes committed entries
 and their audio under the store lock and never touches the agent's scratch
-WAVs, so it is safe while a dictation records. A
+WAVs, so it is safe while a dictation records. The setting stays pending until
+that ends; when it fails, Settings says that the choice is saved but older
+dictations or audio may still be on this computer, and offers to try again. A
 history that could not be read is never shown as empty: a failure that may pass
 offers to read it again, and a file that is damaged or from a newer
 BroScribe, which also fails every new dictation, says so and is recovered with

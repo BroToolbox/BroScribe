@@ -1258,9 +1258,13 @@ impl DictationController {
     }
 
     /// Applies a tightened history or audio setting now instead of at the
-    /// agent's next sweep. Only committed entries are pruned, under the
-    /// store lock, so this is safe while the agent is capturing.
-    pub fn apply_retention_now(&mut self, cx: &mut Context<Self>) {
+    /// agent's next sweep; the number of files removed. Only committed entries
+    /// are pruned, under the store lock, so this is safe while the agent is
+    /// capturing.
+    pub fn apply_retention_now(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<broscribe_core::Result<usize>> {
         let store = self.store();
         let config = self.config(cx).clone();
         let prune = cx.background_spawn(async move {
@@ -1268,12 +1272,13 @@ impl DictationController {
             store.prune_retained(now, config.history_max, config.keep_audio)
         });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = prune.await {
+            let result = prune.await;
+            if let Err(error) = &result {
                 tracing::warn!(code = error.code(), "applying dictation retention");
             }
             let _ = this.update(cx, |this, cx| this.refresh_recents(cx));
+            result
         })
-        .detach();
     }
 
     /// Loads the speech model ahead of the first dictation.
