@@ -27,6 +27,11 @@ impl PeopleLookup {
         self.people.get(id)
     }
 
+    /// The user, when their profile was loaded.
+    pub fn me(&self) -> Option<&Person> {
+        self.people.values().find(|person| person.is_self)
+    }
+
     /// The person's name; "Me" for the self person without a name.
     pub fn display_name(&self, id: &PersonId) -> Option<&str> {
         let p = self.people.get(id)?;

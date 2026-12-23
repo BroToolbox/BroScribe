@@ -14,7 +14,7 @@
   "meeting.translation.queued": "Translation queued. Follow progress in Activity.",
   "meeting.translation.failed": "Couldn’t translate. Check the provider and try again.",
   "meeting.follow.title": "Follow-up",
-  "meeting.follow.preview": "Review the text below. You choose recipients in Mail or Calendar. BroScribe sends nothing.",
+  "meeting.follow.preview": "Review the text below. Check the recipients in Mail or Calendar before you send. BroScribe sends nothing.",
   "meeting.follow.participants": "Add participants ({count})",
   "meeting.follow.copy_mail": "Copy email text",
   "meeting.follow.mail": "Open email draft",

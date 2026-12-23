@@ -3063,6 +3063,13 @@ fn link_calendar_attendees(meeting: &mut Meeting, people: &[schema::Person], rem
         {
             let merged = meeting.participants.remove(i);
             let target = &mut meeting.participants[if at > i { at - 1 } else { at }];
+            // The calendar's address is the one that was invited.
+            let invited = |p: &schema::Participant| {
+                p.email.is_some() && p.evidence.iter().any(|e| e == "calendar")
+            };
+            if invited(&merged) && !invited(target) {
+                target.email = merged.email;
+            }
             for evidence in merged.evidence {
                 if !target.evidence.contains(&evidence) {
                     target.evidence.push(evidence);
@@ -4782,6 +4789,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_guest_the_user_confirmed_keeps_the_address_the_calendar_invited() {
+        let mut ada = Person::new(broscribe_core::PersonId::parse("p-a1a1a1").unwrap(), "Ada");
+        ada.emails = vec!["ada@home.invalid".into(), "ada@work.invalid".into()];
+        let row = |evidence: &str, email: &str, id: Option<&Person>| schema::Participant {
+            email: Some(email.into()),
+            person_id: id.map(|person| person.id.clone()),
+            evidence: vec![evidence.into()],
+            ..Default::default()
+        };
+        let id = broscribe_core::MeetingId::parse("m-a1a1a1").unwrap();
+        let mut meeting = Meeting::new(id, schema::Source::Recording, schema::now());
+        meeting.participants = vec![
+            // Confirming her copied the first address of her profile.
+            row("user", "ada@home.invalid", Some(&ada)),
+            row("calendar", "ada@work.invalid", None),
+            row("calendar", "ada@home.invalid", None),
+        ];
+        link_calendar_attendees(&mut meeting, std::slice::from_ref(&ada), &[]);
+        let [guest] = &meeting.participants[..] else {
+            panic!("one person: {:?}", meeting.participants)
+        };
+        assert_eq!(guest.email.as_deref(), Some("ada@work.invalid"));
     }
 
     #[test]

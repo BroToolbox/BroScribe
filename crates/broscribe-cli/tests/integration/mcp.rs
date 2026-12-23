@@ -707,7 +707,7 @@ fn tools_and_resource_over_duplex() {
                         email: Some("ada@example.test".into()),
                         is_self: false,
                         person_id: None,
-                        evidence: Vec::new(),
+                        evidence: vec!["calendar".into()],
                     });
                 Ok(())
             })

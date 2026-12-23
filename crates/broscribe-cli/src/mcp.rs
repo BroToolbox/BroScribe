@@ -1350,7 +1350,7 @@ impl Server {
                 let people = lib.people_lookup_for_meeting(&meeting)?;
                 let mut draft = FollowUp::from_meeting(&meeting, &people, now)?;
                 if p.to_participants {
-                    draft.address_to(FollowUp::participant_addresses(&meeting, &people));
+                    draft.address_to(FollowUp::participant_addresses(&lib, &meeting)?);
                 }
                 Ok(serde_json::json!(draft))
             })

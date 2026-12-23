@@ -21,13 +21,18 @@ pub(super) fn run(
     let people = lib.people_lookup_for_meeting(&meeting)?;
     let mut draft = FollowUp::from_meeting(&meeting, &people, ctx.deps.clock.now())?;
     if to_participants {
-        draft.address_to(FollowUp::participant_addresses(&meeting, &people));
+        draft.address_to(FollowUp::participant_addresses(&lib, &meeting)?);
     }
+    let unaddressed = to_participants && draft.mail.to.is_empty();
+    let no_address = "No participant has an address from an invitation or a known profile.";
     let stale_warning = "Summary out of date. Generate it again to include the summary and tasks.";
     if action == FollowUpAction::Preview {
         return ctx.emit(json!(draft), |out| {
             if !draft.mail.to.is_empty() {
                 writeln!(out, "To: {}", draft.mail.to.join(", "))?;
+            }
+            if unaddressed {
+                writeln!(out, "{no_address}")?;
             }
             writeln!(out, "{}", draft.mail.subject)?;
             if draft.summary_stale {
@@ -66,6 +71,9 @@ pub(super) fn run(
             |out| {
                 if draft.summary_stale {
                     writeln!(out, "{stale_warning}")?;
+                }
+                if unaddressed {
+                    writeln!(out, "{no_address}")?;
                 }
                 writeln!(out, "Opened draft.")
             },

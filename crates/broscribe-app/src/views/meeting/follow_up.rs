@@ -49,10 +49,9 @@ impl Preview {
         people: &PeopleLookup,
         locale: Locale,
         now: chrono::DateTime<chrono::Utc>,
-        created: &[CreatedReminder],
     ) -> FollowUp {
         let title = shown_title_in(locale, meeting.title.as_deref());
-        let mut draft = FollowUp::localized(
+        FollowUp::localized(
             meeting,
             &title,
             now,
@@ -66,10 +65,14 @@ impl Preview {
                 }
                 .who(a.owner_speaker, a.owner_name.as_deref())
             },
-        );
-        (draft.task_ids, draft.tasks) = std::mem::take(&mut draft.task_ids)
-            .into_iter()
-            .zip(std::mem::take(&mut draft.tasks))
+        )
+    }
+
+    /// What is left of `draft` to add to Reminders.
+    fn without(mut draft: FollowUp, created: &[CreatedReminder]) -> FollowUp {
+        let ids = draft.task_ids.into_iter();
+        (draft.task_ids, draft.tasks) = ids
+            .zip(draft.tasks)
             .filter(|task| !created.contains(task))
             .unzip();
         draft
@@ -82,27 +85,41 @@ impl Preview {
         launcher: Arc<dyn FollowUpLauncher>,
         created: &[CreatedReminder],
     ) -> Self {
+        let draft = Self::draft(&data.meeting, &data.people, locale, chrono::Utc::now());
+        let shown = draft.tasks.len();
         let mut preview = Self {
             launcher,
             library,
             locale,
             meeting_id: data.meeting.id.clone(),
-            draft: Self::draft(
-                &data.meeting,
-                &data.people,
-                locale,
-                chrono::Utc::now(),
-                created,
-            ),
+            draft: Self::without(draft, created),
             created: created.to_vec(),
-            participants: FollowUp::participant_addresses(&data.meeting, &data.people),
+            participants: Vec::new(),
             busy: false,
             feedback: None,
         };
-        if !created.is_empty() {
+        // Reminders of tasks that are gone say nothing about these.
+        if preview.draft.tasks.len() < shown {
             preview.show_progress();
         }
         preview
+    }
+
+    fn find_participants(&self, cx: &mut Context<Self>) {
+        let (library, id) = (self.library.clone(), self.meeting_id.clone());
+        let work = cx.background_executor().spawn(async move {
+            let meeting = library.load_meeting_without_words(&id)?;
+            FollowUp::participant_addresses(&library, &meeting)
+        });
+        cx.spawn(async move |preview, cx| {
+            if let Ok(found) = work.await {
+                let _ = preview.update(cx, |preview, cx| {
+                    preview.participants = found;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn show_progress(&mut self) {
@@ -147,10 +164,11 @@ impl Preview {
             let people = library
                 .people_lookup_for_meeting(&meeting)
                 .map_err(|_| Key::MeetingFollowChanged)?;
-            let mut current =
-                Self::draft(&meeting, &people, locale, draft.invite.dtstamp, &created);
+            let current = Self::draft(&meeting, &people, locale, draft.invite.dtstamp);
+            let mut current = Self::without(current, &created);
             if !draft.mail.to.is_empty() {
-                current.address_to(FollowUp::participant_addresses(&meeting, &people));
+                let addresses = FollowUp::participant_addresses(&library, &meeting);
+                current.address_to(addresses.map_err(|_| Key::MeetingFollowChanged)?);
             }
             if !meeting.import_kind.is_meeting() || current != draft {
                 return Err(Key::MeetingFollowChanged);
@@ -180,7 +198,9 @@ impl Preview {
                     Ok(None) if matches!(kind, Handoff::Copy | Handoff::CopyMail) => {
                         let mail = &preview.draft.mail;
                         let text = match kind {
-                            Handoff::CopyMail => format!("{}\n\n{}", mail.subject, mail.body),
+                            Handoff::CopyMail => format!("{}\n\n{}", mail.subject, mail.body)
+                                .trim_end()
+                                .to_owned(),
                             _ => preview.task_list(),
                         };
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -336,13 +356,11 @@ impl MeetingView {
         let launcher = NativePlatform::follow_up(&self.state.read(cx).paths().cache_dir);
         let library = self.state.read(cx).library().clone();
         let preview = cx.new(|cx| {
-            Preview::new(
-                data,
-                i18n::locale(cx),
-                library,
-                launcher.into(),
-                &self.created_reminders,
-            )
+            let locale = i18n::locale(cx);
+            let created = &self.created_reminders;
+            let preview = Preview::new(data, locale, library, launcher.into(), created);
+            preview.find_participants(cx);
+            preview
         });
         let view = cx.weak_entity();
         let opener = self.follow_up_focus.clone();
@@ -398,7 +416,7 @@ mod tests {
                     email: Some("ada@example.test".into()),
                     is_self: false,
                     person_id: None,
-                    evidence: Vec::new(),
+                    evidence: vec!["calendar".into()],
                 }];
                 m.enrichment=Some(serde_json::from_value(json!({
                     "provider":"synthetic","created_at":"2026-11-14T00:00:00Z",
@@ -436,6 +454,8 @@ mod tests {
             copied.as_deref(),
             Some("Synthetic meeting\n\nSynthetic handoff")
         );
+        preview.update(visual, |p, cx| p.find_participants(cx));
+        visual.run_until_parked();
         preview.update(visual, |p, cx| {
             p.draft.address_to(p.participants.clone());
             p.hand_off(Handoff::Invite, cx);
@@ -445,6 +465,27 @@ mod tests {
             launcher.invites.lock().unwrap()[0].attendees,
             ["ada@example.test"]
         );
+        // Forgetting the guest while the dialog is open stops the handoff.
+        ops::with_index(&lib, |tx, index| {
+            let id = tx.library().new_person_id();
+            let mut ada = broscribe_core::schema::Person::new(id.clone(), "Ada Example");
+            ada.emails = vec!["ada@example.test".into()];
+            tx.save_person(&ada)?;
+            index.upsert_person(tx, &ada)?;
+            ops::forget_person(tx, index, id.as_str())
+        })
+        .unwrap();
+        for draft in [Handoff::Mail, Handoff::Invite] {
+            preview.update(visual, |p, cx| p.hand_off(draft, cx));
+            visual.run_until_parked();
+            preview.update(visual, |p, _| {
+                let refused = Some((StatusKind::Failed, Key::MeetingFollowChanged));
+                assert!(p.feedback == refused);
+            });
+        }
+        assert_eq!(launcher.mail.lock().unwrap().len(), 1);
+        assert_eq!(launcher.invites.lock().unwrap().len(), 1);
+        preview.update(visual, |p, _| p.draft.address_to(Vec::new()));
         let created = preview.update(visual, |p, _| {
             p.complete_tasks(1);
             p.created.clone()
@@ -487,7 +528,15 @@ mod tests {
             Some((_, Key::MeetingFollowChanged))
         )));
 
+        lib.write(|tx| {
+            tx.update_meeting(&synthetic.meeting, |m| {
+                m.participants[0].email = Some("bo@example.test".into());
+                Ok(())
+            })
+        })
+        .unwrap();
         meeting.update_in(visual, |v, w, cx| v.present_follow_up(w, cx));
+        visual.run_until_parked();
         kit::assert_tab_region(
             visual,
             "Follow-up preview",
@@ -526,6 +575,8 @@ mod tests {
         // The first of three reminders was added.
         let mut first = preview(&[]);
         first.complete_tasks(1);
+        let partial = Some((StatusKind::Attention, Key::MeetingFollowPartial));
+        assert!(preview(&first.created).feedback == partial);
         let edit = |change: fn(&mut Vec<broscribe_core::schema::Action>)| {
             lib.write(|tx| {
                 tx.update_meeting(&synthetic.meeting, |m| {
@@ -542,6 +593,15 @@ mod tests {
             actions[0].status = broscribe_core::schema::ActionStatus::Done;
         });
         assert_eq!(done, ["a2", "a3"]);
+        // The finished one is no longer shown, so nothing here was added. An
+        // old summary shows no tasks, and none of them was added either.
+        assert!(preview(&first.created).feedback.is_none());
+        let mut old = load_meeting_data(&lib, &synthetic.meeting, dir.path()).unwrap();
+        let meeting = Arc::make_mut(&mut old.meeting);
+        meeting.enrichment.as_mut().unwrap().stale = true;
+        let (library, launch) = (lib.clone(), launcher.clone());
+        let old = Preview::new(&old, Locale::EnUs, library, launch, &first.created);
+        assert!(old.draft.summary_stale && old.feedback.is_none());
         let retry = visual.new(|_| preview(&first.created));
         retry.update(visual, |p, cx| p.hand_off(Handoff::Reminders, cx));
         visual.run_until_parked();
