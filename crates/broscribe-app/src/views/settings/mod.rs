@@ -3978,7 +3978,22 @@ impl SettingsView {
     }
 
     fn set_auto_enrich_recorded(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.apply_setting("summary-recorded", move |c| c.set_auto_enrich_recorded(on), cx);
+        let config = self.state.read(cx).config();
+        let named = (config.providers.clone(), config.profile.llm.clone());
+        self.try_apply_setting(
+            "summary-recorded",
+            move |c| {
+                // The user agreed to the providers on screen, not to newer ones.
+                if on && (&c.providers, &c.profile.llm) != (&named.0, &named.1) {
+                    return Err(broscribe_core::Error::ConsentRequired(
+                        broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
+                    ));
+                }
+                c.set_auto_enrich_recorded(on);
+                Ok(())
+            },
+            cx,
+        );
     }
 
     // ---- Models ----
@@ -8013,20 +8028,25 @@ mod tests {
         });
     }
 
-    /// Sending each recorded meeting waits for its own switch, whose note
-    /// names who receives the text.
-    #[gpui::test]
-    fn recorded_summaries_stay_off_until_switched_on_and_name_the_provider(
+    /// The switch for recorded meetings, a consented provider in the settings
+    /// and what `providers list` answers.
+    fn recorded_summaries_page(
         cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let cli = TestCli::fake(|_, _| {
+        dir: &Path,
+        on: bool,
+        listed: bool,
+    ) -> (Entity<AppState>, gpui::VisualTestContext) {
+        let cli = TestCli::fake(move |_, _| {
+            if !listed {
+                return Err(CliError::answered("synthetic", "Synthetic cause."));
+            }
             Ok(serde_json::json!({"providers": [{
                 "id": "synthetic-ai", "name": "Synthetic AI", "purpose": "llm",
                 "enabled": true, "consented": true,
             }]}))
         });
         let mut config = Config::default();
+        config.set_auto_enrich_recorded(on);
         config.providers.insert(
             "synthetic-ai".into(),
             broscribe_core::config::ProviderConfig {
@@ -8035,13 +8055,32 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), config, cli);
+        let (state, view, vcx) = settings_root_window_with(cx, dir, config, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::SummariesAndAi, window, cx)
             })
         });
         vcx.run_until_parked();
+        (state, vcx.clone())
+    }
+
+    fn recorded_summaries_on(state: &Entity<AppState>, vcx: &gpui::VisualTestContext) -> bool {
+        state.read_with(vcx, |state, _| {
+            state
+                .config()
+                .auto_enriches(broscribe_core::schema::Source::Recording)
+        })
+    }
+
+    /// Sending each recorded meeting waits for its own switch, whose note
+    /// names who receives the text.
+    #[gpui::test]
+    fn recorded_summaries_stay_off_until_switched_on_and_name_the_provider(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), false, true);
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             for id in ["settings-auto-enrich-note", "settings-auto-recorded-note"] {
@@ -8052,12 +8091,54 @@ mod tests {
                 );
             }
         });
-        assert!(!state.read_with(vcx, |state, _| state.config().auto_enriches(broscribe_core::schema::Source::Recording)));
-        crate::ui::kit::dialog_gate::click(vcx, "settings-auto-recorded", Role::Switch);
-        state.read_with(vcx, |state, _| {
-            assert!(state.config().auto_enriches(broscribe_core::schema::Source::Recording));
-            assert_eq!(state.config().auto_enrich, AutoEnrich::New);
-        });
+        assert!(!recorded_summaries_on(&state, &vcx));
+        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
+        assert!(recorded_summaries_on(&state, &vcx));
+        assert_eq!(
+            state.read_with(&vcx, |state, _| state.config().auto_enrich),
+            AutoEnrich::New
+        );
+    }
+
+    /// The user agrees to the provider the note names: not while nobody could
+    /// read it, nor to another one saved meanwhile. Off always works.
+    #[gpui::test]
+    fn recorded_summaries_cannot_be_switched_on_for_an_unnamed_provider(cx: &mut TestAppContext) {
+        let blocked = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.find("summary-provider-unread");
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        (node.path().last())
+                            .is_some_and(|id| id.to_string() == "settings-auto-recorded")
+                    })
+                    .expect("the switch")
+                    .disabled()
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut vcx) = recorded_summaries_page(cx, dir.path(), false, false);
+        assert_eq!(blocked(&mut vcx), Some(true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), true, false);
+        assert_ne!(blocked(&mut vcx), Some(true));
+        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
+        assert!(!recorded_summaries_on(&state, &vcx));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = recorded_summaries_page(cx, dir.path(), false, true);
+        let data = state.read_with(&vcx, |state, _| state.paths().data_dir.clone());
+        Config::update(&data, |config| {
+            config.providers.get_mut("synthetic-ai").unwrap().model = Some("newer".into());
+            Ok(())
+        })
+        .unwrap();
+        crate::ui::kit::dialog_gate::click(&mut vcx, "settings-auto-recorded", Role::Switch);
+        assert!(!recorded_summaries_on(&state, &vcx));
+        assert_eq!(Config::load(&data).unwrap().recorded_opt_in(), None);
     }
 
     #[test]

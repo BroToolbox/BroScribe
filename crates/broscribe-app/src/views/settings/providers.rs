@@ -1340,6 +1340,9 @@ impl ProvidersView {
         self.request_consent(id.clone(), cx);
         let consent_origin = effective_origin(provider, self.state.read(cx).config());
         self.consent_origin = consent_origin.clone();
+        let recorded = !is_search_provider(provider)
+            && (self.state.read(cx).config())
+                .auto_enriches(broscribe_core::schema::Source::Recording);
         let provider = provider.clone();
         let cancel = cx.weak_entity();
         let accept = cancel.clone();
@@ -1398,6 +1401,12 @@ impl ProvidersView {
                         i18n::t_in(locale, Key::SettingsProvidersConsentSentSummary)
                     },
                 ));
+                if recorded {
+                    spec.goes.push(kit::confirm_line(
+                        "provider-terms-recorded",
+                        i18n::t_in(locale, Key::SettingsProvidersConsentSentRecorded),
+                    ));
+                }
                 spec.stays.push(kit::confirm_line(
                     "provider-terms-kept",
                     i18n::t_in(locale, Key::SettingsProvidersConsentKept),
@@ -3741,6 +3750,11 @@ pub(crate) mod tests {
         use crate::ui::kit::dialog_gate::{click, draw};
         let dir = tempfile::tempdir().unwrap();
         let state = providers_state(cx, dir.path());
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.set_auto_enrich_recorded(true);
+            state.set_config(config, cx);
+        });
         let (view, window) = providers_root(cx, state);
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         let open = |visual: &mut gpui::VisualTestContext| {
@@ -3762,6 +3776,10 @@ pub(crate) mod tests {
                         && node.name == "Turn on Synthetic Agent?")
             );
             tree.find("provider-terms-text");
+            assert!(
+                (tree.read(tree.find("provider-terms-recorded")).1)
+                    .contains("without asking again")
+            );
             assert!(
                 gpui::base::test_support::snapshots(window)
                     .iter()

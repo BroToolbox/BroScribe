@@ -1,6 +1,7 @@
 //! Summaries & AI pane sections rendered under the AI provider settings.
 
 use broscribe_core::config::{AutoEnrich, INSTRUCTIONS_MAX_CHARS};
+use broscribe_core::schema::Source;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
@@ -58,9 +59,6 @@ impl SettingsView {
     fn render_auto_enrich_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
         let providers = self.providers.read(cx);
-        let no_active_provider = providers.is_loaded()
-            && !providers.has_error()
-            && !providers.has_active_summary_provider(config);
         let enabled = config.auto_enrich == AutoEnrich::New;
         let control = Switch::new("settings-auto-enrich")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
@@ -100,24 +98,43 @@ impl SettingsView {
                 cx,
             ))
             .children(self.setting_notice("summary-mode", cx))
-            .when(no_active_provider, |el| {
-                el.child(kit::status_line(
-                    "summary-no-provider",
-                    StatusKind::Attention,
-                    i18n::t_in(locale, Key::SettingsSummariesAutoNeedsProvider),
-                    cx,
-                ))
-            })
     }
 
     fn render_auto_recorded_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
-        let destinations = self.providers.read(cx).summary_destinations(config, locale);
-        let enabled = config.auto_enriches(broscribe_core::schema::Source::Recording);
+        let providers = self.providers.read(cx);
+        let destinations = providers.summary_destinations(config, locale);
+        let enabled = config.auto_enriches(Source::Recording);
+        // Until the note can name who receives each recording, the switch only
+        // turns off.
+        let unnamed = if providers.has_error() {
+            Some(kit::status_line(
+                "summary-provider-unread",
+                StatusKind::Failed,
+                i18n::t_in(locale, Key::SettingsSummariesRecordedUnknown),
+                cx,
+            ))
+        } else if !providers.is_loaded() {
+            Some(kit::status_line(
+                "summary-provider-unread",
+                StatusKind::Pending,
+                i18n::t_in(locale, Key::SettingsSummariesRecordedChecking),
+                cx,
+            ))
+        } else if !providers.has_active_summary_provider(config) {
+            Some(kit::status_line(
+                "summary-no-provider",
+                StatusKind::Attention,
+                i18n::t_in(locale, Key::SettingsSummariesAutoNeedsProvider),
+                cx,
+            ))
+        } else {
+            None
+        };
         let control = Switch::new("settings-auto-recorded")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
             .checked(enabled)
-            .disabled(self.saving.contains("summary-recorded"))
+            .disabled(self.saving.contains("summary-recorded") || (unnamed.is_some() && !enabled))
             .on_change(cx.listener(|this, checked, _, cx| {
                 this.set_auto_enrich_recorded(*checked, cx);
             }));
@@ -142,6 +159,7 @@ impl SettingsView {
                 cx,
             ))
             .children(self.setting_notice("summary-recorded", cx))
+            .children(unnamed)
     }
 
     pub(super) fn render_summary_instructions(
