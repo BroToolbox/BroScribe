@@ -1050,17 +1050,24 @@ impl RecordingPanel {
         cx.notify();
     }
 
-    /// Shows a bookmark's line and stays there while new ones arrive.
+    /// Shows a bookmark's line and stays there, even at the end, until the
+    /// user goes to the latest line.
     pub(super) fn show_live_mark(
         &mut self,
+        session: &str,
         number: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = RowKey::Mark(number);
-        let Some(index) = self.transcript_rows.iter().position(|row| row.key == key) else {
+        let index = self.transcript_rows.iter().position(|row| row.key == key);
+        let current = self.model(cx).active_session() == Some(session);
+        let Some(index) = index.filter(|_| current) else {
             return;
         };
+        self.naming_followed = None;
+        self.cancel_live_naming(window, cx);
+        self.transcript.set_follow_mode(FollowMode::Normal);
         self.transcript_selected = Some(key);
         self.live_revision += 1;
         self.reveal_transcript_row(index, cx);

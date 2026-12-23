@@ -815,16 +815,11 @@ impl PanelModel {
         self.turns.retain(|t| !gone.contains(&t.turn_id));
     }
 
-    /// Whether the lines around `at_s` are still held: false once the oldest
-    /// ones, up to that moment, were dropped.
-    pub fn keeps_line_at(&self, at_s: f64) -> bool {
-        if self.turns.is_empty() {
-            self.lines.len() < PREVIEW_LINES_MAX
-                || self.lines.iter().any(|line| line.at_s() <= at_s)
-        } else {
-            self.arrivals.len() < live_turns_max()
-                || self.turns.iter().any(|turn| turn.start_s <= at_s)
-        }
+    /// Where the turns still held begin, once older ones were dropped.
+    pub fn kept_from_s(&self) -> f64 {
+        let dropped = self.arrivals.len() == live_turns_max();
+        let first = self.turns.first().filter(|_| dropped);
+        first.map_or(0.0, |turn| turn.start_s)
     }
 
     /// Asks for an authoritative `record.live` snapshot.

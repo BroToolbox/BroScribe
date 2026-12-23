@@ -272,16 +272,19 @@ mod cases {
         let mark = json!({"number": 1, "at_s": 2., "kind": "bookmark", "text": "Synthetic moment"});
         h.event(visual, recording_with_marks("s1", json!([mark])));
 
-        assert!(crate::ui::kit::tab_to(visual, "Bookmark at 2 seconds"));
-        // A button acts when the key is released.
-        let keystroke = gpui::Keystroke::parse("enter").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
-        visual.run_until_parked();
+        let go = |visual: &mut VisualTestContext| {
+            assert!(crate::ui::kit::tab_to(visual, "Bookmark at 2 seconds"));
+            // A button acts when the key is released.
+            let keystroke = gpui::Keystroke::parse("enter").unwrap();
+            visual.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(gpui::KeyUpEvent { keystroke });
+            visual.run_until_parked();
+        };
+        go(visual);
         speak(visual, 60..80);
         visual.update(|window, cx| {
             let panel = panel.read(cx);
@@ -291,9 +294,41 @@ mod cases {
             assert!(panel.transcript_focus.is_focused(window));
         });
 
+        // At the end too, it stays until the latest line is asked for.
+        visual.simulate_keystrokes("end");
+        let newest = json!({"number": 2, "at_s": 80., "kind": "bookmark", "text": "Newest"});
+        h.event(visual, recording_with_marks("s1", json!([mark, newest])));
+        click(visual, "live-bookmark-2");
+        let top = |visual: &mut VisualTestContext| {
+            panel.read_with(visual, |panel, _| {
+                panel.transcript.logical_scroll_top().item_ix
+            })
+        };
+        let stays = top(visual);
+        speak(visual, 81..120);
+        assert_eq!(top(visual), stays);
+
+        // An open naming picker closes, so the keys reach the transcript.
+        visual.simulate_keystrokes("up n");
+        assert!(panel.read_with(visual, |panel, _| panel.live_naming.is_some()));
+        go(visual);
+        let selected = |visual: &mut VisualTestContext| {
+            panel.read_with(visual, |panel, _| panel.transcript_selected.clone())
+        };
+        assert!(panel.read_with(visual, |panel, _| panel.live_naming.is_none()));
+        assert_eq!(selected(visual), Some(RowKey::Mark(1)));
+        visual.simulate_keystrokes("down");
+        let next = Some(RowKey::Turn("mic-48000".into()));
+        assert_eq!(selected(visual), next);
+        // Numbers start again with each recording.
+        panel.update_in(visual, |panel, window, cx| {
+            panel.show_live_mark("s0", 1, window, cx)
+        });
+        assert_eq!(selected(visual), next);
+
         // The lines around it are dropped: nothing is left to show.
         visual.simulate_keystrokes("end");
-        speak(visual, 80..80 + live_turns_max());
+        speak(visual, 120..120 + live_turns_max());
         click(visual, "live-bookmark-1");
         assert!(panel.read_with(visual, |panel, _| panel.transcript.is_following_tail()));
         assert_eq!(
