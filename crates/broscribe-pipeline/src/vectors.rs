@@ -1353,9 +1353,9 @@ mod tests {
         let publication = SearchPublication::capture(&lib.load_meeting(&id).unwrap()).unwrap();
         lib.write(|tx| {
             let mut meeting = tx.load_meeting(&id)?;
-            meeting.bookmarks.push(broscribe_core::schema::Bookmark {
+            meeting.notes.push(broscribe_core::schema::Note {
                 at_s: 1.0,
-                label: Some("A later synthetic bookmark".into()),
+                text: "A later synthetic note".into(),
             });
             assert_eq!(
                 publication.windows(),

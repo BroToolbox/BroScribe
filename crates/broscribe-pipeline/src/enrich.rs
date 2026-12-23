@@ -1311,10 +1311,10 @@ pub fn restore_previous(
 }
 
 /// Whether the meeting changed in a way the prompt built from `snapshot`
-/// no longer reflects: transcript windows, line attribution, notes,
-/// bookmarks, the known start or speaker grouping (the prompt labelled
-/// grouped speakers as their group). Generated content committed after such
-/// a change is stored stale.
+/// no longer reflects: transcript windows, line attribution, notes, the
+/// known start or speaker grouping (the prompt labelled grouped speakers as
+/// their group). Generated content committed after such a change is stored
+/// stale.
 pub(crate) fn changed_since(snapshot: &Meeting, current: &Meeting) -> bool {
     transcript_changed(snapshot, current)
 }

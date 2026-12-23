@@ -4399,6 +4399,30 @@ fn bookmarks_of_a_saved_meeting_are_edited_alike_in_cli_and_mcp() {
 
     f.cli_ok(&["meeting", "bookmark", id, "--at", "1.5", "--remove"]);
     assert_eq!(shown(), json!([first]));
+
+    // The position `timeline` prints finds a bookmark made while recording.
+    let live = broscribe_core::schema::Bookmark {
+        at_s: 1.2345678,
+        label: Some("Live  moment".into()),
+    };
+    Library::open_existing(f.lib())
+        .unwrap()
+        .write(|tx| {
+            tx.update_meeting(&f.ids[0], |m| {
+                m.bookmarks.insert(0, live);
+                Ok(())
+            })
+        })
+        .unwrap();
+    let printed = f.cli_text(&["meeting", "timeline", id]);
+    let row: Vec<_> = printed.lines().next().unwrap().split(" · ").collect();
+    let [at, "Bookmark", label] = row[..] else {
+        panic!("{printed}");
+    };
+    f.cli_ok(&[
+        "meeting", "bookmark", id, "--at", at, "--label", label, "--remove",
+    ]);
+    assert_eq!(shown(), json!([first]));
     for (args, code) in [
         (&["--at", "1.5", "--remove"][..], "bookmark_changed"),
         (&["--at", "99:00:00"][..], "invalid_input"),

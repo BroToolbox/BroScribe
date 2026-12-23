@@ -342,6 +342,12 @@ fn markers(m: &broscribe_core::schema::Meeting) -> Vec<Marker<'_>> {
     rows
 }
 
+/// To the millisecond, so that `meeting bookmark --at` finds the same one.
+fn position(at_s: f64) -> String {
+    let ms = (at_s * 1000.0).round();
+    format!("{}.{:03}", format_hms(ms / 1000.0), ms % 1000.0)
+}
+
 pub(super) fn bookmark(
     ctx: &mut Ctx<'_>,
     meeting: &str,
@@ -351,15 +357,18 @@ pub(super) fn bookmark(
 ) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
-    let at_s = parse_clock(at)?;
-    let bookmark = ops::with_index(&lib, |tx, index| {
-        ops::edit_bookmark(tx, index, &id, at_s, label, remove)
+    let at = parse_clock(at)?;
+    let (bookmark, warnings) = ops::with_index(&lib, |tx, index| {
+        ops::edit_bookmark(tx, index, &id, at, label, remove)
     })?;
+    for warning in &warnings {
+        ctx.note(format!("note: the bookmark was saved, but: {warning}"));
+    }
     ctx.emit(
-        json!({ "meeting_id": id, "bookmark": bookmark, "removed": remove }),
+        json!({ "meeting_id": id, "bookmark": bookmark, "removed": remove, "followup_warnings": warnings }),
         |out| {
             let done = if remove { "Removed" } else { "Added" };
-            writeln!(out, "{done} the bookmark at {}.", format_hms(bookmark.at_s))
+            writeln!(out, "{done} the bookmark at {}.", position(bookmark.at_s))
         },
     )
 }
@@ -382,8 +391,8 @@ pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                     "Bookmark"
                 };
                 match row.text.filter(|t| !t.trim().is_empty()) {
-                    Some(text) => writeln!(out, "{} · {kind} · {text}", format_hms(row.at_s))?,
-                    None => writeln!(out, "{} · {kind}", format_hms(row.at_s))?,
+                    Some(text) => writeln!(out, "{} · {kind} · {text}", position(row.at_s))?,
+                    None => writeln!(out, "{} · {kind}", position(row.at_s))?,
                 }
             }
             Ok(())

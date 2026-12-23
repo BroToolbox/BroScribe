@@ -332,12 +332,6 @@ impl MeetingView {
                         .into_any_element()
                     })
                 });
-                let content = content.map(|content| {
-                    let status = (section == Section::Timeline)
-                        .then(|| self.edit_line(&EditTarget::Bookmarks, "bookmarks-status", cx))
-                        .flatten();
-                    kit::stack().items_stretch().child(content).children(status)
-                });
                 let disclosure = kit::section_disclosure(
                     id,
                     label,

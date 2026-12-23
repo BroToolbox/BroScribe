@@ -154,7 +154,8 @@ pub fn transcript_revision(meeting: &Meeting) -> Result<String> {
         &meeting.segments,
         attribution_revision(meeting),
         &meeting.notes,
-        &meeting.bookmarks,
+        // Once the bookmarks, which no longer count.
+        [(); 0],
         meeting.grouping_revision(),
         &meeting.languages,
     ))

@@ -3251,10 +3251,7 @@ impl ReviewEdit {
             {
                 live_identity::refresh_review_notes(&mut meeting, names);
             }
-            if change.affects_identity()
-                || !change.segments.is_empty()
-                || change.bookmarks.is_some()
-            {
+            if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
             if self.merge.is_none() {

@@ -414,7 +414,6 @@ pub fn transcript_changed(snapshot: &Meeting, current: &Meeting) -> bool {
     meeting_window_revision(current) != meeting_window_revision(snapshot)
         || attribution_revision(current) != attribution_revision(snapshot)
         || current.notes != snapshot.notes
-        || current.bookmarks != snapshot.bookmarks
         || current.grouping_revision() != snapshot.grouping_revision()
         || current.languages != snapshot.languages
         || current.known_start_and_offset() != snapshot.known_start_and_offset()
@@ -797,14 +796,17 @@ mod tests {
             .unwrap();
         let snapshot = meeting.clone();
         let fingerprint = broscribe_core::translation::source_fingerprint(&snapshot);
-        meeting.notes.push(broscribe_core::schema::Note {
-            at_s: 0.5,
-            text: "Synthetic note.".into(),
-        });
+        // A bookmark never fails a waiting summary; a recording note does.
         meeting.bookmarks.push(broscribe_core::schema::Bookmark {
             at_s: 1.0,
             label: Some("Synthetic bookmark".into()),
         });
+        assert!(!transcript_changed(&snapshot, &meeting));
+        meeting.notes.push(broscribe_core::schema::Note {
+            at_s: 0.5,
+            text: "Synthetic note.".into(),
+        });
+        assert!(transcript_changed(&snapshot, &meeting));
         meeting.title = Some("Renamed meeting".into());
         library.write(|tx| tx.save_meeting(&meeting)).unwrap();
 

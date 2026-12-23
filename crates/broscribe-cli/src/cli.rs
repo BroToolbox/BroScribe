@@ -2273,10 +2273,10 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and recording notes, in recording-time order.
     Timeline { meeting: String },
-    /// Bookmark a moment of a saved meeting, or remove a bookmark.
+    /// Bookmark a moment of a finished meeting, or remove a bookmark.
     Bookmark {
         meeting: String,
-        /// Position (seconds or HH:MM:SS); to remove, as `timeline` shows it.
+        /// Position (seconds or HH:MM:SS.mmm); to remove, as `timeline` prints it.
         #[arg(long)]
         at: String,
         /// Words shown with the bookmark; to remove, the ones it has.

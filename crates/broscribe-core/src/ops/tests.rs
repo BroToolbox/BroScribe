@@ -8289,7 +8289,7 @@ fn saved_notes_can_be_undone_and_redone() {
 // ---- Bookmarks ----
 
 #[test]
-fn bookmark_edits_can_be_undone_and_make_generated_results_out_of_date() {
+fn bookmark_edits_can_be_undone_and_leave_results_and_jobs_alone() {
     let mut m = meeting(MA, 10, vec![spk(1, None)]);
     m.template_results.push(
         serde_json::from_value(serde_json::json!({
@@ -8303,7 +8303,7 @@ fn bookmark_edits_can_be_undone_and_make_generated_results_out_of_date() {
         }))
         .unwrap(),
     );
-    m.template_results[0].attribution_revision = attribution_revision(&m);
+    let requested = TranscriptRevision::capture(&m).unwrap();
     let (_tmp, lib) = setup(Vec::new(), vec![m]);
     let edit = |at_s: f64, label: Option<&str>, remove: bool| {
         with_index(&lib, |tx, index| {
@@ -8311,56 +8311,86 @@ fn bookmark_edits_can_be_undone_and_make_generated_results_out_of_date() {
                 edit_bookmark(tx, index, &mid(MA), at_s, label, remove)
             })
         })
-        .map(|(_, receipt)| receipt.unwrap())
+        .map(|((_, warnings), receipt)| (warnings, receipt.unwrap()))
     };
     let shown = || {
         let meeting = lib.load_meeting(&mid(MA)).unwrap();
-        let labels: Vec<_> = meeting
-            .bookmarks
-            .iter()
-            .map(|b| (b.at_s, b.label.clone().unwrap_or_default()))
-            .collect();
-        (labels, meeting.template_results[0].stale)
+        assert!(!meeting.template_results[0].stale);
+        assert!(requested.matches(&meeting).unwrap());
+        let label = |b: &schema::Bookmark| b.label.clone().unwrap_or_default();
+        let marks = meeting.bookmarks.iter().map(|b| (b.at_s, label(b)));
+        marks.collect::<Vec<_>>()
     };
     let mark = |at_s: f64, label: &str| (at_s, label.to_owned());
-    let fresh = || {
-        with_index(&lib, |tx, index| {
-            let mut meeting = tx.load_meeting(&mid(MA))?;
-            meeting.template_results[0].stale = false;
-            save_and_index(tx, index, &mut meeting)
-        })
-        .unwrap();
-    };
-    assert_eq!(shown(), (vec![], false));
 
     edit(4.0, Some("  Second\n moment "), false).unwrap();
-    assert_eq!(shown(), (vec![mark(4.0, "Second moment")], true));
     // Two at the same time stay apart, and one after the last line is kept.
     edit(4.0, None, false).unwrap();
     edit(60.0, Some("End"), false).unwrap();
     let all = vec![mark(4.0, "Second moment"), mark(4.0, ""), mark(60.0, "End")];
-    assert_eq!(shown().0, all);
+    assert_eq!(shown(), all);
     assert!(md(&lib, MA).contains("Bookmark: Second moment"));
 
-    fresh();
-    let mut removed = edit(4.0, Some("Second moment"), true).unwrap();
+    let (_, mut removed) = edit(4.0, Some("Second  moment"), true).unwrap();
     let left = vec![mark(4.0, ""), mark(60.0, "End")];
-    assert_eq!(shown(), (left.clone(), true));
-    fresh();
+    assert_eq!(shown(), left);
     removed.replay(&lib, false).unwrap();
-    assert_eq!(shown(), (all, true));
+    assert_eq!(shown(), all);
     removed.replay(&lib, true).unwrap();
-    assert_eq!(shown().0, left);
+    assert_eq!(shown(), left);
 
-    let code = |result: Result<ReviewEdit>| result.err().unwrap().code().to_owned();
-    assert_eq!(
-        code(edit(4.0, Some("Second moment"), true)),
-        "bookmark_changed"
-    );
+    let long = "x".repeat(501);
+    let code = |at_s, label, remove| {
+        let refused = edit(at_s, label, remove).err().unwrap();
+        refused.code().to_owned()
+    };
+    assert_eq!(code(4.0, Some("Second moment"), true), "bookmark_changed");
     for at_s in [-1.0, 60.5, f64::NAN] {
-        assert_eq!(code(edit(at_s, None, false)), "invalid_input");
+        assert_eq!(code(at_s, None, false), "invalid_input");
     }
-    assert_eq!(shown().0, left);
+    assert_eq!(code(1.0, Some(&long), false), "invalid_input");
+    assert_eq!(shown(), left);
+
+    // The meeting is on disk when a later step fails: Undo stays.
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let (warnings, mut added) = edit(5.0, None, false).unwrap();
+    assert_eq!(warnings, ["meeting_save_incomplete"]);
+    added.replay(&lib, false).unwrap();
+    assert_eq!(shown(), left);
+
+    // Until the final pass, the recording journal is their only source.
+    lib.write(|tx| {
+        tx.update_meeting(&mid(MA), |m| {
+            m.processing.status = ProcessingStatus::Provisional;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(code(4.0, None, true), "library_busy");
+    assert_eq!(code(5.0, None, false), "library_busy");
+    assert_eq!(shown(), left);
+}
+
+#[test]
+fn the_bookmark_removed_is_the_one_meant_or_none() {
+    let marks = [1.0, 1.001, 1.0012, 2.0, 7.3451234];
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    let bookmark = |at_s| schema::Bookmark { at_s, label: None };
+    m.bookmarks = marks.into_iter().map(bookmark).collect();
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let remove = |at_s: f64| {
+        with_index(&lib, |tx, index| {
+            edit_bookmark(tx, index, &mid(MA), at_s, None, true).map(|(b, _)| b.at_s)
+        })
+        .ok()
+    };
+    // Two share a millisecond: only an exact time tells them apart.
+    assert_eq!(remove(1.0011), None);
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().bookmarks.len(), 5);
+    assert_eq!(remove(1.001), Some(1.001));
+    assert_eq!(remove(1.001), Some(1.0012));
+    assert_eq!(remove(7.345), Some(7.3451234));
+    assert_eq!(remove(2.001), None);
 }
 
 // ---- "N speakers to check" ----

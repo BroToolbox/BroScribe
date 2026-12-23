@@ -477,9 +477,9 @@ fn session_command(
                     label,
                     remove,
                 } => {
-                    let bookmark =
+                    let (bookmark, warnings) =
                         ops::edit_bookmark(tx, index, &meeting, at_s, label.as_deref(), remove)?;
-                    json!({ "meeting_id": meeting, "bookmark": bookmark, "removed": remove })
+                    json!({ "meeting_id": meeting, "bookmark": bookmark, "removed": remove, "followup_warnings": warnings })
                 }
                 SessionCommand::AttributeLines {
                     meeting,
