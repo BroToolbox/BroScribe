@@ -633,3 +633,120 @@ fn advance<'a>(
 ) -> Option<&'a ResultKey> {
     rows.take(step + 1).last()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use broscribe_platform::fakes::FakePaths;
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::json;
+
+    use super::*;
+    use crate::jobs::CliError;
+
+    #[derive(Default)]
+    struct FakeSearch {
+        /// The first row and the page size of each transcript search.
+        calls: Vec<(usize, usize)>,
+        /// How many of the next ones fail.
+        failures: usize,
+    }
+
+    /// Global Search over 5,000 matching lines and no matching title, person
+    /// or tag.
+    fn search_view<'a>(
+        dir: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<SearchView>,
+        Arc<Mutex<FakeSearch>>,
+        &'a mut VisualTestContext,
+    ) {
+        let fake = Arc::new(Mutex::new(FakeSearch::default()));
+        let cli = fake.clone();
+        let run = move |req: &crate::jobs::FakeCliRequest<'_>, _: &mut dyn FnMut(&[u8])| {
+            let words = req.words();
+            if words.first().is_none_or(|word| word != "search") {
+                return Ok(json!({}));
+            }
+            let number = |flag: &str| {
+                let at = words.iter().position(|word| word == flag)? + 1;
+                words[at].trim_start_matches('c').parse::<usize>().ok()
+            };
+            let (from, size) = (number("--cursor"), number("--page-size").unwrap());
+            let from = from.unwrap_or(0);
+            let mut fake = cli.lock().unwrap();
+            fake.calls.push((from, size));
+            if fake.failures > 0 {
+                fake.failures -= 1;
+                return Err(CliError::answered("internal", "synthetic failure"));
+            }
+            let line = |line| {
+                json!({"meeting_id": "m-00000a", "segment_id": line, "start": 1.0,
+                    "started_at": "2026-11-10T10:00:00Z", "speaker_name": "Voice 1",
+                    "snippet": "**orbit**"})
+            };
+            let results: Vec<_> = (from..from + size).map(line).collect();
+            let next = (from + size < 5_000).then(|| format!("c{}", from + size));
+            Ok(json!({"mode": "hybrid", "results": results, "next_cursor": next}))
+        };
+        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+        let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
+        let id = MeetingId::parse("m-00000a").unwrap();
+        let source = broscribe_core::schema::Source::Import;
+        let started = broscribe_core::schema::now();
+        let meeting = broscribe_core::schema::Meeting::new(id, source, started);
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let init = crate::test_support::app_init_fake(paths, Default::default(), library, run);
+        cx.update(crate::ui::theme::init);
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let query = String::from("orbit");
+        let route = Route::Search {
+            query: query.clone(),
+        };
+        state.update(cx, |state, cx| state.navigate(route, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(state, window, cx));
+        view.update_in(cx, |view, window, cx| view.show(query, window, cx));
+        cx.run_until_parked();
+        (view, fake, cx)
+    }
+
+    /// Starts a read and returns the Moments listed after it, with the
+    /// transcript searches it made.
+    fn read(
+        view: &Entity<SearchView>,
+        fake: &Mutex<FakeSearch>,
+        cx: &mut VisualTestContext,
+        start: impl FnOnce(&mut SearchView, &mut Window, &mut Context<SearchView>),
+    ) -> (usize, Vec<(usize, usize)>) {
+        fake.lock().unwrap().calls.clear();
+        view.update_in(cx, start);
+        cx.run_until_parked();
+        let listed = view.read_with(cx, |view, _| view.results.line_by_id.len());
+        (listed, std::mem::take(&mut fake.lock().unwrap().calls))
+    }
+
+    #[gpui::test]
+    fn a_refresh_reads_the_shown_moments_in_as_few_searches_as_fit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        for page in 1..12 {
+            let more = read(&view, &fake, cx, |view, window, cx| {
+                view.load_more(window, cx)
+            });
+            assert_eq!(more, (50 * (page + 1), vec![(50 * page, 50)]));
+        }
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        let shown = (600, vec![(0, 500), (500, 100)]);
+        assert_eq!(read(&view, &fake, cx, refresh), shown);
+        assert_eq!(read(&view, &fake, cx, refresh), shown);
+    }
+}

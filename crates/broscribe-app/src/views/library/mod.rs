@@ -4982,9 +4982,9 @@ mod tests {
             &["Zephyr roadmap", "Weekly sync", "Planning"],
             move |ids| {
                 let (weekly, planning) = (ids[1].to_string(), ids[2].to_string());
-                // Page 1 finds the weekly sync, pages 2-5 nothing, so a load stops
-                // before page 6; page 6 fails while `fail` is set, and then finds
-                // the planning meeting. Its message is empty.
+                // Page 1 finds the weekly sync, pages 2-5 nothing; page 6 fails
+                // while `fail` is set, and then finds the planning meeting. Its
+                // message is empty.
                 let page = |results: &str, next: Option<&str>| {
                     let next = next
                         .map(|c| format!(r#","next_cursor":"{c}""#))

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::index::{
     CURSOR_MISMATCH, CURSOR_STALE, CatalogCursor, CatalogPage, CursorRequest, INVALID_CURSOR,
-    Index, IndexDatabase, MeetingHit, PageCursor, PersonSearchHit, SearchMode, SearchQuery,
+    Index, IndexDatabase, MAX_PAGE_SIZE, MeetingHit, PageCursor, PersonSearchHit, SearchMode,
+    SearchQuery,
 };
 use broscribe_core::{Error, Library, MeetingId, SpeakerId};
 use chrono::{DateTime, FixedOffset};
@@ -268,15 +269,22 @@ impl Read {
             batch.meetings.extend(page.items);
             batch.cursors.meetings = page.next_cursor.into();
         }
-        let transcript_pages = if self.skip_moments { 0 } else { count };
-        for _ in 0..transcript_pages {
+        let mut left = if self.skip_moments {
+            0
+        } else {
+            count * PAGE_SIZE
+        };
+        while left > 0 {
             self.check_cancelled()?;
             let after = match &batch.cursors.moments {
                 PageAfter::Done => break,
                 PageAfter::First => None,
                 PageAfter::After(cursor) => Some(cursor.as_str()),
             };
-            let reply = match self.transcript_page(cli, &query, after) {
+            // Each page is a process: read as many rows as one may return.
+            let size = left.min(MAX_PAGE_SIZE);
+            left -= size;
+            let reply = match self.transcript_page(cli, &query, size, after) {
                 Ok(reply) => reply,
                 Err(SearchCause::Command(error)) if error.code == "cancelled" => {
                     return Err(ReadError::Cancelled);
@@ -322,9 +330,10 @@ impl Read {
         &self,
         cli: &CliRunner,
         query: &SearchQuery,
+        size: usize,
         after: Option<&str>,
     ) -> Result<TranscriptPage, SearchCause> {
-        let (args, stdin) = transcript_command(query, PAGE_SIZE, after);
+        let (args, stdin) = transcript_command(query, size, after);
         let value = cli
             .run_blocking_cancellable_stdin(&args, ChildKind::Command, stdin, self.cancel.clone())
             .map_err(SearchCause::Command)?;
