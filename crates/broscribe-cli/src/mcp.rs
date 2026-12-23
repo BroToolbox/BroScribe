@@ -67,7 +67,7 @@ use broscribe_models::{ExecutionContext, SpeakerEmbedder};
 use broscribe_pipeline::retention::RetentionReport;
 use broscribe_pipeline::vectors::{SearchPublication, indexed_publications};
 use broscribe_pipeline::{retention, vectors};
-use broscribe_platform::{SecretStore, resolve_paths};
+use broscribe_platform::{ResolvedPaths, SecretStore, resolve_paths};
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -143,13 +143,17 @@ impl ServerRuntime {
         }
     }
 
-    pub(super) fn resolve_paths(self, deps: &Deps) -> Result<broscribe_platform::ResolvedPaths> {
-        match self.env_selectors() {
+    /// The folders of the admitted profile `data_dir`, with its own cache.
+    fn resolve_paths(self, deps: &Deps, data_dir: &Path) -> Result<ResolvedPaths> {
+        let mut paths = match self.env_selectors() {
             crate::EnvSelectors::Process => resolve_paths(deps.paths.as_ref()),
             crate::EnvSelectors::Ignore => {
                 broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
             }
-        }
+        }?;
+        paths.data_dir = data_dir.to_owned();
+        paths.cache_dir = broscribe_core::maintenance::profile_storage(data_dir, &paths.cache_dir);
+        Ok(paths)
     }
 }
 
@@ -219,7 +223,7 @@ where
         .root()
         .canonicalize()
         .map_err(|error| Error::io("resolving the BroScribe library", error))?;
-    let lib = Library::open_existing(canonical)?.with_cleanup_profile(&data_dir);
+    let lib = Library::open_existing(canonical)?;
     let (mut server, requests) = Server::new(deps, lib, data_dir);
     server.mode = admission.mode();
     server.profile_claims_error = admission.profile_claims_error();
@@ -233,7 +237,7 @@ where
 /// and every blocking task the server started has ended.
 fn run<R, W>(
     deps: &Deps,
-    server: Server,
+    mut server: Server,
     mut requests: mpsc::Receiver<WorkerJob>,
     reader: R,
     writer: W,
@@ -243,8 +247,11 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    // Resolved once: a profile marker that later cannot be read must not
+    // point a deletion at the default profile's cache.
+    let paths = runtime_mode.resolve_paths(deps, &server.data_dir)?;
+    server.lib = crate::library_on_profile(deps, &paths, server.lib);
     let lib = server.lib.clone();
-    let data_dir = server.data_dir.clone();
     let text_models_ttl = server.text_models.ttl;
     let embedder_clock: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
     let evict_wake = Arc::clone(&server.text_models.wake);
@@ -336,10 +343,11 @@ where
                 WorkerJob::Command(mut job) => {
                     let reply = Arc::new(Mutex::new(job.reply.take()));
                     let thread_reply = Arc::clone(&reply);
+                    let paths = paths.clone();
                     if let Err(err) = std::thread::Builder::new()
                         .name("broscribe-mcp-command".into())
                         .spawn_scoped(scope, move || {
-                            job.run_with_reply(deps, runtime_mode, thread_reply)
+                            job.run_with_reply(deps, paths, runtime_mode, thread_reply)
                         })
                         && let Some(tx) = reply.lock().unwrap_or_else(|e| e.into_inner()).take()
                     {
@@ -368,15 +376,13 @@ where
                     let _ = job.reply.send(samples);
                 }
                 WorkerJob::Retention { target, reply } => {
-                    let result = runtime_mode.resolve_paths(deps).and_then(|paths| {
-                        retention::apply_targets(
-                            &lib,
-                            &data_dir,
-                            deps.process.as_ref(),
-                            std::slice::from_ref(&target),
-                            &paths.cache_dir,
-                        )
-                    });
+                    let result = retention::apply_targets(
+                        &lib,
+                        &paths.data_dir,
+                        deps.process.as_ref(),
+                        std::slice::from_ref(&target),
+                        &paths.cache_dir,
+                    );
                     let _ = reply.send(result);
                 }
             }
@@ -1259,7 +1265,7 @@ impl Server {
     fn new(deps: &Deps, lib: Library, data_dir: PathBuf) -> (Self, mpsc::Receiver<WorkerJob>) {
         let (jobs, requests) = mpsc::channel(WORKER_QUEUE);
         let server = Self {
-            lib: lib.with_cleanup_profile(&data_dir),
+            lib,
             data_dir,
             mode: broscribe_core::maintenance::Mode::Normal,
             profile_claims_error: None,

@@ -465,6 +465,19 @@ impl LibrarySource {
     }
 }
 
+/// `lib` bound to the profile of `paths`, whose cache folder is already the
+/// profile's own ([`broscribe_core::maintenance::profile_storage`]).
+pub(crate) fn library_on_profile(deps: &Deps, paths: &ResolvedPaths, lib: Library) -> Library {
+    lib.with_cleanup_profile(&paths.data_dir)
+        .with_playback_cache(&broscribe_platform::stable_path(&paths.cache_dir))
+        .with_managed_media_roots([
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            deps.paths.data_dir(),
+            deps.paths.cache_dir(),
+        ])
+}
+
 /// One command invocation: dependencies, resolved folders and output streams.
 pub(crate) struct Ctx<'a> {
     pub deps: &'a Deps,
@@ -686,25 +699,15 @@ impl Ctx<'_> {
 
     /// Explicit initialization paths (import and setup) may create the library.
     pub fn create_library(&self, config: &Config) -> Result<Library> {
-        Library::open(self.resolved_library_path(config).0).map(|lib| self.library_profile(lib))
+        Library::open(self.resolved_library_path(config).0)
+            .map(|lib| library_on_profile(self.deps, &self.paths, lib))
     }
 
     /// Commands on an existing library never create a folder on a wrong path.
     /// Missing libraries report `not_found`, including for write operations.
     pub fn library_existing(&self, config: &Config) -> Result<Library> {
         Library::open_existing(self.resolved_library_path(config).0)
-            .map(|lib| self.library_profile(lib))
-    }
-
-    fn library_profile(&self, lib: Library) -> Library {
-        lib.with_cleanup_profile(self.data_dir())
-            .with_playback_cache(&broscribe_platform::stable_path(&self.paths.cache_dir))
-            .with_managed_media_roots([
-                self.data_dir().to_owned(),
-                self.paths.cache_dir.clone(),
-                self.deps.paths.data_dir(),
-                self.deps.paths.cache_dir(),
-            ])
+            .map(|lib| library_on_profile(self.deps, &self.paths, lib))
     }
 
     /// Attempt the one-time Review backfill when writes are admitted.

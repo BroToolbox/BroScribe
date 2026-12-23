@@ -23,7 +23,6 @@ impl Drop for CancelCommand {
 }
 
 pub(super) struct CommandJob {
-    data_dir: PathBuf,
     library: PathBuf,
     command: Command,
     input: Option<String>,
@@ -39,11 +38,11 @@ impl CommandJob {
     pub(super) fn run_with_reply(
         self,
         deps: &Deps,
+        paths: ResolvedPaths,
         runtime_mode: ServerRuntime,
         reply: Arc<Mutex<Option<oneshot::Sender<Result<Value>>>>>,
     ) {
         let Self {
-            data_dir,
             library,
             command,
             input,
@@ -56,9 +55,7 @@ impl CommandJob {
         } = self;
         let result = (|| {
             cancel.check()?;
-            enabled_config(&data_dir)?;
-            let mut paths = runtime_mode.resolve_paths(deps)?;
-            paths.data_dir = data_dir;
+            enabled_config(&paths.data_dir)?;
             let mut out = Vec::new();
             let mut err = std::io::sink();
             let captured =
@@ -297,7 +294,6 @@ impl Server {
             let mut progress = Progress::of(ctx, 1);
             progress.phase("starting command").await;
             self.jobs.send(WorkerJob::Command(Box::new(CommandJob {
-                data_dir: self.data_dir.clone(),
                 library: self.lib.root().to_owned(),
                 command,
                 input,
