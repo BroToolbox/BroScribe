@@ -1716,6 +1716,10 @@ pub enum NoticeKind {
     CallEnded {
         app: Option<String>,
     },
+    BrowserCall {
+        app: String,
+        browser: String,
+    },
     AutoRecordFailed {
         app: Option<String>,
         code: String,

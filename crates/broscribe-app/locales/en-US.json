@@ -1742,6 +1742,11 @@
     "mac": "Recording Needs Attention",
     "other": "Recording needs attention"
   },
+  "notify.browser.title": {
+    "mac": "Possible Browser Call",
+    "other": "Possible browser call"
+  },
+  "notify.browser.body": "{app} seems to be open in {browser}. Start the recording yourself if you want it.",
   "notify.auto.held": "{app} still has the microphone, so its next call won't start recording by itself. Start it yourself if you need it.",
   "notify.auto.released": "{app} released the microphone. BroScribe is transcribing it.",
   "notify.auto.title": {
@@ -4784,6 +4789,8 @@
   "settings.recording.meeting_apps_picker_aria": "{name} meetings",
   "settings.recording.meeting_apps_detection_off": "Meeting detection is off, so calls aren’t noticed yet. These choices apply once it’s on.",
   "settings.recording.meeting_apps_empty": "No supported meeting app is configured.",
+  "settings.recording.browser_calls_title": "Tell me about calls in a browser",
+  "settings.recording.browser_calls_note": "Notices Teams, Zoom, Webex and Slack calls joined in a browser, and Google Meet in Firefox. You start these recordings yourself.",
   "settings.recording.policy_auto": "Record automatically",
   "settings.recording.policy_ask": "Ask first",
   "settings.recording.policy_off": "Don’t record",

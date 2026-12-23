@@ -2829,6 +2829,72 @@ mod tests {
         }
     }
 
+    /// A Teams event set to Don't record silences the notice about a Teams
+    /// call in a browser at its time.
+    #[tokio::test]
+    async fn an_excluded_event_silences_the_notice_about_a_call_in_a_browser() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_integrations::upcoming::set_event_policy;
+        use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
+        use broscribe_platform::{MicUser, WindowInfo};
+        use chrono::{TimeDelta, Utc};
+
+        for (choice, failure, told) in [
+            (EventRecordingPolicy::Never, None, false),
+            (EventRecordingPolicy::Ask, None, true),
+            // Another calendar cannot be read: it could say not to record.
+            (
+                EventRecordingPolicy::Ask,
+                Some(IntegrationId::Google),
+                false,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let starts = Utc::now() + TimeDelta::minutes(2);
+            let account = remote_ref('a');
+            let mut accounts = remote_fixture(starts);
+            accounts.allow_google_authority = true;
+            accounts.caches.retain(|key, _| key == &account);
+            lock(&accounts.accounts).retain(|key, _| key == &account);
+            lock(&accounts.accounts)
+                .get_mut(&account)
+                .unwrap()
+                .selected_calendars = vec![own_target("same-id")];
+            let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+            event.app = Some("teams".into());
+            event.occurrence_id = Some(starts.to_rfc3339());
+            let id = event.recording_policy_id().unwrap();
+            *lock(&accounts.calendar_failure) = failure;
+            let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
+            set_event_policy(&tmp.path().join("data"), &id, choice, true).unwrap();
+            let sub = daemon.subscribe();
+            let bundle_id = Some("org.mozilla.firefox".to_owned());
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                        pid: 42,
+                        bundle_id: bundle_id.clone(),
+                        ..Default::default()
+                    }])),
+                    Box::new(FakeWindowInspector {
+                        windows: vec![WindowInfo {
+                            pid: 42,
+                            app: "Firefox".into(),
+                            bundle_id,
+                            title: Some("Sync | Microsoft Teams".into()),
+                        }],
+                    }),
+                    Box::new(broscribe_detect::FakeClock::new()),
+                )
+                .unwrap();
+            let events = crate::detection::poll(&daemon.shared).unwrap().unwrap();
+            assert!(events.is_empty(), "{events:?}");
+            let shown = std::iter::from_fn(|| sub.try_next())
+                .any(|event| matches!(event, broscribe_ipc::Event::Notification(n) if n.id.starts_with("browser-call-")));
+            assert_eq!(shown, told, "{choice:?} {failure:?}");
+        }
+    }
+
     async fn assert_calendar_failure_requires_confirmation(daemon: &Daemon) {
         use broscribe_core::config::Config;
         use broscribe_detect::{DetectState, FakeClock};
