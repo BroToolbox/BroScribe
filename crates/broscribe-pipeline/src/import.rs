@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages};
-use crate::audio::{decode_16k, file_sha256, hash_audio};
+use crate::audio::{CheckedFiles, decode_16k, file_sha256, hash_audio};
 use crate::finish::{
     ShaLookupCache, audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path,
 };
@@ -518,7 +518,8 @@ fn import_with_sha_cache(
             path.display()
         )));
     }
-    let (sha, bytes) = file_sha256(&path)?;
+    let mut checked = CheckedFiles::default();
+    let (sha, bytes) = checked.hash(&path)?;
     if let ImportAnalysis::Prepared(_, transcript) = &analysis {
         transcript.verify_source(&sha, bytes)?;
     }
@@ -612,6 +613,7 @@ fn import_with_sha_cache(
         handling,
         &resolved,
         sha_cache,
+        &mut checked,
     );
     let mut result = if recover_interrupted_moves {
         result
@@ -1225,6 +1227,7 @@ fn run_import(
     handling: Handling,
     opts: &ImportOptions,
     sha_cache: Option<&mut ShaLookupCache>,
+    checked: &mut CheckedFiles,
 ) -> Result<ImportOutcome> {
     let started = Instant::now();
     let ext = audio_ext(path);
@@ -1268,6 +1271,10 @@ fn run_import(
     let (mut journal, copied, effective) = staged;
     let copied_from_managed_storage = handling != effective;
     let handling = effective;
+    // A copy was compared with `sha`; a file left in place is compared here.
+    if handling == Handling::Reference {
+        checked.check(path, sha, bytes)?;
+    }
     let model = meeting.models.speaker_embedding.clone().unwrap_or_default();
     meeting.processing = Processing {
         status: ProcessingStatus::Analyzed,
@@ -4255,6 +4262,23 @@ mod tests {
         assert!(again.already_exists);
         assert_eq!(again.meeting_id, out.meeting_id);
         assert_eq!(fx.lib.list_meeting_dirs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_file_replaced_during_its_import_in_place_is_not_saved() {
+        let mut fx = Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0)]);
+        let other = fx.wav("other.wav", &[(Some(1), 4.0)]);
+        fx.chain = broscribe_platform::DecoderChain::new(vec![Box::new(
+            crate::testutil::ReplacedOnRead(other),
+        )]);
+        let options = ImportOptions {
+            handling: Some(Handling::Reference),
+            ..Default::default()
+        };
+        let error = import_file(&fx.env(), &mut models(), &file, &options).unwrap_err();
+        assert!(broscribe_core::ops::is_recording_changed(&error), "{error}");
+        assert!(fx.lib.list_meeting_dirs().unwrap().is_empty());
     }
 
     #[test]

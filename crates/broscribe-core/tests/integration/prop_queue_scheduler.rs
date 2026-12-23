@@ -32,22 +32,7 @@ use chrono::TimeDelta;
 use proptest::prelude::*;
 use serde_json::json;
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 32 }
-        });
-    ProptestConfig {
-        cases,
-        source_file: Some(file!()),
-        ..ProptestConfig::default()
-    }
-}
+use crate::prop_config;
 
 #[derive(Clone, Debug)]
 struct FakeProbe {
@@ -577,7 +562,7 @@ fn run_queue_sequence(actions: &[QueueAction]) -> std::result::Result<(), TestCa
 }
 
 proptest! {
-    #![proptest_config(prop_config(256))]
+    #![proptest_config(prop_config(32, 256))]
 
     #[test]
     fn prop_queue_scheduler_state_machine_two_profiles(

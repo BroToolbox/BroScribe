@@ -1578,6 +1578,19 @@ impl TolerantMeetingLookup<'_> {
         self.or_skipped(self.lookup.find_without_words(id))
     }
 
+    /// [`Library::meeting_exists`], from the single scan that built this lookup.
+    pub fn exists(&self, id: &MeetingId) -> Result<bool> {
+        let lib = self.lookup.lib;
+        let found = self
+            .lookup
+            .find_with(id, |dir| lib.load_meeting_without_segments_at(dir));
+        match self.or_skipped(found) {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Loads `id` without retaining `segments`, for read-only views that need
     /// only metadata (Activity, job titles).
     pub fn load_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
@@ -3817,25 +3830,27 @@ mod tests {
         assert_eq!(lib.load_meeting(&m.id).unwrap(), m);
     }
 
+    fn prop_config() -> proptest::test_runner::Config {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
+                    .is_ok_and(|v| !v.is_empty() && v != "0");
+                if long { 256 } else { 32 }
+            });
+        proptest::test_runner::Config {
+            cases,
+            source_file: Some(file!()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn prop_fail_after_meeting_json_leaves_pending_repair_and_recovers_to_fresh_rebuild() {
         use proptest::prelude::*;
 
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { 256 } else { 32 }
-            });
-        let config = ProptestConfig {
-            cases,
-            source_file: Some(file!()),
-            ..ProptestConfig::default()
-        };
-        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let mut runner = proptest::test_runner::TestRunner::new(prop_config());
         let strategy = proptest::collection::vec((0..2usize, any::<bool>(), 0..5usize), 1..=3);
         runner
             .run(&strategy, |steps| {
@@ -3921,25 +3936,6 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        fn config() -> ProptestConfig {
-            let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-                && let Ok(parsed) = raw.parse::<u32>()
-            {
-                parsed
-            } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            {
-                256
-            } else {
-                32
-            };
-            ProptestConfig {
-                cases,
-                ..ProptestConfig::default()
-            }
-        }
-
         #[derive(Clone, Copy, Debug)]
         enum SaveStep {
             BumpDuration { crash_after_json: bool },
@@ -3948,7 +3944,7 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(config())]
+            #![proptest_config(prop_config())]
 
             /// Property 1, 5 & 6 under `FAIL_AFTER_MEETING_JSON`: crashes between
             /// `meeting.json` and `meeting.md` never corrupt `meeting.json`, never leave

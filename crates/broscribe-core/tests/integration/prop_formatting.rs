@@ -8,8 +8,9 @@
 //!   and unit rules, and stay within compact lengths.
 //! - `names`: `validate_name`, `normalize_name`, `folded_name`,
 //!   `fold_search_text`, and `folded_match_ranges` never panic on arbitrary
-//!   UTF-8; `normalize_name` strips all control/bidi chars; `folded_match_ranges`
-//!   always returns sorted, non-overlapping valid UTF-8 byte ranges within bounds.
+//!   UTF-8; `validate_name` refuses and `normalize_name` strips every control/bidi
+//!   char; `folded_match_ranges` finds every folded spelling and always returns
+//!   sorted, non-overlapping valid UTF-8 byte ranges within bounds.
 //! - `paths::slugify` and `meeting_dir_name` never panic, output only lowercase
 //!   ASCII alphanumeric + `-`, never start/end with `-`, and stay `<= SLUG_MAX`.
 //! - `render::NameStyle` never panics; `Plain` and `Markdown` never contain
@@ -28,22 +29,7 @@ use broscribe_core::{
 use chrono::DateTime;
 use proptest::prelude::*;
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
-        });
-    ProptestConfig {
-        cases,
-        source_file: Some(file!()),
-        ..ProptestConfig::default()
-    }
-}
+use crate::prop_config;
 
 fn any_f64_including_specials() -> impl Strategy<Value = f64> {
     prop_oneof![
@@ -65,8 +51,24 @@ fn any_f64_including_specials() -> impl Strategy<Value = f64> {
     ]
 }
 
+/// Every character a name must never carry, listed apart from `is_name_control`
+/// so the property does not check that predicate against itself.
+fn name_controls() -> impl Iterator<Item = char> {
+    [
+        '\u{0}'..='\u{1F}',
+        '\u{7F}'..='\u{9F}',
+        '\u{61C}'..='\u{61C}',
+        '\u{200E}'..='\u{200F}',
+        '\u{2028}'..='\u{2029}',
+        '\u{202A}'..='\u{202E}',
+        '\u{2066}'..='\u{2069}',
+    ]
+    .into_iter()
+    .flatten()
+}
+
 proptest! {
-    #![proptest_config(prop_config(4000))]
+    #![proptest_config(prop_config(64, 4000))]
 
     #[test]
     fn prop_display_units_length_never_panics_and_matches_rounding(seconds in any_f64_including_specials()) {
@@ -162,7 +164,11 @@ proptest! {
     }
 
     #[test]
-    fn prop_name_validation_and_normalization_never_panic_and_strip_controls(s in "\\PC{0,260}") {
+    fn prop_name_validation_and_normalization_never_panic_and_strip_controls(
+        s in "\\PC{0,260}",
+        before in "\\p{L}{1,20}",
+        after in "\\p{L}{1,20}",
+    ) {
         let normalized = normalize_name(&s);
         prop_assert!(
             !normalized.chars().any(is_name_control),
@@ -190,6 +196,19 @@ proptest! {
         prop_assert_eq!(plain.trim(), plain.as_str());
         let md = NameStyle::Markdown.apply(&s);
         prop_assert!(!md.chars().any(is_name_control));
+
+        for control in name_controls() {
+            let name = format!("{before}{control}{after}");
+            prop_assert!(validate_name(&name).is_err(), "accepted {control:?}");
+            prop_assert_eq!(normalize_name(&name), format!("{before} {after}"));
+            for shown in [
+                folded_name(&name),
+                NameStyle::Plain.apply(&name),
+                NameStyle::Markdown.apply(&name),
+            ] {
+                prop_assert!(!shown.contains(control), "{control:?} left in {shown:?}");
+            }
+        }
     }
 
     #[test]
@@ -222,6 +241,32 @@ proptest! {
                 pair[0],
                 pair[1]
             );
+        }
+    }
+
+    #[test]
+    fn prop_folded_match_ranges_find_both_embedded_spellings(
+        (spellings, query) in prop::sample::select(vec![
+            (["cafe", "CaFe", "CAF\u{C9}", "cafe\u{301}"], "cafe"),
+            (["fin", "FiN", "\u{FB01}n", "fin\u{303}"], "fin"),
+        ]),
+        first in 0usize..4,
+        second in 0usize..4,
+        // No separator folds to a letter, so the two spellings are the only matches.
+        [before, between, after] in prop::array::uniform3("[ 0-9.,\u{2014}\u{65E5}]{1,12}"),
+    ) {
+        let (first, second) = (spellings[first], spellings[second]);
+        let text = format!("{before}{first}{between}{second}{after}");
+        let start = before.len();
+        let next = start + first.len() + between.len();
+        prop_assert_eq!(
+            folded_match_ranges(&text, query),
+            vec![start..start + first.len(), next..next + second.len()],
+            "{:?}",
+            text
+        );
+        for nothing in ["", "\u{301}\u{308}"] {
+            prop_assert_eq!(folded_match_ranges(&text, &fold_search_text(nothing)), vec![]);
         }
     }
 

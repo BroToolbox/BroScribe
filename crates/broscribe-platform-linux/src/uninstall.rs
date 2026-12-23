@@ -495,7 +495,8 @@ fn list_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use broscribe_platform::fakes::write_script;
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     const HELPER: &str = "BROSCRIBE_TEST_LINUX_INSTALLER_HELPER";
@@ -618,13 +619,14 @@ mod tests {
             std::fs::write(dir.join(format!("{APP_ID}.png")), b"fixture icon").unwrap();
         }
         let cli = source.join("broscribe");
-        std::fs::write(&cli, format!(
-            "#!/bin/sh\nset -eu\n[ \"$*\" = 'uninstall --yes' ]\nexport {HELPER}=\"$0\"\nexec \"$BROSCRIBE_TEST_BINARY\" --ignored --exact uninstall::tests::installer_uninstall_helper\n"
-        )).unwrap();
-        std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(
+            &cli,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$*\" = 'uninstall --yes' ]\nexport {HELPER}=\"$0\"\nexec \"$BROSCRIBE_TEST_BINARY\" --ignored --exact uninstall::tests::installer_uninstall_helper\n"
+            ),
+        );
         let id = tools.join("id");
-        std::fs::write(&id, b"#!/bin/sh\necho 1234\n").unwrap();
-        std::fs::set_permissions(id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&id, "#!/bin/sh\necho 1234\n");
         let run = |script: &str, args: &[&str]| {
             let output = Command::new("/bin/sh")
                 .arg(source.join(script))

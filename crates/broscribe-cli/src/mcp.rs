@@ -114,7 +114,8 @@ const RESOURCE_TOOLS: [&str; 2] = ["get_meeting", "get_transcript"];
 /// Error code of a tool, or resource, outside `[mcp] tools`.
 const TOOL_NOT_ENABLED: &str = "tool_not_enabled";
 /// How often a session re-reads `[mcp]` to announce tool list changes.
-const TOOLS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const TOOLS_POLL: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 #[derive(Clone, Copy)]
 pub(super) enum ServerRuntime {
@@ -1775,6 +1776,7 @@ impl Server {
                     p.timestamps.unwrap_or(true),
                     p.include_saved_notes.unwrap_or(false),
                     p.include_timed_notes,
+                    None,
                 )?;
                 Ok(json!({
                     "content": doc.content,
@@ -2991,7 +2993,10 @@ impl Server {
         progress.phase("computing voice samples").await;
         let samples = self
             .samples(ctx, meeting.clone(), kept, model.clone())
-            .await?;
+            .await;
+        // Like the CLI: the name is saved without learning from the file.
+        let replaced = samples.as_ref().is_err_and(ops::is_recording_changed);
+        let samples = if replaced { Vec::new() } else { samples? };
 
         progress.phase("saving the name").await;
         let saved = meeting.clone();
@@ -3030,6 +3035,15 @@ impl Server {
                 value["vectors_error"] = code.into();
             }
             self.report_retention(target, &mut value).await?;
+        }
+        if replaced {
+            tracing::warn!(
+                code = "recording_replaced",
+                "named without new voice samples"
+            );
+            value["warning"] = "The original recording was replaced. The name is saved; no voice \
+                 was learned from the new file."
+                .into();
         }
         value["agent_notified"] = self.kick_agent().await.into();
         Ok(value)
@@ -3428,6 +3442,8 @@ async fn watch_served_tools(
 ) {
     let config_path = Config::path(&data_dir);
     loop {
+        #[cfg(test)]
+        tests::TOOL_POLLS.lock().unwrap().push(data_dir.clone());
         tokio::time::sleep(TOOLS_POLL).await;
         if peer.is_transport_closed() {
             return;
@@ -4289,6 +4305,9 @@ mod tests {
     /// How long a test waits for a barrier before failing (never a claim
     /// about ordering).
     const BARRIER: Duration = Duration::from_secs(60);
+
+    /// The data folder of every tool list poll that is about to start.
+    pub(super) static TOOL_POLLS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     #[test]
     fn documented_tools_match_the_runtime_routers() {
@@ -5379,8 +5398,20 @@ mod tests {
                     .filter(|e| e.access == catalog::Access::Reads)
                     .count()
             );
-            // An unchanged set sends nothing more.
-            tokio::time::sleep(TOOLS_POLL * 2).await;
+            // An unchanged set sends nothing more. The next poll to start may
+            // be the first unchanged one; the third from now ends the second.
+            let started = || {
+                let polls = TOOL_POLLS.lock().unwrap();
+                polls.iter().filter(|dir| **dir == data_dir).count()
+            };
+            let third = started() + 3;
+            tokio::time::timeout(BARRIER, async {
+                while started() < third {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("two unchanged polls end in time");
             c.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
                 .await;
             c.answer(3).await;

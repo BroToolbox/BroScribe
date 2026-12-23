@@ -1418,7 +1418,8 @@ fn stopping_cannot_claim_a_profile_with_a_held_pid_file_and_no_endpoint() {
     assert_eq!(result["error"]["code"], "agent_unreachable", "{result}");
     assert!(result.get("running").is_none(), "{result}");
 
-    drop(lock);
+    // A child forked by another test may hold a copy of the open file.
+    lock.unlock().unwrap();
     let (code, result) = command(&deps, &["daemon", "stop"]);
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["running"], false);
@@ -5695,6 +5696,19 @@ fn following_writes_each_newer_turn_once_within_the_agents_window() {
         lines[total + 2],
         serde_json::json!({"type": "end", "session_id": FOLLOWED, "reason": "session_ended"})
     );
+}
+
+#[test]
+fn a_follow_limit_beyond_the_clock_is_no_limit() {
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let after = [live_turn(FOLLOWED, "mic-1", 2), nothing_recording()];
+    let server = follow_agent(&deps, live_snapshot(&[]), Vec::new(), after.into_iter());
+    let lines = follow(&deps, &["--max-seconds", "18446744073709551615"]);
+    server.join().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["turn"]["turn_id"], "mic-1");
+    assert_eq!(lines[2]["reason"], "session_ended");
 }
 
 fn live_identity(session: &str, status: Value, epoch: u64) -> broscribe_ipc::Event {

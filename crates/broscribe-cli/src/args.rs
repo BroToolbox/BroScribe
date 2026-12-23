@@ -4,11 +4,6 @@ use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, T
 
 use broscribe_core::{Error, Result};
 
-/// A time bound resolved at the current time ([`parse_time_bound_at`]).
-pub(crate) fn parse_time_bound(s: &str, end_of_day: bool) -> Result<DateTime<FixedOffset>> {
-    parse_time_bound_at(s, end_of_day, Local::now().fixed_offset())
-}
-
 /// An age (`12h`, `30d`, `2w`): `queue prune --older-than`.
 pub(crate) fn parse_age(s: &str) -> Result<std::time::Duration> {
     let s = s.trim();
@@ -33,59 +28,53 @@ fn relative_age(s: &str) -> Option<Option<Duration>> {
 }
 
 /// A `--since` / `--until` bound: a relative age (`30d`, `12h`, `2w`)
-/// counted back from `now`, a date (`YYYY-MM-DD`, local midnight; with
-/// `end_of_day` the next midnight, so the day is included),
-/// `YYYY-MM-DD HH:MM` (local) or RFC 3339. Paged reads pass their first
-/// page's anchor as `now` (`query::resolve_at`).
+/// counted back from `now`, or an [`absolute_time`]. Paged reads pass their
+/// first page's anchor as `now` (`query::resolve_at`).
 pub(crate) fn parse_time_bound_at(
     s: &str,
     end_of_day: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<DateTime<FixedOffset>> {
     let s = s.trim();
-    let invalid = || {
+    match relative_age(s) {
+        Some(age) => age.and_then(|d| now.checked_sub_signed(d)),
+        None => absolute_time(s, end_of_day),
+    }
+    .ok_or_else(|| {
         Error::InvalidInput(format!(
             "not a time (expected 30d, 12h, 2w, YYYY-MM-DD or RFC 3339): {s:?}"
         ))
-    };
-    if let Some(age) = relative_age(s) {
-        return age
-            .and_then(|d| now.checked_sub_signed(d))
-            .ok_or_else(invalid);
-    }
+    })
+}
+
+/// A date (`YYYY-MM-DD`, local midnight; with `end_of_day` the next
+/// midnight, so the day is included), `YYYY-MM-DD HH:MM` (local) or RFC 3339.
+fn absolute_time(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Ok(t);
+        return Some(t);
     }
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let date = if end_of_day {
-            date.succ_opt().ok_or_else(invalid)?
-        } else {
-            date
-        };
-        return local(date.and_hms_opt(0, 0, 0).ok_or_else(invalid)?).ok_or_else(invalid);
+        let date = if end_of_day { date.succ_opt()? } else { date };
+        return local(date.and_hms_opt(0, 0, 0)?);
     }
-    for fmt in [
+    [
         "%Y-%m-%d %H:%M",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S",
-    ] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(s, fmt) {
-            return local(t).ok_or_else(invalid);
-        }
-    }
-    Err(invalid())
+    ]
+    .iter()
+    .find_map(|fmt| NaiveDateTime::parse_from_str(s, fmt).ok())
+    .and_then(local)
 }
 
-/// A meeting start for `import --date`: like [`parse_time_bound`] without
-/// relative ages.
+/// A meeting start for `import --date`: an [`absolute_time`], never an age.
 pub(crate) fn parse_start(s: &str) -> Result<DateTime<FixedOffset>> {
-    if s.trim().ends_with(|c: char| c.is_ascii_alphabetic()) && !s.contains('-') {
-        return Err(Error::InvalidInput(format!(
+    absolute_time(s.trim(), false).ok_or_else(|| {
+        Error::InvalidInput(format!(
             "not a date (expected YYYY-MM-DD, \"YYYY-MM-DD HH:MM\" or RFC 3339): {s:?}"
-        )));
-    }
-    parse_time_bound(s, false)
+        ))
+    })
 }
 
 fn local(t: NaiveDateTime) -> Option<DateTime<FixedOffset>> {
@@ -167,6 +156,18 @@ mod tests {
         assert!(end > start);
         assert!(parse_time_bound_at("soon", false, now).is_err());
         assert!(parse_time_bound_at("3y", false, now).is_err());
+    }
+
+    #[test]
+    fn a_start_is_never_an_age() {
+        for age in ["0d", "-0d", "12h", "2w"] {
+            assert!(parse_start(age).is_err(), "{age}");
+        }
+        assert_eq!(
+            parse_start(" 2026-11-10T09:00:00Z ").unwrap(),
+            DateTime::parse_from_rfc3339("2026-11-10T09:00:00Z").unwrap()
+        );
+        assert!(parse_start("2026-11-10 09:00").is_ok());
     }
 
     #[test]

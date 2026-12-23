@@ -62,22 +62,7 @@ jobs:
         run: python3 scripts/check-publish-age.py Cargo.lock
 
       - name: Install the pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          if [[ "$channel" != "$RUST_TOOLCHAIN" ]]; then
-            echo "rust-toolchain.toml pins ${channel}; the workflow expects ${RUST_TOOLCHAIN}" >&2
-            exit 1
-          fi
-          for attempt in 1 2 3; do
-            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
-          cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+        run: scripts/install-rust.sh
 
       - name: Qualify the latest stable release
         env:
