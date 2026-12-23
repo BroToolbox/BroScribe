@@ -679,7 +679,9 @@ pub(super) fn save_fields(
                 source: Some(ActionSource::Summary),
                 ..Default::default()
             })?;
-            if !current.contains(item) || !Index::health(lib.root())?.meetings_and_people_current()
+            let shown = unwritten(item);
+            if !current.iter().any(|row| unwritten(row) == shown)
+                || !Index::health(lib.root())?.meetings_and_people_current()
             {
                 return Err(changed());
             }
@@ -709,6 +711,16 @@ pub(super) fn save_fields(
         }
         Ok(())
     })
+}
+
+/// The row without its words, which name a voice in the reader's language.
+/// The ID stands for the text.
+fn unwritten(item: &ActionItem) -> ActionItem {
+    ActionItem {
+        text: String::new(),
+        owner: None,
+        ..item.clone()
+    }
 }
 
 fn changed() -> Error {

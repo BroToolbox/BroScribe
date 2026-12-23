@@ -408,6 +408,7 @@ struct LibraryVersion {
     config: u64,
     include_review: bool,
     indexing: bool,
+    locale: i18n::Locale,
 }
 
 /// Main-window seam. State and rendering stay in the Today module.
@@ -502,7 +503,10 @@ impl TodayView {
         let mut subscriptions = vec![
             // Recompute the localized cached saving rows from the same
             // snapshots. A language change never polls or writes the agenda.
-            cx.observe_global::<i18n::ActiveLocale>(|view: &mut Self, cx| view.sync_activity(cx)),
+            cx.observe_global::<i18n::ActiveLocale>(|view: &mut Self, cx| {
+                view.sync_activity(cx);
+                view.sync_library(false, cx);
+            }),
             cx.observe(&activity, |view: &mut Self, _, cx| {
                 view.sync_activity(cx);
             }),
@@ -784,6 +788,7 @@ impl TodayView {
             config: state.config().revision(),
             include_review: count.is_some_and(|count| count > 0),
             indexing: state.index_upgrade().blocks_review(),
+            locale: i18n::locale(cx),
         };
         if let Some(prior) = &self.library_version
             && (prior.day != version.day || prior.root != version.root)
@@ -815,9 +820,9 @@ impl TodayView {
             (state.library().clone(), state.config().clone())
         };
         self.library_version = Some(version.clone());
-        let read = cx
-            .background_executor()
-            .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
+        let read = cx.background_executor().spawn(async move {
+            LibraryRows::read(&lib, &config, version.include_review, version.locale)
+        });
         self.library_read = Some(cx.spawn(async move |view, cx| {
             let result = read.await;
             let _ = view.update(cx, |view, cx| {

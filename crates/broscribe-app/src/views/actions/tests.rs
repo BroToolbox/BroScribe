@@ -1616,6 +1616,55 @@ fn summary_corrections_preserve_text_and_reject_a_changed_owner_or_deadline() {
     );
 }
 
+/// The list names a voice in the reader's language, the writer in English.
+#[test]
+fn an_action_of_an_unnamed_voice_is_corrected_in_every_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (id, ..) = seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        let voice = broscribe_core::SpeakerId::new(2).unwrap();
+        let mut meeting = tx.load_meeting(&id)?;
+        meeting
+            .speakers
+            .push(broscribe_core::schema::Speaker::new(voice, "system"));
+        let action = &mut meeting.enrichment.as_mut().unwrap().actions[0];
+        action.text = "{{S2}} sends the plan".into();
+        (action.owner_speaker, action.owner_name) = (Some(voice), None);
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    let filters = data::Filters {
+        meeting: Some(id.clone()),
+        ..Default::default()
+    };
+    for (locale, voice) in [
+        (i18n::Locale::EnUs, "Voice 2"),
+        (i18n::Locale::PtBr, "Voz 2"),
+        (i18n::Locale::FrFr, "Voix 2"),
+    ] {
+        let read = || {
+            let read = data::read_in(&lib, &filters, None, locale).unwrap();
+            ActionItem::clone(&read.actions[0])
+        };
+        let shown = read();
+        assert_eq!(shown.text, format!("{voice} sends the plan"));
+        assert_eq!(shown.owner.as_deref(), Some(voice));
+        let due = shown.due.unwrap().succ_opt();
+        let fields = broscribe_core::manual_actions::Create {
+            meeting_id: Some(id.clone()),
+            text: shown.text.clone(),
+            due,
+            ..Default::default()
+        };
+        data::save_fields(&lib, Some(&shown), fields.clone(), false).unwrap();
+        assert_eq!(read().due, due);
+        let stale = data::save_fields(&lib, Some(&shown), fields, false);
+        assert_eq!(stale.unwrap_err().code(), "action_changed");
+    }
+}
+
 #[gpui::test]
 fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;

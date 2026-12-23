@@ -12,6 +12,7 @@ use broscribe_core::{Error, Library, MeetingId, PersonId, Result, fold, ops};
 use broscribe_integrations::calendar::Attendee;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::ui::format::voice_words_in;
 use crate::views::actions::data::meeting_title;
 use crate::views::meeting::{PersonLabel, summary_line_in};
 use crate::views::review::ReviewNames;
@@ -207,6 +208,7 @@ impl LibraryRows {
         lib: &Library,
         config: &Config,
         include_review: bool,
+        locale: Locale,
     ) -> std::result::Result<Self, IndexProblem> {
         let health = Index::health_for(lib).map_err(IndexProblem::unreadable)?;
         if health.database == IndexDatabase::Missing {
@@ -225,6 +227,7 @@ impl LibraryRows {
         let profiles = lib.list_people();
         let (index, actions) = match opened {
             Ok(index) => {
+                let index = index.with_voice_words(voice_words_in(locale));
                 let actions = profiles.as_ref().ok().and_then(|people| {
                     let read = || read_actions(&index, people);
                     index.read_snapshot_without_vectors(read).ok()

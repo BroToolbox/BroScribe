@@ -249,6 +249,57 @@ fn forget_reports_retained_items(cx: &mut TestAppContext, size: ReadingSize) {
 }
 
 #[gpui::test]
+fn a_profile_names_a_voice_in_the_language_of_the_app(cx: &mut TestAppContext) {
+    use broscribe_core::config::AppLanguage;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic person");
+    save_people(&lib, &[&person]);
+    let mut meeting = meeting_for(&lib, &person, 1);
+    let voice = broscribe_core::SpeakerId::new(2).unwrap();
+    meeting
+        .speakers
+        .push(broscribe_core::schema::Speaker::new(voice, "system"));
+    meeting.enrichment = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "synthetic", "created_at": meeting.started_at,
+            "actions": [{"id": "a1", "text": "{{S2}} sends the plan", "owner_name": person.name}],
+        }))
+        .unwrap(),
+    );
+    ops::with_index(&lib, |tx, index| {
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&state, ReadingSize::Standard, cx);
+    let profile = crate::state::Route::People {
+        person: Some(person.id.clone()),
+    };
+    state.update(visual, |state, cx| state.navigate(profile, cx));
+    for (locale, voice) in [
+        (i18n::Locale::EnUs, "Voice 2"),
+        (i18n::Locale::PtBr, "Voz 2"),
+    ] {
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.app.language = AppLanguage::Fixed(locale);
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            let words = format!("{voice} sends the plan");
+            assert!(
+                tree.nodes.iter().any(|node| node.name.contains(&words)),
+                "{words}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn standard_people_count_shares_the_heading_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
@@ -2755,7 +2806,7 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
         Ok(())
     })
     .unwrap();
-    let detail_with_auto = load_detail(&lib, &person.id).unwrap();
+    let detail_with_auto = load_detail(&lib, &person.id, crate::i18n::Locale::EnUs).unwrap();
     let auto_sample = detail_with_auto
         .samples
         .iter()
