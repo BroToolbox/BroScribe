@@ -1014,6 +1014,82 @@ fn a_person_with_only_an_open_live_decision_shows_it_until_settled() {
 }
 
 #[test]
+fn a_rename_and_its_undo_reach_the_notes_about_recording_time_names() {
+    let (_tmp, lib, _fp) = jointly_supported();
+    // Two more notes, the first dismissed, with one from another source last.
+    let mut m = lib.load_meeting(&mid(MA)).unwrap();
+    for (decision, person) in [(4, BIA), (5, ANA)] {
+        let span = (decision as f64 * 10.0, decision as f64 * 10.0 + 1.0);
+        let turn = record(decision, person, span, LiveOutcome::Unmapped, vec![]);
+        m.live_attributions.push(turn);
+    }
+    let names = [(ANA, ANA_NAME), (BIA, BIA_NAME)].map(|(id, name)| (pid(id), name.to_owned()));
+    refresh_review_notes(&mut m, &BTreeMap::from(names));
+    m.review_notes.remove(1);
+    m.add_review_notes(ReviewSource::Enrichment, ["Check the date.".to_owned()]);
+    m.segments[0].words = vec![schema::Word {
+        text: "synthetic".into(),
+        start: 1.0,
+        end: 1.5,
+    }];
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let notes = || {
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert_eq!(saved.segments, m.segments, "with the word timings");
+        saved.review_notes
+    };
+    let before = notes();
+    assert!(before[0].text.contains(BIA_NAME) && before[1].text.contains(ANA_NAME));
+    let mut renamed = before.clone();
+    renamed[0].text = renamed[0].text.replace(BIA_NAME, "Bia Silva");
+    let rename = || {
+        let spec = PersonEditSpec {
+            name: Some("Bia Silva".into()),
+            ..PersonEditSpec::default()
+        };
+        with_index(&lib, |tx, index| edit_person(tx, index, &pid(BIA), &spec))
+    };
+
+    // Bia is named only by the open decisions.
+    let saved = rename().unwrap();
+    assert_eq!(saved.meetings_rerendered, 1);
+    assert_eq!(notes(), renamed);
+    let undo_id = saved.undo_id.unwrap();
+    with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &pid(BIA), &undo_id)
+    })
+    .unwrap();
+    assert_eq!(notes(), before);
+
+    // A repair finishes a rename that stopped after the profile.
+    fsutil::FAIL_DIR_SYNC_FOR.set(Some(paths::PERSON_MD));
+    rename().unwrap_err();
+    assert_eq!(notes(), before);
+    lib.write(Index::repair_pending).unwrap();
+    assert_eq!(notes(), renamed);
+}
+
+#[test]
+fn a_note_about_the_same_lines_never_takes_another_persons_name() {
+    let mut m = meeting(MA, 10, Vec::new());
+    m.live_attributions = [(1, ANA), (2, BIA)]
+        .map(|(n, id)| record(n, id, (1.0, 2.0), LiveOutcome::Conflicting, vec![]))
+        .into();
+    let names = [(ANA, ANA_NAME), (BIA, BIA_NAME)].map(|(id, name)| (pid(id), name.to_owned()));
+    refresh_review_notes(&mut m, &BTreeMap::from(names));
+    m.review_notes.remove(0);
+    let bias_note = m.review_notes.clone();
+    // Bia was renamed, or that profile cannot be read.
+    let ana = Person::new(pid(ANA), ANA_NAME);
+    let renamed = Person::new(pid(BIA), "Bia Silva");
+    for people in [vec![ana.clone(), renamed], vec![ana]] {
+        let people = crate::render::PeopleLookup::new(people);
+        crate::live_identity::rename_in_review_notes(&mut m, &people);
+        assert_eq!(m.review_notes, bias_note);
+    }
+}
+
+#[test]
 fn clearing_a_jointly_supported_line_overrides_every_supporting_decision() {
     let (_tmp, lib, fp) = jointly_supported();
     let before = lib.load_meeting(&mid(MA)).unwrap();

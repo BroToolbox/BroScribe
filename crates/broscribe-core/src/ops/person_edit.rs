@@ -456,9 +456,9 @@ pub fn undo_person_edit(
     })
 }
 
-/// The meetings whose `meeting.md` reads differently after `changes` (each
-/// person before and after): it prints a person's name and first e-mail,
-/// never their aliases or other e-mails. Call it before the first write: it
+/// The meetings whose `meeting.md` or review notes read differently after
+/// `changes` (each person before and after): they show a person's name and
+/// first e-mail, never their aliases or other e-mails. Call it before the first write: it
 /// refuses while one of them has conflicting folders. A meeting that cannot
 /// be read is skipped, so it never keeps a person from being edited.
 pub fn meetings_to_refresh<'a>(
@@ -477,7 +477,10 @@ pub fn meetings_to_refresh<'a>(
     for home in tx.library().pick_meeting_homes(|meeting| {
         people
             .iter()
-            .any(|id| meeting_references_person(&meeting, id))
+            .any(|id| {
+                meeting_references_person(&meeting, id)
+                    || crate::live_identity::review_note_names(&meeting, id)
+            })
             .then_some(meeting.id)
     })? {
         match home {
