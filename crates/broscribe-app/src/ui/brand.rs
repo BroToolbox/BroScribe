@@ -361,12 +361,19 @@ mod tests {
         ] {
             let themes = set["themes"].as_array().unwrap();
             let variant = themes.iter().find(|theme| theme["name"] == name).unwrap();
-            // The one role that differs in all four and has a theme key.
-            let selected = format!("#{:06x}", palette(dark, more).selected);
-            assert_eq!(
-                variant["colors"]["list.active.background"], selected,
-                "{name}"
-            );
+            let palette = palette(dark, more);
+            // The selection differs in all four; a status swapped for another
+            // still meets every contrast rule.
+            for (key, role) in [
+                ("list.active.background", palette.selected),
+                ("danger.background", palette.danger),
+                ("warning.background", palette.warning),
+                ("success.background", palette.success),
+                ("info.background", palette.info),
+            ] {
+                let role = format!("#{role:06x}");
+                assert_eq!(variant["colors"][key], role, "{name}: {key}");
+            }
         }
     }
 
