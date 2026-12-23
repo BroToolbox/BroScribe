@@ -334,13 +334,13 @@ impl CalendarEvent {
 
 pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
     links.iter().find_map(|l| {
-        let host = l
-            .split_once("://")?
-            .1
-            .split('/')
+        let authority = l.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        let host = authority
+            .rsplit('@')
             .next()?
             .split(':')
-            .next()?;
+            .next()?
+            .to_ascii_lowercase();
         if host == "teams.microsoft.com" || host == "teams.live.com" {
             Some("teams")
         } else if host == "meet.google.com" {
@@ -359,6 +359,23 @@ pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_links_name_their_app_whatever_the_case_of_the_host() {
+        let app = |link: &str| meeting_app(&[link.into()]);
+        for (link, expected) in [
+            ("https://US02WEB.ZOOM.US/j/123", Some("zoom")),
+            ("HTTPS://Meet.Google.com:443/abc-defg-hij", Some("meet")),
+            ("https://Teams.Microsoft.com?meeting=1", Some("teams")),
+            ("https://Synthetic.WebEx.com#join", Some("webex")),
+            ("https://notzoom.us/j/123", None),
+            ("https://zoom.us.example.invalid/j/123", None),
+            ("https://zoom.us:443@example.invalid/j/123", None),
+        ] {
+            assert_eq!(app(link).as_deref(), expected, "{link}");
+        }
+    }
+
     fn event(id: &str, start: DateTime<Utc>, link: &str) -> CalendarEvent {
         CalendarEvent {
             id: id.into(),

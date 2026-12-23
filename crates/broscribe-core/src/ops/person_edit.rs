@@ -27,7 +27,7 @@ use super::{fold, meeting_references_person};
 use crate::index::Index;
 use crate::render::render_person_md;
 use crate::schema::{self, Person, sha256_hex};
-use crate::{Error, Library, PersonId, Result, WriteTx, fsutil, names};
+use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, names};
 
 /// The Undo history file inside `people/<id>/` (hidden: never a person).
 pub const PERSON_UNDO_FILE: &str = ".edit-undo.json";
@@ -271,7 +271,8 @@ pub fn add_person(tx: &mut WriteTx<'_>, index: &mut Index, spec: &NewPersonSpec)
 /// new one must look like an address and belong to nobody else), company,
 /// role and notes.
 /// Voice evidence, "Me" and review flags are never touched. A changed
-/// name or alias re-renders every meeting that refers to the person.
+/// name or first e-mail re-renders every meeting that refers to the person
+/// ([`meetings_to_refresh`]).
 ///
 /// Refused, with nothing written: `not_found` (forgotten or unknown),
 /// `invalid_input` (a bad value, or a list both replaced and changed), and
@@ -366,6 +367,7 @@ pub fn edit_person(
             .map(|f| (*f, after.field(*f).to_owned()))
             .collect(),
     };
+    let refresh = meetings_to_refresh(tx, [(before, &next)])?;
     // An Undo history that cannot be read is never overwritten: it may be
     // a newer version's, or readable again once access is fixed.
     let mut history = read_history(&lib, id).map_err(|e| history_unreadable(id, &e))?;
@@ -375,7 +377,7 @@ pub fn edit_person(
     history.entries.drain(..excess);
     write_history(&lib, id, &history)?;
 
-    let meetings_rerendered = save(tx, index, &next, &notes, &fields)?;
+    let meetings_rerendered = save(tx, index, &next, &notes, &refresh)?;
     Ok(PersonEditOutcome {
         person: next,
         revision: after,
@@ -428,6 +430,7 @@ pub fn undo_person_edit(
         Err(e) => return Err(e),
     }
     let fields = changed_fields(&state.person, &state.notes, &next, &notes);
+    let refresh = meetings_to_refresh(tx, [(&state.person, &next)])?;
 
     history.entries.remove(pos);
     history.prune(now);
@@ -436,7 +439,7 @@ pub fn undo_person_edit(
         0
     } else {
         next.hue = Some(state.person.hue());
-        save(tx, index, &next, &notes, &fields)?
+        save(tx, index, &next, &notes, &refresh)?
     };
     let revision = PersonRevision::of(&next, &notes)?;
     Ok(PersonEditOutcome {
@@ -449,28 +452,71 @@ pub fn undo_person_edit(
     })
 }
 
-/// Re-renders `meeting.md` (and the index rows) of every meeting that
-/// refers to person `id` ([`meeting_references_person`]), e.g. after a
-/// rename; returns how many.
-pub fn rerender_meetings_of(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    id: &PersonId,
-) -> Result<usize> {
-    let lib = tx.library().clone();
-    let mut n = 0;
-    let mut kept_templates = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let probe = lib.load_meeting_without_segments_at(&dir)?;
-        if meeting_references_person(&probe, id) {
-            let m = lib.load_meeting_at(&dir)?;
-            tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;
-            index.upsert_meeting(tx, &m)?;
-            n += 1;
+/// The meetings whose `meeting.md` reads differently after `changes` (each
+/// person before and after): it prints a person's name and first e-mail,
+/// never their aliases or other e-mails. Call it before the first write: it
+/// refuses while one of them has conflicting folders. A meeting that cannot
+/// be read is skipped, so it never keeps a person from being edited.
+pub fn meetings_to_refresh<'a>(
+    tx: &WriteTx<'_>,
+    changes: impl IntoIterator<Item = (&'a Person, &'a Person)>,
+) -> Result<Vec<MeetingId>> {
+    let people: Vec<_> = changes
+        .into_iter()
+        .filter(|(a, b)| a.name != b.name || a.emails.first() != b.emails.first())
+        .map(|(_, after)| &after.id)
+        .collect();
+    let mut ids = Vec::new();
+    if people.is_empty() {
+        return Ok(ids);
+    }
+    for home in tx
+        .library()
+        .meeting_homes(Library::load_meeting_without_segments_at)?
+    {
+        let meeting = match home {
+            Ok((_, meeting)) => meeting,
+            Err(error) => {
+                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
+                continue;
+            }
+        };
+        if people
+            .iter()
+            .any(|id| meeting_references_person(&meeting, id))
+        {
+            tx.find_meeting_without_segments(&meeting.id)?;
+            ids.push(meeting.id);
         }
     }
-    crate::library::publish_kept_templates(&lib, &kept_templates);
-    Ok(n)
+    Ok(ids)
+}
+
+/// Re-renders `meeting.md` (and the index rows) of `meetings`
+/// ([`meetings_to_refresh`]) once the people are saved.
+pub fn rerender_meetings(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meetings: &[MeetingId],
+) -> Result<()> {
+    let mut kept_templates = Vec::new();
+    rerender_keeping_templates(tx, index, meetings, &mut kept_templates)?;
+    crate::library::publish_kept_templates(tx.library(), &kept_templates);
+    Ok(())
+}
+
+pub(super) fn rerender_keeping_templates(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meetings: &[MeetingId],
+    kept_templates: &mut Vec<crate::cleanup::LeftItem>,
+) -> Result<()> {
+    for id in meetings {
+        let m = tx.load_meeting(id)?;
+        tx.save_meeting_keeping_templates(&m, Some(kept_templates))?;
+        index.upsert_meeting(tx, &m)?;
+    }
+    Ok(())
 }
 
 fn save(
@@ -478,18 +524,12 @@ fn save(
     index: &mut Index,
     person: &Person,
     notes: &str,
-    fields: &[PersonField],
+    refresh: &[MeetingId],
 ) -> Result<usize> {
     tx.save_person_with_notes(person, notes)?;
     index.upsert_person(tx, person)?;
-    if fields
-        .iter()
-        .any(|f| matches!(f, PersonField::Name | PersonField::Aliases))
-    {
-        rerender_meetings_of(tx, index, &person.id)
-    } else {
-        Ok(0)
-    }
+    rerender_meetings(tx, index, refresh)?;
+    Ok(refresh.len())
 }
 
 fn changed_fields(

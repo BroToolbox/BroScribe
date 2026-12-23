@@ -8387,12 +8387,15 @@ pub(crate) mod tests {
             &self,
             _: broscribe_integrations::IntegrationId,
         ) -> Result<Option<u64>, IpcError> {
-            Ok(None)
+            Ok(Some(1))
         }
         fn google_authority(
             &self,
         ) -> Result<Option<broscribe_core::calendar::GoogleCalendarStamp>, IpcError> {
-            Ok(None)
+            Ok(Some(broscribe_core::calendar::GoogleCalendarStamp {
+                generation: 1,
+                selection_generation: 1,
+            }))
         }
         fn remote_authority(
             &self,
@@ -8409,11 +8412,483 @@ pub(crate) mod tests {
             Ok(crate::integrations::CalendarRead {
                 cache: broscribe_integrations::CalendarCache { events },
                 incomplete: false,
+                copies: Vec::new(),
             })
         }
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
             Ok(Vec::new())
         }
+    }
+
+    /// A Mac calendar event has no iCalendar UID, yet it reminds and takes a choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_system_calendar_event_reminds_and_takes_a_recording_choice() {
+        use crate::integrations::IntegrationMaintenance as _;
+        use broscribe_ipc::SystemCalendarAction;
+        use broscribe_platform::{
+            CalendarAuthorization, CalendarProvider, FakeSystemCalendar, SystemCalendarEvent,
+            SystemCalendarInfo,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let start_s = chrono::Utc::now().timestamp() + 45;
+        let calendar = Arc::new(FakeSystemCalendar::default());
+        *lock(&calendar.request_result) = CalendarAuthorization::Granted;
+        *lock(&calendar.calendars) = vec![SystemCalendarInfo {
+            id: "synthetic-work".into(),
+            title: "Synthetic work".into(),
+            source: "Synthetic".into(),
+        }];
+        *lock(&calendar.events) = vec![SystemCalendarEvent {
+            id: format!("synthetic@{start_s}"),
+            calendar_id: "synthetic-work".into(),
+            ical_uid: None,
+            original_start_s: start_s,
+            title: Some("Synthetic sync".into()),
+            start_s,
+            end_s: start_s + 1800,
+            links: vec!["https://zoom.us/j/123".into()],
+            attendees: Vec::new(),
+        }];
+        let accounts = crate::integrations::AccountMaintenance::new(
+            d.shared.cfg.data_dir.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        )
+        .with_system_calendar(calendar);
+        accounts.reload().unwrap();
+        for action in [
+            SystemCalendarAction::Connect,
+            SystemCalendarAction::Configure {
+                calendar_ids: vec!["synthetic-work".into()],
+            },
+        ] {
+            accounts
+                .native_calendar(CalendarProvider::EventKit, action)
+                .unwrap();
+        }
+        accounts.sync(Some("system-calendar"), true).unwrap();
+        *lock(&d.shared.integrations) = Some(Arc::new(accounts));
+
+        let agenda = || async {
+            let read = d.handle(call(Call::CalendarUpcoming {
+                limit: 10,
+                include_active: false,
+                include_today: false,
+                library: None,
+            }));
+            read.await.outcome.unwrap()["events"][0].clone()
+        };
+        let event_id = agenda().await["event_id"].as_str().unwrap().to_owned();
+        crate::reminders::tick(&d.shared);
+        let posted = d.state().pending_notifications;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].id,
+            format!("calendar-reminder-{event_id}|{start_s}")
+        );
+        d.handle(call(Call::CalendarPolicyOverride {
+            event_id,
+            policy: broscribe_core::calendar::EventRecordingPolicy::Never,
+        }))
+        .await
+        .outcome
+        .unwrap();
+        assert_eq!(agenda().await["policy"], "never");
+    }
+
+    fn two_source_event(
+        start: chrono::DateTime<chrono::Utc>,
+        integration: &str,
+        id: &str,
+        uid: Option<&str>,
+        link: Option<&str>,
+    ) -> broscribe_integrations::CalendarEvent {
+        serde_json::from_value(json!({
+            "id": id,
+            "integration": integration,
+            "title": "Synthetic standup",
+            "start": start,
+            "end": start + chrono::TimeDelta::minutes(30),
+            "join_links": Vec::from_iter(link),
+            "app": link.map(|_| "zoom"),
+            "ical_uid": uid,
+            "occurrence_id": start.to_rfc3339(),
+            "account_generation": 1,
+            "google": { "generation": 1, "selection_generation": 1 },
+        }))
+        .unwrap()
+    }
+
+    /// Each source's own cache file, as its last sync left it.
+    fn store(d: &Daemon, events: &[&broscribe_integrations::CalendarEvent]) {
+        use broscribe_integrations::{AccountState, AccountStatus, IntegrationId};
+        for id in [IntegrationId::SystemCalendar, IntegrationId::Google] {
+            let dir = broscribe_integrations::account_dir(&d.shared.cfg.data_dir, id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = AccountState {
+                status: AccountStatus::Active,
+                generation: 1,
+                selection_generation: 1,
+                ..Default::default()
+            };
+            let events = events.iter().filter(|event| event.integration == id);
+            let cache = broscribe_integrations::CalendarCache {
+                events: events.copied().cloned().collect(),
+            };
+            broscribe_core::fsutil::write_json_atomic(&dir.join("state.json"), &state).unwrap();
+            cache.save_private(&dir.join("calendar.json")).unwrap();
+        }
+    }
+
+    /// An agent reading `events` from their caches, with Zoom at `rule`.
+    fn two_source_daemon(
+        tmp: &std::path::Path,
+        rule: broscribe_detect::Policy,
+        on_mic: Vec<broscribe_platform::MicUser>,
+        events: &[&broscribe_integrations::CalendarEvent],
+    ) -> Daemon {
+        let d = daemon(tmp, Arc::new(Engine::default()));
+        let mut detector = broscribe_detect::Detector::new(
+            broscribe_detect::DetectRules::builtin().unwrap(),
+            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(on_mic)),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        );
+        let _ = detector.set_policies([("zoom".to_owned(), rule)].into(), None, false);
+        *lock(&d.shared.detector) = Some(detector);
+        *lock(&d.shared.integrations) =
+            Some(Arc::new(CachedCalendar(Mutex::default(), Mutex::default())));
+        store(&d, events);
+        d
+    }
+
+    async fn agenda(d: &Daemon) -> Vec<broscribe_integrations::upcoming::UpcomingEvent> {
+        let read = d.handle(call(Call::CalendarUpcoming {
+            limit: 10,
+            include_active: false,
+            include_today: false,
+            library: None,
+        }));
+        let agenda = read.await.outcome.unwrap();
+        serde_json::from_value(agenda["events"].clone()).unwrap()
+    }
+
+    async fn choose(
+        d: &Daemon,
+        event_id: &str,
+        policy: broscribe_core::calendar::EventRecordingPolicy,
+    ) -> Value {
+        let event_id = event_id.to_owned();
+        let save = d.handle(call(Call::CalendarPolicyOverride { event_id, policy }));
+        save.await.outcome.unwrap()
+    }
+
+    /// When several meetings fit a call, a choice saved on any of them still counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_fits_several_meetings_takes_the_most_careful_choice() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let minutes = chrono::TimeDelta::minutes;
+        let detected = |d: &Daemon, at| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", at).0
+        };
+        // Two meetings back to back, the second one joined three minutes early.
+        let event =
+            |start, uid, link| two_source_event(start, "google", uid, Some(uid), Some(link));
+        let first = event(start, "first", "https://zoom.us/j/1");
+        let second = event(start + minutes(30), "second", "https://zoom.us/j/2");
+        let early = start + minutes(27);
+        for (choices, cap) in [
+            ([None, None], Policy::Auto),
+            ([None, Some(Choice::Auto)], Policy::Auto),
+            ([None, Some(Choice::Ask)], Policy::Ask),
+            ([None, Some(Choice::Never)], Policy::Ask),
+            ([Some(Choice::Never), Some(Choice::Never)], Policy::Off),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&first, &second]);
+            let data = &d.shared.cfg.data_dir;
+            for (event, choice) in [&first, &second].into_iter().zip(choices) {
+                if let Some(choice) = choice {
+                    set_event_policy(data, &id(event), choice, true).unwrap();
+                }
+            }
+            assert_eq!(detected(&d, early), PolicyChoice::Cap(cap), "{choices:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut unnamed = first.clone();
+        unnamed.ical_uid = None;
+        let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&unnamed, &second]);
+        // An event that can hold no choice is still one the call may be.
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&second), Choice::Never, true).unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+        // A choice that cannot be read may be a restriction.
+        store(&d, &[&first, &second]);
+        let file = format!("calendar-policies/{}.json", id(&second));
+        std::fs::write(data.join(file), "not json").unwrap();
+        assert_eq!(detected(&d, early), PolicyChoice::Cap(Policy::Ask));
+
+        // One meeting in two of the Mac's calendars and in Google, whichever of them
+        // names the call: Don't record saved on any one of them counts.
+        let link = Some("https://zoom.us/j/1");
+        let work = two_source_event(start, "system-calendar", "work", None, link);
+        let home = two_source_event(start, "system-calendar", "home", None, link);
+        let plain = |event: &CalendarEvent| CalendarEvent {
+            app: None,
+            join_links: Vec::new(),
+            ..event.clone()
+        };
+        for events in [
+            [&work, &home, &first],
+            [&plain(&work), &plain(&home), &first],
+            [&work, &plain(&home), &plain(&first)],
+            [&plain(&home), &work, &plain(&first)],
+        ] {
+            for excluded in events {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &events);
+                assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(excluded), Choice::Never, true).unwrap();
+                assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Off));
+                assert_eq!(agenda(&d).await.len(), 1);
+            }
+        }
+
+        // "Record automatically" saved for one meeting never starts another one with
+        // the same title and time. First a room that is only in the Mac's notes.
+        let mut other = work.clone();
+        other.join_links = ["https://zoom.us/j/111", "https://zoom.us/j/1"]
+            .map(Into::into)
+            .into();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&other, &first]);
+        set_event_policy(&d.shared.cfg.data_dir, &id(&first), Choice::Auto, true).unwrap();
+        assert_eq!(detected(&d, start), PolicyChoice::Cap(Policy::Auto));
+        // Then a Teams call, once the Zoom one it was saved for is listed twice.
+        let block = two_source_event(start, "system-calendar", "block", None, None);
+        let mut teams = event(start, "teams", "https://teams.microsoft.com/meet/123");
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Off, Vec::new(), &[&block, &first]);
+        choose(&d, &id(&block), Choice::Auto).await;
+        assert_eq!(detected(&d, start), PolicyChoice::Override(Policy::Auto));
+        for events in [
+            [&block, &work, &first, &teams],
+            [&work, &block, &teams, &first],
+        ] {
+            store(&d, &events);
+            let call =
+                crate::calendar::detection_policy(&d.shared, &Default::default(), "teams", start);
+            assert_eq!(call.0, PolicyChoice::Cap(Policy::Auto));
+        }
+    }
+
+    /// A source that appears or goes away during a call changes the ID its meeting is
+    /// listed under. The call keeps its meeting, and so its choices.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_on_the_mic_keeps_its_meeting_when_a_source_comes_or_goes() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let link = Some("https://zoom.us/j/1");
+        let mac = two_source_event(start, "system-calendar", "local", None, link);
+        let google = two_source_event(start, "google", "remote", Some("uid"), link);
+        let zoom = || {
+            vec![broscribe_platform::MicUser {
+                pid: 7,
+                bundle_id: Some("us.zoom.xos".into()),
+                ..Default::default()
+            }]
+        };
+        let poll = |d: &Daemon| {
+            crate::detection::poll(&d.shared).unwrap();
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom")
+        };
+        let raise = |d: &Daemon| {
+            let auto = [("zoom".to_owned(), Policy::Auto)].into();
+            let mut detector = lock(&d.shared.detector);
+            let _ = detector.as_mut().unwrap().set_policies(auto, None, false);
+        };
+        for (saved_here, choice, state) in [
+            (true, Choice::Never, DetectState::Ignored),
+            (true, Choice::Ask, DetectState::Asking),
+            // Only the app rule changes: the choice is read again, for the same call.
+            (false, Choice::Never, DetectState::Ignored),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = two_source_daemon(tmp.path(), Policy::Off, zoom(), &[&google]);
+            poll(&d);
+            store(&d, &[&mac, &google]);
+            if saved_here {
+                choose(&d, &id(&mac), choice).await;
+            } else {
+                set_event_policy(&d.shared.cfg.data_dir, &id(&google), choice, true).unwrap();
+            }
+            // Ask must reach the held call by itself, while Zoom is still off.
+            if choice == Choice::Never {
+                raise(&d);
+            }
+            assert_eq!(poll(&d), state, "{choice:?} saved here: {saved_here}");
+        }
+
+        // Detected under both IDs, then only Google can be read.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Auto, zoom(), &[&mac, &google]);
+        assert_eq!(poll(&d), DetectState::Active);
+        store(&d, &[&google]);
+        assert!(agenda(&d).await[0].meeting_app_detected);
+        let save = d.handle(call(Call::CalendarPolicyOverride {
+            event_id: id(&google),
+            policy: Choice::Never,
+        }));
+        assert_eq!(save.await.outcome.unwrap_err().code, "already_detected");
+    }
+
+    /// The agenda, its label, a saved choice, detection, the reminder and its Record
+    /// agree on one meeting read from the Mac's calendars and from a provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_meeting_in_two_sources_is_one_meeting_for_every_consumer() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::{CalendarEvent, upcoming::set_event_policy};
+        let start = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let event =
+            |integration, uid, link| two_source_event(start, integration, "local", uid, link);
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let link = Some("https://zoom.us/j/1");
+        let mac = event("system-calendar", None, link);
+        let google = event("google", Some("uid"), link);
+        let setup = |tmp: &std::path::Path, rule, events: &[&CalendarEvent]| {
+            two_source_daemon(tmp, rule, Vec::new(), events)
+        };
+        let detected = |d: &Daemon| {
+            crate::calendar::detection_policy(&d.shared, &Default::default(), "zoom", start).0
+        };
+        let reminders = |d: &Daemon| {
+            crate::reminders::tick(&d.shared);
+            d.state().pending_notifications
+        };
+
+        // Ask saved while only the Mac lists the meeting still asks once a provider does:
+        // with a link of its own, without one, and without an ID.
+        for rule in [Policy::Auto, Policy::Off] {
+            for provider in [
+                &google,
+                &event("google", Some("uid"), None),
+                &event("google", None, link),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), rule, &[&mac]);
+                choose(&d, &id(&mac), Choice::Ask).await;
+                store(&d, &[&mac, provider]);
+                let rows = agenda(&d).await;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].app.as_deref(), Some("zoom"));
+                assert_eq!(rows[0].effective_policy, Some(Choice::Ask));
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Ask));
+                assert_eq!(reminders(&d).len(), 1, "{rule:?} {provider:?}");
+            }
+        }
+
+        // The more careful of two explicit choices counts, whichever ID it is under.
+        for (careful, call, posted) in [
+            (Choice::Never, Policy::Off, 0),
+            (Choice::Ask, Policy::Ask, 1),
+        ] {
+            for (limited, other) in [(&mac, &google), (&google, &mac)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), Policy::Auto, &[&mac, &google]);
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(other), Choice::Auto, true).unwrap();
+                set_event_policy(data, &id(limited), careful, true).unwrap();
+                let rows = agenda(&d).await;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].event_id, Some(id(&mac)));
+                assert_eq!(rows[0].other_event_ids, [id(&google)]);
+                assert_eq!(rows[0].effective_policy, Some(careful));
+                assert_eq!(detected(&d), PolicyChoice::Override(call));
+                assert_eq!(reminders(&d).len(), posted);
+            }
+        }
+
+        // "Record automatically" saved before the other source appeared leaves the app
+        // rule in force, and Today says so, until it is saved for the whole meeting.
+        for (rule, now) in [(Policy::Off, Choice::Never), (Policy::Ask, Choice::Ask)] {
+            for saved in [&mac, &google] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), rule, &[&mac, &google]);
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(saved), Choice::Auto, true).unwrap();
+                assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(now));
+                choose(&d, &id(saved), Choice::Auto).await;
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(Choice::Auto));
+            }
+        }
+
+        // A Zoom event cached before its link was recognised is not the Teams meeting
+        // beside it: a choice for that one leaves its own alone.
+        let mut stale = event("google", Some("uid"), Some("https://US02WEB.ZOOM.US/j/111"));
+        stale.app = None;
+        let mut teams = event(
+            "system-calendar",
+            None,
+            Some("https://teams.microsoft.com/meet/1"),
+        );
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = setup(tmp.path(), Policy::Auto, &[&teams, &stale]);
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&stale), Choice::Never, true).unwrap();
+        assert_eq!(agenda(&d).await.len(), 2);
+        choose(&d, &id(&teams), Choice::Auto).await;
+        assert_eq!(detected(&d), PolicyChoice::Override(Policy::Off));
+
+        // A choice saved under either ID holds for the reminder already posted and
+        // when one source goes away.
+        for saved in [&mac, &google] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = setup(tmp.path(), Policy::Auto, &[&mac, &google]);
+            let posted = reminders(&d);
+            assert_eq!(posted.len(), 1);
+            let answer = choose(&d, &id(saved), Choice::Never).await;
+            assert_eq!(answer["effective_policy"], "never");
+            let record = d.handle(call_record(&posted[0].id)).await.outcome;
+            assert_eq!(record.unwrap_err().code, "event_not_recorded");
+            for left in [&mac, &google] {
+                store(&d, &[left]);
+                assert_eq!(agenda(&d).await[0].effective_policy, Some(Choice::Never));
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Off));
+            }
+        }
+
+        // Another room is another meeting: two rows and two reminders.
+        let tmp = tempfile::tempdir().unwrap();
+        let other = event("google", Some("uid"), Some("https://zoom.us/j/2"));
+        let d = setup(tmp.path(), Policy::Auto, &[&mac, &other]);
+        choose(&d, &id(&other), Choice::Ask).await;
+        let rows = agenda(&d).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|row| row.policy_overridden).count(), 1);
+        assert_eq!(reminders(&d).len(), 2);
+    }
+
+    fn call_record(notification_id: &str) -> Request {
+        call(Call::NotificationAction {
+            notification_id: notification_id.into(),
+            action: "record".into(),
+        })
     }
 
     /// A slow read ends after a newer one, of the next recording or its own.
