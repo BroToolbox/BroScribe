@@ -3,7 +3,7 @@
 //! The marker lists every installed file with its size and SHA-256, so
 //! `doctor` can check an install without the (deleted) archives.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,10 @@ pub struct VerifiedMarker {
     pub sources: Vec<SourceHash>,
     /// Every installed file, relative to the model folder (`/`-separated).
     pub files: Vec<InstalledFile>,
+    /// The entry's text parameters, for a reader without the registry (which
+    /// file does what in the Linux OCR model).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +599,7 @@ mod tests {
 
     fn marker(id: &str) -> VerifiedMarker {
         VerifiedMarker {
+            params: Default::default(),
             id: id.into(),
             sources: Vec::new(),
             files: Vec::new(),
@@ -688,6 +693,7 @@ mod tests {
         std::fs::create_dir_all(&mismatched).unwrap();
         std::fs::write(mismatched.join("keep.bin"), b"data").unwrap();
         let wrong_marker = VerifiedMarker {
+            params: Default::default(),
             id: "other-id".into(),
             sources: Vec::new(),
             files: vec![InstalledFile {
@@ -722,6 +728,7 @@ mod tests {
         std::fs::write(replacement.join("ggml-base-q5_1.bin"), b"weights").unwrap();
         std::fs::write(replacement.join("user-note.txt"), b"keep").unwrap();
         let rep_marker = VerifiedMarker {
+            params: Default::default(),
             id: "whisper-base".into(),
             sources: Vec::new(),
             files: vec![InstalledFile {
@@ -759,6 +766,7 @@ mod tests {
         broscribe_core::fsutil::write_json_atomic(
             &bogus_rep.join(VERIFIED_MARKER),
             &VerifiedMarker {
+                params: Default::default(),
                 id: "bogus-combo".into(),
                 sources: Vec::new(),
                 files: vec![InstalledFile {
@@ -796,6 +804,7 @@ mod tests {
         broscribe_core::fsutil::write_json_atomic(
             &target.join(VERIFIED_MARKER),
             &VerifiedMarker {
+                params: Default::default(),
                 id: "linked-orphan".into(),
                 sources: Vec::new(),
                 files: vec![InstalledFile {
@@ -846,6 +855,7 @@ mod tests {
             })
             .collect();
         let marker = VerifiedMarker {
+            params: Default::default(),
             id: moonshine.id.clone(),
             sources: Vec::new(),
             files: full_files.clone(),
@@ -856,6 +866,7 @@ mod tests {
             let mut missing = full_files.clone();
             missing.remove(idx);
             let bad = VerifiedMarker {
+                params: Default::default(),
                 id: moonshine.id.clone(),
                 sources: Vec::new(),
                 files: missing,

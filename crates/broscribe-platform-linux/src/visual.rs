@@ -124,7 +124,9 @@ impl VisualTileReader for LinuxVisualTileReader {
 
 /// Resolves the detection and recognition `.onnx` files listed in `.verified`
 /// (ensuring the marker matches `LINUX_OCR_MODEL_ID` and contains valid
-/// relative file paths so registry overrides work without hardcoding filenames).
+/// relative file paths). The marker names them by the registry's `detection`
+/// and `recognition` parameters; one written before it did is read by the
+/// file names of the built-in model.
 fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = std::fs::read_to_string(marker_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -132,32 +134,25 @@ fn resolve_verified_onnx_pair(dir: &Path, marker_path: &Path) -> Option<(PathBuf
         return None;
     }
     let files = value.get("files")?.as_array()?;
-    let mut det: Option<PathBuf> = None;
-    let mut rec: Option<PathBuf> = None;
-    for entry in files {
-        let Some(rel) = entry.get("path").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if rel.is_empty()
-            || rel.starts_with('/')
-            || rel.contains("..")
-            || rel.contains('\\')
-            || !rel.ends_with(".onnx")
-        {
-            continue;
-        }
-        let lower = rel.to_ascii_lowercase();
-        let full = dir.join(rel);
-        if !full.is_file() {
-            continue;
-        }
-        if lower.contains("det") && det.is_none() {
-            det = Some(full);
-        } else if lower.contains("rec") && rec.is_none() {
-            rec = Some(full);
-        }
-    }
-    Some((det?, rec?))
+    let resolve = |role: &str, built_in: &str| {
+        let named = value["params"][role].as_str();
+        files
+            .iter()
+            .filter_map(|entry| entry.get("path")?.as_str())
+            .filter(|rel| {
+                !(rel.starts_with('/') || rel.contains("..") || rel.contains('\\'))
+                    && rel.ends_with(".onnx")
+            })
+            .find(|rel| {
+                named.map_or_else(
+                    || rel.to_ascii_lowercase().contains(built_in),
+                    |name| *rel == name,
+                )
+            })
+            .map(|rel| dir.join(rel))
+            .filter(|path| path.is_file())
+    };
+    Some((resolve("detection", "det")?, resolve("recognition", "rec")?))
 }
 
 fn load_ocr_engine(det_path: &Path, rec_path: &Path) -> Option<OcrEngine> {
@@ -518,5 +513,23 @@ mod tests {
         let (_, det, rec) = reader.verified_ocr_models().unwrap();
         assert!(det.ends_with("custom-det.onnx"));
         assert!(rec.ends_with("custom-rec.onnx"));
+
+        // The registry's own names decide, whatever the files are called.
+        std::fs::write(
+            dir.join(VERIFIED_MARKER),
+            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"},{"path":"custom-rec.onnx","bytes":3,"sha256":"00"}],"params":{"detection":"custom-rec.onnx","recognition":"custom-det.onnx"}}"#,
+        )
+        .unwrap();
+        let (_, det, rec) = reader.verified_ocr_models().unwrap();
+        assert!(det.ends_with("custom-rec.onnx"));
+        assert!(rec.ends_with("custom-det.onnx"));
+
+        // One that is no verified file fails closed.
+        std::fs::write(
+            dir.join(VERIFIED_MARKER),
+            r#"{"id":"ocrs-latin","sources":[],"files":[{"path":"custom-det.onnx","bytes":3,"sha256":"00"}],"params":{"detection":"custom-det.onnx","recognition":"custom-rec.onnx"}}"#,
+        )
+        .unwrap();
+        assert!(reader.verified_ocr_models().is_none());
     }
 }
