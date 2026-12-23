@@ -59,12 +59,14 @@ struct SpokenLanguage {
     chosen: String,
 }
 
-impl Render for SpokenLanguage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
+impl SpokenLanguage {
+    /// The app's named languages and the user's own, as far as the model knows
+    /// them.
+    fn options(&self, locale: Locale) -> Vec<OptionItem> {
         let text = |key| i18n::t_in(locale, key);
         let mut options = vec![
-            OptionItem::new("", text(Key::MeetingReprocessLanguageKeep)),
+            // Every empty value answers to "auto", which is the next one here.
+            OptionItem::new("", text(Key::MeetingReprocessLanguageKeep)).searchable(false),
             OptionItem::new(AUTO_LANGUAGE_TAG, text(Key::SelectLanguageAutomatic)),
         ];
         for tag in self
@@ -77,6 +79,15 @@ impl Render for SpokenLanguage {
                 options.push(OptionItem::new(tag, language_display_name_in(locale, tag)));
             }
         }
+        options
+    }
+}
+
+impl Render for SpokenLanguage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let text = |key| i18n::t_in(locale, key);
+        let options = self.options(locale);
         kit::field(
             "transcribe-again-language-label",
             text(Key::LiveSpokenLanguage),
@@ -1431,8 +1442,8 @@ impl MeetingView {
                                     languages: list
                                         .rows
                                         .iter()
-                                        .find(|model| model.id == asr && model.takes_language)
-                                        .map(|model| model.languages.clone()),
+                                        .find(|model| model.id == asr)
+                                        .and_then(|model| model.language_choices.clone()),
                                 })
                             })
                             .collect();
@@ -4069,6 +4080,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spoken_language_offers_only_what_the_model_knows() {
+        let language = SpokenLanguage {
+            supported: ["pt", "he", "no"].map(str::to_owned).to_vec(),
+            preferred: ["tlh", "he", "pt-BR"].map(str::to_owned).to_vec(),
+            chosen: String::new(),
+        };
+        let options = language.options(Locale::EnUs);
+        let values: Vec<_> = options.iter().map(|option| option.value.as_str()).collect();
+        assert_eq!(
+            values,
+            ["", "auto", "he", "pt-BR", "pt", "pt-PT", "nb", "no"]
+        );
+    }
+
     #[gpui::test]
     fn transcribe_again_confirms_the_mode_the_queue_accepts(cx: &mut TestAppContext) {
         for paired in [true, false] {
@@ -4171,8 +4197,7 @@ mod tests {
             });
             if paired {
                 let mut whisper = model("whisper-small", "Whisper Small");
-                whisper["takes_language"] = json!(true);
-                whisper["languages"] = json!(["*"]);
+                whisper["language_choices"] = json!(["en", "pt"]);
                 models["models"].as_array_mut().unwrap().push(whisper);
                 let named = profile_named(&active, Some("whisper-small")).unwrap();
                 models["profiles"] = json!([{
@@ -4357,11 +4382,31 @@ mod tests {
             let tree = visual.update(draw_and_read);
             assert_eq!(tree.nodes.iter().any(|node| node.name == ignored), !paired);
             if paired {
-                click(&mut visual, "transcribe-again-language", Role::ComboBox);
-                visual.simulate_input("pt-BR");
-                visual.simulate_keystrokes("enter");
-                visual.run_until_parked();
-                assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                let label = i18n::t_in(Locale::PtBr, Key::LiveSpokenLanguage);
+                let brazilian = language_display_name_in(Locale::PtBr, "pt-BR");
+                for (typed, shown) in [
+                    ("pt-BR", brazilian.as_str()),
+                    (
+                        "auto",
+                        i18n::t_in(Locale::PtBr, Key::SelectLanguageAutomatic),
+                    ),
+                ] {
+                    click(&mut visual, "transcribe-again-language", Role::ComboBox);
+                    visual.simulate_input(typed);
+                    visual.simulate_keystrokes("enter");
+                    visual.run_until_parked();
+                    assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                    let picked = visual.update(|window, cx| {
+                        draw_and_read(window, cx);
+                        gpui::base::test_support::snapshots(window)
+                            .iter()
+                            .find(|node| {
+                                node.role() == Some(Role::ComboBox) && node.label() == Some(label)
+                            })
+                            .and_then(|node| node.value().map(str::to_owned))
+                    });
+                    assert_eq!(picked.as_deref(), Some(shown), "{typed}");
+                }
             }
             click(&mut visual, "transcribe-again-confirm", Role::Button);
             for locale in [Locale::PtBr, Locale::FrFr] {
@@ -4394,7 +4439,7 @@ mod tests {
             assert_eq!(asr_only, !paired);
             assert_eq!(profile, paired.then_some("whisper-small"));
             let language = args.windows(2).find(|args| args[0] == "--lang");
-            assert_eq!(language.map(|args| args[1]), paired.then_some("pt-BR"));
+            assert_eq!(language.map(|args| args[1]), paired.then_some("auto"));
             let resolved = SpeechProfile::from(&profile_named(&active, profile).unwrap());
             assert!(args.windows(2).any(|args| {
                 args == ["--expect-speech-profile", resolved.fingerprint().as_str()]

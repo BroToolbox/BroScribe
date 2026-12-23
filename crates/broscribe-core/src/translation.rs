@@ -144,6 +144,8 @@ pub struct View<'a> {
     pub translation: &'a TranscriptTranslation,
     lookup: Lookup<'a>,
     segments: HashMap<u32, &'a Segment>,
+    /// Lines whose ID another line has too: no ID says which one is meant.
+    repeated: usize,
 }
 
 impl<'a> View<'a> {
@@ -157,10 +159,12 @@ impl<'a> View<'a> {
                 meeting.id, meeting.id
             ))
         })?;
+        let segments: HashMap<_, _> = meeting.segments.iter().map(|s| (s.id, s)).collect();
         Ok(Self {
             translation,
             lookup: Lookup::new(translation),
-            segments: meeting.segments.iter().map(|s| (s.id, s)).collect(),
+            repeated: meeting.segments.len() - segments.len(),
+            segments,
         })
     }
 
@@ -175,17 +179,19 @@ impl<'a> View<'a> {
         }
     }
 
-    /// How many lines have no current translation: changed since, or
-    /// translated to nothing.
+    /// How many lines have no current translation: changed since, translated
+    /// to nothing, or not told apart by their ID.
     pub fn stale_lines(&self) -> usize {
-        self.segments
+        let changed = self
+            .segments
             .keys()
             .filter(|&&id| match self.line(id) {
                 Line::Current(text) => text.trim().is_empty(),
                 Line::Stale => true,
                 Line::Blank => false,
             })
-            .count()
+            .count();
+        changed + self.repeated
     }
 
     /// The reading's header: the language, who translated and when, and how
@@ -366,5 +372,9 @@ mod tests {
         assert_eq!(view.line(3), Line::Blank);
         assert_eq!(view.line(9), Line::Stale);
         assert_eq!(view.header([1, 2, 3])["stale_segments"], 1);
+        assert_eq!(view.stale_lines(), 1);
+        // A damaged file: a blank line that shares a translated line's ID.
+        m.segments.push(segment(1, " "));
+        assert_eq!(View::new(&m, "es").unwrap().stale_lines(), 2);
     }
 }

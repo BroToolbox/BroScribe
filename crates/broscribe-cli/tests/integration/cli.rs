@@ -8715,10 +8715,23 @@ fn reprocess_checks_the_language_against_the_chosen_model() {
 
     let f = Fixture::new();
     let id = imported_meeting(&f, "reprocess-language.wav");
+    // The app offers what this list names.
+    let models = f.json(&["models", "list"]);
+    let choices = |id: &str| {
+        let mut rows = models["models"].as_array().unwrap().iter();
+        rows.find(|row| row["id"] == id).unwrap()["language_choices"].clone()
+    };
+    let whisper = choices("whisper-small");
+    let whisper = whisper.as_array().unwrap();
+    assert!(whisper.contains(&"he".into()) && !whisper.contains(&"yue".into()));
+    assert!(!whisper.contains(&"*".into()));
+    assert!(choices("parakeet-tdt-0.6b-v3").is_null());
+
     let queue = Queue::open(f.lib()).unwrap();
     for (profile, lang) in [
         ("cohere-transcribe-2.0-nano", "hi"),
         ("whisper-small", "tlh"),
+        ("whisper-small", "yue"),
         ("whisper-small", "Portuguese"),
         ("default", "ja"),
     ] {
@@ -8734,6 +8747,14 @@ fn reprocess_checks_the_language_against_the_chosen_model() {
         let (_, v) = json_fail(&f, &args);
         assert_eq!(v["error"]["code"], "invalid_input", "{profile} {lang}: {v}");
     }
+    // Without its registry entry nobody knows what the active model can do.
+    let mut settings = Config::load(&f.data_dir()).unwrap();
+    let active = std::mem::replace(&mut settings.profile.asr, "synthetic-missing-asr".into());
+    settings.save(&f.data_dir()).unwrap();
+    let (_, v) = json_fail(&f, &["reprocess", &id, "--queue", "--lang", "pt-BR"]);
+    assert_eq!(v["error"]["code"], "model_missing", "{v}");
+    settings.profile.asr = active;
+    settings.save(&f.data_dir()).unwrap();
     assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
 
     for (profile, lang, saved, ignored) in [

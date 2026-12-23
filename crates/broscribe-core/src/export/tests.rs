@@ -505,6 +505,9 @@ fn translate(m: &mut Meeting, lines: &[&str]) {
 #[test]
 fn a_saved_translation_replaces_every_line_or_refuses() {
     let mut m = meeting();
+    // Speech that starts and ends inside its line.
+    m.segments[0].words[0].start = 1.3;
+    m.segments[0].words[1].end = 2.2;
     // A corrected line and a current summary: both are tied to the original text.
     let line = crate::ops::segment_fingerprint(&m.segments[1]);
     m.utterance_people.push(crate::schema::UtterancePerson {
@@ -552,6 +555,10 @@ fn a_saved_translation_replaces_every_line_or_refuses() {
         "invalid_input"
     );
     assert_eq!(refused(&m, ExportFormat::Srt, "fr").code(), "not_found");
+    let summary = [ExportSection::Summary];
+    let md = ExportFormat::Markdown;
+    let error = render_export_in(&m, &people(), &summary, md, true, Some("pt-BR")).unwrap_err();
+    assert!(error.to_string().contains("transcript"), "{error}");
     // One line edited since, one translated to nothing.
     m.segments[0].text = "Hello everyone.".into();
     m.translations.get_mut("pt-BR").unwrap().segments[2].text = " ".into();

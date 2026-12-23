@@ -1084,7 +1084,7 @@ struct ExportParams {
     /// transcript, summary, decisions, actions, notes, template:<id>.
     #[serde(default)]
     include: Vec<String>,
-    /// Needs the notes section.
+    /// Off by default. Needs notes.
     include_saved_notes: Option<bool>,
     /// Timed notes and bookmarks (default true).
     include_timed_notes: Option<bool>,
@@ -1093,7 +1093,7 @@ struct ExportParams {
     /// Default true.
     #[serde(default)]
     timestamps: Option<bool>,
-    /// Saved translation tag (md, srt).
+    /// Transcript translation tag (md, srt).
     translation: Option<String>,
 }
 

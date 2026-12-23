@@ -788,7 +788,7 @@ fn reprocess_published(
             opts.apply_language(cur.duration_s, &mut cur);
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &before, &after);
+            let (changed, stale) = mark_stale(&mut cur, &published, &before, &after);
             cur.updated_at = broscribe_core::schema::now();
             let segments = cur.segments.len();
             let revision = TranscriptRevision::capture(&cur)?;
@@ -1018,7 +1018,7 @@ fn reprocess_published(
             opts.apply_language(cur.duration_s, &mut cur);
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &before, &after);
+            let (changed, stale) = mark_stale(&mut cur, &old, &before, &after);
             // Identity resolution below; groups come last.
             cur.processing.status = ProcessingStatus::Done;
             cur.updated_at = broscribe_core::schema::now();
@@ -1173,13 +1173,17 @@ fn committed_publication(
 
 /// Marks generated content (enrichment, template results) stale when the
 /// window revision changed, or it was produced for another window or
-/// attribution revision (line corrections moved or dropped). Returns
+/// attribution revision (line corrections moved or dropped), or the first
+/// language, which it is written in, is no longer `old`'s. Returns
 /// (changed, whether the enrichment is stale).
-fn mark_stale(m: &mut Meeting, before: &str, after: &str) -> (bool, bool) {
+fn mark_stale(m: &mut Meeting, old: &Meeting, before: &str, after: &str) -> (bool, bool) {
     let changed = before != after;
+    let first = |m: &Meeting| m.languages.first().map(|l| l.lang.clone());
+    let relabelled = first(m) != first(old);
     let attribution = attribution_revision(m);
     for g in m.generated_mut() {
         if changed
+            || relabelled
             || (!g.revision().is_empty() && g.revision() != after)
             || g.attribution_revision() != attribution
         {
@@ -2213,6 +2217,48 @@ mod tests {
                     .collect();
                 assert_eq!(m.languages, spans, "{opts:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_new_language_dates_generated_text_even_when_the_words_stay() {
+        for asr_only in [false, true] {
+            let fx = Fixture::new();
+            let wav = fx.wav("same-words.wav", &[(Some(0), 4.0)]);
+            let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+                .unwrap()
+                .meeting_id;
+            let run = |language| {
+                let opts = ReprocessOptions { asr_only, language };
+                reprocess(&fx.env(), &mut models(), &id, opts).unwrap()
+            };
+            run(Some("en"));
+            fx.lib
+                .write(|tx| {
+                    let mut m = tx.library().load_meeting(&id)?;
+                    let mut generated = serde_json::json!({
+                        "provider": "fake", "created_at": now(), "instructions_sha256": "",
+                        "template_id": "notes", "template_name": "Notes",
+                        "revision": meeting_window_revision(&m),
+                    });
+                    m.set_template_result(serde_json::from_value(generated.clone()).unwrap());
+                    generated["summary"] = "Synthetic summary".into();
+                    m.enrichment = Some(serde_json::from_value(generated).unwrap());
+                    tx.save_meeting(&m)
+                })
+                .unwrap();
+            let stale = |out: ReprocessOutcome| {
+                assert!(!out.revision_changed, "the words stayed");
+                let m = fx.lib.load_meeting(&id).unwrap();
+                (out.enrichment_stale, m.template_results[0].stale)
+            };
+            assert_eq!(stale(run(None)), (false, false), "asr_only={asr_only}");
+            assert_eq!(
+                stale(run(Some("en"))),
+                (false, false),
+                "asr_only={asr_only}"
+            );
+            assert_eq!(stale(run(Some("pt"))), (true, true), "asr_only={asr_only}");
         }
     }
 

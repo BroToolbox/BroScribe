@@ -221,6 +221,11 @@ pub fn render_export_in(
             "a translation is exported as md or srt only".into(),
         ));
     }
+    if translation.is_some() && !sections.contains(&ExportSection::Transcript) {
+        return Err(Error::InvalidInput(
+            "a translation applies to the transcript, which this export does not include".into(),
+        ));
+    }
     let translated = translation
         .map(|lang| translated(meeting, lang))
         .transpose()?;

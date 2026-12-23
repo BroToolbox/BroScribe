@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 use broscribe_core::config::normalize_language_tag;
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::{Error, Library, MeetingId, Result};
-use broscribe_models::Registry;
+use broscribe_models::{Registry, Role};
 use broscribe_pipeline::Env;
 use broscribe_pipeline::reprocess::{
     AUTO_LANGUAGE, InteractiveReprocess, ReprocessOptions, SpeechProfile,
@@ -65,9 +65,9 @@ fn requested_language(
             ))
         })?
     };
-    if language != AUTO_LANGUAGE
-        && let Some(model) = Registry::load(data_dir)?.get(asr)
-    {
+    let registry = Registry::load(data_dir)?;
+    let model = registry.require_as(asr, Role::Asr)?;
+    if language != AUTO_LANGUAGE {
         if !model.recognises_language(&language) {
             return Err(Error::InvalidInput(format!(
                 "{asr} does not recognise {language}. Choose auto, a language it supports or \

@@ -1785,7 +1785,7 @@ mod tests {
             accepts_hotwords: Some(true),
             download_hosts: vec!["huggingface.co".into()],
             languages: vec!["*".into()],
-            takes_language: true,
+            language_choices: Some(vec!["en".into(), "pt".into()]),
             has_model_files: true,
             platforms: vec!["macos".into(), "linux".into(), "windows".into()],
             platform_supported: true,

@@ -632,7 +632,7 @@ impl ExportForm {
         };
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
-        let library = state.library().root().to_owned();
+        let library = state.library().clone();
         let executor = cx.background_executor().clone();
         let picked =
             choose_export_path(state, &suggested_file_name(&self.meeting, self.format), cx);
@@ -685,13 +685,30 @@ impl ExportForm {
                 Ok(task) => task.await.map_err(ExportError::Command),
                 Err(refusal) => Err(refusal),
             };
+            let mut edited = None;
             let config = if result.is_ok() {
+                let library = library.root().to_owned();
                 remember_export_dir(data_dir, library, path.clone(), executor).await
             } else {
+                if let Some(language) = translation {
+                    // Refused for lines edited since the form opened?
+                    let check = executor.spawn(async move {
+                        let fresh = library.load_meeting_without_words(&meeting).ok()?;
+                        let stale = View::new(&fresh, &language).ok()?.stale_lines();
+                        (stale > 0).then_some((fresh, stale))
+                    });
+                    edited = check.await;
+                }
                 None
             };
             this.update(cx, |this, cx| {
                 this.running = false;
+                if let Some((meeting, stale)) = edited {
+                    // The form's own count and advice, not another folder.
+                    (this.meeting, this.stale_lines) = (meeting.into(), stale);
+                    cx.notify();
+                    return;
+                }
                 if let Some(config) = config {
                     this.state
                         .update(cx, |state, cx| state.apply_saved_config(config, cx));
@@ -1116,6 +1133,9 @@ mod tests {
         let log = dir.path().join("export.log");
         let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
             crate::test_support::append_log_line(&log, &req.full_joined());
+            if req.full_joined().contains(" --format md ") {
+                return Err(CliError::answered("invalid_input", "1 line changed"));
+            }
             Ok(json!({"path": "x", "sections": ["transcript"], "omitted": []}))
         });
         let mut meeting = generated_meeting(&lib, &fixture.meeting);
@@ -1163,6 +1183,21 @@ mod tests {
         visual.run_until_parked();
         let args = std::fs::read_to_string(dir.path().join("export.log")).unwrap();
         assert!(args.contains(" --translation pt-BR"), "{args}");
+
+        // A line edited while the form was open: its own count, no folder advice.
+        lib.write(|tx| tx.save_meeting(&edited)).unwrap();
+        form.update(visual, |f, cx| {
+            f.set_format(ExportFormat::Markdown, cx);
+            assert_eq!(f.blocking_lines(), 0);
+            f.export(cx);
+        });
+        let out = dir.path().join("synthetic.md");
+        visual.simulate_new_path_selection(move |_| Some(out));
+        visual.run_until_parked();
+        form.read_with(visual, |f, _| {
+            assert_eq!(f.blocking_lines(), 1);
+            assert!(!f.running && f.notice().is_none());
+        });
 
         let changed = visual.new(|_| ExportForm::new(app, edited));
         changed.update(visual, |f, cx| {

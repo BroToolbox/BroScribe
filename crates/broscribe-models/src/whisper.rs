@@ -91,7 +91,9 @@ impl Asr for WhisperAsr {
         if samples_16k.is_empty() {
             return Ok(AsrOutput::default());
         }
-        let language = language.and_then(language_or_detect);
+        let language = language
+            .and_then(language_or_detect)
+            .filter(|code| in_vocabulary(code, self.ctx.n_vocab()));
         let mut params = FullParams::new(if self.beam_size > 1 {
             SamplingStrategy::BeamSearch {
                 beam_size: self.beam_size,
@@ -210,8 +212,25 @@ pub fn whisper_language(tag: &str) -> Result<Option<&'static str>> {
 }
 
 /// Valid BCP 47 primary subtags whisper.cpp spells differently.
-const LANGUAGE_ALIASES: [(&str, &str); 4] =
-    [("nb", "no"), ("iw", "he"), ("jv", "jw"), ("fil", "tl")];
+const LANGUAGE_ALIASES: [(&str, &str); 6] = [
+    ("nb", "no"),
+    ("iw", "he"),
+    ("in", "id"),
+    ("ji", "yi"),
+    ("jv", "jw"),
+    ("fil", "tl"),
+];
+
+/// The codes of whisper.cpp's language table, which covers every model.
+pub fn languages() -> impl Iterator<Item = &'static str> {
+    (0..=whisper_rs::get_lang_max_id()).filter_map(whisper_rs::get_lang_str)
+}
+
+/// Whether a multilingual model with `n_vocab` tokens has one for `code`: a
+/// language beyond its own would decode as another instruction.
+fn in_vocabulary(code: &str, n_vocab: i32) -> bool {
+    whisper_rs::get_lang_id(code).is_some_and(|id| id < n_vocab - 51_766)
+}
 
 /// The language to decode `tag` in; a tag Whisper does not know is detected
 /// instead (with a warning) rather than failing the whole transcription.
@@ -511,6 +530,9 @@ mod tests {
         assert_eq!(language_or_detect("p\0t"), None);
         assert_eq!(language_or_detect("nb-NO"), Some("no"));
         assert_eq!(language_or_detect("pt-BR"), Some("pt"));
+        // whisper-small has 51,865 tokens, large-v3 one more: Cantonese.
+        assert!(!in_vocabulary("yue", 51_865) && in_vocabulary("su", 51_865));
+        assert!(in_vocabulary("yue", 51_866));
     }
 
     /// Real models (`#[ignore]`d): installed into `BROSCRIBE_DATA_DIR`, or a

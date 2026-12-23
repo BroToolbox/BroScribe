@@ -627,7 +627,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "platforms": e.platforms,
                     "platform_supported": supports_this_platform(e),
                     "languages": e.languages,
-                    "takes_language": e.takes_language(),
+                    "language_choices": e.takes_language().then(|| e.recognised_languages()),
                     "state": health_str(&health),
                     "has_model_files": store.has_model_files(e),
                     "active_for": active_roles(&config, live, e),
