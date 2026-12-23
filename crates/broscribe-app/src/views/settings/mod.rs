@@ -379,6 +379,14 @@ impl RetentionGuard {
         }
     }
 
+    /// The days field shows what is saved once a choice is made or dropped:
+    /// a number left behind would count as a new edit.
+    fn show_days(&self, saved: String, window: &mut Window, cx: &mut App) {
+        if let Some(input) = &self.days_input {
+            input.update(cx, |input, cx| input.set_value(saved, window, cx));
+        }
+    }
+
     pub(crate) fn bind_days_input(&mut self, input: &Entity<InputState>, cx: &App) {
         self.days_save_focus = input.read(cx).focus_handle(cx);
         self.days_input = Some(input.clone());
@@ -1007,8 +1015,10 @@ fn save_retention_change<V: 'static>(
             let _ = view.update_in(cx, |this, window, cx| match outcome {
                 Ok((config, RetentionWrite::Saved)) => {
                     state.update(cx, |s, cx| s.apply_saved_config(config, cx));
-                    if (request.guard)(this).generation == generation {
-                        (request.guard)(this).status = None;
+                    let guard = (request.guard)(this);
+                    if guard.generation == generation {
+                        guard.status = None;
+                        guard.show_days(retention_days_text(state.read(cx).config()), window, cx);
                         (request.on_saved)(this, cx);
                     }
                     cx.notify();
@@ -1165,12 +1175,8 @@ fn open_retention_confirm_dialog<V: 'static>(
                 let guard = (cancel_request.guard)(this);
                 if guard.generation == generation {
                     guard.confirming = false;
-                    if cancel_request.trigger == RetentionTrigger::DaysSave
-                        && let Some(input) = &guard.days_input
-                    {
-                        let saved = retention_days_text(cancel_request.state.read(cx).config());
-                        input.update(cx, |input, cx| input.set_value(saved, window, cx));
-                    }
+                    let saved = retention_days_text(cancel_request.state.read(cx).config());
+                    guard.show_days(saved, window, cx);
                     cx.notify();
                 }
             });

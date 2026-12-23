@@ -11761,18 +11761,32 @@ mod tests {
         };
         assert_eq!(leave(visual, None), Retention::KeepForever);
         assert_eq!(
-            leave(visual, Some("45")),
+            leave(visual, Some("045")),
             Retention::DeleteAfterDays { days: 45 }
         );
-        // Another window goes back to keeping recordings: the untouched
-        // field follows, and leaving it still changes nothing.
-        state.update(visual, |state, cx| {
-            let mut config = state.config().clone();
-            config.retention = Retention::KeepForever;
-            state.set_config(config, cx);
+        assert_eq!(days.read_with(visual, |days, _| days.value()), "45");
+        // A number typed just before choosing Keep forever is given up.
+        visual.update(|window, cx| {
+            days.update(cx, |input, cx| {
+                input.set_value("60", window, cx);
+                cx.emit(InputEvent::Blur);
+            });
+            view.update(cx, |this, cx| {
+                let keep = RetentionTrigger::Keep;
+                this.request_retention(Retention::KeepForever, keep, window, cx);
+            });
         });
+        visual.run_until_parked();
         assert_eq!(leave(visual, None), Retention::KeepForever);
         assert_eq!(days.read_with(visual, |days, _| days.value()), "30");
+        // The untouched field follows a policy saved in another window.
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.retention = Retention::DeleteAfterDays { days: 9 };
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(days.read_with(visual, |days, _| days.value()), "9");
     }
 
     fn setup_confirms_staged_copies(cx: &mut TestAppContext, kept: usize) {
