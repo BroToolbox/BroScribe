@@ -293,6 +293,7 @@ pub async fn supervise(run: LiveRun) {
         );
         return;
     }
+    let run = Arc::new(run);
     let mut failures: u32 = 0;
     let mut load_timeouts: u32 = 0;
     while !run.stop.is_triggered() {
@@ -306,7 +307,14 @@ pub async fn supervise(run: LiveRun) {
                 elapsed_ms: 0,
             },
         );
-        let ended = match spawn_worker(&run) {
+        // Off the reactor, which serves every client: a slow start delays
+        // only the preview. `watch` ends the worker at once if the session
+        // ended meanwhile.
+        let starting = Arc::clone(&run);
+        let worker = tokio::task::spawn_blocking(move || spawn_worker(&starting))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let ended = match worker {
             Ok(worker) => watch(&run, worker).await,
             Err(e) => {
                 tracing::warn!("live preview worker did not start: {e}");
@@ -431,6 +439,8 @@ pub(crate) struct WorkerProcess {
 
 impl WorkerProcess {
     pub(crate) fn spawn(mut cmd: Command) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
+        #[cfg(test)]
+        test_support::may_start("process")?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1306,6 +1316,35 @@ mod tests {
         assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
         run.queue.push(frame(Track::Mic, 0, 100));
         assert_eq!(run.queue.queued_samples(Track::Mic), 100);
+    }
+
+    /// The worker starts off the reactor thread (this test's own), so a slow
+    /// start never delays a client or Stop: a start refused only on this
+    /// thread still works.
+    #[tokio::test]
+    async fn record_live_worker_starts_off_the_reactor() {
+        let ready = LiveEvent::Ready {
+            model: "synthetic".into(),
+        }
+        .to_line()
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = TimingWorker::new();
+        let marker = tmp.path().join("started");
+        std::fs::write(&marker, "").unwrap();
+        let worker = fixture.command(&["stopped", marker.to_str().unwrap(), &ready]);
+        test_support::FAILS_TO_START.set("process");
+        let run = supervised(worker, LiveSettings::default(), Some(fixture));
+        run.until(Duration::from_secs(10), |p| {
+            matches!(
+                p,
+                PreviewState::Ready { .. } | PreviewState::Restarting { .. }
+            )
+        })
+        .await;
+        test_support::FAILS_TO_START.set("");
+        let shown = run.finish().await;
+        assert!(shown.iter().any(|(_, p)| p.is_available()), "{shown:?}");
     }
 
     /// A supervised synthetic worker and every preview state it published,
