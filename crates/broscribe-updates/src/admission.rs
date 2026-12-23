@@ -26,12 +26,6 @@ use broscribe_core::Result;
 
 use crate::{codes, fail};
 
-/// Grants install admissions.
-pub trait InstallAdmission: Send + Sync {
-    /// Acquires exclusive admission; see the module contract.
-    fn acquire(&self) -> Result<Box<dyn InstallLease>>;
-}
-
 /// One held admission. Dropping it releases the admission.
 pub trait InstallLease: Send {
     /// The agent's fence token for this admission.
@@ -48,7 +42,7 @@ struct FakeAdmissionState {
     last_fence: u64,
 }
 
-/// Deterministic [`InstallAdmission`] for tests, modelling the agent's
+/// Deterministic install admission for tests, modelling the agent's
 /// fence: captures cannot start while an admission is held, and revocation
 /// invalidates the lease.
 #[derive(Clone, Default)]
@@ -83,10 +77,9 @@ impl FakeInstallAdmission {
     pub fn held(&self) -> Option<u64> {
         self.state.lock().unwrap().held
     }
-}
 
-impl InstallAdmission for FakeInstallAdmission {
-    fn acquire(&self) -> Result<Box<dyn InstallLease>> {
+    /// Acquires exclusive admission; see the module contract.
+    pub fn acquire(&self) -> Result<Box<dyn InstallLease>> {
         let mut state = self.state.lock().unwrap();
         if state.capturing {
             return Err(fail(
