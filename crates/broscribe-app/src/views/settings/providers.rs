@@ -2248,11 +2248,16 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
         .into_iter()
         .find(|key| i18n::t_in(Locale::EnUs, *key) == vendor)
         .map_or(vendor, |key| i18n::t_in(lang, key));
-        i18n::fmt_in(
+        let mut text = i18n::fmt_in(
             lang,
             key,
             &[("provider", &provider.name), ("destination", destination)],
-        )
+        );
+        if !is_search_provider(provider) {
+            text.push(' ');
+            text.push_str(i18n::t_in(lang, Key::SettingsProvidersTermsSummaries));
+        }
+        text
     };
     let expected = wording(Locale::EnUs);
     let Some(rest) = terms.strip_prefix(&expected) else {
@@ -3492,7 +3497,7 @@ pub(crate) mod tests {
             };
             let mut rows = parse_providers(&serde_json::json!([{
                 "id": entry.id, "name": entry.name, "vendor": entry.vendor,
-                "runtime": runtime, "consent_text": terms,
+                "runtime": runtime, "purpose": entry.purpose, "consent_text": terms,
             }]));
             let row = &mut rows[0];
             assert_eq!(consent_words_in(Locale::EnUs, row, &terms), terms);

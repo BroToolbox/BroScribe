@@ -103,9 +103,17 @@ pub struct ImportOptions {
     pub title: Option<String>,
     /// Meeting start; `None`: container creation time, else file mtime.
     pub started_at: Option<DateTime<FixedOffset>>,
+    /// `started_at` was taken from the file earlier; nobody gave it. Jobs
+    /// queued before this was recorded do not say, so they count as guessed.
+    #[serde(default = "guessed")]
+    pub started_at_guessed: bool,
     pub participants: Vec<Participant>,
     /// Setup Try-it imports are fenced under the library commit lock.
     pub setup_session: Option<(PathBuf, String)>,
+}
+
+fn guessed() -> bool {
+    true
 }
 
 /// Result of importing one file.
@@ -232,6 +240,7 @@ fn import_input(
         "title": opts.title.clone().or_else(|| title_from_path(path)),
         "title_is_user": opts.title.is_some(),
         "started_at": opts.started_at.or(created_at).or_else(|| file_mtime(path)).unwrap_or_else(broscribe_core::schema::now),
+        "started_at_guessed": opts.started_at.is_none() || opts.started_at_guessed,
         "participants": opts.participants,
         "setup_session": opts.setup_session,
         "folder": folder,
@@ -1046,6 +1055,7 @@ fn finish_unfinished(
                     .clone()
                     .filter(|_| m.title_source == Some(TitleSource::User)),
                 started_at: Some(m.started_at),
+                started_at_guessed: !m.started_at_known,
                 participants: m.participants.clone(),
                 auto_language: false,
                 setup_session: None,
@@ -5509,6 +5519,7 @@ mod retry_tests {
         assert_eq!(meeting.title.as_deref(), Some("Original choice"));
         assert_eq!(meeting.title_source, Some(TitleSource::User));
         assert_eq!(meeting.started_at, started_at);
+        assert!(meeting.started_at_known);
         assert_eq!(meeting.languages[0].lang, "pt");
     }
 
@@ -5585,6 +5596,7 @@ mod retry_tests {
             resume_import_job(&fixture.env(), &mut models(), &job, &mut Vec::new()).unwrap();
         let meeting = fixture.lib.load_meeting(&result.meeting_id).unwrap();
         assert!(path.exists());
+        assert_eq!(meeting.known_start(), None, "the file's own time");
         assert_eq!(meeting.recording.unwrap().handling, Handling::Reference);
         assert_eq!(meeting.title_source, Some(TitleSource::File));
     }

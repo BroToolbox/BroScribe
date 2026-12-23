@@ -81,7 +81,7 @@ use broscribe_models::outbound::{
 };
 pub use broscribe_models::outbound::{llm_confirmation, llm_provider_ids};
 use broscribe_platform::SecretStore;
-use chrono::NaiveDate;
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1000,6 +1000,7 @@ fn enrich_published(
             with_labels,
             instructions,
             template_body,
+            meeting.known_start(),
         );
         go_on()?;
         complete(&prompt)?
@@ -1020,6 +1021,7 @@ fn enrich_published(
                 with_labels,
                 instructions,
                 template_body,
+                meeting.known_start(),
             );
             go_on()?;
             let out = complete(&prompt)?;
@@ -1063,6 +1065,12 @@ fn enrich_published(
         &revision,
         &line_people,
     );
+    // The prompt asks for none without a date; a guess must not be stored.
+    if meeting.known_start().is_none() {
+        for action in &mut fresh.actions {
+            action.due = None;
+        }
+    }
     fresh.attribution_revision = attribution.clone();
     fresh.instructions = instructions.map(str::to_owned);
     fresh.template_id = template.map(|t| t.id.clone());
@@ -1647,6 +1655,22 @@ pub(crate) fn language_line(language: Option<&str>) -> String {
     }
 }
 
+/// The local day the meeting took place, which relative dates count from.
+/// It differs per meeting, so it goes after the part of the prompt that
+/// providers can cache.
+pub(crate) fn date_line(start: Option<DateTime<FixedOffset>>) -> String {
+    match start {
+        Some(at) => format!(
+            "\nThe meeting took place on {}. Work out relative dates (\"tomorrow\", \"by \
+             Friday\") from that day.\n",
+            at.with_timezone(&chrono::Local).format("%A %Y-%m-%d")
+        ),
+        None => "\nThe date of the meeting is not known. Give no due dates (null in a `due` \
+                 field) and keep relative dates (\"tomorrow\", \"by Friday\") as they were said.\n"
+            .to_owned(),
+    }
+}
+
 /// The delimited block holding the user's instructions, placed after the
 /// fixed rules and before the data.
 fn preferences_block(instructions: &str) -> String {
@@ -1667,8 +1691,9 @@ fn template_block(body: &str) -> String {
 
 /// The prompt for the whole transcript, or for one part of it: our fixed
 /// frame and rules, the user's preferences block when given, then the
-/// per-chunk header (if any) and data so the static prefix stays identical
-/// across map chunks for provider prefix caching.
+/// meeting's date, the per-chunk header (if any) and data so the static
+/// prefix stays identical across map chunks for provider prefix caching.
+#[allow(clippy::too_many_arguments)]
 fn transcript_prompt(
     transcript: &str,
     notes: &str,
@@ -1677,6 +1702,7 @@ fn transcript_prompt(
     line_labels: bool,
     instructions: Option<&str>,
     template: Option<&str>,
+    start: Option<DateTime<FixedOffset>>,
 ) -> String {
     let mut p = String::with_capacity(transcript.len() + notes.len() + 3_000);
     p.push_str(
@@ -1710,6 +1736,7 @@ fn transcript_prompt(
     if let Some(t) = template {
         p.push_str(&template_block(t));
     }
+    p.push_str(&date_line(start));
     if !notes.is_empty() {
         p.push('\n');
         p.push_str(NOTES_RULE);
@@ -2754,6 +2781,44 @@ mod tests {
     }
 
     #[test]
+    fn due_dates_need_a_known_meeting_day() {
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        let llm = FakeLlm::new("fake");
+        let run = || {
+            let mut dated = reply("{{S2}} writes notes", "S2", &[]);
+            dated["actions"][0]["due"] = json!("2026-11-27");
+            llm.push_reply(dated);
+            enrich(&fx.env(), &[&llm], &id).unwrap();
+            let e = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
+            e.actions[0].due.map(|d| d.to_string())
+        };
+        // A file's own time: the provider's guess is not stored.
+        assert_eq!(run(), None);
+        // Late evening, stored in UTC as recordings are: the local day counts.
+        let local = chrono::NaiveDate::from_ymd_opt(2026, 11, 24)
+            .and_then(|d| d.and_hms_opt(23, 30, 0))
+            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+            .unwrap();
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.started_at = local.to_utc().fixed_offset();
+                    m.started_at_known = true;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(run().as_deref(), Some("2026-11-27"));
+
+        let prompts = llm.prompts();
+        let unknown = prompts[0].find("The date of the meeting is not known.");
+        let known = prompts[1].find("The meeting took place on Tuesday 2026-11-24.");
+        assert_eq!(known, unknown);
+        assert_eq!(prompts[0][..unknown.unwrap()], prompts[1][..known.unwrap()]);
+    }
+
+    #[test]
     fn tag_removals_are_honoured() {
         let fx = Fixture::new();
         let id = add_meeting(&fx);
@@ -3115,7 +3180,16 @@ mod tests {
             assert!(!p.contains("<preferences>"));
         }
         // Standard summary asks for plain prose rather than headings.
-        let standard = transcript_prompt("[00:00:00] S1: Hi.", "", None, None, false, None, None);
+        let standard = transcript_prompt(
+            "[00:00:00] S1: Hi.",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
         assert!(standard.contains("in plain prose"));
         assert!(!standard.contains("Markdown # headings"));
         let e = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
@@ -3957,6 +4031,7 @@ endpoint = "chat/completions"
             false,
             None,
             Some(body),
+            None,
         );
         assert_eq!(map_p.matches("\n</template>\n").count(), 1, "{map_p}");
         assert!(!map_p.contains("<</template>>") && map_p.matches("</template>").count() == 1);
@@ -5556,6 +5631,8 @@ endpoint = "chat/completions"
 
     #[test]
     fn prompt_omits_notes_rule_when_empty_and_keeps_map_prefix_cacheable() {
+        let start = schema::now();
+        let day = date_line(Some(start));
         let without_notes = transcript_prompt(
             "[00:00:00] S1: Hello.",
             "",
@@ -5564,6 +5641,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
+            Some(start),
         );
         assert!(!without_notes.contains("The ## Notes block contains"));
         assert!(!without_notes.contains("## Notes\n<notes>"));
@@ -5576,6 +5654,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
+            Some(start),
         );
         assert!(with_notes.contains("The ## Notes block contains"));
         assert!(with_notes.contains("## Notes\n<notes>"));
@@ -5593,6 +5672,7 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
+            Some(start),
         );
         let p2 = transcript_prompt(
             "[00:10:00] S1: Chunk two.",
@@ -5607,7 +5687,11 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
             None,
+            Some(start),
         );
+        for part in [&p1, &p2] {
+            assert!(part.find(&day).unwrap() < part.find("This is part").unwrap());
+        }
         let prefs_end1 = p1.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
         let prefs_end2 = p2.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
         assert_eq!(prefs_end1, prefs_end2);

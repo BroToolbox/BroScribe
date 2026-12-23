@@ -839,11 +839,14 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
 #[test]
 fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
     let speakers = vec!["S1".to_owned(), "S2".to_owned()];
+    let start = schema::now();
+    let day = date_line(Some(start));
     let frame = Frame {
         instructions: "Write structured notes covering goals and risks.",
         language: Some("en"),
         speakers: &speakers,
         labels: &[],
+        start: Some(start),
     };
     let no_notes = frame.document_prompt("[00:00:00] S1: Hello.", "", None);
     assert!(!no_notes.contains("The ## Notes block contains"));
@@ -894,5 +897,8 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
         }],
         Reduce::Final,
     );
+    for prompt in [&no_notes, &p1, &p2, &reduced] {
+        assert!(prompt.find("</instructions>").unwrap() < prompt.find(&day).unwrap());
+    }
     assert!(!reduced.contains("The ## Notes block contains"));
 }

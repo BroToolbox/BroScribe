@@ -1418,6 +1418,7 @@ impl Run<'_, '_> {
             .or_else(|| file_mtime(path))
             .unwrap_or_else(schema::now);
         let mut meeting = Meeting::new(env.lib.new_meeting_id()?, Source::Import, started_at);
+        meeting.started_at_known = entry.started_at.is_some();
         meeting.source_id = entry.source_id.clone();
         meeting.title = entry.title.clone().or_else(|| title_from_path(path));
         if entry.title.is_some() {
@@ -2781,10 +2782,11 @@ fn merge_metadata(
         m.title = Some(t.clone());
         m.title_source = Some(schema::TitleSource::User);
     }
-    if let Some(s) = entry.started_at
-        && derived_times.contains(&m.started_at)
-    {
-        m.started_at = s;
+    if let Some(s) = entry.started_at {
+        if derived_times.contains(&m.started_at) {
+            m.started_at = s;
+        }
+        m.started_at_known |= m.started_at == s;
     }
     if m.languages.is_empty()
         && let Some(lang) = &entry.language

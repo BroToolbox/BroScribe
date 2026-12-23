@@ -2122,6 +2122,11 @@ fn a_source_id_a_manifest_adopted_is_refused_for_other_audio_after_its_json_is_d
     assert_eq!((s.analyzed, s.existing), (0, 1), "{:?}", s.failed);
     let adopted = fx.lib.load_meeting(&out.meeting_id).unwrap();
     assert_eq!(adopted.source_id.as_deref(), Some("other-tool-0"));
+    // So does the manifest's date, which replaces the file's own.
+    assert_eq!(
+        adopted.known_start(),
+        entry(0, &a, 1, Vec::new()).started_at
+    );
     let dir = fx.lib.meeting_dir(&adopted.id).unwrap();
     // The adoption reached the derived meeting.md, complete.
     assert_eq!(

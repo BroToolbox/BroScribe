@@ -114,6 +114,10 @@ pub struct Meeting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_occurrence: Option<String>,
     pub started_at: DateTime<FixedOffset>,
+    /// An import's start was given by the user or a manifest, not taken from
+    /// the file. Read through [`Meeting::known_start`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started_at_known: bool,
     #[serde(default)]
     pub duration_s: f64,
     #[serde(default)]
@@ -248,6 +252,7 @@ impl Meeting {
             title_set_at: None,
             calendar_occurrence: None,
             started_at,
+            started_at_known: false,
             duration_s: 0.0,
             app: None,
             setup: None,
@@ -286,6 +291,13 @@ impl Meeting {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// The start when relative dates can be worked out from it: the clock at
+    /// recording, or a date someone gave. A file's own times may be those of
+    /// an export or a copy, and older imports did not note which they used.
+    pub fn known_start(&self) -> Option<DateTime<FixedOffset>> {
+        (self.source == Source::Recording || self.started_at_known).then_some(self.started_at)
     }
 
     /// Records an explicitly supplied title now, which calendar matching and

@@ -139,12 +139,12 @@ updated by CI when the interface changes on `main`.*
 - You choose how long to keep audio: forever, deleted after a number of days, or
   deleted as soon as the transcript is done. Transcripts and notes stay.
 - AI providers are **off by default** and need your consent one by one. An
-  enabled summary provider receives transcript text, notes, bookmarks and your
-  instructions. Once you enable a summary provider, single imported files are
-  summarized automatically unless you turn that off in Settings; recorded
-  meetings are summarized when you ask. An enabled search provider receives
-  transcript excerpts and your search queries. Neither receives audio or voice
-  data.
+  enabled summary provider receives the meeting date, transcript text, notes,
+  bookmarks and your instructions. Once you enable a summary provider, single
+  imported files are summarized automatically unless you turn that off in
+  Settings; recorded meetings are summarized when you ask. An enabled search
+  provider receives transcript excerpts and your search queries. Neither
+  receives audio or voice data.
 - MCP access is **off by default**. Once you enable it, connected AI tools can
   read and change your meetings, and depending on how a tool is set up, it may
   send meeting content to its provider. `broscribe agents install` is separate:
