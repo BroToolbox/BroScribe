@@ -926,6 +926,41 @@ fn idle_heartbeat_line() -> String {
     })
 }
 
+/// A start that fails after the writer thread ran leaves no thread, process
+/// or input behind; the next one works, and its exit is noticed at once.
+#[tokio::test]
+async fn record_live_speakers_failed_start_leaves_no_worker_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let received = tmp.path().join("received");
+    let worker = TimingWorker::new().command(&["save-stdin", "0", received.to_str().unwrap()]);
+    let preview = LivePreview::new(
+        "s1".into(),
+        tmp.path().join("journal"),
+        quick_settings(),
+        EventBus::new(8),
+    );
+    let admission = Arc::new(
+        broscribe_core::maintenance::ModeLease::acquire(
+            &tmp.path().join("data"),
+            broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        )
+        .unwrap(),
+    );
+    crate::live::test_support::FAILS_TO_START.set(Some(2));
+    assert!(preview.spawn(&worker, tmp.path(), 1, &admission).is_err());
+    assert!(lock(&preview.input).is_none());
+    assert_eq!(Arc::strong_count(&admission), 1, "a thread still runs");
+    let worker = TimingWorker::new().command(&["warm-up"]);
+    let child = preview.spawn(&worker, tmp.path(), 2, &admission).unwrap();
+    assert!(lock(&preview.input).is_some());
+    let mut tick = Duration::from_secs(3600);
+    let stop = Shutdown::new();
+    let look = child.progress.life.next_look(&mut tick, &stop);
+    tokio::time::timeout(Duration::from_secs(20), look)
+        .await
+        .expect("woken by the end of its output");
+}
+
 #[tokio::test]
 async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
     // Ready, then heartbeats with audio pending but no window ever.

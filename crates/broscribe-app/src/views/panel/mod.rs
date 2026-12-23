@@ -10250,6 +10250,15 @@ mod tests {
         )
         .unwrap();
         assert!(off.contains("off in Settings") && off.contains("live transcript go on"));
+        // Skipped audio can be a changed chunk, which the meeting loses too.
+        for locale in Locale::ALL {
+            let status = LiveIdentityStatus::Behind;
+            let behind = identity_notice_in(locale, &LiveIdentityState { status, epoch: 1 });
+            let behind = behind.unwrap();
+            for promise in ["ecording", "nregistrement", "ravação"] {
+                assert!(!behind.contains(promise), "{behind}");
+            }
+        }
         assert!(
             reader_notice_in(
                 Locale::EnUs,
