@@ -4430,6 +4430,10 @@ impl SettingsView {
     fn load_enrollment(&mut self, cx: &mut Context<Self>) {
         self.enrollment.generation = self.enrollment.generation.wrapping_add(1);
         let generation = self.enrollment.generation;
+        // Until the answer, the page says it is checking and offers no deletion.
+        self.enrollment.loaded = false;
+        self.enrollment.error = None;
+        cx.notify();
         self.people_revision = self.state.read(cx).people_revision();
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
@@ -4468,10 +4472,10 @@ impl SettingsView {
     }
 
     fn confirm_enrollment_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.enrollment.deleting || self.enrollment.files.is_empty() {
+        if self.enrollment.deleting || !self.enrollment.loaded || self.enrollment.files.is_empty() {
             return;
         }
-        let files = self.enrollment.files.clone();
+        let generation = self.enrollment.generation;
         let opener = self.enrollment_delete_focus.clone();
         let settings = cx.weak_entity();
         kit::confirm_dialog(
@@ -4510,7 +4514,7 @@ impl SettingsView {
             |_, _| true,
             move |_, cx| {
                 let _ = settings.update(cx, |this, cx| {
-                    if this.enrollment.files == files && !this.enrollment.deleting {
+                    if this.enrollment.generation == generation && !this.enrollment.deleting {
                         this.delete_enrollment(cx);
                     } else {
                         this.report_setting(
@@ -5837,6 +5841,52 @@ mod tests {
         assert_eq!(count(), 1, "Settings covers Meetings");
         leave(visual);
         assert_eq!(count(), 2, "Meetings shows again");
+    }
+
+    /// A voice reading that is read again can't be deleted until the answer,
+    /// and a question about the earlier one deletes nothing.
+    #[gpui::test]
+    fn an_earlier_voice_reading_is_never_deleted(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        let library = state.read_with(visual, |state, _| state.library().clone());
+        let mut me = broscribe_core::schema::Person::new(library.new_person_id(), "Ana Example");
+        me.is_self = true;
+        library.write(|tx| tx.save_person(&me)).unwrap();
+        let readings = library.person_dir(&me.id).join("enrollment");
+        std::fs::create_dir_all(&readings).unwrap();
+        std::fs::write(readings.join("reading.wav"), [0_u8; 16]).unwrap();
+        let deletions = || {
+            let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap_or_default();
+            log.matches("--delete-enrollment").count()
+        };
+        let ask = |visual: &mut gpui::VisualTestContext| {
+            view.update_in(visual, |view, window, cx| {
+                view.confirm_enrollment_delete(window, cx)
+            });
+            has_dialog(visual)
+        };
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::SpeechAndVoices, window, cx)
+        });
+        visual.run_until_parked();
+        view.update(visual, |view, cx| view.load_enrollment(cx));
+        assert!(!ask(visual), "being read again");
+        visual.run_until_parked();
+
+        // Setup records again, with the same name and size, under the question.
+        assert!(ask(visual));
+        view.update(visual, |view, cx| view.load_enrollment(cx));
+        visual.run_until_parked();
+        crate::ui::kit::dialog_gate::click(visual, "enrollment-delete-yes", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(deletions(), 0, "the question was about the earlier reading");
+
+        assert!(ask(visual));
+        crate::ui::kit::dialog_gate::click(visual, "enrollment-delete-yes", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(deletions(), 1);
     }
 
     /// A quit question can bring a closed Settings back; its page is read again.
