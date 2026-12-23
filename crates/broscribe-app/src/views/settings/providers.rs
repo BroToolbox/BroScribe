@@ -890,8 +890,15 @@ impl ProvidersView {
                 if this.models_generation != generation {
                     return;
                 }
-                let current_revision = state.read(cx).model_list_revision(&provider_id);
-                if current_revision != start_revision {
+                let current = {
+                    let state = state.read(cx);
+                    (
+                        state.model_list_revision(&provider_id),
+                        state.model_list_cache_revision(&provider_id),
+                    )
+                };
+                // Another key, or a list a meeting read meanwhile, is newer than this one.
+                if current != (start_revision, start_cache_revision) {
                     if this.models_loading_for.as_ref()
                         == Some(&(key.clone(), start_revision, start_cache_revision))
                     {
@@ -920,10 +927,7 @@ impl ProvidersView {
                         state.update(cx, |s, cx| s.cache_model_list(key, list, cx));
                     }
                     Err(err) => {
-                        let current_cache_revision =
-                            state.read(cx).model_list_cache_revision(&provider_id);
-                        this.models_error =
-                            Some((key, start_revision, current_cache_revision, err));
+                        this.models_error = Some((key, start_revision, start_cache_revision, err));
                     }
                 }
                 this.last_state_snapshot = this.state_snapshot(cx);
@@ -6106,6 +6110,26 @@ pub(crate) mod tests {
                 this.state.read(cx).model_list(&key).unwrap().models[0].id,
                 "post-key-fresh"
             );
+        });
+
+        // Settings closes while it reads the list; a meeting reads a newer one first.
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "older-late-answer"}]}),
+        );
+        settings_view.update_in(&mut visual, |this, _, cx| {
+            this.fetch_models("http-b".into(), cx);
+            this.set_hidden(true);
+        });
+        let key = state.read_with(cx, |s, _| model_cache_key("http-b", s.config()));
+        state.update(cx, |s, cx| {
+            let newer =
+                serde_json::json!({"source": "api", "models": [{"id": "newer-in-meeting"}]});
+            s.cache_model_list(key.clone(), parse_model_list(&newer).unwrap(), cx);
+        });
+        visual.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.model_list(&key).unwrap().models[0].id, "newer-in-meeting");
         });
     }
 
