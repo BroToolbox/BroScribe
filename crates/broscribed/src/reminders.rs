@@ -177,9 +177,34 @@ struct Due<'a> {
     event: &'a CalendarEvent,
 }
 
+/// The same app, or at least one is unknown (no meeting link).
+fn apps_agree(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
+
+/// The copy that speaks for every copy of an occurrence: one naming the app, if
+/// any does. `None` when copies disagree on the app or the times, or none is left.
+fn agreed_copy<'a>(events: &'a [CalendarEvent], event_id: &str) -> Option<&'a CalendarEvent> {
+    let mut copies = events
+        .iter()
+        .filter(|event| event.recording_policy_id().as_deref() == Some(event_id));
+    let mut agreed = copies.next()?;
+    for copy in copies {
+        if (copy.start, copy.end) != (agreed.start, agreed.end)
+            || !apps_agree(copy.app.as_deref(), agreed.app.as_deref())
+        {
+            return None;
+        }
+        if agreed.app.is_none() {
+            agreed = copy;
+        }
+    }
+    Some(agreed)
+}
+
 /// The occurrences due at `now`: from `lead` minutes before the start to
 /// [`CALENDAR_GRACE`] after it (never past the end), one per occurrence and
-/// start, never one already fired.
+/// start, never one already fired or whose copies disagree.
 fn due<'a>(
     events: &'a [CalendarEvent],
     lead: u8,
@@ -202,6 +227,9 @@ fn due<'a>(
         if fired.contains_key(&key) || out.iter().any(|due| due.key == key) {
             continue;
         }
+        let Some(event) = agreed_copy(events, &event_id) else {
+            continue;
+        };
         out.push(Due {
             key,
             event_id,
@@ -331,18 +359,18 @@ fn app_off(s: &Shared, app: Option<&str>) -> bool {
 }
 
 /// The reminder's occurrence as the calendar cache has it now: same
-/// occurrence, same start, not yet ended. A cancelled occurrence has left
-/// the cache; a moved one starts elsewhere.
+/// occurrence and start, no other app, not yet ended, its copies agreeing.
+/// A cancelled occurrence has left the cache; a moved one starts elsewhere.
 fn current_occurrence<'a>(
     events: &'a [CalendarEvent],
     reminder: &CalendarReminder,
     now: DateTime<Utc>,
 ) -> Option<&'a CalendarEvent> {
-    events.iter().find(|event| {
+    agreed_copy(events, &reminder.event_id).filter(|event| {
         event.start == reminder.start
+            && apps_agree(event.app.as_deref(), reminder.app.as_deref())
             && now < event.end
             && event.end > event.start
-            && event.recording_policy_id().as_deref() == Some(reminder.event_id.as_str())
     })
 }
 
@@ -402,9 +430,9 @@ fn calendar_notice(
 
 /// Checks a Record answer to `reminder` again and gives the start it makes.
 /// A reminder of another profile or library, an expired one, one answered
-/// while something records or starts, one whose occurrence was cancelled or
-/// moved in the calendar cache, or one whose effective policy is now "Don't
-/// record" starts nothing. Install and maintenance holds are checked by the
+/// while something records or starts, one whose occurrence was cancelled,
+/// moved or given another app in the calendar cache, or one whose effective
+/// policy is now "Don't record" starts nothing. Install and maintenance holds are checked by the
 /// start itself. Reads the calendar cache: call it off the async runtime.
 pub(crate) fn admit_reminder_start(
     s: &Shared,
@@ -442,7 +470,7 @@ pub(crate) fn admit_reminder_start(
     let Some(event) = current_occurrence(&read.cache.events, reminder, now) else {
         return Err(IpcError::new(
             "event_changed",
-            "This meeting was cancelled or moved. Start the recording yourself.",
+            "This meeting was cancelled or changed. Start the recording yourself.",
         ));
     };
     check_reminder_policy(s, &reminder.event_id, event.app.as_deref(), read.incomplete)?;
@@ -903,6 +931,54 @@ mod tests {
         // Another occurrence at the same time.
         let other = event("synthetic-b", start, 30);
         assert!(current_occurrence(&[other], &reminder, at(10, 5, 0)).is_none());
+    }
+
+    #[test]
+    fn copies_disagreeing_on_the_app_or_times_neither_remind_nor_record() {
+        let start = at(10, 0, 0);
+        let zoom = event("synthetic-a", start, 30);
+        let reminder = CalendarReminder {
+            data_dir: "data".into(),
+            library: "library".into(),
+            event_id: zoom.recording_policy_id().unwrap(),
+            title: None,
+            app: Some("zoom".into()),
+            start,
+            expires_at: start + REMINDER_VALID,
+        };
+        let reminded = |events: &[CalendarEvent]| -> Vec<Option<String>> {
+            due(events, 5, at(9, 57, 0), &BTreeMap::new())
+                .iter()
+                .map(|due| due.event.app.clone())
+                .collect()
+        };
+        let recordable = |events: &[CalendarEvent]| {
+            current_occurrence(events, &reminder, at(10, 1, 0)).is_some()
+        };
+        let copy = |change: fn(&mut CalendarEvent)| {
+            let mut copy = zoom.clone();
+            change(&mut copy);
+            [[zoom.clone(), copy.clone()], [copy, zoom.clone()]]
+        };
+        for conflict in [
+            copy(|copy| copy.app = Some("teams".into())),
+            copy(|copy| copy.end += TimeDelta::minutes(30)),
+            copy(|copy| copy.start -= TimeDelta::minutes(1)),
+        ] {
+            for events in conflict {
+                assert!(reminded(&events).is_empty(), "{events:?}");
+                assert!(!recordable(&events), "{events:?}");
+            }
+        }
+        // A copy without a meeting link contradicts nothing.
+        for events in copy(|copy| copy.app = None) {
+            assert_eq!(reminded(&events), [Some("zoom".to_owned())]);
+            assert!(recordable(&events));
+        }
+        // The app changed after the reminder was posted.
+        let mut changed = zoom.clone();
+        changed.app = Some("teams".into());
+        assert!(!recordable(&[changed]));
     }
 
     #[test]
