@@ -1228,6 +1228,8 @@ pub struct MeetingData {
     retention_pending: Option<broscribe_core::cleanup::PendingEntry>,
     retention_pending_saved: bool,
     neighbours: [Option<MeetingId>; 2],
+    /// Actions added by hand and linked here; `None` when they can't be read.
+    linked_actions: Option<usize>,
     pub audio: AudioSource,
     pub people: PeopleLookup,
     /// The enrichment no longer matches the transcript or its attribution.
@@ -1538,6 +1540,7 @@ fn load_meeting_data_inner(
         retention_pending: None,
         retention_pending_saved: false,
         neighbours,
+        linked_actions: linked_actions(lib, id),
         lines,
         folded_line_texts,
         transcript_speaker_keys,
@@ -1581,11 +1584,27 @@ enum ReloadOutcome {
     Full(Box<Result<MeetingData>>),
     /// The open meeting's canonical record, audio, retention and jobs are all
     /// unchanged; only library-wide index metadata (`neighbours`, `library_tags`)
-    /// needed refreshing.
+    /// and the linked manual actions needed refreshing.
     IndexMetadataOnly {
         neighbours: [Option<MeetingId>; 2],
         library_tags: Vec<String>,
+        linked_actions: Option<usize>,
     },
+}
+
+fn linked_actions(lib: &Library, id: &MeetingId) -> Option<usize> {
+    match broscribe_core::manual_actions::load(lib) {
+        Ok(items) => Some(
+            items
+                .iter()
+                .filter(|item| item.meeting_id.as_ref() == Some(id))
+                .count(),
+        ),
+        Err(error) => {
+            tracing::warn!(code = error.code(), "reading the meeting's manual actions");
+            None
+        }
+    }
 }
 
 fn probe_unchanged_meeting(
@@ -3944,6 +3963,7 @@ impl MeetingView {
                 return ReloadOutcome::IndexMetadataOnly {
                     neighbours,
                     library_tags,
+                    linked_actions: linked_actions(&lib, &id),
                 };
             }
             let full = (|| -> Result<MeetingData> {
@@ -3973,15 +3993,19 @@ impl MeetingView {
                 ReloadOutcome::IndexMetadataOnly {
                     neighbours,
                     library_tags,
+                    linked_actions,
                 } => {
                     if generation != view.load_generation {
                         return;
                     }
                     if let Some(data) = view.data.as_mut()
-                        && (data.neighbours != neighbours || data.library_tags != library_tags)
+                        && (data.neighbours != neighbours
+                            || data.library_tags != library_tags
+                            || data.linked_actions != linked_actions)
                     {
                         data.neighbours = neighbours;
                         data.library_tags = library_tags;
+                        data.linked_actions = linked_actions;
                         cx.notify();
                     }
                 }

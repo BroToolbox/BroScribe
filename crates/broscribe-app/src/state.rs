@@ -361,6 +361,11 @@ pub enum AppEvent {
     OpenTodayActions {
         due_today: bool,
     },
+    /// Actions, showing only this meeting's or this person's items.
+    OpenLinkedActions {
+        meeting: Option<MeetingId>,
+        owner: Option<PersonId>,
+    },
     MeetingsWithoutSummary,
     OpenWordList,
     FocusImports(gpui::WindowId),

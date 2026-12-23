@@ -106,12 +106,16 @@ impl MeetingView {
             .update(cx, |panel, cx| panel.set_visible(templates, cx));
     }
 
+    /// Without a summary, linked manual actions still open their section.
+    fn section_open(&self, section: Section, data: &MeetingData) -> bool {
+        let filled = data.meeting.enrichment.is_some()
+            || (section == Section::Actions && data.linked_actions != Some(0));
+        self.about_expansion.is_open(section, filled)
+    }
+
     fn toggle_about(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
-        let has_summary = self
-            .data
-            .as_ref()
-            .is_some_and(|data| data.meeting.enrichment.is_some());
-        let expanded = self.about_expansion.is_open(section, has_summary);
+        let Some(data) = &self.data else { return };
+        let expanded = self.section_open(section, data);
         self.about_expansion.0[section as usize] = Some(!expanded);
         if expanded && matches!(section, Section::Speakers) {
             if self
@@ -136,6 +140,47 @@ impl MeetingView {
         }
         self.sync_about_visibility(cx);
         cx.notify();
+    }
+
+    /// Actions added by hand are listed and edited in Actions.
+    fn linked_actions(&self, data: &MeetingData, cx: &Context<Self>) -> Option<Div> {
+        let count = match data.linked_actions {
+            Some(0) => return None,
+            Some(n) => text_line(
+                "meeting-linked-actions",
+                Role::Label,
+                i18n::plural(PluralKey::ActionsSourceManual, n as u64, cx),
+            ),
+            None => kit::status_line(
+                "meeting-linked-actions",
+                kit::StatusKind::Attention,
+                i18n::t(Key::ActionsTodayFailed, cx),
+                cx,
+            ),
+        };
+        let id = data.meeting.id.clone();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .child(count)
+                .child(kit::focus_target(kit::text_action(
+                    "meeting-open-actions",
+                    i18n::t(Key::PeopleListAllActions, cx),
+                    cx,
+                    move |this, _, cx| {
+                        let meeting = Some(id.clone());
+                        this.state.update(cx, |_, cx| {
+                            cx.emit(crate::state::AppEvent::OpenLinkedActions {
+                                meeting,
+                                owner: None,
+                            })
+                        });
+                    },
+                ))),
+        )
     }
 
     pub(super) fn focus_about(
@@ -220,12 +265,15 @@ impl MeetingView {
                     } else {
                         title.into()
                     };
-                let expanded = self.about_expansion.is_open(section, has_summary);
+                let expanded = self.section_open(section, data);
                 let inline_generation =
                     section == Section::Summary && has_summary && expanded && !self.stacked;
                 let count = match section {
                     Section::Decisions => result.map(|result| result.decisions.len()),
-                    Section::Actions => result.map(|result| result.actions.len()),
+                    Section::Actions => Some(
+                        result.map_or(0, |result| result.actions.len())
+                            + data.linked_actions.unwrap_or(0),
+                    ),
                     Section::Topics => result.map(|result| result.topics.len()),
                     _ => None,
                 }
@@ -236,13 +284,22 @@ impl MeetingView {
                         Section::Decisions => result
                             .and_then(|result| self.overview_decisions(data, result, cx))
                             .map(IntoElement::into_any_element),
-                        Section::Actions => self
-                            .overview_actions(
+                        Section::Actions => {
+                            let rows = self.overview_actions(
                                 data,
                                 !self.stacked && width_for_layout >= window.rem_size() * 42.,
                                 cx,
-                            )
-                            .map(IntoElement::into_any_element),
+                            );
+                            let linked = self.linked_actions(data, cx);
+                            (rows.is_some() || linked.is_some()).then(|| {
+                                kit::stack()
+                                    .w_full()
+                                    .min_w_0()
+                                    .children(rows)
+                                    .children(linked)
+                                    .into_any_element()
+                            })
+                        }
                         Section::Topics => result
                             .and_then(|result| overview::topics(result, cx))
                             .map(IntoElement::into_any_element),

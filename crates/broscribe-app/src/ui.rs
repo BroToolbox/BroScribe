@@ -549,6 +549,13 @@ impl MainWindow {
                         this.sync_route(window, cx);
                         this.actions.show_today(*due_today, window, cx);
                     }
+                    if let crate::state::AppEvent::OpenLinkedActions { meeting, owner } = event {
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                        this.sync_route(window, cx);
+                        this.actions
+                            .show_linked(meeting.clone(), owner.clone(), window, cx);
+                    }
                     if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
                         && matches!(this.state.read(cx).route(), Route::Actions | Route::Today)
                     {

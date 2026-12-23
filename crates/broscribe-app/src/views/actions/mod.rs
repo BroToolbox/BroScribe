@@ -9,8 +9,8 @@ mod tests;
 
 use std::time::Duration;
 
-use broscribe_core::MeetingId;
 use broscribe_core::schema::ActionStatus;
+use broscribe_core::{MeetingId, PersonId};
 use gpui::component::input::{InputEvent, InputState};
 
 use crate::ui::kit::{DateField, DateFieldEvent};
@@ -90,6 +90,24 @@ impl Surface {
                 view.filters.status = Status::Open;
                 view.filter_changed(false, cx);
             }
+        });
+    }
+
+    pub(crate) fn show_linked(
+        &self,
+        meeting: Option<MeetingId>,
+        owner: Option<PersonId>,
+        window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) {
+        self.view.update(cx, |view, cx| {
+            view.pane = Pane::Actions;
+            // The meeting filter sits behind Filters.
+            view.advanced = meeting.is_some();
+            view.clear(window, cx);
+            view.filters.meeting = meeting;
+            view.filters.owner = owner;
+            view.filter_changed(false, cx);
         });
     }
 

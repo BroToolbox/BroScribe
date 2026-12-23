@@ -1750,3 +1750,64 @@ fn escape_returns_from_the_new_action_form_and_row_menu_to_their_openers(cx: &mu
         assert!(opener.is_focused(window));
     });
 }
+
+#[gpui::test]
+fn a_meeting_without_a_summary_shows_its_manual_actions_and_opens_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (_, meeting, _) = seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        let mut plain = tx.library().load_meeting(&meeting)?;
+        plain.enrichment = None;
+        tx.save_meeting(&plain)?;
+        index.upsert_meeting(tx, &plain)
+    })
+    .unwrap();
+    let add = |text: &str, meeting_id: Option<MeetingId>| {
+        let fields = broscribe_core::manual_actions::Create {
+            text: text.into(),
+            meeting_id,
+            ..Default::default()
+        };
+        data::save_fields(&lib, None, fields, false).unwrap();
+    };
+    add("Print the map", Some(meeting.clone()));
+    add("Water the plants", None);
+    let app = state(cx, dir.path(), lib.clone());
+    app.update(cx, |s, cx| s.open_meeting(meeting.clone(), cx));
+    let (shell, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    let page = shell.read_with(visual, |shell, _| shell.meeting_view().unwrap().clone());
+    page.update(visual, |page, cx| {
+        page.set_tab(crate::views::meeting::MeetingTab::Overview, cx)
+    });
+    visual.run_until_parked();
+    let count = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            tree.read(tree.find("meeting-linked-actions")).1.to_owned()
+        })
+    };
+    assert_eq!(count(visual), "1 manual action");
+    // Added elsewhere: meeting.json is unchanged, the count still follows.
+    add("Fold the map", Some(meeting.clone()));
+    app.update(visual, |s, cx| {
+        let index = crate::watch::Changes {
+            index: true,
+            ..Default::default()
+        };
+        s.library_changed(&index, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(count(visual), "2 manual actions");
+    assert!(crate::ui::kit::tab_to(visual, "Open Actions"));
+    press(visual, "enter");
+    let view = shell.read_with(visual, |shell, _| shell.actions_surface().view().clone());
+    view.read_with(visual, |view, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        assert_eq!(view.filters.meeting.as_ref(), Some(&meeting));
+        let rows = &view.results.as_ref().unwrap().actions;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|a| a.meeting_id.as_ref() == Some(&meeting)));
+    });
+}
