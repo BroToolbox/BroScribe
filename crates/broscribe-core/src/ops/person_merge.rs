@@ -125,7 +125,7 @@ fn preview_person_merge_with_clips(
     let index = Index::open_unmigrated(lib.root())?;
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
-        let prints = lib.load_voiceprints(id)?;
+        let prints = lib.load_own_voiceprints(id)?;
         let sample = super::reference_sample(&prints, id, Some(model));
         let meetings: BTreeSet<_> = index
             .person_meeting_candidates(id)?
@@ -365,7 +365,10 @@ fn visit_duplicates(
         {
             continue;
         }
-        if let Some(voice) = duplicate_voice(id.clone(), read_prints(lib, &id)?, model)? {
+        let prints = read_prints(lib, &id)?;
+        if super::voiceprints_match(&id, &prints)
+            && let Some(voice) = duplicate_voice(id, prints, model)?
+        {
             voices.push(voice);
         }
     }
@@ -479,6 +482,9 @@ struct PendingMerge {
     /// rendered Markdown or index did not finish.
     affected: BTreeSet<MeetingId>,
     cleanup: bool,
+    /// The kept profile gets its first e-mail, which all its meetings show.
+    #[serde(default)]
+    first_email: bool,
     /// Marks observed on enrollment samples in `keep` before source retirement.
     /// Earlier pending merges listed every file in the folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -644,6 +650,7 @@ pub fn merge_people(
             request: request.clone(),
             affected: BTreeSet::new(),
             cleanup: false,
+            first_email: false,
             verified_enrollment: Vec::new(),
         }
     };
@@ -658,13 +665,9 @@ pub fn merge_people(
                 "Keep your own profile when merging these people.".into(),
             ));
         }
-        let source_prints = lib.load_voiceprints(&request.source)?;
-        let mut prints = lib.load_voiceprints(&request.keep)?;
-        if source_prints.person_id != source.id || prints.person_id != keep.id {
-            return Err(Error::InvalidInput(
-                "Voice samples belong to a different profile.".into(),
-            ));
-        }
+        let source_prints = lib.load_own_voiceprints(&request.source)?;
+        let mut prints = lib.load_own_voiceprints(&request.keep)?;
+        pending.first_email |= keep.emails.is_empty() && !source.emails.is_empty();
         let enrollment = verified_enrollment_files(&lib, &source_prints)?;
         let mut enrollment_copies = Vec::new();
         pending.verified_enrollment.clear();
@@ -683,8 +686,9 @@ pub fn merge_people(
         // Prepare every canonical meeting before making changes. An
         // unreadable meeting may hold a reference to the source profile.
         let mut meetings = Vec::new();
-        for dir in lib.list_meeting_dirs()? {
-            let probe = lib.load_meeting_without_segments_at(&dir)?;
+        let mut refresh = Vec::new();
+        for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
+            let (_, probe) = home?;
             let touches_source = super::meeting_references_person(&probe, &source.id)
                 || probe
                     .live_attributions
@@ -692,9 +696,13 @@ pub fn merge_people(
                     .any(|r| r.person_id.as_ref() == Some(&source.id))
                 || pending.affected.contains(&probe.id);
             if !touches_source {
+                if pending.first_email && super::meeting_references_person(&probe, &keep.id) {
+                    tx.find_meeting_without_segments(&probe.id)?;
+                    refresh.push(probe.id);
+                }
                 continue;
             }
-            let mut meeting = lib.load_meeting_at(&dir)?;
+            let mut meeting = tx.load_meeting(&probe.id)?;
             let changed =
                 remap_meeting(&mut meeting, &source.id, &keep, &source_fence, &keep_fence);
             if changed {
@@ -777,6 +785,7 @@ pub fn merge_people(
             saved_meetings.push(meeting);
         }
         index.upsert_meetings_batch(tx, &saved_meetings)?;
+        super::person_edit::rerender_keeping_templates(tx, index, &refresh, &mut kept_templates)?;
         crate::library::publish_kept_templates(&lib, &kept_templates);
         live_identity::replace_person_in_sidecars(
             tx,

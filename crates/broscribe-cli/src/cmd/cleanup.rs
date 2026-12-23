@@ -405,7 +405,7 @@ pub(super) fn retry(
                 Ok((result, value)) => {
                     forget = Some(value);
                     if !result.is_pending() {
-                        RetryOutcome::Deleted
+                        RetryOutcome::DeletedWithItems(result.left_in_place)
                     } else {
                         RetryOutcome::Pending(
                             cleanup::pending_entry(lib.root(), &target)?.unwrap_or(entry),
