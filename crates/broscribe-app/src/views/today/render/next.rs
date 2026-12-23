@@ -113,9 +113,8 @@ impl TodayView {
         if asked.is_some_and(|(_, asked)| *asked != guests) {
             (self.last_time, self.last_time_for, self.last_time_read) = (None, None, None);
         }
-        // The rows, once read, prove that the index is current for this library version.
-        let version = self.library_version.clone().filter(|_| self.rows.is_some());
-        let wanted = version.map(|version| (version, guests));
+        // The rows, once read, prove that the index is current.
+        let wanted = self.rows.as_ref().map(|_| (self.library_reads, guests));
         if self.library_read.is_some() || wanted == self.last_time_for {
             return;
         }
@@ -641,15 +640,15 @@ impl TodayView {
 /// The same button wherever the agenda lists the event, and never another's: calendar
 /// copies can share an ID with other starts, or have none.
 fn join_id(calendar: &Calendar, event: &UpcomingEvent) -> String {
-    let name = |event: &UpcomingEvent| event.event_id.clone().or(event.title.clone());
-    let id = (name(event), event.start);
+    fn name(event: &UpcomingEvent) -> &str {
+        let id = event.event_id.as_deref();
+        id.or(event.title.as_deref()).unwrap_or_default()
+    }
+    let (id, start) = (name(event), event.start);
     let before = calendar.events().iter();
     let before = before.take_while(|other| !std::ptr::eq(*other, event));
-    let copy = before
-        .filter(|other| (name(other), other.start) == id)
-        .count();
-    let (name, start) = (id.0.unwrap_or_default(), id.1.timestamp());
-    format!("today-join-{name}-{start}-{copy}")
+    let copy = before.filter(|other| (name(other), other.start) == (id, start));
+    format!("today-join-{id}-{start}-{}", copy.count())
 }
 
 fn guest_id(person: &PersonId) -> String {

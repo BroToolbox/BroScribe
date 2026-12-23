@@ -779,6 +779,17 @@ mod tests {
                 "https://a.webex.com/a/j.php",
                 "https://a.webex.com/meet/synthetic",
             ),
+            // The query names the meeting at any place, the fragment does not.
+            (
+                "webex",
+                "https://a.webex.com/",
+                "https://a.webex.com/a/j.php?utm_source=a&MTID=1",
+            ),
+            (
+                "webex",
+                "https://a.webex.com/a/j.php?a=1#MTID=1",
+                "https://a.webex.com/a/j.php?MTID=1&a=1",
+            ),
             (
                 "meet",
                 "https://meet.google.com/",

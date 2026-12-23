@@ -455,6 +455,7 @@ pub(crate) struct TodayView {
     action_feedback: Option<(StatusKind, Key)>,
     library_version: Option<LibraryVersion>,
     library_read: Option<Task<()>>,
+    library_reads: usize,
     index_problem: Option<IndexProblem>,
     index_repair: Option<Feedback>,
     calendar: Calendar,
@@ -464,9 +465,9 @@ pub(crate) struct TodayView {
     next_focus: FocusHandle,
     /// Each Join and guest button by what it opens, so focus never passes to another.
     agenda_focus: HashMap<String, FocusHandle>,
-    /// The answer to `last_time_for`: the library, and the known guests of how many.
+    /// The answer to `last_time_for`: the read of the library, and the known guests of how many.
     last_time: Option<broscribe_core::index::SharedMeeting>,
-    last_time_for: Option<(LibraryVersion, (BTreeSet<PersonId>, usize))>,
+    last_time_for: Option<(usize, (BTreeSet<PersonId>, usize))>,
     last_time_read: Option<Task<()>>,
     /// The Join button whose link the browser could not open.
     join_failed: Option<String>,
@@ -508,6 +509,8 @@ impl TodayView {
             cx.subscribe(&state, |view: &mut Self, _, event, cx| {
                 if let AppEvent::MeetingDeleted(id) = event {
                     view.last_time.take_if(|last| last.meeting_id == *id);
+                    // Its answer can still be about the deleted meeting.
+                    view.last_time_read = None;
                     cx.notify();
                 }
             }),
@@ -556,6 +559,7 @@ impl TodayView {
             action_feedback: None,
             library_version: None,
             library_read: None,
+            library_reads: 0,
             index_problem: None,
             index_repair: None,
             calendar: Calendar::default(),
@@ -829,6 +833,7 @@ impl TodayView {
                     return;
                 }
                 view.library_read = None;
+                view.library_reads += 1;
                 match result {
                     Ok(rows) => {
                         // Opening the index can itself repair pending manual actions.

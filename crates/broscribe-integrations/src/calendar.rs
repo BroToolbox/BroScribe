@@ -332,17 +332,20 @@ impl CalendarEvent {
     }
 }
 
+/// Whether the rest of a link starts with, or in a query has, the name of a meeting.
 type IsName = fn(&str) -> bool;
 
-/// What comes before the name of a meeting in each service's links, and what that name
-/// looks like, *verify*.
+/// What comes before that name in each service's links, and what it looks like, *verify*.
 const MEETINGS: [(&str, &str, IsName); 10] = [
-    ("meet", "/", |name| {
-        name.split('-').map(str::len).eq([3, 4, 3])
+    ("meet", "/", |rest| {
+        first(rest).split('-').map(str::len).eq([3, 4, 3])
     }),
     ("teams", "/l/meetup-join/", named),
     ("teams", "/meet/", named),
-    ("webex", "/j.php?mtid=", named),
+    ("webex", "/j.php?", |rest| {
+        let mut query = rest.split('#').next().unwrap_or_default().split('&');
+        query.any(|part| part.strip_prefix("mtid=").is_some_and(named))
+    }),
     ("webex", "/join/", named),
     ("webex", "/meet/", named),
     ("zoom", "/j/", numbered),
@@ -351,12 +354,16 @@ const MEETINGS: [(&str, &str, IsName); 10] = [
     ("zoom", "/w/", numbered),
 ];
 
-fn named(name: &str) -> bool {
-    name.bytes().any(|b| b.is_ascii_alphanumeric())
+fn first(rest: &str) -> &str {
+    rest.split(['/', '?', '#', '&']).next().unwrap_or_default()
 }
 
-fn numbered(name: &str) -> bool {
-    named(name) && name.bytes().all(|b| b.is_ascii_digit())
+fn named(rest: &str) -> bool {
+    first(rest).bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn numbered(rest: &str) -> bool {
+    named(rest) && first(rest).bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The link a Join button may open for `app`. Anyone can send an invitation, so it must be
@@ -387,10 +394,8 @@ pub(crate) fn join_link<'a>(links: &'a [String], app: &str) -> Option<&'a str> {
         let path = parts(link).map_or(String::new(), |(.., path)| path.to_ascii_lowercase());
         let mut known = MEETINGS.iter().filter(|(service, ..)| *service == app);
         known.any(|(_, before, is_name)| {
-            path.split_once(before).is_some_and(|(site, rest)| {
-                let name = rest.split(['/', '?', '#', '&']).next();
-                !site.contains(['?', '#']) && name.is_some_and(is_name)
-            })
+            let found = path.split_once(before);
+            found.is_some_and(|(site, rest)| !site.contains(['?', '#']) && is_name(rest))
         })
     };
     let mut safe = links.iter().filter(safe);

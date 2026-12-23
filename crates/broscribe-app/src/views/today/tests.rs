@@ -1446,7 +1446,7 @@ mod cases {
         /// The Join button of the only copy of this event.
         fn join_id(&self, event: &UpcomingEvent) -> String {
             let id = event.event_id.as_deref().unwrap();
-            format!("today-join-{id}-{}-0", event.start.timestamp())
+            format!("today-join-{id}-{}-0", event.start)
         }
 
         fn opened(&self) -> Vec<String> {
@@ -1537,6 +1537,20 @@ mod cases {
         assert!(tree.all(&today.join_id(&first)).is_empty());
         assert_eq!(tree.all(&today.join_id(&moved)).len(), 1);
 
+        // Alike but for their links, or for a fraction of a second.
+        let links = ["j/3", "j/4", "j/5"].map(|room| format!("https://zoom.us/{room}"));
+        let [a, b, mut c] = links.map(|link| today.event("Call", 30, &link, json!([])));
+        c.start += TimeDelta::milliseconds(100);
+        let [a, b, c] = [a, b, c].map(|event| UpcomingEvent {
+            event_id: None,
+            ..event
+        });
+        today.show(41, &[&a, &b, &c]);
+        for (event, copy) in [(&b, 1), (&a, 0), (&c, 0)] {
+            today.click(&format!("today-join-Call-{}-{copy}", event.start));
+            assert_eq!(today.opened().last(), event.join_links.last());
+        }
+
         // The same for a guest, once the next event has other ones.
         let other = today.event("Review", 60, "https://zoom.us/j/2", json!([]));
         today.show(0, &events);
@@ -1567,7 +1581,7 @@ mod cases {
         me.is_self = true;
         // One address for the library, whatever the case of its letters. An empty one is none.
         let zoe = ["zoé@example.invalid", "ZOÉ@example.invalid"];
-        let zoe = zoe.map(|email| person("Zoé", &[email, ""]));
+        let zoe = [&[zoe[0], ""][..], &[zoe[1]]].map(|emails| person("Zoé", emails));
         let people = [
             &casey, &namesake, &shared[0], &shared[1], &me, &zoe[0], &zoe[1],
         ];
@@ -1711,14 +1725,36 @@ mod cases {
         let id = last.id.clone();
         assert_eq!(today.route(), Route::Meeting { id });
 
+        // Every finished read of the library asks again, also about the same version.
+        let reads = today.view.update(today.visual, |view, cx| {
+            view.library_version = None;
+            view.sync_library(false, cx);
+            view.library_reads
+        });
+        today.visual.run_until_parked();
+        today.show(0, &[&event]);
+        let asked = today.view.read_with(today.visual, |view, _| {
+            view.last_time_for.as_ref().map(|asked| asked.0)
+        });
+        assert_eq!(asked, Some(reads + 1));
+
         // A deleted meeting goes at once.
         today.state.update(today.visual, |_, cx| {
             cx.emit(crate::state::AppEvent::MeetingDeleted(last.id.clone()))
         });
-        let shown = today
-            .view
-            .read_with(today.visual, |view, _| view.last_time.is_some());
-        assert!(!shown);
+        let shown = |today: &mut Noon<'_>| {
+            today.visual.run_until_parked();
+            let view = today.view.clone();
+            view.read_with(today.visual, |view, _| view.last_time.is_some())
+        };
+        assert!(!shown(&mut today));
+        // Also when the answer about it is still on its way.
+        today.show(0, &[]);
+        today.draw(0, &[&event]);
+        today.state.update(today.visual, |_, cx| {
+            cx.emit(crate::state::AppEvent::MeetingDeleted(last.id.clone()))
+        });
+        assert!(!shown(&mut today));
     }
 
     #[gpui::test]

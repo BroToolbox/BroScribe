@@ -495,7 +495,8 @@ the event's guests, known or not, and more than half of the people that meeting
 identifies. The user counts in neither, and voices or guests without a person
 do not count. Without such a meeting nothing is shown. It is one index read off
 the UI thread. Other guests, or deleting the meeting in the app, hide it at
-once. With the same guests it stays until a changed library is read again.
+once, and drop an answer still on its way. With the same guests it stays until
+the next read of the library has its answer.
 It does not prove that the meeting was an earlier occurrence of the same event.
 Changing a recording policy affects the selected
 occurrence. The save message confirms the preference. The agenda shows the

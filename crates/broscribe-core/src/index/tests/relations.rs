@@ -398,6 +398,7 @@ fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
     assert_eq!(last(&[ANA, CAIO], 2).unwrap().open_actions, []);
 
     let m2 = ms[1].clone();
+    let user = || speaker(1, Some(BRUNO), Assignment::Confirmed, 200.0, None);
     let caio = || speaker(2, Some(CAIO), Assignment::Confirmed, 30.0, None);
     let ana = || speaker(3, Some(ANA), Assignment::Confirmed, 30.0, None);
     let unnamed = || speaker(3, None, Assignment::None, 20.0, None);
@@ -408,7 +409,7 @@ fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
     for (what, speakers, participants, fits) in [
         (
             "an extra voice without a name",
-            vec![caio(), unnamed()],
+            vec![user(), caio(), unnamed()],
             vec![],
             true,
         ),
@@ -433,6 +434,10 @@ fn last_shared_meeting_fits_both_the_event_and_the_meeting() {
         ("nobody identified", vec![unnamed()], vec![], false),
     ] {
         (ms[1].speakers, ms[1].participants) = (speakers, participants);
+        ms[1].source = match what.contains("import") {
+            true => Source::Import,
+            false => Source::Recording,
+        };
         ms[1].live_attributions.clear();
         index(&ms);
         assert_eq!(id(&[CAIO], 1), fits.then(|| mid(M2)), "{what}");
