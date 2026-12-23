@@ -214,11 +214,8 @@ fn troubleshooting_syntax(text: &str) -> bool {
 #[test]
 fn agent_and_platform_texts_follow_the_copy_rules() {
     let mut findings = Vec::new();
-    for source in sources() {
+    for source in sources().iter().filter(|source| !source.app) {
         let path = &source.name;
-        if !path.starts_with("broscribe") {
-            continue;
-        }
         for (line, words) in &source.literals {
             // A session purpose and two flags on disk and on the command line.
             let protocol = path == "broscribed/sample.rs"
