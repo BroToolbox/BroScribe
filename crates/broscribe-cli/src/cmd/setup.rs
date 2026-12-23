@@ -409,7 +409,7 @@ fn parse_csv(text: &str) -> Vec<Contact> {
                 format!("{given} {family}")
             };
             // Alone or as in "Ana <ana@…>"; "c/o cy@…" is someone else's.
-            let address = cell(email).rsplit('<').next().and_then(leading_address);
+            let address = cell(email).split('<').find_map(leading_address);
             Contact {
                 name: Some(name),
                 emails: address.map(str::to_owned).into_iter().collect(),

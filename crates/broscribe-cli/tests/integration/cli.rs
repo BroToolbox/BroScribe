@@ -1307,6 +1307,10 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana@x.test>", "Bo Test"],
         ),
         (
+            "Name;Email\nAna Example;ana@x.test, Cy Sample <cy@x.test>\nCy Sample;cy@x.test\n",
+            &["Ana Example <ana@x.test>", "Cy Sample <cy@x.test>"],
+        ),
+        (
             "Primeiro nome;Último nome;E-mail\nAna;Exemplo;ana@x.test\n",
             &["Ana Exemplo <ana@x.test>"],
         ),
