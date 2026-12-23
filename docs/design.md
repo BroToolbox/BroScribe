@@ -1889,7 +1889,7 @@ Microsoft directory search aggregates account-qualified successes and failures, 
 | `broscribe people list [<query>]`, `broscribe people samples <person>`, `broscribe people clip <person> <sample> --out <wav>` | Search profiles by name, alias, e-mail, company, role or ID with case and accent folding. The list includes sample counts (`voice_samples`, also in MCP `list_people`), `company` and `role`. Sample rows show flags, source meeting, timestamps and whether source audio can be opened. The clip command uses the listed sample ID and the source recording's identity. |
 | `broscribe identity edit-session --json` | Reversible saved meeting edits use the existing line-oriented session. In addition to identity decisions, it accepts `rename {meeting,title}`, `tags {meeting,add?,remove?}`, `attribute_lines {meeting,fingerprints,person?}`, `edit_transcript_text {meeting,edits?,restore?,fence?}`, `split_transcript_line {meeting,fingerprints,word_index,split_at_s?,speaker_id?,fence?}`, `merge_transcript_lines {meeting,into,from,into_person?,from_person?,speaker_revisions?,fence?}`, `set_notes {meeting,body?,revision?}`, `action_status {meeting,id,status}`, `edit_action {meeting,id,edit}` and `speaker_review {meeting,speaker,dismiss,fence?}`. `undo` and `redo` apply only to changes in that process and refuse a changed target. |
 | `broscribe import <file-or-folder> --dry-run`, `broscribe import --manifest <file> --dry-run`, `broscribe import … --auto-language` | Preview import candidates, skipped paths and manifest issues without staging files or loading models. Automatic language selection bypasses the configured default for that import. |
-| `broscribe queue status`, `broscribe queue work --json-progress` | Jobs carry a meeting ID when one has been allocated. The status includes progress from the agent or the current standalone worker lease when measured. Queue state remains authoritative for failure and retry. |
+| `broscribe queue status`, `broscribe queue work --json-progress` | Jobs carry a meeting ID when one has been allocated. The status includes the agent's phase and the percent stored by the job's current lease, when measured. Queue state remains authoritative for failure and retry. |
 | `broscribe daemon watch [--json]`, `broscribe daemon notice <id> <action>` | Stream newline-delimited agent events including the initial state, prompts, levels, automatic-stop grace, save progress, and notices. A lag marker is followed by a fresh snapshot. `record answer <id> record\|ignore` also answers meeting prompts. |
 | `broscribe audio pin-status`, `broscribe audio check-status` | Report the saved microphone pin and its connection, plus saved audio checks for input/output pairs. |
 | `broscribe app permissions [--request notifications\|accessibility]`, `broscribe setup recording-access [--request microphone\|system-audio]` | Query the running desktop app or agent for its own grants. An explicit request invokes the corresponding OS prompt. App permission requests are acknowledged when scheduled, and app status can be read again after the user answers. |
@@ -1922,12 +1922,13 @@ says “In progress” without a number until every track is measured. Recogniti
 ends at 90 %, because naming speakers, encoding and publication follow without
 one. The percent never goes back within a claim, also when a pass is repeated.
 There is one number: the lease's own five-second heartbeat stores the latest
-percent in `job.json` after checking the token, and only then sends the same
-value as the worker's event. A replaced claim can neither store nor send, and
-no reader is ahead of the file. The meeting page reads Activity's rows, also for
-a direct reprocessing and for the final pass of an open draft, whose warning
-stays beside the percent. Percentages stay outside announced statuses. `queue
-work` prints a line every 10 % in a terminal. Terminal
+percent in `job.json` after checking the token, and only then tells the worker's
+readers. Activity, the meeting page, `queue status` and MCP show only the stored
+percent. An event makes them look again, and its own percent is never shown, so
+one cached from a replaced worker cannot win. The meeting page reads Activity's
+rows, also for a direct reprocessing and for the final pass of an open draft,
+whose warning stays beside the percent. Percentages stay outside announced
+statuses. `queue work` prints a line every 10 % in a terminal. Terminal
 failures say so in their titles, for example “Summary failed” or “Draft
 transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start

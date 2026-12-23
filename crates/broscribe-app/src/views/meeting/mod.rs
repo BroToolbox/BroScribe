@@ -4449,6 +4449,8 @@ impl MeetingView {
             }
         }
         self.data = Some(data);
+        // A job already running when the page opens: its end is a change too.
+        self.job_display = self.job_display(cx);
         for seg_ids in closed_editors {
             self.remeasure_transcript_line(&seg_ids);
         }
@@ -14881,25 +14883,37 @@ mod tests {
         );
     }
 
-    fn run_at_42_percent(
-        lib: &Library,
-        job: &broscribe_core::queue::JobId,
-    ) -> broscribe_core::queue::LeaseHandle {
-        let queue = Queue::open(lib.root())
-            .unwrap()
-            .with_heartbeat(Duration::from_millis(5));
-        let lease = queue
-            .claim(lib, job, &*NativePlatform::process_probe())
-            .unwrap()
-            .unwrap();
-        let (sender, stored) = std::sync::mpsc::channel();
-        let listener = std::sync::Arc::new(sender);
-        lease.report_to(&listener);
-        lease.advance(42);
-        stored
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        lease
+    /// A job run by another process: only the queue knows its percent.
+    struct Elsewhere {
+        lease: broscribe_core::queue::LeaseHandle,
+        stored: std::sync::mpsc::Receiver<u8>,
+        _listener: broscribe_core::queue::StoredPercents,
+    }
+
+    impl Elsewhere {
+        fn run(lib: &Library, job: &broscribe_core::queue::JobId) -> Self {
+            let queue = Queue::open(lib.root())
+                .unwrap()
+                .with_heartbeat(Duration::from_millis(5));
+            let lease = queue
+                .claim(lib, job, &*NativePlatform::process_probe())
+                .unwrap()
+                .unwrap();
+            let (sender, stored) = std::sync::mpsc::channel();
+            let listener = std::sync::Arc::new(sender);
+            lease.report_to(&listener);
+            Self {
+                lease,
+                stored,
+                _listener: listener,
+            }
+        }
+
+        fn store(&self, percent: u8) {
+            self.lease.advance(percent);
+            let stored = self.stored.recv_timeout(Duration::from_secs(10));
+            assert_eq!(stored, Ok(percent));
+        }
     }
 
     #[gpui::test]
@@ -14907,7 +14921,7 @@ mod tests {
         let session = "s-20260109-120000-beef";
         let (handle, app, lib, _, _dir) = open_edited(cx, |m, _| {
             m.source = broscribe_core::schema::Source::Recording;
-            m.source_id = Some(session.into());
+            m.source_id = Some(format!("recording:{session}"));
             m.processing.status = ProcessingStatus::Provisional;
         });
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
@@ -14921,9 +14935,17 @@ mod tests {
                 )
             })
             .unwrap();
-        let _lease = run_at_42_percent(&lib, &job);
+        let final_pass = Elsewhere::run(&lib, &job);
+        final_pass.store(42);
         app.update(&mut visual, |app, cx| app.refresh_activity(cx));
         visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                let data = view.data.as_ref().unwrap();
+                assert_eq!(data.processing_job, Some(header::HeaderJob::Running));
+                assert!(view.transcribe_again_unavailable(data).is_some());
+            })
+            .unwrap();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         for (id, expected) in [
             (
@@ -14940,6 +14962,24 @@ mod tests {
         ] {
             assert_eq!(tree.read(tree.find(id)), expected);
         }
+
+        // Opened while the pass runs, the page also notices that it failed.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.job_display = header::JobDisplay::default();
+                view.reload(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        final_pass.lease.fail_terminal(&lib, "synthetic").unwrap();
+        final_pass.lease.release(&lib).unwrap();
+        app.update(&mut visual, |app, cx| app.refresh_activity(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.data.as_ref().unwrap().processing_job, None);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -14987,8 +15027,8 @@ mod tests {
             report(&mut visual, "meeting-processing").1,
             "Queued · 1 job ahead"
         );
-        // Another process runs it: only the queue knows its percent.
-        let _lease = run_at_42_percent(&lib, &job);
+        let elsewhere = Elsewhere::run(&lib, &job);
+        elsewhere.store(42);
         app.update(&mut visual, |app, cx| app.refresh_activity(cx));
         visual.run_until_parked();
         assert_eq!(
@@ -14996,20 +15036,29 @@ mod tests {
             ("Status".to_owned(), "Transcribing".to_owned()),
             "the announced status must not change with the percentage"
         );
-        // Its next event counts as in Activity, also without a library watcher.
-        let mut batch = crate::jobs::WorkerBatch::default();
-        batch.push(crate::jobs::WorkerMsg::Progress(
-            crate::jobs::ProgressEvent {
-                event: crate::jobs::ProgressEventKind::Progress,
-                job_id: Some(job.to_string()),
-                kind: Some(broscribe_core::queue::REPROCESS_KIND.into()),
-                meeting_id: Some(fixture.meeting.clone()),
-                fraction: Some(0.61),
-                failure_attempt: None,
-                message: None,
-            },
-        ));
-        app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
+        // Without a library watcher, each event makes the page look again. Its
+        // own percent, here of a replaced worker, is never shown.
+        for (stored, told) in [(50, 0.7), (61, 0.8)] {
+            elsewhere.store(stored);
+            let mut batch = crate::jobs::WorkerBatch::default();
+            batch.push(crate::jobs::WorkerMsg::Progress(
+                crate::jobs::ProgressEvent {
+                    event: crate::jobs::ProgressEventKind::Progress,
+                    job_id: Some(job.to_string()),
+                    kind: Some(broscribe_core::queue::REPROCESS_KIND.into()),
+                    meeting_id: Some(fixture.meeting.clone()),
+                    fraction: Some(told),
+                    failure_attempt: None,
+                    message: None,
+                },
+            ));
+            app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
+            visual.run_until_parked();
+            assert_eq!(
+                report(&mut visual, "meeting-processing-percent").1,
+                format!("· {stored}%")
+            );
+        }
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));

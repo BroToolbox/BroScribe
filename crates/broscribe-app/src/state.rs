@@ -2174,9 +2174,8 @@ impl AppState {
                 self.check_generations(cx);
                 cx.notify();
             }
-            ApplyOutcome::ProgressOnly => {
-                cx.notify();
-            }
+            // The percent shown is the stored one: look again.
+            ApplyOutcome::ProgressOnly => self.refresh_activity_queue_records(cx),
             ApplyOutcome::ReconcileOnly => {
                 self.refresh_activity(cx);
             }
@@ -3373,11 +3372,8 @@ impl AppState {
             cx.notify();
         } else if reconcile_only {
             self.refresh_activity(cx);
-            if progress_only {
-                cx.notify();
-            }
         } else if progress_only {
-            cx.notify();
+            self.refresh_activity_queue_records(cx);
         }
     }
 

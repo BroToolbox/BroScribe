@@ -194,7 +194,7 @@ fn with_events<T>(job: &Job, emit: EventSink<'_>, run: impl FnOnce(&StoredPercen
     let (sender, stored) = std::sync::mpsc::channel();
     let percents = Arc::new(sender);
     std::thread::scope(|scope| {
-        scope.spawn(move || {
+        let events = std::thread::Builder::new().spawn_scoped(scope, move || {
             for percent in stored {
                 emit(&WorkerEvent::job(
                     WorkerEventKind::Progress,
@@ -204,6 +204,9 @@ fn with_events<T>(job: &Job, emit: EventSink<'_>, run: impl FnOnce(&StoredPercen
                 ));
             }
         });
+        if let Err(error) = events {
+            tracing::warn!(job = %job.id, %error, "running without progress events");
+        }
         // Leases hold it weakly, so the thread ends with this run.
         let percents = percents;
         run(&percents)

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use broscribe_core::config::{Config, Profile};
-use broscribe_core::queue::{JobState, Queue, TEST_HEARTBEAT};
+use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, Result};
 use broscribe_models::fakes::{FakeModelProvider, ToneEmbedder, sine};
 use broscribe_models::{DiarSegment, Diarizer, ExecutionContext, ModelProvider, ModelSet};
@@ -181,19 +181,22 @@ pub fn assert_job_artifacts_listed(dir: &Path) {
     }
 }
 
-/// Short heartbeats for the queues this thread opens while it lives.
+/// Short heartbeats for the queues this thread opens while it lives. A release
+/// build has no such hook: its tests wait for real ones.
 pub struct FastHeartbeats;
 
 impl FastHeartbeats {
     pub fn start() -> Self {
-        TEST_HEARTBEAT.set(Duration::from_millis(20));
+        #[cfg(debug_assertions)]
+        broscribe_core::queue::TEST_HEARTBEAT.set(Duration::from_millis(20));
         Self
     }
 }
 
 impl Drop for FastHeartbeats {
     fn drop(&mut self) {
-        TEST_HEARTBEAT.set(Queue::DEFAULT_HEARTBEAT);
+        #[cfg(debug_assertions)]
+        broscribe_core::queue::TEST_HEARTBEAT.set(Queue::DEFAULT_HEARTBEAT);
     }
 }
 
@@ -219,7 +222,7 @@ impl broscribe_models::Asr for PacedAsr {
         let expected = expected.expect("more pieces than scripted");
         // Give a wrong early number the time to show.
         std::thread::sleep(Duration::from_millis(50));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let jobs = Queue::open(&self.root)?.jobs()?;
             let running = jobs

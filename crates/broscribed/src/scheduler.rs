@@ -184,18 +184,15 @@ impl<'a> StoppedJobClassifier<'a> {
             return None;
         }
         let probe = self.s.probe.as_ref();
-        let state = if self.queue.is_held(j, probe)
+        let held = self.queue.is_held(j, probe);
+        let state = if held
             || self
                 .running
                 .as_ref()
                 .is_some_and(|r| r.job_id == j.id.as_str())
         {
             StoppedRecordingState::Running {
-                fraction: self
-                    .running
-                    .as_ref()
-                    .filter(|r| r.job_id == j.id.as_str())
-                    .and_then(|r| r.fraction),
+                fraction: j.progress.filter(|_| held),
             }
         } else if self.exhausted.contains(&j.id) {
             StoppedRecordingState::Failed {

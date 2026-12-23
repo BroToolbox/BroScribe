@@ -1,6 +1,7 @@
 //! Meeting facts, header actions, processing feedback and playback transport.
 
 use broscribe_core::activity::{ActivityKind, ActivityState};
+use broscribe_core::lifecycle::recording_session;
 use broscribe_core::queue::{
     MANIFEST_KIND, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND,
     is_import_kind,
@@ -21,6 +22,7 @@ use crate::ui::format::{
 };
 use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::{OptionItem, Picker};
+use crate::views::activity::{is_active_recording, shown_items};
 
 gpui::actions!(meeting_header, [RemoveMeetingTag]);
 
@@ -43,8 +45,7 @@ pub(super) fn meeting_job(queue: &QueueSnapshot, meeting: &Meeting) -> Option<He
         transcribes(&job.kind)
             && (job.meeting_id().as_ref() == Some(&meeting.id)
                 || (job.kind == RECORD_FINAL_KIND
-                    && meeting.source == Source::Recording
-                    && meeting.source_id.as_deref() == Some(job.key.as_str())))
+                    && recording_session(meeting) == Some(job.key.as_str())))
     });
     // The current pass takes precedence over work still waiting to start.
     let mut waiting = None;
@@ -147,10 +148,9 @@ impl MeetingView {
         let session = self
             .data
             .as_ref()
-            .filter(|data| data.meeting.source == Source::Recording)
-            .and_then(|data| data.meeting.source_id.as_deref());
+            .and_then(|data| recording_session(&data.meeting));
         JobDisplay {
-            processing: crate::views::activity::shown_items(state, cx)
+            processing: shown_items(state, cx)
                 .iter()
                 .find(|item| {
                     item.state == ActivityState::Running
@@ -158,6 +158,7 @@ impl MeetingView {
                             item.kind,
                             ActivityKind::Transcription | ActivityKind::Import
                         )
+                        && !is_active_recording(item)
                         && (item
                             .meeting
                             .as_ref()

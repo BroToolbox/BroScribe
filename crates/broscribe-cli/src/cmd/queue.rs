@@ -206,7 +206,8 @@ pub(super) fn status(ctx: &mut Ctx<'_>) -> Result<()> {
     let model = config.profile.speaker_embedding.clone();
     let recheck = learning::status(&lib, &model)?;
     let probe = ctx.deps.process.as_ref();
-    // The running helper owns its progress. A different library may reuse job IDs.
+    // The running helper knows its phase; the percent is the stored one. A
+    // different library may reuse job IDs.
     let progress = match super::daemon::optional_call(ctx.data_dir(), broscribe_ipc::Call::Status) {
         Ok(Some(state)) => state["library"]
             .as_str()
@@ -231,24 +232,23 @@ pub(super) fn status(ctx: &mut Ctx<'_>) -> Result<()> {
         let pending = queue.as_ref().is_some_and(|q| runnable(q, job, probe));
         // Held or not waiting: nothing to wait for (0), as `jobs_ahead`.
         let ahead = ranks.get(&job.id).copied().unwrap_or(0);
-        let progress = progress
+        let fraction = queue
             .as_ref()
-            .filter(|p| p.job_id == job.id.as_str() && p.kind == job.kind);
+            .filter(|q| q.is_held(job, probe))
+            .filter(|_| matches!(job.state, JobState::Running | JobState::Analyzed))
+            .and(job.progress);
+        let progress = progress
+            .clone()
+            .filter(|p| p.job_id == job.id.as_str() && p.kind == job.kind)
+            .map(|p| broscribe_ipc::JobProgress { fraction, ..p });
         let meeting_id = job
             .meeting_id()
-            .or_else(|| progress.and_then(|p| p.meeting_id.clone()));
-        let live_fraction = progress.and_then(|p| p.fraction).or_else(|| {
-            queue
-                .as_ref()
-                .filter(|q| q.is_held(job, probe))
-                .filter(|_| matches!(job.state, JobState::Running | JobState::Analyzed))
-                .and(job.progress)
-        });
+            .or_else(|| progress.as_ref().and_then(|p| p.meeting_id.clone()));
         rows.push(json!({
             "id": job.id,
             "meeting_id": meeting_id,
             "progress": progress,
-            "fraction": live_fraction,
+            "fraction": fraction,
             "run": job.generation_run,
             "kind": job.kind,
             "label": kind_label(&job.kind, &job.input),
