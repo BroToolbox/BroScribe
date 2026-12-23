@@ -227,9 +227,9 @@ pub fn enqueue_enrich(
 
 /// Queues an automatic run. A queued, running or done job of the same key
 /// keeps its input, so a run the user asked for is never turned automatic; a
-/// failed one restarts as this run. The exception is an automatic job still
-/// waiting that could only be refused, because it was queued under an approval
-/// withdrawn since: this run takes its place.
+/// failed one restarts as this run. The exception is a job still waiting that
+/// could only be refused, because it was queued for an earlier transcript or
+/// under an approval withdrawn since: this run takes its place.
 pub(crate) fn enqueue_automatic(
     tx: &mut WriteTx<'_>,
     kind: &str,
@@ -241,8 +241,8 @@ pub(crate) fn enqueue_automatic(
     let outdated = |job: &Job| {
         job.state == JobState::Queued
             && !job.is_interactive()
-            && job.input["auto"] == true
-            && differs(job, "provider_confirmation")
+            && (differs(job, "publication_revision")
+                || job.input["auto"] == true && differs(job, "provider_confirmation"))
     };
     // Decided under the queue lock, which a claim takes too.
     let mut replaced = false;
@@ -3875,6 +3875,38 @@ pub(crate) mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/v1"), calls)
+    }
+
+    /// A summary asked for on a draft that still waits could only fail once
+    /// the final transcript is saved, so the automatic one takes its place.
+    #[test]
+    fn an_automatic_pass_replaces_one_waiting_for_an_earlier_transcript() {
+        let fx = Fixture::new();
+        let meeting = add_meeting(&fx);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        fx.lib
+            .write(|tx| enqueue_enrich_request(tx, &meeting, None, None, None, None, Some("asked")))
+            .unwrap();
+        for (final_transcript, auto) in [(false, false), (true, true)] {
+            let revision = fx
+                .lib
+                .write(|tx| {
+                    let saved = tx.update_meeting(&meeting, |m| {
+                        if final_transcript {
+                            m.segments.push(seg(3, 2, 90.0, "One more thing."));
+                        }
+                        Ok(())
+                    })?;
+                    TranscriptRevision::capture(&saved)
+                })
+                .unwrap();
+            fx.lib
+                .write(|tx| enqueue_enrich(tx, &revision, Some("automatic")))
+                .unwrap();
+            let jobs = queue.list(ENRICH_KIND).unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(parse_job_input(&jobs[0].input).unwrap().auto, auto);
+        }
     }
 
     /// PL10: an import's `--enrich` for a meeting whose automatic pass is
