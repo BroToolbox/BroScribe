@@ -1344,6 +1344,46 @@ fn an_undo_lists_every_meeting_before_its_first_change() {
 }
 
 #[test]
+fn an_undo_reads_the_queue_twice_and_refuses_a_job_that_starts_in_between() {
+    use crate::queue::{AFTER_ACTIVE_JOBS, ENRICH_KIND, Queue};
+    let (_tmp, lib) = three_meetings();
+    let mut edit = merged(&lib);
+    let queue = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| queue.enqueue(tx, ENRICH_KIND, MC, serde_json::Value::Null))
+        .unwrap();
+    let record = lib
+        .root()
+        .join(paths::QUEUE_DIR)
+        .join(job.as_str())
+        .join("job.json");
+    let queued = fs::read(&record).unwrap();
+    let mut done: serde_json::Value = serde_json::from_slice(&queued).unwrap();
+    done["state"] = "done".into();
+    fs::write(&record, serde_json::to_vec(&done).unwrap()).unwrap();
+
+    let before = library_files(&lib);
+    let (path, bytes) = (record.clone(), queued.clone());
+    AFTER_ACTIVE_JOBS.set(Some(Box::new(move || fs::write(&path, &bytes).unwrap())));
+    let error = edit.replay(&lib, false).unwrap_err();
+    AFTER_ACTIVE_JOBS.set(None);
+    assert_eq!(error.code(), "library_busy", "{error}");
+    fs::write(&record, serde_json::to_vec(&done).unwrap()).unwrap();
+    let after = changed_files(&lib, &before);
+    assert!(
+        after.iter().all(|file| file.ends_with("job.json")),
+        "nothing changed: {after:?}"
+    );
+
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = reads.clone();
+    AFTER_ACTIVE_JOBS.set(Some(Box::new(move || count.set(count.get() + 1))));
+    edit.replay(&lib, false).unwrap();
+    AFTER_ACTIVE_JOBS.set(None);
+    assert_eq!(reads.get(), 2, "not once per meeting");
+}
+
+#[test]
 fn a_suggested_merge_reads_only_its_two_profiles() {
     let people = [
         (ANA, "Ana Example"),

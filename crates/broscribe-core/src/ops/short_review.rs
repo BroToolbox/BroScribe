@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use super::grouping::writable_meeting;
+use super::grouping::writable_meeting_in;
 use super::review::shown_group;
 use super::{ReviewFiles, ReviewQueue, configured_review_queue};
+use crate::cleanup::{FenceGuard, claim_fence};
 use crate::config::Config;
 use crate::confirmation::{self, Preview};
 use crate::index::Index;
+use crate::queue::{ActiveJobSnapshot, Queue};
 use crate::retention::{self, DISMISS_GRACE, KeepReason, Verdict};
 use crate::schema::{Assignment, Meeting, now};
 use crate::{Error, Library, MeetingId, Result, SpeakerId, WriteTx};
@@ -324,6 +326,7 @@ fn apply_with_queue(
     let at = now();
     let lib = tx.library().clone();
     let lookup = lib.meeting_lookup()?;
+    let mut group = None;
     for (id, targets) in by_meeting(&preview.targets) {
         if outcome.error.is_some() {
             outcome.incomplete.extend(targets.into_iter().cloned());
@@ -357,7 +360,9 @@ fn apply_with_queue(
         if eligible.is_empty() {
             continue;
         }
-        let Some(before) = open_for_change(tx, id, eligible.iter().copied(), &mut outcome) else {
+        let Some(before) =
+            open_for_change(tx, &mut group, id, eligible.iter().copied(), &mut outcome)
+        else {
             continue;
         };
         let after = plan_meeting(&before, &eligible, at);
@@ -399,13 +404,44 @@ fn is_current(revisions: &Revisions<'_>, target: &ShortReviewTarget) -> bool {
     revisions.get(&(&target.meeting_id, target.speaker_id)) == Some(&target.revision.as_str())
 }
 
+/// One reading of the queue for a few meetings. No job can start on it until
+/// they are saved: a claim waits for the fence.
+struct QueueGroup {
+    jobs: ActiveJobSnapshot,
+    meetings_left: usize,
+    _fence: FenceGuard,
+}
+
+const QUEUE_GROUP: usize = 8;
+
+fn open_in_group(
+    tx: &WriteTx<'_>,
+    group: &mut Option<QueueGroup>,
+    id: &MeetingId,
+) -> Result<Meeting> {
+    if group.as_ref().is_none_or(|group| group.meetings_left == 0) {
+        // Let waiting claims pass first.
+        *group = None;
+        let fence = claim_fence(tx.root())?;
+        *group = Some(QueueGroup {
+            jobs: Queue::open(tx.root())?.active_jobs()?,
+            meetings_left: QUEUE_GROUP,
+            _fence: fence,
+        });
+    }
+    let group = group.as_mut().expect("the group was just read");
+    group.meetings_left -= 1;
+    writable_meeting_in(tx, id, &group.jobs)
+}
+
 fn open_for_change<'a>(
     tx: &WriteTx<'_>,
+    group: &mut Option<QueueGroup>,
     id: &MeetingId,
     targets: impl IntoIterator<Item = &'a ShortReviewTarget>,
     outcome: &mut ShortReviewOutcome,
 ) -> Option<Meeting> {
-    match writable_meeting(tx, id) {
+    match open_in_group(tx, group, id) {
         Ok(meeting) => Some(meeting),
         Err(error)
             if matches!(
@@ -534,6 +570,7 @@ impl BulkDismiss {
             let mut retry = BTreeMap::new();
             let mut index: Option<Index> = None;
             let at = now();
+            let mut group = None;
             for (id, patches) in &self.patches {
                 if outcome.error.is_some() {
                     outcome
@@ -545,6 +582,7 @@ impl BulkDismiss {
                 let skipped_before = outcome.skipped.len();
                 let Some(before) = open_for_change(
                     tx,
+                    &mut group,
                     id,
                     patches.iter().map(|patch| &patch.target),
                     &mut outcome,

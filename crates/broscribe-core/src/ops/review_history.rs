@@ -2431,7 +2431,15 @@ impl ReviewEdit {
                 }
             }
         }
+        // One reading of the queue serves every meeting. Several take a while,
+        // so they are checked again just before the first change.
+        const IGNORED_JOBS: &[&str] = &[
+            queue::CONFIRM_KIND,
+            queue::VECTORS_KIND,
+            queue::PLAYBACK_KIND,
+        ];
         let queue = Queue::open(tx.root())?;
+        let active_jobs = queue.active_jobs()?;
         let mut originals = BTreeMap::new();
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
@@ -2460,14 +2468,7 @@ impl ReviewEdit {
             {
                 return Err(changed());
             }
-            queue.check_meeting_idle_except(
-                &meeting,
-                &[
-                    queue::CONFIRM_KIND,
-                    queue::VECTORS_KIND,
-                    queue::PLAYBACK_KIND,
-                ],
-            )?;
+            active_jobs.check_meeting_idle_except(&meeting, IGNORED_JOBS)?;
             originals.insert(id.clone(), meeting.clone());
             // Replay only the affected decisions, including an explicit
             // renewal of the same name or a legacy forget moved by a merge.
@@ -3036,6 +3037,13 @@ impl ReviewEdit {
                 {
                     return Err(changed());
                 }
+            }
+        }
+
+        if originals.len() > 1 {
+            let active_jobs = queue.active_jobs()?;
+            for meeting in originals.values() {
+                active_jobs.check_meeting_idle_except(meeting, IGNORED_JOBS)?;
             }
         }
 

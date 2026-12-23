@@ -548,20 +548,7 @@ pub(crate) fn editable_meeting(
     what: &str,
     busy: EditBusy,
 ) -> Result<Meeting> {
-    let meeting = tx.library().load_meeting(meeting_id)?;
-    match meeting.processing.status {
-        ProcessingStatus::Done => {}
-        ProcessingStatus::Failed => {
-            return Err(Error::InvalidInput(format!(
-                "{meeting_id} failed processing; reprocess it before {what}"
-            )));
-        }
-        _ => {
-            return Err(Error::LibraryBusy(format!(
-                "{meeting_id} (it is still being processed; try again when it is done)"
-            )));
-        }
-    }
+    let meeting = processed_meeting(tx, meeting_id, what)?;
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
         EditBusy::AnyMeetingJob => queue.check_meeting_idle(&meeting)?,
@@ -581,6 +568,20 @@ pub(crate) fn editable_meeting(
         }
     }
     Ok(meeting)
+}
+
+/// The meeting, if its processing is done.
+fn processed_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId, what: &str) -> Result<Meeting> {
+    let meeting = tx.library().load_meeting(meeting_id)?;
+    match meeting.processing.status {
+        ProcessingStatus::Done => Ok(meeting),
+        ProcessingStatus::Failed => Err(Error::InvalidInput(format!(
+            "{meeting_id} failed processing; reprocess it before {what}"
+        ))),
+        _ => Err(Error::LibraryBusy(format!(
+            "{meeting_id} (it is still being processed; try again when it is done)"
+        ))),
+    }
 }
 
 /// Longest meeting title accepted, in characters.
