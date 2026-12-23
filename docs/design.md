@@ -1769,6 +1769,8 @@ after recognition, the CLI returns the recovered text with a nonzero exit
 status. JSON retains the saved-only outcome and its reason. The desktop app
 records a successful paste or copy on the original history entry if it still exists.
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
+`list` reads the saved file directly, as the app does, so it works without the
+agent; `delete` and `clear` go through the agent.
 All of these commands accept `--json`.
 
 The agent exposes `dictation.start`, `dictation.finish`, `dictation.cancel`,

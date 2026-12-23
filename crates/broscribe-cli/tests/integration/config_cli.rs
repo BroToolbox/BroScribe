@@ -1196,3 +1196,48 @@ fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() 
         &["es", "en"]
     );
 }
+
+/// Saves synthetic dictations, each with kept audio, as the agent does.
+fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::DictationStore {
+    use broscribe_core::dictation::*;
+    let store = DictationStore::new(data);
+    let now = broscribe_cli::system_clock().now().fixed_offset();
+    for n in 0..count {
+        let entry = DictationEntry {
+            schema_version: DictationEntry::SCHEMA_VERSION,
+            id: DictationId::generate(),
+            created_at: now,
+            target_app: None,
+            text: format!("Synthetic dictation {n}."),
+            original_text: None,
+            source_language: None,
+            target_language: None,
+            ai_rewritten: false,
+            audio_file: None,
+            audio_expires_at: None,
+            outcome: DictationDeliveryRecord::Pasted,
+        };
+        let keep = broscribe_core::dictation_config::DictationAudioRetention::Months3;
+        store
+            .append(entry, Some(b"RIFF synthetic"), 100, keep, now)
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn dictate_recents_list_reads_the_saved_file_without_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let list = ["dictate", "recents", "list"];
+    assert_eq!(command(&deps, &list).1, json!([]));
+    let data = dir.path().join("data");
+    let store = dictations(&data, 3);
+    let (code, listed, _) = command(&deps, &list);
+    assert_eq!(code, 0, "{listed}");
+    assert_eq!(listed, json!(store.list().unwrap()));
+    std::fs::write(data.join("dictation/recents.json"), "[{").unwrap();
+    let (code, damaged, _) = command(&deps, &list);
+    assert_ne!(code, 0);
+    assert_eq!(damaged["error"]["code"], "schema");
+}
