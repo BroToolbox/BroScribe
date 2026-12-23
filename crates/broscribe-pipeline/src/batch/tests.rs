@@ -1890,6 +1890,9 @@ fn me_forgotten_during_pair_analysis_is_never_published_from_the_stale_pass() {
     assert_eq!(s.analyzed, 1);
     assert!(fx.lib.self_person().unwrap().is_none());
     let meeting = meeting_by_source(&fx.lib, "other-tool-0");
+    // The pair's echo handling is stored as a recording's is.
+    let echo = meeting.processing.echo_report.clone().unwrap();
+    serde_json::from_value::<broscribe_dsp::EchoReport>(echo).unwrap();
     assert!(
         meeting
             .speakers

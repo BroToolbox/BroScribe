@@ -55,6 +55,8 @@ pub struct Analysis {
     /// Diarized turns, sorted by start.
     pub diar_segments: Vec<Turn>,
     pub duration_s: f64,
+    /// `processing.echo_report` of a mic + system pair.
+    pub echo_report: Option<serde_json::Value>,
 }
 
 /// One ASR region: its range, its words and the recognised text.
@@ -156,6 +158,7 @@ pub(crate) fn assemble(
         speakers,
         diar_segments,
         duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+        echo_report: None,
     })
 }
 
