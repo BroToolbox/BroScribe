@@ -6247,6 +6247,30 @@ mod record_worker_tests {
         }
     }
 
+    /// Off and on again while a summary runs stops it before its next request.
+    #[test]
+    fn a_switch_during_a_summary_stops_its_next_request() {
+        let dir = Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+        let at = dir.clone();
+        // Without a summary the reply is refused and would be asked for again.
+        let (url, calls) =
+            crate::enrich::tests::serve_chat_with(&serde_json::json!({}), move || {
+                switch_recorded(&at.lock().unwrap(), &[false, true]);
+            });
+        let (mut fx, opts) = recorded_summaries(url);
+        *dir.lock().unwrap() = fx._tmp.path().to_owned();
+        let [_, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
+        let saved = run_one(&fx, &opts, &last);
+        let job = Queue::open(fx.lib.root())
+            .unwrap()
+            .list(ENRICH_KIND)
+            .unwrap();
+        assert_eq!(run_one(&fx, &opts, &job[0].id).failed, 1);
+        assert_eq!(calls.load(SeqCst), 1);
+        let meeting = fx.lib.load_meeting(&saved.imported[0]).unwrap();
+        assert!(meeting.enrichment.is_none());
+    }
+
     #[test]
     fn daemon_final_job_applies_retention_after_recording_completion() {
         let mut fx = Fixture::new();

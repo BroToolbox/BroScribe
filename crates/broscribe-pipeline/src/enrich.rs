@@ -3883,6 +3883,14 @@ pub(crate) mod tests {
     pub(crate) fn serve_chat_counted(
         content: &Value,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        serve_chat_with(content, || {})
+    }
+
+    /// [`serve_chat_counted`], with `asked` called before each answer.
+    pub(crate) fn serve_chat_with(
+        content: &Value,
+        asked: impl Fn() + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let body = json!({
             "choices": [{"message": {"role": "assistant", "content": content.to_string()}}]
@@ -3909,6 +3917,7 @@ pub(crate) mod tests {
                 }
                 let mut request = vec![0u8; len];
                 let _ = reader.read_exact(&mut request);
+                asked();
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
