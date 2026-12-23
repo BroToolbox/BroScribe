@@ -50,18 +50,51 @@ fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
     }
 }
 
-/// New samples stop at a long silence. Finding the samples a speaker already
-/// has still bridges it, so a removal misses none learned across one.
+/// Without saved clean speech, new samples stop at a long silence. Finding
+/// the samples a speaker already has still bridges it, so a removal misses
+/// none learned across one.
 #[test]
-fn only_clean_speaker_runs_end_at_a_long_silence() {
+fn only_learnable_word_runs_end_at_a_long_silence() {
     let mut m = meeting("m-0000a1", 1, vec![Speaker::new(sid(1), "t0")]);
-    m.segments = vec![
-        seg(0, 1, 0.0, "One"),
-        seg(1, 1, 2.5, "Two"),
-        seg(2, 1, 600.0, "Three"),
-    ];
-    assert_eq!(speaker_runs(&m, sid(1), true), [(0.0, 4.5), (600.0, 602.0)]);
-    assert_eq!(speaker_runs(&m, sid(1), false), [(0.0, 602.0)]);
+    let mut first = seg(0, 1, 0.0, "One");
+    first.end = 0.6;
+    // Written as half a second, stored a little longer.
+    assert!(1.1 - first.end > 0.5);
+    m.segments = vec![first, seg(1, 1, 1.1, "Two"), seg(2, 1, 3.7, "Three")];
+    assert_eq!(learnable_speech(&m, sid(1)), [(0.0, 3.1), (3.7, 5.7)]);
+    assert_eq!(speaker_runs(&m, sid(1), false), [(0.0, 5.7)]);
+}
+
+/// The analysis knows voices the transcript has no words for, and stretches
+/// whose words have a gap.
+#[test]
+fn voices_learn_from_saved_clean_speech() {
+    let mut m = meeting(
+        "m-0000a2",
+        1,
+        vec![Speaker::new(sid(1), "t0"), Speaker::new(sid(2), "t0")],
+    );
+    // Speaker 2 talks at 2-4 s inside speaker 1's only segment there.
+    let mut around = seg(0, 1, 0.0, "Before and after");
+    around.end = 6.0;
+    m.segments = vec![around, seg(1, 1, 10.0, "One"), seg(2, 1, 13.0, "stretch")];
+    m.speakers[0].clean_speech = vec![[0.0, 2.0], [4.0, 6.0], [10.0, 15.0]];
+    m.speakers[1].clean_speech = vec![[2.0, 4.0]];
+    let mine = [(0.0, 2.0), (4.0, 6.0), (10.0, 15.0)];
+    assert_eq!(learnable_speech(&m, sid(1)), mine);
+    // A line of someone else inside the stretch, or one with two voices.
+    for (speaker, overlap) in [(2, vec![]), (1, vec![[12.5, 12.8]])] {
+        let mut line = seg(3, speaker, 12.0, "Someone else");
+        line.end = 13.0;
+        line.speech_overlap = overlap;
+        m.segments.push(line);
+        let cut = [(0.0, 2.0), (4.0, 6.0), (10.0, 12.0), (13.0, 15.0)];
+        assert_eq!(learnable_speech(&m, sid(1)), cut);
+        m.segments.pop();
+    }
+    // With the track analysed, no clean speech means nothing to learn.
+    m.speakers[0].clean_speech.clear();
+    assert!(learnable_speech(&m, sid(1)).is_empty());
 }
 
 fn meeting(id: &str, day: u32, speakers: Vec<Speaker>) -> Meeting {

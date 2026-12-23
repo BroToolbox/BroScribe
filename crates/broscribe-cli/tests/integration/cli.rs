@@ -12844,6 +12844,7 @@ fn r20a8_a_reembedding_that_finds_no_speech_is_not_offered_again() {
                 if let Some(c) = s.centroid.as_mut() {
                     c.model = "foreign-model".into();
                 }
+                s.clean_speech.clear();
             }
             // No speech left to embed for any speaker.
             m.segments.clear();

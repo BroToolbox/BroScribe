@@ -2884,8 +2884,7 @@ fn commit_confirmation(
         return done("no audio to sample: the centroid voiceprint stays".into());
     }
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
-    let current_runs =
-        crate::analyze::speaker_ranges(&crate::analyze::segment_runs(&meeting), shown_speaker);
+    let current_runs = broscribe_core::ops::learnable_speech(&meeting, shown_speaker);
     let rounding = broscribe_core::live_identity::ROUNDING_S;
     let prints: Vec<Voiceprint> = samples
         .iter()
@@ -2980,8 +2979,8 @@ fn save_confirmed_samples(
         if !present {
             vps.embeddings.push(p);
             slots -= 1;
-            n += 1;
         }
+        n += 1;
     }
     // Only retire the fallback if an authorized turn survived both
     // individual sample removals and the profile's size limit.
@@ -2989,11 +2988,13 @@ fn save_confirmed_samples(
         return Ok(("0 voice samples confirmed".into(), None));
     }
     let message = format!("{n} voice samples confirmed");
-    if &vps == before {
-        return Ok((message, None));
-    }
     let target = publication.current_target(meeting)?;
-    // Only a durable evidence change can request a recheck or retention.
+    if &vps == before {
+        // A single clean turn is the audio naming already saved as its
+        // fallback: nothing to learn, and nothing left to keep it for.
+        return Ok((message, target.filter(|_| n > 0)));
+    }
+    // Only a durable evidence change can request a recheck.
     publication.request_recheck(tx, model, target.as_ref())?;
     tx.save_voiceprints(&vps)?;
     let person = tx.library().load_person(&vps.person_id)?;
@@ -4005,7 +4006,7 @@ endpoint = "embeddings"
     fn a_voice_job_retries_a_recording_it_cannot_reach() {
         use std::os::unix::fs::PermissionsExt as _;
         let fx = Fixture::new();
-        let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0), (Some(0), 2.0)]);
         let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
         let s1 = SpeakerId::new(1).unwrap();
         let model = fx.config.profile.speaker_embedding.clone();

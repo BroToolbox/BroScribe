@@ -14,7 +14,7 @@ use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
-use crate::analyze::{MIN_CLEAN_S, embed_ranges, segment_runs, speaker_ranges};
+use crate::analyze::{MIN_CLEAN_S, embed_ranges};
 use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
@@ -345,7 +345,7 @@ fn eligible_turns(
     excluded: &[Range],
     allowed: impl Fn(f64, f64) -> bool,
 ) -> Vec<Range> {
-    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
+    let mut turns = broscribe_core::ops::learnable_speech(meeting, speaker);
     if !excluded.is_empty() {
         turns = crate::ranges::subtract(&turns, excluded);
     }

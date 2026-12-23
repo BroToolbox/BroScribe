@@ -1,9 +1,9 @@
 //! Re-embedding after a speaker-embedding model switch (plan §13.9, §16.6).
 //!
-//! - Never runs diarization again: clean turns come from the stored segments
-//!   (each speaker's runs of consecutive segments ≥ 1.5 s, the 20 longest,
-//!   without speech corrected to someone else or removed from the voice);
-//!   speaker IDs stay.
+//! - Never runs diarization again: clean turns come from the stored analysis
+//!   (each speaker's `ops::learnable_speech` ≥ 1.5 s, the 20 longest, without
+//!   speech corrected to someone else or removed from the voice); speaker IDs
+//!   stay.
 //! - Only speakers whose `centroid` is `Some` and from another model are
 //!   recomputed; a `None` centroid (a forgotten voice) is never filled.
 //! - Voiceprints are recomputed from their exact stored clean-turn ranges
@@ -1147,6 +1147,9 @@ mod tests {
                         s.end += 5.0;
                     }
                     for s in &mut m.speakers {
+                        for r in &mut s.clean_speech {
+                            *r = r.map(|t| t + 5.0);
+                        }
                         let c = s.centroid.as_mut().unwrap();
                         for r in &mut c.ranges {
                             *r = r.map(|t| t + 5.0);
@@ -1170,19 +1173,16 @@ mod tests {
             assert_eq!(c.model, "new");
             assert!(!c.ranges.is_empty());
             // Every range lies in this speaker's speech on the meeting timeline.
-            let own = after
-                .segments
-                .iter()
-                .filter(|seg| seg.speaker == Some(s.id));
-            let (from, to) = own.fold((f64::MAX, f64::MIN), |(a, b), seg| {
-                (a.min(seg.start), b.max(seg.end))
-            });
             assert!(
-                c.ranges
-                    .iter()
-                    .all(|r| f64::from(r[0]) >= from - 1e-3 && f64::from(r[1]) <= to + 1e-3),
-                "{:?} outside {from}..{to}",
-                c.ranges
+                c.ranges.iter().all(|r| {
+                    let [start, end] = r.map(f64::from);
+                    s.clean_speech
+                        .iter()
+                        .any(|&[from, to]| start >= from - 1e-3 && end <= to + 1e-3)
+                }),
+                "{:?} outside {:?}",
+                c.ranges,
+                s.clean_speech
             );
         }
     }
