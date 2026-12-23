@@ -2454,6 +2454,19 @@ impl MeetingView {
         self.replacement.skipped += unsaved.iter().map(|line| count(&line.text)).sum::<usize>();
     }
 
+    /// Why Replace all has nothing to write.
+    pub(super) fn replace_reason(&self, cx: &App) -> Key {
+        let with = self.replace_input.read(cx).value();
+        let done = |data: &MeetingData| data.meeting.processing.status == ProcessingStatus::Done;
+        if !self.data.as_ref().is_some_and(done) {
+            Key::MenuReasonMeetingProcessing
+        } else if ops::validate_replacement(&self.find_query, &with).is_err() {
+            Key::MeetingReplaceRule
+        } else {
+            Key::MeetingReplaceNone
+        }
+    }
+
     /// Writes the counted edits at once, as one Undo step.
     pub(super) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Find waits a moment after typing. If the count shown is not for the
@@ -2469,7 +2482,10 @@ impl MeetingView {
         let ops::TextReplacement {
             edits, replaced, ..
         } = shown;
-        let word = self.replace_input.read(cx).value().trim().to_owned();
+        let typed = self.replace_input.read(cx).value();
+        let Ok(word) = ops::validate_replacement(&self.find_query, &typed) else {
+            return;
+        };
         let id = self.meeting_id.clone();
         let model = self.model_and_thresholds(cx).0;
         self.run_write_then(
@@ -2518,14 +2534,12 @@ impl MeetingView {
     /// The result of Replace all, with an offer to help the next transcription.
     pub(super) fn replace_status(&self, cx: &Context<Self>) -> Option<Div> {
         let status = self.edit_line(&EditTarget::Replace, "meeting-replace-status", cx)?;
-        let word = match self.edit_status.get(&EditTarget::Replace) {
-            Some(Notice::Saved {
-                edit: SavedEdit::Replaced { word, .. },
-                ..
-            }) => Some(word.clone()),
-            _ => None,
-        }
-        .filter(|word| !self.state.read(cx).config().hotwords.contains(word));
+        // Setup reads a line that starts with "#" as a comment.
+        let word = self.replaced_word().filter(|word| {
+            let folded = word.to_lowercase();
+            let saved = &self.state.read(cx).config().hotwords;
+            !word.starts_with('#') && !saved.iter().any(|w| w.trim().to_lowercase() == folded)
+        });
         Some(
             div()
                 .flex()
@@ -2542,7 +2556,9 @@ impl MeetingView {
                             i18n::fmt(Key::MeetingReplaceAddWord, &[("word", &word)], cx),
                             true,
                             cx,
-                            move |this, window, cx| this.add_replaced_word(&word, window, cx),
+                            move |this, window, cx| {
+                                this.add_replaced_word(word.clone(), window, cx)
+                            },
                         )
                         .ghost()
                         .small(),
@@ -2551,22 +2567,39 @@ impl MeetingView {
         )
     }
 
-    fn add_replaced_word(&mut self, word: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(save) = crate::views::setup::save_word_list(&self.state, word, cx) else {
+    /// The correction whose result is shown.
+    fn replaced_word(&self) -> Option<String> {
+        match self.edit_status.get(&EditTarget::Replace)? {
+            Notice::Saved {
+                edit: SavedEdit::Replaced { word, .. },
+                ..
+            } => Some(word.clone()),
+            _ => None,
+        }
+    }
+
+    fn add_replaced_word(&mut self, word: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(save) = crate::views::setup::save_word_list(&self.state, &word, cx) else {
             return;
         };
         self.detail_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
-            let saved = save.await.is_ok();
+            let result = save.await;
             let _ = this.update(cx, |this, cx| {
-                let notice = if saved {
-                    crate::ui::reload_config(&this.state, cx);
-                    Notice::Done(Key::SettingsSpeechWordSaved)
-                } else {
-                    Notice::Failure(Key::SettingsSpeechWordSaveFailed)
+                crate::ui::reload_config(&this.state, cx);
+                let notice = match result {
+                    Ok(saved) if saved["words_added"] == 1 => {
+                        Notice::Done(Key::SettingsSpeechWordSaved)
+                    }
+                    // It was already there, and the offer goes.
+                    Ok(_) => return,
+                    Err(_) => Notice::Failure(Key::SettingsSpeechWordSaveFailed),
                 };
-                this.edit_status.insert(EditTarget::Replace, notice);
-                cx.notify();
+                // Another replacement may have its own result by now.
+                if this.replaced_word() == Some(word) {
+                    this.edit_status.insert(EditTarget::Replace, notice);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -2942,7 +2975,7 @@ impl MeetingView {
                             cx.notify();
                         })),
                 )
-                .child(
+                .child(kit::disable_with_reason(
                     button(
                         "replace-all",
                         i18n::fmt_in(
@@ -2950,12 +2983,15 @@ impl MeetingView {
                             Key::MeetingReplaceAll,
                             &[("count", &integer_in(locale, self.replacement.replaced))],
                         ),
-                        self.replacement.replaced > 0,
+                        true,
                         cx,
                         Self::replace_all,
                     )
                     .small(),
-                )
+                    self.replacement.replaced == 0,
+                    i18n::t_in(locale, self.replace_reason(cx)),
+                    cx,
+                ))
                 .when(self.replacement.skipped > 0, |el| {
                     let skipped = i18n::plural_in(
                         locale,

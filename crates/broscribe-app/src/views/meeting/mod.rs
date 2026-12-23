@@ -17723,10 +17723,17 @@ mod lane_tests {
         });
         assert_eq!(counted(visual), (0, 1));
 
-        // The new word reaches the Word list, and never a command line.
-        fixture::reply(dir.path(), json!({}));
-        fixture::click_meeting_control(visual, "replace-add-word");
-        visual.run_until_parked();
+        // The new word reaches the Word list, and never a command line. Only
+        // an addition is announced.
+        for (added, said) in [(0, "Replaced 3 matches."), (1, "Word added.")] {
+            fixture::reply(dir.path(), json!({ "words_added": added }));
+            fixture::click_meeting_control(visual, "replace-add-word");
+            visual.run_until_parked();
+            meeting.read_with(visual, |view, cx| {
+                let notice = &view.edit_status[&EditTarget::Replace];
+                assert_eq!(view.notice_text(notice, cx), said);
+            });
+        }
         let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert!(
             args.contains("setup --non-interactive --words-file"),
@@ -17745,6 +17752,11 @@ mod lane_tests {
 
         meeting.update_in(visual, |view, window, cx| {
             view.replace_input.focus_handle(cx).focus(window, cx)
+        });
+        meeting.update(visual, |view, cx| {
+            assert_eq!(view.replace_reason(cx), Key::MeetingReplaceNone);
+            view.find_query = "acron,".into();
+            assert_eq!(view.replace_reason(cx), Key::MeetingReplaceRule);
         });
         visual.simulate_keystrokes("escape");
         assert!(!meeting.read_with(visual, |view, _| view.find_open));

@@ -56,6 +56,8 @@
   "meeting.replace.with": "Substituir por",
   "meeting.replace.whole_words": "Palavras inteiras",
   "meeting.replace.all": "Substituir tudo ({count})",
+  "meeting.replace.rule": "Digite uma palavra ou frase a localizar e a correção, com até 200 caracteres cada. O texto a localizar deve começar e terminar com uma letra ou um número.",
+  "meeting.replace.none": "Nada a substituir. Com Palavras inteiras ativado, partes de palavras maiores não mudam.",
   "meeting.replace.saved": {
     "one": "{n} ocorrência substituída.",
     "other": "{n} ocorrências substituídas."
