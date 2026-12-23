@@ -1361,7 +1361,9 @@ impl MeetingView {
             },
             move |view, result, _, cx| match result {
                 Ok((outcome, receipt, refresh)) => {
-                    view.pending_focus_segment = ids.first().copied().map(|id| (id, true));
+                    // A filter chosen while this was saving stays.
+                    let focus = view.transcript_speaker.is_empty();
+                    view.pending_focus_segment = ids.first().copied().map(|id| (id, focus));
                     view.remember_identity(EditTarget::Merge, MeetingEditKind::MergeLines, receipt);
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
                     let status =

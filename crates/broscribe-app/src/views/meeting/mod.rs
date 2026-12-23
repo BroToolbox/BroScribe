@@ -16328,7 +16328,10 @@ mod lane_tests {
     #[gpui::test]
     fn adjacent_line_merge_restores_both_lines_on_undo(cx: &mut TestAppContext) {
         let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
-        let before = meeting.read_with(visual, |v, _| v.data.as_ref().unwrap().lines.len());
+        let (before, third) = meeting.read_with(visual, |v, _| {
+            let lines = &v.data.as_ref().unwrap().lines;
+            (lines.len(), saved_transcript::line_speaker_key(&lines[2]))
+        });
         meeting.update_in(visual, |v, w, cx| {
             v.set_tab(MeetingTab::Transcript, cx);
             // In a wide window the speaker rail can be active while the
@@ -16350,9 +16353,12 @@ mod lane_tests {
             v.commit_merge(ops::MergeKeep::First, w, cx);
             // The focused button is gone even if the write later fails.
             assert_eq!(v.focused_transcript_row(w), Some(0));
+            // A filter chosen while the merge is being saved stays.
+            v.set_transcript_speaker(&third, w, cx);
         });
         visual.run_until_parked();
         meeting.read_with(visual, |v, _| {
+            assert_eq!(v.transcript_speaker, third);
             assert!(
                 v.last_notice().is_some_and(Notice::succeeded),
                 "{:?}",
