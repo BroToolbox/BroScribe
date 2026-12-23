@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use broscribe_platform::{MicUsageMonitor, Result, WindowInspector};
+use broscribe_platform::{MicUsageMonitor, MicUser, Result, WindowInfo, WindowInspector};
 
 use crate::browser;
 use crate::machine::{
@@ -110,11 +110,11 @@ pub struct Detector {
     /// Apps whose windows are read on every poll even when no detection is
     /// open (a recording bound to them watches for its call's end).
     watched: BTreeSet<String>,
-    /// The browsers told about, and when each last held the mic.
+    /// The browsers on the mic, and those told about with when each last held it.
+    browsers: Vec<(&'static str, MicUser)>,
     told: BTreeMap<&'static str, Instant>,
-    /// The call to tell the user about after this poll: its app and the
-    /// browser's name. Once until that browser is off the mic for the debounce.
-    pub browser_call: Option<(&'static str, &'static str)>,
+    /// The windows the last poll read, for [`Self::browser_call`].
+    seen_windows: Vec<WindowInfo>,
     /// The last successful poll; cleared by a failed one.
     last: Option<Observation>,
 }
@@ -137,8 +137,9 @@ impl Detector {
             clock,
             meeting_app_on_mic: false,
             watched: BTreeSet::new(),
+            browsers: Vec::new(),
             told: BTreeMap::new(),
-            browser_call: None,
+            seen_windows: Vec::new(),
             last: None,
         }
     }
@@ -300,6 +301,7 @@ impl Detector {
         };
         debug_assert!(users.is_empty());
         let mic_sampled_at = self.clock.now();
+        self.hold_browsers(mic_sampled_at, &users);
         self.meeting_app_on_mic = false;
         let sightings = BTreeMap::new();
         let at = self.reading();
@@ -326,24 +328,17 @@ impl Detector {
         mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Vec<String>),
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
-        self.browser_call = None;
         let users = self.mic.mic_users()?;
         let mic_sampled_at = self.clock.now();
-        let debounce = self.rules.timing().mic_release_debounce;
-        let since = |held: &Instant| mic_sampled_at.saturating_duration_since(*held);
-        self.told.retain(|_, held| since(held) < debounce);
-        let browser = |user| Some((browser::browser(&self.rules, user)?, user));
-        let mut untold: Vec<_> = users.iter().filter_map(browser).collect();
-        let seen = |held: &mut Instant| *held = mic_sampled_at;
-        untold.retain(|(browser, _)| self.told.get_mut(browser).map(seen).is_none());
+        self.hold_browsers(mic_sampled_at, &users);
         let any_app_on_mic = users.iter().any(|u| {
             self.rules
                 .resolve_app_bundle(u)
                 .is_some_and(|b| self.rules.app_for_bundle(&b).is_some())
         });
         self.meeting_app_on_mic = any_app_on_mic;
-        let on_mic = any_app_on_mic || !untold.is_empty();
-        let windows = if on_mic || self.machine.has_open_apps() || !self.watched.is_empty() {
+        let windows = if any_app_on_mic || self.machine.has_open_apps() || !self.watched.is_empty()
+        {
             match self.windows.windows() {
                 Ok(windows) => windows,
                 // Wayland and other explicitly unavailable inspectors still
@@ -355,6 +350,7 @@ impl Detector {
             Vec::new()
         };
         let sightings = observe(&self.rules, &users, &windows);
+        self.seen_windows = windows;
         let at = self.reading();
         let events = self.machine.step_with_event_policy(
             at.mono,
@@ -370,23 +366,53 @@ impl Detector {
                 })
             },
         );
-        // The `meet` rule keeps its calls. During a recording bound to a call
-        // nothing is told, and nothing is used up.
-        let meet = self.machine.state("meet") != DetectState::Idle || self.is_off_held("meet");
-        let wanted = |app: &str| self.configured_policy(app) != Some(Policy::Off);
-        if !meet && self.watched.is_empty() {
-            self.browser_call = untold
-                .into_iter()
-                .find_map(|held| Some((browser::call(held, &windows, wanted)?, held.0)));
-            self.told
-                .extend(self.browser_call.map(|(_, name)| (name, mic_sampled_at)));
-        }
         self.last = Some(Observation {
             at,
             mic_sampled_at,
             sightings,
         });
         Ok(events)
+    }
+
+    /// Follows the browsers on the microphone. One is forgotten only once it is
+    /// off it for the release debounce, never while it is on it.
+    fn hold_browsers(&mut self, now: Instant, users: &[MicUser]) {
+        let browser = |user: &MicUser| Some((browser::browser(&self.rules, user)?, user.clone()));
+        self.browsers = users.iter().filter_map(browser).collect();
+        for (name, _) in &self.browsers {
+            self.told.entry(name).and_modify(|held| *held = now);
+        }
+        let debounce = self.rules.timing().mic_release_debounce;
+        let since = |held: Instant| now.saturating_duration_since(held);
+        self.told
+            .retain(|_, held| *held == now || since(*held) < debounce);
+    }
+
+    /// The call to tell the user about after a poll, as its app and the name of
+    /// the browser: once while that browser holds the microphone. Detection
+    /// never sees any of it. A window read of its own, which `on` allows, may fail.
+    pub fn browser_call(
+        &mut self,
+        on: impl FnOnce() -> bool,
+    ) -> Option<(&'static str, &'static str)> {
+        let mut windows = std::mem::take(&mut self.seen_windows);
+        let now = self.last.as_ref()?.mic_sampled_at;
+        self.browsers
+            .retain(|(name, _)| !self.told.contains_key(name));
+        // The `meet` rule keeps its calls. A recording bound to a call uses nothing up.
+        let meet = self.machine.state("meet") != DetectState::Idle || self.is_off_held("meet");
+        if meet || !self.watched.is_empty() || self.browsers.is_empty() || !on() {
+            return None;
+        }
+        if windows.is_empty() {
+            windows = self.windows.windows().ok()?;
+        }
+        let wanted = |app: &str| self.configured_policy(app) != Some(Policy::Off);
+        let call = self.browsers.iter().find_map(|(name, user)| {
+            Some((browser::call((name, user), &windows, wanted)?, *name))
+        })?;
+        self.told.insert(call.1, now);
+        Some(call)
     }
 
     /// The user's Record / Ignore answer for `app_id`.
@@ -766,7 +792,7 @@ mod tests {
             windows: windows.iter().map(window).collect(),
         });
         detector.poll().unwrap();
-        detector.browser_call
+        detector.browser_call(|| true)
     }
 
     fn browser_detector(rules: &str, policies: &[(&str, Policy)]) -> (Detector, Arc<FakeClock>) {
@@ -882,6 +908,34 @@ mod tests {
         }
     }
 
+    /// A rule of the user's own counts for the program as detection resolves it.
+    #[test]
+    fn a_users_own_rule_keeps_its_browser_under_every_name() {
+        let helper = "[[helpers]]\nprefix = 'org.mozilla.firefox'\nparent = 'private'\n\
+                      [[apps]]\nid = 'own'\nname = 'Own'\npolicy = 'off'\nbundle_ids = ['private']";
+        let raw = &helper.replace("['private']", "['org.mozilla.firefox']");
+        // Flatpak: the system names the program, its parent the executable.
+        let alias = "[[apps]]\nid = 'own'\nname = 'Own'\npolicy = 'off'\nbundle_ids = ['firefox']";
+        for (rules, responsible, expected) in [
+            (helper, FIREFOX.1, None),
+            (raw, FIREFOX.1, None),
+            (alias, "firefox", None),
+            ("", "firefox", Some("Firefox")),
+            // Started from a terminal, it is still the browser.
+            ("", "com.apple.Terminal", Some("Firefox")),
+        ] {
+            let user = MicUser {
+                pid: FIREFOX.0,
+                bundle_id: Some(FIREFOX.1.into()),
+                responsible_pid: Some(1),
+                responsible_bundle_id: Some(responsible.into()),
+            };
+            let (detector, _) = browser_detector(rules, &[]);
+            let browser = browser::browser(&detector.rules, &user);
+            assert_eq!(browser, expected, "{rules} {responsible}");
+        }
+    }
+
     #[test]
     fn a_call_in_a_browser_is_named_once_per_microphone_hold() {
         let (teams, zoom) = ("Sync | Microsoft Teams", "Zoom Meeting");
@@ -905,10 +959,91 @@ mod tests {
         let second = Some(("teams", "Firefox"));
         assert_eq!(poll(1, &[CHROME, FIREFOX], &both, &[]), second);
         assert_eq!(poll(1, &[CHROME, FIREFOX], &both, &[]), None);
+        // A poll that comes late has seen no release.
+        assert_eq!(poll(60, &[CHROME], &both, &[]), None);
         // 20 seconds off the microphone end the hold.
-        assert_eq!(
-            poll(20, &[CHROME], &both, &[]),
-            Some(("zoom", "Google Chrome"))
-        );
+        assert_eq!(poll(20, &[], &both, &[]), None);
+        let again = Some(("zoom", "Google Chrome"));
+        assert_eq!(poll(0, &[CHROME], &[(CHROME, zoom)], &[]), again);
+    }
+
+    #[test]
+    fn a_browser_on_the_microphone_is_never_forgotten_and_one_off_it_always_is() {
+        struct Idle;
+        impl MicUsageMonitor for Idle {
+            fn mic_users(&self) -> Result<Vec<MicUser>> {
+                Ok(Vec::new())
+            }
+            fn try_mic_users_nonblocking(&self) -> Option<Result<Vec<MicUser>>> {
+                Some(self.mic_users())
+            }
+        }
+        let windows = [(FIREFOX, "Zoom Meeting")];
+        let call = Some(("zoom", "Firefox"));
+        // Without a debounce too, it is told about once.
+        let mut held = browser_detector("[timing]\nmic_release_debounce_s = 0", &[]);
+        assert_eq!(browser_call(&mut held, 1, &[FIREFOX], &windows), call);
+        for _ in 0..3 {
+            assert_eq!(browser_call(&mut held, 1, &[FIREFOX], &windows), None);
+        }
+        // A release that only the idle fast path sees ends the hold as well.
+        let mut idle = browser_detector("", &[]);
+        assert_eq!(browser_call(&mut idle, 1, &[FIREFOX], &windows), call);
+        idle.0.mic = Box::new(Idle);
+        for _ in 0..21 {
+            idle.1.advance(Duration::from_secs(1));
+            idle.0.try_poll_idle().unwrap().unwrap();
+        }
+        assert_eq!(browser_call(&mut idle, 1, &[FIREFOX], &windows), call);
+    }
+
+    /// The notice reads windows by itself when detection does not, and a
+    /// failure there costs only the notice.
+    #[test]
+    fn a_failed_window_read_for_a_browser_leaves_native_detection_alone() {
+        const ZOOM: (u32, &str) = (7, "us.zoom.xos");
+        let user = |(pid, id): (u32, &str)| MicUser {
+            pid,
+            bundle_id: Some(id.into()),
+            ..Default::default()
+        };
+        let mic = Arc::new(FakeMicUsageMonitor::new(vec![user(ZOOM)]));
+        let (mut detector, clock) = browser_detector("", &[]);
+        detector.mic = Box::new(SharedMic(mic.clone()));
+        assert_eq!(detector.poll().unwrap().len(), 1);
+        detector.dismiss("zoom");
+        mic.set(vec![user(FIREFOX)]);
+        detector.windows = Box::new(UnavailableWindows(false));
+        for _ in 0..55 {
+            clock.advance(Duration::from_secs(1));
+            assert!(detector.poll().unwrap().is_empty());
+            assert_eq!(detector.browser_call(|| true), None);
+        }
+        // Zoom's release and cooldown were seen, so its next call is detected.
+        mic.set(vec![user(ZOOM), user(FIREFOX)]);
+        detector.windows = Box::new(FakeWindowInspector::default());
+        assert!(matches!(
+            &detector.poll().unwrap()[..],
+            [DetectEvent::MeetingDetected { app_id, .. }] if app_id == "zoom"
+        ));
+    }
+
+    #[test]
+    fn no_window_is_read_for_a_browser_when_the_notice_is_off() {
+        struct Forbidden;
+        impl WindowInspector for Forbidden {
+            fn windows(&self) -> Result<Vec<WindowInfo>> {
+                panic!("read although the notice is off")
+            }
+        }
+        let (mut detector, _) = browser_detector("", &[]);
+        detector.mic = Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+            pid: FIREFOX.0,
+            bundle_id: Some(FIREFOX.1.into()),
+            ..Default::default()
+        }]));
+        detector.windows = Box::new(Forbidden);
+        assert!(detector.poll().unwrap().is_empty());
+        assert_eq!(detector.browser_call(|| false), None);
     }
 }

@@ -1725,7 +1725,11 @@
     "mac": "Recording Needs Attention",
     "other": "Recording needs attention"
   },
-  "notify.browser": "{app} seems to be open in {browser}. Start the recording yourself if you want it.",
+  "notify.browser.title": {
+    "mac": "Possible Browser Call",
+    "other": "Possible browser call"
+  },
+  "notify.browser.body": "{app} seems to be open in {browser}. Start the recording yourself if you want it.",
   "notify.auto.held": "{app} still has the microphone, so its next call won't start recording by itself. Start it yourself if you need it.",
   "notify.auto.released": "{app} released the microphone. BroScribe is transcribing it.",
   "notify.auto.title": {

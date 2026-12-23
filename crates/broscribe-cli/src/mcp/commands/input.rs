@@ -28,10 +28,16 @@ pub(super) enum AppSetting {
     LiveIdentity,
     UncalibratedMeSuggestions,
     VisualFallback,
+    BrowserCalls,
 }
 
 impl AppSetting {
     pub(super) fn command(self, state: SwitchArg) -> Command {
+        let value = match state {
+            SwitchArg::On => Some(crate::cli::OnOff::On),
+            SwitchArg::Off => Some(crate::cli::OnOff::Off),
+            SwitchArg::Status => None,
+        };
         match self {
             Self::OpenAtLogin => Command::App {
                 action: AppCmd::OpenAtLogin { state },
@@ -52,13 +58,10 @@ impl AppSetting {
                 action: AppCmd::UncalibratedMeSuggestions { state },
             },
             Self::VisualFallback => Command::Settings {
-                action: SettingsCmd::VisualFallback {
-                    value: match state {
-                        SwitchArg::On => Some(crate::cli::OnOff::On),
-                        SwitchArg::Off => Some(crate::cli::OnOff::Off),
-                        SwitchArg::Status => None,
-                    },
-                },
+                action: SettingsCmd::VisualFallback { value },
+            },
+            Self::BrowserCalls => Command::Settings {
+                action: SettingsCmd::BrowserCalls { value },
             },
         }
     }

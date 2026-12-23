@@ -10987,12 +10987,14 @@ pub(crate) mod tests {
     /// buttons, which detection, prompts and automatic stop know nothing about.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_in_a_browser_is_a_notice_unless_switched_off_or_recorded() {
-        for (switch, by_hand, told) in [
-            (None, false, true),
-            (Some(true), false, true),
-            (Some(false), false, false),
+        for (switch, by_hand, broken, told) in [
+            (None, false, false, true),
+            (Some(true), false, false, true),
+            (Some(false), false, false, false),
             // Started by hand, the recording is of this call, also after Stop.
-            (None, true, false),
+            (None, true, false, false),
+            // The switch cannot be read.
+            (None, false, true, false),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let d = daemon(tmp.path(), Arc::new(Engine::default()));
@@ -11003,6 +11005,9 @@ pub(crate) mod tests {
             .unwrap();
             if by_hand {
                 start(&d).await;
+            }
+            if broken {
+                std::fs::write(Config::path(&d.shared.cfg.data_dir), "[detect").unwrap();
             }
             let sub = d.subscribe();
             let calls = Calls::install(&d);
@@ -11024,6 +11029,7 @@ pub(crate) mod tests {
                 "{switch:?} {by_hand}: {shown:?}"
             );
             if let [notice] = shown[..] {
+                assert!(notice.title.eq_ignore_ascii_case("possible browser call"));
                 assert_eq!(
                     notice.body,
                     "Microsoft Teams seems to be open in Google Chrome. Start the recording \

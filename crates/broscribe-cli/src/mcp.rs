@@ -3067,7 +3067,8 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
                 "open_at_login"
                     | "live_identity"
                     | "uncalibrated_me_suggestions"
-                    | "visual_fallback",
+                    | "visual_fallback"
+                    | "browser_calls",
             )
         ),
         _ => false,

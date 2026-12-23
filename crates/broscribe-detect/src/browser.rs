@@ -8,7 +8,7 @@ use broscribe_platform::{MicUser, WindowInfo};
 use serde::Deserialize;
 
 use crate::glob::glob_match;
-use crate::rules::{AppRule, DetectRules, bundle_matches};
+use crate::rules::{DetectRules, bundle_matches};
 
 /// Browsers by name, and window titles by the app whose call they name.
 #[derive(Deserialize)]
@@ -28,10 +28,16 @@ fn name(bundle: &str) -> Option<&'static str> {
 
 /// The browser a microphone user stands for, unless a rule of the user's own claims it.
 pub(crate) fn browser(rules: &DetectRules, user: &MicUser) -> Option<&'static str> {
-    let own = user.bundle_id.clone().filter(|id| name(id).is_some());
-    let bundle = own.or_else(|| rules.resolve_app_bundle(user))?;
-    let claimed = |app: &AppRule| app.id != "meet" && app.matches_bundle(&bundle);
-    name(&bundle).filter(|_| !rules.apps().iter().any(claimed))
+    let apps = rules.apps();
+    let claimed = |id: &str| (apps.iter()).any(|a| a.id != "meet" && a.matches_bundle(id));
+    // The program as detection resolves it, then as the system names it.
+    let resolved = rules.resolve_app_bundle(user);
+    let ids = [resolved.as_deref(), user.bundle_id.as_deref()];
+    let mut ids = ids.into_iter().flatten();
+    if ids.clone().any(claimed) {
+        return None;
+    }
+    ids.find_map(name)
 }
 
 /// The app, among the `wanted`, whose call the first window of `browser` names.

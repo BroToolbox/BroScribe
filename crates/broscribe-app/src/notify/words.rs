@@ -214,8 +214,11 @@ fn agent_words(request: &NotificationRequest, locale: Locale) -> Option<(MenuKey
             t(Key::NotifyAutoFailed).into(),
         ),
         NoticeKind::BrowserCall { app, browser } => (
-            MenuKey::NotifyDetectedTitle,
-            fmt(Key::NotifyBrowser, &[("app", app), ("browser", browser)]),
+            MenuKey::NotifyBrowserTitle,
+            fmt(
+                Key::NotifyBrowserBody,
+                &[("app", app), ("browser", browser)],
+            ),
         ),
         NoticeKind::CallEnded { app } => (
             MenuKey::NotifyCallTitle,

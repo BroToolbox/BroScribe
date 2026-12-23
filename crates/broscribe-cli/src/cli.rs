@@ -1685,7 +1685,8 @@ pub(crate) enum SettingsCmd {
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
     VisualFallback { value: Option<OnOff> },
-    /// Report or set the notice about calls in a browser, which are never recorded automatically.
+    /// Report or set the notice about possible calls in a browser. It changes only
+    /// this notice: recording rules, also the one for Google Meet, stay as they are.
     BrowserCalls { value: Option<OnOff> },
     /// Report or change which system notifications BroScribe posts. The
     /// low-disk warning while recording is always on.

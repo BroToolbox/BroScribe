@@ -2875,6 +2875,7 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("notify.rs", "MENU_REFUSAL_PREFIX", Some("menu-command-unavailable-"))
         | ("notify.rs", "GENERATION_PREFIX", Some("generation-"))
         | ("notify.rs", "REAUTH_PREFIX", Some("integration-reauth-"))
+        | ("notify.rs", "BROWSER_CALL_PREFIX", Some("browser-call-"))
         | ("notify.rs", "MAIN_WINDOW_CLOSED", Some("window-closed"))
         | ("notify.rs", "PANEL_CLOSED_WHILE_RECORDING", Some("still-recording"))
         | ("notify.rs", "UPDATE_AVAILABLE_PREFIX", Some("update-available-"))

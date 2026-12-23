@@ -27,6 +27,7 @@ pub(crate) const RECORD: &str = "record";
 pub(crate) const IGNORE: &str = "ignore";
 pub(crate) const OPEN: &str = "open";
 const DISMISS: &str = "dismiss";
+const BROWSER_CALL_PREFIX: &str = "browser-call-";
 const CAPTION_TIP: &str = "caption-tip";
 const MENU_REFUSAL_PREFIX: &str = "menu-command-unavailable-";
 pub(crate) const GENERATION_PREFIX: &str = "generation-";
@@ -190,14 +191,23 @@ impl FallbackState {
         if id.starts_with(UPDATE_AVAILABLE_PREFIX) {
             return false;
         }
-        if let Some(request) = self.pending.get(id)
-            && self.fallbacks.get(id) != Some(request)
+        if let Some(request) = self.pending.get(id).cloned()
+            && self.fallbacks.get(id) != Some(&request)
         {
-            self.fallbacks.insert(id.to_owned(), request.clone());
+            if id.starts_with(BROWSER_CALL_PREFIX) {
+                self.drop_browser_calls();
+            }
+            self.fallbacks.insert(id.to_owned(), request);
             true
         } else {
             false
         }
+    }
+    /// Drops the card about a browser call, which the next one or a recording ends.
+    fn drop_browser_calls(&mut self) -> bool {
+        let mut cards: Vec<_> = self.fallbacks.keys().cloned().collect();
+        cards.retain(|id| id.starts_with(BROWSER_CALL_PREFIX));
+        cards.iter().any(|id| self.dismiss(id))
     }
     pub fn dismiss(&mut self, id: &str) -> bool {
         self.pending.remove(id);
@@ -426,6 +436,7 @@ impl NotificationHost {
                     DaemonEvent::Received(Event::State(state)) => {
                         let stale = this.state.reconcile(&state.pending_notifications);
                         let mut changed = !stale.is_empty();
+                        changed |= state.recording.is_some() && this.state.drop_browser_calls();
                         for id in stale {
                             this.deliveries.remove(&id);
                             if let Err(error) = this.notifier.withdraw(&id) {
@@ -2133,6 +2144,78 @@ mod tests {
             meeting_id: None,
         }
     }
+    /// Without system notifications, the card about a browser call stays in
+    /// the app only until the next one or a recording.
+    #[gpui::test]
+    fn a_browser_call_card_ends_with_the_next_one_or_a_recording(cx: &mut gpui::TestAppContext) {
+        // The client reads the live text of a recording it sees start, and nothing else.
+        struct Offline;
+        impl crate::daemon::Transport for Offline {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached")
+            }
+            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
+                match call {
+                    Call::RecordLive { .. } => Err(IpcError::new("offline", "synthetic")),
+                    other => panic!("unexpected call {other:?}"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Denied);
+        let (host, daemon) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(Offline), cx);
+            let notifier = Box::new(notifier.clone());
+            let host = NotificationHost::attach(daemon.clone(), notifier, dir.path().into(), cx);
+            (host, daemon)
+        });
+        let mut receive = |event| {
+            daemon.update(cx, |daemon, cx| daemon.received(event, cx));
+            cx.run_until_parked();
+            host.read_with(cx, |host, _| {
+                host.fallbacks.keys().cloned().collect::<Vec<_>>()
+            })
+        };
+        let notice = |id: &str| {
+            Event::Notification(NotificationRequest {
+                notice: None,
+                id: id.into(),
+                title: "Possible browser call".into(),
+                body: "Synthetic body".into(),
+                actions: Vec::new(),
+                meeting_id: None,
+            })
+        };
+        let state = |recording: serde_json::Value| {
+            Event::State(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "pid": 123, "version": "synthetic", "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                    "library": "", "recording": recording, "preview": {"state":"off"},
+                    "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                    "pending_notifications": []
+                }))
+                .unwrap(),
+            ))
+        };
+        receive(notice("other-synthetic"));
+        assert_eq!(
+            receive(notice("browser-call-1")),
+            ["browser-call-1", "other-synthetic"]
+        );
+        assert_eq!(
+            receive(notice("browser-call-2")),
+            ["browser-call-2", "other-synthetic"]
+        );
+        let kept = receive(state(serde_json::Value::Null));
+        assert_eq!(kept, ["browser-call-2", "other-synthetic"]);
+        let recording = serde_json::json!({
+            "session_id": "s-20260101-000000-aaaa", "status": "recording",
+            "started_at": "2026-01-01T10:00:00+00:00", "elapsed_s": 1.0, "health": {"tracks": []}
+        });
+        assert_eq!(receive(state(recording)), ["other-synthetic"]);
+    }
+
     #[test]
     fn denied_update_notifications_leave_the_main_window_banner_as_the_only_fallback() {
         let mut state = FallbackState::default();

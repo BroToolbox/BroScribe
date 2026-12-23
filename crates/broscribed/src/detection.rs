@@ -3,8 +3,10 @@ use crate::{
     Daemon,
     daemon::{AutoStart, lock},
 };
-use broscribe_detect::PolicyChoice::{Cap, Override};
-use broscribe_detect::{DetectEvent, Detector, Policy};
+use broscribe_core::config::ConfigCache;
+use broscribe_detect::Policy::Off;
+use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
+use broscribe_detect::{DetectEvent, Detector};
 use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
 use broscribe_platform_native::NativePlatform;
 use std::{cell::OnceCell, sync::Arc};
@@ -94,8 +96,7 @@ pub(crate) fn poll(
     let watched = lock(&s.session)
         .as_ref()
         .and_then(|a| a.auto_stop.watched_app().map(str::to_owned));
-    let recording = s.capturing();
-    let (events, on_mic, candidates_changed) = {
+    let (events, on_mic, candidates_changed, notice) = {
         let mut detector = lock(&s.detector);
         let Some(detector) = detector.as_mut() else {
             return Ok(None);
@@ -106,6 +107,19 @@ pub(crate) fn poll(
         let events = detector.poll_with_event_policy(|app, at| {
             crate::calendar::detection_policy(s, &cache, app, at.wall.into())
         })?;
+        // Silent when unsure: no readable config, or not every calendar read.
+        static CONFIG: ConfigCache = ConfigCache::new();
+        let config = || CONFIG.load(&s.cfg.data_dir);
+        let on = || config().is_ok_and(|c| c.detect.browser_calls_enabled());
+        let now = detector.reading().wall.into();
+        let call = detector.browser_call(on).filter(|(app, _)| {
+            let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
+            !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
+        });
+        let notice = call.and_then(|(app, browser)| {
+            let app = detector.rules().app(app)?.name.clone();
+            Some(browser_call_notice(app, browser.into()))
+        });
         let candidates: Vec<_> = detector
             .candidates()
             .into_iter()
@@ -114,18 +128,12 @@ pub(crate) fn poll(
         let mut slot = lock(&s.auto_stop_candidates);
         let candidates_changed = *slot != candidates;
         *slot = candidates;
-        let call = detector.browser_call.filter(|(app, _)| {
-            let config = crate::daemon::config_or_default_shared(&s.cfg.data_dir);
-            let now = detector.reading().wall.into();
-            let event = || crate::calendar::detection_policy(s, &cache, app, now).0;
-            let told = !recording && config.detect.browser_calls_enabled();
-            told && !matches!(event(), Cap(Policy::Off) | Override(Policy::Off))
-        });
-        if let Some((app, browser)) = call.and_then(|c| Some((detector.rules().app(c.0)?, c.1))) {
-            s.notify(browser_call_notice(app.name.clone(), browser.into()));
-        }
-        (events, detector.meeting_app_on_mic(), candidates_changed)
+        let on_mic = detector.meeting_app_on_mic();
+        (events, on_mic, candidates_changed, notice)
     };
+    if let Some(notice) = notice.filter(|_| !s.capturing()) {
+        s.notify(notice);
+    }
     if on_mic {
         crate::daemon::meeting_app_on_mic(s);
     }
@@ -139,7 +147,7 @@ fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
     NotificationRequest {
         // Of its own, so that a later call is not taken for a repeat.
         id: format!("browser-call-{}", chrono::Utc::now().timestamp_millis()),
-        title: NativePlatform::notification_title("Meeting Detected", "Meeting detected"),
+        title: NativePlatform::notification_title("Possible Browser Call", "Possible browser call"),
         body: format!(
             "{app} seems to be open in {browser}. Start the recording yourself if you want it."
         ),

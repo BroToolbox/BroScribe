@@ -2839,9 +2839,15 @@ mod tests {
         use broscribe_platform::{MicUser, WindowInfo};
         use chrono::{TimeDelta, Utc};
 
-        for (choice, told) in [
-            (EventRecordingPolicy::Never, false),
-            (EventRecordingPolicy::Ask, true),
+        for (choice, failure, told) in [
+            (EventRecordingPolicy::Never, None, false),
+            (EventRecordingPolicy::Ask, None, true),
+            // Another calendar cannot be read: it could say not to record.
+            (
+                EventRecordingPolicy::Ask,
+                Some(IntegrationId::Google),
+                false,
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let starts = Utc::now() + TimeDelta::minutes(2);
@@ -2858,6 +2864,7 @@ mod tests {
             event.app = Some("teams".into());
             event.occurrence_id = Some(starts.to_rfc3339());
             let id = event.recording_policy_id().unwrap();
+            *lock(&accounts.calendar_failure) = failure;
             let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
             set_event_policy(&tmp.path().join("data"), &id, choice, true).unwrap();
             let sub = daemon.subscribe();
@@ -2884,7 +2891,7 @@ mod tests {
             assert!(events.is_empty(), "{events:?}");
             let shown = std::iter::from_fn(|| sub.try_next())
                 .any(|event| matches!(event, broscribe_ipc::Event::Notification(n) if n.id.starts_with("browser-call-")));
-            assert_eq!(shown, told, "{choice:?}");
+            assert_eq!(shown, told, "{choice:?} {failure:?}");
         }
     }
 
