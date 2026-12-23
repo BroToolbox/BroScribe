@@ -471,7 +471,7 @@ impl<'a> Meetings<'a> {
 /// changed it ([`Evidence::check`]) and plans it ([`plan_meeting`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
-    lib: &Library,
+    tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
     evidence: &mut Evidence,
@@ -481,7 +481,7 @@ pub(crate) fn visit(
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
     visit_with_active_jobs(
-        lib,
+        tx,
         meetings,
         id,
         evidence,
@@ -496,7 +496,7 @@ pub(crate) fn visit(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_with_active_jobs(
-    lib: &Library,
+    tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
     evidence: &mut Evidence,
@@ -507,6 +507,7 @@ pub(crate) fn visit_with_active_jobs(
     active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
     evidence_checked: bool,
 ) -> Result<Visit> {
+    let lib = tx.library();
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
         Ok(found) => found,
         Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
@@ -546,9 +547,10 @@ pub(crate) fn visit_with_active_jobs(
     ) {
         Ok(None) => Ok(Visit::Unchanged),
         Ok(Some(_)) => {
-            // Reload the complete canonical meeting (including `words`) before
+            // Reload the complete canonical meeting (including `words`) as a
+            // save finds it, refusing conflicting folders, before
             // producing a writable `Planned`, so saving never strips word timings.
-            let full = match lib.load_meeting_at(&dir) {
+            let full = match tx.load_meeting(id) {
                 Ok(m) => m,
                 Err(Error::NotFound(_)) => return Ok(Visit::Skipped),
                 Err(e) if meeting_error(&e) => return Ok(Visit::Unreadable(e)),
@@ -823,16 +825,8 @@ fn plan_meetings(
     let mut vp_cache = HashMap::new();
     let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
-    let mut dirs = lib.list_meeting_dirs()?;
-    // The short ID suffix determines the order of canonical folders.
-    dirs.sort_by_cached_key(|dir| {
-        dir.file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('-'))
-            .map(|(_, suffix)| suffix.to_owned())
-    });
-    for dir in dirs {
-        let probe = lib.load_meeting_without_words_at(&dir)?;
+    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
+        let (dir, probe) = home?;
         if probe.processing.status != ProcessingStatus::Done {
             continue;
         }
@@ -1074,7 +1068,7 @@ fn re_resolve_remaining(
             let lib = tx.library().clone();
             let mut kept = None;
             let visit = visit(
-                &lib,
+                tx,
                 &meetings,
                 &id,
                 &mut evidence,
@@ -1092,7 +1086,8 @@ fn re_resolve_remaining(
                 });
                 let unchanged = match &visit {
                     Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
-                    Visit::Busy => true, // Report the job that prevents this write.
+                    // Report the job or the folder that prevents this write.
+                    Visit::Busy | Visit::Unreadable(_) => true,
                     _ => false,
                 };
                 if !unchanged {
@@ -2625,18 +2620,43 @@ mod tests {
         let meetings = plan(&fx.lib, &config.profile.speaker_embedding, None).unwrap();
         assert_eq!(ReresolveCounts::total(&meetings).auto_named, 2);
 
-        let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
-            Ok(super::ReresolveAdmission {
-                config,
-                search: String::new(),
-                preview: Some(super::ReresolvePreview {
-                    meetings,
-                    recovery: None,
-                    kept_captions: Vec::new(),
-                }),
+        // A second folder ending with a meeting's ID, as an interrupted
+        // restore leaves it, stops that recheck before it creates anyone.
+        let blocked = [&first, &second].map(|id| {
+            let dir = fx.lib.meeting_dir(id).unwrap();
+            dir.with_file_name(format!("restored-{}", id.short_hex()))
+        });
+        for dir in &blocked {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let confirm = || {
+            super::re_resolve_confirmed(&fx.lib, || {
+                Ok(super::ReresolveAdmission {
+                    config: config.clone(),
+                    search: String::new(),
+                    preview: Some(super::ReresolvePreview {
+                        meetings: meetings.clone(),
+                        recovery: None,
+                        kept_captions: Vec::new(),
+                    }),
+                })
             })
-        })
-        .unwrap();
+        };
+        let refused = re_resolve(&fx.lib, &config.profile.speaker_embedding, None);
+        assert_eq!(refused.unwrap_err().code(), "invalid_input");
+        // A confirmed recheck names the folders, not a changed preview.
+        let refused = confirm().map(|(results, _, _)| results).unwrap_err();
+        assert!(
+            refused.to_string().contains("conflicting folders"),
+            "{refused}"
+        );
+        assert!(fx.lib.list_people().unwrap().is_empty());
+        assert!(!fx.lib.root().join(super::RERESOLVE_IN_FLIGHT).exists());
+        for dir in &blocked {
+            std::fs::remove_dir(dir).unwrap();
+        }
+
+        let (results, _, _) = confirm().unwrap();
         let counts = ReresolveCounts::total(&results);
         assert_eq!(counts.skipped_preview_changed, 0);
         assert_eq!(counts.auto_named, 2);
@@ -2856,6 +2876,11 @@ mod tests {
             .map(|d| fx.lib.load_meeting_at(d).unwrap().id)
             .collect();
         assert_eq!(folders, [meetings[0].id.clone(), meetings[1].id.clone()]);
+        // An old copy is no meeting of its own: neither run lists it.
+        let dir = fx.lib.meeting_dir(&meetings[0].id).unwrap();
+        let copy = dir.with_file_name("0-backup");
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
         let loose = Thresholds {
             auto_name: Some(0.5),
             suggest: Some(0.3),
