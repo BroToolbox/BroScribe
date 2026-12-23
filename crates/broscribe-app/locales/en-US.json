@@ -6205,6 +6205,8 @@
   "settings.dictation.clear_goes": "Every dictation in Recent, with any audio kept",
   "settings.dictation.clear_stays": "Text already pasted into other apps",
   "settings.dictation.cleared": "Recent cleared.",
+  "settings.dictation.clear_audio_left": "Recent cleared, but some audio may still be on this computer.",
+  "settings.dictation.clear_readable": "The dictation history can be read again, so nothing was cleared.",
   "settings.dictation.clear_failed": "Couldn't clear Recent.",
   "settings.dictation.model_title": "Speech model for dictation",
   "settings.dictation.model_same": "Same as meetings ({model})",

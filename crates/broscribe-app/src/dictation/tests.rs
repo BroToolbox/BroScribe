@@ -521,7 +521,7 @@ fn recent_reads_and_removes_the_profile_files(cx: &mut TestAppContext) {
     assert_eq!(store.list().unwrap(), vec![first]);
     fakes
         .controller
-        .update(cx, |ctl, cx| ctl.clear_recents(cx))
+        .update(cx, |ctl, cx| ctl.clear_recents(false, cx))
         .detach();
     cx.run_until_parked();
     assert!(store.list().unwrap().is_empty());

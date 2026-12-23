@@ -351,8 +351,7 @@ impl DictationController {
         self.recents.as_deref()
     }
 
-    /// Why the last read of Recent failed. [`Self::recents`] then still holds
-    /// what an earlier read found, if any.
+    /// Why the last read of Recent failed; [`Self::recents`] is then `None`.
     pub fn recents_failure(&self) -> Option<RecentsFailure> {
         self.recents_failure
     }
@@ -1216,6 +1215,7 @@ impl DictationController {
                     }
                     Err(error) => {
                         tracing::warn!(code = error.code(), "reading dictation Recent");
+                        this.recents = None;
                         this.recents_failure = Some(match error {
                             broscribe_core::Error::Schema(_) => RecentsFailure::Damaged,
                             _ => RecentsFailure::Unavailable,
@@ -1252,11 +1252,22 @@ impl DictationController {
         .detach();
     }
 
-    /// Clears Recent and any kept audio; the number removed.
-    pub fn clear_recents(&mut self, cx: &mut Context<Self>) -> Task<broscribe_core::Result<usize>> {
+    /// Clears Recent and any kept audio. For a `damaged` history, `false` when
+    /// it can be read after all: then nothing is cleared.
+    pub fn clear_recents(
+        &mut self,
+        damaged: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<broscribe_core::Result<bool>> {
         self.stop_recent(cx);
         let store = self.store();
-        let clear = cx.background_spawn(async move { store.clear() });
+        let clear = cx.background_spawn(async move {
+            if damaged {
+                store.clear_damaged()
+            } else {
+                store.clear().map(|_| true)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = clear.await;
             let _ = this.update(cx, |this, cx| {

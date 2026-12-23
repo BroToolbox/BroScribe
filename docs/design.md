@@ -1267,10 +1267,14 @@ and their audio under the store lock and never touches the agent's scratch
 WAVs, so it is safe while a dictation records. The setting stays pending until
 that ends; when it fails, Settings says that the choice is saved but older
 dictations or audio may still be on this computer, and offers to try again. A
-history that could not be read is never shown as empty: a failure that may pass
-offers to read it again, and a file that is damaged or from a newer
-BroScribe, which also fails every new dictation, says so and is recovered with
-the confirmed Clear, whose count is unknown. A Recent clip plays through the
+Clear that emptied the list but left audio behind says so and offers the same
+cleanup, which never clears the list again. These notices name no file. A
+history that could not be read is never shown as empty, nor with rows of an
+earlier read: a failure of the disk offers only to read it again, and a file
+that is damaged or from a newer BroScribe, which also fails every new
+dictation, says so and is recovered with the confirmed Clear, whose count is
+unknown. That Clear checks once more and removes nothing when the file can be
+read by then. A Recent clip plays through the
 app's player with a Stop button; removing it, clearing Recents or leaving the
 tab stops it, and a clip that cannot play says so. The popup is a
 nonactivating panel (pill at the bottom or top following the theme, or black

@@ -24,6 +24,8 @@ const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const DICTATION_BUSY: &str = "dictation_busy";
+/// The history was emptied, but some of its audio could not be deleted.
+pub const DICTATION_AUDIO_LEFT: &str = "dictation_audio_left";
 const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const LOCK_POLL: StdDuration = StdDuration::from_millis(15);
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -340,12 +342,42 @@ impl DictationStore {
             Err(Error::Schema(_)) => (0, true),
             Err(error) => return Err(error),
         };
-        let cleanup = self.sweep_files(&[])?;
-        if must_reset {
+        self.empty(must_reset)?;
+        Ok(count)
+    }
+
+    /// Clears a history that is damaged or from a newer version. `false` when
+    /// it can be read after all: then nothing is removed.
+    pub fn clear_damaged(&self) -> Result<bool> {
+        if !self.root_exists()? {
+            return Ok(false);
+        }
+        let _lock = self.lock()?;
+        match self.list() {
+            Ok(_) => Ok(false),
+            Err(Error::Schema(_)) => self.empty(true).map(|()| true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publishes an empty list, then deletes the audio nothing names any more.
+    fn empty(&self, reset: bool) -> Result<()> {
+        let audio = self.sweep_files(&[])?;
+        if reset {
             self.save(&[])?;
         }
-        self.delete_files(cleanup)?;
-        Ok(count)
+        self.delete_files(audio).map(drop).map_err(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "kept dictation audio could not be deleted"
+            );
+            Error::Service {
+                code: DICTATION_AUDIO_LEFT,
+                message:
+                    "The dictation history is empty, but some of its audio could not be deleted"
+                        .into(),
+            }
+        })
     }
 
     /// Apply the current policy and return the number of audio and temporary files removed.
@@ -645,8 +677,14 @@ impl DictationStore {
 }
 
 fn read_entries(reader: impl io::Read, path: &Path) -> Result<Vec<DictationEntry>> {
-    let entries: Vec<DictationEntry> = serde_json::from_reader(reader)
-        .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
+    let entries: Vec<DictationEntry> = serde_json::from_reader(reader).map_err(|error| {
+        if error.is_io() {
+            // A failed read says nothing about the file: it is not damaged.
+            Error::io_at(path, error.into())
+        } else {
+            Error::Schema(format!("{}: {error}", path.display()))
+        }
+    })?;
     let mut ids = HashSet::new();
     for entry in &entries {
         entry.validate().map_err(|error| match error {
@@ -1234,6 +1272,60 @@ mod tests {
         fs::create_dir(&orphan).unwrap();
         assert_eq!(removes(ask(&store, 25, keep)), None);
         assert_eq!(store.policy().unwrap().history_max, 10);
+    }
+
+    #[test]
+    fn a_read_that_fails_halfway_is_not_a_damaged_history() {
+        struct Fails(&'static [u8]);
+        impl io::Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(buf) {
+                    Ok(0) => Err(ErrorKind::TimedOut.into()),
+                    read => read,
+                }
+            }
+        }
+        let path = Path::new(RECENTS);
+        let read = |reader: &mut dyn io::Read| read_entries(reader, path).unwrap_err();
+        assert!(matches!(read(&mut Fails(b"[{\"text\":")), Error::Io { .. }));
+        assert!(matches!(read(&mut &b"[{\"text\":"[..]), Error::Schema(_)));
+    }
+
+    #[test]
+    fn clearing_a_damaged_history_keeps_one_that_can_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 1);
+        assert!(!store.clear_damaged().unwrap());
+        assert_eq!(store.list().unwrap(), entries);
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        fs::write(store.root.join(RECENTS), b"[{").unwrap();
+        assert!(store.clear_damaged().unwrap());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!audio.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clear_that_leaves_audio_says_so_and_a_cleanup_finishes_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 1);
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        let folder = |mode| {
+            let permissions = fs::Permissions::from_mode(mode);
+            fs::set_permissions(audio.parent().unwrap(), permissions).unwrap();
+        };
+        folder(0o500);
+        assert_eq!(store.clear().unwrap_err().code(), DICTATION_AUDIO_LEFT);
+        assert!(store.list().unwrap().is_empty());
+        folder(0o700);
+        let new = store
+            .append(entry(now()), Some(b"RIFF synthetic"), now())
+            .unwrap();
+        store.prune_retained(now()).unwrap();
+        assert!(!audio.exists());
+        assert_eq!(store.list().unwrap(), std::slice::from_ref(&new));
+        assert!(store.audio_path(&new).unwrap().is_some());
     }
 
     #[test]

@@ -707,7 +707,7 @@ impl DictationView {
             None => (None, None, None, None),
         };
         // Unread is not empty: no count and no "nothing dictated yet".
-        let read = entries.is_some() && failure.is_none();
+        let read = entries.is_some();
         let entries = entries.unwrap_or_default();
         let count = read.then(|| {
             i18n::fmt_in(

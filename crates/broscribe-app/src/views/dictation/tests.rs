@@ -621,9 +621,18 @@ fn an_unread_history_is_never_called_empty(cx: &mut TestAppContext) {
     let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     save_recent(&data, "Synthetic one.", None, None);
     let recents = data.join("dictation/recents.json");
-    std::fs::write(&recents, b"[{").unwrap();
     let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     let vcx = mount(&state, cx);
+    assert!(has(vcx, "dictation-recent-text-0"));
+    std::fs::write(&recents, b"[{").unwrap();
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_recents(cx));
+    vcx.run_until_parked();
+    assert!(
+        !has(vcx, "dictation-recent-text-0"),
+        "no rows of an earlier read"
+    );
     let retry = "dictation-recent-failed-retry";
     let shown = |vcx: &mut VisualTestContext| {
         [

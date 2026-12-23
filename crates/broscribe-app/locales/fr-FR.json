@@ -6001,6 +6001,8 @@
   "settings.dictation.clear_goes": "Toutes les dictées des Récents, avec l’audio gardé",
   "settings.dictation.clear_stays": "Le texte déjà collé dans d’autres apps",
   "settings.dictation.cleared": "Récents effacés.",
+  "settings.dictation.clear_audio_left": "Récents effacés, mais de l’audio est peut-être encore sur cet ordinateur.",
+  "settings.dictation.clear_readable": "L’historique des dictées est de nouveau lisible, rien n’a donc été effacé.",
   "settings.dictation.clear_failed": "Impossible d’effacer les Récents.",
   "settings.dictation.model_title": "Modèle vocal de la dictée",
   "settings.dictation.model_same": "Comme pour les réunions ({model})",
