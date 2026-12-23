@@ -2459,11 +2459,11 @@ impl SettingsView {
     ) {
         self.active = true;
         let target = page.unwrap_or_else(|| self.current_page());
-        self.show_providers(Some(target), cx);
         // A terminal may have changed the settings; the page reads its own data.
         reload_config(&self.state, cx).detach();
         self.mics.result = None;
         if self.window_page == target {
+            self.show_providers(Some(target), cx);
             self.refresh_page_data(target, cx);
             crate::ui_state::remember_settings_page(target, cx);
             cx.notify();
