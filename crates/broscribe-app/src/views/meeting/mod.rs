@@ -14997,20 +14997,19 @@ mod tests {
             "the announced status must not change with the percentage"
         );
         // Its next event counts as in Activity, also without a library watcher.
-        app.update(&mut visual, |app, cx| {
-            app.daemon_progress(
-                &broscribe_ipc::JobProgress {
-                    job_id: job.as_str().into(),
-                    kind: broscribe_core::queue::REPROCESS_KIND.into(),
-                    meeting_id: Some(fixture.meeting.clone()),
-                    phase: "progress".into(),
-                    fraction: Some(0.61),
-                    failure_attempt: None,
-                    message: None,
-                },
-                cx,
-            )
-        });
+        let mut batch = crate::jobs::WorkerBatch::default();
+        batch.push(crate::jobs::WorkerMsg::Progress(
+            crate::jobs::ProgressEvent {
+                event: crate::jobs::ProgressEventKind::Progress,
+                job_id: Some(job.to_string()),
+                kind: Some(broscribe_core::queue::REPROCESS_KIND.into()),
+                meeting_id: Some(fixture.meeting.clone()),
+                fraction: Some(0.61),
+                failure_attempt: None,
+                message: None,
+            },
+        ));
+        app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
