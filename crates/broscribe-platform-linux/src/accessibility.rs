@@ -22,6 +22,7 @@ use broscribe_platform::{
     AxScope, AxScopePolicy, AxTree, DocumentContext, Error, Result, ax_transient,
 };
 use futures::channel::{mpsc as asynchronous, oneshot};
+use futures::future::OptionFuture;
 use futures::{FutureExt, StreamExt};
 
 #[derive(Default)]
@@ -186,6 +187,14 @@ struct Budget {
     deadline: Instant,
     visited: HashSet<(String, String)>,
 }
+impl Budget {
+    /// Whether the time is up, asked when there is more to read: marks the cut.
+    fn expired(&mut self) -> bool {
+        let expired = Instant::now() >= self.deadline;
+        self.incomplete.time_budget |= expired;
+        expired
+    }
+}
 
 /// A text attribute, clipped at [`MAX_TEXT`] characters (marked).
 fn bounded(text: String, incomplete: &mut AxIncomplete) -> Option<String> {
@@ -308,7 +317,8 @@ fn document_url(attributes: &HashMap<String, String>) -> Option<String> {
 }
 
 /// Whether [`walk`] reads an object's text interface: never a password,
-/// and a web document's whole text only when a rule reads it.
+/// and a web document's whole text only when a rule reads it (and only once
+/// its origin is known to be in scope).
 fn reads_text(role: Role, has_text: bool, scope: &AxScope) -> bool {
     role != Role::PasswordText
         && has_text
@@ -380,28 +390,33 @@ fn place(
     }
 }
 
+/// An object's text up to [`MAX_TEXT`] characters, and whether it has more.
+/// After `deadline` it fails as a late reply does.
 async fn read_text(
     connection: &zbus::Connection,
     proxy: &AccessibleProxy<'_>,
-    incomplete: &mut AxIncomplete,
-) -> Option<String> {
-    let text = async {
-        let text = TextProxy::builder(connection)
-            .destination(proxy.inner().destination().clone())?
-            .path(proxy.inner().path().clone())?
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await?;
-        let characters = text.character_count().await?;
-        let whole = text
-            .get_text(0, characters.clamp(0, MAX_TEXT as i32))
-            .await?;
-        zbus::Result::Ok((whole, usize::try_from(characters).unwrap_or(0) > MAX_TEXT))
-    };
-    let (whole, clipped) = read(text.await, incomplete)?;
-    if clipped {
-        incomplete.clipped = true;
+    deadline: Instant,
+) -> zbus::Result<(String, bool)> {
+    let text = TextProxy::builder(connection)
+        .destination(proxy.inner().destination().clone())?
+        .path(proxy.inner().path().clone())?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    let characters = text.character_count().await?;
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
     }
+    let whole = text
+        .get_text(0, characters.clamp(0, MAX_TEXT as i32))
+        .await?;
+    Ok((whole, usize::try_from(characters).unwrap_or(0) > MAX_TEXT))
+}
+
+/// What [`read_text`] read, with its failure or clipping marked.
+fn read_whole(text: zbus::Result<(String, bool)>, incomplete: &mut AxIncomplete) -> Option<String> {
+    let (whole, clipped) = read(text, incomplete)?;
+    incomplete.clipped |= clipped;
     bounded(whole, incomplete)
 }
 
@@ -455,44 +470,46 @@ fn walk<'a>(
             .as_accessible_proxy(connection)
             .await
             .map_err(|e| crate::platform_error("opening accessible node", e))?;
-        let role = proxy
-            .get_role()
-            .await
-            .map_err(|e| dbus_error("reading accessible role", e))?;
+        // Each request waits for the app to answer: they go out together.
+        let (role, name, attributes, interfaces, count) = futures::join!(
+            proxy.get_role(),
+            proxy.name(),
+            proxy.get_attributes(),
+            proxy.get_interfaces(),
+            proxy.child_count(),
+        );
+        let role = role.map_err(|e| dbus_error("reading accessible role", e))?;
         let ax_role = role_name(role);
+        let web = ax_role == "AXWebArea";
         let incomplete = &mut budget.incomplete;
-        let name = read(proxy.name().await, incomplete).and_then(|n| bounded(n, incomplete));
-        let attributes = read_attributes(proxy.get_attributes().await, incomplete);
-        let interfaces = read(proxy.get_interfaces().await, incomplete);
+        let name = read(name, incomplete).and_then(|n| bounded(n, incomplete));
+        let attributes = read_attributes(attributes, incomplete);
+        let interfaces = read(interfaces, incomplete);
         let has = |interface| interfaces.is_some_and(|set| set.contains(interface));
-        let text = if reads_text(role, has(atspi::Interface::Text), scope) {
-            read_text(connection, &proxy, incomplete).await
-        } else {
-            None
-        };
-        let iconified = if ax_role == "AXWindow" {
-            read(proxy.get_state().await, &mut budget.incomplete)
-                .map(|states| states.contains(State::Iconified))
-        } else {
-            None
-        };
-        let url = if ax_role == "AXWebArea" && has(atspi::Interface::Document) {
-            read(
-                read_document_attributes(connection, &proxy).await,
-                &mut budget.incomplete,
-            )
-            .and_then(|attributes| document_url(&attributes))
-        } else {
-            None
-        };
-        let frame = if hidden != Some(true)
+        let has_text = reads_text(role, has(atspi::Interface::Text), scope);
+        let window = ax_role == "AXWindow";
+        let framed = hidden != Some(true)
             && !matches!(ax_role, "AXApplication" | "AXStaticText")
-            && has(atspi::Interface::Component)
-        {
-            read_frame(connection, &proxy).await
-        } else {
-            None
-        };
+            && has(atspi::Interface::Component);
+        let documented = web && has(atspi::Interface::Document);
+        let [texted, window, documented, framed] =
+            [has_text && !web, window, documented, framed].map(|more| more && !budget.expired());
+        let deadline = budget.deadline;
+        let (text, state, document, frame) = futures::join!(
+            OptionFuture::from(texted.then(|| read_text(connection, &proxy, deadline))),
+            OptionFuture::from(window.then(|| proxy.get_state())),
+            OptionFuture::from(documented.then(|| read_document_attributes(connection, &proxy))),
+            OptionFuture::from(framed.then(|| read_frame(connection, &proxy))),
+        );
+        let incomplete = &mut budget.incomplete;
+        let text = text.and_then(|text| read_whole(text, incomplete));
+        let iconified = state
+            .and_then(|state| read(state, incomplete))
+            .map(|states| states.contains(State::Iconified));
+        let url = document
+            .and_then(|attributes| read(attributes, incomplete))
+            .and_then(|attributes| document_url(&attributes));
+        let frame = frame.flatten();
         let Placed {
             mut node,
             hidden,
@@ -516,9 +533,32 @@ fn walk<'a>(
             // Another origin: identity only, nothing inside is read.
             return Ok(node);
         }
-        let count = read(proxy.child_count().await, &mut budget.incomplete)
-            .unwrap_or(0)
-            .max(0);
+        if web && has_text && !budget.expired() {
+            let text = read_text(connection, &proxy, deadline).await;
+            node.value = read_whole(text, &mut budget.incomplete);
+        }
+        let mut count = read(count, &mut budget.incomplete).unwrap_or(0).max(0);
+        // The whole list in one call when it fits the budget. An app that does
+        // not list as many as it counts is asked for the count again, since
+        // the window may have changed, and then for each child.
+        let whole = |children: &Vec<ObjectRefOwned>, count| children.len() == count as usize;
+        let mut listed = None;
+        if count > 0
+            && depth < budget.max_depth
+            && count as usize <= budget.left
+            && !budget.expired()
+        {
+            let children = proxy.get_children().await.ok();
+            if !children.as_ref().is_some_and(|c| whole(c, count)) && !budget.expired() {
+                count = read(proxy.child_count().await, &mut budget.incomplete)
+                    .map_or(count, |again| again.max(0));
+            }
+            match children {
+                Some(children) if whole(&children, count) => listed = Some(children.into_iter()),
+                Some(_) => budget.incomplete.read_failed = true,
+                None => {}
+            }
+        }
         for index in 0..count {
             if depth >= budget.max_depth {
                 budget.incomplete.depth_cap = true;
@@ -528,19 +568,25 @@ fn walk<'a>(
                 budget.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= budget.deadline {
-                budget.incomplete.time_budget = true;
+            if budget.expired() {
                 break;
             }
             // A child that could not be read leaves the snapshot partial
             // (marked incomplete), never silently whole.
-            let child = match proxy.get_child_at_index(index).await {
+            let child = match &mut listed {
+                Some(children) => children.next().ok_or(zbus::Error::InvalidReply),
+                None => proxy.get_child_at_index(index).await,
+            };
+            let child = match child {
                 Ok(child) if !child.is_null() => child,
                 _ => {
                     budget.incomplete.read_failed = true;
                     continue;
                 }
             };
+            if budget.expired() {
+                break;
+            }
             let key = (
                 child.name_as_str().unwrap_or_default().to_owned(),
                 child.path_as_str().to_owned(),
@@ -1059,6 +1105,259 @@ mod tests {
                 .collect();
             AxTree { root, incomplete }
         }
+    }
+
+    /// One object of [`fake_app`], under the path `/<its index>`.
+    #[derive(Clone)]
+    struct Fake {
+        role: Role,
+        name: &'static str,
+        text: Option<&'static str>,
+        url: Option<&'static str>,
+        children: Vec<usize>,
+    }
+
+    fn fake(role: Role, name: &'static str, children: Vec<usize>) -> Fake {
+        Fake {
+            role,
+            name,
+            text: None,
+            url: None,
+            children,
+        }
+    }
+
+    /// A window with a list of three people and one document.
+    fn fake_call(url: &'static str) -> Vec<Fake> {
+        let mut document = fake(Role::DocumentWeb, "Notes", vec![7]);
+        document.url = Some(url);
+        document.text = Some("synthetic page text");
+        vec![
+            fake(Role::Application, "Call", vec![1]),
+            fake(Role::Frame, "Call window", vec![2, 6]),
+            fake(Role::List, "People", vec![3, 4, 5]),
+            fake(Role::ListItem, "Ana", vec![]),
+            fake(Role::ListItem, "Bruno", vec![]),
+            fake(Role::ListItem, "Chloe", vec![]),
+            document,
+            fake(Role::Button, "Inside the page", vec![]),
+        ]
+    }
+
+    /// How [`fake_app`] answers, mostly `GetChildren`.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lists {
+        Whole,
+        /// One fewer than it counts.
+        Short,
+        /// The last person came after the first count.
+        Grown,
+        Not,
+        /// Not, and a child or the length of a text only after 300 ms.
+        Slow,
+    }
+
+    /// Walks `objects`, served by a synthetic app over a socket pair, and
+    /// returns the snapshot with every method the app was asked for.
+    fn walk_fake(
+        objects: Vec<Fake>,
+        lists: Lists,
+        policy: AxScopePolicy,
+        (nodes, ms): (usize, u64),
+    ) -> (AxTree, Vec<String>) {
+        const GUID: &str = "0123456789abcdef0123456789abcdef";
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let end = |stream| {
+            let socket = async_io::Async::<std::os::unix::net::UnixStream>::new(stream).unwrap();
+            zbus::connection::Builder::authenticated_socket(socket, GUID)
+                .unwrap()
+                .method_timeout(Duration::from_secs(5))
+        };
+        let reference = |index: usize| {
+            atspi::ObjectRef::new_owned(
+                zbus::names::UniqueName::try_from(":1.42").unwrap(),
+                zbus::zvariant::ObjectPath::try_from(format!("/{index}")).unwrap(),
+            )
+        };
+        let asked = RefCell::new(Vec::new());
+        // Listening before the reader connects: no call can be missed.
+        let app = futures::executor::block_on(end(theirs).build()).unwrap();
+        let mut calls = zbus::MessageStream::from(&app);
+        let app = async {
+            while let Some(Ok(call)) = calls.next().await {
+                let header = call.header();
+                let member = header.member().unwrap().to_string();
+                let index: usize = header.path().unwrap()[1..].parse().unwrap();
+                let object = &objects[index];
+                let (member, property) = if member == "Get" {
+                    let (_, name): (String, String) = call.body().deserialize().unwrap();
+                    (name, true)
+                } else {
+                    (member, false)
+                };
+                asked.borrow_mut().push(format!("{member} {index}"));
+                let children = object.children.iter().map(|&child| reference(child));
+                if lists == Lists::Slow && ["CharacterCount", "GetChildAtIndex"].contains(&&*member)
+                {
+                    async_io::Timer::after(Duration::from_millis(300)).await;
+                }
+                macro_rules! answer {
+                    ($value:expr) => {{
+                        let value = $value;
+                        if property {
+                            app.reply(&header, &zbus::zvariant::Value::from(value))
+                                .await
+                        } else {
+                            app.reply(&header, &value).await
+                        }
+                    }};
+                }
+                match member.as_str() {
+                    "GetRole" => app.reply(&header, &object.role).await,
+                    "Name" => answer!(object.name),
+                    "ChildCount" => {
+                        let call = format!("{member} {index}");
+                        let first = asked.borrow().iter().filter(|c| **c == call).count() == 1;
+                        let late = first && index == 2 && lists == Lists::Grown;
+                        answer!((object.children.len() - usize::from(late)) as i32)
+                    }
+                    "GetInterfaces" => {
+                        let mut interfaces = vec!["org.a11y.atspi.Accessible"];
+                        interfaces.extend(object.text.map(|_| "org.a11y.atspi.Text"));
+                        interfaces.extend(object.url.map(|_| "org.a11y.atspi.Document"));
+                        app.reply(&header, &interfaces).await
+                    }
+                    "GetAttributes" => {
+                        let url = object.url.map(|url| ("DocURL", url));
+                        app.reply(&header, &HashMap::<&str, &str>::from_iter(url))
+                            .await
+                    }
+                    "GetState" => app.reply(&header, &atspi::StateSet::empty()).await,
+                    "CharacterCount" => answer!(object.text.unwrap().len() as i32),
+                    "GetText" => app.reply(&header, &object.text.unwrap()).await,
+                    "GetChildren" if !matches!(lists, Lists::Not | Lists::Slow) => {
+                        let skipped = usize::from(lists == Lists::Short);
+                        let children: Vec<_> = children.skip(skipped).collect();
+                        app.reply(&header, &children).await
+                    }
+                    "GetChildAtIndex" => {
+                        let index: i32 = call.body().deserialize().unwrap();
+                        let child = object.children[index as usize];
+                        app.reply(&header, &reference(child)).await
+                    }
+                    _ => app.reply_error(&header, UNKNOWN_METHOD, &"synthetic").await,
+                }
+                .unwrap();
+            }
+        };
+        let mut budget = Budget {
+            left: nodes,
+            max_depth: 10,
+            incomplete: AxIncomplete::default(),
+            deadline: Instant::now() + Duration::from_millis(ms),
+            visited: HashSet::new(),
+        };
+        let scope = AxScope::new(1, policy);
+        let read = async {
+            let bus = end(ours).build().await.unwrap();
+            walk(&bus, &scope, reference(0), 0, None, &mut budget)
+                .await
+                .unwrap()
+        };
+        let both = futures::future::select(Box::pin(read), Box::pin(app));
+        let root = match futures::executor::block_on(both) {
+            futures::future::Either::Left((root, _)) => root,
+            futures::future::Either::Right(_) => panic!("the synthetic app ended first"),
+        };
+        let incomplete = budget.incomplete;
+        (AxTree { root, incomplete }, asked.into_inner())
+    }
+
+    fn times(asked: &[String], member: &str) -> usize {
+        let named = |call: &&String| call.split(' ').next() == Some(member);
+        asked.iter().filter(named).count()
+    }
+
+    #[test]
+    fn children_come_in_one_call_and_one_by_one_from_an_app_that_lists_them_badly() {
+        const PAGE: &str = "https://call.example/room";
+        let read =
+            |lists, nodes| walk_fake(fake_call(PAGE), lists, Default::default(), (nodes, 10_000));
+        let (whole, asked) = read(Lists::Whole, 100);
+        assert_eq!(whole.incomplete, AxIncomplete::default());
+        let people = &whole.root.children[0].children[0].children;
+        let names: Vec<_> = people.iter().map(|p| p.title.as_deref().unwrap()).collect();
+        assert_eq!(names, ["Ana", "Bruno", "Chloe"]);
+        // One list for each of the four objects with children, none for leaves.
+        assert_eq!(times(&asked, "GetChildren"), 4);
+        assert_eq!(times(&asked, "GetChildAtIndex"), 0);
+
+        // Nobody is dropped by a list that grew since the count, by a short one
+        // or by a refusal. The app of the short one contradicts itself, so its
+        // tree does not pass for whole.
+        for (lists, one_by_one) in [(Lists::Grown, 0), (Lists::Short, 7), (Lists::Not, 7)] {
+            let (tree, asked) = read(lists, 100);
+            assert_eq!(tree.root, whole.root);
+            assert_eq!(tree.incomplete.read_failed, lists == Lists::Short);
+            assert_eq!(times(&asked, "GetChildAtIndex"), one_by_one);
+        }
+
+        // The node limit still cuts the tree, and says so.
+        let (cut, asked) = read(Lists::Whole, 4);
+        assert!(cut.incomplete.node_cap);
+        assert_eq!(times(&asked, "GetRole"), 4);
+    }
+
+    /// Whatever the time runs out on, the app gets no further request, and the
+    /// snapshot does not pass for whole.
+    #[test]
+    fn nothing_more_is_requested_after_the_deadline() {
+        let policy = AxScopePolicy {
+            document_text: true,
+            ..Default::default()
+        };
+        let read = |objects, lists, ms| {
+            let (tree, asked) = walk_fake(objects, lists, policy.clone(), (100, ms));
+            assert!(tree.truncated());
+            assert!(tree.root.title.is_some());
+            asked
+        };
+        let mut document = fake_call("https://call.example/room");
+        document.swap(0, 6);
+        let mut label = fake(Role::Static, "Ana", vec![]);
+        label.text = Some("synthetic line");
+        // On the first fields, which go out together.
+        for objects in [document, vec![label.clone()]] {
+            let asked = read(objects, Lists::Whole, 0);
+            assert_eq!(asked.len(), 5, "{asked:?}");
+        }
+        // On the length of a text, and on looking up a child.
+        let asked = read(vec![label], Lists::Slow, 200);
+        assert_eq!(times(&asked, "GetText"), 0);
+        let asked = read(fake_call("https://call.example/room"), Lists::Slow, 200);
+        assert_eq!(times(&asked, "GetRole"), 1);
+    }
+
+    /// A rule may read a document's text, but only in its own origins: the
+    /// page of another origin is not even asked for it.
+    #[test]
+    fn a_document_is_asked_for_its_text_only_after_the_scope_check() {
+        let policy = AxScopePolicy {
+            origins: vec!["https://call.example".into()],
+            document_text: true,
+        };
+        let read = |url| walk_fake(fake_call(url), Lists::Whole, policy.clone(), (100, 10_000));
+        let (tree, _) = read("https://call.example/room");
+        let page = &tree.root.children[0].children[1];
+        assert_eq!(page.value.as_deref(), Some("synthetic page text"));
+        assert_eq!(page.children.len(), 1);
+
+        let (tree, asked) = read("https://bank.example/account");
+        let page = &tree.root.children[0].children[1];
+        assert_eq!((page.value.as_deref(), page.children.len()), (None, 0));
+        assert_eq!(times(&asked, "GetText"), 0);
+        assert!(!asked.contains(&"GetChildren 6".to_owned()));
+        assert_eq!(times(&asked, "GetRole"), 7);
     }
 
     #[test]

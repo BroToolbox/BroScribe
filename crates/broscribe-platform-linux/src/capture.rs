@@ -17,6 +17,7 @@ use crate::audio_ring::{
     CAPACITY, ClockAnchor, Mixer, RATE, TimedRing, deliver_timed, scaled_ticks,
 };
 use crate::default_nodes::DefaultNodes;
+use crate::mic_watch::MicWatch;
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
@@ -24,6 +25,7 @@ use broscribe_platform::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pipewire as pw;
+use pw::client::ClientChangeMask;
 use pw::properties::properties;
 use pw::spa;
 
@@ -374,7 +376,8 @@ impl DeviceInfo for LinuxDeviceInfo {
 #[derive(Clone, Default)]
 struct Node {
     properties: HashMap<String, String>,
-    running: bool,
+    /// `None` until PipeWire reports the node's state.
+    running: Option<bool>,
 }
 #[derive(Clone)]
 struct NodeBinding {
@@ -455,14 +458,15 @@ impl Graph {
                             let listener = client
                                 .add_listener_local()
                                 .info(move |info| {
-                                    if let Some(properties) = info.props() {
-                                        clients.borrow_mut().entry(id).or_default().extend(
-                                            properties
-                                                .iter()
-                                                .map(|(k, v)| (k.to_owned(), v.to_owned())),
-                                        );
-                                        changed.set(changed.get().wrapping_add(1));
-                                    }
+                                    // The crate's `change_mask()` panics on an unknown bit.
+                                    let mask = info.as_raw().change_mask;
+                                    let mask = ClientChangeMask::from_bits_retain(mask);
+                                    take_properties(
+                                        clients.borrow_mut().entry(id).or_default(),
+                                        mask.contains(ClientChangeMask::PROPS),
+                                        info.props(),
+                                    );
+                                    changed.set(changed.get().wrapping_add(1));
                                 })
                                 .register();
                             cb.borrow_mut().insert(
@@ -483,7 +487,7 @@ impl Graph {
                             id,
                             Node {
                                 properties: props,
-                                running: false,
+                                running: None,
                             },
                         );
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
@@ -494,10 +498,8 @@ impl Graph {
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
-                                    if info
-                                        .change_mask()
-                                        .contains(pw::node::NodeChangeMask::PARAMS)
-                                    {
+                                    let mask = info.change_mask();
+                                    if mask.contains(pw::node::NodeChangeMask::PARAMS) {
                                         writable.set(info.params().iter().any(|param| {
                                             param.id() == spa::param::ParamType::Props
                                                 && param
@@ -505,16 +507,15 @@ impl Graph {
                                                     .contains(spa::param::ParamInfoFlags::READWRITE)
                                         }));
                                     }
+                                    let running =
+                                        matches!(info.state(), pw::node::NodeState::Running);
                                     if let Some(node) = nodes.borrow_mut().get_mut(&id) {
-                                        node.running =
-                                            matches!(info.state(), pw::node::NodeState::Running);
-                                        if let Some(props) = info.props() {
-                                            node.properties.extend(
-                                                props
-                                                    .iter()
-                                                    .map(|(k, v)| (k.to_owned(), v.to_owned())),
-                                            );
-                                        }
+                                        node.running = Some(running);
+                                        take_properties(
+                                            &mut node.properties,
+                                            mask.contains(pw::node::NodeChangeMask::PROPS),
+                                            info.props(),
+                                        );
                                         changed.set(changed.get().wrapping_add(1));
                                     }
                                 })
@@ -591,6 +592,21 @@ impl Graph {
         }
     }
 }
+/// Takes the properties an info event sent. An event that changes them sends
+/// all of them, so one it leaves out is gone; any other sends an empty list.
+fn take_properties(
+    kept: &mut HashMap<String, String>,
+    changed: bool,
+    sent: Option<&spa::utils::dict::DictRef>,
+) {
+    if changed {
+        *kept = sent
+            .into_iter()
+            .flat_map(|sent| sent.iter())
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+    }
+}
 fn process_property<'a>(
     node: &'a Node,
     clients: &'a HashMap<u32, HashMap<String, String>>,
@@ -600,6 +616,24 @@ fn process_property<'a>(
         let client_id = node.properties.get("client.id")?.parse::<u32>().ok()?;
         clients.get(&client_id)?.get(key).map(String::as_str)
     })
+}
+/// Keeps an error of the connection for [`outcome`], except the one race that
+/// concerns a single object: PipeWire answers a bind of an object that has just
+/// gone with these codes, and the graph hears of its removal. Any other error
+/// counts whatever its id: without its registry the graph would stay empty.
+fn note_error(error: &RefCell<Option<String>>, id: u32, code: i32, message: &str) {
+    let gone = matches!(-code, libc::ENOENT | libc::ESTALE);
+    if id == pw::core::PW_ID_CORE || !gone {
+        *error.borrow_mut() = Some(message.to_owned());
+    }
+}
+/// How a round trip ended, if it did: an error that came with the server's
+/// answer, or before it, wins.
+fn outcome(error: &RefCell<Option<String>>, answered: bool) -> Option<Result<()>> {
+    match error.borrow().as_ref() {
+        Some(error) => Some(Err(crate::platform_error("reading PipeWire graph", error))),
+        None => answered.then_some(Ok(())),
+    }
 }
 fn roundtrip(
     loop_: &pw::loop_::Loop,
@@ -620,9 +654,9 @@ fn roundtrip(
         })
         .register();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !done.get() {
-        if let Some(error) = error.borrow().as_ref() {
-            return Err(crate::platform_error("reading PipeWire graph", error));
+    loop {
+        if let Some(outcome) = outcome(error, done.get()) {
+            return outcome;
         }
         if Instant::now() >= deadline {
             return Err(crate::platform_error(
@@ -632,44 +666,94 @@ fn roundtrip(
         }
         loop_.iterate(pw::loop_::Timeout::Finite(TICK));
     }
-    Ok(())
 }
 
-/// Connects to PipeWire and hands `read` one snapshot of its graph. PipeWire
-/// objects stay on the calling thread, which must not be GPUI's.
+/// A connection to PipeWire and the graph it keeps current. PipeWire objects
+/// stay on the thread that opened them, which must not be GPUI's.
+struct LiveGraph {
+    graph: Graph,
+    _registry: pw::registry::RegistryRc,
+    _errors: pw::core::Listener,
+    error: Rc<RefCell<Option<String>>>,
+    core: pw::core::CoreRc,
+    _context: pw::context::ContextRc,
+    loop_: pw::main_loop::MainLoopRc,
+}
+impl LiveGraph {
+    fn open() -> Result<Self> {
+        pw::init();
+        let loop_ = pw::main_loop::MainLoopRc::new(None)
+            .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
+        let context = pw::context::ContextRc::new(&loop_, None)
+            .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
+        let core = context
+            .connect_rc(None)
+            .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
+        let error = Rc::new(RefCell::new(None));
+        let error_slot = error.clone();
+        let errors = core
+            .add_listener_local()
+            .error(move |id, _, code, message| note_error(&error_slot, id, code, message))
+            .register();
+        let registry = core
+            .get_registry_rc()
+            .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
+        Ok(Self {
+            graph: Graph::new(&registry),
+            _registry: registry,
+            _errors: errors,
+            error,
+            core,
+            _context: context,
+            loop_,
+        })
+    }
+    /// Returns once the server has answered and had nothing to add, so new
+    /// objects have reported their state too.
+    fn settle(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let revision = self.graph.revision.get();
+            roundtrip(self.loop_.loop_(), &self.core, &self.error)?;
+            if self.graph.revision.get() == revision {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(crate::platform_error(
+                    "reading PipeWire graph",
+                    "it does not stop changing",
+                ));
+            }
+        }
+    }
+    /// The microphone users as the server confirms them now.
+    fn mic_users(&self) -> Result<Vec<MicUser>> {
+        self.settle()?;
+        mic_users_from_graph(
+            &self.graph.nodes.borrow(),
+            &self.graph.links.borrow(),
+            &self.graph.clients.borrow(),
+        )
+    }
+}
+
+/// Connects to PipeWire and hands `read` one snapshot of its graph.
 fn read_graph<T>(read: impl FnOnce(&Graph) -> T) -> Result<T> {
-    pw::init();
-    let loop_ = pw::main_loop::MainLoopRc::new(None)
-        .map_err(|e| crate::platform_error("opening PipeWire loop", e))?;
-    let context = pw::context::ContextRc::new(&loop_, None)
-        .map_err(|e| crate::platform_error("opening PipeWire context", e))?;
-    let core = context
-        .connect_rc(None)
-        .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
-    let error = Rc::new(RefCell::new(None));
-    let error_slot = error.clone();
-    let _errors = core
-        .add_listener_local()
-        .error(move |_, _, _, message| *error_slot.borrow_mut() = Some(message.to_owned()))
-        .register();
-    let registry = core
-        .get_registry_rc()
-        .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
-    let graph = Graph::new(&registry);
-    roundtrip(loop_.loop_(), &core, &error)?;
-    roundtrip(loop_.loop_(), &core, &error)?; // node info from bound proxies
-    Ok(read(&graph))
+    let live = LiveGraph::open()?;
+    live.settle()?;
+    Ok(read(&live.graph))
 }
 
-/// The graph snapshot is also the seam used by synthetic PipeWire tests.
+/// The graph snapshot is also the seam used by synthetic PipeWire tests. A
+/// capture stream whose state never came fails it: its app may be in a call.
 fn mic_users_from_graph(
     nodes: &HashMap<u32, Node>,
     links: &HashMap<u32, (u32, u32)>,
     clients: &HashMap<u32, HashMap<String, String>>,
-) -> Vec<MicUser> {
-    let mut users = HashMap::new();
+) -> Result<Vec<MicUser>> {
+    let mut users = BTreeSet::new();
     for (id, node) in nodes {
-        if !node.running
+        if node.running == Some(false)
             || node.properties.get("media.class").map(String::as_str) != Some("Stream/Input/Audio")
             || node
                 .properties
@@ -694,43 +778,62 @@ fn mic_users_from_graph(
         if !microphone_link {
             continue;
         }
-        // Anonymous capture nodes are not attributable; they must not hide
-        // other apps that PipeWire can identify in the same snapshot.
-        let Some(pid) = process_property(node, clients, "application.process.id")
+        let pid = process_property(node, clients, "application.process.id")
             .and_then(|v| v.parse::<u32>().ok())
-            .filter(|pid| *pid != 0)
-        else {
-            continue;
-        };
-        if pid == std::process::id() {
+            .filter(|pid| *pid != 0);
+        // Before the state: our own recording is never the meeting app.
+        if pid == Some(std::process::id()) {
             continue;
         }
-        users.entry(pid).or_insert_with(|| MicUser {
-            pid,
-            bundle_id: process_property(node, clients, "application.id")
-                .or_else(|| process_property(node, clients, "application.process.binary"))
-                .map(str::to_owned),
-            responsible_pid: None,
-            responsible_bundle_id: None,
-        });
+        if node.running.is_none() {
+            return Err(crate::platform_error(
+                "reading PipeWire graph",
+                "a capture stream did not report its state",
+            ));
+        }
+        // Anonymous capture nodes are not attributable; they must not hide
+        // other apps that PipeWire can identify in the same snapshot.
+        let Some(pid) = pid else {
+            continue;
+        };
+        let name = process_property(node, clients, "application.id")
+            .or_else(|| process_property(node, clients, "application.process.binary"));
+        users.insert((pid, name));
     }
-    let mut users: Vec<_> = users.into_values().collect();
-    users.sort_by_key(|u| u.pid);
-    users
+    // Every name the streams of a process tell: a rule may know only one.
+    let named = |pid| users.iter().any(|&(p, name)| p == pid && name.is_some());
+    Ok(users
+        .iter()
+        .filter(|&&(pid, name)| name.is_some() || !named(pid))
+        .map(|&(pid, name)| MicUser {
+            pid,
+            bundle_id: name.map(str::to_owned),
+            ..Default::default()
+        })
+        .collect())
 }
 
 #[derive(Default)]
-pub struct LinuxMicUsageMonitor;
+pub struct LinuxMicUsageMonitor(MicWatch);
 impl MicUsageMonitor for LinuxMicUsageMonitor {
     fn mic_users(&self) -> Result<Vec<MicUser>> {
-        let mut users = read_graph(|graph| {
-            let nodes = graph.nodes.borrow();
-            let links = graph.links.borrow();
-            let clients = graph.clients.borrow();
-            mic_users_from_graph(&nodes, &links, &clients)
+        let mut users = self.0.users(|watch| {
+            let live = LiveGraph::open()?;
+            let loop_ = live.loop_.loop_();
+            let (sender, receiver) = pw::channel::channel();
+            let _receiver = receiver.attach(loop_, |()| {});
+            let wake = move || sender.send(()).unwrap_or_default();
+            let wait = |limit| {
+                loop_.iterate(pw::loop_::Timeout::Finite(limit));
+            };
+            watch.follow(wake, wait, || live.mic_users())
         })?;
+        // Read at each poll: a helper's parent can change while it records.
         attribute_helpers(&mut users, crate::process_tree::proc_info);
         Ok(users)
+    }
+    fn try_mic_users_nonblocking(&self) -> Option<Result<Vec<MicUser>>> {
+        self.0.idle().then(|| Ok(Vec::new()))
     }
 }
 
@@ -1348,11 +1451,11 @@ mod tests {
     fn anonymous_capture_stream_does_not_hide_identified_mic_users() {
         let source = Node {
             properties: HashMap::from([("media.class".into(), "Audio/Source".into())]),
-            running: true,
+            running: Some(true),
         };
         let anonymous = Node {
             properties: HashMap::from([("media.class".into(), "Stream/Input/Audio".into())]),
-            running: true,
+            running: Some(true),
         };
         let mut identified = anonymous.clone();
         identified
@@ -1361,12 +1464,86 @@ mod tests {
         identified
             .properties
             .insert("application.process.binary".into(), "zoom".into());
-        let nodes = HashMap::from([(1, source), (2, anonymous), (3, identified)]);
+        let mut nodes = HashMap::from([(1, source), (2, anonymous), (3, identified)]);
         let links = HashMap::from([(10, (1, 2)), (11, (1, 3))]);
-        let users = mic_users_from_graph(&nodes, &links, &HashMap::new());
+        let users = mic_users_from_graph(&nodes, &links, &HashMap::new()).unwrap();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].pid, 424242);
         assert_eq!(users[0].bundle_id.as_deref(), Some("zoom"));
+        // A stream that never told its state is unknown, not off the
+        // microphone, unless it is our own.
+        let read =
+            |nodes: &HashMap<u32, Node>| mic_users_from_graph(nodes, &links, &HashMap::new());
+        nodes.get_mut(&3).unwrap().running = None;
+        assert!(read(&nodes).is_err());
+        let own = std::process::id().to_string();
+        let properties = &mut nodes.get_mut(&3).unwrap().properties;
+        properties.insert("application.process.id".into(), own);
+        assert_eq!(read(&nodes).unwrap(), []);
+    }
+
+    /// Two streams of one process that name it differently. Each changes in
+    /// turn in the same map, so that its order cannot hide a lost name.
+    #[test]
+    fn a_process_is_listed_under_every_name_its_streams_tell() {
+        let (id, binary) = ("application.id", "application.process.binary");
+        let stream = |class, tells: &[(&str, &str)]| {
+            let fixed = [("media.class", class), ("application.process.id", "42")];
+            let all = fixed.iter().chain(tells);
+            Node {
+                properties: all.map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                running: Some(true),
+            }
+        };
+        let mut nodes = HashMap::from([1, 2, 3].map(|id| (id, stream("Audio/Source", &[]))));
+        let links = HashMap::from([(10, (1, 2)), (11, (1, 3))]);
+        let zoom = (binary, "zoom");
+        for (usual, other, list) in [
+            (&[(id, "zoom")][..], &[][..], "zoom"),
+            (&[zoom], &[zoom, (id, "org.example")], "org.example zoom"),
+            (&[(id, "zoom")], &[(id, "discord")], "discord zoom"),
+            (&[], &[], "(none)"),
+        ] {
+            for (kept, changed) in [(2, 3), (3, 2)] {
+                nodes.insert(kept, stream("Stream/Input/Audio", usual));
+                nodes.insert(changed, stream("Stream/Input/Audio", other));
+                let users = mic_users_from_graph(&nodes, &links, &HashMap::new()).unwrap();
+                let names = users
+                    .iter()
+                    .map(|u| u.bundle_id.as_deref().unwrap_or("(none)"));
+                assert_eq!(names.collect::<Vec<_>>().join(" "), list);
+            }
+        }
+    }
+
+    /// An app that drops its `application.id` is known by its binary, as in a
+    /// graph read afresh; an event about its state alone keeps the rest.
+    #[test]
+    fn a_change_of_properties_drops_the_ones_it_leaves_out() {
+        let first = properties! {"application.id" => "x", "application.process.binary" => "zoom"};
+        let second = properties! {"application.process.binary" => "zoom"};
+        let mut kept = HashMap::new();
+        take_properties(&mut kept, true, Some(first.dict()));
+        assert_eq!(kept.len(), 2);
+        take_properties(&mut kept, true, Some(second.dict()));
+        let nothing = pw::properties::PropertiesBox::new();
+        take_properties(&mut kept, false, Some(nothing.dict()));
+        let left = ("application.process.binary".into(), "zoom".into());
+        assert_eq!(kept, HashMap::from([left]));
+    }
+
+    /// Without a registry the graph stays empty while the server goes on
+    /// answering: that is unknown, not "nobody".
+    #[test]
+    fn a_registry_error_wins_over_the_answer_that_follows_it() {
+        let error = RefCell::new(None);
+        assert!(outcome(&error, false).is_none());
+        // An object that ended before it was bound concerns itself only.
+        note_error(&error, 9, -libc::ENOENT, "no global 40");
+        note_error(&error, 9, -libc::ESTALE, "no global 40 any more");
+        assert!(outcome(&error, true).unwrap().is_ok());
+        note_error(&error, 2, -libc::ENOSPC, "can't create registry resource");
+        assert!(outcome(&error, true).unwrap().is_err());
     }
 
     fn playback(pid: Option<&str>, serial: &str) -> Node {
@@ -1379,7 +1556,7 @@ mod tests {
         }
         Node {
             properties,
-            running: true,
+            running: Some(true),
         }
     }
 

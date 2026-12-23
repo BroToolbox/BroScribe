@@ -14,9 +14,15 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
+use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage};
 
 pub struct WinMicCapture;
-pub struct WinMicUsageMonitor;
+/// Keeps its endpoint enumerator between polls. A new one per poll also starts
+/// and ends COM each time when no other thread of the process uses it.
+#[derive(Default)]
+pub struct WinMicUsageMonitor {
+    kept: Mutex<Option<Enumerator>>,
+}
 #[derive(Default)]
 pub struct WinSystemAudioCapture {
     excluded: Mutex<Vec<u32>>,
@@ -454,19 +460,52 @@ fn descendant(mut pid: u32, root: u32) -> bool {
         false
     }
 }
-impl MicUsageMonitor for WinMicUsageMonitor {
-    fn mic_users(&self) -> Result<Vec<MicUser>> {
-        let _com = crate::Com::new()?;
-        let enumerator = wasapi::DeviceEnumerator::new()
-            .map_err(|e| crate::error("audio endpoint enumerator", e))?;
-        let devices = enumerator
+/// Keeps the multithreaded apartment alive without a thread in it.
+struct Apartment(CO_MTA_USAGE_COOKIE);
+impl Apartment {
+    fn new() -> Result<Self> {
+        // SAFETY: takes no pointer; the cookie is given back once, on drop.
+        unsafe { CoIncrementMTAUsage() }
+            .map(Self)
+            .map_err(|e| crate::error("keeping COM for the audio endpoints", e))
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: the cookie of this value's own increment.
+        let _ = unsafe { CoDecrementMTAUsage(self.0) };
+    }
+}
+/// An endpoint enumerator and, dropped after it, the apartment it lives in.
+struct Enumerator {
+    endpoints: wasapi::DeviceEnumerator,
+    _apartment: Apartment,
+}
+// SAFETY: `mic_users` keeps and calls it only on threads of the multithreaded
+// apartment, which may all use it, and `Apartment` keeps that apartment alive
+// until the enumerator is released.
+unsafe impl Send for Enumerator {}
+impl Enumerator {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            _apartment: Apartment::new()?,
+            endpoints: wasapi::DeviceEnumerator::new()
+                .map_err(|e| crate::error("audio endpoint enumerator", e))?,
+        })
+    }
+
+    /// The processes with an active session on a capture endpoint; `None`
+    /// when there is no such endpoint. Any failed read fails the scan.
+    fn users(&self) -> Result<Option<Vec<MicUser>>> {
+        let devices = self
+            .endpoints
             .get_device_collection(wasapi::Direction::Capture)
             .map_err(|e| crate::error("capture endpoints", e))?;
-        let mut users = std::collections::BTreeMap::new();
-        for i in 0..devices
+        let count = devices
             .get_nbr_devices()
-            .map_err(|e| crate::error("capture endpoint count", e))?
-        {
+            .map_err(|e| crate::error("capture endpoint count", e))?;
+        let mut users = std::collections::BTreeMap::new();
+        for i in 0..count {
             let device = devices
                 .get_device_at_index(i)
                 .map_err(|e| crate::error("capture endpoint", e))?;
@@ -505,7 +544,36 @@ impl MicUsageMonitor for WinMicUsageMonitor {
                 );
             }
         }
-        let mut users: Vec<MicUser> = users.into_values().collect();
+        Ok((count > 0).then(|| users.into_values().collect()))
+    }
+}
+impl MicUsageMonitor for WinMicUsageMonitor {
+    fn mic_users(&self) -> Result<Vec<MicUser>> {
+        let com = crate::Com::new()?;
+        let in_apartment = com.0;
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        // A kept enumerator is believed only when it lists an endpoint and
+        // every read succeeds. Anything else is asked again of a new one, so
+        // a restarted audio service never reads as "nobody". A new one that
+        // lists no endpoint does: "unknown" would keep an automatic recording
+        // running for ever on a PC without a microphone.
+        let reused = in_apartment.then(|| kept.take()).flatten();
+        let reused = reused.and_then(|e| e.users().ok()?.map(|users| (e, users)));
+        let mut users = match reused {
+            Some((enumerator, users)) => {
+                *kept = Some(enumerator);
+                users
+            }
+            None => {
+                let enumerator = Enumerator::new()?;
+                let users = enumerator.users()?;
+                if in_apartment && users.is_some() {
+                    *kept = Some(enumerator);
+                }
+                users.unwrap_or_default()
+            }
+        };
+        drop(kept);
         attribute_helpers(&mut users);
         Ok(users)
     }
@@ -592,5 +660,32 @@ fn created_at(pid: u32) -> Option<u64> {
         );
         GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Prints counts and times only. Each scan runs on a thread of its own, as
+    /// the daemon's polls may, and the new enumerators run first: a kept one
+    /// also spares the others the loading.
+    #[test]
+    #[ignore = "reads this PC's audio sessions"]
+    fn a_kept_enumerator_agrees_with_new_ones() {
+        let scan = |monitor: &WinMicUsageMonitor| {
+            let start = Instant::now();
+            let users = std::thread::scope(|s| s.spawn(|| monitor.mic_users()).join().unwrap());
+            (users.unwrap().len(), start.elapsed())
+        };
+        let new: Vec<_> = (0..20)
+            .map(|_| scan(&WinMicUsageMonitor::default()))
+            .collect();
+        let monitor = WinMicUsageMonitor::default();
+        let kept: Vec<_> = (0..20).map(|_| scan(&monitor)).collect();
+        println!("(users, time) per scan\nnew:  {new:?}\nkept: {kept:?}");
+        assert!(monitor.kept.lock().unwrap().is_some());
+        assert_eq!(new[19].0, kept[19].0);
     }
 }

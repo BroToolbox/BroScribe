@@ -3,6 +3,7 @@
 
 mod default_nodes;
 mod dictation_policy;
+mod mic_watch;
 
 #[cfg(target_os = "linux")]
 pub mod about;
