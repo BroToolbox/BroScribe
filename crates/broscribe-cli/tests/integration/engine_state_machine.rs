@@ -1510,17 +1510,17 @@ fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file() {
             (journals[case / 4], case & 1 != 0, case & 2 != 0);
         let ctx = format!("uninstall with {journal:?} and outside_files={outside_files}");
         let mut h = FullHarness::new();
-        if !matches!(journal, Unsaved::Nothing) {
-            // A stopped recording: its chunks are marked, so uninstall can delete them.
+        // Uninstall can delete the marked chunks of a stopped recording. In case 9 (a
+        // replaced microphone chunk) it crashed with its chunks open: unmarked, both stay.
+        let crashed = case == 9;
+        let recorded = !matches!(journal, Unsaved::Nothing);
+        if crashed {
+            h.execute(&FullAction::RecordCrashedUnfinished, 0);
+        } else if recorded {
             h.execute(&FullAction::RecordStoppedUnqueued, 0);
         }
         let chunks = h.journal_chunks();
-        let tracks = if matches!(journal, Unsaved::Nothing) {
-            0
-        } else {
-            2
-        };
-        assert_eq!(chunks.len(), tracks, "{ctx}");
+        assert_eq!(chunks.len(), 2 * usize::from(recorded), "{ctx}");
         let replaced = match journal {
             Unsaved::Replaced(track, in_place) => {
                 let of_track = |c: &&PathBuf| c.parent().unwrap().ends_with(track.as_str());
@@ -1551,7 +1551,7 @@ fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file() {
         for chunk in &chunks {
             assert_eq!(
                 copy.path_of(chunk).unwrap().exists(),
-                replaced == Some(chunk) || !discard_unsaved,
+                replaced == Some(chunk) || !discard_unsaved || crashed,
                 "{ctx}, discard_unsaved={discard_unsaved}: {chunk:?}"
             );
         }

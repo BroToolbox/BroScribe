@@ -16,7 +16,7 @@ use broscribe_core::cleanup::{self, LeftItem, PendingEntry, Target};
 use broscribe_core::config::{Config, Retention};
 use broscribe_core::ledger::{self, Kind as LedgerKind, Owner, Store};
 use broscribe_core::lifecycle::{
-    self, CaptureOwnership, DeleteOptions, DeleteState, SESSION_MANIFEST,
+    self, CaptureOwnership, DeleteOptions, DeleteReport, DeleteState, SESSION_MANIFEST,
 };
 use broscribe_core::maintenance::ModeLease;
 use broscribe_core::ops;
@@ -505,6 +505,8 @@ struct EngineHarness {
     meetings: Vec<MeetingModel>,
     sessions: Vec<SessionModel>,
     blockers: Vec<Blocker>,
+    /// What each discard, first or retried, said it left in place.
+    discards: Vec<Vec<LeftItem>>,
     /// How often each branch a property depends on really ran.
     hits: BTreeMap<&'static str, usize>,
     _mode_lease: ModeLease,
@@ -574,6 +576,7 @@ impl EngineHarness {
             meetings: Vec::new(),
             sessions: Vec::new(),
             blockers: Vec::new(),
+            discards: Vec::new(),
             hits: BTreeMap::new(),
             _mode_lease: mode_lease,
         }
@@ -1668,7 +1671,21 @@ impl EngineHarness {
         self.blockers.push(Blocker::DuplicateFolder { dup_dir });
     }
 
-    fn act_delete_meeting(&mut self, slot: usize, preview_confirm: bool, ctx: &str) {
+    /// Every tracked file that exists, with its bytes: a preview must change none.
+    fn tracked_bytes(&self) -> BTreeMap<PathBuf, (String, u64)> {
+        let paths = self.files.keys();
+        paths
+            .filter_map(|p| Some((p.clone(), sha256_file(p)?)))
+            .collect()
+    }
+
+    /// Returns the preview when there was one.
+    fn act_delete_meeting(
+        &mut self,
+        slot: usize,
+        preview_confirm: bool,
+        ctx: &str,
+    ) -> Option<DeleteReport> {
         let candidates: Vec<usize> = self
             .meetings
             .iter()
@@ -1677,14 +1694,20 @@ impl EngineHarness {
             .map(|(i, _)| i)
             .collect();
         if candidates.is_empty() {
-            return;
+            return None;
         }
         let idx = candidates[slot % candidates.len()];
         let id = self.meetings[idx].id.clone();
         let dir = self.meetings[idx].dir.clone();
         let opts = self.delete_options();
 
+        let before = self.tracked_bytes();
         let preview = lifecycle::delete_plan(&self.lib, &self.probe, &opts, &id);
+        assert_eq!(
+            self.tracked_bytes(),
+            before,
+            "{ctx}: the preview changed a file"
+        );
         let preview_owned_audio: BTreeSet<PathBuf> = preview
             .as_ref()
             .ok()
@@ -1709,7 +1732,7 @@ impl EngineHarness {
             let Some(token) = preview_token.as_deref() else {
                 // Preview was blocked/pending — still verify remember_delete_refusal doesn't violate invariants.
                 let _ = lifecycle::remember_delete_refusal(&self.lib, &self.probe, &opts, &id);
-                return;
+                return None;
             };
             lifecycle::confirm_delete_meeting(&self.lib, &self.probe, &opts, &id, token)
         } else {
@@ -1717,7 +1740,7 @@ impl EngineHarness {
         };
 
         let Ok(report) = result else {
-            return;
+            return None;
         };
 
         // Property 2: every left_in_place item exists and appears in Copy details.
@@ -1765,6 +1788,7 @@ impl EngineHarness {
             self.meetings[idx].deleted = true;
             self.meetings[idx].recording_deleted = true;
         }
+        preview.ok()
     }
 
     fn act_delete_recording(&mut self, slot: usize, preview_confirm: bool, ctx: &str) {
@@ -1799,12 +1823,20 @@ impl EngineHarness {
             return;
         };
 
+        // Snapshot all tracked files that existed before DeleteRecording so Property 4 can check
+        // both directions: everything previewed goes, and nothing unpreviewed is removed.
+        let before = self.tracked_bytes();
         let explained = retention::explain_delete_now(
             &self.lib,
             &self.config,
             &self.probe,
             meeting,
             self.locations(),
+        );
+        assert_eq!(
+            self.tracked_bytes(),
+            before,
+            "{ctx}: the preview changed a file"
         );
         let preview = explained.ok().and_then(|(_, p)| p);
 
@@ -1826,15 +1858,6 @@ impl EngineHarness {
             .as_ref()
             .map(|p| p.left_in_place.clone())
             .unwrap_or_default();
-
-        // Snapshot all tracked files that existed before DeleteRecording so Property 4 can check
-        // both directions: everything previewed goes, and nothing unpreviewed is removed.
-        let before_existing: BTreeSet<PathBuf> = self
-            .files
-            .keys()
-            .filter(|p| fs::symlink_metadata(p).is_ok())
-            .cloned()
-            .collect();
 
         let opts = RetentionOptions {
             delete_now: true,
@@ -1895,7 +1918,7 @@ impl EngineHarness {
                 }
                 // Property 4 (reverse): no tracked recording/cache/journal file disappeared unless
                 // it was covered by `preview_paths`.
-                for p in &before_existing {
+                for p in before.keys() {
                     if fs::symlink_metadata(p).is_err() {
                         let covered = preview_paths
                             .iter()
@@ -1945,6 +1968,7 @@ impl EngineHarness {
         };
 
         self.assert_left_in_place(&report.left_in_place, ctx);
+        self.discards.push(report.left_in_place.clone());
 
         if let Some(saved_id) = saved_before {
             // If already saved (and not deleted), discard must NOT delete the saved meeting.
@@ -2396,6 +2420,7 @@ impl EngineHarness {
                         CaptureOwnership::NoneRunning,
                     ) {
                         self.assert_left_in_place(&report.left_in_place, ctx);
+                        self.discards.push(report.left_in_place.clone());
                         if report.complete
                             && report.saved_meeting.is_none()
                             && let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == *sid)
@@ -2743,7 +2768,6 @@ fn prop_preview_confirm_exact_match() {
             h.create_fast_current_meeting(setup != Setup::NoPlayback);
         }
         let MeetingModel {
-            id,
             recording_path,
             playback_cache,
             dir,
@@ -2760,13 +2784,11 @@ fn prop_preview_confirm_exact_match() {
             h.replace_file(playback_cache.as_ref().unwrap(), true);
         }
 
-        let plan = lifecycle::delete_plan(&h.lib, &h.probe, &h.delete_options(), &id).unwrap();
-        let compared = if delete_whole_meeting {
-            h.act_delete_meeting(0, true, &ctx);
-            MEETING_CONFIRMED
+        let (compared, preview) = if delete_whole_meeting {
+            (MEETING_CONFIRMED, h.act_delete_meeting(0, true, &ctx))
         } else {
             h.act_delete_recording(0, true, &ctx);
-            RECORDING_CONFIRMED
+            (RECORDING_CONFIRMED, None)
         };
         assert_eq!(
             h.hits.get(compared),
@@ -2784,10 +2806,11 @@ fn prop_preview_confirm_exact_match() {
             assert_eq!(cache.exists(), !cache_goes, "{ctx}");
         }
         if delete_whole_meeting {
-            let shown = plan.owned_audio.iter().map(|path| h.lib.root().join(path));
+            let preview = preview.unwrap();
+            let shown = preview.owned_audio.iter().map(|p| h.lib.root().join(p));
             let removed = Vec::from_iter((!audio_stays).then_some(audio));
             assert_eq!(shown.collect::<Vec<_>>(), removed, "{ctx}");
-            assert_eq!(plan.playback_caches, usize::from(cache_goes), "{ctx}");
+            assert_eq!(preview.playback_caches, usize::from(cache_goes), "{ctx}");
         }
         let outside = setup == Setup::PlaybackAndOutsideFile;
         assert_eq!(
@@ -2907,26 +2930,20 @@ fn replaced_journal_files_survive_discard_retry_and_restart() {
         {
             h.execute(action, step);
         }
-        // One more try says that the recording stays, and which file is in the way.
-        let report = lifecycle::discard_session(
-            &h.lib,
-            &h.probe,
-            &h.delete_options(),
-            &h.sessions[0].session_id,
-            CaptureOwnership::NoneRunning,
-        )
-        .unwrap();
+        // A damaged ledger blocks the first discard; the retry after its repair names the file.
+        let left = &h.discards[usize::from(damaged_ledger)];
         assert!(
-            report.left_in_place.iter().any(|item| item.path == changed),
-            "{ctx}: {report:?}"
+            left.iter().any(|item| item.path == changed),
+            "{ctx}: {left:?}"
         );
-        let pending = report.pending.unwrap();
-        assert!(
-            pending.items.iter().any(|item| {
-                item.path == journal && item.reason == cleanup::Doubt::RetainedCapture
-            }),
-            "{ctx}: {pending:?}"
-        );
+        // The saved request still offers Try again and Keep recording.
+        let target = Target::Session(h.sessions[0].session_id.clone());
+        let pending = cleanup::pending_entry(h.lib.root(), &target).unwrap();
+        let kept = cleanup::PendingItem {
+            path: journal.clone(),
+            reason: cleanup::Doubt::RetainedCapture,
+        };
+        assert_eq!(pending.map(|entry| entry.items), Some(vec![kept]), "{ctx}");
         h.assert_property_5_no_permanent_stuck_state();
         assert_eq!(audio(), audio_before, "{ctx}: audio changed");
     }
