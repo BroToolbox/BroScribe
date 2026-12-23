@@ -5906,14 +5906,15 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
             .contains("synthetic-other-format"),
         "{value}"
     );
-    // Another working directory (this process's) has no such manifest.
-    let (ok, value) = in_process_stdin(
+    // Another working directory has no such manifest.
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
         tmp.path(),
         &["import", "--spec-stdin"],
         r#"{"manifest":"batch.json"}"#,
     );
     assert!(!ok, "{value}");
-    assert_ne!(value["error"]["code"], "invalid_manifest", "{value}");
+    assert_eq!(value["error"]["code"], "io", "{value}");
     // A manifest carries its own title, participants, language and date.
     for (extra, spec) in [
         (&["--lang", "en"][..], r#"{"manifest":"batch.json"}"#),
@@ -8154,7 +8155,7 @@ fn cohere_ggufs_transcribe_with_automatic_language_and_word_times() {
     write_wav(&clip, &broscribe_models::sample_clip_5s_pcm16k());
     let run = |args: &[&str]| {
         let (ok, value) = binary_stdin_in_cwd(f.tmp.path(), f.tmp.path(), args, "");
-        assert!(ok, "{args:?}: {value}");
+        assert!(ok && value.is_object(), "{args:?}: {value}");
         value
     };
     run(&["models", "use", "vad", "webrtc-vad"]);

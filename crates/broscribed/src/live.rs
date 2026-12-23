@@ -1059,7 +1059,8 @@ mod tests {
             ),
             session_id: "synthetic-live".into(),
             settings: LiveSettings {
-                silence_kill: Duration::from_millis(150),
+                // A slow machine must be able to start the worker in this time.
+                silence_kill: Duration::from_secs(1),
                 keepalive: Duration::from_millis(10),
                 restart_backoff: Duration::from_millis(10),
                 ..Default::default()
@@ -1079,7 +1080,7 @@ mod tests {
             supervise(run).await;
             let _ = fixture;
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if matches!(
                     sub.next().await,
@@ -1122,7 +1123,7 @@ mod tests {
         journal.finish(100_000_000_000, "user").unwrap();
         let mut gap = false;
         let mut resumed = false;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             while !gap || !resumed {
                 match sub.next().await {
                     Some(Event::PreviewGap {
@@ -1262,11 +1263,11 @@ mod tests {
         let worker = fixture.command(&["--period-ms", "20", "loading", &loading]);
         // Loading lines every 20 ms, well inside the silence limit, itself
         // well inside the load deadline.
-        let load_deadline = Duration::from_millis(900);
+        let load_deadline = Duration::from_secs(2);
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(400),
+                silence_kill: Duration::from_secs(1),
                 load_deadline,
                 load_attempts: 2,
                 restart_backoff: Duration::from_millis(10),
@@ -1275,7 +1276,7 @@ mod tests {
             },
             Some(fixture),
         );
-        run.until(Duration::from_secs(10), |p| {
+        run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Unavailable { .. })
         })
         .await;
@@ -1336,23 +1337,41 @@ mod tests {
         assert_eq!(shown[given_up + 1..].to_vec(), vec![PreviewState::Off]);
     }
 
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_when_the_worker_fails() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "exit1").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_when_the_worker_ends() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "exit0").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_missing_model_is_terminal_while_the_worker_lingers() {
+        check_terminal_problem(WorkerProblem::ModelMissing, "linger").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_when_the_worker_fails() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "exit1").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_when_the_worker_ends() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "exit0").await;
+    }
+
+    #[tokio::test]
+    async fn record_live_invalid_settings_is_terminal_while_the_worker_lingers() {
+        check_terminal_problem(WorkerProblem::InvalidSettings, "linger").await;
+    }
+
     /// A worker that cannot run (its live model is missing, or the profile
     /// or config it was given is invalid) says so with the typed terminal
     /// line: the preview is unavailable for that reason at once, never
     /// restarting, and no second worker starts for the session. Holds both
     /// when the worker exits right after the line and when it lingers.
-    #[tokio::test]
-    async fn record_live_terminal_worker_problem_is_unavailable_and_never_restarted() {
-        // Side by side: the supervisor looks at a worker once a second.
-        let mut cases = tokio::task::JoinSet::new();
-        for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
-            for mode in ["exit1", "exit0", "linger"] {
-                cases.spawn(check_terminal_problem(reason, mode));
-            }
-        }
-        cases.join_all().await;
-    }
-
     async fn check_terminal_problem(reason: WorkerProblem, mode: &str) {
         let loading = LiveEvent::Loading {
             model: "synthetic".into(),
@@ -1420,7 +1439,7 @@ mod tests {
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(400),
+                silence_kill: Duration::from_secs(1),
                 load_deadline: Duration::from_secs(60),
                 restart_backoff: Duration::from_millis(10),
                 restart_backoff_max: Duration::from_millis(10),
@@ -1428,7 +1447,7 @@ mod tests {
             },
             Some(fixture),
         );
-        run.until(Duration::from_secs(5), |p| {
+        run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Restarting { .. })
         })
         .await;

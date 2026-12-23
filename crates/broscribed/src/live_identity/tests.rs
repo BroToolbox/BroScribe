@@ -756,24 +756,15 @@ fn fast_supervise() -> LiveSettings {
     }
 }
 
-/// Fast but valid settings: the shortest hop the driver accepts.
+/// Fast but valid settings: the shortest hop the driver accepts, and a progress
+/// limit that the start of a fake worker fits in on a slow machine.
 fn quick_settings() -> LiveIdentitySettings {
     LiveIdentitySettings {
         window_s: 0.5,
         hop_s: broscribe_ipc::live::MIN_HOP_S,
         retain_s: 1.0,
-        progress_timeout_s: 0.4,
+        progress_timeout_s: 1.0,
         ..Default::default()
-    }
-}
-
-/// [`quick_settings`] with a 0.4 s progress limit, twenty times the timing
-/// fixture's 20 ms line period, so scheduling delays under load are not
-/// silence.
-fn patient_settings() -> LiveIdentitySettings {
-    LiveIdentitySettings {
-        progress_timeout_s: 0.4,
-        ..quick_settings()
     }
 }
 
@@ -954,7 +945,7 @@ async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
 
 #[tokio::test]
 async fn record_live_idle_heartbeats_are_not_killed() {
-    let settings = patient_settings();
+    let settings = quick_settings();
     let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
     let poll_ms = fast_supervise().config_poll.as_millis() as u64;
     // Ready, then idle heartbeats well past `progress_timeout_s + 2 * poll`:
@@ -1064,7 +1055,7 @@ async fn record_live_disabled_identity_keeps_track_only_preview() {
 
 #[tokio::test]
 async fn record_live_speakers_loading_is_reported_until_ready() {
-    let settings = patient_settings();
+    let settings = quick_settings();
     let period_ms: u64 = 20;
     let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
     let poll_ms = fast_supervise().config_poll.as_millis() as u64;

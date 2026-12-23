@@ -118,6 +118,7 @@ impl Fixture {
                 uninstall: Arc::new(broscribe_platform::uninstall::FakeDesktopUninstall::default()),
                 // Real symlinks in the temporary home.
                 links: broscribe_platform_native::NativePlatform::dir_link(),
+                handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
             },
             // The fake agent CLIs run through synthetic process-tree
             // control; no trust roots, so nothing reaches HTTPS.

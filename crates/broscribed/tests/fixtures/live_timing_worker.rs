@@ -95,10 +95,6 @@ fn play(raw_args: &[String]) -> io::Result<()> {
     }
     let args = &raw_args[i..];
     match args.first().map(String::as_str) {
-        Some("warm-up") => {
-            // A worker that ends at once.
-            return Ok(());
-        }
         Some("profile-effect") => {
             let data = std::env::var_os("BROSCRIBE_DATA_DIR")
                 .map(PathBuf::from)

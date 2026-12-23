@@ -2017,6 +2017,14 @@ where
     F: FnOnce(Client, std::path::PathBuf, MeetingId) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
+    with_parity_deps(deps, test);
+}
+
+fn with_parity_deps<F, Fut>(deps: fn(&Path) -> Deps, test: F)
+where
+    F: FnOnce(Client, std::path::PathBuf, MeetingId) -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let data = root.join("data");
@@ -2041,8 +2049,7 @@ where
     client.join().unwrap();
 }
 
-/// A running desktop app of the data folder `data` that answers every
-/// request. Without one, each permission command waits eight seconds for it.
+/// A running desktop app of the data folder `data` that answers every request.
 fn running_app(data: &Path) -> Box<dyn broscribe_platform::HandoffListener> {
     use broscribe_platform::shell::{HandoffRequest, handoff_channel, next_handoff_blocking};
     let (send, mut requests) = handoff_channel();
@@ -2069,7 +2076,17 @@ async fn same_cli(
     input: Value,
     command: &[&str],
 ) -> Value {
-    let expected = cli_on(&deps(root), None, command).1;
+    same_cli_on(client, &deps(root), tool, input, command).await
+}
+
+async fn same_cli_on(
+    client: &Client,
+    deps: &Deps,
+    tool: &str,
+    input: Value,
+    command: &[&str],
+) -> Value {
+    let expected = cli_on(deps, None, command).1;
     assert!(!expected.is_null(), "{command:?}");
     let reply = call(client, tool, input).await;
     let answer = reply
@@ -2082,6 +2099,52 @@ async fn same_cli(
     );
     assert_eq!(answer, expected, "{tool} / {command:?}");
     answer
+}
+
+fn permission_commands() -> [(&'static str, Value, &'static [&'static str], Value); 2] {
+    [
+        (
+            "get_app_permissions",
+            json!({}),
+            &["app", "permissions"],
+            json!({"notifications":"not_determined","accessibility":"denied"}),
+        ),
+        (
+            "request_app_permission",
+            json!({"permission":"accessibility"}),
+            &["app", "permissions", "--request", "accessibility"],
+            json!({"requested":"accessibility"}),
+        ),
+    ]
+}
+
+#[test]
+fn mcp_permission_commands_give_the_running_apps_answers_like_the_cli() {
+    with_parity_client(|client, root, _| async move {
+        let _app = running_app(&root.join("data"));
+        for (tool, input, command, wanted) in permission_commands() {
+            let answer = same_cli(&client, &root, tool, input, command).await;
+            assert_eq!(answer, wanted, "{tool}");
+        }
+        client.cancel().await.unwrap();
+    });
+}
+
+/// Nothing claims that a permission was read or requested.
+#[test]
+fn mcp_permission_commands_fail_like_the_cli_when_no_app_is_running() {
+    fn impatient(root: &Path) -> Deps {
+        let mut deps = deps(root);
+        deps.agents.handoff_timeout = std::time::Duration::from_secs(1);
+        deps
+    }
+    with_parity_deps(impatient, |client, root, _| async move {
+        for (tool, input, command, _) in permission_commands() {
+            let answer = same_cli_on(&client, &impatient(&root), tool, input, command).await;
+            assert_eq!(answer["error"]["code"], "io", "{tool}: {answer}");
+        }
+        client.cancel().await.unwrap();
+    });
 }
 
 #[test]
@@ -2275,7 +2338,6 @@ fn read_preset_returns_only_live_dictation_metadata() {
 #[test]
 fn mcp_command_reads_use_cli_rows_and_error_codes() {
     with_parity_client(|client, root, id| async move {
-        let _app = running_app(&root.join("data"));
         let id = id.as_str();
         let me = json!({"meeting_id":id});
         let person = json!({"person":"Nobody Invented"});
@@ -2326,7 +2388,6 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
                 empty(),
                 &["maintenance", "status"],
             ),
-            ("get_app_permissions", empty(), &["app", "permissions"]),
             ("get_detection_status", empty(), &["detect", "status"]),
             (
                 "list_upcoming_calendar_events",
@@ -2706,7 +2767,6 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         let id = id.as_str();
         let library = root.join("library");
         let data = root.join("data");
-        let _app = running_app(&data);
         let empty = || json!({});
         assert_eq!(
             cli(&deps(&root), &library, &["app", "live-identity", "off"]).0,
@@ -2920,11 +2980,6 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 "setup_recording_access",
                 empty(),
                 vec!["setup", "recording-access"],
-            ),
-            (
-                "request_app_permission",
-                json!({"permission":"accessibility"}),
-                vec!["app", "permissions", "--request", "accessibility"],
             ),
             (
                 "check_recording_file",
