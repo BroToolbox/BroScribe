@@ -1177,6 +1177,10 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             ],
         ),
         (
+            "Name,E-mail,Manager e-mail\nAna Example,,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
             "Name,Primary Email,Email 2\nAna Example,ana@x.test,desk@x.test\n\
              Bo Test,bo@x.test,desk@x.test\n",
             &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
@@ -1212,6 +1216,19 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         (
             "Name,Phone,Added By\nAna Example,555-0100,cy@x.test\nBo Test,555-0101,cy@x.test\n",
             &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Nom;Adresse électronique\nAna Exemple;ana@x.test\n",
+            &["Ana Exemple <ana@x.test>"],
+        ),
+        (
+            "Nome completo;Telefone;Gestor\nAna Exemplo;555-0100;cy@x.test\n\
+             Bo Teste;555-0101;cy@x.test\n",
+            &["Ana Exemplo", "Bo Teste"],
+        ),
+        (
+            "Nomura,\nBo Test,bo@x.test\n",
+            &["Bo Test <bo@x.test>", "Nomura"],
         ),
         // Notes and phones are never names.
         (
