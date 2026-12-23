@@ -588,7 +588,7 @@ impl SearchView {
             "escape" => cx.emit(SearchEvent::FocusToolbar),
             _ if !list_focused => return,
             "enter" | "space" => {
-                if let Some(active) = self.active.clone().filter(|_| index.is_some()) {
+                if let Some(active) = self.active.clone() {
                     self.activate(active, cx);
                 }
             }
@@ -647,6 +647,10 @@ impl SearchView {
     }
 
     fn activate(&mut self, key: ResultKey, cx: &mut Context<Self>) {
+        // A click can land on a row of the last frame that is gone by now.
+        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
+            return;
+        }
         self.active = Some(key.clone());
         match key {
             ResultKey::Meeting(id)
@@ -833,6 +837,34 @@ mod tests {
         let shown = (600, vec![(0, 500), (500, 100)]);
         assert_eq!(read(&view, &fake, cx, refresh), shown);
         assert_eq!(read(&view, &fake, cx, refresh), shown);
+    }
+
+    /// It can land before the next frame, on a row that is gone.
+    #[gpui::test]
+    fn a_second_click_after_leaving_during_a_refresh_opens_nothing(cx: &mut TestAppContext) {
+        use crate::state::AppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = search_view(dir.path(), cx);
+        let opened = Arc::new(Mutex::new(0));
+        let count = opened.clone();
+        let state = view.read_with(cx, |view, _| view.state.clone());
+        let _opened = cx.update(|_, cx| {
+            cx.subscribe(&state, move |_, event: &AppEvent, _| {
+                if matches!(event, AppEvent::OpenMatchedMeetingLine { .. }) {
+                    *count.lock().unwrap() += 1;
+                }
+            })
+        });
+        let id = MeetingId::parse("m-00000a").unwrap();
+        let moment = ResultKey::Moment(id.clone(), 0);
+        view.update_in(cx, |view, window, cx| {
+            view.read(Load::Refresh, window, cx);
+        });
+        for key in [moment.clone(), moment, ResultKey::Meeting(id)] {
+            view.update(cx, |view, cx| view.activate(key, cx));
+        }
+        assert_eq!(*opened.lock().unwrap(), 1);
     }
 
     #[gpui::test]
