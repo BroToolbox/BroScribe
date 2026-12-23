@@ -1687,6 +1687,20 @@ impl WriteTx<'_> {
         Ok(self.find_meeting(id)?.1)
     }
 
+    /// [`Self::load_meeting`] without retaining `segments[*].words`, for
+    /// checks that compare transcript text.
+    pub fn load_meeting_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
+            .map(|(_, meeting)| meeting)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments`, for checks that
+    /// need only metadata.
+    pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_segments(id)
+            .map(|(_, meeting)| meeting)
+    }
+
     /// Authoritative folder and metadata-only record for `id` (skipping
     /// `segments`/`words`), with the same conflicting-folder checks as
     /// [`Self::meeting_dir`].

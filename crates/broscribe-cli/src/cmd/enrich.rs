@@ -152,12 +152,12 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
         if !pending.rebuild {
             let mut seen = std::collections::HashSet::new();
             let mut lookup = None;
-            let mut find_dir = |id: &MeetingId| -> Result<Option<std::path::PathBuf>> {
+            let mut find = |id: &MeetingId| -> Result<Option<(std::path::PathBuf, Meeting)>> {
                 if lookup.is_none() {
                     lookup = Some(lib.meeting_lookup_tolerant()?);
                 }
-                match lookup.as_ref().expect("initialized").dir(id) {
-                    Ok(dir) => Ok(Some(dir.to_path_buf())),
+                match lookup.as_ref().expect("initialized").find_without_words(id) {
+                    Ok(found) => Ok(Some(found)),
                     Err(Error::NotFound(_)) => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -169,10 +169,7 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
                 let dir = lib.root().join(&rel_dir);
                 let probe = match lib.load_meeting_without_words_at(&dir) {
                     Ok(m) if m.id == id => Some((dir, m)),
-                    _ => match find_dir(&id)? {
-                        Some(d) => Some((d.clone(), lib.load_meeting_without_words_at(&d)?)),
-                        None => None,
-                    },
+                    _ => find(&id)?,
                 };
                 if let Some((dir, probe)) = probe
                     && eligible_for_enrichment(&probe, false)
@@ -184,19 +181,16 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                let Some(dir) = find_dir(&id)? else {
-                    continue;
-                };
-                let probe = lib.load_meeting_without_words_at(&dir)?;
-                if eligible_for_enrichment(&probe, false) {
+                if let Some((dir, probe)) = find(&id)?
+                    && eligible_for_enrichment(&probe, false)
+                {
                     capture_verified(&dir, &id)?;
                 }
             }
         } else {
             let lookup = lib.meeting_lookup_tolerant()?;
             for id in index.meeting_ids()? {
-                let dir = lookup.dir(&id)?.to_path_buf();
-                let probe = lib.load_meeting_without_words_at(&dir)?;
+                let (dir, probe) = lookup.find_without_words(&id)?;
                 if eligible_for_enrichment(&probe, false) {
                     capture_verified(&dir, &id)?;
                 }
@@ -1193,6 +1187,27 @@ mod tests {
             &expected
         );
         assert!(!index.exists(), "the preview must not create an index");
+    }
+
+    #[test]
+    fn a_meeting_missing_from_the_index_is_read_once_to_check_it() {
+        use broscribe_core::library::{meeting_reads, reset_read_counters};
+        use broscribe_core::schema::{Source, now};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        library.write(|tx| Index::rebuild(tx).map(drop)).unwrap();
+        // It has nothing to summarise, so no second, verified read follows.
+        let meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        reset_read_counters();
+        assert!(meetings_to_enrich(&library, false).unwrap().is_empty());
+        assert_eq!(meeting_reads(), 1);
     }
 
     #[test]
