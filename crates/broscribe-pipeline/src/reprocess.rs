@@ -437,9 +437,10 @@ pub fn profile_named(active: &Profile, name: Option<&str>) -> Result<Profile> {
     }
 }
 
-/// Recognition hints for a meeting: its attendees, known people (names and
-/// aliases), the configured terms and the meeting's own, in that priority,
-/// without duplicates. Other audio gets only the configured and local terms.
+/// Recognition hints for a meeting: the configured terms (the Word list) and
+/// the meeting's own, its attendees, then known people (names and aliases),
+/// without duplicates. A model that takes only so many keeps the first ones.
+/// Other audio gets only the configured and local terms.
 pub fn hotwords(lib: &Library, env_terms: &[String], meeting: &Meeting) -> Result<Vec<String>> {
     if meeting.import_kind == ImportKind::OtherAudio {
         return collect_hotwords(std::iter::empty(), None, env_terms, &meeting.hotwords);
@@ -451,8 +452,8 @@ pub fn hotwords(lib: &Library, env_terms: &[String], meeting: &Meeting) -> Resul
     collect_hotwords(attendees, Some(lib), env_terms, &meeting.hotwords)
 }
 
-/// [`hotwords`] for audio that is not (yet) a meeting: known people (when
-/// a library exists) and the configured terms.
+/// [`hotwords`] for audio that is not (yet) a meeting: the configured terms
+/// and known people (when a library exists).
 pub fn library_hotwords(lib: Option<&Library>, env_terms: &[String]) -> Result<Vec<String>> {
     collect_hotwords(std::iter::empty(), lib, env_terms, &[])
 }
@@ -471,6 +472,9 @@ fn collect_hotwords<'a>(
             out.push(t.to_owned());
         }
     };
+    for t in env_terms.iter().chain(meeting_terms) {
+        push(t);
+    }
     attendees.for_each(&mut push);
     if let Some(lib) = lib {
         for p in lib.list_people()? {
@@ -479,9 +483,6 @@ fn collect_hotwords<'a>(
                 push(a);
             }
         }
-    }
-    for t in env_terms.iter().chain(meeting_terms) {
-        push(t);
     }
     Ok(out)
 }
@@ -1726,6 +1727,30 @@ mod tests {
                 .segments
                 .iter()
                 .all(|s| s.start >= 0.0 && s.end <= 4.0)
+        );
+    }
+
+    #[test]
+    fn recognition_hints_start_with_the_word_list_then_this_meeting() {
+        let fx = Fixture::new();
+        fx.lib
+            .write(|tx| {
+                for name in ["Bea Example", "Ana Example"] {
+                    tx.save_person(&Person::new(tx.library().new_person_id(), name))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let id = fx.lib.new_meeting_id().unwrap();
+        let mut meeting = Meeting::new(id, broscribe_core::schema::Source::Import, now());
+        meeting.participants = serde_json::from_value(serde_json::json!([
+            {"name": "Ana Example", "source": "manifest"}
+        ]))
+        .unwrap();
+        meeting.hotwords = vec!["Saved term".into()];
+        assert_eq!(
+            hotwords(&fx.lib, &["Listed term".into()], &meeting).unwrap(),
+            ["Listed term", "Saved term", "Ana Example", "Bea Example"]
         );
     }
 
