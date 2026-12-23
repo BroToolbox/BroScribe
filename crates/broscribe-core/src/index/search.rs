@@ -1353,67 +1353,7 @@ impl Index {
                 .collect();
         };
 
-        // On page 1 (`after.is_none()`), query directly without materialising
-        // every match so SQLite can stream into a top-K heap; on later pages,
-        // materialise once so the keyset predicate compares plain `score` values.
-        let meetings = self.dated_meetings();
-        let mut sql = if after.is_none() {
-            let mut sql = Sql::new(format!(
-                "SELECT u.id, bm25(utterances_fts), m.started_unix, m.id, u.start_s, u.segment_id
-                 FROM utterances_fts
-                 JOIN utterances u ON u.id = utterances_fts.rowid
-                 JOIN {meetings} m ON m.id = u.meeting_id
-                 WHERE 1 = 1",
-            ));
-            sql.transcript_match(q, &text);
-            sql.person_filter(q, "u");
-            sql.meeting_filters(q, voices)?;
-            sql.push(
-                " ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id",
-            );
-            sql
-        } else {
-            let mut sql = Sql::new(format!(
-                "WITH hits AS MATERIALIZED (
-                     SELECT u.id AS uid, bm25(utterances_fts) AS score, m.started_unix AS started,
-                            m.id AS mid, u.start_s AS st, u.segment_id AS seg
-                     FROM utterances_fts
-                     JOIN utterances u ON u.id = utterances_fts.rowid
-                     JOIN {meetings} m ON m.id = u.meeting_id
-                     WHERE 1 = 1",
-            ));
-            sql.transcript_match(q, &text);
-            sql.person_filter(q, "u");
-            sql.meeting_filters(q, voices)?;
-            sql.push(") SELECT uid, score, started, mid, st, seg FROM hits WHERE 1 = 1");
-            match after {
-                Some(PageKey::RankedUtterance {
-                    score,
-                    started,
-                    meeting,
-                    start,
-                    segment,
-                    row,
-                }) => {
-                    let condition = after_sql(
-                        vec![
-                            ("score", Dir::Asc, real(*score)),
-                            ("started", Dir::Desc, Value::Text(started.clone())),
-                            ("mid", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
-                            ("st", Dir::Asc, real(*start)),
-                            ("seg", Dir::Asc, Value::Integer(*segment)),
-                            ("uid", Dir::Asc, Value::Integer(*row)),
-                        ],
-                        |v| sql.bind(v),
-                    );
-                    sql.push(&format!(" AND {condition}"));
-                }
-                _ => return Err(invalid_key()),
-            }
-            sql.push(" ORDER BY score, started DESC, mid, st, seg, uid");
-            sql
-        };
-        sql.limit(Some(take));
+        let sql = self.ranked_matches(q, &text, "", after, take, voices)?;
         type Key = (i64, f64, String, String, f64, i64);
         let keys: Vec<Key> = {
             let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
@@ -1448,6 +1388,94 @@ impl Index {
             out.push((hit, key));
         }
         Ok(out)
+    }
+
+    /// The best `take` matches of `text` after `after`, by score, then newest
+    /// meeting first in transcript order: `uid`, `score`, `started`, `mid`,
+    /// `st`, `seg` and the `extra` columns of line `u` and meeting `m`.
+    ///
+    /// Without a filter every match is scored first, and only those from the
+    /// cursor's score to the last one taken (ties included) are joined to
+    /// their line and meeting. With one the filters join every match anyway.
+    fn ranked_matches(
+        &self,
+        q: &SearchQuery,
+        text: &str,
+        extra: &str,
+        after: Option<&PageKey>,
+        take: usize,
+        voices: &MeetingVoices,
+    ) -> Result<Sql> {
+        let mut sql = Sql::default();
+        sql.transcript_match(q, text);
+        let unfiltered = sql.text.len();
+        sql.person_filter(q, "u");
+        sql.meeting_filters(q, voices)?;
+        let filtered = sql.text.len() > unfiltered;
+        let mut from = f64::NEG_INFINITY;
+        let page = match after {
+            None => None,
+            Some(PageKey::RankedUtterance {
+                score,
+                started,
+                meeting,
+                start,
+                segment,
+                row,
+            }) => {
+                from = f64::from_bits(*score);
+                Some(after_sql(
+                    vec![
+                        ("score", Dir::Asc, real(*score)),
+                        ("started", Dir::Desc, Value::Text(started.clone())),
+                        ("mid", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
+                        ("st", Dir::Asc, real(*start)),
+                        ("seg", Dir::Asc, Value::Integer(*segment)),
+                        ("uid", Dir::Asc, Value::Integer(*row)),
+                    ],
+                    |v| sql.bind(v),
+                ))
+            }
+            Some(_) => return Err(invalid_key()),
+        };
+        let meetings = self.dated_meetings();
+        let select = |score: &str| {
+            format!(
+                "SELECT u.id AS uid, {score} AS score, m.started_unix AS started, m.id AS mid,
+                        u.start_s AS st, u.segment_id AS seg{extra}"
+            )
+        };
+        let mut rows = if filtered {
+            format!(
+                "{} FROM utterances_fts
+                 JOIN utterances u ON u.id = utterances_fts.rowid
+                 JOIN {meetings} m ON m.id = u.meeting_id WHERE 1 = 1{}",
+                select("bm25(utterances_fts)"),
+                sql.text
+            )
+        } else {
+            let from = sql.bind(from);
+            let last = sql.bind(i64::try_from(take).unwrap_or(i64::MAX) - 1);
+            format!(
+                "WITH ranked AS MATERIALIZED (
+                     SELECT rowid AS line, bm25(utterances_fts) AS score
+                     FROM utterances_fts WHERE 1 = 1{})
+                 {} FROM ranked CROSS JOIN utterances u ON u.id = line
+                 JOIN {meetings} m ON m.id = u.meeting_id
+                 WHERE ranked.score BETWEEN ?{from} AND ifnull(
+                     (SELECT score FROM ranked WHERE score > ?{from}
+                      ORDER BY score LIMIT 1 OFFSET ?{last}), 9e999)",
+                sql.text,
+                select("ranked.score")
+            )
+        };
+        if let Some(page) = page {
+            // Kept apart, so that the page compares plain `score` values.
+            rows = format!("WITH hits AS MATERIALIZED ({rows}) SELECT * FROM hits WHERE {page}");
+        }
+        sql.text = rows + " ORDER BY score, started DESC, mid, st, seg, uid";
+        sql.limit(Some(take));
+        Ok(sql)
     }
 
     /// Returns `true` when at least `threshold` utterances match `q.person`,
@@ -1671,22 +1699,10 @@ impl Index {
         limit: usize,
         voices: &MeetingVoices,
     ) -> Result<Vec<(i64, String)>> {
-        let meetings = self.dated_meetings();
-        let mut sql = Sql::new(format!(
-            "SELECT u.id, u.window_id
-             FROM utterances_fts
-             JOIN utterances u ON u.id = utterances_fts.rowid
-             JOIN {meetings} m ON m.id = u.meeting_id
-             WHERE 1 = 1"
-        ));
-        sql.transcript_match(q, text);
-        sql.person_filter(q, "u");
-        sql.meeting_filters(q, voices)?;
-        sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
-        sql.limit(Some(limit));
+        let sql = self.ranked_matches(q, text, ", u.window_id", None, limit, voices)?;
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         stmt.query_map(params_from_iter(sql.params.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(6)?))
         })
         .map_err(db)?
         .collect::<rusqlite::Result<_>>()
@@ -1741,20 +1757,7 @@ impl Index {
         // Defer snippet() and display-name joins until after bm25 ranking + LIMIT
         // when searching with text and a limit, matching `keyword_page_rows`.
         if let (Some(text), Some(limit)) = (text, limit) {
-            let meetings = self.dated_meetings();
-            let mut sql = Sql::new(format!(
-                "SELECT u.id
-                 FROM utterances_fts
-                 JOIN utterances u ON u.id = utterances_fts.rowid
-                 JOIN {meetings} m ON m.id = u.meeting_id
-                 WHERE 1 = 1"
-            ));
-            sql.transcript_match(q, text);
-            sql.person_filter(q, "u");
-            sql.meeting_filters(q, voices)?;
-            sql.push(" ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
-            sql.limit(Some(limit));
-
+            let sql = self.ranked_matches(q, text, "", None, limit, voices)?;
             let ids: Vec<i64> = {
                 let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
                 stmt.query_map(params_from_iter(sql.params.iter()), |r| r.get(0))

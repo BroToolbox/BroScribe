@@ -4432,7 +4432,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         }
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
@@ -4489,7 +4489,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
@@ -4647,7 +4647,7 @@ fn indexed_voice_reviews(
         Err(error) => return Err(error),
     };
     index
-        .read_snapshot(|| {
+        .read_snapshot_without_vectors(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
                 indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
