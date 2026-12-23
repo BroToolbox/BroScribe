@@ -274,6 +274,14 @@ pub struct KeptSamples {
 }
 
 impl KeptSamples {
+    /// A whole decoded track.
+    pub(crate) fn whole(samples: Vec<f32>) -> Self {
+        Self {
+            total: samples.len(),
+            parts: vec![(0..usize::MAX, samples)],
+        }
+    }
+
     fn keep(&mut self, samples: &[f32]) {
         let (from, to) = (self.total, self.total + samples.len());
         self.total = to;
@@ -323,6 +331,7 @@ fn parts_of(ranges: &[Range], offset_s: f64) -> Vec<Part<usize>> {
     crate::ranges::union(ranges.iter().map(|(a, b)| (a - offset_s, b - offset_s)))
         .into_iter()
         .map(|(a, b)| (a * rate) as usize..(b * rate).ceil() as usize)
+        .filter(|part| !part.is_empty())
         .collect()
 }
 
@@ -743,6 +752,8 @@ mod tests {
             }
             assert!(kept.part(32_000..32_001).is_err(), "not asked for");
         }
+        // Before the track starts there is nothing to decode.
+        assert!(parts_of(&[(2.0, 5.0)], 10.0).is_empty());
     }
 
     #[test]

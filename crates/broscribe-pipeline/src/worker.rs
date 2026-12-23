@@ -75,7 +75,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::centroid_of;
-use crate::audio::{KeptSamples, TARGET_RATE};
+use crate::audio::{KeptSamples, TARGET_RATE, decode_meeting_ranges, decode_meeting_track};
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
@@ -457,7 +457,7 @@ impl WorkerModels {
                 .ok()
         };
         let before = version_of(&path);
-        let mut wanted = ranges;
+        let mut another = false;
         if let Some(version) = before
             && let Some((cached_key, cached_samples)) = &self.decoded_track
             && cached_key.path == path
@@ -468,19 +468,19 @@ impl WorkerModels {
             if cached_samples.holds(ranges, source.offset_s) {
                 return Ok(Some(Arc::clone(cached_samples)));
             }
-            wanted = &[(f64::MIN, f64::MAX)];
+            another = true;
         }
         // Drop any previously cached track before decoding its replacement so
         // peak PCM memory never holds two full tracks concurrently.
         self.decoded_track = None;
-        let samples = Arc::new(crate::audio::decode_meeting_ranges(
-            lib,
-            decoders,
-            meeting,
-            source,
-            wanted,
-            &mut self.checked,
-        )?);
+        let checked = &mut self.checked;
+        let samples = Arc::new(if another {
+            KeptSamples::whole(decode_meeting_track(
+                lib, decoders, meeting, source, checked,
+            )?)
+        } else {
+            decode_meeting_ranges(lib, decoders, meeting, source, ranges, checked)?
+        });
         if let Some(version) = before
             && version_of(&path) == Some(version)
         {

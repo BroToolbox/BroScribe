@@ -843,7 +843,8 @@ impl Resample16k {
     }
 
     /// Forgets the samples converted so far: a sink that needs only parts of
-    /// a long stream copies them from [`Self::output`] first.
+    /// a long stream copies them from [`Self::output`] first. Not together
+    /// with [`Self::set_max_out_samples`], which counts only what is held.
     pub fn discard_output(&mut self) {
         self.discarded += self.out.len();
         self.out.clear();

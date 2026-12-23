@@ -451,9 +451,14 @@ pub(crate) fn confirmation_samples_in(
     let Some(plan) = confirmation_plan(meeting, speaker, person, excluded)? else {
         return Ok(Vec::new());
     };
-    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &plan)? else {
+    let ConfirmationPlan { turns, source } = &plan;
+    let path = resolve_confirmation_track_path(lib, meeting, source)?;
+    if !broscribe_core::cleanup::is_file(&path)? {
         return Ok(Vec::new());
-    };
+    }
+    let checked = &mut Default::default();
+    let audio =
+        crate::audio::decode_meeting_ranges(lib, decoders, meeting, source, turns, checked)?;
     embed_confirmation_plan(&audio, embedder, meeting, &plan)
 }
 
@@ -467,20 +472,6 @@ pub(crate) fn resolve_confirmation_track_path(
     } else {
         Ok(lib.meeting_dir(&meeting.id)?.join(&source.path))
     }
-}
-
-fn decode_confirmation_track(
-    lib: &Library,
-    decoders: &DecoderChain,
-    meeting: &Meeting,
-    ConfirmationPlan { turns, source }: &ConfirmationPlan,
-) -> Result<Option<KeptSamples>> {
-    let path = resolve_confirmation_track_path(lib, meeting, source)?;
-    if !broscribe_core::cleanup::is_file(&path)? {
-        return Ok(None);
-    }
-    let checked = &mut Default::default();
-    crate::audio::decode_meeting_ranges(lib, decoders, meeting, source, turns, checked).map(Some)
 }
 
 /// One embedding per range of `turns` (meeting time), read from the samples of
