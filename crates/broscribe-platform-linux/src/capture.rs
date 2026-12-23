@@ -751,7 +751,7 @@ fn mic_users_from_graph(
     links: &HashMap<u32, (u32, u32)>,
     clients: &HashMap<u32, HashMap<String, String>>,
 ) -> Result<Vec<MicUser>> {
-    let mut users = HashMap::<u32, [Option<&str>; 2]>::new();
+    let mut users = BTreeSet::new();
     for (id, node) in nodes {
         if node.running == Some(false)
             || node.properties.get("media.class").map(String::as_str) != Some("Stream/Input/Audio")
@@ -796,27 +796,21 @@ fn mic_users_from_graph(
         let Some(pid) = pid else {
             continue;
         };
-        // One stream of a process can lack what another one tells: each name
-        // comes from any of them, whatever order the map gives them in.
-        let names = users.entry(pid).or_default();
-        for (name, key) in names
-            .iter_mut()
-            .zip(["application.id", "application.process.binary"])
-        {
-            let told = process_property(node, clients, key);
-            *name = name.iter().copied().chain(told).min();
-        }
+        let name = process_property(node, clients, "application.id")
+            .or_else(|| process_property(node, clients, "application.process.binary"));
+        users.insert((pid, name));
     }
-    let mut users: Vec<_> = users
-        .into_iter()
-        .map(|(pid, [id, binary])| MicUser {
+    // Every name the streams of a process tell: a rule may know only one.
+    let named = |pid| users.iter().any(|&(p, name)| p == pid && name.is_some());
+    Ok(users
+        .iter()
+        .filter(|&&(pid, name)| name.is_some() || !named(pid))
+        .map(|&(pid, name)| MicUser {
             pid,
-            bundle_id: id.or(binary).map(str::to_owned),
+            bundle_id: name.map(str::to_owned),
             ..Default::default()
         })
-        .collect();
-    users.sort_by_key(|u| u.pid);
-    Ok(users)
+        .collect())
 }
 
 #[derive(Default)]
@@ -1488,36 +1482,36 @@ mod tests {
         assert_eq!(read(&nodes).unwrap(), []);
     }
 
-    /// Two streams of a call, one of which loses its `application.id`: the
-    /// other still tells it, whichever of them the map gives first.
+    /// Two streams of one process that name it differently. Each changes in
+    /// turn in the same map, so that its order cannot hide a lost name.
     #[test]
-    fn a_process_keeps_the_identity_that_one_of_its_streams_tells() {
-        let stream = |properties: &[(&str, &str)]| Node {
-            properties: properties
-                .iter()
-                .map(|&(k, v)| (k.into(), v.into()))
-                .collect(),
-            running: Some(true),
+    fn a_process_is_listed_under_every_name_its_streams_tell() {
+        let (id, binary) = ("application.id", "application.process.binary");
+        let stream = |class, tells: &[(&str, &str)]| {
+            let fixed = [("media.class", class), ("application.process.id", "42")];
+            let all = fixed.iter().chain(tells);
+            Node {
+                properties: all.map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                running: Some(true),
+            }
         };
+        let mut nodes = HashMap::from([1, 2, 3].map(|id| (id, stream("Audio/Source", &[]))));
         let links = HashMap::from([(10, (1, 2)), (11, (1, 3))]);
-        for binary in ["", "launcher"] {
-            for lost in [2, 3] {
-                let mut call = stream(&[
-                    ("media.class", "Stream/Input/Audio"),
-                    ("application.process.id", "424242"),
-                    ("application.id", "zoom"),
-                ]);
-                if !binary.is_empty() {
-                    let key = "application.process.binary".into();
-                    call.properties.insert(key, binary.into());
-                }
-                let source = stream(&[("media.class", "Audio/Source")]);
-                let mut nodes = HashMap::from([(1, source), (2, call.clone()), (3, call)]);
-                let changed = nodes.get_mut(&lost).unwrap();
-                changed.properties.remove("application.id");
+        let zoom = (binary, "zoom");
+        for (usual, other, list) in [
+            (&[(id, "zoom")][..], &[][..], "zoom"),
+            (&[zoom], &[zoom, (id, "org.example")], "org.example zoom"),
+            (&[(id, "zoom")], &[(id, "discord")], "discord zoom"),
+            (&[], &[], "(none)"),
+        ] {
+            for (kept, changed) in [(2, 3), (3, 2)] {
+                nodes.insert(kept, stream("Stream/Input/Audio", usual));
+                nodes.insert(changed, stream("Stream/Input/Audio", other));
                 let users = mic_users_from_graph(&nodes, &links, &HashMap::new()).unwrap();
-                let names: Vec<_> = users.iter().map(|u| u.bundle_id.as_deref()).collect();
-                assert_eq!(names, [Some("zoom")], "stream {lost}, binary {binary:?}");
+                let names = users
+                    .iter()
+                    .map(|u| u.bundle_id.as_deref().unwrap_or("(none)"));
+                assert_eq!(names.collect::<Vec<_>>().join(" "), list);
             }
         }
     }
