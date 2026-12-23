@@ -41,12 +41,12 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_recording_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.state_read(
+        self.command_read(
             &ctx,
             Command::Record {
                 action: RecordCmd::Status,
             },
-            "/recording",
+            None,
         )
         .await
     }
@@ -76,12 +76,12 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_daemon_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.state_read(
+        self.command_read(
             &ctx,
             Command::Daemon {
                 action: DaemonCmd::Status,
             },
-            "/state/recording",
+            None,
         )
         .await
     }
@@ -1243,12 +1243,9 @@ impl Server {
                         match subscription
                             .next_event_before(deadline.min(now + Duration::from_millis(100)))
                         {
-                            Ok(Some(mut event)) => {
-                                if let broscribe_ipc::Event::State(state) = &mut event {
+                            Ok(Some(event)) => {
+                                if let broscribe_ipc::Event::State(state) = &event {
                                     check_agent_library(lib.root(), state)?;
-                                    if let Some(recording) = &mut state.recording {
-                                        recording.calendar_title = None;
-                                    }
                                 }
                                 events.extend(crate::cmd::daemon::watch_event(&event)?)
                             }

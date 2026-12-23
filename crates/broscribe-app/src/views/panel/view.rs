@@ -2034,9 +2034,9 @@ impl RecordingPanel {
             move |this, value, _, window, cx| {
                 if value["status"] != "already_saved" {
                     this.old_notes.retain(|(old, _)| *old != session);
+                    this.old_notes_copied = false;
                     if this.last_shown_session.as_ref() == Some(&session) {
-                        let note = this.drafts.note.clone();
-                        note.update(cx, |note, cx| note.set_value("", window, cx));
+                        this.clear_unsent_drafts(window, cx);
                     }
                 }
                 let mut status = discard_outcome(&value);

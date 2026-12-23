@@ -159,8 +159,8 @@ pub(crate) fn resolve_for(s: &Shared, app: Option<&str>, again: bool) -> Option<
 }
 
 /// `again`: the call is under way, so its process is taken only when the mic
-/// alone proves it: one process, of an app that needs no window title (a
-/// browser holds the mic for any site).
+/// alone proves it: one process, by a rule that needs no window title and
+/// means one app (not any of several browsers).
 pub(crate) fn resolve(
     app: &str,
     rules: &DetectRules,
@@ -168,11 +168,14 @@ pub(crate) fn resolve(
     again: bool,
 ) -> Option<(String, u32)> {
     let rule = rules.app(app).or_else(|| rules.app_for_bundle(app))?;
-    if again && rule.needs_title() {
+    let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
+    let reader_of = |native: &str| readers.iter().find(|r| r.matches_app(native));
+    let mut apps = rule.bundle_ids.iter().filter_map(|id| reader_of(id));
+    let app = apps.next()?;
+    if again && (rule.needs_title() || apps.any(|other| other.id != app.id)) {
         return None;
     }
     let users = monitor.mic_users().ok()?;
-    let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
     let mut found = users.iter().filter_map(|u| {
         let native = rules.resolve_app_bundle(u)?;
         if !rule.matches_bundle(&native) {
@@ -180,7 +183,7 @@ pub(crate) fn resolve(
         }
         // macOS bundle ids, Linux application ids and Windows executable
         // names all select AX/AT-SPI/UIA rules; anything else gets no reader.
-        let reader = readers.iter().find(|r| r.matches_app(&native))?;
+        let reader = reader_of(&native)?;
         Some((reader.id.clone(), u.responsible_pid.unwrap_or(u.pid)))
     });
     let first = found.next()?;
@@ -697,6 +700,33 @@ mod tests {
                 Some((expected.to_owned(), 5000)),
                 "{helper}"
             );
+        }
+    }
+
+    /// Looked for again, a call is taken only by a rule that means one app,
+    /// also when a user's own rule for two browsers asks for no title.
+    #[test]
+    fn a_rule_for_several_apps_is_never_looked_for_again() {
+        use broscribe_platform::{MicUser, fakes::FakeMicUsageMonitor};
+        let mut rules = broscribe_detect::DetectRules::builtin().unwrap();
+        let own = r#"apps = [{ id = "meet", name = "Meet", policy = "auto",
+            bundle_ids = ["com.google.Chrome", "com.microsoft.edgemac"] }]"#;
+        rules.apply_override(own, "synthetic").unwrap();
+        for (app, native, found) in [
+            ("teams", "com.microsoft.teams2", true),
+            ("zoom", "us.zoom.xos", true),
+            ("discord", "discord.exe", true),
+            ("webex", "CiscoCollabHost.exe", true),
+            ("meet", "com.microsoft.edgemac", false),
+        ] {
+            let monitor = FakeMicUsageMonitor::new(vec![MicUser {
+                pid: 7,
+                bundle_id: Some(native.into()),
+                ..Default::default()
+            }]);
+            let again = resolve(app, &rules, &monitor, true);
+            assert_eq!(again.is_some(), found, "{app}");
+            assert!(resolve(app, &rules, &monitor, false).is_some(), "{app}");
         }
     }
 

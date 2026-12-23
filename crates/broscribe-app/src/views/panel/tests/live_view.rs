@@ -541,15 +541,31 @@ mod cases {
         note(visual, "First note");
         h.event(visual, recording("s2"));
         note(visual, "Second note");
+        visual.update(|window, cx| {
+            let tag = panel.read(cx).drafts.tag.clone();
+            tag.update(cx, |tag, cx| tag.set_value("synthetic", window, cx));
+        });
         discard(visual, "s2");
+        assert_eq!(
+            visual.update(|_, cx| panel.read(cx).drafts.tag.read(cx).value().to_string()),
+            ""
+        );
+        h.event(visual, recording("s3"));
+        note(visual, "Third note");
         let left = json!([stopped_entry("s1", None)]);
-        h.event(visual, daemon_state(Some("s3"), left, json!([])));
+        h.event(visual, daemon_state(Some("s4"), left, json!([])));
         assert_eq!(
             text(visual, "old-note"),
-            "Unsent note from an earlier recording: First note"
+            "Unsent note from an earlier recording: First note\nThird note"
         );
+        click(visual, "old-note-copy");
         discard(visual, "s1");
-        assert!(!shown(visual, "old-note"));
+        assert_eq!(
+            text(visual, "old-note"),
+            "Unsent note from an earlier recording: Third note"
+        );
+        // What was copied is not what is shown now.
+        assert_eq!(text(visual, "old-note-copy"), "Copy text");
     }
 
     /// Escape in an untitled recording's title field never focuses Discard.

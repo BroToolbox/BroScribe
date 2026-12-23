@@ -3,7 +3,7 @@
 //! named pipe; peers of another user never reach a connection). A slow
 //! connection never owns the capture path or another subscriber's queue.
 use crate::Daemon;
-use broscribe_ipc::{AgentBuild, AgentPing, Call, IpcError, Request, Response};
+use broscribe_ipc::{AgentBuild, AgentPing, Call, Event, IpcError, Request, Response};
 use broscribe_platform_native::{
     NativePlatform,
     ipc::{self, Connection, ConnectionReader, ConnectionWriter, Listener},
@@ -309,30 +309,31 @@ async fn serve_requests(
                 .await
                 .map_err(io::Error::other)?;
             for event in snapshot {
-                write
-                    .write_line(event.to_line().map_err(io::Error::other)?)
-                    .await?;
+                write.write_line(event_line(event, watch)?).await?;
             }
             while let Some(published) = tokio::select! {
                 published = sub.next_published() => published,
                 // A subscription is output-only. EOF wakes it even while idle.
                 _ = read.recv() => return Ok(()),
             } {
-                let framed = published.framed_line().map_err(io::Error::other)?;
-                write.write_framed_line(framed.as_bytes()).await?;
+                if watch {
+                    let event = published.event().clone();
+                    write.write_line(event_line(event, watch)?).await?;
+                } else {
+                    let framed = published.framed_line().map_err(io::Error::other)?;
+                    write.write_framed_line(framed.as_bytes()).await?;
+                }
                 // Events were dropped: the authoritative state, prompts and
                 // the current reader incarnation follow at once, so the
                 // client never keeps acting on what it missed.
-                if matches!(published.event(), broscribe_ipc::Event::Lagged { .. }) {
+                if matches!(published.event(), Event::Lagged { .. }) {
                     let d = daemon.clone();
                     let event = published.event().clone();
                     let resync = tokio::task::spawn_blocking(move || d.resync_after(&event))
                         .await
                         .map_err(io::Error::other)?;
                     for event in resync {
-                        write
-                            .write_line(event.to_line().map_err(io::Error::other)?)
-                            .await?;
+                        write.write_line(event_line(event, watch)?).await?;
                     }
                 }
             }
@@ -340,6 +341,15 @@ async fn serve_requests(
         }
     }
     Ok(())
+}
+
+/// The line of `event`, for a client that only looks (`watch`) or the app.
+fn event_line(event: Event, watch: bool) -> io::Result<String> {
+    let event = match event {
+        Event::State(state) if watch => Event::State(Box::new(state.without_calendar_title())),
+        event => event,
+    };
+    event.to_line().map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -440,6 +450,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(daemon.shared.bus.subscriber_count(), 0);
+    }
+
+    /// The calendar event's title is for the app: no reply and no stream of
+    /// a client that only looks has it.
+    #[tokio::test]
+    async fn only_the_app_is_told_the_calendar_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let ask = async |call| agent.handle(Request::new(call)).await.outcome.unwrap();
+        ask(Call::RecordStart(Default::default())).await;
+        if let Some(active) = broscribe_core::lock(&agent.shared.session).as_mut() {
+            active.calendar_title = Some("Synthetic sync".into());
+        }
+        for call in [Call::Status, Call::RecordStatus] {
+            assert!(!ask(call).await.to_string().contains("Synthetic sync"));
+        }
+        for watch in [false, true] {
+            let endpoint = ipc::Endpoint::new(temp.path());
+            let mut listener = Listener::bind(temp.path()).unwrap();
+            let (server_daemon, agent) = (agent.clone(), agent.clone());
+            let server = tokio::spawn(async move {
+                serve_connection(server_daemon, listener.accept().await.unwrap()).await
+            });
+            let titles = tokio::task::spawn_blocking(move || {
+                let second = std::time::Duration::from_secs(5);
+                let client = ipc::Client::connect_daemon(&endpoint, second);
+                let client = client.unwrap().unwrap();
+                let mut events = if watch {
+                    client.watch()
+                } else {
+                    client.subscribe()
+                }
+                .unwrap();
+                let mut state = || loop {
+                    let deadline = std::time::Instant::now() + second;
+                    if let Some(Event::State(state)) = events.next_event_before(deadline).unwrap() {
+                        break state.recording.unwrap().calendar_title;
+                    }
+                };
+                // The snapshot, then a published change.
+                let first = state();
+                agent.shared.publish_state();
+                [first, state()]
+            });
+            let expected = (!watch).then(|| "Synthetic sync".to_owned());
+            assert_eq!(titles.await.unwrap(), [expected.clone(), expected]);
+            server.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

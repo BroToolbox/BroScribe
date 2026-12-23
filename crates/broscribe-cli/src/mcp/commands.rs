@@ -278,23 +278,6 @@ impl Server {
         reply_value(self.run_command(ctx, command, input, false).await)
     }
 
-    /// A read of the agent's state, `recording` in it, without the calendar
-    /// event's title: the calendar tools give that one.
-    async fn state_read(
-        &self,
-        ctx: &RequestContext<RoleServer>,
-        command: Command,
-        recording: &str,
-    ) -> CallToolResult {
-        let mut value = self.run_command(ctx, command, None, false).await;
-        if let Ok(value) = &mut value
-            && let Some(Value::Object(recording)) = value.pointer_mut(recording)
-        {
-            recording.remove("calendar_title");
-        }
-        reply_value(value)
-    }
-
     async fn command_write(
         &self,
         ctx: &RequestContext<RoleServer>,

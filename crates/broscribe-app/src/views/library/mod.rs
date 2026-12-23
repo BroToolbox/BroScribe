@@ -165,7 +165,7 @@ impl NowRow {
         let active = panel.recording.as_ref()?;
         Some(Self {
             session: active.session_id.clone(),
-            title: active.title.clone(),
+            title: active.shown_title().map(str::to_owned),
             app: active.app.clone(),
             status: active.status,
         })
@@ -4766,7 +4766,8 @@ mod tests {
         daemon.update(&mut visual, |daemon, cx| {
             let active: RecordingState = serde_json::from_value(serde_json::json!({
                 "session_id":session, "status":"recording", "started_at":draft.started_at,
-                "elapsed_s":25.0, "app":"zoom", "title":"Synthetic draft", "health":{"tracks":[]}
+                "elapsed_s":25.0, "app":"zoom", "title":"Synthetic draft",
+                "calendar_title":"Synthetic sync", "health":{"tracks":[]}
             }))
             .unwrap();
             daemon.panel.recording = Some(active);
@@ -4778,7 +4779,7 @@ mod tests {
             assert_eq!(tree.read(tree.find("library-day-0")).1, "Now");
             assert_eq!(
                 tree.read(tree.find("library-now")).1,
-                "Synthetic draft, Recording, Zoom"
+                "Synthetic sync, Recording, Zoom"
             );
             assert_eq!(
                 tree.nodes
@@ -4789,8 +4790,10 @@ mod tests {
             );
         });
         daemon.update(&mut visual, |daemon, cx| {
-            daemon.panel.recording.as_mut().unwrap().status =
-                broscribe_ipc::RecordingStatus::Paused;
+            let recording = daemon.panel.recording.as_mut().unwrap();
+            recording.status = broscribe_ipc::RecordingStatus::Paused;
+            // Its calendar was switched off.
+            recording.calendar_title = None;
             cx.notify();
         });
         visual.update(|window, cx| {

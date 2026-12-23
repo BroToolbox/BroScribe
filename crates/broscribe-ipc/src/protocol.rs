@@ -945,8 +945,8 @@ pub struct RecordingState {
     /// The recording's own title: the user's, the one it was started with,
     /// or the call window's.
     pub title: Option<String>,
-    /// The title of the calendar event this recording matches now, unless
-    /// the user typed one: shown in place of `title`, never stored.
+    /// The matching calendar event's title, unless the user typed one: shown
+    /// in place of `title`, never stored, and told only to the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_title: Option<String>,
     /// Detected or chosen audio setup (design §5).
@@ -1441,6 +1441,14 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// The state for everyone but the app's own subscription.
+    pub fn without_calendar_title(mut self) -> Self {
+        if let Some(recording) = &mut self.recording {
+            recording.calendar_title = None;
+        }
+        self
+    }
+
     /// Projects this daemon state into per-session lookups for
     /// [`broscribe_core::activity::snapshot_with_recording_sessions`].
     ///

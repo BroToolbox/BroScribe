@@ -1791,7 +1791,7 @@ impl Daemon {
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
             )),
-            Call::Status => blocking(move || to_value(&s.state())).await,
+            Call::Status => blocking(move || to_value(&s.state().without_calendar_title())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
             Call::Subscribe | Call::Watch => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
@@ -1836,7 +1836,7 @@ impl Daemon {
             Call::RecordStop { session_id } => stop_recording(s, Some(session_id)).await,
             Call::RecordStatus => {
                 blocking(move || {
-                    let state = s.state();
+                    let state = s.state().without_calendar_title();
                     let mut reply = json!({ "recording": state.recording });
                     if !state.discard_left_in_place.is_empty() {
                         reply["discard_left_in_place"] = json!(state.discard_left_in_place);
