@@ -109,16 +109,24 @@ pub(crate) fn attributed_windows(
     groups
         .into_iter()
         .map(|g| {
-            let (first_i, first) = g[0];
+            let first = g[0].1;
             let last = g[g.len() - 1].1;
             let text = window_text(g.iter().map(|(_, s)| s.text.as_str()));
             Window {
                 id: window_id(&meeting.id, first.id, last.id),
                 speaker: shown(first),
-                person_id: attribution[first_i].person_id.clone(),
+                // Overlapping speech in the run names nobody; the rest agrees.
+                person_id: g
+                    .iter()
+                    .find_map(|(i, _)| attribution[*i].person_id.clone()),
                 segment_ids: g.iter().map(|(_, s)| s.id).collect(),
                 start: first.start,
-                end: g.iter().map(|(_, s)| s.end).fold(first.end, f64::max),
+                // Also after the start of a segment whose times are inverted:
+                // the index finds a window's segments by these bounds.
+                end: g
+                    .iter()
+                    .map(|(_, s)| s.end.max(s.start))
+                    .fold(first.end, f64::max),
                 text_sha256: sha256_hex(text.as_bytes()),
                 text,
             }

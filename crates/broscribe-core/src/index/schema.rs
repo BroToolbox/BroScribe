@@ -10,11 +10,15 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 19;
+pub const INDEX_SCHEMA_VERSION: u32 = 20;
 pub(super) const INDEX_V19_VERSION: u32 = 19;
 pub(super) const INDEX_V18_VERSION: u32 = 18;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
-pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
+/// The first layout whose upgrade indexes every meeting again.
+pub(super) const REINDEX_VERSION: u32 = 20;
+/// Mark of an upgrade whose meetings wait to be indexed again from their
+/// files; its value is the last meeting done, in ID order.
+pub(super) const MEETINGS_BACKFILL: &str = "meetings_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
 pub(super) const MANUAL_ACTIONS_DIGEST: &str = "manual_actions_digest";
@@ -52,6 +56,9 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 ///   replaces `actions_status` with `actions_status_due(status, due)`, and
 ///   adds `manual_actions_status_due(status, due)`; populated in place with
 ///   no rebuild needed.
+/// - 19 → 20 gives a line of uncorrected overlapping speech to nobody, and
+///   drops `keywords` and two unread indexes. The rows need the meeting files, so it marks
+///   [`MEETINGS_BACKFILL`]; the old rows answer until then.
 pub(super) const OLDEST_MIGRATABLE: u32 = 9;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -192,12 +199,6 @@ CREATE TABLE topics(
     topic_fold TEXT NOT NULL,
     UNIQUE(meeting_id, topic_fold)
 );
-CREATE TABLE keywords(
-    meeting_id TEXT NOT NULL,
-    keyword TEXT NOT NULL,
-    keyword_fold TEXT NOT NULL,
-    UNIQUE(meeting_id, keyword_fold)
-);
 CREATE TABLE decisions(
     meeting_id TEXT NOT NULL,
     decision_id TEXT NOT NULL,
@@ -267,7 +268,6 @@ const DATA_TABLES: &[&str] = &[
     "utterances",
     "enrichments",
     "topics",
-    "keywords",
     "decisions",
     "actions",
     "template_results",
@@ -303,10 +303,7 @@ const MEETING_INDEXES: &[(&str, &str)] = &[
     ("windows_text", "windows(text_sha256)"),
     ("utterances_meeting", "utterances(meeting_id, start_s)"),
     ("utterances_person", "utterances(person_id)"),
-    ("utterances_window", "utterances(window_id)"),
     ("enrichments_provider_model", "enrichments(provider, model)"),
-    ("topics_topic", "topics(topic_fold)"),
-    ("keywords_keyword", "keywords(keyword_fold)"),
     ("actions_status_due", "actions(status, due)"),
     ("person_meetings_meeting", "person_meetings(meeting_id)"),
 ];
@@ -575,11 +572,6 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
                 [],
             )?;
         }
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key,value) SELECT ?1,'1'
-             WHERE EXISTS(SELECT 1 FROM meetings WHERE source='import')",
-            [IMPORT_KIND_BACKFILL],
-        )?;
     }
     if from < INDEX_V18_VERSION {
         // `CREATE INDEX IF NOT EXISTS` keeps existing definitions, so drop
@@ -604,6 +596,18 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              SELECT 'meeting', meeting_id, rowid FROM meetings_fts;
              INSERT OR IGNORE INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
              SELECT 'enrichment', meeting_id, rowid FROM enrichment_fts;",
+        )?;
+    }
+    if from < REINDEX_VERSION {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS utterances_window;
+             DROP INDEX IF EXISTS topics_topic;
+             DROP TABLE IF EXISTS keywords;",
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) SELECT ?1, ''
+             WHERE EXISTS(SELECT 1 FROM meetings)",
+            [MEETINGS_BACKFILL],
         )?;
     }
     create_indexes(conn, MEETING_INDEXES)?;
@@ -638,12 +642,12 @@ pub(super) struct PendingBackfill {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_actions: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub import_kind: bool,
+    pub meetings: bool,
 }
 
 impl PendingBackfill {
     pub(super) fn any(self) -> bool {
-        self.people_crm || self.manual_actions || self.import_kind
+        self.people_crm || self.manual_actions || self.meetings
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -668,7 +672,7 @@ pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
 /// Clears every upgrade mark (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM meta WHERE key IN ('review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'import_kind_backfill')",
+        "DELETE FROM meta WHERE key IN ('review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'meetings_backfill')",
         [],
     )
     .map_err(db)?;

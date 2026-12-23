@@ -310,8 +310,10 @@ impl IndexHealth {
         self.backfill.people_crm
     }
 
-    pub fn needs_import_kind_backfill(&self) -> bool {
-        self.backfill.import_kind
+    /// Whether meetings an older layout wrote wait for
+    /// [`Index::backfill_meetings`].
+    pub fn needs_meeting_backfill(&self) -> bool {
+        self.backfill.meetings
     }
 
     pub fn needs_manual_actions(&self) -> bool {
@@ -369,10 +371,10 @@ impl IndexRepairScope {
             return Err(changed("The search index now needs an upgrade backfill."));
         }
         if !self.health.rebuild
-            && !self.health.needs_import_kind_backfill()
-            && current.health.needs_import_kind_backfill()
+            && !self.health.needs_meeting_backfill()
+            && current.health.needs_meeting_backfill()
         {
-            return Err(changed("Imported recordings now need index repair."));
+            return Err(changed("Saved meetings now need index repair."));
         }
         if !self.health.rebuild
             && !self.health.needs_manual_actions()
@@ -1205,12 +1207,12 @@ impl Index {
 
     pub fn repair_scope(lib: &Library) -> Result<IndexRepairScope> {
         let mut health = Self::health_for(lib)?;
-        if health.needs_import_kind_backfill() {
-            // Include the imported files in the same digest and narrowing
-            // checks as pending meeting repairs, without double-counting.
-            health
-                .meetings
-                .extend(Self::open_unmigrated(lib.root())?.imported_ids()?);
+        if health.needs_meeting_backfill() {
+            // Include their files in the same digest and narrowing checks as
+            // pending meeting repairs, without double-counting.
+            for (id, _) in Self::open_unmigrated(lib.root())?.backfill_rows(usize::MAX)? {
+                health.meetings.insert(MeetingId::parse(&id)?);
+            }
         }
         let lookup = (!health.rebuild && !health.meetings.is_empty())
             .then(|| lib.meeting_lookup_for_repair(&mut Vec::new()))
@@ -1277,15 +1279,62 @@ impl Index {
         })
     }
 
-    fn imported_ids(&self) -> Result<BTreeSet<MeetingId>> {
+    /// The next meetings (ID and folder) of a [`Self::backfill_meetings`].
+    fn backfill_rows(&self, limit: usize) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM meetings WHERE source='import'")
+            .prepare(
+                "SELECT id, dir FROM meetings
+                 WHERE id > coalesce((SELECT value FROM meta WHERE key = ?1), '')
+                 ORDER BY id LIMIT ?2",
+            )
             .map_err(db)?;
-        stmt.query_map([], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .map(|row| MeetingId::parse(&row.map_err(db)?))
-            .collect()
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        stmt.query_map(params![schema::MEETINGS_BACKFILL, limit], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)
+    }
+
+    /// Indexes again, from their files, the next `limit` meetings that an
+    /// older layout wrote, and returns how many it could. Each call is one
+    /// commit that also remembers how far it got, so the caller can let the
+    /// library go in between and an interruption costs one call. A meeting it
+    /// cannot read keeps its rows and is listed for [`Self::repair_pending`].
+    pub fn backfill_meetings(tx: &WriteTx<'_>, limit: usize) -> Result<usize> {
+        let lib = tx.library();
+        if !Self::health(lib.root())?.needs_meeting_backfill() {
+            return Ok(0);
+        }
+        let mut index = Self::open(lib.root())?;
+        let next = index.backfill_rows(limit)?;
+        let mut unread = PendingRepair::default();
+        let t = index.write_tx()?;
+        for (id, dir) in &next {
+            match lib.load_meeting_without_words_at(&lib.root().join(dir)) {
+                Ok(meeting) if meeting.id.as_str() == id => {
+                    write_meeting(&t, &meeting, dir)?;
+                }
+                _ => unread.insert(&IndexItem::Meeting(MeetingId::parse(id)?)),
+            }
+        }
+        match next.last() {
+            Some((last, _)) if next.len() == limit => {
+                t.execute(
+                    "UPDATE meta SET value = ?2 WHERE key = ?1",
+                    [schema::MEETINGS_BACKFILL, last],
+                )
+                .map_err(db)?;
+            }
+            _ => schema::clear_backfill(&t, schema::MEETINGS_BACKFILL)?,
+        }
+        schema::bump_revision(&t)?;
+        // Readers need the unread IDs before SQLite moves the mark past them.
+        unread.record_skipped(lib.root())?;
+        t.commit().map_err(db)?;
+        Ok(next.len() - unread.meetings.len())
     }
 
     /// Known meetings whose canonical writes still need index repair.
@@ -1316,7 +1365,7 @@ impl Index {
     pub fn repair_pending(tx: &mut WriteTx<'_>) -> Result<RepairReport> {
         let lib = tx.library().clone();
         let root = lib.root();
-        let health = Self::health_for(&lib)?;
+        let mut health = Self::health_for(&lib)?;
         let mut report = RepairReport::default();
         if !health.needs_maintenance() {
             return Ok(report);
@@ -1328,9 +1377,14 @@ impl Index {
             )?);
             return Ok(report);
         }
+        if health.needs_meeting_backfill() {
+            report.meetings = Self::backfill_meetings(tx, usize::MAX)?;
+            // What it could not read is listed now.
+            health = Self::health_for(&lib)?;
+        }
         let mut unfinished = tx.finish_listed_saves(&health.meetings);
         let mut branch_errors = Vec::new();
-        let lookup = (!health.meetings.is_empty() || health.needs_import_kind_backfill())
+        let lookup = (!health.meetings.is_empty())
             .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
             .transpose()?;
         let complete_scan = branch_errors.is_empty();
@@ -1371,43 +1425,6 @@ impl Index {
             for person in &loaded_people {
                 repaired.insert(IndexItem::Person(person.id.clone()));
             }
-        }
-        if health.backfill.import_kind {
-            // Only a new column needs filling. Ordinary pending entries go
-            // through the complete repair below (including missing folders).
-            let ids = index.imported_ids()?;
-            let lookup = lookup
-                .as_ref()
-                .expect("import backfill needs meeting lookup");
-            let mut skipped = PendingRepair::default();
-            let mut updates = Vec::new();
-            for id in ids.difference(&health.meetings) {
-                match lookup.find_without_segments(id) {
-                    Ok((_, m)) => updates.push((id, m.import_kind)),
-                    Err(error) => {
-                        skipped.meetings.insert(id.clone());
-                        report.skipped.push(SkippedFile {
-                            path: root.join(id.as_str()),
-                            error: error.to_string(),
-                        });
-                    }
-                }
-            }
-            let t = index.write_tx()?;
-            for (id, kind) in &updates {
-                t.execute(
-                    "UPDATE meetings SET import_kind=?1 WHERE id=?2",
-                    params![kind.as_str(), id.as_str()],
-                )
-                .map_err(db)?;
-            }
-            if !updates.is_empty() {
-                schema::bump_revision(&t)?;
-            }
-            schema::clear_backfill(&t, schema::IMPORT_KIND_BACKFILL)?;
-            skipped.record_skipped(root)?;
-            t.commit().map_err(db)?;
-            report.meetings += updates.len();
         }
         if health.backfill.people_crm {
             backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
@@ -1957,15 +1974,13 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
-                    import_kind: if v < schema::IMPORT_KIND_VERSION {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM meetings WHERE source='import')",
-                            [],
-                            |row| row.get(0),
-                        )
+                    meetings: if v < schema::REINDEX_VERSION {
+                        conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
+                            row.get(0)
+                        })
                         .map_err(db)?
                     } else {
-                        schema::has_mark(&conn, schema::IMPORT_KIND_BACKFILL)?
+                        schema::has_mark(&conn, schema::MEETINGS_BACKFILL)?
                     },
                     manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
                         || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
@@ -2602,7 +2617,13 @@ fn prepare_meeting_data(
     rel_dir: String,
     with_attr_rev: bool,
 ) -> Result<PreparedMeetingData> {
-    let attribution = crate::ops::effective_attribution(m);
+    let mut attribution = crate::ops::effective_attribution(m);
+    for (who, seg) in attribution.iter_mut().zip(&m.segments) {
+        // As the transcript shows it. The windows stay the same ones.
+        if crate::transcript::is_unattributed(!seg.speech_overlap.is_empty(), who.line_person()) {
+            who.person_id = None;
+        }
+    }
     let windows = windows::attributed_windows(m, &attribution);
     let window_rev = window_revision(&windows);
     let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))

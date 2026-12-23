@@ -25,6 +25,7 @@ use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
 use crate::schema::{Assignment, ImportKind, ProcessingStatus, Source, sha256_hex};
+use crate::transcript::OVERLAP_LABEL;
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 
 /// Marks around matched terms in snippets.
@@ -444,7 +445,12 @@ const HAS_SUMMARY: &str = "EXISTS (SELECT 1 FROM enrichments e WHERE e.meeting_i
 /// its indexed `Unknown (mic)` label. Numbered fallbacks come from the speaker
 /// ID so cached labels from earlier versions use the current display format.
 fn hit_columns() -> String {
-    let name = display_name_sql("p");
+    // A named speaker's line without a person is uncorrected overlapping speech.
+    let name = format!(
+        "coalesce({}, CASE WHEN u.person_id IS NULL AND s.person_id IS NOT NULL
+             AND s.assignment IN ('confirmed', 'auto') THEN '{OVERLAP_LABEL}' END)",
+        display_name_sql("p")
+    );
     format!(
         "SELECT m.id, m.title, m.started_at, u.segment_id, u.speaker_id,
                 {name}, coalesce(s.label = 'Unknown (mic)', 0), u.start_s, u.end_s, u.window_id, "
@@ -472,6 +478,12 @@ fn hit_joins(meetings: &str) -> String {
 /// The names [`hit_columns`] needs, also after `meetings m CROSS JOIN utterances u`.
 const HIT_NAMES: &str = " LEFT JOIN people p ON p.id = u.person_id
     LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id";
+
+/// Joins window `w` to its utterances `u` through the time index. The ID
+/// decides: windows of two tracks overlap. A window an older layout wrote
+/// can end before it starts.
+pub(super) const WINDOW_LINES: &str = "u.meeting_id = w.meeting_id
+    AND u.start_s BETWEEN w.start_s AND max(w.start_s, w.end_s) AND u.window_id = w.id";
 
 /// One row of [`hit_columns`] plus the snippet.
 type RawHit = (
@@ -1019,7 +1031,7 @@ impl Index {
     /// audio indexed as a meeting. Resolve just those imports from disk.
     fn import_kind_fallback(&self) -> Result<Option<crate::Library>> {
         if self.version < super::schema::IMPORT_KIND_VERSION
-            || super::schema::has_mark(&self.conn, super::schema::IMPORT_KIND_BACKFILL)?
+            || super::schema::has_mark(&self.conn, super::schema::MEETINGS_BACKFILL)?
         {
             return crate::Library::open_existing(&self.lib_root).map(Some);
         }
@@ -2039,12 +2051,14 @@ impl Index {
         Ok(out)
     }
 
-    /// The window's longest segment (its whole text as the snippet).
-    fn longest_segment(&self, window: &str) -> Result<Option<SearchHit>> {
+    /// The window's longest segment (its whole text as the snippet), one of
+    /// its person's when it has one.
+    pub(super) fn longest_segment(&self, window: &str) -> Result<Option<SearchHit>> {
         let sql = format!(
-            "{}u.text FROM utterances u{}
-             WHERE u.window_id = ?1
-             ORDER BY (u.end_s - u.start_s) DESC, u.start_s, u.segment_id
+            "{}u.text FROM windows w CROSS JOIN utterances u{}
+             WHERE w.id = ?1 AND {WINDOW_LINES}
+             ORDER BY u.person_id IS NOT w.person_id, (u.end_s - u.start_s) DESC,
+                      u.start_s, u.segment_id
              LIMIT 1",
             hit_columns(),
             hit_joins("meetings"),
@@ -2134,15 +2148,15 @@ impl Index {
                  SELECT w.meeting_id, w.id, w.text_sha256, u.text
                  FROM missing x
                  CROSS JOIN windows w ON w.text_sha256 = x.text_sha256
-                 CROSS JOIN utterances u ON u.window_id = w.id
+                 CROSS JOIN utterances u ON {WINDOW_LINES}
                  ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id"
             ));
             sql
         } else {
-            let mut sql = Sql::new(
+            let mut sql = Sql::new(format!(
                 "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-                 CROSS JOIN utterances u ON u.window_id = w.id",
-            );
+                 CROSS JOIN utterances u ON {WINDOW_LINES}"
+            ));
             let empty = sql.bind(sha256_hex(b""));
             sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
             if let Some(id) = meeting {

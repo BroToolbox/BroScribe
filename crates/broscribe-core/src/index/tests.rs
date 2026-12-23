@@ -2193,6 +2193,12 @@ fn downgrade_to_v13(lib: &Library) {
     conn.execute_batch(
         "ALTER TABLE people DROP COLUMN company;
          ALTER TABLE people DROP COLUMN role;
+         CREATE INDEX IF NOT EXISTS utterances_window ON utterances(window_id);
+         CREATE INDEX IF NOT EXISTS topics_topic ON topics(topic_fold);
+         CREATE TABLE IF NOT EXISTS keywords(
+             meeting_id TEXT NOT NULL, keyword TEXT NOT NULL, keyword_fold TEXT NOT NULL,
+             UNIQUE(meeting_id, keyword_fold));
+         CREATE INDEX IF NOT EXISTS keywords_keyword ON keywords(keyword_fold);
          UPDATE meta SET value = '13' WHERE key = 'schema_version';",
     )
     .unwrap();
@@ -2466,6 +2472,7 @@ fn search_people_page_matches_company_and_role_folded() {
     assert_eq!(cross_field.items[0].id, pid(ANA));
 }
 
+mod layout_20;
 mod paging;
 mod relations;
 mod templates;
@@ -2537,7 +2544,7 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
         .unwrap();
     crate::library::reset_read_counters();
     let preview = Index::repair_scope(&lib).unwrap();
-    assert!(preview.health.needs_import_kind_backfill());
+    assert!(preview.health.needs_meeting_backfill());
     assert!(preview.health.meetings.contains(&m.id));
     {
         let legacy = Index::open_unmigrated(lib.root()).unwrap();

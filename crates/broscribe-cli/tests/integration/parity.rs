@@ -2666,11 +2666,11 @@ fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     assert_eq!(rows(&cli_hit, "people").len(), 1);
     assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
     assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");
-    // A People read only refreshes profiles. The imported meetings in this
-    // fixture still need their kind read from the canonical files.
+    // A People read only refreshes profiles. The meetings still wait to be
+    // indexed again from their files.
     let check = f.cli_ok(&["library", "check"]);
     assert_eq!(check["index"]["profile_backfill"], false);
-    assert_eq!(check["index"]["import_kind_backfill"], true);
+    assert_eq!(check["index"]["meetings_backfill"], true);
     assert_eq!(check["clean"], false);
     f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
     assert_eq!(f.cli_ok(&["library", "check"])["clean"], json!(true));

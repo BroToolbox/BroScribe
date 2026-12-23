@@ -938,8 +938,8 @@ fn index_flags(value: &mut Value, health: &IndexHealth) {
         value["backfill_pending"] = json!(true);
         value["profile_backfill"] = json!(health.needs_profile_backfill());
     }
-    if health.needs_import_kind_backfill() {
-        value["import_kind_backfill"] = json!(true);
+    if health.needs_meeting_backfill() {
+        value["meetings_backfill"] = json!(true);
     }
     if health.needs_manual_actions() {
         value["manual_actions"] = json!(true);

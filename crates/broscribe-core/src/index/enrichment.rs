@@ -1,5 +1,5 @@
 //! Generated-content rows (plan M2 §2, §9.5, §10.2, §10.11; design §7.1):
-//! the meeting's summary, topics, keywords, decisions and actions, its
+//! the meeting's summary, topics, decisions and actions, its
 //! template results (`template_results`, index version 6), plus
 //! `enrichment_fts` (`kind` = `summary`, `decision`, `action` or
 //! `template`).
@@ -38,7 +38,6 @@ use crate::{Error, MeetingId, PersonId, Result, SpeakerId};
 pub(super) const TABLES: &[&str] = &[
     "enrichments",
     "topics",
-    "keywords",
     "decisions",
     "actions",
     "template_results",
@@ -273,20 +272,6 @@ pub(super) fn write_rows(
             )
             .map_err(db)?;
         for label in &e.topics {
-            let folded = fold(label);
-            if !folded.is_empty() {
-                stmt.execute(params![id, label.trim(), folded])
-                    .map_err(db)?;
-            }
-        }
-    }
-    if !e.keywords.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO keywords(meeting_id, keyword, keyword_fold) VALUES (?1, ?2, ?3)",
-            )
-            .map_err(db)?;
-        for label in &e.keywords {
             let folded = fold(label);
             if !folded.is_empty() {
                 stmt.execute(params![id, label.trim(), folded])

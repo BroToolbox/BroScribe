@@ -161,7 +161,7 @@ pub enum Who {
 
 /// Overlapping speech that nobody corrected: nobody can tell whose words these
 /// are, so they are no speaker's and no person's.
-fn is_unattributed(overlapping_speech: bool, line_person: Option<&PersonId>) -> bool {
+pub(crate) fn is_unattributed(overlapping_speech: bool, line_person: Option<&PersonId>) -> bool {
     overlapping_speech && line_person.is_none()
 }
 
