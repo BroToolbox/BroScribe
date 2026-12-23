@@ -534,7 +534,8 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
 fn write_key_enum(code: &mut String, name: &str, items: &[(&str, String)]) {
     code.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n");
     code.push_str("#[allow(clippy::enum_variant_names)]\n");
-    let _ = writeln!(code, "pub enum {name} {{");
+    // Crate-private, so the `dead_code` lint names every key that shipping code never uses.
+    let _ = writeln!(code, "pub(crate) enum {name} {{");
     for (_, variant) in items {
         let _ = writeln!(code, "    {variant},");
     }

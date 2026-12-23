@@ -15754,8 +15754,10 @@ mod tests {
                     brace += 1;
                     saw_brace = true;
                 }
+                // The enclosing block ends here, after a test-only field without a `;`.
+                b'}' if paren == 0 && bracket == 0 && brace == 0 => return j,
                 b'}' if paren == 0 && bracket == 0 => {
-                    brace = brace.saturating_sub(1);
+                    brace -= 1;
                     if brace == 0 && saw_brace && !saw_top_eq {
                         return j + 1;
                     }
@@ -17923,8 +17925,12 @@ mod tests {\n\
 }\n\
 #[cfg(test)]\n\
 fn few() -> impl Iterator<Item = u8> { once(1) }\n\
+struct S {\n\
+    #[cfg(test)]\n\
+    fake: u8,\n\
+}\n\
 fn late() -> String { format!(\"{error}\") }\n";
-        assert_eq!(raw_errors_in(&shipping_text(source)), [(8, "{error}")]);
+        assert_eq!(raw_errors_in(&shipping_text(source)), [(12, "{error}")]);
     }
 
     #[gpui::test]
