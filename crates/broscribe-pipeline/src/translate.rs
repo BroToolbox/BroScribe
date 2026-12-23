@@ -35,7 +35,7 @@
 //! - One queue job per (meeting, language) ([`TRANSLATE_KIND`],
 //!   `queue::translate_job_key`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -615,6 +615,13 @@ fn translate_published(
     if source_fingerprint(&meeting) != input.source_fingerprint {
         return Err(stale_translation());
     }
+    // A reply names lines by ID, so two with one ID could swap their texts.
+    let ids: HashSet<u32> = meeting.segments.iter().map(|s| s.id).collect();
+    if ids.len() < meeting.segments.len() {
+        return Err(Error::InvalidInput(format!(
+            "{meeting_id} has several lines with the same ID, so it cannot be translated"
+        )));
+    }
     let saved = (meeting.translations.get(&input.lang))
         .filter(|t| t.destination.is_some() && t.destination == input.provider_confirmation);
     let lookup = saved.map(Lookup::new);
@@ -637,15 +644,14 @@ fn translate_published(
     let mut by_id: BTreeMap<u32, String> = BTreeMap::new();
     let mut attempts = Vec::new();
     let mut issues = Vec::new();
-    // The model of every reply.
+    // The model every reply reported, if it did.
     let mut models = Vec::new();
-    let mut reuse = false;
     // The lines that changed, then the others: these only when no line changed
     // (the user wants a fresh translation) or another model answered, since
     // the stored credit names one model for every line.
     for unchanged in [false, true] {
         let units = units(&meeting, |s| kept(s).is_some() == unchanged);
-        if reuse || units.is_empty() {
+        if units.is_empty() {
             continue;
         }
         let chunks = plan(&units);
@@ -669,7 +675,7 @@ fn translate_published(
                 check_translation(v, &expected)
             })
             .map_err(|e| go_on().err().unwrap_or(e))?;
-            models.push(out.reported_model.or(out.requested_model));
+            models.push(out.reported_model);
             attempts.extend(out.attempts);
             issues.extend(out.issues);
             for piece in out.value.segments {
@@ -681,14 +687,17 @@ fn translate_published(
                 whole.push_str(&piece.text);
             }
         }
-        reuse = saved.is_some_and(|t| models.iter().all(|m| *m == t.model));
+        if saved.is_some_and(|t| models.iter().all(|m| *m == t.model)) {
+            break;
+        }
     }
     go_on()?;
-    let Some(model) = models.first().cloned() else {
+    let Some(reported) = models.first().cloned() else {
         return Err(Error::InvalidInput(format!(
             "{meeting_id} has no transcript text to translate"
         )));
     };
+    let model = reported.or_else(|| providers[0].model().map(str::to_owned));
 
     let segments: Vec<TranslatedSegment> = meeting
         .segments

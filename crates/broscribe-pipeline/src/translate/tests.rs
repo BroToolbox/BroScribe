@@ -308,19 +308,20 @@ fn requests_are_bounded_and_oversized_segments_are_reassembled() {
 
 #[test]
 fn translating_again_sends_only_the_lines_that_changed() {
-    /// Reports `models` in turn, then the last one for every reply.
+    /// Asked for the first of `models`. Its replies report them in turn, then
+    /// the last one; "" is none.
     struct Reporting<'a>(Echo, &'a [&'a str]);
     impl LlmProvider for Reporting<'_> {
         fn id(&self) -> &str {
             "fake"
         }
         fn model(&self) -> Option<&str> {
-            None
+            Some(self.1[0]).filter(|m| !m.is_empty())
         }
         fn complete_json(&self, prompt: &str, schema: &Value, t: Duration) -> Result<Completion> {
             let mut out = self.0.complete_json(prompt, schema, t)?;
             let reply = self.0.inner.calls().min(self.1.len()) - 1;
-            out.reported_model = Some(self.1[reply].into());
+            out.reported_model = Some(self.1[reply].into()).filter(|m: &String| !m.is_empty());
             Ok(out)
         }
     }
@@ -381,6 +382,33 @@ fn translating_again_sends_only_the_lines_that_changed() {
     assert_eq!((sent.len(), saved.destination), (2 + 12, None));
     assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 13);
     assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 1);
+    // A reply that names no model may come from another one than asked for.
+    let (sent, saved) = correct(0..41, "server-b", &["m3", ""]);
+    assert_eq!((sent.len(), saved.destination), (2 + 12, None));
+    // No reply ever names one, and none was asked for: nothing differs.
+    assert_eq!(correct(9..10, "server-b", &[""]).0.len(), 13);
+    assert_eq!(correct(9..10, "server-b", &[""]).0.len(), 1);
+}
+
+#[test]
+fn lines_with_one_id_are_refused_before_anything_is_sent() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let (out, lease) = run_job(&fx, &job, &Echo::new());
+    out.unwrap();
+    lease.release(&fx.lib).unwrap();
+    let mut meeting = fx.lib.load_meeting(&id).unwrap();
+    meeting.segments.push(seg(1, Some(2), 30.0, "No."));
+    fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert_eq!(out.unwrap_err().code(), "invalid_input");
+    assert_eq!(llm.inner.calls(), 0);
+    let after = fx.lib.load_meeting(&id).unwrap();
+    assert_eq!(after.translations, meeting.translations);
 }
 
 #[test]
