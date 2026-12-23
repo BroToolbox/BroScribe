@@ -19,8 +19,8 @@ use super::{meeting_id, speaker_id};
 use crate::args::parse_clock;
 use crate::cli::{MeetingsArgs, SearchArgs, SearchInArg, SearchModeArg, TranscriptArgs};
 use crate::query::{
-    SearchFilters, enrichment_view, page_request, page_value, provenance, resolve_at, search_query,
-    template_hits,
+    SearchFilters, TranscriptPage, enrichment_view, page_request, page_value, provenance,
+    resolve_at, search_query, template_hits,
 };
 use crate::{Ctx, to_value};
 
@@ -679,7 +679,7 @@ fn segment_value(
 /// replaces the line's text in `shown`, and `values` (the JSON of the same
 /// segments, in order) gain `translation`, or `translation_stale` for a line
 /// edited, split or retimed since. Returns how many were stale.
-fn apply_translation<'m>(
+pub(crate) fn apply_translation<'m>(
     view: &translation::View<'m>,
     shown: &mut [TranscriptSegment<'m>],
     values: Option<&mut Vec<Value>>,
@@ -707,10 +707,11 @@ fn apply_translation<'m>(
     stale
 }
 
-/// `transcript <meeting> [--speaker S|person|label] [--from] [--to]`: the
-/// core transcript projection (order, attribution, labels and filters are
-/// `broscribe_core::transcript`'s). JSON lists segments (the IDs `transcript attribute`
-/// takes); text shows merged lines with names written plain.
+/// `transcript <meeting> [--speaker S|person|label] [--from] [--to]
+/// [--offset N] [--limit N]`: the core transcript projection (order,
+/// attribution, labels and filters are `broscribe_core::transcript`'s). JSON
+/// lists segments (the IDs `transcript attribute` takes); text shows merged
+/// lines with names written plain.
 pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -735,7 +736,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         from_s: a.from.as_deref().map(parse_clock).transpose()?,
         to_s: a.to.as_deref().map(parse_clock).transpose()?,
     };
-    let segments = transcript::transcript(&m, &people, &filter);
+    let mut segments = transcript::transcript(&m, &people, &filter);
     if a.find_stdin {
         let query = ctx.input_text("transcript --find-stdin")?;
         let query = broscribe_core::names::fold_search_text(query.trim());
@@ -772,7 +773,8 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         .as_deref()
         .map(|lang| translation::View::new(&m, lang))
         .transpose()?;
-    let mut shown = segments;
+    let page = TranscriptPage::new(segments.len(), a.offset, a.limit);
+    let shown = &mut segments[page.rows.clone()];
     if ctx.json {
         let segments_by_id: Option<
             std::collections::HashMap<u32, &broscribe_core::schema::Segment>,
@@ -794,8 +796,9 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
             "bookmarks": m.bookmarks,
             "notes": m.notes,
         });
+        page.describe(&mut value);
         if let Some(view) = &view {
-            let stale = apply_translation(view, &mut shown, value["segments"].as_array_mut());
+            let stale = apply_translation(view, shown, value["segments"].as_array_mut());
             value["translation"] = view.header(shown.iter().map(|s| s.segment_id));
             if stale > 0 {
                 ctx.note(format!(
@@ -806,15 +809,19 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         return ctx.emit_json(value);
     }
     if let Some(view) = &view {
-        let stale = apply_translation(view, &mut shown, None);
+        let stale = apply_translation(view, shown, None);
         if stale > 0 {
             ctx.note(format!(
                 "note: {stale} line(s) changed since the translation and are shown in the original language"
             ));
         }
     }
-    for line in transcript::merge_lines(&shown) {
+    for line in transcript::merge_lines(shown) {
         writeln!(ctx.out, "{}", line.display(NameStyle::Plain))
+            .map_err(|e| Error::io("writing output", e))?;
+    }
+    if let Some(next) = page.next_offset() {
+        writeln!(ctx.out, "More: run again with --offset {next}")
             .map_err(|e| Error::io("writing output", e))?;
     }
     Ok(())

@@ -4574,3 +4574,131 @@ fn mixed_voice_naming_counts_agree_across_cli_mcp_and_core_fallbacks() {
     ops::with_index(&lib, |tx, _| Index::rebuild(tx).map(|_| ())).unwrap();
     check_surfaces("rebuilt");
 }
+
+/// F06: an agent reading a long meeting asks for pages and for compact text.
+/// Both front ends cut the same segments, after the filters, and print the
+/// same lines.
+#[test]
+fn transcript_pages_and_compact_text_match_between_cli_and_mcp() {
+    use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let lib = Library::open(f.lib()).unwrap();
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(&f.ids[0])?;
+        // S2 speaks on: segments 1 to 3 are one shown line.
+        for n in 2..4u32 {
+            let mut next = m.segments[1].clone();
+            next.id = n;
+            next.start = f64::from(n) * 5.0;
+            next.end = next.start + 4.0;
+            next.text = format!("Synthetic point {n}");
+            m.segments.push(next);
+        }
+        let mut segments: Vec<TranslatedSegment> = m
+            .segments
+            .iter()
+            .map(|s| TranslatedSegment {
+                segment_id: s.id,
+                track: s.track.clone(),
+                start: s.start,
+                end: s.end,
+                source_text_sha256: sha256_hex(s.text.as_bytes()),
+                text: format!("es:{}", s.text),
+            })
+            .collect();
+        segments[3].source_text_sha256 = sha256_hex(b"before an edit");
+        let translation = TranscriptTranslation {
+            target_lang: "es".into(),
+            provider: "synthetic".into(),
+            model: None,
+            translated_at: broscribe_core::schema::now(),
+            source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+            segments,
+        };
+        m.translations.insert("es".into(), translation);
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+
+    // (CLI flags, MCP arguments, segments, next offset, text)
+    let cases = [
+        (
+            vec!["--limit", "2"],
+            json!({ "limit": 2 }),
+            json!([0, 1]),
+            json!(2),
+            "[00:00:00] Voice 1: We should ship the pricing memo number 0\n\
+             [00:00:05] Voice 2: Agreed the roadmap looks good for item 0",
+        ),
+        (
+            vec!["--offset", "2", "--limit", "2", "--translation", "es"],
+            json!({ "offset": 2, "limit": 2, "translation": "es" }),
+            json!([2, 3]),
+            Value::Null,
+            "[00:00:10] Voice 2: es:Synthetic point 2 Synthetic point 3",
+        ),
+        (
+            vec!["--speaker", "S2", "--offset", "1", "--limit", "1"],
+            json!({ "speaker": "S2", "offset": 1, "limit": 1 }),
+            json!([2]),
+            json!(2),
+            "[00:00:10] Voice 2: Synthetic point 2",
+        ),
+        (
+            vec!["--offset", "9"],
+            json!({ "offset": 9 }),
+            json!([]),
+            Value::Null,
+            "",
+        ),
+    ];
+    for (flags, mut args, ids, next, text) in cases {
+        let flags = [vec!["transcript", id], flags].concat();
+        args["meeting_id"] = json!(id);
+        let mut as_text = args.clone();
+        as_text["format"] = json!("text");
+        let mcp = f.mcp(vec![("get_transcript", args), ("get_transcript", as_text)]);
+        let cli = f.cli_ok(&flags);
+        let column = |rows: &[Value], key: &str| -> Value {
+            rows.iter().map(|row| row[key].clone()).collect()
+        };
+        assert_eq!(column(rows(&cli, "segments"), "id"), ids, "{flags:?}");
+        assert_eq!(column(rows(&mcp[0], "utterances"), "segment_id"), ids);
+        for reply in [&cli, &mcp[0], &mcp[1]] {
+            assert_eq!(reply["total"], cli["total"], "{reply}");
+            assert_eq!(reply["next_offset"], next, "{reply}");
+            assert_eq!(reply["translation"], cli["translation"], "{reply}");
+        }
+        assert!(mcp[1].get("utterances").is_none());
+        assert_eq!(mcp[1]["text"], text);
+        let mut printed = String::new();
+        if !text.is_empty() {
+            printed = format!("{text}\n");
+        }
+        if let Some(next) = next.as_u64() {
+            printed += &format!("More: run again with --offset {next}\n");
+        }
+        assert_eq!(f.cli_text(&flags), printed);
+    }
+
+    // A whole read keeps its shape; its text joins the merged lines.
+    let whole = f
+        .mcp(vec![(
+            "get_transcript",
+            json!({ "meeting_id": id, "format": "text" }),
+        )])
+        .remove(0);
+    assert!(whole.get("total").is_none());
+    assert!(f.cli_ok(&["transcript", id]).get("total").is_none());
+    let text = whole["text"].as_str().unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(f.cli_text(&["transcript", id]), format!("{text}\n"));
+    assert_eq!(
+        f.mcp_error(
+            "get_transcript",
+            json!({ "meeting_id": id, "format": "text", "include_words": true }),
+        ),
+        "invalid_input"
+    );
+}

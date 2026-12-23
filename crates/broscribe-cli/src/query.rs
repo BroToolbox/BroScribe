@@ -100,6 +100,40 @@ pub(crate) fn page_value<T>(
     Ok(Value::Object(value))
 }
 
+/// The slice of a transcript's segments the CLI or MCP asked for.
+pub(crate) struct TranscriptPage {
+    pub rows: std::ops::Range<usize>,
+    total: usize,
+    sliced: bool,
+}
+
+impl TranscriptPage {
+    pub(crate) fn new(total: usize, offset: Option<usize>, limit: Option<usize>) -> Self {
+        let start = offset.unwrap_or(0).min(total);
+        let end = limit.map_or(total, |n| start.saturating_add(n).min(total));
+        Self {
+            rows: start..end,
+            total,
+            sliced: offset.is_some() || limit.is_some(),
+        }
+    }
+
+    /// Where the next page starts; `None` on the last one.
+    pub(crate) fn next_offset(&self) -> Option<usize> {
+        (self.rows.end < self.total).then_some(self.rows.end)
+    }
+
+    /// Add `total` and `next_offset`; a whole read keeps its old shape.
+    pub(crate) fn describe(&self, value: &mut Value) {
+        if self.sliced {
+            value["total"] = json!(self.total);
+            if let Some(next) = self.next_offset() {
+                value["next_offset"] = json!(next);
+            }
+        }
+    }
+}
+
 /// Filters of a meeting or utterance search, as given (unparsed).
 #[derive(Debug, Default)]
 pub(crate) struct SearchFilters<'a> {
