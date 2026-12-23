@@ -97,6 +97,8 @@ fn reembed_in(
     // Old-model prints of people with a voiceprints file, by source meeting.
     let mut prints: BTreeMap<MeetingId, Vec<(PersonId, Voiceprint)>> = BTreeMap::new();
     let mut enrollments = Vec::new();
+    // What earlier passes already made for this model.
+    let mut have = BTreeSet::new();
     // One file that cannot be read must not hold back the others, nor let the
     // pass end as complete: its error is returned once the rest is done.
     let mut failed = None;
@@ -112,18 +114,14 @@ fn reembed_in(
         if !ops::voiceprints_match(&person.id, &vps) {
             continue;
         }
-        let have: BTreeSet<&str> = vps
-            .embeddings
-            .iter()
-            .filter(|e| e.model == model)
-            .map(|e| e.id.as_str())
-            .collect();
+        let current = vps.embeddings.iter().filter(|e| e.model == model);
+        have.extend(current.map(|e| e.id.clone()));
         for vp in vps.embeddings.iter().filter(|e| e.model != model) {
             let Some(origin) = VoiceprintOrigin::of_source(&vp.source) else {
                 report.voiceprints_kept += 1;
                 continue;
             };
-            if have.contains(new_id(&person.id, &model, vp, origin).as_str()) {
+            if have.contains(&new_id(&person.id, &model, vp, origin)) {
                 continue;
             }
             match &vp.source.meeting_id {
@@ -168,7 +166,14 @@ fn reembed_in(
             .filter(|s| s.centroid.as_ref().is_some_and(|c| c.model != model))
             .map(|s| s.id)
             .collect();
-        let todo = prints.remove(&meeting.id).unwrap_or_default();
+        let mut todo = prints.remove(&meeting.id).unwrap_or_default();
+        // A print without a hash gets the recording's once it is recomputed.
+        let recording = meeting.recording.as_ref().map(|r| r.sha256.as_str());
+        todo.retain(|(person, vp)| {
+            let sha256 = vp.source.sha256.as_deref().or(recording);
+            let origin = VoiceprintOrigin::new(sha256, &meeting.id);
+            !have.contains(&new_id(person, &model, vp, origin))
+        });
         if speakers.is_empty() && todo.is_empty() {
             continue;
         }
@@ -1339,6 +1344,10 @@ mod tests {
             .unwrap();
         assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
         assert_eq!(new.source.ranges, [[0.0, 2.0], [10.0, 12.0]]);
+        // The next pass knows the print it made by the recording: nothing is
+        // decoded again.
+        let again = reembed(&fx.lib, &DecoderChain::default(), &small).unwrap();
+        assert_eq!(again.voiceprints_added, 0);
     }
 
     #[test]
