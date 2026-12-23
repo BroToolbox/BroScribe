@@ -5409,11 +5409,7 @@ mod tests {
             (
                 "worker.rs",
                 include_str!("worker.rs"),
-                &[
-                    "pub fn confirm_stale_reason(",
-                    "fn confirmation_meeting(",
-                    "fn line_confirmation_meeting(",
-                ][..],
+                &["fn confirmation_meeting(", "fn line_confirmation_meeting("][..],
             ),
         ] {
             found.extend(broscribe_core::cleanup::unchecked_inspections(
