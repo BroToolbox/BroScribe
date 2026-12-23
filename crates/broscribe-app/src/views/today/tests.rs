@@ -582,7 +582,12 @@ mod cases {
             v.rows.as_ref().unwrap().actions.today[0].clone()
         });
         let yesterday = view.update(visual, |view, cx| {
-            view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
+            // The same date in another time zone is another day too.
+            view.library_version.as_mut().unwrap().day.1 = None;
+            let shown = view.library_version.clone();
+            view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
+            assert!(view.action_write.is_none());
+            view.library_version.as_mut().unwrap().day.0 = now.date_naive().pred_opt().unwrap();
             let shown = view.library_version.clone();
             view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
             assert!(view.action_write.is_none());
@@ -611,7 +616,7 @@ mod cases {
             ActionStatus::Done
         );
         view.update(visual, |view, cx| {
-            view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
+            view.library_version.as_mut().unwrap().day.0 = now.date_naive().pred_opt().unwrap();
             view.sync_library(false, cx);
         });
         visual.run_until_parked();

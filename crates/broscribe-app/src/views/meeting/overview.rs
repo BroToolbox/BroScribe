@@ -2267,6 +2267,12 @@ mod tests {
         let timestamp = &tree.nodes[tree.find("decision-at-0")];
         assert_eq!(timestamp.name, "0:00");
         assert_eq!(timestamp.description, "Show in transcript at 0 seconds");
+        // A jump keeps the speaker filter while it shows the line.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.set_transcript_speaker("S1", window, cx)
+            })
+            .unwrap();
         click(&mut visual, "decision-at-0", Role::Link);
         let assert_jump = |visual: &mut VisualTestContext, index: usize| {
             handle
@@ -2283,6 +2289,7 @@ mod tests {
         assert_jump(&mut visual, 0);
         handle
             .update(&mut visual, |view, _, cx| {
+                assert_eq!(view.transcript_speaker, "S1");
                 view.set_tab(MeetingTab::Overview, cx)
             })
             .unwrap();

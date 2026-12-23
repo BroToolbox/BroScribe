@@ -28,6 +28,7 @@ use crate::menu::UpdateMenu;
 use crate::notify::NotificationHost;
 use crate::state::{AppEvent, AppState, Route};
 use crate::ui::MainWindow;
+use crate::ui::format::{LocalDay, local_day};
 use crate::ui::kit::{KitPopover, StatusKind};
 use crate::views::{panel, update::UpdateNotices};
 
@@ -401,7 +402,7 @@ impl Feedback {
 #[derive(Clone, PartialEq, Eq)]
 struct LibraryVersion {
     root: PathBuf,
-    day: chrono::NaiveDate,
+    day: LocalDay,
     meetings: u64,
     people: u64,
     config: u64,
@@ -428,6 +429,11 @@ impl Surface {
         self.view.update(cx, |view, cx| {
             view.set_active(*route == Route::Today, window, cx)
         });
+    }
+
+    pub fn follow_day(&self, cx: &mut Context<MainWindow>) {
+        self.view
+            .update(cx, |view, cx| view.sync_library(false, cx));
     }
 
     // The shell's content slot only needs an element. GPUI supplies the
@@ -622,13 +628,6 @@ impl TodayView {
                 if view
                     .update(cx, |view, cx| {
                         view.sync_capture(cx);
-                        if view
-                            .library_version
-                            .as_ref()
-                            .is_some_and(|v| v.day != chrono::Local::now().date_naive())
-                        {
-                            view.sync_library(false, cx);
-                        }
                         view.refresh_calendar(cx);
                     })
                     .is_err()
@@ -786,7 +785,7 @@ impl TodayView {
         let error = state.review_count_error().cloned();
         let version = LibraryVersion {
             root: state.library().root().to_path_buf(),
-            day: chrono::Local::now().date_naive(),
+            day: local_day(),
             meetings: state.meetings_revision(),
             people: state.people_revision(),
             config: state.config().revision(),
@@ -868,7 +867,7 @@ impl TodayView {
         }
         let lib = self.state.read(cx).library().clone();
         let root = lib.root().to_path_buf();
-        let day = chrono::Local::now().date_naive();
+        let day = local_day();
         // An input event from the previous frame can outlive a complete refresh.
         if shown != self.library_version.as_ref()
             || shown.is_none_or(|v| v.root != root || v.day != day)
@@ -923,7 +922,7 @@ impl TodayView {
                         }
                     }
                 });
-                if chrono::Local::now().date_naive() != day {
+                if local_day() != day {
                     view.reset_action_day();
                 }
                 view.state.update(cx, |state, cx| {

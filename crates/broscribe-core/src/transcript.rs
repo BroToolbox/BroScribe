@@ -77,7 +77,8 @@ pub struct TranscriptSegment<'m> {
     /// The shown speaker's assignment.
     pub assignment: Option<Assignment>,
     /// The effective person: the line correction's, else the shown
-    /// speaker's named (`confirmed` or `auto`) person.
+    /// speaker's named (`confirmed` or `auto`) person. None for overlapping
+    /// speech that nobody corrected.
     pub person_id: Option<PersonId>,
     /// `person_id`'s display name, when it has one.
     pub person_name: Option<String>,
@@ -158,9 +159,20 @@ pub enum Who {
     LegacyUnnamedVoice(SpeakerId),
 }
 
+/// Overlapping speech that nobody corrected: nobody can tell whose words these
+/// are, so they are no speaker's and no person's.
+fn is_unattributed(overlapping_speech: bool, line_person: Option<&PersonId>) -> bool {
+    overlapping_speech && line_person.is_none()
+}
+
 impl Who {
     pub fn selects(&self, s: &TranscriptSegment<'_>) -> bool {
         match self {
+            Self::Speaker { .. } | Self::Person(_)
+                if is_unattributed(s.overlapping_speech, s.line_person()) =>
+            {
+                false
+            }
             Self::Speaker {
                 id,
                 own_lines_only: true,
@@ -251,12 +263,14 @@ pub fn transcript<'m>(
             let seg = &meeting.segments[i];
             let a = &attribution[i];
             let speaker = seg.speaker.map(|id| ops::effective_speaker(meeting, id));
-            let person_name = a
+            let overlapping_speech = !seg.speech_overlap.is_empty();
+            let person_id = a
                 .person_id
                 .as_ref()
+                .filter(|_| !is_unattributed(overlapping_speech, a.line_person()));
+            let person_name = person_id
                 .and_then(|p| people.display_name(p))
                 .map(str::to_owned);
-            let overlapping_speech = !seg.speech_overlap.is_empty();
             let speaker_label = if overlapping_speech {
                 OVERLAP_LABEL.to_owned()
             } else {
@@ -278,7 +292,7 @@ pub fn transcript<'m>(
                 assignment: speaker
                     .and_then(|s| meeting.speaker(s))
                     .map(|s| s.assignment),
-                person_id: a.person_id.clone(),
+                person_id: person_id.cloned(),
                 person_name,
                 attribution: if a.line {
                     AttributionSource::Line
@@ -320,6 +334,12 @@ pub struct TranscriptLine {
 }
 
 impl TranscriptLine {
+    /// Overlapping speech that nobody corrected, which no speaker's or
+    /// person's filter has.
+    pub fn is_unattributed(&self) -> bool {
+        is_unattributed(self.overlapping_speech, self.line_person.as_ref())
+    }
+
     pub fn json_speaker_label(&self, meeting: &Meeting, people: &PeopleLookup) -> String {
         if let Some(name) = self
             .line_person

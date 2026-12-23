@@ -1,6 +1,6 @@
 //! Local dates, playback positions and durations for the desktop UI.
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Timelike, Weekday};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone as _, Timelike, Weekday};
 
 pub use broscribe_core::display_units::{bytes, estimate, length};
 
@@ -457,6 +457,28 @@ pub(crate) fn recording_from_local_in(locale: Locale, local: chrono::NaiveDateTi
         &[("date", &day), ("time", &time_in(locale, &local))],
     );
     i18n::fmt_in(locale, Key::FormatRecordingFrom, &[("date", &stamp)])
+}
+
+/// Local midnight can be skipped by a time-zone transition: the first
+/// representable minute on that date (or the following one).
+pub(crate) fn start_of_day(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
+    let midnight = day.and_hms_opt(0, 0, 0)?;
+    (0..=1440).find_map(|minute| {
+        let at = midnight.checked_add_signed(chrono::TimeDelta::minutes(minute))?;
+        Local
+            .from_local_datetime(&at)
+            .earliest()
+            .map(|at| at.fixed_offset())
+    })
+}
+
+/// Today's date and the UTC offset of its midnight, which another time zone
+/// can change on the same date.
+pub(crate) type LocalDay = (NaiveDate, Option<FixedOffset>);
+
+pub(crate) fn local_day() -> LocalDay {
+    let today = Local::now().date_naive();
+    (today, start_of_day(today).map(|at| *at.offset()))
 }
 
 pub(crate) fn date_heading_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {

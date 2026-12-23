@@ -1657,6 +1657,8 @@ pub struct SettingsView {
     login: LoginModel,
     mics: MicsModel,
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
+    /// The last read failed, with the rules before it still shown.
+    meeting_apps_error: Option<CliError>,
     meeting_apps_generation: u64,
     detection_off: bool,
     detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
@@ -1996,6 +1998,7 @@ impl SettingsView {
             login: LoginModel::default(),
             mics: MicsModel::default(),
             meeting_apps: None,
+            meeting_apps_error: None,
             meeting_apps_generation: 0,
             detection_off: false,
             detection_results: BTreeMap::new(),
@@ -2847,13 +2850,16 @@ impl SettingsView {
         }
     }
 
+    /// One rule is saved at a time, so that a late answer about one cannot
+    /// clear the notice of a newer one.
+    fn policy_saving(&self) -> bool {
+        let mut results = self.detection_results.values();
+        results.any(|(kind, _)| *kind == StatusKind::Pending)
+    }
+
     fn load_meeting_apps(&mut self, cx: &mut Context<Self>) {
-        if self
-            .detection_results
-            .values()
-            .any(|(kind, _)| *kind == StatusKind::Pending)
-        {
-            // The final writer refreshes the list when all changes have settled.
+        if self.policy_saving() {
+            // The save reads the rules again.
             return;
         }
         self.meeting_apps_generation += 1;
@@ -2868,12 +2874,13 @@ impl SettingsView {
                 if this.meeting_apps_generation != generation {
                     return;
                 }
-                this.meeting_apps = Some(result.map(|v| {
+                let read = result.map(|v| {
                     this.detection_off = setup::detection_off(&v);
                     let mut apps = setup::parse_meeting_apps(&v);
                     apps.sort_by_key(|app| app.installed == Some(false));
                     apps
-                }));
+                });
+                this.meeting_apps_error = setup::show_meeting_apps(&mut this.meeting_apps, read);
                 cx.notify();
             });
         })
@@ -2881,11 +2888,7 @@ impl SettingsView {
     }
 
     fn change_meeting_policy(&mut self, id: String, policy: String, cx: &mut Context<Self>) {
-        if self
-            .detection_results
-            .get(&id)
-            .is_some_and(|(kind, _)| *kind == StatusKind::Pending)
-        {
+        if self.policy_saving() {
             return;
         }
         self.meeting_apps_generation += 1;
@@ -2909,7 +2912,7 @@ impl SettingsView {
                         {
                             app.policy = Some(policy);
                         }
-                        if v["daemon_reloaded"] == false {
+                        if setup::policy_waits_for_restart(&v) {
                             Some((
                                 StatusKind::Attention,
                                 SettingNotice::Done(
@@ -2917,6 +2920,9 @@ impl SettingsView {
                                 ),
                             ))
                         } else {
+                            // The agent loads every rule at once.
+                            this.detection_results
+                                .retain(|_, (kind, _)| *kind != StatusKind::Attention);
                             None
                         }
                     }
@@ -7072,6 +7078,67 @@ mod tests {
         assert!(login_description(NotificationArea).contains("Show hidden icons"));
         assert!(login_description(SystemTray).contains("system tray"));
         assert!(login_description(NoTrayHost).contains("opens its window"));
+    }
+
+    #[gpui::test]
+    fn one_meeting_app_rule_is_saved_at_a_time(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("saves.log");
+        // An agent that does not reload does not answer a status read either.
+        let answers = Arc::new(AtomicBool::new(true));
+        let cli = TestCli::fake({
+            let (log, answers) = (log.clone(), answers.clone());
+            move |req, _| {
+                let joined = req.joined();
+                if joined.contains("detect policy ") {
+                    crate::test_support::append_log_line(&log, &joined);
+                    Ok(serde_json::json!({"daemon_reloaded": answers.load(SeqCst)}))
+                } else if joined.contains("detect status") && !answers.load(SeqCst) {
+                    Err(CliError::new("timeout", "No answer."))
+                } else {
+                    Ok(serde_json::json!({"apps": [
+                        {"app_id": "acorn", "name": "Acorn", "policy": "auto"},
+                        {"app_id": "beech", "name": "Beech", "policy": "auto"}
+                    ]}))
+                }
+            }
+        });
+        let mic = Arc::new(FakeMicCapture::new(16_000));
+        let (_, window) = settings_window_with(cx, dir.path(), mic, cli);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut visual, |view, window, cx| {
+                view.set_page(SettingsPage::Recording, window, cx);
+                view.load_meeting_apps(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let saves = |visual: &mut gpui::VisualTestContext, apps: [&str; 2]| {
+            window
+                .update(visual, |view, _, cx| {
+                    for app in apps {
+                        view.change_meeting_policy(app.into(), "off".into(), cx);
+                    }
+                })
+                .unwrap();
+            visual.run_until_parked();
+            std::fs::read_to_string(&log).unwrap().lines().count()
+        };
+        answers.store(false, SeqCst);
+        assert_eq!(saves(&mut visual, ["acorn", "beech"]), 1);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        tree.find("meeting-app-result-acorn");
+        assert!(tree.all("meeting-app-result-beech").is_empty());
+        // The failed read left the rules, and says so beside them.
+        tree.find("meeting-app-acorn");
+        tree.find("meeting-apps-error");
+        // The next save reaches the agent, which loads every rule.
+        answers.store(true, SeqCst);
+        assert_eq!(saves(&mut visual, ["beech", "acorn"]), 2);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("meeting-app-result-acorn").is_empty());
+        assert!(tree.all("meeting-apps-error").is_empty());
     }
 
     #[gpui::test]

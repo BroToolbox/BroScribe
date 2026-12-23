@@ -247,6 +247,47 @@ fn one_filter_rule_for_speakers_people_labels_and_times() {
 }
 
 #[test]
+fn an_uncertain_overlap_is_in_nobodys_lines() {
+    let mut m = sample();
+    // Two overlapping lines of Ana's voice; the user gave the second to Bia.
+    for (id, start) in [(8, 14.0), (9, 16.0)] {
+        let mut overlap = at(id, "t0", Some(1), start, "Two voices here.");
+        overlap.speech_overlap.push([start, start + 0.5]);
+        m.segments.push(overlap);
+    }
+    let corrected = segment_fingerprint(m.segments.last().unwrap());
+    m.utterance_people.push(UtterancePerson {
+        track: corrected.track,
+        start: corrected.start,
+        end: corrected.end,
+        text_sha256: corrected.text_sha256,
+        person_id: pid(BIA),
+        at: schema::now(),
+        live_decision: None,
+    });
+    let (_tmp, lib) = setup(people().into_iter().map(|p| (p, vec![])).collect(), vec![]);
+    let people = PeopleLookup::new(lib.list_people().unwrap());
+    for (reference, lines) in [
+        ("S1", vec![0, 1, 9]),
+        ("Ana Example", vec![0, 1]),
+        (BIA_NAME, vec![6, 9]),
+        ("Overlapping speech", vec![8]),
+    ] {
+        let filter = TranscriptFilter {
+            who: Some(resolve_who(&lib, &m, &people, reference).unwrap()),
+            ..TranscriptFilter::default()
+        };
+        assert_eq!(ids(&transcript(&m, &people, &filter)), lines, "{reference}");
+    }
+    let rows = transcript(&m, &people, &TranscriptFilter::default());
+    let uncertain = rows.iter().find(|s| s.segment_id == 8).unwrap();
+    assert_eq!(
+        (&uncertain.person_id, &uncertain.person_name),
+        (&None, &None)
+    );
+}
+
+#[test]
 fn prompt_transcript_has_no_names_only_opaque_labels() {
     let m = sample();
     let prompt = prompt_transcript(&m);

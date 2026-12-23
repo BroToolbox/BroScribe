@@ -462,7 +462,7 @@ impl SetupAssistant {
 
     fn advance_key(&self, skipping: bool, cx: &App) -> Key {
         match self.step {
-            _ if self.advancing => Key::CommonSaving,
+            _ if self.saving() => Key::CommonSaving,
             Step::Welcome => Key::SetupFrameGetStarted,
             Step::Ready | Step::Overview => Key::SetupFrameFinish,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameWaiting,
@@ -483,7 +483,7 @@ impl SetupAssistant {
     fn advance_disabled_reason(&self, cx: &App) -> &'static str {
         let key = match self.step {
             _ if self.discard.is_some() => Key::SetupFrameAnswerDiscard,
-            _ if self.advancing => Key::SetupFrameSaving,
+            _ if self.saving() => Key::SetupFrameSaving,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameAnswerSystem,
             Step::Permissions => Key::SetupFrameAccessRequired,
             Step::Models => Key::SetupFrameCheckModel,
@@ -534,6 +534,7 @@ impl SetupAssistant {
             action.button(true, cx).track_focus(&self.step_action_focus)
         });
         let theme = cx.theme();
+        let saving = self.saving();
         kit::ScrollArea::from_div(kit::stack().id("setup-footer"))
             .track_scroll(&self.footer_scroll)
             .role(Role::Group)
@@ -573,7 +574,7 @@ impl SetupAssistant {
                             i18n::t(Key::SetupFrameLater, cx),
                             ActionStyle {
                                 variant: ActionVariant::Link,
-                                disabled_reason: (self.advancing || self.discard.is_some())
+                                disabled_reason: (saving || self.discard.is_some())
                                     .then(|| i18n::t(Key::SetupFrameFinishAction, cx).into()),
                                 ..Default::default()
                             },
@@ -583,7 +584,7 @@ impl SetupAssistant {
                                 this.request_close(window, cx);
                             },
                         )
-                        .when(!self.advancing && self.discard.is_none(), |button| {
+                        .when(!saving && self.discard.is_none(), |button| {
                             let state = self.state.read(cx);
                             let downloads = state.model_downloads().read(cx);
                             let profile = &state.config().profile;
