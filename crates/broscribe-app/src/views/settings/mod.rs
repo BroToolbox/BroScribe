@@ -1657,6 +1657,8 @@ pub struct SettingsView {
     login: LoginModel,
     mics: MicsModel,
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
+    /// The last read failed, with the rules before it still shown.
+    meeting_apps_error: Option<CliError>,
     meeting_apps_generation: u64,
     detection_off: bool,
     detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
@@ -1996,6 +1998,7 @@ impl SettingsView {
             login: LoginModel::default(),
             mics: MicsModel::default(),
             meeting_apps: None,
+            meeting_apps_error: None,
             meeting_apps_generation: 0,
             detection_off: false,
             detection_results: BTreeMap::new(),
@@ -2868,12 +2871,13 @@ impl SettingsView {
                 if this.meeting_apps_generation != generation {
                     return;
                 }
-                this.meeting_apps = Some(result.map(|v| {
+                let read = result.map(|v| {
                     this.detection_off = setup::detection_off(&v);
                     let mut apps = setup::parse_meeting_apps(&v);
                     apps.sort_by_key(|app| app.installed == Some(false));
                     apps
-                }));
+                });
+                this.meeting_apps_error = setup::show_meeting_apps(&mut this.meeting_apps, read);
                 cx.notify();
             });
         })
@@ -2917,6 +2921,9 @@ impl SettingsView {
                                 ),
                             ))
                         } else {
+                            // The agent loads every rule at once.
+                            this.detection_results
+                                .retain(|_, (kind, _)| *kind != StatusKind::Attention);
                             None
                         }
                     }
@@ -7108,6 +7115,18 @@ mod tests {
                 let privacy = tree.assert_button_label("system-check-microphone-open", label);
                 assert_eq!(privacy.description, "System permissions for Microphone");
             }
+        });
+        // A read that fails leaves the rules it had.
+        window
+            .update(&mut visual, |view, _, _| {
+                let failed = Err(CliError::new("timeout", "No answer."));
+                view.meeting_apps_error = setup::show_meeting_apps(&mut view.meeting_apps, failed);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("meeting-apps-error");
+            tree.find("meeting-app-acorn");
         });
         window.update(&mut visual, |view, window, cx| {
             view.set_page(SettingsPage::SpeechAndVoices, window, cx);

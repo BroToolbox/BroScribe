@@ -462,7 +462,7 @@ impl SetupAssistant {
 
     fn advance_key(&self, skipping: bool, cx: &App) -> Key {
         match self.step {
-            _ if self.advancing => Key::CommonSaving,
+            _ if self.advancing || self.policy_saving => Key::CommonSaving,
             Step::Welcome => Key::SetupFrameGetStarted,
             Step::Ready | Step::Overview => Key::SetupFrameFinish,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameWaiting,
@@ -483,7 +483,7 @@ impl SetupAssistant {
     fn advance_disabled_reason(&self, cx: &App) -> &'static str {
         let key = match self.step {
             _ if self.discard.is_some() => Key::SetupFrameAnswerDiscard,
-            _ if self.advancing => Key::SetupFrameSaving,
+            _ if self.advancing || self.policy_saving => Key::SetupFrameSaving,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameAnswerSystem,
             Step::Permissions => Key::SetupFrameAccessRequired,
             Step::Models => Key::SetupFrameCheckModel,

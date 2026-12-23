@@ -2032,6 +2032,21 @@ pub fn meeting_apps_notice_in(
     }
 }
 
+/// Shows an answer of `detect status`. A failed read leaves the rules that are
+/// shown and is returned, to stand beside them.
+pub fn show_meeting_apps(
+    shown: &mut Option<std::result::Result<Vec<MeetingApp>, CliError>>,
+    read: std::result::Result<Vec<MeetingApp>, CliError>,
+) -> Option<CliError> {
+    match read {
+        Err(error) if matches!(shown, Some(Ok(_))) => Some(error),
+        read => {
+            *shown = Some(read);
+            None
+        }
+    }
+}
+
 /// Whether a saved rule waits for the recording agent's next start: the
 /// running agent did not reload it.
 pub fn policy_waits_for_restart(v: &serde_json::Value) -> bool {
@@ -2682,11 +2697,18 @@ pub struct SetupAssistant {
 
     // Meeting apps
     meeting_apps: Option<std::result::Result<Vec<MeetingApp>, CliError>>,
+    /// The last read failed, with the rules before it still shown.
+    meeting_apps_error: Option<CliError>,
     /// `detect status` answered `enabled: false`.
     detection_off: bool,
-    /// The newest `detect status` read; an older one's answer is dropped.
+    /// The newest `detect status` read or save; an older read's answer is
+    /// dropped.
     meeting_apps_generation: u64,
     policy_errors: BTreeMap<String, Outcome>,
+    /// A rule is being saved: the step stays until the answer.
+    policy_saving: bool,
+    /// Apps whose saved rule the running agent has not loaded.
+    policies_waiting: BTreeSet<String>,
 
     // Storage
     retention_days: Entity<InputState>,
@@ -2998,9 +3020,12 @@ impl SetupAssistant {
             confirmation_clip: None,
             providers,
             meeting_apps: None,
+            meeting_apps_error: None,
             detection_off: false,
             meeting_apps_generation: 0,
             policy_errors: BTreeMap::new(),
+            policy_saving: false,
+            policies_waiting: BTreeSet::new(),
             retention_days,
             retention,
             try_state: TryState::Idle,
@@ -3027,7 +3052,7 @@ impl SetupAssistant {
     }
 
     fn go_to(&mut self, step: Step, cx: &mut Context<Self>) {
-        if step == self.step || (self.busy && self.step == Step::AudioCheck) {
+        if step == self.step || self.policy_saving || (self.busy && self.step == Step::AudioCheck) {
             return;
         }
         // A Continue still saving belongs to the step being left.
@@ -5537,6 +5562,10 @@ impl SetupAssistant {
     // ---- Meeting apps ----
 
     fn load_meeting_apps(&mut self, cx: &mut Context<Self>) {
+        if self.policy_saving {
+            // The save reads the rules again.
+            return;
+        }
         self.meeting_apps_generation += 1;
         let generation = self.meeting_apps_generation;
         let task = self
@@ -5549,8 +5578,11 @@ impl SetupAssistant {
                 if this.meeting_apps_generation != generation {
                     return;
                 }
-                this.detection_off = result.as_ref().is_ok_and(detection_off);
-                this.meeting_apps = Some(result.map(|v| parse_meeting_apps(&v)));
+                let read = result.map(|v| {
+                    this.detection_off = detection_off(&v);
+                    parse_meeting_apps(&v)
+                });
+                this.meeting_apps_error = show_meeting_apps(&mut this.meeting_apps, read);
                 cx.notify();
             })
             .ok();
@@ -5559,10 +5591,11 @@ impl SetupAssistant {
     }
 
     fn set_detect_policy(&mut self, app: String, policy: &'static str, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.policy_saving {
             return;
         }
-        self.busy = true;
+        self.policy_saving = true;
+        self.meeting_apps_generation += 1;
         self.policy_errors.remove(&app);
         cx.notify();
         let task =
@@ -5572,7 +5605,7 @@ impl SetupAssistant {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.busy = false;
+                this.policy_saving = false;
                 match result {
                     Ok(v) => {
                         if let Some(Ok(apps)) = this.meeting_apps.as_mut()
@@ -5581,10 +5614,10 @@ impl SetupAssistant {
                             row.policy = Some(policy.to_owned());
                         }
                         if policy_waits_for_restart(&v) {
-                            this.policy_errors.insert(
-                                app,
-                                Outcome::Done(Key::SettingsRecordingMeetingPolicySavedRestart),
-                            );
+                            this.policies_waiting.insert(app);
+                        } else {
+                            // The agent loads every rule at once.
+                            this.policies_waiting.clear();
                         }
                     }
                     Err(e) => {
@@ -5597,7 +5630,6 @@ impl SetupAssistant {
                         );
                     }
                 }
-                // A read asked for before now may predate the change.
                 this.load_meeting_apps(cx);
                 cx.notify();
             })
@@ -5955,6 +5987,7 @@ impl SetupAssistant {
         model_can_continue
             && (self.step != Step::Permissions || self.recording_access_can_continue(cx))
             && !self.advancing
+            && !self.policy_saving
             && !self.preferred_languages_saving
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
@@ -5991,7 +6024,7 @@ impl SetupAssistant {
     }
 
     fn back_disabled(&self) -> bool {
-        self.discard.is_some() || (self.step == Step::AudioCheck && self.busy)
+        self.discard.is_some() || self.policy_saving || (self.step == Step::AudioCheck && self.busy)
     }
 
     fn activate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12395,21 +12428,42 @@ mod tests {
             cx: &mut TestAppContext,
         ) {
             use std::sync::Mutex;
+            /// The recording agent, as the CLI reports it.
+            #[derive(Default)]
+            struct Agent {
+                rules: BTreeMap<String, String>,
+                reloads: bool,
+                answers: bool,
+            }
             let dir = tempfile::tempdir().unwrap();
-            // The saved rule, and whether the agent reloads it.
-            let agent = Arc::new(Mutex::new(("auto".to_owned(), false)));
+            let agent = Arc::new(Mutex::new(Agent {
+                rules: ["mock", "other"]
+                    .map(|app| (app.into(), "auto".into()))
+                    .into(),
+                reloads: false,
+                answers: true,
+            }));
             let state = state_with_fake_cli(cx, dir.path(), {
                 let agent = agent.clone();
                 move |req, _| {
                     let joined = req.joined();
                     let mut agent = agent.lock().unwrap();
-                    if let Some((_, policy)) = joined.split_once("detect policy mock ") {
-                        agent.0 = policy.to_owned();
-                        Ok(serde_json::json!({"daemon_reloaded": agent.1}))
+                    if let Some((_, rule)) = joined.split_once("detect policy ") {
+                        let (app, policy) = rule.split_once(' ').unwrap();
+                        agent.rules.insert(app.into(), policy.into());
+                        // An agent that does not reload does not answer either.
+                        agent.answers = agent.reloads;
+                        Ok(serde_json::json!({"daemon_reloaded": agent.reloads}))
                     } else if joined.contains("detect status") {
-                        Ok(serde_json::json!({"apps": [
-                            {"app_id": "mock", "name": "Synthetic Meet", "policy": agent.0}
-                        ]}))
+                        if !agent.answers {
+                            return Err(CliError::new("timeout", "No answer."));
+                        }
+                        let apps: Vec<_> = (agent.rules.iter())
+                            .map(|(app, policy)| {
+                                serde_json::json!({"app_id": app, "name": app, "policy": policy})
+                            })
+                            .collect();
+                        Ok(serde_json::json!({"apps": apps}))
                     } else {
                         Ok(serde_json::json!({}))
                     }
@@ -12424,32 +12478,62 @@ mod tests {
             });
             visual.simulate_resize(gpui::size(px(800.), px(900.)));
             visual.run_until_parked();
-            for (policy, reloads) in [("ask", false), ("off", true)] {
-                agent.lock().unwrap().1 = reloads;
+            let save = |app: &str, policy: &'static str, visual: &mut VisualTestContext| {
                 view.update(visual, |view, cx| {
                     view.load_meeting_apps(cx);
-                    view.set_detect_policy("mock".into(), policy, cx);
+                    view.set_detect_policy(app.into(), policy, cx);
+                    // The step waits for the answer.
+                    assert!(!view.primary_enabled(cx) && view.back_disabled());
+                    view.go_to(Step::Ready, cx);
+                    assert_eq!(view.step, Step::MeetingApps);
                 });
                 visual.run_until_parked();
-                view.read_with(visual, |view, _| {
+                view.read_with(visual, |view, cx| {
+                    assert!(view.primary_enabled(cx) && !view.back_disabled());
                     let Some(Ok(apps)) = &view.meeting_apps else {
                         panic!("the rules are listed");
                     };
-                    assert_eq!(apps[0].policy.as_deref(), Some(policy));
+                    let row = apps.iter().find(|row| row.id == app).unwrap();
+                    assert_eq!(row.policy.as_deref(), Some(policy));
+                });
+            };
+            let ready = |visual: &mut VisualTestContext| {
+                view.update(visual, |view, cx| view.go_to(Step::Ready, cx));
+                visual.run_until_parked();
+                view.update(visual, |view, _| {
+                    view.helper = Some(Ok(HelperRoute::Running));
                 });
                 let tree = visual.update(draw_and_read);
-                if reloads {
-                    assert!(tree.all("detect-error-mock").is_empty());
-                } else {
-                    assert_eq!(
-                        tree.read(tree.find("detect-error-mock")),
-                        (
-                            "Status",
-                            "Saved. BroScribe Agent applies this change when it next starts."
-                        )
-                    );
-                }
-            }
+                view.update(visual, |view, cx| view.go_to(Step::MeetingApps, cx));
+                visual.run_until_parked();
+                tree
+            };
+            save("mock", "ask", visual);
+            let tree = visual.update(draw_and_read);
+            let waits = "Saved. BroScribe Agent applies this change when it next starts.";
+            assert_eq!(
+                tree.read(tree.find("detect-waiting-mock")),
+                ("Status", waits)
+            );
+            tree.find("meeting-apps-state");
+            let tree = ready(visual);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-waiting-mock")).1,
+                format!("mock: {waits}")
+            );
+            assert!(tree.all("setup-ready-detection").is_empty());
+            // The next save reaches the agent, which loads every rule.
+            agent.lock().unwrap().reloads = true;
+            save("other", "off", visual);
+            let tree = visual.update(draw_and_read);
+            assert!(tree.all("detect-waiting-mock").is_empty());
+            assert!(tree.all("meeting-apps-state").is_empty());
+            let tree = ready(visual);
+            assert!(tree.all("setup-ready-waiting-mock").is_empty());
+            assert_eq!(
+                tree.read(tree.find("setup-ready-detection")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAskRecord)
+            );
         }
 
         #[gpui::test]
