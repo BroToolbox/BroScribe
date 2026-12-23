@@ -737,3 +737,61 @@ fn identities_are_given_to_older_indexes_and_renewed_by_upgrades() {
     drop(upgraded);
     assert!(pending(&lib).rebuild);
 }
+
+/// A person's limited listing and its pages are the start of the full one,
+/// whichever plan reads them: someone frequent, someone frequent only in the
+/// oldest meeting, someone rare with a corrected line, and nobody.
+#[test]
+fn limited_person_listings_are_prefixes_of_the_full_listing() {
+    let (_tmp, lib) = paging_library();
+    let mut old = Meeting::new(mid("m-000009"), Source::Import, ts("2020-01-01T09:00:00Z"));
+    old.speakers = vec![
+        speaker(1, Some(CAIO), Assignment::Confirmed, 10.0, None),
+        speaker(2, Some(ANA), Assignment::Auto, 10.0, None),
+    ];
+    old.segments = (0..600)
+        .map(|i| seg(i, Some(1 + i % 2), f64::from(i), "status line"))
+        .collect();
+    let line = crate::ops::segment_fingerprint(&old.segments[4]);
+    old.utterance_people.push(crate::schema::UtterancePerson {
+        track: line.track,
+        start: line.start,
+        end: line.end,
+        text_sha256: line.text_sha256,
+        person_id: pid(BRUNO),
+        at: old.started_at,
+        live_decision: None,
+    });
+    lib.write(|tx| {
+        tx.create_meeting_dir(&old)?;
+        tx.save_meeting(&old)
+    })
+    .unwrap();
+    rebuild(&lib);
+    let r = reader(&lib);
+    for (who, all, recent) in [
+        (ANA, 313, 13),
+        ("aninha", 313, 13),
+        (CAIO, 299, 0),
+        (BRUNO, 3, 2),
+        ("nobody", 0, 0),
+    ] {
+        for (since, count) in [(None, all), (Some(ts("2026-01-01T00:00:00Z")), recent)] {
+            let q = SearchQuery {
+                since,
+                ..person(who)
+            };
+            let full = r.search(&q).unwrap();
+            assert_eq!(full.len(), count, "{who} {since:?}");
+            for limit in [1, 14, 1000] {
+                let limited = SearchQuery {
+                    limit: Some(limit),
+                    ..q.clone()
+                };
+                let hits = r.search(&limited).unwrap();
+                assert_eq!(hits, full[..limit.min(count)], "{who} {since:?} {limit}");
+            }
+            assert_eq!(all_pages(150, |p| r.search_page(&q, p)), full, "{who}");
+        }
+    }
+}

@@ -1239,6 +1239,19 @@ impl Index {
             }
             sql.push(" WHERE 1 = 1");
             sql.person_filter(q, "u");
+            if let Some(person) = &q.person
+                && drive_from_meetings
+                && self.relations_ready()?
+            {
+                // Skips the meetings they never spoke in, however old theirs
+                // are. `= 1` keeps SQLite on the date-ordered scan.
+                let n = sql.bind(fold(person));
+                sql.push(&format!(
+                    " AND (m.id IN (SELECT meeting_id FROM person_meetings
+                           WHERE relation IN ('speaker', 'line') AND person_id IN ({}))) = 1",
+                    person_ids_sql(n)
+                ));
+            }
             sql.meeting_filters(q, voices)?;
             match after {
                 None => {}
@@ -1674,6 +1687,10 @@ impl Index {
         limit: Option<usize>,
         voices: &MeetingVoices,
     ) -> Result<Vec<SearchHit>> {
+        if let (None, Some(limit)) = (text, limit) {
+            let rows = self.keyword_page_rows(q, None, limit, voices)?;
+            return Ok(rows.into_iter().map(|(hit, _)| hit).collect());
+        }
         let labels = self.version >= LABELS_VERSION;
         // Defer snippet() and display-name joins until after bm25 ranking + LIMIT
         // when searching with text and a limit, matching `keyword_page_rows`.
@@ -1746,7 +1763,6 @@ impl Index {
         } else {
             sql.push(" ORDER BY m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id");
         }
-        sql.limit(limit);
 
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         let rows: Vec<RawHit> = stmt
