@@ -1482,6 +1482,19 @@ impl TolerantMeetingLookup<'_> {
         self.or_skipped(self.lookup.find_without_words(id))
     }
 
+    /// [`Library::meeting_exists`], from the single scan that built this lookup.
+    pub fn exists(&self, id: &MeetingId) -> Result<bool> {
+        let lib = self.lookup.lib;
+        let found = self
+            .lookup
+            .find_with(id, |dir| lib.load_meeting_without_segments_at(dir));
+        match self.or_skipped(found) {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Candidate folders on disk whose name matches `id`, from the single scan
     /// that built this lookup (zero extra directory walks or JSON parses).
     pub(crate) fn candidate_dirs(&self, id: &MeetingId) -> impl Iterator<Item = &Path> {
