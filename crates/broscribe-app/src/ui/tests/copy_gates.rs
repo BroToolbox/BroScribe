@@ -554,6 +554,33 @@ fn en_us_spelling_gate_catches_hyphenated_possessive_and_british_forms() {
     }
 }
 
+/// The app reaches a text only by naming its typed key, so a key no shipping code names is
+/// never shown.
+#[test]
+fn every_catalog_key_is_named_in_shipping_code() {
+    let mut named = BTreeSet::new();
+    let shipping = interface_sources()
+        .iter()
+        .filter(|(path, _)| !path.ends_with("tests.rs"));
+    for (_, source) in shipping {
+        // The Actions view imports `Key` as `CopyKey`.
+        let code = shipping_text(source).replace("CopyKey::", "Key::");
+        for path in code.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | ':')) {
+            let start = path.rmatch_indices("::").nth(1).map_or(0, |(at, _)| at + 2);
+            named.insert(path[start..].to_owned());
+        }
+    }
+    let unused: BTreeSet<_> = ALL_ENTRIES
+        .iter()
+        .filter(|entry| !named.contains(entry.path))
+        .map(|entry| entry.key)
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "delete these unused keys from every catalogue: {unused:#?}"
+    );
+}
+
 #[test]
 fn catalog_universal_checks_across_all_locales() {
     let mut findings = Vec::new();
