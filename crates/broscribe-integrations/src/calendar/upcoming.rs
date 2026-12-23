@@ -93,13 +93,16 @@ impl CalendarEvent {
         self.start >= now && self.end > self.start
     }
 
-    /// The published iCalendar UID, or a system calendar event's own ID when it has none.
-    /// Events with different keys never share a [`Self::recording_policy_id`].
+    /// What names the event's series: the published iCalendar UID, or a system calendar
+    /// event's own identifier when it has none. Events with different keys never share a
+    /// [`Self::recording_policy_id`].
     pub fn identity_key(&self) -> Option<&str> {
         self.published_uid().or_else(|| {
-            self.integration
-                .is_native_calendar()
-                .then_some(self.id.as_str())
+            // `<identifier>@<original start>`; EventKit adds `/RID=…` to the identifier
+            // once an occurrence is edited, and the choice must survive that.
+            let id = self.id.rsplit_once('@').map_or(&*self.id, |(id, _)| id);
+            let series = id.split("/RID=").next()?;
+            (self.integration.is_native_calendar() && !series.trim().is_empty()).then_some(series)
         })
     }
 
@@ -533,9 +536,10 @@ mod tests {
 
     #[test]
     fn a_system_calendar_event_without_a_uid_is_named_by_its_own_id() {
+        let data = tempfile::tempdir().unwrap();
         let start = "2026-11-30T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let event: CalendarEvent = serde_json::from_value(serde_json::json!({
-            "id": "synthetic@1",
+            "id": "local:synthetic@1764507600",
             "integration": "system-calendar",
             "start": start,
             "end": start + TimeDelta::hours(1),
@@ -543,14 +547,27 @@ mod tests {
         }))
         .unwrap();
         let id = event.recording_policy_id().unwrap();
-        // Moving this occurrence keeps its choice.
+        // Moving this occurrence, which also changes its identifier, keeps its choice.
         let mut moved = event.clone();
+        moved.id = "local:synthetic/RID=801234000@1764507600".into();
         moved.start += TimeDelta::hours(2);
         moved.end += TimeDelta::hours(2);
-        assert_eq!(moved.recording_policy_id(), Some(id.clone()));
+        let moved_id = moved.recording_policy_id().unwrap();
+        set_event_policy(data.path(), &moved_id, EventRecordingPolicy::Never, true).unwrap();
+        assert!(event_policy(data.path(), &id).unwrap().is_some());
+        // Another occurrence of the edited series and another series do not.
+        moved.occurrence_id = Some(moved.start.to_rfc3339());
         let mut other = event.clone();
-        other.id = "synthetic@2".into();
-        assert_ne!(other.recording_policy_id(), Some(id.clone()));
+        other.id = "local:other@1764507600".into();
+        for event in [moved, other] {
+            let id = event.recording_policy_id().unwrap();
+            assert_eq!(event_policy(data.path(), &id).unwrap(), None);
+        }
+        for blank in ["", " ", "@1764507600", "/RID=801234000@1764507600"] {
+            let mut event = event.clone();
+            event.id = blank.into();
+            assert_eq!(event.recording_policy_id(), None, "{blank:?}");
+        }
         // A provider's UID spelled the same is another identity, and a remote
         // event still needs one.
         let mut remote = event.clone();
