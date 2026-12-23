@@ -847,3 +847,66 @@ fn matches_in_one_meeting_are_the_librarys_matches_there() {
         }
     }
 }
+
+/// Actions and decisions of many meetings, whose names and topics are read
+/// together, are each meeting's own.
+#[test]
+fn generated_items_keep_their_meetings_names_and_topics() {
+    let (_tmp, lib) = setup();
+    let who = [ANA, BRUNO, CAIO];
+    let names = ["Ana Example", "Bruno Sample", "Caio Demo"];
+    lib.write(|tx| {
+        for (i, day) in [3, 2, 1].into_iter().enumerate() {
+            let id = mid(&format!("m-00010{i}"));
+            let started = ts(&format!("2026-11-0{day}T09:00:00Z"));
+            let mut m = Meeting::new(id, Source::Recording, started);
+            m.speakers = vec![
+                speaker(1, Some(who[i]), Assignment::Confirmed, 10.0, None),
+                speaker(2, None, Assignment::None, 5.0, None),
+            ];
+            let mut m = with_enrichment(m, "fake", None, None, false, "2026-11-15T10:00:00Z");
+            let e = m.enrichment.as_mut().unwrap();
+            e.line_people.insert("P1".into(), pid(who[(i + 1) % 3]));
+            e.topics = vec![format!("topic {i}"), "shared".into()];
+            let items = serde_json::json!([
+                {"id": "x1", "text": "{{S1}} asks {{S2}}", "by_speaker": "S1",
+                 "owner_speaker": "S1", "due": format!("2026-12-0{day}")},
+                {"id": "x2", "text": "{{P1}} agrees", "by_name": "P1", "owner_name": "P1"},
+            ]);
+            e.actions = serde_json::from_value(items.clone()).unwrap();
+            e.decisions = serde_json::from_value(items).unwrap();
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    rebuild(&lib);
+    let r = reader(&lib);
+    let actions = r.list_actions(&ActionQuery::default()).unwrap();
+    let decisions = r.list_decisions(&DecisionQuery::default()).unwrap();
+    assert_eq!((actions.len(), decisions.len()), (6, 6));
+    for i in 0..3 {
+        let (speaker, line) = (names[i], names[(i + 1) % 3]);
+        let expected = [
+            (format!("{speaker} asks Voice 2"), who[i], speaker),
+            (format!("{line} agrees"), who[(i + 1) % 3], line),
+        ];
+        for (n, (text, person, name)) in expected.into_iter().enumerate() {
+            let (a, d) = (&actions[2 * i + n], &decisions[2 * i + n]);
+            assert_eq!((&a.text, &d.text), (&text, &text));
+            assert_eq!(
+                (a.owner.as_deref(), d.by.as_deref()),
+                (Some(name), Some(name))
+            );
+            assert_eq!(a.owner_person_id, Some(pid(person)));
+            assert_eq!(d.by_person_id, Some(pid(person)));
+            assert_eq!(d.topics, [format!("topic {i}"), "shared".into()]);
+        }
+    }
+    let q = ActionQuery::default();
+    assert_eq!(all_pages(4, |p| r.list_actions_page(&q, p)), actions);
+    let (total, preview) = r.open_action_preview(pid(ANA), 5).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(preview, [actions[0].clone(), actions[5].clone()]);
+}
