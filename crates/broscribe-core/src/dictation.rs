@@ -363,8 +363,12 @@ impl DictationStore {
     /// Publishes an empty list, then deletes the audio nothing names any more.
     fn empty(&self, reset: bool) -> Result<()> {
         let audio = self.sweep_files(&[])?;
-        if reset {
-            self.save(&[])?;
+        // A write can fail after the empty list is in place: then go on.
+        if reset
+            && let Err(error) = self.save(&[])
+            && !self.list().is_ok_and(|entries| entries.is_empty())
+        {
+            return Err(error);
         }
         self.delete_files(audio).map(drop).map_err(|error| {
             tracing::warn!(
@@ -378,6 +382,15 @@ impl DictationStore {
                         .into(),
             }
         })
+    }
+
+    /// Deletes audio that no saved dictation names; no dictation is removed.
+    pub fn sweep_orphans(&self) -> Result<usize> {
+        if !self.root_exists()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        self.delete_files(self.sweep_files(&self.list()?)?)
     }
 
     /// Apply the current policy and return the number of audio and temporary files removed.
@@ -1304,13 +1317,27 @@ mod tests {
         assert!(!audio.exists());
     }
 
+    #[test]
+    fn a_clear_whose_empty_list_is_in_place_goes_on_to_delete_the_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, entries) = with_audio(dir.path(), 1);
+        let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        fsutil::fail_next_dir_sync_for(Some(RECENTS));
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(store.list().unwrap().is_empty());
+        assert!(!audio.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_clear_that_leaves_audio_says_so_and_a_cleanup_finishes_it() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let (store, entries) = with_audio(dir.path(), 1);
+        let (store, entries) = with_audio(dir.path(), 6);
+        let saved = fs::read(store.root.join(RECENTS)).unwrap();
         let audio = store.audio_path(&entries[0]).unwrap().unwrap();
+        let orphan = audio.with_file_name(DictationId::generate().audio_name());
+        fs::write(&orphan, b"RIFF synthetic").unwrap();
         let folder = |mode| {
             let permissions = fs::Permissions::from_mode(mode);
             fs::set_permissions(audio.parent().unwrap(), permissions).unwrap();
@@ -1319,13 +1346,16 @@ mod tests {
         assert_eq!(store.clear().unwrap_err().code(), DICTATION_AUDIO_LEFT);
         assert!(store.list().unwrap().is_empty());
         folder(0o700);
-        let new = store
-            .append(entry(now()), Some(b"RIFF synthetic"), now())
-            .unwrap();
-        store.prune_retained(now()).unwrap();
-        assert!(!audio.exists());
-        assert_eq!(store.list().unwrap(), std::slice::from_ref(&new));
-        assert!(store.audio_path(&new).unwrap().is_some());
+        // Six dictations are back, over a limit that is now five.
+        fs::write(store.root.join(RECENTS), saved).unwrap();
+        policy(&store, 5, DictationAudioRetention::Months3);
+        assert!(orphan.exists());
+        assert_eq!(store.sweep_orphans().unwrap(), 1);
+        assert!(!orphan.exists());
+        assert_eq!(store.list().unwrap(), entries);
+        for entry in &entries {
+            assert!(store.audio_path(entry).unwrap().is_some());
+        }
     }
 
     #[test]

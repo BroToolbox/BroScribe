@@ -1509,12 +1509,14 @@ impl SettingsView {
     }
 
     /// Ends a pending change of Recent by removing what the settings no longer
-    /// keep and audio without a dictation; `failed` says what may have stayed.
+    /// keep, or after a Clear only the audio it left; `failed` says what may
+    /// have stayed.
     fn clean_up_recents(&mut self, failed: Key, cx: &mut Context<Self>) {
         let Some(controller) = self.dictation_controller(cx) else {
             return self.finish_save_cause(RECENT, Ok(()), cx);
         };
-        let task = controller.update(cx, |ctl, cx| ctl.apply_retention_now(cx));
+        let orphans_only = failed == Key::SettingsDictationClearAudioLeft;
+        let task = controller.update(cx, |ctl, cx| ctl.clean_up_recents(orphans_only, cx));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {

@@ -550,7 +550,7 @@ fn clearing_a_damaged_history_that_was_repaired_meanwhile_keeps_it(cx: &mut Test
 
 #[cfg(unix)]
 #[gpui::test]
-fn a_clear_that_leaves_audio_offers_a_cleanup_that_keeps_new_dictations(cx: &mut TestAppContext) {
+fn a_clear_that_leaves_audio_offers_a_cleanup_that_keeps_every_dictation(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let (state, _, visual, fakes) = open(
@@ -560,14 +560,18 @@ fn a_clear_that_leaves_audio_offers_a_cleanup_that_keeps_new_dictations(cx: &mut
         Rc::new(FakeOverlay::default()),
     );
     let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
-    let (_, audio) = save_with_audio(&data_dir);
+    let (entries, clips): (Vec<_>, Vec<_>) = (0..6).map(|_| save_with_audio(&data_dir)).unzip();
+    let recents = data_dir.join("dictation/recents.json");
+    let saved = std::fs::read(&recents).unwrap();
+    let orphan = clips[0].with_file_name("d-0123456789abcdef.wav");
+    std::fs::write(&orphan, b"RIFF synthetic").unwrap();
     fakes
         .controller
         .update(visual, |ctl, cx| ctl.refresh_recents(cx));
     visual.run_until_parked();
     let folder = |mode| {
         let permissions = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(audio.parent().unwrap(), permissions).unwrap();
+        std::fs::set_permissions(orphan.parent().unwrap(), permissions).unwrap();
     };
     folder(0o500);
     click_id(visual, "settings-dictation-clear");
@@ -579,12 +583,20 @@ fn a_clear_that_leaves_audio_offers_a_cleanup_that_keeps_new_dictations(cx: &mut
         notice.starts_with("Recent cleared, but some audio may still be on this computer."),
         "{notice}"
     );
-    let (new, new_audio) = save_with_audio(&data_dir);
+    // Six dictations are back, over a limit that is now five.
+    std::fs::write(&recents, saved).unwrap();
+    Config::update(&data_dir, |config| {
+        config.dictation.history_max = 5;
+        Ok(())
+    })
+    .unwrap();
+    assert!(orphan.exists());
     click_id(visual, "status-dictation-recent-retry");
     visual.run_until_parked();
-    assert!(!audio.exists());
-    assert!(new_audio.exists());
-    assert_eq!(DictationStore::new(&data_dir).list().unwrap(), [new]);
+    assert!(!orphan.exists());
+    assert!(clips.iter().all(|clip| clip.exists()));
+    let kept = DictationStore::new(&data_dir).list().unwrap();
+    assert!(kept.iter().eq(entries.iter().rev()));
     assert!(!has(visual, "status-dictation-recent"));
 }
 

@@ -1279,21 +1279,27 @@ impl DictationController {
     }
 
     /// Applies a tightened history or audio setting now instead of at the
-    /// agent's next sweep; the number of files removed. Only committed entries
-    /// are pruned, under the store lock and the policy saved by then, so this
-    /// is safe while the agent is capturing.
-    pub fn apply_retention_now(
+    /// agent's next sweep, or with `orphans_only` deletes just the audio no
+    /// dictation names; the number of files removed. It runs under the store
+    /// lock with the list and policy saved by then and never touches a clip
+    /// being recorded.
+    pub fn clean_up_recents(
         &mut self,
+        orphans_only: bool,
         cx: &mut Context<Self>,
     ) -> Task<broscribe_core::Result<usize>> {
         let store = self.store();
         let prune = cx.background_spawn(async move {
-            store.prune_retained(chrono::Local::now().fixed_offset())
+            if orphans_only {
+                store.sweep_orphans()
+            } else {
+                store.prune_retained(chrono::Local::now().fixed_offset())
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = prune.await;
             if let Err(error) = &result {
-                tracing::warn!(code = error.code(), "applying dictation retention");
+                tracing::warn!(code = error.code(), "cleaning up dictation Recent");
             }
             let _ = this.update(cx, |this, cx| this.refresh_recents(cx));
             result

@@ -731,13 +731,10 @@ impl MainWindow {
                         agent.update(cx, |agent, cx| agent.refresh_service(cx));
                     }
                     if let Some(controller) = state.read(cx).dictation().cloned() {
-                        let on_dictation = if this.settings_open {
-                            this.settings.as_ref().is_some_and(|settings| {
+                        let on_dictation = state.read(cx).route() == &Route::Dictation
+                            || this.settings.as_ref().is_some_and(|settings| {
                                 settings.read(cx).current_page() == SettingsPage::Dictation
-                            })
-                        } else {
-                            state.read(cx).route() == &Route::Dictation
-                        };
+                            });
                         controller.update(cx, |ctl, cx| {
                             ctl.refresh_permissions(cx);
                             if on_dictation {
@@ -5937,14 +5934,19 @@ mod tests {
         };
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| MainWindow::new(state.clone(), deps, window, cx));
-        state.update(cx, |s, cx| s.navigate(Route::Dictation, cx));
-        cx.run_until_parked();
-        for settings in [false, true] {
-            if settings {
+        for (route, settings) in [
+            (Route::Dictation, None),
+            // Settings covers the tab, which is there again when it closes.
+            (Route::Dictation, Some(SettingsPage::General)),
+            (Route::Today, Some(SettingsPage::Dictation)),
+        ] {
+            state.update(cx, |s, cx| s.navigate(route.clone(), cx));
+            cx.run_until_parked();
+            if settings.is_some() {
                 window
                     .update(cx, |this, window, cx| {
                         this.open_settings_with_follow_up(
-                            Some(SettingsPage::Dictation),
+                            settings,
                             false,
                             crate::views::settings::SettingsPageFollowUp::None,
                             window,
@@ -5967,7 +5969,7 @@ mod tests {
                 .update(cx, |_, window, _| window.activate_window())
                 .unwrap();
             cx.run_until_parked();
-            assert_eq!(shown(cx), Some(before + 1), "settings: {settings}");
+            assert_eq!(shown(cx), Some(before + 1), "{route:?}, {settings:?}");
         }
     }
 
