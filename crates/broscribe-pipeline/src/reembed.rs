@@ -23,7 +23,9 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::centroid_of;
-use crate::audio::{CheckedFiles, TrackSource, decode_16k, decode_meeting_track, meeting_tracks};
+use crate::audio::{
+    CheckedFiles, TrackSource, decode_meeting_ranges, decode_ranges_16k, meeting_tracks,
+};
 use crate::confirm::speaker_centroid_turns;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -97,6 +99,8 @@ fn reembed_in(
     // Old-model prints of people with a voiceprints file, by source meeting.
     let mut prints: BTreeMap<MeetingId, Vec<(PersonId, Voiceprint)>> = BTreeMap::new();
     let mut enrollments = Vec::new();
+    // What earlier passes already made for this model.
+    let mut have = BTreeSet::new();
     // One file that cannot be read must not hold back the others, nor let the
     // pass end as complete: its error is returned once the rest is done.
     let mut failed = None;
@@ -112,18 +116,14 @@ fn reembed_in(
         if !ops::voiceprints_match(&person.id, &vps) {
             continue;
         }
-        let have: BTreeSet<&str> = vps
-            .embeddings
-            .iter()
-            .filter(|e| e.model == model)
-            .map(|e| e.id.as_str())
-            .collect();
+        let current = vps.embeddings.iter().filter(|e| e.model == model);
+        have.extend(current.map(|e| e.id.clone()));
         for vp in vps.embeddings.iter().filter(|e| e.model != model) {
             let Some(origin) = VoiceprintOrigin::of_source(&vp.source) else {
                 report.voiceprints_kept += 1;
                 continue;
             };
-            if have.contains(new_id(&person.id, &model, vp, origin).as_str()) {
+            if have.contains(&new_id(&person.id, &model, vp, origin)) {
                 continue;
             }
             match &vp.source.meeting_id {
@@ -168,7 +168,14 @@ fn reembed_in(
             .filter(|s| s.centroid.as_ref().is_some_and(|c| c.model != model))
             .map(|s| s.id)
             .collect();
-        let todo = prints.remove(&meeting.id).unwrap_or_default();
+        let mut todo = prints.remove(&meeting.id).unwrap_or_default();
+        // A print without a hash gets the recording's once it is recomputed.
+        let recording = meeting.recording.as_ref().map(|r| r.sha256.as_str());
+        todo.retain(|(person, vp)| {
+            let sha256 = vp.source.sha256.as_deref().or(recording);
+            let origin = VoiceprintOrigin::new(sha256, &meeting.id);
+            !have.contains(&new_id(person, &model, vp, origin))
+        });
         if speakers.is_empty() && todo.is_empty() {
             continue;
         }
@@ -229,7 +236,20 @@ fn reembed_in(
             if track_speakers.is_empty() && track_prints.is_empty() {
                 continue;
             }
-            let decoded = decode_meeting_track(lib, decoders, &meeting, source, &mut checked);
+            let mut wanted: Vec<_> = track_prints
+                .iter()
+                .flat_map(|(_, vp)| turns_of(vp))
+                .collect();
+            let mut speaker_turns = Vec::new();
+            for &id in track_speakers {
+                let turns = speaker_centroid_turns(lib, &meeting, id);
+                if let Some(turns) = attempt(&mut failed, turns) {
+                    wanted.extend(&turns);
+                    speaker_turns.push((id, turns));
+                }
+            }
+            let decoded =
+                decode_meeting_ranges(lib, decoders, &meeting, source, &wanted, &mut checked);
             if decoded.as_ref().is_err_and(ops::is_recording_changed) {
                 replaced = true;
                 report.speakers_kept += track_speakers.len();
@@ -239,11 +259,7 @@ fn reembed_in(
             let Some(samples) = attempt(&mut failed, decoded) else {
                 continue;
             };
-            for &id in track_speakers {
-                let turns = speaker_centroid_turns(lib, &meeting, id);
-                let Some(turns) = attempt(&mut failed, turns) else {
-                    continue;
-                };
+            for (id, turns) in speaker_turns {
                 let local: Vec<_> = turns
                     .iter()
                     .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
@@ -261,15 +277,9 @@ fn reembed_in(
                 }
             }
             for (person, vp) in track_prints {
-                let turns: Vec<_> = vp
-                    .source
-                    .audio_ranges()
-                    .map(|[a, b]| {
-                        (
-                            f64::from(a) - source.offset_s,
-                            f64::from(b) - source.offset_s,
-                        )
-                    })
+                let turns: Vec<_> = turns_of(&vp)
+                    .into_iter()
+                    .map(|(a, b)| (a - source.offset_s, b - source.offset_s))
                     .collect();
                 match centroid_of(&samples, &turns, embedder)?
                     .map(|c| c.vector())
@@ -409,18 +419,14 @@ fn reembed_in(
             }
             None => continue,
         }
-        let Some(decoded) = attempt(&mut failed, decode_16k(decoders, &path)) else {
+        let wanted: Vec<_> = clip_vps.iter().flat_map(turns_of).collect();
+        let decoded = decode_ranges_16k(decoders, &path, &wanted);
+        let Some(samples) = attempt(&mut failed, decoded) else {
             continue;
         };
-        let samples = decoded.samples;
         let mut produced: Vec<(Voiceprint, Voiceprint)> = Vec::with_capacity(clip_vps.len());
         for vp in clip_vps {
-            let turns: Vec<_> = vp
-                .source
-                .audio_ranges()
-                .map(|[a, b]| (f64::from(a), f64::from(b)))
-                .collect();
-            let Some(centroid) = centroid_of(&samples, &turns, embedder)? else {
+            let Some(centroid) = centroid_of(&samples, &turns_of(&vp), embedder)? else {
                 report.voiceprints_kept += 1;
                 continue;
             };
@@ -513,6 +519,12 @@ fn origin_track<'a>(
         .filter(|_| source.speaker_namespace == meeting.speaker_namespace)
         .and_then(|id| meeting.speaker(id))
         .map(|speaker| speaker.track.as_str())
+}
+
+/// The stretches `vp` was learned from, in seconds.
+fn turns_of(vp: &Voiceprint) -> Vec<(f64, f64)> {
+    let ranges = vp.source.audio_ranges();
+    ranges.map(|[a, b]| (a.into(), b.into())).collect()
 }
 
 /// The deterministic ID of `vp`'s new-model counterpart from `origin`.
@@ -1193,8 +1205,12 @@ mod tests {
             (meeting, fx.lib.load_voiceprints(&person).unwrap())
         };
         let before = saved();
-        std::fs::copy(&other, &file).unwrap();
+        // Replaced while the samples are read, then before.
+        let during = crate::testutil::ReplacedOnRead(other);
+        let during = DecoderChain::new(vec![Box::new(during)]);
         for refused in [
+            crate::confirmation_samples(&fx.lib, &during, set.embedder.as_ref(), &id, speaker)
+                .map(drop),
             sample().map(drop),
             crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
         ] {
@@ -1217,7 +1233,7 @@ mod tests {
         write_wav(
             &dir.join(format!("{sha}.wav")),
             16_000,
-            &conversation(&[(Some(0), 3.0), (Some(1), 3.0)]),
+            &conversation(&[(Some(0), 3.0), (None, 6.0), (Some(1), 3.0)]),
         );
         let vp = Voiceprint {
             id: "passage".into(),
@@ -1240,11 +1256,14 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: schema::now(),
         };
+        let mut later = vp.clone();
+        later.id = "later".into();
+        (later.source.start, later.source.end) = (9.0, 12.0);
         fx.lib
             .write(|tx| {
                 tx.save_person(&person)?;
                 let mut vps = Voiceprints::empty(person.id.clone());
-                vps.upsert(vec![vp]);
+                vps.upsert(vec![vp, later]);
                 tx.save_voiceprints(&vps)
             })
             .unwrap();
@@ -1253,15 +1272,18 @@ mod tests {
             reembed(&fx.lib, &fx.chain, &small)
                 .unwrap()
                 .voiceprints_added,
-            1
+            2
         );
         let vps = fx.lib.load_voiceprints(&person.id).unwrap();
-        let new = vps.embeddings.iter().find(|v| v.model == "new").unwrap();
-        let expected = small
-            .embed(&conversation(&[(Some(0), 3.0)]))
-            .unwrap()
-            .unwrap();
-        assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
+        for (voice, start) in [(0, 0.0), (1, 9.0)] {
+            let mut new = vps.embeddings.iter().filter(|v| v.model == "new");
+            let new = new.find(|v| v.source.start == start).unwrap();
+            let expected = small
+                .embed(&conversation(&[(Some(voice), 3.0)]))
+                .unwrap()
+                .unwrap();
+            assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
+        }
         assert_eq!(
             reembed(&fx.lib, &fx.chain, &small)
                 .unwrap()
@@ -1323,6 +1345,10 @@ mod tests {
             .unwrap();
         assert!(broscribe_core::identity::cosine(&new.vector().unwrap(), &expected) > 0.999);
         assert_eq!(new.source.ranges, [[0.0, 2.0], [10.0, 12.0]]);
+        // The next pass knows the print it made by the recording: nothing is
+        // decoded again.
+        let again = reembed(&fx.lib, &DecoderChain::default(), &small).unwrap();
+        assert_eq!(again.voiceprints_added, 0);
     }
 
     #[test]

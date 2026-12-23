@@ -253,15 +253,23 @@ impl ChangeDebouncer {
                         continue;
                     };
                     let mut batch = BTreeSet::from([first]);
-                    let started = Instant::now();
+                    let now = Instant::now();
+                    let latest = now + max_delay;
+                    let mut due = latest.min(now + quiet);
                     let mut disconnected = false;
                     loop {
-                        let left = max_delay.saturating_sub(started.elapsed());
+                        let left = due.saturating_duration_since(Instant::now());
                         if left.is_zero() {
                             break;
                         }
-                        match rx.recv_timeout(quiet.min(left)) {
-                            Ok(change) => batch.extend(classify(change)),
+                        match rx.recv_timeout(left) {
+                            // An ignored path never extends the quiet period.
+                            Ok(change) => {
+                                if let Some(item) = classify(change) {
+                                    batch.insert(item);
+                                    due = latest.min(Instant::now() + quiet);
+                                }
+                            }
                             Err(RecvTimeoutError::Timeout) => break,
                             Err(RecvTimeoutError::Disconnected) => {
                                 disconnected = true;
@@ -424,6 +432,30 @@ mod tests {
         drop(s);
         deb.shutdown();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ignored_changes_do_not_delay_a_batch() {
+        let (tx, rx) = mpsc::channel();
+        let deb = ChangeDebouncer::spawn_with(
+            LibraryChangeFilter::new(Path::new("/lib")),
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+            Box::new(move |paths| tx.send(paths).unwrap()),
+        )
+        .unwrap();
+        let s = deb.sender();
+        s.send(RawChange::Path("/lib/people/a/person.md".into()))
+            .unwrap();
+        let started = Instant::now();
+        let batch = loop {
+            assert!(started.elapsed() < Duration::from_secs(5), "still held");
+            s.send(RawChange::Path("/lib/.lock".into())).unwrap();
+            if let Ok(batch) = rx.recv_timeout(Duration::from_millis(10)) {
+                break batch;
+            }
+        };
+        assert_eq!(batch, vec![PathBuf::from("/lib/people")]);
     }
 
     #[test]

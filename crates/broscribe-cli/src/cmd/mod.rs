@@ -144,6 +144,7 @@ fn require_working_directory_outside_installation(
 }
 
 pub(crate) use write::forget_preview;
+pub(crate) use write::replacement_preview;
 
 fn write_new_private_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::io_at(parent, e))?;
@@ -213,6 +214,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 restore,
                 spec_stdin,
             }) => write::edit_transcript(ctx, &meeting, segment, text_stdin, restore, spec_stdin),
+            Some(TranscriptCmd::Replace {
+                meeting,
+                spec_stdin: _,
+                dry_run,
+                expect,
+            }) => write::replace_transcript(ctx, &meeting, dry_run, expect.as_deref()),
             Some(TranscriptCmd::Translate {
                 meeting,
                 to,

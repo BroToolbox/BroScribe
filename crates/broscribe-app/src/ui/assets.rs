@@ -140,6 +140,7 @@ gpui::assets::icon_assets!(
         CircleQuestionMark,
         Clock,
         Lock,
+        LockOpen,
         Undo,
         Redo,
         RotateCcw,

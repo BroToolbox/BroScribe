@@ -15,6 +15,7 @@
 //! [`MicUsageMonitor`]: broscribe_platform::MicUsageMonitor
 //! [`WindowInspector`]: broscribe_platform::WindowInspector
 
+mod browser;
 mod detector;
 mod glob;
 pub mod machine;

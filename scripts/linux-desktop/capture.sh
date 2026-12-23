@@ -360,13 +360,13 @@ xdotool windowactivate --sync "$main_window"
 click "$main_window" "Search what was said, people, tags"
 xdotool type --delay 30 --clearmodifiers "workshop"
 xdotool key Return
-a11y find "Matched by exact words" --contains --timeout 20 > /dev/null
+a11y find "Matched by words" --contains --timeout 20 > /dev/null
 a11y find "Title, people or tags" --role heading --timeout 20 > /dev/null
 a11y find "In what was said" --role heading --timeout 20 > /dev/null
 a11y find "Telescope workshop debrief" --contains --timeout 20 > /dev/null
 a11y find "$featured_title" --contains --timeout 20 > /dev/null
 # Click a non-interactive label so keyboard focus visuals from Return clear.
-click "$main_window" "Matched by exact words"
+click "$main_window" "Matched by words"
 absent_indicators
 capture search.png "$main_window"
 

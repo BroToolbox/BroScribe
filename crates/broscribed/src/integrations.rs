@@ -17,9 +17,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// System calendars are local and cheap to read: refreshed on the one-minute maintenance
-/// tick (with margin for its own duration), more often than the remote providers.
-const NATIVE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(55);
 /// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
 const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
@@ -491,6 +488,14 @@ impl IntegrationMaintenance for AccountMaintenance {
                 }
                 continue;
             }
+            // Nothing to read, and the service already recorded that; selecting a calendar
+            // clears that mark.
+            let idle = id == IntegrationId::Google
+                && state.native_calendar_ids.is_empty()
+                && state.capabilities.calendar == broscribe_integrations::Capability::NotRequested;
+            if idle && !report_requested {
+                continue;
+            }
             // Google's calendar reselection, like a new sign-in, starts its backoff afresh.
             let selection_generation = state.selection_generation;
             contexts.push((
@@ -569,11 +574,12 @@ impl IntegrationMaintenance for AccountMaintenance {
                 }
                 continue;
             }
-            let every = match id.calendar_provider() {
-                Some(CalendarProvider::EventKit) => NATIVE_SYNC_EVERY,
-                None => REMOTE_SYNC_EVERY,
-            };
-            let stale = state.last_sync.is_none_or(|at| now - at >= every);
+            // System calendars are local and cheap to read: every pass reads them, and
+            // their `last_sync` may be older than the last read.
+            let stale = id.is_native_calendar()
+                || state
+                    .last_sync
+                    .is_none_or(|at| now - at >= REMOTE_SYNC_EVERY);
             let (needs_retry, backing_off) = {
                 let mut failures = lock(&self.sync_failures);
                 if failures.get(&context).is_some_and(|failure| {
@@ -1506,6 +1512,48 @@ mod tests {
         assert_eq!(accounts.syncs.load(Ordering::SeqCst), 3);
     }
 
+    /// A Google account without a selected calendar is left alone by the minute pass, not
+    /// by a request, and is read by the first pass after a calendar is selected.
+    #[test]
+    fn google_without_a_selected_calendar_is_not_synced_every_minute() {
+        use broscribe_integrations::{AccountStatus, Capabilities, Capability};
+        let accounts = Arc::new(FakeAccounts {
+            google: Mutex::new(broscribe_integrations::AccountState {
+                status: AccountStatus::Active,
+                capabilities: Capabilities {
+                    calendar: Capability::NotRequested,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            syncs: Default::default(),
+            keeps: Default::default(),
+            google_authority: Default::default(),
+            google_authority_fails: Default::default(),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(accounts.clone());
+        let syncs = |force| {
+            maintenance.sync(None, force).unwrap();
+            accounts.syncs.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(syncs(false), 0);
+        assert_eq!(syncs(true), 1);
+        // What `configure_google_calendars` saves for a new selection.
+        {
+            let mut google = lock(&accounts.google);
+            google.native_calendar_ids = vec!["synthetic-work".into()];
+            google.capabilities.calendar = Capability::Unknown;
+            google.last_sync = None;
+        }
+        assert_eq!(syncs(false), 2);
+    }
+
     /// A recording snapshot's Google authority is the service's live account and
     /// calendar-selection pair through `google_authority`, never a scalar generation;
     /// without a loaded configuration or with an unavailable answer only Google is left out.
@@ -1896,9 +1944,11 @@ mod tests {
     #[derive(Default)]
     struct SyncFails {
         keeps: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
     }
     impl IntegrationMaintenance for SyncFails {
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Vec::new())
         }
         fn remote_authority(&self, _: &AccountRef) -> Result<Option<AccountAuthority>, IpcError> {
@@ -1972,6 +2022,33 @@ mod tests {
         .unwrap();
         daemon.trigger_shutdown();
         task.await.unwrap();
+    }
+
+    /// The minute pass reads the accounts for its sign-in prompts only while one waits.
+    #[test]
+    fn accounts_are_read_for_prompts_only_while_one_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(remote_fixture(chrono::Utc::now()));
+        let daemon = calendar_policy_daemon(tmp.path(), accounts, "ask");
+        let maintenance = Arc::new(SyncFails::default());
+        daemon.set_integrations(maintenance.clone());
+        let lists = || {
+            daemon.shared.reconcile_integration_prompts();
+            maintenance.lists.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(lists(), 0);
+        daemon
+            .shared
+            .notify(sign_in_notice(broscribe_integrations::ReauthNotification {
+                integration: IntegrationId::MicrosoftGraph,
+                account: Some(remote_ref('a')),
+                message: "Synthetic".into(),
+            }));
+        assert_eq!(daemon.state().pending_notifications.len(), 1);
+        // That account is gone: its prompt leaves with the first pass.
+        assert_eq!(lists(), 1);
+        assert!(daemon.state().pending_notifications.is_empty());
+        assert_eq!(lists(), 1);
     }
 
     /// Native events enter the session snapshot only stamped with their provider's live
@@ -2178,9 +2255,8 @@ mod tests {
             lock(&accounts.synced).len()
         };
         assert_eq!(at(0), 1);
-        assert_eq!(at(54), 1);
-        assert_eq!(at(55), 2);
-        assert_eq!(at(110), 3);
+        assert_eq!(at(60), 2);
+        assert_eq!(at(120), 3);
         assert_eq!(
             *lock(&accounts.synced),
             [IntegrationId::SystemCalendar; 3],
@@ -2826,6 +2902,72 @@ mod tests {
             assert!(read.cache.events.iter().all(|event| event.app.is_none()));
             assert!(read.cache.events.iter().any(|event| event.id == "event-b"));
             assert_calendar_failure_requires_confirmation(&daemon).await;
+        }
+    }
+
+    /// A Teams event set to Don't record silences the notice about a Teams
+    /// call in a browser at its time.
+    #[tokio::test]
+    async fn an_excluded_event_silences_the_notice_about_a_call_in_a_browser() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_integrations::upcoming::set_event_policy;
+        use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
+        use broscribe_platform::{MicUser, WindowInfo};
+        use chrono::{TimeDelta, Utc};
+
+        for (choice, failure, told) in [
+            (EventRecordingPolicy::Never, None, false),
+            (EventRecordingPolicy::Ask, None, true),
+            // Another calendar cannot be read: it could say not to record.
+            (
+                EventRecordingPolicy::Ask,
+                Some(IntegrationId::Google),
+                false,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let starts = Utc::now() + TimeDelta::minutes(2);
+            let account = remote_ref('a');
+            let mut accounts = remote_fixture(starts);
+            accounts.allow_google_authority = true;
+            accounts.caches.retain(|key, _| key == &account);
+            lock(&accounts.accounts).retain(|key, _| key == &account);
+            lock(&accounts.accounts)
+                .get_mut(&account)
+                .unwrap()
+                .selected_calendars = vec![own_target("same-id")];
+            let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+            event.app = Some("teams".into());
+            event.occurrence_id = Some(starts.to_rfc3339());
+            let id = event.recording_policy_id().unwrap();
+            *lock(&accounts.calendar_failure) = failure;
+            let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
+            set_event_policy(&tmp.path().join("data"), &id, choice, true).unwrap();
+            let sub = daemon.subscribe();
+            let bundle_id = Some("org.mozilla.firefox".to_owned());
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                        pid: 42,
+                        bundle_id: bundle_id.clone(),
+                        ..Default::default()
+                    }])),
+                    Box::new(FakeWindowInspector {
+                        windows: vec![WindowInfo {
+                            pid: 42,
+                            app: "Firefox".into(),
+                            bundle_id,
+                            title: Some("Sync | Microsoft Teams".into()),
+                        }],
+                    }),
+                    Box::new(broscribe_detect::FakeClock::new()),
+                )
+                .unwrap();
+            let events = crate::detection::poll(&daemon.shared).unwrap().unwrap();
+            assert!(events.is_empty(), "{events:?}");
+            let shown = std::iter::from_fn(|| sub.try_next())
+                .any(|event| matches!(event, broscribe_ipc::Event::Notification(n) if n.id.starts_with("browser-call-")));
+            assert_eq!(shown, told, "{choice:?} {failure:?}");
         }
     }
 

@@ -7,6 +7,7 @@ use broscribe_dsp::{
     AudioCheckThresholds, EchoHandling, TestSignalSpec, analyze_audio_check, test_signal,
 };
 use broscribe_ipc::Call;
+use broscribe_platform::devices::{is_known_pair, recording_pair};
 use broscribe_platform::{DeviceDetails, DeviceInfo, MicCapture, MicChunk, PlayerState};
 use broscribe_platform_native::NativePlatform;
 use serde::Deserialize as _;
@@ -113,34 +114,31 @@ fn device_pair(
     devices: &dyn DeviceInfo,
     mic: Option<&str>,
 ) -> Result<(DeviceDetails, DeviceDetails)> {
-    let input = match mic {
-        Some(id) => devices
-            .devices()?
-            .into_iter()
-            .find(|d| d.id == id && d.input_channels > 0)
-            .ok_or_else(|| {
-                Error::InvalidInput(format!(
-                    "the pinned microphone {id} is not described by the system; run the check again"
-                ))
-            })?,
-        None => devices
-            .default_input()?
-            .ok_or_else(|| Error::InvalidInput("no default microphone".into()))?,
-    };
-    let output = devices
-        .default_output()?
-        .ok_or_else(|| Error::InvalidInput("no default output device".into()))?;
+    let (input, output) = recording_pair(&devices.devices()?, mic);
+    let input = input.ok_or_else(|| {
+        Error::InvalidInput(match mic {
+            Some(id) => format!(
+                "the pinned microphone {id} is not described by the system; run the check again"
+            ),
+            None => "no default microphone".into(),
+        })
+    })?;
+    let output = output.ok_or_else(|| Error::InvalidInput("no default output device".into()))?;
     Ok((input, output))
 }
 
 /// The per-pair choice `--save` writes: only a real measurement (delay and
-/// leakage both measured) replaces the pair's saved echo handling.
+/// leakage both measured) replaces the pair's saved echo handling, and only
+/// for devices the system names.
 fn choice_to_save(
     report: &Value,
     (input, output): &(DeviceDetails, DeviceDetails),
     echo_handling: Option<EchoHandlingArg>,
 ) -> Option<AudioCheckChoice> {
-    if report["delay_ms"].as_f64().is_none() || report["leakage_db"].as_f64().is_none() {
+    if report["delay_ms"].as_f64().is_none()
+        || report["leakage_db"].as_f64().is_none()
+        || !is_known_pair(&input.id, &output.id)
+    {
         return None;
     }
     let handling = match echo_handling {
@@ -275,6 +273,13 @@ fn emit_report(ctx: &mut Ctx<'_>, value: Value) -> Result<()> {
                 "Warning: Bluetooth call profile is active; output bandwidth is reduced."
             )?;
         }
+        if measured && saved == Some(false) {
+            writeln!(
+                out,
+                "The system did not say which microphone or output is in use, so the result \
+                 cannot be kept for these devices."
+            )?;
+        }
         match saved {
             Some(true) => writeln!(out, "Saved for this microphone and output.")?,
             Some(false) => writeln!(
@@ -345,6 +350,10 @@ mod tests {
         );
         let chosen = choice_to_save(&measured, &pair(), Some(EchoHandlingArg::ResidueGating));
         assert_eq!(chosen.unwrap().echo_handling, "residue_gating");
+        // Devices the system does not name: the result would be reused on others.
+        let mut unnamed = pair();
+        unnamed.1.id = "pipewire:output_default".into();
+        assert!(choice_to_save(&measured, &unnamed, Some(EchoHandlingArg::None)).is_none());
         // An unknown recommendation is never saved.
         let mut bogus = measured;
         bogus["recommendation"] = "bogus".into();

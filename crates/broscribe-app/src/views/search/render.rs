@@ -1,15 +1,19 @@
 //! The global result cards and the variable-height result list.
 
 use broscribe_core::index::{MeetingHit, MetadataMatch};
-use gpui::component::{ActiveTheme as _, button::ButtonVariants as _};
+use gpui::assets::IconName;
+use gpui::base::Selectable as _;
+use gpui::component::{
+    ActiveTheme as _, Sizable as _, button::ButtonVariants as _, input::InputState,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div,
+    AnyElement, App, Context, Div, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, div,
 };
 
-use super::{Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
+use super::{AppState, Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::Spoken as _;
 use crate::ui::format::{
@@ -31,6 +35,45 @@ impl Moment {
             self.speaker_display_name.as_deref(),
         )
     }
+}
+
+/// The choice to search by keywords only, inside both search fields so that
+/// it can be made before typing. It shows while the words could go to a
+/// search server, and while it is on, to turn it off.
+pub(crate) fn keywords_only_toggle(
+    id: &'static str,
+    input: &Entity<InputState>,
+    state: &Entity<AppState>,
+    cx: &App,
+) -> Option<kit::Button> {
+    let on = state.read(cx).keywords_only(cx);
+    if !on && !state.read(cx).searches_remotely() {
+        return None;
+    }
+    let (icon, hint) = if on {
+        (IconName::Lock, Key::SearchKeywordsOnlyOn)
+    } else {
+        (IconName::LockOpen, Key::SearchKeywordsOnlyOff)
+    };
+    let (input, state) = (input.clone(), state.clone());
+    Some(
+        kit::Button::new(id)
+            .debug_selector(move || id.into())
+            .icon(icon)
+            .ghost()
+            .xsmall()
+            .selected(on)
+            .toggled(on)
+            .accessibility_label(i18n::t(Key::SearchKeywordsOnly, cx))
+            .tooltip(i18n::t(hint, cx))
+            .on_click(move |_, window, cx| {
+                // Turned off, it empties the field: ready for new words.
+                if state.read(cx).keywords_only(cx) && !input.read(cx).value().is_empty() {
+                    input.focus_handle(cx).focus(window, cx);
+                }
+                state.update(cx, |state, cx| state.toggle_keywords_only(cx));
+            }),
+    )
 }
 
 impl gpui::Render for SearchView {
@@ -221,7 +264,7 @@ impl SearchView {
         let locale = i18n::locale(cx);
         let mut status = div().flex().flex_col().gap(kit::SPACE_1);
         if let Some((load, error)) = &self.error {
-            let label = if *load == Load::More {
+            let label = if matches!(load, Load::More | Load::Retry) {
                 Key::SearchFailedMore
             } else {
                 Key::LibrarySearchFailed
@@ -252,6 +295,7 @@ impl SearchView {
             let (words, reason) = match mode {
                 MatchMode::Hybrid => (Key::SearchModeHybrid, ""),
                 MatchMode::Semantic => (Key::SearchModeSemantic, ""),
+                MatchMode::KeywordsOnly => (Key::SearchModeKeyword, ""),
                 MatchMode::Keyword(reason) => (Key::SearchModeKeyword, i18n::t_in(locale, *reason)),
             };
             status = status.child(
@@ -267,7 +311,7 @@ impl SearchView {
         }
         if let Some(words) = match loading {
             Some(Load::First) => Some(Key::LibraryListSearching),
-            Some(Load::More) => Some(Key::SearchLoadingMore),
+            Some(Load::More | Load::Retry) => Some(Key::SearchLoadingMore),
             Some(Load::Refresh) if self.rows.is_empty() => Some(Key::LibraryListSearching),
             _ => None,
         } {

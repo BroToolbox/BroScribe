@@ -138,11 +138,11 @@ impl SetupAssistant {
                         cx,
                     ));
                 }
-                if !result.measured() {
+                if let Some(reason) = result.unsaved() {
                     el = el.child(crate::ui::kit::status_line(
                         "audio-check-unmeasured",
                         crate::ui::kit::StatusKind::Attention,
-                        i18n::t(Key::SetupStepsUnmeasured, cx),
+                        i18n::t(reason, cx),
                         cx,
                     ));
                 } else {

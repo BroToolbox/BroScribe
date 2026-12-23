@@ -1,4 +1,4 @@
-//! AI tools section for Settings and Setup: BroScribe skill, MCP access, and `Choose tools`.
+//! AI tools section for Settings: BroScribe skill, MCP access, and `Choose tools`.
 //!
 //! Every action runs `broscribe` off the UI thread (`agents status|install|uninstall`,
 //! `mcp enable|disable|register|unregister`, `mcp tools show|set --spec-stdin`).
@@ -7,8 +7,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
+use broscribe_core::agents::registry;
 use broscribe_core::config::{McpToolsConfig, McpToolsPreset as SavedPreset};
 use broscribe_platform::{HostPlatform, shell::cli_arg_quote};
 use broscribe_platform_native::NativePlatform;
@@ -36,7 +36,6 @@ use crate::ui::{Spoken as _, heading, text_line};
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::{args, muted, reload_config};
 
-const AGENTS_TOML: &str = include_str!("../../../../broscribe-cli/assets/agents.toml");
 const TOOLS_PRESET_CONTROL: &str = "mcp-tools";
 
 const TARGET_AGENTS: &str = "agents";
@@ -72,83 +71,18 @@ const ACTION_UNREGISTER: &str = "unregister";
 const TIMED_OUT_NEEDLE: &str = "timed out";
 const SKIPPED_UNSUPPORTED: &str = "unsupported";
 
-struct RegistryAgent {
-    id: &'static str,
-    name: &'static str,
-    has_mcp_add: bool,
-}
-
-static AGENT_REGISTRY: LazyLock<Vec<RegistryAgent>> = LazyLock::new(parse_agent_registry);
-
-fn parse_agent_registry() -> Vec<RegistryAgent> {
-    let quoted = |line: &'static str, key: &str| -> Option<&'static str> {
-        line.strip_prefix(key)?
-            .trim_start()
-            .strip_prefix('=')?
-            .trim()
-            .strip_prefix('"')?
-            .strip_suffix('"')
-    };
-    let mut entries = Vec::new();
-    let mut current_id: Option<&'static str> = None;
-    let mut current_name: Option<&'static str> = None;
-    let mut current_mcp = false;
-
-    let flush = |entries: &mut Vec<RegistryAgent>,
-                 id: &mut Option<&'static str>,
-                 name: &mut Option<&'static str>,
-                 mcp: &mut bool| {
-        if let (Some(id_val), Some(name_val)) = (id.take(), name.take()) {
-            entries.push(RegistryAgent {
-                id: id_val,
-                name: name_val,
-                has_mcp_add: *mcp,
-            });
-        } else {
-            *id = None;
-            *name = None;
-        }
-        *mcp = false;
-    };
-
-    for line in AGENTS_TOML.lines().map(str::trim) {
-        if line == "[[agent]]" {
-            flush(
-                &mut entries,
-                &mut current_id,
-                &mut current_name,
-                &mut current_mcp,
-            );
-        } else if let Some(id) = quoted(line, "id") {
-            current_id = Some(id);
-        } else if let Some(name) = quoted(line, "name") {
-            current_name = Some(name);
-        } else if line.starts_with("mcp_add") && line.contains('=') {
-            current_mcp = true;
-        }
-    }
-    flush(
-        &mut entries,
-        &mut current_id,
-        &mut current_name,
-        &mut current_mcp,
-    );
-    entries
-}
-
 fn registry_name(id: &str) -> Option<&'static str> {
-    AGENT_REGISTRY
+    registry()
         .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| entry.name)
+        .find(|agent| agent.id == id)
+        .map(|agent| agent.name.as_str())
 }
 
-fn mcp_capable_agent_ids() -> Vec<&'static str> {
-    AGENT_REGISTRY
+fn mcp_capable_agent_ids() -> impl Iterator<Item = &'static str> {
+    registry()
         .iter()
-        .filter(|entry| entry.has_mcp_add)
-        .map(|entry| entry.id)
-        .collect()
+        .filter(|agent| agent.mcp_add.is_some())
+        .map(|agent| agent.id.as_str())
 }
 
 fn tool_name(id: &str) -> Cow<'static, str> {
@@ -878,7 +812,6 @@ fn show_legacy_gemini(status: &AgentsStatus) -> bool {
 
 fn visible_mcp_agents(status: &AgentsStatus) -> Vec<&'static str> {
     mcp_capable_agent_ids()
-        .into_iter()
         .filter(|id| *id != AGENT_GEMINI || show_legacy_gemini(status))
         .collect()
 }
@@ -1009,10 +942,9 @@ fn has_warning(report: &McpToolsReport, flag: &str) -> bool {
     report.warnings.iter().any(|w| w == flag)
 }
 
-/// Interactive view for the AI tools Settings pane and Setup Assistant step.
+/// Interactive view for the AI tools Settings pane.
 pub struct AgentsView {
     state: Entity<AppState>,
-    in_setup: bool,
     status: Option<Result<AgentsStatus, AccessFailure>>,
     status_generation: u64,
     status_loading: bool,
@@ -1049,7 +981,6 @@ impl AgentsView {
     pub fn new(state: Entity<AppState>) -> Self {
         Self {
             state,
-            in_setup: false,
             status: None,
             status_generation: 0,
             status_loading: false,
@@ -1078,12 +1009,6 @@ impl AgentsView {
             choose_tools_focus: None,
             tools_back_focus: None,
         }
-    }
-
-    /// Configures compact copy for the Setup Assistant step.
-    pub(crate) fn in_setup(mut self) -> Self {
-        self.in_setup = true;
-        self
     }
 
     /// Starts or refreshes the `agents status` read without blanking existing controls.
@@ -1147,29 +1072,6 @@ impl AgentsView {
     /// `agents install`: installs the Terminal command link and shared BroScribe skill.
     pub fn install(&mut self, cx: &mut Context<Self>) {
         self.run_action(AgentsAction::Install, cx);
-    }
-
-    /// `agents uninstall`: removes only what BroScribe manages.
-    pub fn uninstall(&mut self, cx: &mut Context<Self>) {
-        self.run_action(AgentsAction::Uninstall, cx);
-    }
-
-    /// Enables or disables MCP access if different from the current status.
-    pub fn set_mcp(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self
-            .status
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_none_or(|s| s.mcp.enabled == on)
-        {
-            return;
-        }
-        let action = if on {
-            AgentsAction::EnableMcp
-        } else {
-            AgentsAction::DisableMcp
-        };
-        self.run_action(action, cx);
     }
 
     /// Summarises whether local AI tools (MCP and/or the command + skill) are enabled for Privacy.
@@ -2158,8 +2060,7 @@ impl AgentsView {
                 (!checking).then_some(enabled),
                 switch,
                 cx,
-            )
-            .debug_selector(|| "agents-actions".into());
+            );
             if !checking {
                 switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
             }
@@ -2270,11 +2171,6 @@ impl AgentsView {
             _ => None,
         };
         let mcp_on = status.is_some_and(|s| s.mcp.enabled);
-        let subtitle_key = if self.in_setup {
-            Key::SettingsAiToolsMcpSubtitleSetup
-        } else {
-            Key::SettingsAiToolsMcpSubtitle
-        };
 
         let mut switch_row = kit::stack().items_stretch();
         if status.is_some() {
@@ -2301,8 +2197,7 @@ impl AgentsView {
                 pending.is_none().then_some(mcp_on),
                 mcp_switch,
                 cx,
-            )
-            .debug_selector(|| "mcp-actions".into());
+            );
         }
 
         if let Some(key) = pending {
@@ -2799,7 +2694,7 @@ impl AgentsView {
             i18n::t_in(locale, Key::SettingsAiToolsMcpHeading),
             Some((
                 "mcp-subtitle",
-                SharedString::from(i18n::t_in(locale, subtitle_key)),
+                SharedString::from(i18n::t_in(locale, Key::SettingsAiToolsMcpSubtitle)),
             )),
             card,
             cx,
@@ -3763,13 +3658,7 @@ pub mod tests {
                     apply_tools_spec_to_file(&dir, req.stdin)
                 }
                 ("app", "open-at-login", _) => Ok(json!({ "open_at_login": third != "off" })),
-                ("models", "list", _) => {
-                    if dir.join("models.json").is_file() {
-                        read("models.json")
-                    } else {
-                        Ok(json!({ "models": [], "profiles": [] }))
-                    }
-                }
+                ("models", "list", _) => Ok(json!({ "models": [], "profiles": [] })),
                 _ => Ok(json!({})),
             }
         }

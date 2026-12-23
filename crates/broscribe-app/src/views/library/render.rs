@@ -251,7 +251,16 @@ impl LibraryView {
                     .disabled(disabled)
                     .prefix(crate::ui::icons::icon(crate::ui::icons::SEARCH))
                     .aria_label(i18n::t(Key::LibraryListSearch, cx))
-                    .cleanable(true),
+                    .cleanable(true)
+                    .when_some(
+                        crate::views::search::keywords_only_toggle(
+                            "library-keywords-only",
+                            &self.search_input,
+                            &self.state,
+                            cx,
+                        ),
+                        Input::suffix,
+                    ),
             )
     }
 
@@ -2048,6 +2057,11 @@ impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
+        // While a new search loads, the rows are still the last one's.
+        let search = self.state.read(cx).search();
+        if search.lists_current_query() {
+            self.drawn = Some((search.query().clone(), self.list_position(cx)));
+        }
         let locale = i18n::locale(cx);
         let (
             error,

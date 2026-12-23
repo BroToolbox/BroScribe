@@ -1,0 +1,17 @@
+# Calls in a browser, known only by a window title: BroScribe tells the user about one, it never
+# detects one (design §9). `services` maps an app of detect.toml to its titles, all *verify*.
+[browsers]
+"Google Chrome" = ["com.google.Chrome", "com.google.Chrome.app.*", "chrome", "google-chrome", "google-chrome-stable", "chrome.exe"]
+Chromium = ["chromium", "chromium-browser", "org.chromium.Chromium"]
+"Microsoft Edge" = ["com.microsoft.edgemac", "microsoft-edge", "microsoft-edge-stable", "msedge", "com.microsoft.Edge", "msedge.exe"]
+Safari = ["com.apple.Safari"]
+Brave = ["com.brave.Browser", "brave-browser", "brave-browser-stable", "brave", "brave.exe"]
+Arc = ["company.thebrowser.Browser", "arc.exe"]
+Vivaldi = ["com.vivaldi.Vivaldi", "vivaldi", "vivaldi-stable", "vivaldi-bin", "vivaldi.exe"]
+Firefox = ["org.mozilla.firefox", "firefox", "firefox-esr", "firefox.exe"]
+[services]
+meet = ["Meet - *", "Meet – *", "Google Meet*", "*meet.google.com*"]
+slack = ["*huddle*Slack*", "*Slack*huddle*"]
+teams = ["*| Microsoft Teams*", "Microsoft Teams*"]
+webex = ["*Webex*"]
+zoom = ["Zoom", "Zoom -*", "Zoom —*", "Zoom Meeting*", "Zoom Webinar*", "Zoom Workplace*", "*- Zoom*"]

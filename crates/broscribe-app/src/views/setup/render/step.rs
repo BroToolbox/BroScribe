@@ -1,15 +1,11 @@
 use super::*;
-use crate::i18n::{self, Key, PluralKey};
+use crate::i18n::{self, Key};
 
 impl SetupAssistant {
-    pub(in crate::views::setup) fn render_step(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(in crate::views::setup) fn render_step(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.step {
             Step::Welcome | Step::Ready | Step::Overview => self.render_landing(cx),
-            Step::Languages | Step::Models => kit::stack()
+            Step::Models => kit::stack()
                 .items_stretch()
                 .gap(kit::SPACE_4)
                 .child(
@@ -88,7 +84,6 @@ impl SetupAssistant {
             Step::AudioCheck => self.render_audio_check(cx),
             Step::Summaries => self.render_summaries(cx),
             Step::MeetingApps => self.render_meeting_apps(cx),
-            Step::Words => self.render_words(cx),
             Step::Storage => {
                 let config = self.state.read(cx).config().clone();
                 let days = self.retention_days.clone();
@@ -107,58 +102,10 @@ impl SetupAssistant {
                     None,
                 )
             }
-            Step::Calendars => {
-                let calendars = match &self.calendars {
-                    Some(calendars) => calendars.clone(),
-                    None => {
-                        let state = self.state.clone();
-                        let calendars = cx.new(|cx| {
-                            crate::views::integrations::IntegrationsView::new(state, window, cx)
-                                .in_setup()
-                        });
-                        self.calendars = Some(calendars.clone());
-                        calendars
-                    }
-                };
-                calendars.into_any_element()
-            }
-            Step::Agents => self.render_agents(cx),
-            Step::Existing => crate::ui::kit::stack()
-                .child(text_line(
-                    "setup-intro",
-                    Role::Label,
-                    i18n::t(Key::SetupFrameExistingIntro, cx),
-                ))
-                .child(
-                    row()
-                        .child(kit::focus_target(
-                            Button::new("choose-recordings")
-                                .label(i18n::t(Key::SetupFrameChooseRecordings, cx))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.choose_recordings(cx)
-                                })),
-                        ))
-                        .child(kit::focus_target(
-                            Button::new("choose-manifest")
-                                .label(i18n::t(Key::SetupFrameImportManifest, cx))
-                                .map(|button| {
-                                    crate::ui::kit::disable_with_reason(
-                                        button,
-                                        self.busy,
-                                        i18n::t(Key::SetupStepsBusy, cx),
-                                        cx,
-                                    )
-                                })
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.import_manifest(cx)
-                                })),
-                        )),
-                )
-                .into_any_element(),
             Step::TryIt => self.render_try(cx),
         };
         if let Some(outcome) = &self.legacy_outcome
-            && matches!(self.step, Step::Words | Step::Storage | Step::Existing)
+            && self.step == Step::Storage
         {
             kit::stack()
                 .child(content)
@@ -167,81 +114,6 @@ impl SetupAssistant {
         } else {
             content
         }
-    }
-
-    fn render_words(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let state = self.state.read(cx);
-        let config = state.config();
-        let saved = config.hotwords.len();
-        let catalog = state.model_catalog().read(cx);
-        let note = (catalog.loaded() && catalog.error().is_none())
-            .then(|| hotword_note(i18n::locale(cx), catalog.list(), &config.profile.asr))
-            .flatten();
-        let pending = self.words_count;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(text_line(
-                "setup-intro",
-                Role::Label,
-                i18n::t(Key::SetupFrameWordsIntro, cx),
-            ))
-            .child(muted(
-                "words-saved",
-                i18n::plural(PluralKey::SetupFrameWordsSaved, saved as u64, cx),
-                cx,
-            ))
-            .when_some(note, |el, note| {
-                let text = crate::views::settings::format_hotword_note_in(i18n::locale(cx), &note);
-                el.child(
-                    div()
-                        .id("words-model-note")
-                        .spoken(Role::Note, text.clone())
-                        .debug_selector(|| "words-model-note".into())
-                        .text_role(TextRole::Caption)
-                        .child(text),
-                )
-            })
-            .child(crate::ui::kit::field(
-                "setup-terms-hint",
-                i18n::t(Key::SetupFrameWordPerLine, cx),
-                None,
-                |label| {
-                    Textarea::new(&self.words)
-                        .h(gpui::rems(7.5))
-                        .aria_label(label)
-                },
-                cx,
-            ))
-            .child(muted(
-                "words-pending",
-                i18n::plural(PluralKey::SetupFrameWordsPending, pending as u64, cx),
-                cx,
-            ))
-            .child(kit::focus_target(
-                Button::new("save-words")
-                    .label(i18n::t(Key::SetupFrameAddWords, cx))
-                    .disabled(self.busy || pending == 0)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.save_words(window, cx)),
-                    ),
-            ))
-            .into_any_element()
-    }
-
-    fn render_agents(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(text_line(
-                "setup-intro",
-                Role::Label,
-                i18n::t(Key::SetupFrameAgentsIntro, cx),
-            ))
-            .child(self.agents.clone())
-            .into_any_element()
     }
 
     pub(in crate::views::setup) fn settings_link(
