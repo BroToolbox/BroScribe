@@ -5272,9 +5272,9 @@
   "people.section.to_check": "À vérifier",
   "people.section.unchecked": "Non vérifié",
   "people.section.unchecked_reason": "Impossible de vérifier cet échantillon. Sa réunion, son enregistrement ou son intervenant n’est plus connu.",
-  "people.section.other_voice": "Une autre personne parle de {from} à {to}.",
+  "people.section.other_voice": "Une autre personne parle peut-être de {from} à {to}.",
   "people.section.pause": "Pas de parole claire de cette personne de {from} à {to}.",
-  "people.section.play_part": "Écouter le passage à vérifier",
+  "people.section.play_part": "Écouter l’extrait",
   "people.section.sample_action": "{action} l’échantillon · {description}",
   "people.section.keep_sample": "Garder l’échantillon",
   "people.section.remove_sample": "Retirer l’échantillon",
@@ -5363,9 +5363,9 @@
   "people.state.sample_restored": "Échantillon de voix restauré.",
   "people.state.undo_remove_failed": "Impossible d’annuler la suppression de l’échantillon de voix.",
   "people.state.removed": "Échantillon de voix supprimé. Vérification des autres intervenants.",
-  "people.state.removed_meeting": "Échantillon de voix supprimé. Pour réapprendre à partir de cet enregistrement, nommez à nouveau l’intervenant dans la réunion.",
+  "people.state.removed_meeting": "Échantillon de voix supprimé. L’enregistrement et le nom restent. Pour réapprendre à partir de cet enregistrement, nommez à nouveau l’intervenant dans la réunion.",
   "people.state.checking_voices": "Vérification des voix enregistrées…",
-  "people.state.check_voices_failed": "Impossible de vérifier les voix enregistrées",
+  "people.state.check_voices_failed": "Impossible de vérifier les voix enregistrées.",
   "people.state.voices_checked": {
     "one": "{n} échantillon de voix vérifié.",
     "other": "{n} échantillons de voix vérifiés."

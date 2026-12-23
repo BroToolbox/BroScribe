@@ -5272,9 +5272,9 @@
   "people.section.to_check": "Para verificar",
   "people.section.unchecked": "Não verificada",
   "people.section.unchecked_reason": "Não foi possível verificar esta amostra. A reunião, a gravação ou o falante não é mais conhecido.",
-  "people.section.other_voice": "Outra pessoa fala de {from} a {to}.",
+  "people.section.other_voice": "Outra pessoa pode estar falando de {from} a {to}.",
   "people.section.pause": "Sem fala clara desta pessoa de {from} a {to}.",
-  "people.section.play_part": "Reproduzir trecho a verificar",
+  "people.section.play_part": "Reproduzir trecho",
   "people.section.sample_action": "{action} amostra — {description}",
   "people.section.keep_sample": "Manter amostra",
   "people.section.remove_sample": "Remover amostra",
@@ -5363,9 +5363,9 @@
   "people.state.sample_restored": "Amostra de voz restaurada.",
   "people.state.undo_remove_failed": "Não foi possível desfazer a remoção da amostra de voz.",
   "people.state.removed": "Amostra de voz removida. Verificando os outros falantes.",
-  "people.state.removed_meeting": "Amostra de voz removida. Para aprender com essa gravação de novo, nomeie o falante outra vez na reunião.",
+  "people.state.removed_meeting": "Amostra de voz removida. A gravação e o nome continuam. Para aprender com ela de novo, nomeie o falante outra vez na reunião.",
   "people.state.checking_voices": "Verificando vozes salvas…",
-  "people.state.check_voices_failed": "Não foi possível verificar as vozes salvas",
+  "people.state.check_voices_failed": "Não foi possível verificar as vozes salvas.",
   "people.state.voices_checked": {
     "one": "{n} amostra de voz salva verificada.",
     "other": "{n} amostras de voz salvas verificadas."

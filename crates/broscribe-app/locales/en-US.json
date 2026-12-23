@@ -5479,9 +5479,9 @@
   "people.section.to_check": "To check",
   "people.section.unchecked": "Not checked",
   "people.section.unchecked_reason": "This sample couldn’t be checked. Its meeting, recording or speaker is no longer known.",
-  "people.section.other_voice": "Someone else speaks from {from} to {to}.",
+  "people.section.other_voice": "Someone else may speak from {from} to {to}.",
   "people.section.pause": "No clear speech from this person from {from} to {to}.",
-  "people.section.play_part": "Play part to check",
+  "people.section.play_part": "Play part",
   "people.section.sample_action": "{action} sample: {description}",
   "people.section.keep_sample": "Keep sample",
   "people.section.remove_sample": "Remove sample",
@@ -5570,9 +5570,9 @@
   "people.state.sample_restored": "Voice sample restored.",
   "people.state.undo_remove_failed": "Couldn't undo removing the voice sample.",
   "people.state.removed": "Voice sample removed. Checking other speakers.",
-  "people.state.removed_meeting": "Voice sample removed. To learn from that recording again, name the speaker again in the meeting.",
+  "people.state.removed_meeting": "Voice sample removed. The recording and the name stay. To learn from it again, name the speaker again in the meeting.",
   "people.state.checking_voices": "Checking saved voices…",
-  "people.state.check_voices_failed": "Couldn’t check saved voices",
+  "people.state.check_voices_failed": "Couldn’t check saved voices.",
   "people.state.voices_checked": {
     "one": "Checked {n} saved voice sample.",
     "other": "Checked {n} saved voice samples."

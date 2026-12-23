@@ -388,11 +388,13 @@ impl PeopleView {
         let meetings = i18n::plural(PluralKey::PeopleListMeetings, person.meetings.into(), cx);
         let found = self.saved_voices.iter().flatten().flat_map(|v| &v.samples);
         let found = found.filter(|s| s.person_id == person.id);
-        let (unchecked, found): (Vec<_>, Vec<_>) = found.partition(|s| sections::is_unchecked(s));
-        let open = found.iter().filter(|s| !s.kept).count();
+        let count = |of: fn(&ops::SavedVoice) -> bool| found.clone().filter(|s| of(s)).count();
         let checked = [
-            (PluralKey::PeopleListVoicesToCheck, open),
-            (PluralKey::PeopleListVoicesUnchecked, unchecked.len()),
+            (PluralKey::PeopleListVoicesToCheck, count(sections::is_open)),
+            (
+                PluralKey::PeopleListVoicesUnchecked,
+                count(sections::is_unchecked),
+            ),
         ];
         let checked = checked.into_iter().filter(|&(_, n)| n > 0);
         let checked: Vec<_> = checked

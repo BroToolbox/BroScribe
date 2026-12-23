@@ -2846,11 +2846,12 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     // A no-op reopen (check already open) must display "Check was already open."
     // while preserving the existing identity_undo receipt.
     let unrelated_meeting = MeetingId::parse("m-000299").unwrap();
-    people.update(&mut visual, |view, cx| {
+    people.update_in(&mut visual, |view, window, cx| {
         view.reopen_kept_check(
             person.id.clone(),
             Some(unrelated_meeting.clone()),
             Some(sid1),
+            window,
             cx,
         );
     });
@@ -3127,18 +3128,76 @@ fn saved_voices_fixture(dir: &Path) -> (Library, Person, Person) {
     (lib, ana, zoe)
 }
 
-#[gpui::test]
-fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (lib, ana, zoe) = saved_voices_fixture(dir.path());
-    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+fn voices_page(
+    dir: &Path,
+    lib: &Library,
+    cx: &mut TestAppContext,
+) -> (Entity<AppState>, Entity<PeopleView>, VisualTestContext) {
+    let app = state(dir, lib.clone(), dir.join("unused"), cx);
     app.update(cx, |app, _| {
         app.set_player(Box::new(FakeAudioPlayer::new(420.)))
     });
     let (people, window) = mounted(&app, cx);
     cx.run_until_parked();
-    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let visual = VisualTestContext::from_window(window.into(), cx);
     visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    visual.run_until_parked();
+    (app, people, visual)
+}
+
+/// Presses a button with the mouse and lets no background work run yet.
+fn press(id: &str, window: &mut Window, cx: &mut App) {
+    let nodes = gpui::base::test_support::snapshots(window);
+    let node = nodes.into_iter().find(|node| {
+        let last = node.path().last().map(ToString::to_string);
+        last.as_deref() == Some(id)
+    });
+    let position = node.unwrap().bounds().center();
+    let down = gpui::MouseDownEvent {
+        position,
+        click_count: 1,
+        ..Default::default()
+    };
+    let up = gpui::MouseUpEvent {
+        position,
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+    window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+}
+
+/// Tabs to the control whose name starts with `name` and presses Enter.
+fn enter_on(visual: &mut VisualTestContext, name: &str) {
+    visual.update(|window, _| window.activate_a11y_for_tests());
+    let found = (0..80).any(|_| {
+        visual.simulate_keystrokes("tab");
+        draw(visual);
+        let label = visual.update(|window, _| crate::ui::kit::focused_node(window).1);
+        label.starts_with(name)
+    });
+    assert!(found, "Tab never reached {name}");
+    visual.simulate_keystrokes("enter");
+    // A button is pressed when the key goes up.
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+    draw(visual);
+}
+
+fn samples_to_check(people: &Entity<PeopleView>, cx: &VisualTestContext) -> usize {
+    people.read_with(cx, |view, _| {
+        let found = view.saved_voices.as_ref().unwrap().as_ref().unwrap();
+        let open = found.samples.iter().filter(|s| sections::is_open(s));
+        open.count()
+    })
+}
+
+#[gpui::test]
+fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, ana, zoe) = saved_voices_fixture(dir.path());
+    let (app, people, mut visual) = voices_page(dir.path(), &lib, cx);
     let row = |visual: &mut VisualTestContext, ix: usize| {
         visual.update(|window, cx| {
             let tree = draw_and_read(window, cx);
@@ -3152,21 +3211,7 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
     assert!(row(&mut visual, 0).starts_with("Ana Example"));
     people.read_with(&visual, |view, _| assert!(view.saved_voices.is_none()));
 
-    // From the keyboard: Tab reaches the button and Enter starts the check.
-    visual.update(|window, _| window.activate_a11y_for_tests());
-    let focused = |visual: &mut VisualTestContext| {
-        draw(visual);
-        visual.update(|window, _| crate::ui::kit::focused_node(window).1)
-    };
-    let presses = (0..12).find(|_| {
-        visual.simulate_keystrokes("tab");
-        focused(&mut visual) == "Check saved voices"
-    });
-    assert!(presses.is_some());
-    visual.simulate_keystrokes("enter");
-    // A button is pressed when the key goes up.
-    let keystroke = gpui::Keystroke::parse("enter").unwrap();
-    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    enter_on(&mut visual, "Check saved voices");
     people.read_with(&visual, |view, _| assert!(view.saved_voices.is_some()));
     people.update(&mut visual, |view, _| view.saved_voices = None);
     // While it runs the page says so, and the same button stops it.
@@ -3178,10 +3223,7 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
             ("Status", "Checking saved voices…")
         );
         tree.assert_button_label("people-check-voices", "Stop checking voices");
-    });
-    people.update(&mut visual, |view, cx| {
-        view.voice_check = None;
-        cx.notify();
+        press("people-check-voices", window, cx);
     });
     visual.run_until_parked();
     people.read_with(&visual, |view, _| assert!(view.saved_voices.is_none()));
@@ -3201,6 +3243,15 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
     assert!(row(&mut visual, 0).contains("Zoe Example"));
     assert!(row(&mut visual, 0).contains("1 sample to check"));
     assert!(row(&mut visual, 1).contains("1 sample not checked"));
+    // The user's own entry stays first all the same.
+    let me = Person {
+        is_self: true,
+        ..ana.clone()
+    };
+    save_people(&lib, &[&me]);
+    people.update(&mut visual, |view, cx| view.reload(cx));
+    visual.run_until_parked();
+    assert!(row(&mut visual, 0).contains("1 sample not checked"));
 
     // A sample that cannot be checked says so.
     select(&people, &ana, &mut visual);
@@ -3209,11 +3260,8 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
         let label = tree.read(tree.find("sample-row-0")).1;
         assert!(label.contains("couldn’t be checked"), "{label}");
         assert!(tree.all("sample-keep-0").is_empty());
-        assert!(
-            tree.read(tree.find("person-voices-checked"))
-                .1
-                .contains("1 couldn’t")
-        );
+        // The row says it. There is nothing to act on, so nothing warns.
+        assert!(tree.all("person-voices-checked").is_empty());
     });
 
     // The doubtful sample is past the five shown, and joins them.
@@ -3222,12 +3270,13 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
         let tree = draw_and_read(window, cx);
         assert!(tree.all("sample-row-5").is_empty());
         let label = tree.read(tree.find("sample-row-6")).1;
-        let reason = "Someone else speaks from 1 minute 4 seconds to 1 minute 6 seconds.";
+        let reason = "Someone else may speak from 1 minute 4 seconds to 1 minute 6 seconds.";
         assert!(label.contains(reason), "{label}");
+        assert!(label.contains(", 2 seconds, "), "{label}");
         assert!(
             tree.read(tree.find("sample-play-6"))
                 .1
-                .starts_with("Play part to check: ")
+                .starts_with("Play part: ")
         );
         assert!(
             tree.read(tree.find("sample-play-0"))
@@ -3247,26 +3296,22 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
     assert_eq!(at, Some(64.));
 
     // Keep, and Undo of it, also change the list.
-    let to_check = |visual: &VisualTestContext| {
-        people.read_with(visual, |view, _| {
-            let found = view.saved_voices.as_ref().unwrap().as_ref().unwrap();
-            found
-                .samples
-                .iter()
-                .filter(|s| sections::is_open(s))
-                .count()
-        })
-    };
     click(&mut visual, "sample-keep-6", Role::Button);
     visual.run_until_parked();
-    assert_eq!(to_check(&visual), 0);
+    assert_eq!(samples_to_check(&people, &visual), 0);
     click(&mut visual, "person-undo-identity-action", Role::Button);
     visual.run_until_parked();
-    assert_eq!(to_check(&visual), 1);
+    assert_eq!(samples_to_check(&people, &visual), 1);
 
     click(&mut visual, "sample-remove-6", Role::Button);
     visual.run_until_parked();
-    assert_eq!(to_check(&visual), 0);
+    assert_eq!(samples_to_check(&people, &visual), 0);
+    // One that could not be checked is left, and that is no warning.
+    people.read_with(&visual, |view, cx| {
+        let (kind, words) = sections::voices_checked(view.saved_voices.as_ref().unwrap(), cx);
+        assert_eq!(kind, StatusKind::Done, "{words}");
+        assert!(words.contains("1 couldn’t be checked."), "{words}");
+    });
     let message = people.read_with(&visual, |view, cx| view.message.as_ref().unwrap().text(cx));
     assert!(
         message.contains("name the speaker again in the meeting"),
@@ -3285,27 +3330,7 @@ fn a_check_of_saved_voices_outlives_leaving_the_page(cx: &mut TestAppContext) {
     draw(visual);
     // Press the button and leave before any background work can run.
     visual.update(|window, cx| {
-        let position = gpui::base::test_support::snapshots(window)
-            .into_iter()
-            .find(|node| {
-                let id = node.path().last().map(ToString::to_string);
-                id.as_deref() == Some("people-check-voices")
-            })
-            .unwrap()
-            .bounds()
-            .center();
-        let down = gpui::MouseDownEvent {
-            position,
-            click_count: 1,
-            ..Default::default()
-        };
-        let up = gpui::MouseUpEvent {
-            position,
-            click_count: 1,
-            ..Default::default()
-        };
-        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
-        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        press("people-check-voices", window, cx);
         app.update(cx, |app, cx| app.navigate(crate::state::Route::Today, cx));
     });
     visual.run_until_parked();
@@ -3321,4 +3346,165 @@ fn a_check_of_saved_voices_outlives_leaving_the_page(cx: &mut TestAppContext) {
             "{status}"
         );
     });
+}
+
+/// Whatever takes a person's samples away takes their count and name out of
+/// the list, and an older answer does not bring them back.
+#[gpui::test]
+fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
+    for way in ["remove", "forget voice", "forget person", "another model"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, ana, zoe) = saved_voices_fixture(dir.path());
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&zoe.id)?;
+            prints.embeddings.retain(|p| p.id == "vp-doubt");
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        let (app, people, mut visual) = voices_page(dir.path(), &lib, cx);
+        click(&mut visual, "people-check-voices", Role::Button);
+        assert_eq!(samples_to_check(&people, &visual), 1);
+        let old = people.update(&mut visual, |view, _| {
+            let found = view.saved_voices.as_ref().unwrap().as_ref().unwrap();
+            found.clone()
+        });
+        select(&people, &zoe, &mut visual);
+        match way {
+            "remove" => click(&mut visual, "sample-remove-0", Role::Button),
+            "another model" => app.update(&mut visual, |app, cx| {
+                app.navigate(crate::state::Route::People { person: None }, cx);
+                let data_dir = &app.paths().data_dir;
+                std::fs::create_dir_all(data_dir).unwrap();
+                let (config, ()) = broscribe_core::config::Config::update(data_dir, |config| {
+                    config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+                    Ok(())
+                })
+                .unwrap();
+                app.set_config(config, cx);
+            }),
+            _ => {
+                let kind = if way == "forget voice" {
+                    ForgetKind::Voice
+                } else {
+                    ForgetKind::Person
+                };
+                forget(&lib, dir.path(), &zoe.id, kind).unwrap();
+                people.update(&mut visual, |view, cx| view.reload(cx));
+            }
+        }
+        visual.run_until_parked();
+        people.read_with(&visual, |view, _| {
+            let shown = view.detail.iter().flat_map(|d| &d.saved_voices).flatten();
+            assert!(
+                !shown.flat_map(|v| &v.samples).any(sections::is_open),
+                "{way}"
+            );
+        });
+        select(&people, &ana, &mut visual);
+        people.update(&mut visual, |view, cx| {
+            if way == "another model" {
+                assert!(view.saved_voices.is_none());
+            }
+            view.saved_voices = Some(Ok(old));
+            view.filter_rows(cx);
+            let left = view.saved_voices.iter().flatten().flat_map(|v| &v.samples);
+            assert!(!left.into_iter().any(|s| s.person_id == zoe.id), "{way}");
+        });
+    }
+}
+
+/// Enter on Keep or Remove takes the button away. Undo from the keyboard
+/// still finds the profile.
+#[gpui::test]
+fn undo_works_after_a_keyboard_decision_on_a_saved_voice(cx: &mut TestAppContext) {
+    for button in ["Keep sample: ", "Remove sample: "] {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, _, zoe) = saved_voices_fixture(dir.path());
+        // The doubtful sample first, so that Tab meets it first.
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&zoe.id)?;
+            prints.embeddings.reverse();
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
+        click(&mut visual, "people-check-voices", Role::Button);
+        select(&people, &zoe, &mut visual);
+        people.update_in(&mut visual, |view, window, cx| {
+            view.detail_focus.focus(window, cx)
+        });
+        enter_on(&mut visual, button);
+        assert_eq!(samples_to_check(&people, &visual), 0, "{button}");
+        visual.simulate_keystrokes("secondary-z");
+        visual.run_until_parked();
+        assert_eq!(samples_to_check(&people, &visual), 1, "{button}");
+    }
+}
+
+/// Remove acts on the doubt that was shown, not on a sample that is fine now.
+#[gpui::test]
+fn a_saved_voice_whose_doubt_is_gone_is_not_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, _, zoe) = saved_voices_fixture(dir.path());
+    let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
+    select(&people, &zoe, &mut visual);
+    let samples = || lib.load_voiceprints(&zoe.id).unwrap().embeddings.len();
+    // The line is corrected back in another window.
+    let model = broscribe_core::config::Config::default();
+    let model = model.profile.speaker_embedding;
+    let dirs = lib.list_meeting_dirs().unwrap();
+    let meeting = lib.load_meeting_at(&dirs[0]).unwrap();
+    ops::with_index(&lib, |tx, index| {
+        let line = [ops::segment_fingerprint(&meeting.segments[1])];
+        ops::set_utterance_people(tx, index, &meeting.id, &line, None, &model)
+    })
+    .unwrap();
+    click(&mut visual, "sample-remove-6", Role::Button);
+    assert_eq!(samples(), 7);
+    people.read_with(&visual, |view, _| {
+        assert_eq!(view.message_kind, StatusKind::Failed);
+        assert!(view.detail.as_ref().unwrap().doubt("vp-doubt").is_none());
+    });
+    // The row shows no doubt any more. Now it is an ordinary removal.
+    click(&mut visual, "person-more-samples", Role::Button);
+    click(&mut visual, "sample-remove-6", Role::Button);
+    assert_eq!(samples(), 6);
+}
+
+/// The long Play label goes above the text instead of squeezing it.
+#[gpui::test]
+fn a_saved_voice_to_check_fits_a_narrow_window_at_the_largest_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, _, zoe) = saved_voices_fixture(dir.path());
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&zoe.id)?;
+        prints.embeddings.retain(|print| print.id != "vp-5");
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
+    select(&people, &zoe, &mut visual);
+    for (size, width) in [(ReadingSize::Standard, 480.), (ReadingSize::Largest, 640.)] {
+        for locale in [i18n::Locale::EnUs, i18n::Locale::FrFr, i18n::Locale::PtBr] {
+            visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            crate::ui::kit::resize(&mut visual, width, 1800.);
+            crate::ui::kit::use_text_size(&mut visual, size);
+            visual.update(|window, cx| {
+                let tree = draw_and_read(window, cx);
+                tree.find("sample-row-5");
+                // All six rows are shown already, so nothing offers more.
+                assert!(tree.all("person-more-samples").is_empty());
+            });
+            let [row, play, why] = [
+                "person-sample-row-5",
+                "person-sample-play-5",
+                "person-sample-doubt-5",
+            ]
+            .map(|id| visual.debug_bounds(id).unwrap());
+            let rem = visual.update(|window, _| window.rem_size());
+            assert!(play.right() <= row.right(), "{locale:?} {size:?} {play:?}");
+            assert!(why.right() <= row.right(), "{locale:?} {size:?} {why:?}");
+            assert!(why.size.width >= rem * 11., "{locale:?} {size:?} {why:?}");
+        }
+    }
 }

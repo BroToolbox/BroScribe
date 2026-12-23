@@ -47,18 +47,19 @@ pub(super) fn voices_checked(result: &Result<ops::SavedVoices>, cx: &App) -> (St
             let open = found.samples.iter().filter(|s| is_open(s)).count();
             let unchecked = found.samples.iter().filter(|s| is_unchecked(s)).count();
             let words = |key, n: usize| i18n::plural(key, n as u64, cx);
-            let mut all = vec![
-                words(PluralKey::PeopleStateVoicesChecked, found.checked),
-                words(PluralKey::PeopleStateVoicesOpen, open),
-            ];
+            let mut all = vec![words(PluralKey::PeopleStateVoicesChecked, found.checked)];
             let unreadable = found.unreadable_profiles;
+            if found.checked > 0 {
+                all.push(words(PluralKey::PeopleStateVoicesOpen, open));
+            }
             if unchecked > 0 {
                 all.push(words(PluralKey::PeopleStateVoicesUnchecked, unchecked));
             }
             if unreadable > 0 {
                 all.push(words(PluralKey::PeopleSectionSkippedProfiles, unreadable));
             }
-            let kind = match open + unchecked + unreadable {
+            // One that cannot be checked is nothing to act on.
+            let kind = match open + unreadable {
                 0 => StatusKind::Done,
                 _ => StatusKind::Attention,
             };
@@ -113,14 +114,12 @@ impl PeopleView {
             );
         // The check of saved voices ends after the rows are shown: a sample to
         // listen to joins them at the end, so that none moves under the focus.
-        let rows: Vec<_> = ordered_samples
-            .enumerate()
-            .filter(|(ix, sample)| {
-                self.samples_expanded
-                    || *ix < PERSON_SAMPLES_SHOWN
-                    || detail.doubt(&sample.id).is_some_and(is_open)
-            })
-            .collect();
+        let mut rows: Vec<_> = ordered_samples.enumerate().collect();
+        let always = |ix: usize, sample: &VoiceSample| {
+            ix < PERSON_SAMPLES_SHOWN || detail.doubt(&sample.id).is_some_and(is_open)
+        };
+        let some_hide = rows.iter().any(|(ix, sample)| !always(*ix, sample));
+        rows.retain(|(ix, sample)| self.samples_expanded || always(*ix, sample));
         let shown = rows.len();
         let section = kit::stack()
             .w_full()
@@ -181,7 +180,7 @@ impl PeopleView {
                     )
                 })
                 .children(detail.saved_voices.as_ref().and_then(|result| {
-                    let quiet = matches!(result, Ok(found) if found.samples.iter().all(|s| s.kept));
+                    let quiet = matches!(result, Ok(found) if !found.samples.iter().any(is_open));
                     let (kind, words) = voices_checked(result, cx);
                     let line = kit::status_line("person-voices-checked", kind, words, cx);
                     (!quiet).then(|| line.w_full())
@@ -240,7 +239,7 @@ impl PeopleView {
                                 },
                             )),
                     )
-                    .when(detail.samples.len() > PERSON_SAMPLES_SHOWN, |pane| {
+                    .when(some_hide, |pane| {
                         let words = if self.samples_expanded {
                             i18n::t(Key::PeopleSectionFewer, cx).into()
                         } else {
@@ -615,11 +614,12 @@ impl PeopleView {
                                         i18n::t(Key::PeopleSectionReopenAll, cx),
                                         can_mutate,
                                         cx,
-                                        move |this: &mut Self, _, cx| {
+                                        move |this: &mut Self, window, cx| {
                                             this.reopen_kept_check(
                                                 reopen_all_person.clone(),
                                                 None,
                                                 None,
+                                                window,
                                                 cx,
                                             );
                                         },
@@ -808,11 +808,12 @@ impl PeopleView {
                             i18n::t(Key::PeopleSectionReopen, cx),
                             can_mutate,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.reopen_kept_check(
                                     person_id.clone(),
                                     Some(meeting_id.clone()),
                                     Some(speaker_id),
+                                    window,
                                     cx,
                                 );
                             },
@@ -939,10 +940,11 @@ impl PeopleView {
                             i18n::t(Key::PeopleSectionReopen, cx),
                             can_mutate,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.reopen_sample_outlier(
                                     person_id.clone(),
                                     sample_id.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -1170,7 +1172,7 @@ impl PeopleView {
             facts.push(format::local_date_in(locale, date));
             spoken_facts.push(format::spoken_local_date_in(locale, date));
         }
-        if let Some(clip) = &sample.clip {
+        if let Some(clip) = &clip {
             let duration = clip.end_s - clip.start_s;
             facts.push(format::length_in(locale, duration));
             spoken_facts.push(format::spoken_length_in(locale, duration));
@@ -1256,7 +1258,7 @@ impl PeopleView {
             })
         });
         let outlier = sample.outlier.iter().map(|outlier| outlier.decision());
-        let decisions: Vec<_> = outlier.chain(saved).collect();
+        let decisions: Vec<_> = outlier.chain(saved.clone()).collect();
         let keep_outlier = (!decisions.is_empty()).then(|| {
             let person_id = person_id.clone();
             button(
@@ -1264,8 +1266,8 @@ impl PeopleView {
                 i18n::t(Key::PeopleSectionKeepSample, cx),
                 can_mutate,
                 cx,
-                move |this: &mut Self, _, cx| {
-                    this.keep_sample(person_id.clone(), decisions.clone(), cx);
+                move |this: &mut Self, window, cx| {
+                    this.keep_sample(person_id.clone(), decisions.clone(), window, cx);
                 },
             )
             .ghost()
@@ -1283,13 +1285,21 @@ impl PeopleView {
         let remove = sample.removable.then(|| {
             let remove_person = person_id.clone();
             let remove_sample_id = sample.id.clone();
+            let in_meeting = sample.meeting_id.is_some();
             button(
                 ("sample-remove", ix),
                 i18n::t(Key::PeopleSectionRemoveSample, cx),
                 can_mutate,
                 cx,
-                move |this: &mut Self, _, cx| {
-                    this.remove_sample(remove_person.clone(), remove_sample_id.clone(), cx);
+                move |this: &mut Self, window, cx| {
+                    this.remove_sample(
+                        remove_person.clone(),
+                        remove_sample_id.clone(),
+                        saved.clone(),
+                        in_meeting,
+                        window,
+                        cx,
+                    );
                 },
             )
             .ghost()
@@ -1330,6 +1340,7 @@ impl PeopleView {
                 .into_any_element()
         };
         kit::list_row(("sample-row", ix), false, false, cx)
+            .debug_selector(move || format!("person-sample-row-{ix}"))
             .role(Role::ListItem)
             .aria_label(spoken)
             .flex_wrap()
@@ -1345,6 +1356,7 @@ impl PeopleView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .gap(kit::SPACE_2)
                     .min_w_0()
@@ -1354,7 +1366,8 @@ impl PeopleView {
                     .child(
                         kit::stack()
                             .gap(kit::SPACE_HALF)
-                            .flex_1()
+                            .flex_grow(1.)
+                            .flex_basis(gpui::rems(12.))
                             .min_w_0()
                             .child(
                                 div()
@@ -1396,7 +1409,9 @@ impl PeopleView {
                             )
                             .children(doubt.map(|doubt| {
                                 let why = doubt_reason(doubt, false, cx);
-                                muted(("sample-doubt", ix), why, cx).whitespace_normal()
+                                muted(("sample-doubt", ix), why, cx)
+                                    .whitespace_normal()
+                                    .debug_selector(move || format!("person-sample-doubt-{ix}"))
                             }))
                             .children(status.map(|words| {
                                 if pending {
