@@ -2031,34 +2031,27 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     assert!(text.lines().any(|l| l == template), "{text}");
 }
 
-/// The user's own words: the same rows on both sides, with their place. Saved
-/// Notes only where they are asked for by name.
+/// Recording notes and bookmarks: the same rows on both sides, with their place.
+/// Saved Notes only where they are asked for by name, never in an MCP search.
 #[test]
 fn notes_are_found_the_same_on_cli_and_mcp() {
     let f = Fixture::new_small();
-    Library::open_existing(f.lib())
-        .unwrap()
-        .write(|tx| {
-            let mut m = tx.load_meeting(&f.ids[0])?;
-            m.notes.push(Note {
-                at_s: 1.5,
-                text: "Zebra supplier".into(),
-            });
-            m.notes_body = Some("A private zebra".into());
-            tx.save_meeting(&m)?;
-            Index::open(tx.root())?.upsert_meeting(tx, &m)
-        })
-        .unwrap();
+    let lib = Library::open_existing(f.lib()).unwrap();
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(&f.ids[0])?;
+        m.notes.push(Note {
+            at_s: 1.5,
+            text: "Zebra supplier".into(),
+        });
+        m.notes_body = Some("A private zebra".into());
+        tx.save_meeting(&m)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let in_notes = json!({ "query": "zebra", "in": "note" });
     let own = f.mcp(vec![
+        ("search_summaries", in_notes.clone()),
         ("search_summaries", json!({ "query": "zebra" })),
-        (
-            "search_summaries",
-            json!({ "query": "zebra", "in": "note" }),
-        ),
-        (
-            "search_summaries",
-            json!({ "query": "zebra", "in": "saved_note" }),
-        ),
         ("search_templates", json!({ "query": "zebra" })),
         (
             "search_utterances",
@@ -2066,22 +2059,36 @@ fn notes_are_found_the_same_on_cli_and_mcp() {
         ),
         ("search_meetings", json!({ "query": "zebra" })),
     ]);
-    for other in [&own[0], &own[3], &own[4]] {
+    for other in &own[1..4] {
         assert!(rows(other, "results").is_empty(), "{other}");
     }
-    assert!(!own[5].to_string().contains("zebra"), "{}", own[5]);
-    for (scope, reply, words, at_s) in [
-        ("note", &own[1], "**Zebra** supplier", json!(1.5)),
-        ("saved-note", &own[2], "A private **zebra**", Value::Null),
+    assert!(!json!(own).to_string().contains("private"), "{own:?}");
+    let notes = ["search", "zebra", "--in", "note"];
+    for (args, words, at_s) in [
+        (notes, "**Zebra** supplier", json!(1.5)),
+        (
+            ["search", "zebra", "--in", "saved-note"],
+            "A private **zebra**",
+            Value::Null,
+        ),
     ] {
-        let found = f.cli_ok(&["search", "zebra", "--in", scope]);
-        assert_eq!(found["results"], reply["results"], "{scope}");
+        let found = f.cli_ok(&args);
         let hits = rows(&found, "results");
         assert_eq!(hits.len(), 1, "{found}");
         assert_eq!(
             (&hits[0]["snippet"], &hits[0]["at_s"]),
             (&json!(words), &at_s)
         );
+        assert!(found.get("backfill_pending").is_none());
+    }
+    assert_eq!(f.cli_ok(&notes)["results"], own[0]["results"]);
+
+    // A meeting that waits for a repair can hold more, or less.
+    lib.write(|tx| tx.mark_meetings([&f.ids[0]])).unwrap();
+    let reply = f.mcp(vec![("search_summaries", in_notes)]).remove(0);
+    for found in [f.cli_ok(&notes), reply] {
+        assert!(rows(&found, "results").is_empty(), "{found}");
+        assert_eq!(found["backfill_pending"], true);
     }
 }
 

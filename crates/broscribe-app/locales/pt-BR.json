@@ -2048,6 +2048,7 @@
   "search.failed_transcripts": "Não foi possível buscar nas transcrições. Veja os outros resultados.",
   "search.generated": "Em resumos, modelos e notas",
   "search.in_speech": "No que foi dito",
+  "search.incomplete": "O índice precisa ser atualizado. Os resultados podem estar incompletos.",
   "search.index_missing": "O índice de busca não foi encontrado.",
   "search.index_repair": "O índice de busca precisa de reparo.",
   "search.keywords_only": "Apenas palavras-chave",

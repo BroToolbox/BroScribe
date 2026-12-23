@@ -23,7 +23,7 @@ use std::rc::Rc;
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
@@ -35,6 +35,7 @@ use super::search::{
 use super::{Index, action_status_str, db, enum_str, fold, projection_json, status_source_str};
 use crate::render::{self, PeopleLookup, VoiceWords};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
+use crate::transcript::has_text;
 use crate::{Error, MeetingId, PersonId, Result, SpeakerId};
 
 /// Tables holding one meeting's generated-content rows (FTS excluded).
@@ -48,7 +49,7 @@ pub(super) const TABLES: &[&str] = &[
 
 /// Which texts around the transcript [`Index::search_generated`] looks
 /// through; each is a `kind` of `enrichment_fts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeneratedKind {
     Summary,
@@ -235,12 +236,10 @@ fn insert_fts_rows<T: AsRef<str>>(
 /// is the place in the recording after a number that keeps two at one time apart.
 fn write_notes(conn: &Connection, m: &Meeting) -> Result<()> {
     let notes = m.notes.iter().map(|n| ("note", n.at_s, &n.text));
-    let bookmarks = m.bookmarks.iter();
-    let bookmarks = bookmarks.filter_map(|b| Some(("bookmark", b.at_s, b.label.as_ref()?)));
-    let timed = notes.chain(bookmarks).enumerate();
-    let timed = timed.map(|(i, (kind, at_s, text))| (kind, format!("{i} {at_s}"), text));
-    let saved = m.notes_body.iter();
-    let saved = saved.map(|text| ("saved_note", String::new(), text));
+    let marks = (m.bookmarks.iter()).filter_map(|b| Some(("bookmark", b.at_s, b.label.as_ref()?)));
+    let timed = (notes.chain(marks).enumerate())
+        .map(|(i, (kind, at_s, text))| (kind, format!("{i} {at_s}"), text));
+    let saved = (m.notes_body.iter()).map(|text| ("saved_note", String::new(), text));
     insert_fts_rows(conn, m.id.as_str(), NOTES, timed.chain(saved))
 }
 
@@ -974,7 +973,9 @@ impl Index {
     /// The texts of `kinds` matching `text` (keyword search, generated prose
     /// with current names), best match first; at most `limit`. `prefix`: the
     /// last word may still be being typed. Empty for text without a
-    /// searchable term.
+    /// searchable term. The user's own words of a meeting that waits for a
+    /// repair are left out: they may be gone from its files
+    /// ([`Self::generated_incomplete`]).
     pub fn search_generated(
         &self,
         kinds: &[GeneratedKind],
@@ -984,6 +985,42 @@ impl Index {
     ) -> Result<Vec<GeneratedHit>> {
         let rows = self.generated_rows(kinds, text, prefix, None, limit)?;
         Ok(rows.into_iter().map(|(hit, _)| hit).collect())
+    }
+
+    /// Whether [`Self::search_generated`] can miss a text: the index is of an
+    /// older layout, or some meetings wait to be indexed. Ask before the
+    /// search: an index only gets more complete.
+    pub fn generated_incomplete(&self) -> Result<bool> {
+        use super::schema::{MEETINGS_BACKFILL, NOTES_VERSION, has_mark, review_rebuild_required};
+        // The marks first: what an upgrade could not read is listed before
+        // they go.
+        if self.version < NOTES_VERSION
+            || review_rebuild_required(&self.conn)?
+            || has_mark(&self.conn, MEETINGS_BACKFILL)?
+        {
+            return Ok(true);
+        }
+        let pending = Self::pending_review_state(&self.lib_root)?;
+        Ok(pending.rebuild || !pending.meetings.is_empty())
+    }
+
+    /// The transcript line at `at_s`: the last one begun by then, else the first.
+    fn line_at(&self, meeting: &str, at_s: f64) -> Result<Option<u32>> {
+        for sql in [
+            "SELECT segment_id, text FROM utterances WHERE meeting_id = ?1 AND start_s <= ?2
+             ORDER BY start_s DESC, segment_id DESC",
+            "SELECT segment_id, text FROM utterances WHERE meeting_id = ?1 AND start_s > ?2
+             ORDER BY start_s, segment_id",
+        ] {
+            let mut stmt = self.conn.prepare_cached(sql).map_err(db)?;
+            let mut rows = stmt.query(params![meeting, at_s]).map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                if has_text(&r.get::<_, String>(1).map_err(db)?) {
+                    return r.get(0).map(Some).map_err(db);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Global Search's page of [`Index::search_generated`] over every kind,
@@ -1014,6 +1051,7 @@ impl Index {
         };
         use super::search::{ELLIPSIS, SNIPPET_TOKENS};
         let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
+        let pending = projection_json(&Self::pending_review_meetings(&self.lib_root)?)?;
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
                      SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
@@ -1027,9 +1065,11 @@ impl Index {
                      LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
                      WHERE enrichment_fts MATCH ?1
                        AND f.kind IN (SELECT value FROM json_each(?2))
+                       AND (f.kind IN ('summary', 'template')
+                         OR f.meeting_id NOT IN (SELECT value FROM json_each(?3)))
                    ), page AS MATERIALIZED (SELECT * FROM hits WHERE stale IS NOT NULL"
                 .into(),
-            params: vec![Value::Text(q), Value::Text(kinds)],
+            params: vec![Value::Text(q), Value::Text(kinds), Value::Text(pending)],
         };
         match after {
             None => {}
@@ -1060,42 +1100,26 @@ impl Index {
         let mut rows = stmt
             .query(params_from_iter(sql.params.iter()))
             .map_err(db)?;
-        let mut line_at = self
-            .conn
-            .prepare_cached(
-                "SELECT segment_id FROM utterances WHERE meeting_id = ?1
-                 ORDER BY start_s > ?2, abs(start_s - ?2), segment_id LIMIT 1",
-            )
-            .map_err(db)?;
         let words = self.voice_words.clone().unwrap_or_default();
         let mut hits = Vec::new();
         while let Some(r) = rows.next().map_err(db)? {
             let (meeting, item): (String, String) = (r.get(1).map_err(db)?, r.get(2).map_err(db)?);
             let (kind, id) = item.split_once(':').unwrap_or_default();
-            let (kind, at_s): (_, Option<f64>) = match kind {
-                "summary" => (GeneratedKind::Summary, None),
-                "template" => (GeneratedKind::Template, None),
-                "saved_note" => (GeneratedKind::SavedNote, None),
-                _ => {
+            let kind = parse_enum(kind.to_owned())?;
+            let (at_s, segment_id) = match kind {
+                GeneratedKind::Note | GeneratedKind::Bookmark => {
                     let at_s = id.split_once(' ').and_then(|(_, at_s)| at_s.parse().ok());
-                    let note = kind == "note";
-                    let kind = if note {
-                        GeneratedKind::Note
-                    } else {
-                        GeneratedKind::Bookmark
-                    };
-                    (kind, at_s)
+                    let at_s: f64 = at_s.ok_or_else(|| bad_row("time", id))?;
+                    (Some(at_s), self.line_at(&meeting, at_s)?)
                 }
-            };
-            let segment_id = match at_s {
-                Some(at_s) => line_at
-                    .query_row(params![meeting, at_s], |r| r.get(0))
-                    .optional()
-                    .map_err(db)?,
-                None => None,
+                _ => (None, None),
             };
             let started_at: String = r.get(6).map_err(db)?;
-            let snippet: String = r.get(7).map_err(db)?;
+            let snippet = marked_snippet(&r.get::<_, String>(7).map_err(db)?);
+            let snippet = match kind {
+                GeneratedKind::Summary | GeneratedKind::Template => words.expand(&snippet),
+                _ => snippet,
+            };
             let hit = GeneratedHit {
                 meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
                 meeting_title: r.get(5).map_err(db)?,
@@ -1107,7 +1131,7 @@ impl Index {
                 template_id: (kind == GeneratedKind::Template).then(|| id.to_owned()),
                 template_name: r.get(3).map_err(db)?,
                 stale: r.get(4).map_err(db)?,
-                snippet: words.expand(&marked_snippet(&snippet)),
+                snippet,
             };
             let score = r.get(0).map_err(db)?;
             hits.push((hit, CatalogKey::Generated(score, meeting, item)));

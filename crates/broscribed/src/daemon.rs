@@ -6160,12 +6160,9 @@ fn repair_index(s: &Shared) {
 fn repaired_index(lib: &Library) -> IndexState {
     use broscribe_core::index::Index;
     let repair = || {
-        // After an update every meeting is indexed again. In small steps, a
-        // recording or an edit that waits for the library gets its turn.
-        while Index::health(lib.root())?.needs_meeting_backfill() {
-            lib.write(|tx| Index::backfill_meetings(tx, 25))?;
-        }
-        lib.write(Index::repair_pending)
+        // After an update every meeting is indexed again, in small steps.
+        Index::backfill_in_turns(lib, 25)?;
+        lib.write_batch_turn(Index::repair_pending)
     };
     match repair() {
         Ok(report) => {

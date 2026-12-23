@@ -321,8 +321,8 @@ pub(crate) fn template_result_view(
 }
 
 /// The texts of `kinds` matching every word (keyword only), for `search --in`,
-/// `search_summaries` and `search_templates`, and whether an upgraded index
-/// still lacks some. Words are required: there is no listing of every one.
+/// `search_summaries` and `search_templates`, and whether the index can miss
+/// some. Words are required: there is no listing of every one.
 pub(crate) fn generated_hits(
     lib: &Library,
     kinds: &[GeneratedKind],
@@ -332,7 +332,7 @@ pub(crate) fn generated_hits(
 ) -> Result<(Vec<GeneratedHit>, bool)> {
     let words = text(query).ok_or_else(|| Error::InvalidInput("give words to find".into()))?;
     let index = Index::open_readonly(lib.root())?;
-    let partial = Index::health(lib.root())?.needs_meeting_backfill();
+    let partial = index.generated_incomplete()?;
     let hits = index.search_generated(kinds, &words, prefix, Some(limit))?;
     Ok((hits, partial))
 }

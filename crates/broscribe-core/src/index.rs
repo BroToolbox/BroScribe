@@ -246,7 +246,7 @@ pub enum IndexDatabase {
     Incomplete,
     /// A layout this version cannot read.
     Incompatible,
-    /// An older layout (4 to 7) still to upgrade, or one upgraded in place
+    /// An older layout (9 to 12) still to upgrade, or one upgraded in place
     /// and not rebuilt since: its older rows lack what this layout holds
     /// (e.g. Review evidence).
     Outdated,
@@ -463,6 +463,12 @@ pub struct RepairReport {
     pub removed: usize,
     /// Files that could not be read; they stay pending.
     pub skipped: Vec<SkippedFile>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside the next step of an upgrade, with the library held.
+    static IN_BACKFILL: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 impl Index {
@@ -1311,20 +1317,31 @@ impl Index {
     /// older layout wrote, and returns how many it could. Each call is one
     /// commit that also remembers how far it got, so the caller can let the
     /// library go in between and an interruption costs one call. A meeting it
-    /// cannot read keeps its rows and is listed for [`Self::repair_pending`].
+    /// cannot read keeps its rows and is listed for [`Self::repair_pending`],
+    /// which also takes the ones listed before.
     pub fn backfill_meetings(tx: &WriteTx<'_>, limit: usize) -> Result<usize> {
         let lib = tx.library();
-        if !Self::health(lib.root())?.needs_meeting_backfill() {
+        if limit == 0 || !Self::health(lib.root())?.needs_meeting_backfill() {
             return Ok(0);
+        }
+        #[cfg(test)]
+        if let Some(during) = IN_BACKFILL.take() {
+            during();
         }
         let mut index = Self::open(lib.root())?;
         let next = index.backfill_rows(limit)?;
+        let listed = read_pending(lib.root())?.meetings;
         let mut unread = PendingRepair::default();
+        let mut indexed = 0;
         let t = index.write_tx()?;
         for (id, dir) in &next {
+            if listed.contains(id.as_str()) {
+                continue;
+            }
             match lib.load_meeting_without_words_at(&lib.root().join(dir)) {
                 Ok(meeting) if meeting.id.as_str() == id => {
                     write_meeting(&t, &meeting, dir)?;
+                    indexed += 1;
                 }
                 _ => unread.insert(&IndexItem::Meeting(MeetingId::parse(id)?)),
             }
@@ -1343,7 +1360,16 @@ impl Index {
         // Readers need the unread IDs before SQLite moves the mark past them.
         unread.record_skipped(lib.root())?;
         t.commit().map_err(db)?;
-        Ok(next.len() - unread.meetings.len())
+        Ok(indexed)
+    }
+
+    /// Every step of [`Self::backfill_meetings`], `limit` meetings each. A
+    /// recording or an edit that waits for the library goes before the next.
+    pub fn backfill_in_turns(lib: &Library, limit: usize) -> Result<()> {
+        while Self::health(lib.root())?.needs_meeting_backfill() {
+            lib.write_batch_turn(|tx| Self::backfill_meetings(tx, limit))?;
+        }
+        Ok(())
     }
 
     /// Known meetings whose canonical writes still need index repair.

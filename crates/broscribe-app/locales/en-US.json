@@ -2105,6 +2105,7 @@
   "search.failed_transcripts": "Couldn't search transcripts. Showing the other matches.",
   "search.generated": "In summaries, templates and notes",
   "search.in_speech": "In what was said",
+  "search.incomplete": "The index needs updating. Results may be incomplete.",
   "search.index_missing": "The search index is missing.",
   "search.index_repair": "The search index needs repair.",
   "search.keywords_only": "Keywords only",

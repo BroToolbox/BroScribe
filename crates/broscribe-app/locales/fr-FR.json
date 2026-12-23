@@ -2048,6 +2048,7 @@
   "search.failed_transcripts": "Impossible de rechercher dans les transcriptions. Les autres résultats s’affichent.",
   "search.generated": "Dans les résumés, les modèles et les notes",
   "search.in_speech": "Dans les échanges",
+  "search.incomplete": "L’index doit être mis à jour. Les résultats peuvent être incomplets.",
   "search.index_missing": "L’index de recherche est introuvable.",
   "search.index_repair": "L’index de recherche doit être réparé.",
   "search.keywords_only": "Mots-clés uniquement",

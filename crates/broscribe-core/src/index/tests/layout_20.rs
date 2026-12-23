@@ -116,6 +116,96 @@ fn the_users_own_words_are_found_where_they_are_and_follow_every_edit() {
     assert!(found(&writer, "zebra").is_empty() && found(&writer, "giraffe").is_empty());
 }
 
+/// Only the files were saved: the old words are gone from every search until
+/// the index follows, and the same edit again makes it follow without the agent.
+#[test]
+fn notes_cleared_by_an_interrupted_save_are_not_found_and_a_retry_finishes_it() {
+    let (_tmp, lib) = setup();
+    let mut m = with_notes();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    assert_eq!(found(&idx, "zebra").len(), 4);
+    assert!(!idx.generated_incomplete().unwrap());
+
+    m.notes_body = None;
+    m.notes.clear();
+    m.bookmarks.clear();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    assert!(found(&idx, "zebra").is_empty());
+    assert!(idx.generated_incomplete().unwrap());
+
+    crate::ops::with_index(&lib, |tx, index| {
+        crate::ops::set_meeting_notes(tx, index, &m.id, None, None)
+    })
+    .unwrap();
+    assert!(pending(&lib).is_current());
+    assert!(!idx.generated_incomplete().unwrap());
+    assert!(found(&idx, "zebra").is_empty());
+    let left: i64 = idx
+        .conn
+        .query_row("SELECT count(*) FROM enrichment_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn a_bookmark_points_at_a_line_the_transcript_shows() {
+    let (_tmp, lib) = setup();
+    let mut m = meetings().remove(0);
+    m.segments = vec![
+        seg(0, Some(1), 1.0, "  "),
+        seg(1, Some(1), 4.0, "Shown"),
+        // Emptied by an edit; the space does not count as text.
+        seg(2, Some(1), 7.0, "\u{a0}"),
+        seg(3, Some(2), 10.0, "Last"),
+    ];
+    let mark = |at_s| Bookmark {
+        at_s,
+        label: Some("Zebra \u{E000}2\u{E000}".into()),
+    };
+    m.bookmarks = [0.5, 4.0, 8.0, 99.0].map(mark).into();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let hits = reader(&lib)
+        .search_generated(&[Mark], "zebra", false, None)
+        .unwrap();
+    let lines: Vec<_> = hits.iter().map(|hit| (hit.at_s, hit.segment_id)).collect();
+    let expected = [(0.5, 1), (4.0, 1), (8.0, 1), (99.0, 3)];
+    assert_eq!(lines, expected.map(|(at_s, id)| (Some(at_s), Some(id))));
+    // What the user pasted is no voice.
+    assert_eq!(hits[0].snippet, "**Zebra** \u{E000}2\u{E000}");
+}
+
+/// An edit that waits during a step goes before the next one.
+#[test]
+fn an_upgrade_lets_a_waiting_writer_in_between_its_steps() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let (sent, turn) = std::sync::mpsc::channel();
+    let writer = lib.clone();
+    IN_BACKFILL.set(Some(Box::new(move || {
+        let gate = writer.root().join(".lock-waiters");
+        let turn = std::thread::spawn(move || {
+            writer.write(|_| Ok(meta_value(&writer, schema::MEETINGS_BACKFILL)))
+        });
+        // The writer holds this lock while it waits for the library's.
+        let gate = fs::File::open(gate).unwrap();
+        while gate.try_lock().is_ok() {
+            gate.unlock().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // After this it looks for the library only every 50 ms.
+        std::thread::sleep(Duration::from_millis(100));
+        sent.send(turn).unwrap();
+    })));
+    Index::backfill_in_turns(&lib, 1).unwrap();
+    let after = turn.recv().unwrap().join().unwrap().unwrap();
+    assert_eq!(after, M1, "one of the two meetings was done");
+    assert!(!pending(&lib).needs_meeting_backfill());
+}
+
 #[test]
 fn a_voice_without_a_name_is_found_and_written_in_the_readers_language() {
     let (_tmp, lib) = setup();
@@ -339,9 +429,12 @@ fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
         assert_eq!(snapshot(&idx), expected);
         assert_eq!(found(&idx, "Voice 2"), [(Summary, None)]);
         assert!(found(&idx, "zebra").is_empty());
+        assert!(idx.generated_incomplete()?);
         Ok(())
     })
     .unwrap();
+    let nothing = lib.write(|tx| Index::backfill_meetings(tx, 0)).unwrap();
+    assert_eq!(nothing, 0);
     let health = pending(&lib);
     assert!(health.is_current() && health.needs_meeting_backfill());
     assert_eq!(Index::repair_scope(&lib).unwrap().health.meetings.len(), 2);
@@ -365,6 +458,8 @@ fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
     assert!(pending(&lib).needs_meeting_backfill());
     assert_eq!(step(), 0);
     assert!(!pending(&lib).needs_meeting_backfill());
+    // The one that could not be read is still missing.
+    assert!(reader(&lib).generated_incomplete().unwrap());
 
     fs::write(&path, bytes).unwrap();
     lib.write(Index::repair_pending).unwrap();
@@ -372,8 +467,11 @@ fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
     assert_eq!(found(&reader(&lib), "zebra").len(), 5);
     assert_eq!(snapshot(&reader(&lib)), expected);
 
-    // The command line does it in one go.
+    assert!(!reader(&lib).generated_incomplete().unwrap());
+
+    // The command line does it in one go, and a listed meeting only once.
     downgrade_to_v13(&lib);
+    lib.write(|tx| tx.mark_meetings([&m.id])).unwrap();
     assert_eq!(lib.write(Index::repair_pending).unwrap().meetings, 2);
     assert!(!pending(&lib).needs_maintenance());
     assert_eq!(found(&reader(&lib), "zebra").len(), 5);

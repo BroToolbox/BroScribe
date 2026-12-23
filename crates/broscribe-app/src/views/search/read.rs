@@ -126,6 +126,8 @@ pub(super) struct Batch {
     pub moments: Vec<Moment>,
     pub mode: Option<MatchMode>,
     pub transcript_error: Option<SearchCause>,
+    /// The index can miss a text ([`Index::generated_incomplete`]).
+    pub incomplete: bool,
     pub cursors: Cursors,
     pub replace: bool,
 }
@@ -140,6 +142,7 @@ impl Batch {
             moments: Vec::new(),
             mode: None,
             transcript_error: None,
+            incomplete: false,
             cursors,
             replace,
         }
@@ -217,9 +220,11 @@ impl Read {
             }
             Err(error) => return Err(index_error(error)),
         };
+        let incomplete = index.generated_incomplete().map_err(index_error)?;
         for _ in 0..=STALE_RESTARTS {
             match self.collect(&index, cli) {
-                Ok(batch) => {
+                Ok(mut batch) => {
+                    batch.incomplete = incomplete;
                     // An index with pending repairs can still serve matches.
                     // Check its health before calling a complete read empty.
                     if batch.is_empty() {
@@ -458,6 +463,50 @@ mod tests {
             )))
         ));
         assert!(library.load_meeting(&changed.id).is_ok());
+    }
+
+    /// Search knows the words of a voice without a name apart from the
+    /// catalogues: what each language writes must be found.
+    #[test]
+    fn each_language_finds_a_voice_by_the_words_it_writes() {
+        use broscribe_core::index::GeneratedKind;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        for (number, track) in [(2, "system"), (4, "mic")] {
+            let voice = SpeakerId::new(number).unwrap();
+            let speaker = broscribe_core::schema::Speaker::new(voice, track);
+            meeting.speakers.push(speaker);
+        }
+        meeting.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
+                "summary": "{{S2}} met {{S4}}"
+            }))
+            .unwrap(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        for locale in Locale::ALL {
+            let words = voice_words_in(locale);
+            let voice = words.voice.replace("{number}", "2");
+            let numbered = words.voice.replace("{number}", "4");
+            let numbered = i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", &numbered)]);
+            let written = format!("{voice} met {}", words.microphone);
+            let index = Index::open_readonly(library.root()).unwrap();
+            let index = index.with_voice_words(words.clone());
+            for query in [&voice, &words.microphone, &numbered, &written] {
+                let hits = index
+                    .search_generated(&[GeneratedKind::Summary], query, false, None)
+                    .unwrap();
+                assert_eq!(hits.len(), 1, "{query}");
+                assert_eq!(hits[0].snippet.replace("**", ""), written);
+            }
+        }
     }
 
     #[test]

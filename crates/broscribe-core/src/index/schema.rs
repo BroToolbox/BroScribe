@@ -604,7 +604,8 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
         conn.execute_batch(
             "DROP INDEX IF EXISTS utterances_window;
              DROP INDEX IF EXISTS topics_topic;
-             DROP TABLE IF EXISTS keywords;",
+             DROP TABLE IF EXISTS keywords;
+             DELETE FROM meta WHERE key = 'import_kind_backfill';",
         )?;
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) SELECT ?1, ''

@@ -88,7 +88,8 @@ impl gpui::Render for SearchView {
             && self.depth > 0
             && loading.is_none()
             && self.error.is_none()
-            && self.transcript_error.is_none();
+            && self.transcript_error.is_none()
+            && !self.incomplete;
         let has_more = self.depth > 0 && self.cursors.has_more(self.transcript_error.is_none());
         let selected = self.active.clone();
         let focused = self.focus_handle().is_focused(window);
@@ -289,6 +290,16 @@ impl SearchView {
                 StatusKind::Attention,
                 label,
                 error.user_text_in(locale),
+                cx,
+            ));
+        }
+        if self.incomplete {
+            status = status.child(kit::notice_line(
+                "search-incomplete",
+                StatusKind::Attention,
+                i18n::t_in(locale, Key::SearchIncomplete),
+                "",
+                None,
                 cx,
             ));
         }

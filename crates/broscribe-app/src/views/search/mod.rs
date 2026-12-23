@@ -219,6 +219,7 @@ pub(crate) struct SearchView {
     mode: Option<MatchMode>,
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
+    incomplete: bool,
     cursors: Cursors,
     /// Pages of every list but Moments presented.
     depth: usize,
@@ -306,6 +307,7 @@ impl SearchView {
             mode: None,
             error: None,
             transcript_error: None,
+            incomplete: false,
             cursors: Cursors::default(),
             depth: 0,
             moment_pages: 0,
@@ -332,6 +334,7 @@ impl SearchView {
             self.mode = None;
             self.error = None;
             self.transcript_error = None;
+            self.incomplete = false;
             self.focus_results = false;
             self.cursors = Cursors::default();
             self.depth = 0;
@@ -484,6 +487,7 @@ impl SearchView {
                         if batch.replace || batch.mode.is_some() {
                             view.mode = batch.mode.take();
                         }
+                        view.incomplete = batch.incomplete;
                         view.depth = depth;
                         if !skip_moments || batch.replace {
                             view.transcript_error = batch.transcript_error.take();

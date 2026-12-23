@@ -1099,6 +1099,7 @@ fn read_only_version_9_and_12_indexes_are_read_as_they_are() {
         assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
         assert_eq!(idx.search_meetings(&text("roadmap")).unwrap().len(), 1);
         assert_eq!(idx.pending_windows("none", None).unwrap().len(), 6);
+        assert!(idx.generated_incomplete().unwrap());
         drop(idx);
         // SQLite gives the `-wal`/`-shm` files it created the database's mode.
         set_ro(&db, false);

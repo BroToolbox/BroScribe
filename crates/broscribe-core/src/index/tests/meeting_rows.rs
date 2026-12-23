@@ -514,6 +514,7 @@ fn layout_9_meeting_rows_are_backfilled_without_disabling_person_relations() {
     let index = reader(&lib);
     assert_eq!(index.version, INDEX_SCHEMA_VERSION);
     assert!(pending(&lib).rebuild);
+    assert!(index.generated_incomplete().unwrap());
     assert!(
         !index
             .person_meeting_candidates(&pid(ANA))

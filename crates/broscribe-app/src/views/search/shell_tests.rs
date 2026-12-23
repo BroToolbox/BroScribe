@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::i18n::{Locale, apply_locale};
+    use crate::i18n::{self, Locale, apply_locale};
 
     #[gpui::test]
     fn search_results_clear_the_scrollbar_at_both_text_sizes(cx: &mut TestAppContext) {
@@ -620,7 +620,25 @@ mod tests {
         });
         visual.simulate_keystrokes("home enter");
         visual.run_until_parked();
-        assert_eq!(*opened.borrow(), Some((id, 1)));
+        assert_eq!(*opened.borrow(), Some((id.clone(), 1)));
+
+        // A meeting that waits to be indexed: matches stay, with a word of care.
+        let library = state.read_with(visual, |state, _| state.library().clone());
+        library.write(|tx| tx.mark_meetings([&id])).unwrap();
+        let query = "spoke".to_owned();
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Search { query }, cx)
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all(&row).len(), 1);
+            let (_, notice) = tree.read(tree.find("search-incomplete"));
+            assert_eq!(
+                notice,
+                i18n::t_in(Locale::PtBr, i18n::Key::SearchIncomplete)
+            );
+        });
     }
 
     #[gpui::test]
