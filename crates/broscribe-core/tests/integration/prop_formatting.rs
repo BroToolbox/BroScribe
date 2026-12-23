@@ -28,22 +28,7 @@ use broscribe_core::{
 use chrono::DateTime;
 use proptest::prelude::*;
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
-        });
-    ProptestConfig {
-        cases,
-        source_file: Some(file!()),
-        ..ProptestConfig::default()
-    }
-}
+use crate::prop_config;
 
 fn any_f64_including_specials() -> impl Strategy<Value = f64> {
     prop_oneof![
@@ -66,7 +51,7 @@ fn any_f64_including_specials() -> impl Strategy<Value = f64> {
 }
 
 proptest! {
-    #![proptest_config(prop_config(4000))]
+    #![proptest_config(prop_config(64, 4000))]
 
     #[test]
     fn prop_display_units_length_never_panics_and_matches_rounding(seconds in any_f64_including_specials()) {

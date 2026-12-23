@@ -30,6 +30,8 @@ use broscribe_core::{
 use chrono::DateTime;
 use proptest::prelude::*;
 
+use crate::prop_config;
+
 const TEST_MODEL: &str = "nemo-titanet-large";
 
 const NAMES: &[&str] = &[
@@ -40,23 +42,6 @@ const NAMES: &[&str] = &[
     "Ellis Example",
     "Finley Example",
 ];
-
-fn prop_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { default_cases }
-        });
-    ProptestConfig {
-        cases,
-        source_file: Some(file!()),
-        ..ProptestConfig::default()
-    }
-}
 
 fn synthetic_wav_bytes(tag: &str) -> Vec<u8> {
     // Small valid-looking synthetic payload; verified_enrollment_files hashes full bytes.

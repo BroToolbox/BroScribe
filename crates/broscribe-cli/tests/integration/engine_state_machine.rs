@@ -58,7 +58,7 @@ fn proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
         parsed
     } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
         .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .is_some_and(|v| !v.is_empty() && v != "0")
     {
         long_cases
     } else {
