@@ -5418,6 +5418,7 @@
   "people.state.named_info": "{name}, suas notas e transcrições",
   "people.state.existing_names": "O nome de cada falante já identificado como {name}",
   "people.state.retained": "As reuniões, suas transcrições e gravações foram mantidas.",
+  "people.state.retained_copies": "Cópias de pastas de reuniões também foram mantidas. Elas ainda podem citar esta pessoa. Copiar detalhes mostra quais são.",
   "people.state.retained_profile": "O perfil e os nomes já atribuídos aos falantes também foram mantidos.",
   "people.state.profile": "Perfil",
   "people.state.updated_titles": "Reuniões atualizadas incluem {titles}",

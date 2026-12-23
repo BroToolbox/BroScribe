@@ -5622,6 +5622,7 @@
   "people.state.named_info": "{name}, their notes and transcripts",
   "people.state.existing_names": "The name on every speaker already named {name}",
   "people.state.retained": "The meetings, their transcripts and recordings were left in place.",
+  "people.state.retained_copies": "Copies of meeting folders also stayed. They may still name this person. Copy details lists them.",
   "people.state.retained_profile": "The profile and existing speaker names also stayed.",
   "people.state.profile": "Profile",
   "people.state.updated_titles": "Updated meetings include {titles}",

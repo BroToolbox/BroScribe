@@ -75,6 +75,13 @@ pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> R
                  forget again to remove it."
             )?;
         }
+        for dir in &outcome.left_in_place {
+            writeln!(
+                out,
+                "Left in place, may still name this person: {}",
+                dir.display()
+            )?;
+        }
         Ok(())
     })
 }
@@ -154,6 +161,12 @@ pub(crate) fn forget_preview(
         changes.push(
             "Their name is removed from linked participant lists and line corrections".to_owned(),
         );
+    }
+    if !plan.left_in_place.is_empty() {
+        stays.push(format!(
+            "{} copied meeting folder(s) that may still name this person",
+            plan.left_in_place.len()
+        ));
     }
     if plan.is_self {
         stays.push("The microphone track still marks your lines as Me".to_owned());

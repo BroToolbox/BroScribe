@@ -2568,6 +2568,17 @@ pub struct MeetingUpdatePreflight {
 
 use crate::fold;
 
+/// Whether `dir`, found by a folder scan, is the folder meeting `id` is saved
+/// to. Saves go by ID, so what a copy holds (a Finder "… copy", a restored
+/// backup) would replace the current meeting: a copy is skipped and logged.
+pub(crate) fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
+    let home = crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id);
+    if !home {
+        tracing::warn!(meeting = id.as_str(), "skipping a copy of a meeting folder");
+    }
+    home
+}
+
 fn is_digits(path: &Path, len: usize) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())

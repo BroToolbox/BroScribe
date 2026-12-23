@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{fold, meeting_references_person};
 use crate::index::Index;
+use crate::library::is_meeting_home;
 use crate::render::render_person_md;
 use crate::schema::{self, Person, sha256_hex};
 use crate::{Error, Library, PersonId, Result, WriteTx, fsutil, names};
@@ -452,7 +453,7 @@ pub fn undo_person_edit(
 
 /// Re-renders `meeting.md` (and the index rows) of every meeting that
 /// refers to one of `people` ([`meeting_references_person`]), e.g. after a
-/// rename; returns how many.
+/// rename; returns how many. Copies of a meeting folder are left alone.
 pub fn rerender_meetings_of(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -466,6 +467,7 @@ pub fn rerender_meetings_of(
         if people
             .iter()
             .any(|id| meeting_references_person(&probe, id))
+            && is_meeting_home(&dir, &probe.id)
         {
             let m = lib.load_meeting_at(&dir)?;
             tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;

@@ -715,3 +715,81 @@ fn meetings_follow_the_first_email_and_ignore_aliases() {
     assert_eq!(undone.meetings_rerendered, 1);
     assert!(md(&lib, MA).contains("ana@example.com"));
 }
+
+#[test]
+fn a_copied_meeting_folder_never_replaces_the_current_meeting() {
+    for (action, copy_name) in [
+        ("rename", "copy"),
+        ("merge", "copy"),
+        ("forget", "copy"),
+        ("forget", "backup"),
+    ] {
+        let (_tmp, lib) = library();
+        let dir = lib.meeting_dir(&mid(MA)).unwrap();
+        let copy = match copy_name {
+            // As Finder names a duplicate.
+            "copy" => PathBuf::from(format!("{} copy", dir.display())),
+            name => dir.with_file_name(name),
+        };
+        fs::create_dir(&copy).unwrap();
+        fs::copy(
+            dir.join(paths::MEETING_JSON),
+            copy.join(paths::MEETING_JSON),
+        )
+        .unwrap();
+        // The meeting changed since the copy: it no longer names Ana.
+        let mut current = lib.load_meeting(&mid(MA)).unwrap();
+        current.title = Some("Current title".into());
+        current.speakers[0].person_id = None;
+        current.speakers[0].assignment = Assignment::None;
+        lib.write(|tx| {
+            tx.save_meeting(&current)?;
+            Index::rebuild(tx).map(drop)
+        })
+        .unwrap();
+        let files =
+            || [&dir, &copy].map(|dir| fs::read_to_string(dir.join(paths::MEETING_JSON)).unwrap());
+        let before = files();
+        assert!(before[1].contains(ANA) && !before[0].contains(ANA));
+
+        match action {
+            "rename" => {
+                let spec = PersonEditSpec {
+                    name: Some("Ana Silva".into()),
+                    ..PersonEditSpec::default()
+                };
+                assert_eq!(edit(&lib, &spec).unwrap().meetings_rerendered, 0);
+            }
+            "merge" => {
+                let pair = PersonPair::new(pid(ANA), pid(BIA));
+                let request = MergePeople {
+                    source: pid(ANA),
+                    keep: pid(BIA),
+                    revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+                };
+                let (merged, undo) = with_index(&lib, |tx, index| {
+                    record_review_edit(tx, index, MODEL, |tx, index| {
+                        merge_people(tx, index, &request, MODEL, None)
+                    })
+                })
+                .unwrap();
+                assert_eq!(merged.meetings_changed, 0);
+                // The copy still names Ana: that is no newer use of her profile.
+                let mut undo = undo.unwrap();
+                for redo in [false, true] {
+                    undo.replay(&lib, redo).unwrap();
+                }
+            }
+            _ => {
+                let preview = preview_forget(&lib, ANA, true, |_, _| {}).unwrap();
+                assert_eq!(preview.left_in_place, std::slice::from_ref(&copy));
+                assert_eq!(preview.named_meetings, 0);
+                let out = with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+                assert!(out.person_deleted);
+                assert!(out.meetings_changed.is_empty());
+                assert_eq!(out.left_in_place, std::slice::from_ref(&copy));
+            }
+        }
+        assert_eq!(files(), before, "{action} {copy_name}");
+    }
+}

@@ -20,7 +20,9 @@ use crate::{
     config::Thresholds,
     fsutil, identity,
     index::Index,
-    learning, live_identity,
+    learning,
+    library::is_meeting_home,
+    live_identity,
     schema::{
         self, Meeting, Person, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource,
         Voiceprints,
@@ -694,7 +696,7 @@ pub fn merge_people(
                     .iter()
                     .any(|r| r.person_id.as_ref() == Some(&source.id))
                 || pending.affected.contains(&probe.id);
-            if !touches_source {
+            if !touches_source || !is_meeting_home(&dir, &probe.id) {
                 continue;
             }
             let mut meeting = lib.load_meeting_at(&dir)?;

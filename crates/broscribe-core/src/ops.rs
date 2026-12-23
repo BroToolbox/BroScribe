@@ -423,6 +423,10 @@ pub struct ForgetOutcome {
     /// automatic names and suggestions that relied on the forgotten voice
     /// are reassessed without it.
     pub learning: Vec<LearningRequest>,
+    /// Copies of meeting folders that may still name the person: only the
+    /// meeting itself is rewritten, and a copy is never deleted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<PathBuf>,
 }
 
 impl ForgetOutcome {
@@ -5091,6 +5095,9 @@ pub struct ForgetPreview {
     pub kept_readings: usize,
     pub named_meetings: usize,
     pub manual_actions: usize,
+    /// As [`ForgetOutcome::left_in_place`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<PathBuf>,
 }
 
 /// Uses the same subject resolution and plan as the write: a forget whose
@@ -5127,6 +5134,7 @@ pub fn preview_forget(
         kept_readings,
         named_meetings,
         manual_actions: plan.removal.forget_action_ids.len(),
+        left_in_place: plan.copies,
     })
 }
 
@@ -5134,10 +5142,11 @@ pub fn preview_forget(
 /// anything changes: their voice files (and, `anonymise`, their folder)
 /// as one removal, every meeting it rewrites, and the models whose
 /// automatic names it invalidates. A meeting that cannot be read is a doubt
-/// (it may name the person).
+/// (it may name the person); a copy of a meeting folder stays as it is.
 struct ForgetPlan {
     removal: crate::cleanup::Removal,
     meetings: Vec<Meeting>,
+    copies: Vec<PathBuf>,
     models: BTreeSet<String>,
     voiceprints: bool,
     folder: bool,
@@ -5252,8 +5261,12 @@ fn plan_forget(
     };
     let mut preflight: Option<crate::library::MeetingUpdatePreflight> = None;
     let mut meetings = Vec::new();
+    let mut copies = Vec::new();
     for (meeting_dir, outcome) in meeting_dirs.iter().zip(scanned) {
         match outcome {
+            Ok(Some(copy)) if !crate::library::is_meeting_home(meeting_dir, &copy.id) => {
+                copies.push(meeting_dir.clone());
+            }
             Ok(Some(full)) => {
                 let pf = preflight.get_or_insert_with(|| lib.prepare_meeting_update_preflight());
                 lib.preflight_meeting_record_update_with(meeting_dir, &full, &mut removal, pf);
@@ -5308,6 +5321,7 @@ fn plan_forget(
     Ok(ForgetPlan {
         removal,
         meetings,
+        copies,
         models,
         voiceprints: had_voiceprints,
         folder: had_folder,
@@ -5331,14 +5345,18 @@ fn forget(
             let ForgetPlan {
                 removal,
                 meetings,
+                copies,
                 models,
                 voiceprints,
                 folder,
             } = plan;
             let actions = removal.forget_action_ids.clone();
-            (removal, (meetings, models, voiceprints, folder, actions))
+            (
+                removal,
+                (meetings, copies, models, voiceprints, folder, actions),
+            )
         });
-        let (meetings, models, voiceprints, folder, actions) = rest.into_plan();
+        let (meetings, copies, models, voiceprints, folder, actions) = rest.into_plan();
         // Fence the identity while its profile can still supply names and
         // aliases. Keep the same keys until every record rewrite finishes.
         let mut keys = HintKeys::new(id, person);
@@ -5376,6 +5394,7 @@ fn forget(
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
+            outcome.left_in_place = copies;
             outcome.voiceprints_deleted = voiceprints;
             outcome.person_deleted = anonymise && folder;
             let partial = outcome.is_pending();
@@ -5449,6 +5468,7 @@ fn forget_records(
         hints_removed,
         hints_unscrubbed,
         learning,
+        left_in_place: Vec::new(),
     };
     let mut kept_templates = Vec::new();
     for mut meeting in meetings {

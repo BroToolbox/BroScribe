@@ -2991,6 +2991,10 @@ impl ReviewEdit {
         {
             for dir in lib.list_meeting_dirs()? {
                 let original = lib.load_meeting_without_segments_at(&dir)?;
+                // The merge left copies of a meeting folder as they were.
+                if !crate::library::is_meeting_home(&dir, &original.id) {
+                    continue;
+                }
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
                 if meeting_references_person(meeting, &merge.source)
                     || meeting

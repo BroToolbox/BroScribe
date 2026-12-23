@@ -1157,6 +1157,8 @@ struct RetainedItems {
     details: String,
     titles: Vec<Option<String>>,
     remaining: usize,
+    /// Copies of meeting folders stayed ([`ForgetOutcome::left_in_place`]).
+    copies: bool,
 }
 
 #[cfg(test)]
@@ -1238,6 +1240,14 @@ fn retained_after_forget(
                     details.push_str(&format!("\n{}", path.display()));
                 }
             }
+        }
+    }
+    if !outcome.left_in_place.is_empty() {
+        items.copies = true;
+        details.push_str("\n\n");
+        details.push_str(i18n::t_in(locale, Key::PeopleStateRetainedCopies));
+        for dir in &outcome.left_in_place {
+            details.push_str(&format!("\n{}", dir.display()));
         }
     }
     items.details = details;
@@ -4591,6 +4601,10 @@ impl ForgetSummary {
             }
             words.push('.');
         }
+        if items.copies {
+            words.push(' ');
+            words.push_str(i18n::t_in(locale, Key::PeopleStateRetainedCopies));
+        }
         words
     }
 }
@@ -5248,6 +5262,48 @@ mod tests {
                 .text_in(i18n::Locale::EnUs)
                 .contains("photos")
         );
+    }
+
+    #[test]
+    fn a_forget_shows_the_meeting_copies_that_may_still_name_the_person() {
+        use broscribe_core::schema::{Assignment, Meeting, Source, Speaker};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("lib")).unwrap();
+        let person = person();
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-0000a1").unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let mut speaker = Speaker::new(broscribe_core::SpeakerId::new(1).unwrap(), "t0");
+        speaker.assignment = Assignment::Confirmed;
+        speaker.person_id = Some(person.id.clone());
+        meeting.speakers.push(speaker);
+        let dir = lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let dir = tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let copy = PathBuf::from(format!("{} copy", dir.display()));
+        std::fs::create_dir(&copy).unwrap();
+        let record = broscribe_core::paths::MEETING_JSON;
+        std::fs::copy(dir.join(record), copy.join(record)).unwrap();
+
+        let receipt = forget(&lib, tmp.path(), &person.id, ForgetKind::Person).unwrap();
+        let summary = ForgetSummary::new(person_label(&person), ForgetKind::Person, receipt);
+        for locale in [i18n::Locale::EnUs, i18n::Locale::PtBr, i18n::Locale::FrFr] {
+            assert!(
+                summary
+                    .text_in(locale)
+                    .contains(i18n::t_in(locale, Key::PeopleStateRetainedCopies))
+            );
+        }
+        let details = &summary.retained.unwrap().details;
+        assert!(details.contains(&copy.display().to_string()), "{details}");
     }
 
     #[test]
