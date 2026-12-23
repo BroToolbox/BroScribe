@@ -113,7 +113,7 @@ impl SettingsView {
     fn render_auto_recorded_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let config = self.state.read(cx).config();
         let destinations = self.providers.read(cx).summary_destinations(config, locale);
-        let enabled = config.auto_enrich_recorded;
+        let enabled = config.auto_enriches(broscribe_core::schema::Source::Recording);
         let control = Switch::new("settings-auto-recorded")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
             .checked(enabled)

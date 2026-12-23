@@ -36,8 +36,8 @@ use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
-    EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, auto_enrich_applies, enqueue_enrich,
-    enqueue_enrich_request, enqueue_requested_enrich, has_input, llm_confirmation,
+    EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, automatic_confirmation,
+    enqueue_enrich, enqueue_enrich_request, enqueue_requested_enrich, has_input,
     run_enrich_interactive,
 };
 use broscribe_pipeline::retention::PublicationConfirmation;
@@ -993,7 +993,7 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
 /// before the library transaction; network/model work belongs to the worker.
 /// `requested` (`import --enrich`) queues a pass the user asked for, never
 /// `auto`; otherwise the pass is automatic (`auto_enrich`, or
-/// `auto_enrich_recorded` for a recorded meeting) and the worker checks that
+/// `auto_enrich_recorded_since` for a recorded meeting) and the worker checks that
 /// policy again when it runs. `Null` when nothing was tried,
 /// else `{queued: [job ID], failed: [{meeting_id, code, message}], errors:
 /// [{code, message}]}`: `failed` holds the refused meetings and `errors`
@@ -1001,7 +1001,6 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
 pub(super) fn queue_after_import(
     ctx: &mut Ctx<'_>,
     lib: &Library,
-    config: &Config,
     revisions: &[TranscriptRevision],
     requested_confirmation: Option<&str>,
     missing_or_stale: bool,
@@ -1009,24 +1008,19 @@ pub(super) fn queue_after_import(
     if revisions.is_empty() {
         return Value::Null;
     }
-    let automatic_confirmation;
+    let automatic;
     let confirmation = match requested_confirmation {
         Some(confirmed) => confirmed,
         None => {
-            let confirmation = ProviderRegistry::load(ctx.data_dir()).and_then(|registry| {
-                // One command's meetings share a source: its imports, or the
-                // one it reprocessed.
-                let source = lib.load_meeting(revisions[0].meeting())?.source;
-                if auto_enrich_applies(config, &registry, source) {
-                    llm_confirmation(config, &registry, None).map(|(_, token)| Some(token))
-                } else {
-                    Ok(None)
-                }
-            });
+            // One command's meetings share a source: its imports, or the one
+            // it reprocessed. The settings may have changed meanwhile.
+            let confirmation = lib
+                .load_meeting(revisions[0].meeting())
+                .and_then(|meeting| automatic_confirmation(ctx.data_dir(), meeting.source));
             match confirmation {
                 Ok(Some(confirmed)) => {
-                    automatic_confirmation = confirmed;
-                    &automatic_confirmation
+                    automatic = confirmed;
+                    &automatic
                 }
                 Ok(None) => return Value::Null,
                 Err(e) => {

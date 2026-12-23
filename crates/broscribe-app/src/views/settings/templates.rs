@@ -11,6 +11,7 @@ use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
 use crate::ui::kit::Textarea;
 use broscribe_core::Error;
+use broscribe_core::schema::Source;
 use broscribe_core::templates::{self, Template};
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::input::{InputState, TextareaState};
@@ -1345,8 +1346,7 @@ impl Render for TemplatesSettings {
         let summary_default = config.enrichment.default_template.clone();
         let reason = if config.templates.auto.is_empty() {
             None
-        } else if config.auto_enrich == broscribe_core::config::AutoEnrich::Off
-            && !config.auto_enrich_recorded
+        } else if !config.auto_enriches(Source::Import) && !config.auto_enriches(Source::Recording)
         {
             Some((
                 i18n::t_in(locale, Key::SettingsTemplatesBlockerAutoOff),

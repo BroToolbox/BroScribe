@@ -19,7 +19,7 @@
 //!   [`REDUCE_FAN_IN`] consecutive part replies (about [`REDUCE_CHARS`] of
 //!   them), labelled with the span they cover, until one final call can
 //!   merge what is left. No prompt grows with the meeting's length.
-//! - A job queued by the `auto_enrich` or `auto_enrich_recorded` policy
+//! - A job queued by the `auto_enrich` or `auto_enrich_recorded_since` policy
 //!   (`auto`) re-reads the policy for its meeting's [`Source`] when it starts
 //!   and before each request, and sends nothing when it no longer allows the
 //!   run ([`QueuedRun::Skipped`]); a job the user requested (`enrich --queue`,
@@ -61,7 +61,7 @@ use broscribe_core::ops::{
     self, attribution_revision, carry_line_labels, effective_attribution, forget_line_people,
 };
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue};
+use broscribe_core::queue::{Job, JobId, JobState, LeaseHandle, Queue};
 use broscribe_core::render::{format_hms, is_line_label};
 use broscribe_core::schema::{
     self, Action, ActionStatus, Decision, Enrichment, GeneratedContent, Meeting, Source,
@@ -80,7 +80,7 @@ use broscribe_models::llm::{
 use broscribe_models::outbound::{
     AutoApproval, JobApproval, RequestScope, Selection, transcript_changed,
 };
-pub use broscribe_models::outbound::{llm_confirmation, llm_provider_ids};
+pub use broscribe_models::outbound::{job_confirmation, llm_confirmation, llm_provider_ids};
 use broscribe_platform::SecretStore;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -204,10 +204,9 @@ pub fn effective_template(
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
-/// it), idempotently while that meeting's job exists: a queued, running or
-/// done job keeps its input, so a pass the user asked for is never turned
-/// automatic; a failed one restarts as this pass. The caller checks the
-/// policy before invoking this under its import transaction, and the job
+/// it), idempotently while that meeting's job exists ([`enqueue_automatic`]).
+/// The caller checks the policy before invoking this under its import
+/// transaction ([`automatic_confirmation`]), and the job
 /// checks it again when it starts. No provider is opened and no text is
 /// sent here. The job is marked `auto`: once it succeeds,
 /// `[templates] auto` may run. A run the user asked for is queued with
@@ -223,7 +222,43 @@ pub fn enqueue_enrich(
         revision,
         job_input(&import_pass(meeting_id, true, confirmation))?,
     )?;
-    Queue::open(tx.root())?.enqueue(tx, ENRICH_KIND, meeting_id.as_str(), input)
+    enqueue_automatic(tx, ENRICH_KIND, meeting_id.as_str(), input)
+}
+
+/// Queues an automatic run. A queued, running or done job of the same key
+/// keeps its input, so a run the user asked for is never turned automatic; a
+/// failed one restarts as this run. The exception is an automatic job still
+/// waiting that could only be refused, because it was queued under an approval
+/// withdrawn since: this run takes its place.
+pub(crate) fn enqueue_automatic(
+    tx: &mut WriteTx<'_>,
+    kind: &str,
+    key: &str,
+    input: Value,
+) -> Result<JobId> {
+    let queue = Queue::open(tx.root())?;
+    let differs = |job: &Job, field: &str| job.input[field] != input[field];
+    let outdated = |job: &Job| {
+        job.state == JobState::Queued
+            && !job.is_interactive()
+            && job.input["auto"] == true
+            && differs(job, "provider_confirmation")
+    };
+    // Decided under the queue lock, which a claim takes too.
+    let mut replaced = false;
+    let written = queue.request(tx, kind, key, |job| {
+        replaced = job.is_some_and(outdated);
+        if replaced {
+            Ok(input.clone())
+        } else {
+            // Writes nothing; answered below.
+            Err(Error::LibraryBusy(key.to_owned()))
+        }
+    });
+    if replaced {
+        return written.map(|job| job.id);
+    }
+    queue.enqueue(tx, kind, key, input)
 }
 
 /// Enqueues one enrichment pass the user asked for while importing
@@ -388,13 +423,29 @@ pub(crate) fn automatic_refusal(
     if !config.auto_enriches(source) {
         let setting = match source {
             Source::Import => "auto_enrich = off",
-            Source::Recording => "auto_enrich_recorded = false",
+            Source::Recording => "no auto_enrich_recorded_since",
         };
         return Some(format!("automatic enrichment is off ({setting})"));
     }
     llm_provider_ids(config, registry, None)
         .err()
         .map(|_| "no LLM provider is enabled with consent for automatic runs".into())
+}
+
+/// [`automatic_refusal`] for a job already queued with `confirmation`: one
+/// for a recorded meeting also ends when the user switched that off, even if
+/// it is on again.
+pub(crate) fn claim_refusal(
+    config: &Config,
+    registry: &ProviderRegistry,
+    source: Source,
+    confirmation: Option<&str>,
+) -> Option<String> {
+    automatic_refusal(config, registry, source).or_else(|| {
+        let opt_in = config.recorded_opt_in()?;
+        (source == Source::Recording && !confirmation.is_some_and(|c| c.ends_with(&opt_in)))
+            .then(|| "automatic enrichment was turned off after this was queued".into())
+    })
 }
 
 /// Executes a queued enrichment job outside the library lock. The input
@@ -422,7 +473,8 @@ pub fn run_enrich_job(
                 "Other audio is not summarized automatically.".into(),
             ));
         }
-        if let Some(why) = automatic_refusal(&config, &registry, meeting.source) {
+        let confirmation = input.provider_confirmation.as_deref();
+        if let Some(why) = claim_refusal(&config, &registry, meeting.source, confirmation) {
             env.say(format_args!(
                 "{}: automatic enrichment skipped: {why}",
                 input.meeting_id
@@ -486,7 +538,7 @@ fn run_with_providers(
     expected: Option<&str>,
     auto: AutoApproval<'_>,
 ) -> Result<EnrichOutcome> {
-    check_llm_confirmation(config, registry, provider, expected)?;
+    check_llm_confirmation(config, registry, provider, expected, auto)?;
     let instructions = effective_instructions(instructions, config)?;
     let (template, fallback) = effective_template(template, config, data_dir);
     if let Some(note) = &fallback {
@@ -799,8 +851,26 @@ pub struct EnrichOutcome {
 /// Whether a meeting from `source` enriches on its own: the setting for that
 /// source is on and at least one LLM provider is enabled with consent. The
 /// job checks it again when it starts ([`run_enrich_job`]).
-pub fn auto_enrich_applies(config: &Config, registry: &ProviderRegistry, source: Source) -> bool {
+pub(crate) fn auto_enrich_applies(
+    config: &Config,
+    registry: &ProviderRegistry,
+    source: Source,
+) -> bool {
     automatic_refusal(config, registry, source).is_none()
+}
+
+/// What an automatic run for a meeting from `source` is queued with, by the
+/// settings on disk now; `None` while they allow none.
+pub fn automatic_confirmation(data_dir: &Path, source: Source) -> Result<Option<String>> {
+    let config = Config::load(data_dir)?;
+    if !config.auto_enriches(source) {
+        return Ok(None);
+    }
+    let registry = ProviderRegistry::load(data_dir)?;
+    if !auto_enrich_applies(&config, &registry, source) {
+        return Ok(None);
+    }
+    job_confirmation(&config, &registry, None, AutoApproval::Summary(source)).map(Some)
 }
 
 /// Whether the meeting holds any text a summary could use.
@@ -832,9 +902,10 @@ pub(crate) fn check_llm_confirmation(
     registry: &ProviderRegistry,
     only: Option<&str>,
     expected: Option<&str>,
+    auto: AutoApproval<'_>,
 ) -> Result<()> {
     if let Some(expected) = expected
-        && !llm_confirmation(config, registry, only).is_ok_and(|(_, actual)| actual == expected)
+        && !job_confirmation(config, registry, only, auto).is_ok_and(|actual| actual == expected)
     {
         return Err(Error::ConsentRequired(
             broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
@@ -3710,7 +3781,7 @@ pub(crate) mod tests {
         let QueuedRun::Skipped(why) = ran else {
             panic!("{ran:?}")
         };
-        assert!(why.contains("auto_enrich_recorded"), "{why}");
+        assert!(why.contains("auto_enrich_recorded_since"), "{why}");
     }
 
     #[test]
@@ -3762,7 +3833,14 @@ pub(crate) mod tests {
 
     /// An OpenAI-compatible server on loopback answering every chat request
     /// with `content` as the assistant's reply; returns its base URL.
-    pub(crate) fn serve_chat(content: &Value) -> String {
+    fn serve_chat(content: &Value) -> String {
+        serve_chat_counted(content).0
+    }
+
+    /// [`serve_chat`] and how many requests it answered.
+    pub(crate) fn serve_chat_counted(
+        content: &Value,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let body = json!({
             "choices": [{"message": {"role": "assistant", "content": content.to_string()}}]
@@ -3770,9 +3848,12 @@ pub(crate) mod tests {
         .to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answered = calls.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
+                answered.fetch_add(1, Ordering::SeqCst);
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0usize;
                 loop {
@@ -3793,7 +3874,7 @@ pub(crate) mod tests {
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        format!("http://127.0.0.1:{port}/v1")
+        (format!("http://127.0.0.1:{port}/v1"), calls)
     }
 
     /// PL10: an import's `--enrich` for a meeting whose automatic pass is

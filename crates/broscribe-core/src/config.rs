@@ -109,10 +109,11 @@ pub struct Config {
     pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
-    /// Summarize each recorded meeting on its own (design §8.4). A separate
-    /// key, so an older version ignores it instead of refusing the file.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub auto_enrich_recorded: bool,
+    /// Since when each recorded meeting is summarized on its own (design
+    /// §8.4); absent: only on request. A separate key, so an older version
+    /// ignores it instead of refusing the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_enrich_recorded_since: Option<DateTime<FixedOffset>>,
     /// The built-in summary's saved instructions (`[enrichment]`).
     #[serde(skip_serializing_if = "EnrichmentConfig::is_unset")]
     pub enrichment: EnrichmentConfig,
@@ -2383,8 +2384,25 @@ impl Config {
     pub fn auto_enriches(&self, source: Source) -> bool {
         match source {
             Source::Import => self.auto_enrich == AutoEnrich::New,
-            Source::Recording => self.auto_enrich_recorded,
+            Source::Recording => self.auto_enrich_recorded_since.is_some(),
         }
+    }
+
+    /// Switches [`Self::auto_enrich_recorded_since`]. On while already on
+    /// keeps the time; off and on again is a new opt-in.
+    pub fn set_auto_enrich_recorded(&mut self, on: bool) {
+        if on != self.auto_enrich_recorded_since.is_some() {
+            self.auto_enrich_recorded_since = on.then(crate::schema::now);
+        }
+    }
+
+    /// What the confirmation of a job queued for a recorded meeting ends
+    /// with, so that it is worth nothing once the user switched that off,
+    /// also after they switch it on again. An older version compares the
+    /// whole confirmation and refuses it.
+    pub fn recorded_opt_in(&self) -> Option<String> {
+        self.auto_enrich_recorded_since
+            .map(|since| format!("@{}", since.to_rfc3339()))
     }
 
     /// The settings of provider `id`, if any.
@@ -2857,6 +2875,28 @@ mod tests {
         assert_eq!(Config::load(&data).unwrap(), c);
         assert!(c.provider("claude-cli").unwrap().is_consented());
         assert!(c.provider("codex-cli").is_none());
+    }
+
+    /// Off and on again is another opt-in; on while on, and any other edit,
+    /// keeps the one saved.
+    #[test]
+    fn each_switch_on_for_recorded_meetings_is_its_own_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let switch = |on| {
+            Config::update(dir.path(), |c| {
+                c.set_auto_enrich_recorded(on);
+                c.auto_enrich = AutoEnrich::Off;
+                Ok(())
+            })
+            .unwrap();
+            Config::load(dir.path()).unwrap().recorded_opt_in()
+        };
+        let first = switch(true);
+        assert!(first.is_some());
+        assert_eq!(switch(true), first);
+        assert_eq!(switch(false), None);
+        let second = switch(true);
+        assert!(second.is_some() && second != first);
     }
 
     #[test]

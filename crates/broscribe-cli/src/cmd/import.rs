@@ -284,7 +284,7 @@ pub(super) fn follow_up_completed_moves(
         .filter(|r| !r.folder && r.enrichment_allowed)
         .filter_map(|r| r.publication.clone())
         .collect();
-    super::enrich::queue_after_import(ctx, lib, config, &single, None, false)
+    super::enrich::queue_after_import(ctx, lib, &single, None, false)
 }
 
 pub(super) fn refresh_import_search(
@@ -619,7 +619,6 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
             value["enrichment"] = super::enrich::queue_after_import(
                 ctx,
                 &lib,
-                &config,
                 &revisions,
                 requested_confirmation.as_deref(),
                 true,
@@ -727,7 +726,6 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
         super::enrich::queue_after_import(
             ctx,
             &lib,
-            &config,
             outcome.publication.as_slice(),
             requested_confirmation.as_deref(),
             false,
@@ -799,14 +797,8 @@ fn finish_folder(
             .filter(|o| o.enrichment_allowed)
             .filter_map(|o| o.publication.clone())
             .collect();
-        enrichment = super::enrich::queue_after_import(
-            ctx,
-            lib,
-            config,
-            &new,
-            requested_confirmation,
-            false,
-        );
+        enrichment =
+            super::enrich::queue_after_import(ctx, lib, &new, requested_confirmation, false);
     }
     let enrichment = merge_enrichment(enrichment, moved);
     if requested_confirmation.is_some() || !enrichment.is_null() {

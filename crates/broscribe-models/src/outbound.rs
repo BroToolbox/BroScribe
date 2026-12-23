@@ -69,6 +69,27 @@ pub fn llm_confirmation(
     Ok((preview.label, preview.token))
 }
 
+/// What a job must carry to send anything: the token of
+/// [`llm_confirmation`] and, when the setting for recorded meetings queued
+/// it, the opt-in it was queued under ([`Config::recorded_opt_in`]).
+pub fn job_confirmation(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+    auto: AutoApproval<'_>,
+) -> Result<String> {
+    let (_, token) = llm_confirmation(config, registry, only)?;
+    match auto {
+        AutoApproval::Summary(Source::Recording) | AutoApproval::Template(Source::Recording, _) => {
+            config
+                .recorded_opt_in()
+                .map(|opt_in| token + &opt_in)
+                .ok_or_else(|| denied("recorded meetings are not summarized automatically"))
+        }
+        _ => Ok(token),
+    }
+}
+
 pub fn llm_preview(
     config: &Config,
     registry: &ProviderRegistry,
@@ -190,8 +211,8 @@ impl OutboundProvider {
                 || job.input["provider_confirmation"]
                     .as_str()
                     .is_some_and(|expected| {
-                        !llm_confirmation(&current, &registry, only)
-                            .is_ok_and(|(_, confirmation)| confirmation == expected)
+                        !job_confirmation(&current, &registry, only, auto)
+                            .is_ok_and(|confirmation| confirmation == expected)
                     })
             {
                 return Err(denied(
@@ -597,7 +618,7 @@ mod tests {
             } else {
                 AutoEnrich::Off
             };
-            config.auto_enrich_recorded = recorded;
+            config.set_auto_enrich_recorded(recorded);
             config.save(dir.path()).unwrap();
             for (source, on) in [(Source::Import, imports), (Source::Recording, recorded)] {
                 let sends = |auto| provider.check(None, auto, None).is_ok();

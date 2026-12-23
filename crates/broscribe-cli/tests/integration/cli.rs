@@ -8732,7 +8732,7 @@ fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
         },
     );
     for recorded in [false, true] {
-        config.auto_enrich_recorded = recorded;
+        config.set_auto_enrich_recorded(recorded);
         config.save(&f.data_dir()).unwrap();
         let queued = &f.json(&["reprocess", &id])["enrichment"]["queued"];
         assert_eq!(queued.is_array(), recorded, "{queued}");

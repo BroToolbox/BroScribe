@@ -945,7 +945,12 @@ fn record_job(
                 // Set only by the pass that saved the final transcript: a job
                 // run again for a finished meeting queues nothing.
                 if let Some(publication) = publication {
-                    match queue_auto_enrich(env, &opts.data_dir, &publication) {
+                    match queue_auto_enrich(
+                        env,
+                        &opts.data_dir,
+                        &publication,
+                        schema::Source::Recording,
+                    ) {
                         Ok(true) => note = "; enrichment queued".to_owned(),
                         Ok(false) => {}
                         Err(e) => note = format!("; enrichment not queued: {e}"),
@@ -1292,7 +1297,7 @@ fn import_job(
         if let Some(publication) = outcome.publication {
             let single = !is_folder_import(&job.input) && !is_setup_import(&job.input);
             if single && job.kind == IMPORT_KIND && outcome.enrichment_allowed {
-                match queue_auto_enrich(env, &opts.data_dir, &publication) {
+                match queue_auto_enrich(env, &opts.data_dir, &publication, schema::Source::Import) {
                     Ok(true) => message.push_str("; enrichment queued"),
                     Ok(false) => {}
                     Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
@@ -1402,7 +1407,7 @@ fn follow_up_completed_moves(
         }
         if let Some(publication) = &r.publication {
             if !r.folder && r.enrichment_allowed {
-                match queue_auto_enrich(env, data_dir, publication) {
+                match queue_auto_enrich(env, data_dir, publication, schema::Source::Import) {
                     Ok(true) => note.push_str(", enrichment queued"),
                     Ok(false) => {}
                     Err(e) => note.push_str(&format!(", enrichment not queued: {e}")),
@@ -1417,24 +1422,23 @@ fn follow_up_completed_moves(
 }
 
 /// Queues enrichment of a meeting just published, a single-file import or a
-/// recording's final transcript, when the setting for its source is on and an
-/// LLM provider is enabled with consent (read when the worker started). A
-/// meeting without any text is left alone. Returns whether a job was queued.
+/// recording's final transcript, when the setting for its `source` is on and
+/// an LLM provider is enabled with consent: now, not when the worker started,
+/// which can be many minutes ago. A meeting without any text is left alone.
+/// Returns whether a job was queued.
 fn queue_auto_enrich(
     env: &Env<'_>,
     data_dir: &Path,
     revision: &TranscriptRevision,
+    source: schema::Source,
 ) -> Result<bool> {
+    let Some(confirmation) = crate::enrich::automatic_confirmation(data_dir, source)? else {
+        return Ok(false);
+    };
     let meeting = env.lib.load_meeting(revision.meeting())?;
     if !meeting.import_kind.is_meeting() || !crate::enrich::has_input(&meeting) {
         return Ok(false);
     }
-    let config = env.config;
-    let registry = broscribe_models::llm::ProviderRegistry::load(data_dir)?;
-    if !crate::enrich::auto_enrich_applies(config, &registry, meeting.source) {
-        return Ok(false);
-    }
-    let (_, confirmation) = crate::enrich::llm_confirmation(config, &registry, None)?;
     env.lib
         .write(|tx| crate::enrich::enqueue_enrich(tx, revision, Some(&confirmation)))?;
     Ok(true)
@@ -5642,6 +5646,7 @@ mod record_worker_tests {
     use broscribe_models::fakes::{FakeModelProvider, sine};
     use std::collections::BTreeMap;
     use std::fs;
+    use std::sync::atomic::Ordering::SeqCst;
 
     fn profile_lease(fx: &Fixture, profile: &Path) -> Arc<ModeLease> {
         Arc::new(
@@ -6039,91 +6044,158 @@ mod record_worker_tests {
             .unwrap()
     }
 
+    /// Recorded meetings are summarized through one consented loopback server,
+    /// and a template follows each summary.
+    fn recorded_summaries(base_url: String) -> (Fixture, WorkerOptions) {
+        let mut fx = Fixture::new();
+        fx.config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base_url),
+            },
+        );
+        fx.config.templates.auto = vec!["bant".into()];
+        fx.config.auto_enrich = broscribe_core::config::AutoEnrich::Off;
+        fx.config.set_auto_enrich_recorded(true);
+        fx.config.save(fx._tmp.path()).unwrap();
+        let opts = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        (fx, opts)
+    }
+
+    fn run_one(fx: &Fixture, opts: &WorkerOptions, id: &JobId) -> WorkerSummary {
+        work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            opts,
+            id,
+            &mut |_| {},
+        )
+        .unwrap()
+    }
+
+    fn summary_reply() -> serde_json::Value {
+        serde_json::json!({
+            "summary": "Synthetic tones.", "topics": [], "keywords": [], "tags": [],
+            "decisions": [], "actions": []
+        })
+    }
+
     /// The setting is off by default and in every file v0.6.0 wrote. Then
     /// nothing is queued or sent for a recording, even while single imports
     /// are summarized. On, the final transcript is sent once, its automatic
     /// templates follow, and a provider that fails costs the recording nothing.
     #[test]
     fn recorded_meetings_are_sent_only_after_the_user_turns_that_on() {
-        use broscribe_core::config::{AutoEnrich, ProviderConfig};
-        let reply = serde_json::json!({
-            "summary": "Synthetic tones.", "topics": [], "keywords": [], "tags": [],
-            "decisions": [], "actions": []
-        });
         for (recorded, answers) in [(false, false), (true, true), (true, false)] {
-            let mut fx = Fixture::new();
-            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            silent.set_nonblocking(true).unwrap();
-            let base_url = if answers {
-                crate::enrich::tests::serve_chat(&reply)
-            } else if recorded {
-                "http://127.0.0.1:9/v1".to_owned()
-            } else {
-                format!("http://{}/v1", silent.local_addr().unwrap())
-            };
-            fx.config.providers.insert(
-                "openai-http".into(),
-                ProviderConfig {
-                    enabled: true,
-                    consented_at: Some(schema::now()),
-                    model: Some("synthetic-model".into()),
-                    base_url: Some(base_url),
-                },
-            );
-            fx.config.templates.auto = vec!["bant".into()];
-            if recorded {
-                fx.config.auto_enrich = AutoEnrich::Off;
-                fx.config.auto_enrich_recorded = true;
+            let (url, calls) = crate::enrich::tests::serve_chat_counted(&summary_reply());
+            let dead = "http://127.0.0.1:9/v1".to_owned();
+            let (mut fx, opts) = recorded_summaries(if recorded && !answers { dead } else { url });
+            if !recorded {
+                fx.config.auto_enrich = broscribe_core::config::AutoEnrich::New;
+                fx.config.set_auto_enrich_recorded(false);
+                fx.config.save(fx._tmp.path()).unwrap();
             }
-            fx.config.save(fx._tmp.path()).unwrap();
             let saved =
                 fs::read_to_string(broscribe_core::config::Config::path(fx._tmp.path())).unwrap();
             assert_eq!(saved.contains("auto_enrich_recorded"), recorded);
 
             let [draft, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
-            let opts = WorkerOptions::new(
-                fx._tmp.path().join("cache"),
-                Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-                fx._tmp.path().to_owned(),
-                Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-                Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-            );
             let queue = Queue::open(fx.lib.root()).unwrap();
-            let run = |id: &JobId| {
-                work_job(
-                    &fx.env(),
-                    &FakeModelProvider::default(),
-                    &opts,
-                    id,
-                    &mut |_| {},
-                )
-                .unwrap()
-            };
-            assert_eq!(run(&draft).done, 1);
+            assert_eq!(run_one(&fx, &opts, &draft).done, 1);
             assert!(queue.list(ENRICH_KIND).unwrap().is_empty(), "a draft");
-            let saved = run(&last);
+            let saved = run_one(&fx, &opts, &last);
             assert_eq!((saved.done, saved.failed), (1, 0));
-            let id = &saved.imported[0];
             let jobs = queue.list(ENRICH_KIND).unwrap();
             assert_eq!(jobs.len(), usize::from(recorded));
             if let [job] = &jobs[..] {
                 assert_eq!(job.input["auto"], true);
-                assert_eq!(run(&job.id).done, usize::from(answers));
-                let templates = queue.list(broscribe_core::queue::TEMPLATE_KIND).unwrap();
+                assert_eq!(run_one(&fx, &opts, &job.id).done, usize::from(answers));
+                let templates = queue.list(TEMPLATE_KIND).unwrap();
                 assert_eq!(templates.len(), usize::from(answers));
                 assert!(templates.iter().all(|job| job.input["auto"] == true));
             } else {
                 super::tests::run(&fx, &opts.cache_dir);
-                assert_eq!(
-                    silent.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
             }
-            let meeting = fx.lib.load_meeting(id).unwrap();
+            assert_eq!(calls.load(SeqCst), usize::from(answers));
+            let meeting = fx.lib.load_meeting(&saved.imported[0]).unwrap();
             assert_eq!(meeting.processing.status, schema::ProcessingStatus::Done);
             assert!(meeting.recording.is_some() && !meeting.segments.is_empty());
             assert_eq!(meeting.enrichment.is_some(), answers);
         }
+    }
+
+    /// Switching off withdraws a summary and a template that wait, also when
+    /// it is on again before the worker takes them. What counts is the file
+    /// when the transcript is saved, not the one the worker started with.
+    #[test]
+    fn switching_recorded_summaries_off_withdraws_what_waits_for_good() {
+        use broscribe_core::config::Config;
+        let (url, calls) = crate::enrich::tests::serve_chat_counted(&summary_reply());
+        let (mut fx, opts) = recorded_summaries(url);
+        let [_, last] = stopped_recording(&mut fx, "s-20260109-120000-cafe");
+        let dir = fx._tmp.path();
+        let switch = |on| {
+            Config::update(dir, |config| {
+                config.set_auto_enrich_recorded(on);
+                Ok(())
+            })
+            .unwrap()
+            .0
+        };
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let waiting = |kind| {
+            let jobs = queue.list(kind).unwrap();
+            assert_eq!(jobs.len(), 1, "{kind}");
+            jobs.into_iter().next().unwrap()
+        };
+
+        switch(false);
+        let saved = run_one(&fx, &opts, &last);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty(), "off meanwhile");
+
+        let id = &saved.imported[0];
+        let revision = TranscriptRevision::capture(&fx.lib.load_meeting(id).unwrap()).unwrap();
+        let summarize =
+            || queue_auto_enrich(&fx.env(), dir, &revision, schema::Source::Recording).unwrap();
+        switch(true);
+        assert!(summarize());
+        switch(false);
+        assert!(!summarize());
+        let config = switch(true);
+        // v0.6.0 compares the whole confirmation with the provider's alone.
+        let registry = broscribe_models::llm::ProviderRegistry::load(dir).unwrap();
+        let (_, provider) = crate::enrich::llm_confirmation(&config, &registry, None).unwrap();
+        let refused_before = |job: &Job| job.input["provider_confirmation"] != provider.as_str();
+        let job = waiting(ENRICH_KIND);
+        assert!(refused_before(&job));
+        assert_eq!(run_one(&fx, &opts, &job.id).done, 1);
+        assert_eq!(calls.load(SeqCst), 0, "the summary was withdrawn");
+
+        // One queued under the new opt-in runs, also where a withdrawn one waits.
+        assert!(summarize());
+        switch(false);
+        switch(true);
+        assert!(summarize());
+        assert_eq!(run_one(&fx, &opts, &waiting(ENRICH_KIND).id).done, 1);
+        assert_eq!(calls.load(SeqCst), 1);
+
+        let template = waiting(TEMPLATE_KIND);
+        assert!(refused_before(&template));
+        switch(false);
+        switch(true);
+        assert_eq!(run_one(&fx, &opts, &template.id).done, 1);
+        assert_eq!(calls.load(SeqCst), 1, "the template was withdrawn");
+        let meeting = fx.lib.load_meeting(id).unwrap();
+        assert!(meeting.enrichment.is_some() && meeting.template_results.is_empty());
     }
 
     #[test]

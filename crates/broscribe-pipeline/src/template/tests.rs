@@ -698,7 +698,7 @@ fn automatic_template_jobs_recheck_the_policy_when_they_start() {
     let ran = run(&input).unwrap();
     assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");
     // The setting for recorded meetings never covers an import.
-    config.auto_enrich_recorded = true;
+    config.set_auto_enrich_recorded(true);
     config.save(&fx.input).unwrap();
     let ran = run(&input).unwrap();
     assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");

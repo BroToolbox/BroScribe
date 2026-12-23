@@ -53,11 +53,11 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, automatic_refusal,
-    bind_generation_input, bind_publication, changed_since, check_llm_confirmation, check_request,
-    chunk_lines, claim_and_run, date_line, interrupted, language_line, llm_confirmation,
-    meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at, publish,
-    reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, bind_generation_input,
+    bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
+    claim_and_run, claim_refusal, date_line, enqueue_automatic, interrupted, job_confirmation,
+    language_line, meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at,
+    publish, reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -292,9 +292,7 @@ pub fn run_template_job(
                 "Other audio is not summarized automatically.".into(),
             ));
         }
-        if let Some(why) =
-            automatic_template_refusal(&config, &registry, meeting.source, &input.template_id)
-        {
+        if let Some(why) = automatic_template_refusal(&config, &registry, meeting.source, &input) {
             env.say(format_args!(
                 "{}: automatic template {} skipped: {why}",
                 input.meeting_id, input.template_id
@@ -319,19 +317,25 @@ pub fn run_template_job(
 }
 
 /// Why the current configuration no longer allows an automatic run of
-/// template `id` for a meeting from `source`, if it does not:
+/// the template of `job` for a meeting from `source`, if it does not:
 /// `[templates] auto` must still list it and the summary setting for that
-/// source must still allow automatic runs.
+/// source must still allow the run.
 fn automatic_template_refusal(
     config: &Config,
     registry: &ProviderRegistry,
     source: Source,
-    id: &str,
+    job: &TemplateJobInput,
 ) -> Option<String> {
-    if !config.templates.auto.iter().any(|a| a == id) {
+    let id = &job.template_id;
+    if !config.templates.auto.contains(id) {
         return Some(format!("template {id} is no longer in [templates] auto"));
     }
-    automatic_refusal(config, registry, source)
+    claim_refusal(
+        config,
+        registry,
+        source,
+        job.provider_confirmation.as_deref(),
+    )
 }
 
 /// Opens the providers `config` and `registry` (read when the job started)
@@ -354,6 +358,7 @@ fn run_with_providers(
         registry,
         input.provider.as_deref(),
         input.provider_confirmation.as_deref(),
+        auto,
     )?;
     let (providers, refused) = open_llm_providers_at(
         config,
@@ -761,8 +766,9 @@ pub(crate) fn queue_auto_templates_bound(
     {
         return Ok(Vec::new());
     }
-    check_llm_confirmation(&config, &registry, None, expected)?;
-    let (_, provider_confirmation) = llm_confirmation(&config, &registry, None)?;
+    let auto = AutoApproval::Summary(meeting.source);
+    check_llm_confirmation(&config, &registry, None, expected, auto)?;
+    let provider_confirmation = job_confirmation(&config, &registry, None, auto)?;
     let mut queued = Vec::new();
     for id in &config.templates.auto {
         let template = match templates::get(data_dir, id) {
@@ -785,12 +791,8 @@ pub(crate) fn queue_auto_templates_bound(
         };
         lib.write(|tx| {
             let value = bind_publication(tx, revision, input.to_value()?)?;
-            Queue::open(tx.root())?.enqueue(
-                tx,
-                TEMPLATE_KIND,
-                &template_job_key(meeting_id, &template.id),
-                value,
-            )
+            let key = template_job_key(meeting_id, &template.id);
+            enqueue_automatic(tx, TEMPLATE_KIND, &key, value)
         })?;
         queued.push(template.id);
     }

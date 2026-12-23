@@ -3978,7 +3978,7 @@ impl SettingsView {
     }
 
     fn set_auto_enrich_recorded(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.apply_setting("summary-recorded", move |c| c.auto_enrich_recorded = on, cx);
+        self.apply_setting("summary-recorded", move |c| c.set_auto_enrich_recorded(on), cx);
     }
 
     // ---- Models ----
@@ -8052,10 +8052,10 @@ mod tests {
                 );
             }
         });
-        assert!(!state.read_with(vcx, |state, _| state.config().auto_enrich_recorded));
+        assert!(!state.read_with(vcx, |state, _| state.config().auto_enriches(broscribe_core::schema::Source::Recording)));
         crate::ui::kit::dialog_gate::click(vcx, "settings-auto-recorded", Role::Switch);
         state.read_with(vcx, |state, _| {
-            assert!(state.config().auto_enrich_recorded);
+            assert!(state.config().auto_enriches(broscribe_core::schema::Source::Recording));
             assert_eq!(state.config().auto_enrich, AutoEnrich::New);
         });
     }

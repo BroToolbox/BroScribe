@@ -281,7 +281,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                         };
                     }
                     if let Some(recorded) = recorded {
-                        config.auto_enrich_recorded = matches!(recorded, OnOff::On);
+                        config.set_auto_enrich_recorded(matches!(recorded, OnOff::On));
                     }
                     Ok(())
                 })?
