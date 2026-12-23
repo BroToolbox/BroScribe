@@ -13200,15 +13200,23 @@ pub(crate) mod tests {
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         assert_eq!(d.state().stopped[0].state, failed);
         assert!(d.state().saved.is_empty());
-        let activity = broscribe_core::activity::snapshot_with_recording_retries(
+        use broscribe_core::activity::{RecordingSessionLookup, RecordingSessionState};
+        let activity = broscribe_core::activity::snapshot_with_recording_sessions(
             &d.shared.lib,
             d.shared.probe.as_ref(),
             schema::now(),
             |id| {
-                d.state().stopped.iter().any(|entry| {
-                    entry.session_id == id
-                        && matches!(entry.state, StoppedRecordingState::Failed { .. })
-                })
+                let state = d.state();
+                let mut stopped = state.stopped.iter().filter(|entry| entry.session_id == id);
+                if stopped.any(|entry| matches!(entry.state, StoppedRecordingState::Failed { .. }))
+                {
+                    RecordingSessionLookup::Stopped(RecordingSessionState {
+                        retryable: true,
+                        ..Default::default()
+                    })
+                } else {
+                    RecordingSessionLookup::Unavailable
+                }
             },
         )
         .unwrap();

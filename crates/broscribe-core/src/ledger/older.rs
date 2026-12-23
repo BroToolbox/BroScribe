@@ -26,7 +26,6 @@ use crate::{
 
 pub const ROW: &str = "storage-older-recordings";
 pub const SCOPE_WORDS: &str = "Applies to recordings made after you updated BroScribe.";
-pub const STORAGE_NOTE: &str = "Older recordings made before you updated stay on your disk.";
 const NOTICE_KIND: &str = "older-recordings";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

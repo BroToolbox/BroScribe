@@ -2930,15 +2930,6 @@ fn meeting_folders(
     Ok(found)
 }
 
-/// How a record that cannot be read counts: damaged when it reads but does
-/// not parse, else unreadable.
-pub fn unreadable_doubt(error: &Error) -> Doubt {
-    match error {
-        Error::Schema(_) | Error::Decode(_) | Error::InvalidInput(_) => Doubt::Damaged,
-        _ => Doubt::Unreadable,
-    }
-}
-
 /// What the report says of the meeting's own audio.
 fn describe_audio(
     lib: &Library,

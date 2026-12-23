@@ -1200,7 +1200,7 @@ fn the_roster_floor_counts_groups_already_shown_on_other_tracks() {
 }
 
 #[test]
-fn auto_group_meeting_if_changed_rejects_noncanonical_backup_copy() {
+fn automatic_grouping_rejects_a_noncanonical_backup_copy() {
     let mut canonical = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     canonical.title = Some("Canonical edited meeting".into());
     let (_tmp, lib) = setup(people(), vec![canonical.clone()]);
@@ -1221,18 +1221,11 @@ fn auto_group_meeting_if_changed_rejects_noncanonical_backup_copy() {
         "backup folder must be enumerated as a realistic restored copy"
     );
 
-    let err = lib
-        .write(|tx| {
-            auto_group_meeting_if_changed(
-                tx,
-                Some(&backup_dir),
-                &mid(MA),
-                MODEL,
-                Some(&auto_thresholds()),
-            )
-        })
-        .unwrap_err();
-    assert_eq!(err.code(), "invalid_input");
+    let entries = [(Some(backup_dir), mid(MA))];
+    let turn = lib
+        .write(|tx| auto_group_meetings_batch(tx, &entries, MODEL, Some(&auto_thresholds()), false))
+        .unwrap();
+    assert_eq!(turn.fatal.unwrap().code(), "invalid_input");
 
     // Canonical meeting must remain completely untouched.
     let after = lib.load_meeting(&mid(MA)).unwrap();

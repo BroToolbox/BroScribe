@@ -5815,7 +5815,7 @@ mod tests {
             })
             .collect();
         lib.write(|tx| {
-            tx.save_people_batch(&people.iter().map(|p| (p, "")).collect::<Vec<_>>())?;
+            tx.save_people_batch_returning(&people.iter().map(|p| (p, "")).collect::<Vec<_>>())?;
             broscribe_core::index::Index::rebuild(tx)?;
             Ok(())
         })

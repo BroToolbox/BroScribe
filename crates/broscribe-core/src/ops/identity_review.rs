@@ -221,15 +221,6 @@ fn similar(a: &Candidate, b: &Candidate, min: f32) -> bool {
 /// Complete-link groups (every member matches every other member) prevent
 /// a chain of near matches from joining two dissimilar voices. Existing
 /// queue order determines the representative and breaks exact ties.
-pub fn identity_groups(
-    lib: &Library,
-    entries: &[ReviewEntry],
-    model: &str,
-    thresholds: Option<&Thresholds>,
-) -> Result<Vec<IdentityGroup>> {
-    identity_groups_using(lib, entries, model, thresholds, &mut ReviewFiles::new(lib))
-}
-
 pub(super) fn identity_groups_using(
     lib: &Library,
     entries: &[ReviewEntry],

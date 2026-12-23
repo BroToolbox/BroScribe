@@ -25,14 +25,6 @@
 //! Values are raw: names and text exactly as stored. Rendering applies a
 //! [`NameStyle`] to names ([`format_line`]); transcript text is never
 //! rewritten.
-//!
-//! [`prompt_transcript`] is the projection for LLM prompts. It takes no
-//! people at all, so it cannot carry a name: lines a person was attributed
-//! to are labelled `P1`, `P2`… (mapped back only through its
-//! `line_people`), other lines by their shown speaker `S#` (`S?` without
-//! one).
-
-use std::collections::BTreeMap;
 
 use crate::ops::{self, SegmentFingerprint};
 use crate::render::{self, NameStyle, PeopleLookup, format_hms};
@@ -562,69 +554,6 @@ pub fn line_fingerprints(
                 .map(ops::segment_fingerprint)
         })
         .collect()
-}
-
-/// One segment as an LLM prompt sees it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PromptSegment<'m> {
-    pub segment_id: u32,
-    pub start: f64,
-    pub end: f64,
-    /// `P#` for a line attributed to a person, else the shown speaker
-    /// `S#`, `S?` without one. Never a name.
-    pub label: String,
-    /// The text, trimmed.
-    pub text: &'m str,
-}
-
-/// [`prompt_transcript`]'s result.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PromptTranscript<'m> {
-    pub segments: Vec<PromptSegment<'m>>,
-    /// Each `P#` label's person (numbered by first appearance).
-    pub line_people: BTreeMap<String, PersonId>,
-}
-
-/// The transcript for an LLM prompt, in transcript order, without any name
-/// (see the module notes).
-pub fn prompt_transcript(meeting: &Meeting) -> PromptTranscript<'_> {
-    let attribution = ops::effective_attribution(meeting);
-    let mut people: Vec<&PersonId> = Vec::new();
-    let mut segments = Vec::new();
-    for i in order(meeting) {
-        let seg = &meeting.segments[i];
-        let label = match attribution[i].line_person() {
-            Some(person) => {
-                let n = match people.iter().position(|p| *p == person) {
-                    Some(n) => n,
-                    None => {
-                        people.push(person);
-                        people.len() - 1
-                    }
-                };
-                format!("P{}", n + 1)
-            }
-            None => seg.speaker.map_or_else(
-                || "S?".to_owned(),
-                |id| ops::effective_speaker(meeting, id).to_string(),
-            ),
-        };
-        segments.push(PromptSegment {
-            segment_id: seg.id,
-            start: seg.start,
-            end: seg.end,
-            label,
-            text: seg.text.trim(),
-        });
-    }
-    PromptTranscript {
-        segments,
-        line_people: people
-            .into_iter()
-            .enumerate()
-            .map(|(n, p)| (format!("P{}", n + 1), p.clone()))
-            .collect(),
-    }
 }
 
 /// Indices of the non-empty segments of `meeting` in transcript order.

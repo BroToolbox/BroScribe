@@ -12,7 +12,9 @@ fn named(speaker: u32, person: &str) -> Speaker {
 }
 
 fn groups(lib: &Library) -> Vec<IdentityGroup> {
-    identity_groups(lib, &review_queue(lib, None).unwrap(), MODEL, None).unwrap()
+    let entries = review_queue(lib, None).unwrap();
+    let mut files = ReviewFiles::new(lib);
+    identity_review::identity_groups_using(lib, &entries, MODEL, None, &mut files).unwrap()
 }
 
 #[test]

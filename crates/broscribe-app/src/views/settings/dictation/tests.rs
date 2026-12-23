@@ -295,7 +295,7 @@ fn translation_without_a_consented_ai_shows_where_to_turn_one_on(cx: &mut TestAp
 fn the_word_list_is_the_one_speech_and_voices_uses(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default();
-    config.add_hotword("Synthetic Acorn").unwrap();
+    config.hotwords.push("Synthetic Acorn".into());
     let (state, view, visual, _) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
     assert_eq!(text(visual, "settings-saved-word-0"), "Synthetic Acorn");
     visual.update(|window, cx| {

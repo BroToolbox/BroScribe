@@ -434,9 +434,9 @@ fn person_changes_and_removals_stay_consistent_with_rebuild() {
 
     // A removed person's speakers fall back to "Voice N".
     lib.write(|tx| {
-        tx.delete_person_dir(&pid(CAIO))?;
+        tx.delete_person_dir_listed(&pid(CAIO), &[])?;
         assert!(idx.remove_person(tx, &pid(CAIO))?);
-        tx.delete_person_dir(&pid(BRUNO))?;
+        tx.delete_person_dir_listed(&pid(BRUNO), &[])?;
         assert!(idx.remove_person(tx, &pid(BRUNO))?);
         Ok(())
     })

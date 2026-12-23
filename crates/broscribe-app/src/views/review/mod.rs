@@ -1,5 +1,5 @@
 //! Review queue (design §4 "Review queue", plan §4.4): speakers across
-//! meetings grouped by voice, most distinct meetings first (`ops::identity_groups`).
+//! meetings grouped by voice, most distinct meetings first (`ops::configured_review_queue`).
 //! Each row shows the meeting, the speaker's first words, the suggestion and
 //! voice samples (the shared [`SampleControls`]: the longest line first,
 //! Previous / Next through `ops::sample_clips`, the line played shown under

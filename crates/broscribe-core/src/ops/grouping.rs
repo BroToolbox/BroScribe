@@ -942,7 +942,6 @@ pub struct AutoGroupOutcome {
 enum AutoGroupIndex<'a> {
     Direct(&'a mut Index),
     Lazy(&'a mut Option<Index>),
-    Ephemeral,
 }
 
 /// Applies automatic grouping ([`apply_auto_groups`]) to an existing `done`
@@ -969,31 +968,6 @@ pub fn auto_group_meeting(
         None,
     )?;
     Ok(out)
-}
-
-/// [`auto_group_meeting`] for batch callers (`speakers merge --auto --all`):
-/// probes the lightweight meeting metadata first, opens the SQLite index and
-/// reloads full word timings only when grouping actually changes, and returns
-/// the captured [`TranscriptRevision`] whenever a write occurred.
-pub fn auto_group_meeting_if_changed(
-    tx: &mut WriteTx<'_>,
-    dir_hint: Option<&Path>,
-    meeting_id: &MeetingId,
-    model: &str,
-    thresholds: Option<&Thresholds>,
-) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
-    let mut vp_cache = std::collections::HashMap::new();
-    auto_group_meeting_inner(
-        tx,
-        AutoGroupIndex::Ephemeral,
-        dir_hint,
-        meeting_id,
-        model,
-        thresholds,
-        None,
-        &mut vp_cache,
-        None,
-    )
 }
 
 /// Per-entry outcome of [`auto_group_meetings_batch`].
@@ -1034,7 +1008,7 @@ const AUTO_GROUP_MAX_WRITES_PER_TURN: usize = 4;
 /// one entry has been processed.
 const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// Applies [`auto_group_meeting_if_changed`] across a bounded prefix of
+/// Applies [`auto_group_meeting`] across a bounded prefix of
 /// `entries` inside one [`WriteTx`], reusing `tx`'s directory cache, a single
 /// preliminary [`crate::queue::ActiveJobSnapshot`], one voiceprint cache and at
 /// most one SQLite [`Index`] handle. Whenever a meeting actually changes,
@@ -1293,9 +1267,6 @@ fn auto_group_meeting_inner(
                     idx.upsert_meeting(tx, &full)
                 }),
             },
-            AutoGroupIndex::Ephemeral => {
-                Index::open(tx.root()).and_then(|mut opened| opened.upsert_meeting(tx, &full))
-            }
         };
         if let Err(err) = index_res {
             follow_up_err.get_or_insert(err);

@@ -8323,9 +8323,6 @@ fn assert_counts_agree(lib: &Library, config: &Config, expected: &[(&str, usize)
         .iter()
         .map(|(id, count)| (mid(id), *count))
         .collect();
-    let library = library_review_speaker_counts(lib, config).unwrap();
-    assert_eq!(library.per_meeting, expected);
-    assert_eq!(library.total, expected.values().sum::<usize>());
     if Index::path(lib.root()).exists() {
         assert_eq!(queue_counts(lib, config), expected);
         assert_eq!(review_naming_counts(lib, config).unwrap(), expected);
@@ -8340,10 +8337,6 @@ fn assert_counts_agree(lib: &Library, config: &Config, expected: &[(&str, usize)
                 .len(),
             count,
             "{id}"
-        );
-        assert_eq!(
-            meeting_needs_names_count(lib, config, &meeting).unwrap(),
-            count
         );
     }
 }
@@ -8369,9 +8362,6 @@ fn every_speaker_count_surface_agrees() {
     // named, S4 dismissed, S6 grouped, S7 short. The third meeting has only
     // a short voice, a suggestion and a named speaker.
     assert_counts_agree(&lib, &config, &[(MA, 3), (MB, 3), (MC, 1)]);
-    assert_eq!(speakers_to_check(1), "1 speaker to check");
-    assert_eq!(speakers_to_check(0), "0 speakers to check");
-    assert_eq!(speakers_to_check(4), "4 speakers to check");
 
     // A higher threshold sets the unnamed single voice aside; a suggested
     // voice and the group's combined speech stay actionable.
@@ -8418,10 +8408,12 @@ fn every_speaker_count_surface_agrees() {
     let readable = lib.load_meeting(&mid(MD)).unwrap();
     let review = meeting_voice_review(&lib, &config, &readable).unwrap();
     assert_eq!(review.needs_names, [SpeakerId::new(1).unwrap()]);
-    assert_eq!(
-        library_review_speaker_counts(&lib, &config).unwrap().total,
-        8
-    );
+    let reviews = meeting_voice_reviews(&lib, &config).unwrap();
+    let total: usize = reviews
+        .values()
+        .map(|review| review.needs_names.len())
+        .sum();
+    assert_eq!(total, 8);
     fs::write(&unreadable, original).unwrap();
 
     // After rebuilding the index, every surface still reports the exact same counts.

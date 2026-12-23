@@ -8715,7 +8715,8 @@ mod tests {
         let picker = start(&window, cx, 1);
         // Deleted (or merged away) after the picker cached it; another
         // registered person still has the same display name.
-        lib.write(|tx| tx.delete_person_dir(&s.ana)).unwrap();
+        lib.write(|tx| tx.delete_person_dir_listed(&s.ana, &[]))
+            .unwrap();
         let before = fixtures::people_count(&lib);
         click(&window, cx, &picker, "ana@example", &s.ana);
         assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
@@ -14720,7 +14721,7 @@ mod tests {
         std::fs::rename(&path, &backup).unwrap();
         std::fs::write(&path, b"synthetic unreadable index").unwrap();
         let meeting = lib.load_meeting(&synthetic.meeting).unwrap();
-        assert!(ops::meeting_naming_voices(&lib, &Config::default(), &meeting).is_err());
+        assert!(ops::meeting_voice_review(&lib, &Config::default(), &meeting).is_err());
         window
             .update(cx, |view, window, cx| view.reload(window, cx))
             .unwrap();

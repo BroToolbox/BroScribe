@@ -287,13 +287,6 @@ pub fn write_export(path: &Path, text: &str) -> Result<()> {
     fsutil::write_atomic_with_mode(path, text.as_bytes(), Some(0o600))
 }
 
-/// The meeting's action items as a Markdown table `| Status | Action |
-/// Owner | Due | At |`, names substituted and escaped; a user-set action
-/// the latest summary no longer produced is marked. Empty without actions.
-pub fn actions_table_markdown(meeting: &Meeting, people: &PeopleLookup) -> String {
-    actions_table(meeting, people, true)
-}
-
 fn title(meeting: &Meeting) -> &str {
     meeting
         .title
@@ -391,7 +384,10 @@ fn action_rows(
         .collect()
 }
 
-fn actions_table(meeting: &Meeting, people: &PeopleLookup, timestamps: bool) -> String {
+/// The meeting's action items as a Markdown table `| Status | Action |
+/// Owner | Due | At |`, names substituted and escaped; a user-set action
+/// the latest summary no longer produced is marked. Empty without actions.
+pub(crate) fn actions_table(meeting: &Meeting, people: &PeopleLookup, timestamps: bool) -> String {
     let Some(e) = &meeting.enrichment else {
         return String::new();
     };

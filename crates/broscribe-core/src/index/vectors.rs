@@ -106,7 +106,8 @@ impl VectorCache {
     }
 
     /// The stored vector, if any.
-    pub fn get(&self, model: &str, text_sha256: &str) -> Result<Option<Vec<f32>>> {
+    #[cfg(test)]
+    pub(crate) fn get(&self, model: &str, text_sha256: &str) -> Result<Option<Vec<f32>>> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT vector FROM vectors WHERE model = ?1 AND text_sha256 = ?2")
@@ -118,11 +119,9 @@ impl VectorCache {
         blob.map(|b| decode_vector(&b)).transpose()
     }
 
-    /// Stores `(text hash, vector)` pairs for `model` in one transaction,
-    /// L2-normalising each vector; existing entries are replaced. Empty or
-    /// non-finite vectors are refused. No-op empty batches skip writing and
-    /// preserve active semantic page cursors.
-    pub fn insert(
+    /// [`Self::insert_owned`] of borrowed entries.
+    #[cfg(test)]
+    pub(crate) fn insert(
         &mut self,
         tx: &WriteTx<'_>,
         model: &str,
@@ -131,8 +130,10 @@ impl VectorCache {
         self.insert_owned(tx, model, entries.to_vec())
     }
 
-    /// Same as [`Self::insert`], consuming owned vectors to normalize them in
-    /// place without cloning each embedding.
+    /// Stores `(text hash, vector)` pairs for `model` in one transaction,
+    /// L2-normalising each vector; existing entries are replaced. Empty or
+    /// non-finite vectors are refused. No-op empty batches skip writing and
+    /// preserve active semantic page cursors.
     pub fn insert_owned(
         &mut self,
         _tx: &WriteTx<'_>,
@@ -335,6 +336,7 @@ impl VectorCache {
     }
 
     /// Number of entries for `model`, or for every model with `None`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn count(&self, model: Option<&str>) -> Result<usize> {
         let n: i64 = match model {
             Some(m) => {
@@ -353,7 +355,8 @@ impl VectorCache {
 }
 
 /// Little-endian `f32`s.
-pub fn encode_vector(v: &[f32]) -> Vec<u8> {
+#[cfg(test)]
+fn encode_vector(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_vector_into(v, &mut out);
     out
@@ -368,7 +371,8 @@ fn encode_vector_into(v: &[f32], out: &mut Vec<u8>) {
 }
 
 /// Inverse of [`encode_vector`].
-pub fn decode_vector(b: &[u8]) -> Result<Vec<f32>> {
+#[cfg(test)]
+fn decode_vector(b: &[u8]) -> Result<Vec<f32>> {
     if !b.len().is_multiple_of(4) {
         return Err(Error::Schema(format!(
             "vector blob of {} bytes is not a list of f32",
