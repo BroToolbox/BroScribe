@@ -2732,6 +2732,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 vec!["settings", "automatic-summaries", "off"],
             ),
             (
+                "set_automatic_summaries",
+                json!({"recorded":true}),
+                vec!["settings", "automatic-summaries", "--recorded", "on"],
+            ),
+            (
                 "set_notification_settings",
                 json!({"calendar_lead_minutes":5,"sound":false}),
                 vec![

@@ -44,6 +44,7 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let card = settings_card(cx)
             .child(settings_card_row(false, cx).child(self.render_auto_enrich_row(locale, cx)))
+            .child(settings_card_row(true, cx).child(self.render_auto_recorded_row(locale, cx)))
             .child(settings_card_row(true, cx).child(self.render_summary_instructions(locale, cx)));
         settings_section(
             "settings-summaries",
@@ -85,7 +86,14 @@ impl SettingsView {
                 i18n::t_in(locale, Key::SettingsSummariesAutoTitle),
                 (
                     "settings-auto-enrich-note",
-                    i18n::t_in(locale, Key::SettingsSummariesAutoNote),
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsSummariesAutoNote,
+                        &[(
+                            "destinations",
+                            &providers.summary_destinations(config, locale),
+                        )],
+                    ),
                 ),
                 enabled,
                 control,
@@ -100,6 +108,40 @@ impl SettingsView {
                     cx,
                 ))
             })
+    }
+
+    fn render_auto_recorded_row(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
+        let config = self.state.read(cx).config();
+        let destinations = self.providers.read(cx).summary_destinations(config, locale);
+        let enabled = config.auto_enrich_recorded;
+        let control = Switch::new("settings-auto-recorded")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(enabled)
+            .disabled(self.saving.contains("summary-recorded"))
+            .on_change(cx.listener(|this, checked, _, cx| {
+                this.set_auto_enrich_recorded(*checked, cx);
+            }));
+        kit::stack()
+            .items_stretch()
+            .w_full()
+            .gap(kit::SPACE_2)
+            .child(switch_setting(
+                "settings-auto-recorded-title",
+                "settings-auto-recorded-state",
+                i18n::t_in(locale, Key::SettingsSummariesRecordedTitle),
+                (
+                    "settings-auto-recorded-note",
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsSummariesRecordedNote,
+                        &[("destinations", &destinations)],
+                    ),
+                ),
+                enabled,
+                control,
+                cx,
+            ))
+            .children(self.setting_notice("summary-recorded", cx))
     }
 
     pub(super) fn render_summary_instructions(

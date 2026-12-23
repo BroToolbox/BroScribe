@@ -1,8 +1,10 @@
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
-use broscribe_core::schema::Handling;
+use broscribe_core::schema::{Handling, Source};
 use broscribe_core::{Error, Result, learning};
+use broscribe_models::llm::ProviderRegistry;
+use broscribe_pipeline::enrich::llm_confirmation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -268,28 +270,64 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "{text}")
             })
         }
-        SettingsCmd::AutomaticSummaries { value } => {
-            let config = if let Some(value) = value {
+        SettingsCmd::AutomaticSummaries { value, recorded } => {
+            let config = if value.is_some() || recorded.is_some() {
                 Config::update(ctx.data_dir(), |config| {
                     ctx.check_request_cancelled()?;
-                    config.auto_enrich = match value {
-                        OnOff::On => AutoEnrich::New,
-                        OnOff::Off => AutoEnrich::Off,
-                    };
+                    if let Some(value) = value {
+                        config.auto_enrich = match value {
+                            OnOff::On => AutoEnrich::New,
+                            OnOff::Off => AutoEnrich::Off,
+                        };
+                    }
+                    if let Some(recorded) = recorded {
+                        config.auto_enrich_recorded = matches!(recorded, OnOff::On);
+                    }
                     Ok(())
                 })?
                 .0
             } else {
                 ctx.config()?
             };
-            let on = config.auto_enrich == AutoEnrich::New;
-            ctx.emit(json!({"automatic_summaries": on}), |out| {
-                writeln!(
-                    out,
-                    "Automatic summaries of single imports are {}.",
-                    if on { "on" } else { "off" }
-                )
-            })
+            let imports = config.auto_enriches(Source::Import);
+            let recorded = config.auto_enriches(Source::Recording);
+            // Who receives the text; empty while no provider has consent.
+            let registry = ProviderRegistry::load(ctx.data_dir())?;
+            let providers = llm_confirmation(&config, &registry, None)
+                .map(|(names, _)| names)
+                .unwrap_or_default();
+            ctx.emit(
+                json!({
+                    "automatic_summaries": imports,
+                    "recorded_meetings": recorded,
+                    "providers": providers,
+                }),
+                |out| {
+                    let state = |on| if on { "on" } else { "off" };
+                    writeln!(
+                        out,
+                        "Automatic summaries of single imports are {}.",
+                        state(imports)
+                    )?;
+                    writeln!(
+                        out,
+                        "Automatic summaries of meetings you record are {}.",
+                        state(recorded)
+                    )?;
+                    if !(imports || recorded) {
+                        Ok(())
+                    } else if providers.is_empty() {
+                        writeln!(out, "Nothing is sent until you turn on an AI provider.")
+                    } else {
+                        writeln!(
+                            out,
+                            "The date, transcript, timestamped notes and bookmarks of each go to \
+                             {} without asking again.",
+                            providers.join(", ")
+                        )
+                    }
+                },
+            )
         }
         SettingsCmd::ConsentReminder { value } => {
             let config = if let Some(value) = value {

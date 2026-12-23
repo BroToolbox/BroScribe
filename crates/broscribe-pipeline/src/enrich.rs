@@ -19,9 +19,10 @@
 //!   [`REDUCE_FAN_IN`] consecutive part replies (about [`REDUCE_CHARS`] of
 //!   them), labelled with the span they cover, until one final call can
 //!   merge what is left. No prompt grows with the meeting's length.
-//! - A job queued by the `auto_enrich` policy (`auto`) re-reads that policy
-//!   when it starts and sends nothing when it no longer allows the run
-//!   ([`QueuedRun::Skipped`]); a job the user requested (`enrich --queue`,
+//! - A job queued by the `auto_enrich` or `auto_enrich_recorded` policy
+//!   (`auto`) re-reads the policy for its meeting's [`Source`] when it starts
+//!   and before each request, and sends nothing when it no longer allows the
+//!   run ([`QueuedRun::Skipped`]); a job the user requested (`enrich --queue`,
 //!   `import --enrich`) never becomes automatic.
 //! - Replies are checked with [`check_enrichment`] (speaker references must
 //!   exist) and retried / passed to the next provider by
@@ -54,7 +55,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use broscribe_core::config::{AutoEnrich, Config, validate_instructions, validate_model_name};
+use broscribe_core::config::{Config, validate_instructions, validate_model_name};
 use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{
     self, attribution_revision, carry_line_labels, effective_attribution, forget_line_people,
@@ -63,8 +64,8 @@ use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue};
 use broscribe_core::render::{format_hms, is_line_label};
 use broscribe_core::schema::{
-    self, Action, ActionStatus, Decision, Enrichment, GeneratedContent, Meeting, StatusSource,
-    enrichment_item_id,
+    self, Action, ActionStatus, Decision, Enrichment, GeneratedContent, Meeting, Source,
+    StatusSource, enrichment_item_id,
 };
 use broscribe_core::templates::{self, Template};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
@@ -376,12 +377,20 @@ pub enum QueuedRun<T> {
     Skipped(String),
 }
 
-/// Why the current configuration no longer allows an automatic run, if it
-/// does not: `auto_enrich` must still be `new` and an LLM provider must
-/// still be enabled with consent.
-pub(crate) fn automatic_refusal(config: &Config, registry: &ProviderRegistry) -> Option<String> {
-    if config.auto_enrich != AutoEnrich::New {
-        return Some("automatic enrichment is off (auto_enrich = off)".into());
+/// Why the current configuration no longer allows an automatic run for a
+/// meeting from `source`, if it does not: the setting for that source must
+/// still be on and an LLM provider must still be enabled with consent.
+pub(crate) fn automatic_refusal(
+    config: &Config,
+    registry: &ProviderRegistry,
+    source: Source,
+) -> Option<String> {
+    if !config.auto_enriches(source) {
+        let setting = match source {
+            Source::Import => "auto_enrich = off",
+            Source::Recording => "auto_enrich_recorded = false",
+        };
+        return Some(format!("automatic enrichment is off ({setting})"));
     }
     llm_provider_ids(config, registry, None)
         .err()
@@ -404,28 +413,26 @@ pub fn run_enrich_job(
     lease: Option<&LeaseHandle>,
 ) -> Result<QueuedRun<EnrichOutcome>> {
     let input = parse_job_input(input)?;
-    if input.auto
-        && !env
-            .lib
-            .load_meeting(&input.meeting_id)?
-            .import_kind
-            .is_meeting()
-    {
-        return Ok(QueuedRun::Skipped(
-            "Other audio is not summarized automatically.".into(),
-        ));
-    }
     let config = Config::load(data_dir)?;
     let registry = ProviderRegistry::load(data_dir)?;
-    if input.auto
-        && let Some(why) = automatic_refusal(&config, &registry)
-    {
-        env.say(format_args!(
-            "{}: automatic enrichment skipped: {why}",
-            input.meeting_id
-        ));
-        return Ok(QueuedRun::Skipped(why));
-    }
+    let auto = if input.auto {
+        let meeting = env.lib.load_meeting(&input.meeting_id)?;
+        if !meeting.import_kind.is_meeting() {
+            return Ok(QueuedRun::Skipped(
+                "Other audio is not summarized automatically.".into(),
+            ));
+        }
+        if let Some(why) = automatic_refusal(&config, &registry, meeting.source) {
+            env.say(format_args!(
+                "{}: automatic enrichment skipped: {why}",
+                input.meeting_id
+            ));
+            return Ok(QueuedRun::Skipped(why));
+        }
+        AutoApproval::Summary(meeting.source)
+    } else {
+        AutoApproval::Manual
+    };
     require_job_confirmation(
         &config,
         &registry,
@@ -446,11 +453,7 @@ pub fn run_enrich_job(
         lease,
         None,
         input.provider_confirmation.as_deref(),
-        if input.auto {
-            AutoApproval::Summary
-        } else {
-            AutoApproval::Manual
-        },
+        auto,
     )
     .map(QueuedRun::Ran)
 }
@@ -793,11 +796,18 @@ pub struct EnrichOutcome {
     pub attempts: Vec<Attempt>,
 }
 
-/// Whether a single import enriches on its own: `auto_enrich = new` and at
-/// least one LLM provider enabled with consent. The job checks it again
-/// when it starts ([`run_enrich_job`]).
-pub fn auto_enrich_applies(config: &Config, registry: &ProviderRegistry) -> bool {
-    automatic_refusal(config, registry).is_none()
+/// Whether a meeting from `source` enriches on its own: the setting for that
+/// source is on and at least one LLM provider is enabled with consent. The
+/// job checks it again when it starts ([`run_enrich_job`]).
+pub fn auto_enrich_applies(config: &Config, registry: &ProviderRegistry, source: Source) -> bool {
+    automatic_refusal(config, registry, source).is_none()
+}
+
+/// Whether the meeting holds any text a summary could use.
+pub fn has_input(meeting: &Meeting) -> bool {
+    meeting.segments.iter().any(|s| !s.text.trim().is_empty())
+        || meeting.notes.iter().any(|n| !n.text.trim().is_empty())
+        || !meeting.bookmarks.is_empty()
 }
 
 /// A queued run created before destination binding needs a new request.
@@ -2442,8 +2452,8 @@ fn rewrite_placeholders(
 }
 
 #[cfg(test)]
-mod tests {
-    use broscribe_core::config::ProviderConfig;
+pub(crate) mod tests {
+    use broscribe_core::config::{AutoEnrich, ProviderConfig};
     use broscribe_core::ops;
     use broscribe_core::schema::{Segment, Source, Speaker};
     use broscribe_models::llm::FakeLlm;
@@ -3631,6 +3641,26 @@ mod tests {
         let ran = run_enrich_job(&fx.env(), &input, &fx.input, &secrets, None).unwrap();
         assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");
         assert!(fx.lib.load_meeting(&meeting).unwrap().enrichment.is_none());
+
+        // The setting for imports, with consent, never covers a recording.
+        config
+            .providers
+            .get_mut("openai-http")
+            .unwrap()
+            .consented_at = Some(schema::now());
+        config.save(&fx.input).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut recorded = tx.load_meeting(&meeting)?;
+                recorded.source = Source::Recording;
+                tx.save_meeting(&recorded)
+            })
+            .unwrap();
+        let ran = run_enrich_job(&fx.env(), &input, &fx.input, &secrets, None).unwrap();
+        let QueuedRun::Skipped(why) = ran else {
+            panic!("{ran:?}")
+        };
+        assert!(why.contains("auto_enrich_recorded"), "{why}");
     }
 
     #[test]
@@ -3682,7 +3712,7 @@ mod tests {
 
     /// An OpenAI-compatible server on loopback answering every chat request
     /// with `content` as the assistant's reply; returns its base URL.
-    fn serve_chat(content: &Value) -> String {
+    pub(crate) fn serve_chat(content: &Value) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let body = json!({
             "choices": [{"message": {"role": "assistant", "content": content.to_string()}}]
@@ -4125,7 +4155,7 @@ endpoint = "chat/completions"
         let mut config = Config::default();
         let err = llm_provider_ids(&config, &registry, None).unwrap_err();
         assert_eq!(err.code(), "invalid_input");
-        assert!(!auto_enrich_applies(&config, &registry));
+        assert!(!auto_enrich_applies(&config, &registry, Source::Import));
         let id = registry
             .providers
             .iter()
@@ -4147,9 +4177,9 @@ endpoint = "chat/completions"
             llm_provider_ids(&config, &registry, None).unwrap(),
             vec![id.clone()]
         );
-        assert!(auto_enrich_applies(&config, &registry));
+        assert!(auto_enrich_applies(&config, &registry, Source::Import));
         config.auto_enrich = AutoEnrich::Off;
-        assert!(!auto_enrich_applies(&config, &registry));
+        assert!(!auto_enrich_applies(&config, &registry, Source::Import));
         // The pipeline itself refuses an empty provider list.
         let fx = Fixture::new();
         let mid = add_meeting(&fx);

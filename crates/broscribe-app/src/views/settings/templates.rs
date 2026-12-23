@@ -1345,7 +1345,9 @@ impl Render for TemplatesSettings {
         let summary_default = config.enrichment.default_template.clone();
         let reason = if config.templates.auto.is_empty() {
             None
-        } else if config.auto_enrich == broscribe_core::config::AutoEnrich::Off {
+        } else if config.auto_enrich == broscribe_core::config::AutoEnrich::Off
+            && !config.auto_enrich_recorded
+        {
             Some((
                 i18n::t_in(locale, Key::SettingsTemplatesBlockerAutoOff),
                 SummarySettingsSection::AutomaticSummaries,

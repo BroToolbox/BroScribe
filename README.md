@@ -65,12 +65,13 @@ them under your name.
 ### 4. Summaries, decisions and search
 
 Turn on an AI provider and ask for a summary of any meeting, with topics,
-decisions and action items with owners and status (single imported files can be
-summarized automatically). Tell it what summaries should focus on, or run
-templates such as meeting notes, a follow-up e-mail or a BANT qualification.
-It works with AI command-line tools you already have (such as Claude Code or
-Codex) or any OpenAI-compatible server, including one running locally such as
-Ollama or LM Studio. This is off until you turn it on.
+decisions and action items with owners and status (single imported files, and
+recorded meetings if you choose, can be summarized automatically). Tell it what
+summaries should focus on, or run templates such as meeting notes, a follow-up
+e-mail or a BANT qualification. It works with AI command-line tools you already
+have (such as Claude Code or Codex) or any OpenAI-compatible server, including
+one running locally such as Ollama or LM Studio. This is off until you turn it
+on.
 
 Then find anything: search every transcript by words, speaker or tag, browse
 people with their meetings and talking time, and export a meeting as Markdown,
@@ -142,9 +143,10 @@ updated by CI when the interface changes on `main`.*
   enabled summary provider receives the meeting date, transcript text, notes,
   bookmarks and your instructions. Once you enable a summary provider, single
   imported files are summarized automatically unless you turn that off in
-  Settings; recorded meetings are summarized when you ask. An enabled search
-  provider receives transcript excerpts and your search queries. Neither
-  receives audio or voice data.
+  Settings. Recorded meetings are summarized when you ask, unless you turn on
+  automatic summaries for them: each one is then sent once it is saved. An
+  enabled search provider receives transcript excerpts and your search
+  queries. Neither receives audio or voice data.
 - MCP access is **off by default**. Once you enable it, connected AI tools can
   read and change your meetings, and depending on how a tool is set up, it may
   send meeting content to its provider. `broscribe agents install` is separate:

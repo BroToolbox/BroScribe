@@ -697,6 +697,11 @@ fn automatic_template_jobs_recheck_the_policy_when_they_start() {
     config.save(&fx.input).unwrap();
     let ran = run(&input).unwrap();
     assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");
+    // The setting for recorded meetings never covers an import.
+    config.auto_enrich_recorded = true;
+    config.save(&fx.input).unwrap();
+    let ran = run(&input).unwrap();
+    assert!(matches!(ran, QueuedRun::Skipped(_)), "{ran:?}");
     // Policy on again, but the provider's consent withdrawn.
     config.auto_enrich = AutoEnrich::New;
     config

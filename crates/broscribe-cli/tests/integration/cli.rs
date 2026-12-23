@@ -8707,6 +8707,38 @@ fn enrich_queue_returns_its_job_and_one_request_at_a_time() {
     assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
 }
 
+/// Reprocessing a recorded meeting follows the setting for recorded meetings,
+/// never the one for imports.
+#[test]
+fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
+    use broscribe_core::config::ProviderConfig;
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "recorded.wav");
+    f.library()
+        .write(|tx| {
+            let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+            meeting.source = broscribe_core::schema::Source::Recording;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+    let mut config = Config::load(&f.data_dir()).unwrap();
+    config.providers.insert(
+        "openai-http".into(),
+        ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("synthetic-model".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+        },
+    );
+    for recorded in [false, true] {
+        config.auto_enrich_recorded = recorded;
+        config.save(&f.data_dir()).unwrap();
+        let queued = &f.json(&["reprocess", &id])["enrichment"]["queued"];
+        assert_eq!(queued.is_array(), recorded, "{queued}");
+    }
+}
+
 /// CL03: `reprocess` runs through the meeting's leased `reprocess` job (a
 /// finished run leaves no job behind), and a reprocessing already queued
 /// for the meeting refuses the synchronous one (`library_busy`) instead of

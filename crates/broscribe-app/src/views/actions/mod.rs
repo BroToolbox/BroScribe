@@ -15,7 +15,7 @@ use gpui::component::input::{InputEvent, InputState};
 
 use crate::ui::kit::{DateField, DateFieldEvent};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, KeyDownEvent,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, KeyDownEvent,
     ListAlignment, ListState, Subscription, Task, Window,
 };
 
@@ -488,6 +488,9 @@ impl ActionsView {
                                 editor.initial_owner(&results.catalog);
                             }
                         }
+                        if results.catalog.is_empty() {
+                            this.name_providers(cx);
+                        }
                         this.results = Some(results);
                         this.results_revision = Some(revision);
                         this.rebuild();
@@ -805,6 +808,30 @@ impl ActionsView {
             }
             (kit::StatusKind::Failed, data::failure_key(error))
         });
+    }
+
+    /// Reads who summaries go to, for the empty page to name them.
+    fn name_providers(&self, cx: &mut Context<Self>) {
+        if !(self.state.read(cx).config().providers.values()).any(|p| p.is_consented()) {
+            return;
+        }
+        let lookup = self
+            .state
+            .update(cx, |state, cx| state.generation_providers(cx));
+        cx.spawn(async move |weak, cx| {
+            let _ = lookup.await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn summary_destinations(&self, cx: &App) -> String {
+        let state = self.state.read(cx);
+        crate::views::settings::providers::summary_destinations(
+            state.known_providers(),
+            state.config(),
+            i18n::locale(cx),
+        )
     }
 
     fn summary_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {

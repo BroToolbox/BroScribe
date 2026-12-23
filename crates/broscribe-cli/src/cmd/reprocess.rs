@@ -2,8 +2,9 @@
 //! plan M2 §9.6, §10.1): runs recognition (and, unless `--asr-only`,
 //! diarization and identity) again on the stored recording, keeping
 //! confirmed names, rejections and user-set action statuses. Afterwards:
-//! search vectors and retention for the meeting, then enrichment when
-//! `auto_enrich` applies and the existing enrichment became stale.
+//! search vectors and retention for the meeting, then enrichment when the
+//! setting for the meeting's source (`auto_enrich` for an import,
+//! `auto_enrich_recorded` for a recording) applies and it has no current one.
 //!
 //! The run holds the meeting's `reprocess` queue job under a lease, so it
 //! and a queued reprocessing never run at once (`library_busy`); a worker

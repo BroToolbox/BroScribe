@@ -1924,13 +1924,16 @@ impl AppState {
         }
     }
 
-    pub(crate) fn provider_name(&self, id: &str) -> Option<&str> {
+    /// The catalog of [`Self::generation_providers`], empty until it was read.
+    pub(crate) fn known_providers(&self) -> &[crate::views::settings::providers::ProviderRow] {
         self.generation_providers
-            .as_ref()?
-            .1
-            .peek()?
             .as_ref()
-            .ok()?
+            .and_then(|(_, lookup)| lookup.peek()?.as_deref().ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn provider_name(&self, id: &str) -> Option<&str> {
+        self.known_providers()
             .iter()
             .find(|row| row.id == id)
             .filter(|row| row.name != row.id)

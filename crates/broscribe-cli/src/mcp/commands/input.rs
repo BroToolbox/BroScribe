@@ -851,6 +851,13 @@ pub(super) struct ToggleInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct AutomaticSummariesInput {
+    pub(super) enabled: Option<bool>,
+    pub(super) recorded: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PinInput {
     /// Device ID (supply exactly one of `device` or `clear`).
     pub(super) device: Option<String>,

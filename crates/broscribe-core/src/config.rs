@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confirmation::Preview;
 use crate::dictation_config::DictationConfig;
-use crate::schema::Handling;
+use crate::schema::{Handling, Source};
 use crate::{Error, Result, fsutil};
 
 pub const CONFIG_FILE: &str = "config.toml";
@@ -109,6 +109,10 @@ pub struct Config {
     pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
+    /// Summarize each recorded meeting on its own (design §8.4). A separate
+    /// key, so an older version ignores it instead of refusing the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_enrich_recorded: bool,
     /// The built-in summary's saved instructions (`[enrichment]`).
     #[serde(skip_serializing_if = "EnrichmentConfig::is_unset")]
     pub enrichment: EnrichmentConfig,
@@ -258,7 +262,8 @@ impl EnrichmentConfig {
 #[serde(default)]
 pub struct TemplatesConfig {
     /// Template IDs run after each automatic enrichment, only when
-    /// `auto_enrich` and a consented provider permit it. Empty by default.
+    /// [`Config::auto_enriches`] and a consented provider permit it. Empty by
+    /// default.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auto: Vec<String>,
 }
@@ -2372,6 +2377,16 @@ impl Config {
         fitted
     }
 
+    /// Whether the user lets meetings from `source` be summarized without
+    /// asking each time. The one policy check, for queueing, starting and
+    /// sending alike.
+    pub fn auto_enriches(&self, source: Source) -> bool {
+        match source {
+            Source::Import => self.auto_enrich == AutoEnrich::New,
+            Source::Recording => self.auto_enrich_recorded,
+        }
+    }
+
     /// The settings of provider `id`, if any.
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.providers.get(id)
@@ -2868,6 +2883,7 @@ mod tests {
             let c = Config::load(dir.path()).unwrap();
             assert_eq!(c.retention, want, "{text}");
             assert_eq!(c.auto_enrich, AutoEnrich::New);
+            assert!(!c.auto_enriches(Source::Recording), "off after an update");
         }
         std::fs::write(
             Config::path(dir.path()),

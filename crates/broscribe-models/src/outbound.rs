@@ -12,7 +12,7 @@ use broscribe_core::publication::TranscriptRevision;
 pub use broscribe_core::publication::transcript_revision;
 use broscribe_core::publication::{PROVIDER_APPROVAL_CHANGED, SEARCH_APPROVAL_CHANGED};
 use broscribe_core::queue::{JobId, LeaseHandle, Queue, VECTORS_KIND};
-use broscribe_core::schema::Meeting;
+use broscribe_core::schema::{Meeting, Source};
 use broscribe_core::{Error, Library, MeetingId, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -199,21 +199,27 @@ impl OutboundProvider {
                 ));
             }
         }
-        if !matches!(auto, AutoApproval::Manual)
-            && (current.auto_enrich != broscribe_core::config::AutoEnrich::New
-                || matches!(auto, AutoApproval::Template(id) if !current.templates.auto.iter().any(|entry| entry == id)))
-        {
+        let approved = match auto {
+            AutoApproval::Manual => true,
+            AutoApproval::Summary(source) => current.auto_enriches(source),
+            AutoApproval::Template(source, id) => {
+                current.auto_enriches(source) && current.templates.auto.iter().any(|a| a == id)
+            }
+        };
+        if !approved {
             return Err(denied("automatic generation approval changed"));
         }
         Ok(())
     }
 }
 
+/// Whether the user asked for a run, or a setting for meetings from this
+/// [`Source`] did.
 #[derive(Clone, Copy)]
 pub enum AutoApproval<'a> {
     Manual,
-    Summary,
-    Template(&'a str),
+    Summary(Source),
+    Template(Source, &'a str),
 }
 
 /// The approved input of a leased job, read again after waiting for the
@@ -562,7 +568,46 @@ pub(crate) fn provider_dispatch<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_core::schema::{Source, now};
+    use broscribe_core::schema::now;
+
+    #[test]
+    fn an_automatic_send_needs_the_setting_for_its_source() {
+        use broscribe_core::config::{AutoEnrich, ProviderConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+        );
+        config.templates.auto = vec!["bant".into()];
+        config.save(dir.path()).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.require("openai-http").unwrap();
+        let provider =
+            OutboundProvider::capture(dir.path(), &config, entry, Selection::LlmProfile, None)
+                .unwrap();
+        for (imports, recorded) in [(true, false), (false, true), (false, false)] {
+            config.auto_enrich = if imports {
+                AutoEnrich::New
+            } else {
+                AutoEnrich::Off
+            };
+            config.auto_enrich_recorded = recorded;
+            config.save(dir.path()).unwrap();
+            for (source, on) in [(Source::Import, imports), (Source::Recording, recorded)] {
+                let sends = |auto| provider.check(None, auto, None).is_ok();
+                assert_eq!(sends(AutoApproval::Summary(source)), on);
+                assert_eq!(sends(AutoApproval::Template(source, "bant")), on);
+                assert!(!sends(AutoApproval::Template(source, "other")));
+                assert!(sends(AutoApproval::Manual));
+            }
+        }
+    }
 
     #[test]
     fn changed_transcript_and_search_approval_have_distinct_refusals() {

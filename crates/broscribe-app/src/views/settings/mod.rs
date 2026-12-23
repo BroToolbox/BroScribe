@@ -3977,6 +3977,10 @@ impl SettingsView {
         self.apply_setting("summary-mode", move |c| c.auto_enrich = value, cx);
     }
 
+    fn set_auto_enrich_recorded(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_setting("summary-recorded", move |c| c.auto_enrich_recorded = on, cx);
+    }
+
     // ---- Models ----
 
     fn model_actions_busy(&self, cx: &App) -> bool {
@@ -8006,6 +8010,53 @@ mod tests {
                 this.revert_instructions(window, cx);
                 assert!(!this.instructions_dirty(cx));
             })
+        });
+    }
+
+    /// Sending each recorded meeting waits for its own switch, whose note
+    /// names who receives the text.
+    #[gpui::test]
+    fn recorded_summaries_stay_off_until_switched_on_and_name_the_provider(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = TestCli::fake(|_, _| {
+            Ok(serde_json::json!({"providers": [{
+                "id": "synthetic-ai", "name": "Synthetic AI", "purpose": "llm",
+                "enabled": true, "consented": true,
+            }]}))
+        });
+        let mut config = Config::default();
+        config.providers.insert(
+            "synthetic-ai".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                ..Default::default()
+            },
+        );
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), config, cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SummariesAndAi, window, cx)
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            for id in ["settings-auto-enrich-note", "settings-auto-recorded-note"] {
+                let note = tree.read(tree.find(id)).1;
+                assert!(
+                    note.contains("go to Synthetic AI without asking again"),
+                    "{note}"
+                );
+            }
+        });
+        assert!(!state.read_with(vcx, |state, _| state.config().auto_enrich_recorded));
+        crate::ui::kit::dialog_gate::click(vcx, "settings-auto-recorded", Role::Switch);
+        state.read_with(vcx, |state, _| {
+            assert!(state.config().auto_enrich_recorded);
+            assert_eq!(state.config().auto_enrich, AutoEnrich::New);
         });
     }
 

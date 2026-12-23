@@ -37,7 +37,8 @@ use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
     EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, auto_enrich_applies, enqueue_enrich,
-    enqueue_enrich_request, enqueue_requested_enrich, llm_confirmation, run_enrich_interactive,
+    enqueue_enrich_request, enqueue_requested_enrich, has_input, llm_confirmation,
+    run_enrich_interactive,
 };
 use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
@@ -107,12 +108,6 @@ pub(super) fn watch_interrupts(
 /// What the first Ctrl-C does to a synchronous enrichment or template run.
 pub(super) const PROVIDER_STOP_NOTICE: &str = "Stopping before the next provider call; press \
      Ctrl-C again to quit now (the job is then marked failed).";
-
-fn has_input(meeting: &Meeting) -> bool {
-    meeting.segments.iter().any(|s| !s.text.trim().is_empty())
-        || meeting.notes.iter().any(|n| !n.text.trim().is_empty())
-        || !meeting.bookmarks.is_empty()
-}
 
 fn eligible_for_enrichment(meeting: &Meeting, missing_only: bool) -> bool {
     meeting.import_kind == ImportKind::Meeting
@@ -997,8 +992,9 @@ pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) ->
 /// Queue enrichment after import/reprocessing. Provider discovery happens
 /// before the library transaction; network/model work belongs to the worker.
 /// `requested` (`import --enrich`) queues a pass the user asked for, never
-/// `auto`; otherwise the pass is automatic (`auto_enrich`) and the worker
-/// checks that policy again when it runs. `Null` when nothing was tried,
+/// `auto`; otherwise the pass is automatic (`auto_enrich`, or
+/// `auto_enrich_recorded` for a recorded meeting) and the worker checks that
+/// policy again when it runs. `Null` when nothing was tried,
 /// else `{queued: [job ID], failed: [{meeting_id, code, message}], errors:
 /// [{code, message}]}`: `failed` holds the refused meetings and `errors`
 /// the queue transaction's failure, if it did not finish.
@@ -1018,7 +1014,10 @@ pub(super) fn queue_after_import(
         Some(confirmed) => confirmed,
         None => {
             let confirmation = ProviderRegistry::load(ctx.data_dir()).and_then(|registry| {
-                if auto_enrich_applies(config, &registry) {
+                // One command's meetings share a source: its imports, or the
+                // one it reprocessed.
+                let source = lib.load_meeting(revisions[0].meeting())?.source;
+                if auto_enrich_applies(config, &registry, source) {
                     llm_confirmation(config, &registry, None).map(|(_, token)| Some(token))
                 } else {
                     Ok(None)

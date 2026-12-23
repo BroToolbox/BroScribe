@@ -673,6 +673,21 @@ fn settings_lane_configuration_round_trips_through_json() {
         command(&deps, &["settings", "automatic-summaries"]).1["automatic_summaries"],
         false
     );
+    // Recorded meetings have a switch of their own, off until asked for.
+    let (_, both, _) = command(&deps, &["settings", "automatic-summaries", "on"]);
+    assert_eq!(
+        (&both["automatic_summaries"], &both["recorded_meetings"]),
+        (&json!(true), &json!(false))
+    );
+    let (_, both, _) = command(
+        &deps,
+        &["settings", "automatic-summaries", "off", "--recorded", "on"],
+    );
+    assert_eq!(
+        (&both["automatic_summaries"], &both["recorded_meetings"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(both["providers"], json!([]), "nobody has consent");
 
     let words = root.path().join("synthetic-words.txt");
     std::fs::write(&words, "Acorn release\n").unwrap();
