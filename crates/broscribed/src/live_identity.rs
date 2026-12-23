@@ -38,8 +38,8 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use broscribe_capture::anchors::{PlacementIndex, placements};
@@ -61,7 +61,7 @@ use broscribe_ipc::{Event, IpcError, Track, WorkerProblem};
 use serde_json::Value;
 
 use crate::bus::EventBus;
-use crate::live::{LiveSettings, WorkerProcess, backoff};
+use crate::live::{Life, LiveSettings, RestartPolicy, WorkerProcess};
 use crate::shutdown::Shutdown;
 use crate::worker_cmd::WorkerCommand;
 
@@ -182,45 +182,26 @@ impl ConfigWatch {
 }
 
 /// Progress counters of one worker, in milliseconds since it started.
-#[derive(Clone)]
 struct Progress {
-    started: Instant,
-    /// Last sign of life: before readiness a `loading` or `ready` line,
-    /// after it any valid line.
-    last_line: Arc<AtomicU64>,
+    life: Life,
     /// Last completed window, gap or readiness; `u64::MAX` before ready.
-    last_progress: Arc<AtomicU64>,
+    last_progress: AtomicU64,
     /// Pending closed audio the worker last reported.
-    pending_ms: Arc<AtomicU64>,
+    pending_ms: AtomicU64,
     /// How long the worker's current window had been running at its last
     /// heartbeat (0: idle). Heartbeats come from a thread independent of
     /// inference, so a stuck window shows here even when nothing is pending.
-    busy_ms: Arc<AtomicU64>,
-    /// The worker reported `ready`.
-    ready: Arc<AtomicBool>,
-    /// The worker reported itself terminally unavailable, and why (first wins).
-    unavailable: Arc<OnceLock<WorkerProblem>>,
+    busy_ms: AtomicU64,
 }
 
 impl Progress {
     fn new() -> Self {
         Self {
-            started: Instant::now(),
-            last_line: Arc::new(AtomicU64::new(0)),
-            last_progress: Arc::new(AtomicU64::new(u64::MAX)),
-            pending_ms: Arc::new(AtomicU64::new(0)),
-            busy_ms: Arc::new(AtomicU64::new(0)),
-            ready: Arc::new(AtomicBool::new(false)),
-            unavailable: Arc::new(OnceLock::new()),
+            life: Life::new(),
+            last_progress: AtomicU64::new(u64::MAX),
+            pending_ms: AtomicU64::new(0),
+            busy_ms: AtomicU64::new(0),
         }
-    }
-
-    fn now(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
     }
 }
 
@@ -228,7 +209,7 @@ impl Progress {
 struct SpeakersChild {
     process: WorkerProcess,
     preview: Arc<LivePreview>,
-    progress: Progress,
+    progress: Arc<Progress>,
 }
 
 impl Drop for SpeakersChild {
@@ -411,21 +392,21 @@ impl LivePreview {
     }
 
     fn on_event(&self, event: SpeakersEvent, epoch: u64, progress: &Progress) {
-        let now = progress.now();
+        let now = progress.life.elapsed_ms();
         match event {
             SpeakersEvent::Loading { .. } => {
-                if !progress.is_ready() {
+                if !progress.life.is_ready() {
                     self.set_identity(LiveIdentityStatus::Loading { elapsed_ms: now }, epoch);
                 }
             }
             SpeakersEvent::Ready { .. } => {
-                progress.ready.store(true, Ordering::SeqCst);
+                progress.life.ready.store(true, Ordering::SeqCst);
                 progress.last_progress.store(now, Ordering::SeqCst);
                 self.set_identity(LiveIdentityStatus::Ready, epoch);
             }
             SpeakersEvent::Heartbeat { pending_s, busy_ms } => {
                 // Not progress, and before readiness not even a sign of life.
-                if !progress.is_ready() {
+                if !progress.life.is_ready() {
                     return;
                 }
                 progress
@@ -457,7 +438,7 @@ impl LivePreview {
                 tracing::warn!("live speakers: {message}");
             }
             SpeakersEvent::Unavailable { reason } => {
-                let _ = progress.unavailable.set(reason);
+                let _ = progress.life.unavailable.set(reason);
             }
         }
     }
@@ -569,8 +550,7 @@ impl LivePreview {
         admission: &Arc<broscribe_core::maintenance::ModeLease>,
         restart: &LiveSettings,
     ) -> Run {
-        let mut failures: u32 = 0;
-        let mut load_timeouts: u32 = 0;
+        let mut restarts = RestartPolicy::new("live speakers", restart);
         loop {
             let started = Instant::now();
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -595,47 +575,21 @@ impl LivePreview {
                     (Ended::Failed(WorkerProblem::StartFailed), false)
                 }
             };
-            let reason = match ended {
+            let (reason, terminal) = match ended {
                 Ended::Stopped => return Run::Stopped,
                 Ended::Disabled => return Run::Disabled,
                 Ended::Finished => return Run::Finished,
-                Ended::Unavailable(reason) => {
-                    tracing::warn!(
-                        ?reason,
-                        "live speakers worker cannot run; not restarting it for this session"
-                    );
-                    self.set_identity(LiveIdentityStatus::Unavailable { reason }, epoch);
-                    return Run::GaveUp;
-                }
-                Ended::Failed(reason) => reason,
+                Ended::Unavailable(reason) => (reason, true),
+                Ended::Failed(reason) => (reason, false),
             };
             if stop.is_triggered() {
                 return Run::Stopped;
             }
-            if ready {
-                load_timeouts = 0;
-            }
-            if reason == WorkerProblem::LoadTimeout {
-                load_timeouts = load_timeouts.saturating_add(1);
-                if load_timeouts >= restart.load_attempts.max(1) {
-                    tracing::warn!(
-                        attempts = load_timeouts,
-                        "live speakers models not ready within the load deadline; giving up"
-                    );
-                    self.set_identity(LiveIdentityStatus::Unavailable { reason }, epoch);
-                    return Run::GaveUp;
-                }
-            }
-            if started.elapsed() >= restart.healthy_after {
-                failures = 0;
-            }
-            failures = failures.saturating_add(1);
+            let Some(delay) = restarts.retry_in(reason, terminal, ready, started.elapsed()) else {
+                self.set_identity(LiveIdentityStatus::Unavailable { reason }, epoch);
+                return Run::GaveUp;
+            };
             self.set_identity(LiveIdentityStatus::Restarting { reason }, epoch);
-            let delay = backoff(
-                restart.restart_backoff,
-                restart.restart_backoff_max,
-                failures,
-            );
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = stop.wait() => return Run::Stopped,
@@ -688,36 +642,36 @@ impl LivePreview {
                 }
             }
         })?;
-        let progress = Progress::new();
+        let progress = Arc::new(Progress::new());
         let preview = Arc::clone(self);
-        let heard = progress.clone();
+        let heard = Arc::clone(&progress);
         process.thread("speakers-reader", admission, move || {
-            let progress = heard;
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else {
-                    return;
+                    break;
                 };
                 // Before readiness only `loading`/`ready` are signs
                 // of life; after it, any valid line.
                 match SpeakersEvent::parse(&line) {
                     Ok(event) => {
                         let unavailable = matches!(event, SpeakersEvent::Unavailable { .. });
-                        if progress.is_ready()
+                        if heard.life.is_ready()
                             || matches!(
                                 event,
                                 SpeakersEvent::Loading { .. } | SpeakersEvent::Ready { .. }
                             )
                         {
-                            progress.last_line.store(progress.now(), Ordering::SeqCst);
+                            heard.life.heard();
                         }
-                        preview.on_event(event, epoch, &progress);
+                        preview.on_event(event, epoch, &heard);
                         if unavailable {
-                            return;
+                            break;
                         }
                     }
                     Err(e) => tracing::warn!("live speakers: {e}"),
                 }
             }
+            heard.life.output_ended.notify_one();
         })?;
         *lock(&self.input) = Some(tx);
         Ok(SpeakersChild {
@@ -741,10 +695,11 @@ impl LivePreview {
     ) -> (Ended, bool) {
         let limit = (self.settings.progress_timeout_s * 1000.0) as u64;
         let hop_ms = (self.settings.hop_s * 1000.0) as u64;
-        let load_ms = u64::try_from(load_deadline.as_millis()).unwrap_or(u64::MAX);
-        let tick = Duration::from_millis(limit.clamp(1, 1000))
+        let mut tick = Duration::from_millis(limit.clamp(1, 1000))
             .min(config.poll)
             .max(Duration::from_millis(1));
+        let progress = Arc::clone(&w.progress);
+        let p = &*progress;
         let ended = loop {
             match w.process.child.try_wait() {
                 Ok(Some(status)) if status.success() => break Ended::Finished,
@@ -767,21 +722,12 @@ impl LivePreview {
                 self.close(&mut w.process.child).await;
                 break Ended::Disabled;
             }
-            let p = &w.progress;
-            if let Some(&reason) = p.unavailable.get() {
+            if let Some(&reason) = p.life.unavailable.get() {
                 break Ended::Unavailable(reason);
             }
-            let now = p.now();
-            if !p.is_ready() && now > load_ms {
-                tracing::warn!(
-                    "live speakers worker not ready within {load_deadline:?}; restarting it"
-                );
-                break Ended::Failed(WorkerProblem::LoadTimeout);
-            }
-            let heard = p.last_line.load(Ordering::SeqCst);
-            if now.saturating_sub(heard) > limit {
-                tracing::warn!("live speakers worker silent; restarting it");
-                break Ended::Failed(WorkerProblem::Silent);
+            if let Some(problem) = p.life.overdue(load_deadline, Duration::from_millis(limit)) {
+                tracing::warn!(?problem, "live speakers worker overdue; ending it");
+                break Ended::Failed(problem);
             }
             // Heartbeats alone are not progress: audio pending and no
             // window completed for the limit, or one window (the first
@@ -791,27 +737,23 @@ impl LivePreview {
             let busy = p.busy_ms.load(Ordering::SeqCst);
             let stalled = progressed != u64::MAX
                 && pending >= hop_ms
-                && now.saturating_sub(progressed) > limit;
+                && p.life.elapsed_ms().saturating_sub(progressed) > limit;
             if stalled || busy > limit {
                 tracing::warn!("live speakers worker made no progress; restarting it");
                 break Ended::Failed(WorkerProblem::Stalled);
             }
-            tokio::select! {
-                () = tokio::time::sleep(tick) => {}
-                () = stop.wait() => {}
-            }
+            p.life.next_look(&mut tick, stop).await;
         };
         // Killed, reaped and joined off the reactor: nothing of this worker
         // is published after this returns.
-        let progress = w.progress.clone();
         let _ = tokio::task::spawn_blocking(move || drop(w)).await;
         // A worker that said it cannot run is terminal, whichever way its end
         // was noticed first (exit, kill, or the line read after the exit).
-        let ended = match (ended, progress.unavailable.get()) {
+        let ended = match (ended, p.life.unavailable.get()) {
             (Ended::Failed(_) | Ended::Finished, Some(&reason)) => Ended::Unavailable(reason),
             (ended, _) => ended,
         };
-        (ended, progress.is_ready())
+        (ended, p.life.is_ready())
     }
 
     /// End of stdin asks the worker to exit; it has two seconds before it

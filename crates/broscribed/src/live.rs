@@ -31,6 +31,7 @@ use broscribe_core::maintenance::ModeLease;
 use broscribe_ipc::live::{Frame, LIVE_RATE, LiveIdentitySettings, write_frame_compact_into};
 use broscribe_ipc::{Event, LiveEvent, LiveFrame, LiveSink, PreviewState, Track, WorkerProblem};
 use broscribe_platform_native::ipc::NonBlockingStdin;
+use tokio::sync::Notify;
 
 use crate::bus::EventBus;
 use crate::daemon::lock;
@@ -294,8 +295,7 @@ pub async fn supervise(run: LiveRun) {
         return;
     }
     let run = Arc::new(run);
-    let mut failures: u32 = 0;
-    let mut load_timeouts: u32 = 0;
+    let mut restarts = RestartPolicy::new("live preview", &run.settings);
     while !run.stop.is_triggered() {
         let started = Instant::now();
         // Published before the reader thread exists, so it never overwrites
@@ -331,39 +331,12 @@ pub async fn supervise(run: LiveRun) {
         if run.stop.is_triggered() {
             break;
         }
-        if ended.terminal {
-            tracing::warn!(
-                ?reason,
-                "live preview worker cannot run; not restarting it for this session"
-            );
+        let Some(delay) = restarts.retry_in(reason, ended.terminal, ended.ready, started.elapsed())
+        else {
             (run.on_preview)(&run.session_id, PreviewState::Unavailable { reason });
             run.stop.wait().await;
             break;
-        }
-        if ended.ready {
-            load_timeouts = 0;
-        }
-        if reason == WorkerProblem::LoadTimeout {
-            load_timeouts = load_timeouts.saturating_add(1);
-            if load_timeouts >= run.settings.load_attempts.max(1) {
-                tracing::warn!(
-                    attempts = load_timeouts,
-                    "live preview models not ready within the load deadline; giving up for this session"
-                );
-                (run.on_preview)(&run.session_id, PreviewState::Unavailable { reason });
-                run.stop.wait().await;
-                break;
-            }
-        }
-        if started.elapsed() >= run.settings.healthy_after {
-            failures = 0;
-        }
-        failures = failures.saturating_add(1);
-        let delay = backoff(
-            run.settings.restart_backoff,
-            run.settings.restart_backoff_max,
-            failures,
-        );
+        };
         (run.on_preview)(
             &run.session_id,
             PreviewState::Restarting {
@@ -385,47 +358,129 @@ pub fn backoff(base: Duration, max: Duration, n: u32) -> Duration {
     base.saturating_mul(factor).min(max)
 }
 
+/// Whether and when a failed worker is started again: one set of rules for
+/// the live preview and the live speakers.
+pub(crate) struct RestartPolicy<'a> {
+    worker: &'static str,
+    settings: &'a LiveSettings,
+    failures: u32,
+    load_timeouts: u32,
+}
+
+impl<'a> RestartPolicy<'a> {
+    pub(crate) fn new(worker: &'static str, settings: &'a LiveSettings) -> Self {
+        Self {
+            worker,
+            settings,
+            failures: 0,
+            load_timeouts: 0,
+        }
+    }
+
+    /// The delay before the next start of a worker that ran for `ran` and
+    /// failed; `None` gives up for the session: it said it cannot run
+    /// (`terminal`), or its models missed the load deadline too many times
+    /// in a row.
+    pub(crate) fn retry_in(
+        &mut self,
+        reason: WorkerProblem,
+        terminal: bool,
+        ready: bool,
+        ran: Duration,
+    ) -> Option<Duration> {
+        if ready {
+            self.load_timeouts = 0;
+        }
+        if reason == WorkerProblem::LoadTimeout {
+            self.load_timeouts = self.load_timeouts.saturating_add(1);
+        }
+        if terminal || self.load_timeouts >= self.settings.load_attempts.max(1) {
+            tracing::warn!(
+                worker = self.worker,
+                ?reason,
+                "live worker cannot run; not restarting it for this session"
+            );
+            return None;
+        }
+        if ran >= self.settings.healthy_after {
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        Some(backoff(
+            self.settings.restart_backoff,
+            self.settings.restart_backoff_max,
+            self.failures,
+        ))
+    }
+}
+
 /// Signs of life of one worker, shared with its reader thread.
-struct Life {
+pub(crate) struct Life {
     /// When the worker was started.
     started: Instant,
     /// Milliseconds since `started` of the last sign of life.
     last_heard: AtomicU64,
     /// The worker reported `ready`.
-    ready: AtomicBool,
+    pub(crate) ready: AtomicBool,
     /// The worker reported itself terminally unavailable, and why (the
     /// first report wins).
-    unavailable: OnceLock<WorkerProblem>,
+    pub(crate) unavailable: OnceLock<WorkerProblem>,
+    /// Its reader ended: the worker exited or said it cannot run.
+    pub(crate) output_ended: Notify,
 }
 
 impl Life {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
             last_heard: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             unavailable: OnceLock::new(),
+            output_ended: Notify::new(),
         }
     }
 
-    fn elapsed_ms(&self) -> u64 {
+    pub(crate) fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn heard(&self) {
+    pub(crate) fn heard(&self) {
         self.last_heard.store(self.elapsed_ms(), Ordering::SeqCst);
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
 
-    /// How long no sign of life came.
-    fn silent_for(&self) -> Duration {
-        Duration::from_millis(
-            self.elapsed_ms()
-                .saturating_sub(self.last_heard.load(Ordering::SeqCst)),
-        )
+    /// Not ready within `load_deadline`, or no sign of life for longer than
+    /// `silence`.
+    pub(crate) fn overdue(
+        &self,
+        load_deadline: Duration,
+        silence: Duration,
+    ) -> Option<WorkerProblem> {
+        let now = self.elapsed_ms();
+        let silent = now.saturating_sub(self.last_heard.load(Ordering::SeqCst));
+        if !self.is_ready() && self.started.elapsed() > load_deadline {
+            Some(WorkerProblem::LoadTimeout)
+        } else if Duration::from_millis(silent) > silence {
+            Some(WorkerProblem::Silent)
+        } else {
+            None
+        }
+    }
+
+    /// Waits `tick` for the supervisor's next look at the worker, or less
+    /// when the session or the worker's output ends. The process may take a
+    /// moment longer to exit than its output, so looks are close from then.
+    pub(crate) async fn next_look(&self, tick: &mut Duration, stop: &Shutdown) {
+        tokio::select! {
+            () = tokio::time::sleep(*tick) => {}
+            () = self.output_ended.notified() => {
+                *tick = Duration::from_millis(10).min(*tick);
+            }
+            () = stop.wait() => {}
+        }
     }
 }
 
@@ -554,6 +609,7 @@ fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
                 on_preview.as_ref(),
                 preview.as_deref(),
             );
+            life.output_ended.notify_one();
         })?;
     Ok(worker)
 }
@@ -752,9 +808,10 @@ fn read_events(
 /// is left of it.
 async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
     let settings = &run.settings;
-    let tick = Duration::from_secs(1)
+    let mut tick = Duration::from_secs(1)
         .min(settings.silence_kill)
         .min(settings.load_deadline);
+    let life = Arc::clone(&worker.life);
     let problem = loop {
         match worker.process.child.try_wait() {
             Ok(Some(status)) => {
@@ -770,32 +827,17 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
         if run.stop.is_triggered() {
             break None;
         }
-        let life = &worker.life;
         if let Some(&reason) = life.unavailable.get() {
             break Some(reason);
         }
-        if !life.is_ready() && life.started.elapsed() > settings.load_deadline {
-            tracing::warn!(
-                "live preview worker not ready within {:?}; restarting it",
-                settings.load_deadline
-            );
-            break Some(WorkerProblem::LoadTimeout);
+        if let Some(problem) = life.overdue(settings.load_deadline, settings.silence_kill) {
+            tracing::warn!(?problem, "live preview worker overdue; ending it");
+            break Some(problem);
         }
-        if life.silent_for() > settings.silence_kill {
-            tracing::warn!(
-                "live preview worker silent for {:?}; restarting it",
-                settings.silence_kill
-            );
-            break Some(WorkerProblem::Silent);
-        }
-        tokio::select! {
-            () = tokio::time::sleep(tick) => {}
-            () = run.stop.wait() => {}
-        }
+        life.next_look(&mut tick, &run.stop).await;
     };
     // Killed, reaped and joined off the reactor: nothing of this worker is
     // published after this returns.
-    let life = Arc::clone(&worker.life);
     let _ = tokio::task::spawn_blocking(move || drop(worker)).await;
     // A worker that said it cannot run is terminal, whichever way its end
     // was noticed first (exit, kill, or the line read after the exit).
@@ -946,6 +988,24 @@ mod tests {
         assert_eq!(b(1), Duration::from_secs(1));
         assert_eq!(b(3), Duration::from_secs(4));
         assert_eq!(b(10), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn restart_policy_gives_up_only_on_load_timeouts_in_a_row_or_a_terminal_problem() {
+        use WorkerProblem::{Exited, LoadTimeout, ModelMissing};
+        let settings = LiveSettings {
+            load_attempts: 2,
+            ..Default::default()
+        };
+        let (short, healthy) = (Duration::ZERO, settings.healthy_after);
+        let mut p = RestartPolicy::new("synthetic", &settings);
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, short), secs(1));
+        assert_eq!(p.retry_in(Exited, false, true, short), secs(2));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, healthy), secs(1));
+        assert_eq!(p.retry_in(LoadTimeout, false, false, short), None);
+        let mut p = RestartPolicy::new("synthetic", &settings);
+        assert_eq!(p.retry_in(ModelMissing, true, true, healthy), None);
     }
 
     /// Exercises `PipeWriter` waiting across multiple poll intervals (production
@@ -1316,6 +1376,26 @@ mod tests {
         assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
         run.queue.push(frame(Track::Mic, 0, 100));
         assert_eq!(run.queue.queued_samples(Track::Mic), 100);
+    }
+
+    /// The supervisor looks as soon as a worker's output ends, not at its
+    /// next tick, and then closely until the process is gone.
+    #[tokio::test]
+    async fn record_live_worker_exit_is_noticed_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = live_run(
+            tmp.path(),
+            TimingWorker::new().command(&["warm-up"]),
+            LiveSettings::default(),
+            Arc::new(|_: &str, _| {}),
+        );
+        let worker = spawn_worker(&run).unwrap();
+        let mut tick = Duration::from_secs(3600);
+        let look = worker.life.next_look(&mut tick, &run.stop);
+        tokio::time::timeout(Duration::from_secs(20), look)
+            .await
+            .expect("woken by the end of its output");
+        assert!(tick <= Duration::from_millis(10));
     }
 
     /// The worker starts off the reactor thread (this test's own), so a slow
