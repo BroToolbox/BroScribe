@@ -52,6 +52,14 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
             "Linked {} in {} meetings.",
             outcome.person_name, outcome.meeting_count
         )?;
+        if let Some(error) = outcome.error {
+            writeln!(
+                out,
+                "Identification stopped ({error}). {} voices could not be verified as named. \
+                 Review again before retrying.",
+                outcome.incomplete.len()
+            )?;
+        }
         Ok(())
     })
 }

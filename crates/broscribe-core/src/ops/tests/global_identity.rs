@@ -1198,6 +1198,55 @@ fn manual_action_owner_follows_merge_undo_and_forget_chain() {
     assert_eq!(manual_actions::load(&lib).unwrap()[0].owner_person_id, None);
 }
 
+/// A voice that cannot be saved stops the batch; the names saved before it
+/// keep their result and Undo.
+#[test]
+fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+        vec![
+            meeting(MA, 1, vec![spk(1, Some(basis(0)))]),
+            meeting(MB, 2, vec![spk(1, Some(basis(0)))]),
+        ],
+    );
+    let mut occurrences = groups(&lib)[0].occurrences.clone();
+    occurrences.sort_by_key(|o| o.meeting_id != mid(MA));
+    let batch = IdentifyBatch {
+        person: ANA.into(),
+        occurrences,
+    };
+    let blocked = lib
+        .meeting_dir(&mid(MB))
+        .unwrap()
+        .join(crate::paths::MEETING_MD);
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    let (out, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            identify_batch(tx, index, &batch, MODEL, None)
+        })
+    })
+    .unwrap();
+    fs::remove_dir(&blocked).unwrap();
+    let named = |id| {
+        let speaker = lib.load_meeting(&mid(id)).unwrap().speakers.remove(0);
+        speaker.named_person().cloned()
+    };
+    assert_eq!((out.named.len(), out.meeting_count), (1, 1));
+    assert_eq!(out.incomplete, batch.occurrences[1..]);
+    assert!(out.error.is_some());
+    assert_eq!((named(MA), named(MB)), (Some(pid(ANA)), None));
+
+    edit.unwrap().replay(&lib, false).unwrap();
+    assert_eq!(named(MA), None);
+    assert!(
+        lib.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+}
+
 /// Once a name is saved, a queue that cannot take its voice work is a
 /// warning: the meeting keeps the request until the queue can.
 #[test]

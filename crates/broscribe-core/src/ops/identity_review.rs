@@ -436,6 +436,12 @@ pub struct IdentifyOutcome {
     pub named: Vec<NameOutcome>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_conflicts: Vec<IdentityOccurrence>,
+    /// Voices not named, or not known to be, because an error stopped the
+    /// batch after it had named others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<IdentityOccurrence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
 }
 
 /// Verify the whole selection under the writer lock before applying any
@@ -507,29 +513,52 @@ pub fn identify_batch(
             "Your earlier speaker decisions conflict with this name.".into(),
         ));
     }
-    let meetings: BTreeSet<_> = eligible.iter().map(|o| &o.meeting_id).collect();
     // Create the profile once, so a batch never resolves the typed name
     // differently between meetings. The regular write clears needs_review.
     if created {
         tx.save_person(&person)?;
         index.upsert_person(tx, &person)?;
     }
+    let mut meetings = BTreeSet::new();
     let mut named = Vec::with_capacity(eligible.len());
-    for occurrence in eligible {
-        named.push(super::name_and_queue(
+    let mut incomplete = Vec::new();
+    let mut error = None;
+    for (at, occurrence) in eligible.iter().enumerate() {
+        match super::name_and_queue(
             tx,
             index,
             &occurrence.meeting_id,
             occurrence.speaker_id,
             person.id.as_str(),
             model,
-        )?);
+        ) {
+            Ok(outcome) => {
+                meetings.insert(&occurrence.meeting_id);
+                named.push(outcome);
+            }
+            Err(e) if named.is_empty() => return Err(e),
+            // The names already saved keep their receipt and Undo.
+            Err(e) => {
+                tracing::warn!(code = e.code(), "batch identification stopped");
+                error = Some(e.code());
+                incomplete = eligible[at..].iter().map(|o| (*o).clone()).collect();
+                break;
+            }
+        }
     }
     for (occurrence, conflict) in &skipped {
-        let mut meeting = tx.load_meeting(&occurrence.meeting_id)?;
-        if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
-            speaker.identity_conflict = Some(conflict.clone());
-            super::save_and_index(tx, index, &mut meeting)?;
+        // Only a note on a voice that stays in Review.
+        if let Err(e) = tx
+            .load_meeting(&occurrence.meeting_id)
+            .and_then(|mut meeting| {
+                if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
+                    speaker.identity_conflict = Some(conflict.clone());
+                    super::save_and_index(tx, index, &mut meeting)?;
+                }
+                Ok(())
+            })
+        {
+            tracing::warn!(code = e.code(), "conflicting name not noted");
         }
     }
     let person_name = super::review_person_name(&person);
@@ -542,6 +571,8 @@ pub fn identify_batch(
             .into_iter()
             .map(|(occurrence, _)| occurrence.clone())
             .collect(),
+        incomplete,
+        error,
     })
 }
 
