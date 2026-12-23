@@ -1414,16 +1414,21 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             }
             let fence = ops::SpeakerFence::of(&current);
             let kept = ops::effective_speaker(&current, sid);
-            // Without the model or audio, ops falls back to the centroid.
-            let samples = match ctx.deps.models.load_embedder(&model) {
-                Ok(embedder) => broscribe_pipeline::confirmation_samples(
+            // Without the model or this meeting's audio, ops falls back to
+            // the centroid.
+            let samples = ctx.deps.models.load_embedder(&model).and_then(|embedder| {
+                let decoder = &ctx.deps.decoder;
+                broscribe_pipeline::confirmation_samples(
                     &lib,
-                    &ctx.deps.decoder,
+                    decoder,
                     embedder.as_ref(),
                     &mid,
                     kept,
-                )?,
-                Err(e @ Error::ModelMissing(_)) => {
+                )
+            });
+            let samples = match samples {
+                Ok(samples) => samples,
+                Err(e) if matches!(e, Error::ModelMissing(_)) || ops::is_recording_changed(&e) => {
                     ctx.note(format!("note: {e}; using the speaker's stored centroid"));
                     Vec::new()
                 }

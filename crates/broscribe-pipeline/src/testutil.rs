@@ -7,9 +7,9 @@ use broscribe_core::config::{Config, Profile};
 use broscribe_core::{Library, Result};
 use broscribe_models::fakes::{FakeModelProvider, ToneEmbedder, sine};
 use broscribe_models::{DiarSegment, Diarizer, ExecutionContext, ModelProvider, ModelSet};
-use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore};
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
+use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
 
 use crate::Env;
 
@@ -47,6 +47,31 @@ pub fn write_wav(path: &Path, rate: u32, samples: &[f32]) {
         b.extend_from_slice(&v.to_le_bytes());
     }
     std::fs::write(path, b).unwrap();
+}
+
+/// Saves the file `from` over `to`, always at a later time however coarse the
+/// file system's clock is.
+pub fn replace_file(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
+    let file = std::fs::File::options().write(true).open(to).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    file.set_modified(later).unwrap();
+}
+
+/// Another program saves this file over the one being read.
+pub struct ReplacedOnRead(pub PathBuf);
+
+impl MediaDecoder for ReplacedOnRead {
+    fn name(&self) -> &str {
+        "replaced-on-read"
+    }
+    fn probe(&self, path: &Path) -> Result<MediaInfo> {
+        SymphoniaDecoder::new().probe(path)
+    }
+    fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+        replace_file(&self.0, path);
+        SymphoniaDecoder::new().decode(path, sink)
+    }
 }
 
 /// Tone frequencies of the synthetic voices (multiples of 20 Hz, far apart).
