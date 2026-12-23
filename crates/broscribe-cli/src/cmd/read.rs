@@ -492,7 +492,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                 "processing": m.processing,
                 "review_notes": review_notes,
                 "live_attributions": m.live_attributions,
-                "enrichment": enrichment_view(&m),
+                "enrichment": enrichment_view(&m, &people),
                 "path": dir,
             });
             if let Some(body) = &m.notes_body {
