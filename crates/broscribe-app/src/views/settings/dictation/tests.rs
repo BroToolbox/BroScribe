@@ -49,6 +49,28 @@ fn has(visual: &mut VisualTestContext, id: &str) -> bool {
     })
 }
 
+/// Saves a synthetic dictation and its audio, with a policy that keeps it.
+fn save_with_audio(
+    data_dir: &std::path::Path,
+) -> (
+    broscribe_core::dictation::DictationEntry,
+    std::path::PathBuf,
+) {
+    Config::update(data_dir, |config| {
+        config.dictation.keep_audio = DictationAudioRetention::Months3;
+        Ok(())
+    })
+    .unwrap();
+    let store = DictationStore::new(data_dir);
+    let mut entry = save_recent(data_dir, "Synthetic one.", None, None);
+    store.remove(&entry.id).unwrap();
+    entry.id = broscribe_core::dictation::DictationId::generate();
+    let now = chrono::Local::now().fixed_offset();
+    let entry = store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
+    let audio = store.audio_path(&entry).unwrap().unwrap();
+    (entry, audio)
+}
+
 fn saved(state: &Entity<AppState>, visual: &mut VisualTestContext) -> Config {
     let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
     Config::load(&data_dir).unwrap()
@@ -464,21 +486,8 @@ fn a_retention_choice_says_when_kept_audio_could_not_be_removed(cx: &mut TestApp
         Rc::new(FakeOverlay::default()),
     );
     let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
-    let store = DictationStore::new(&data_dir);
-    let mut entry = save_recent(&data_dir, "Synthetic one.", None, None);
-    store.remove(&entry.id).unwrap();
-    entry.id = broscribe_core::dictation::DictationId::generate();
-    let entry = store
-        .append(
-            entry,
-            Some(b"RIFF synthetic"),
-            10,
-            DictationAudioRetention::Months3,
-            chrono::Local::now().fixed_offset(),
-        )
-        .unwrap();
+    let (_, audio) = save_with_audio(&data_dir);
     // Something other than a file under the audio's name: it cannot be removed.
-    let audio = store.audio_path(&entry).unwrap().unwrap();
     std::fs::remove_file(&audio).unwrap();
     std::fs::create_dir(&audio).unwrap();
 

@@ -1188,7 +1188,10 @@ can shorten an existing deadline but cannot extend it. A failed WAV write
 still saves the finished text. A sweep immediately
 applies a lower cap or shorter retention, removes expired and orphaned audio,
 and cleans up interrupted atomic writes. Longer retention leaves existing
-expiration dates in effect. The agent recovers system output from
+expiration dates in effect. Every append, sweep and cleanup reads the saved
+settings while it holds the store lock, so an older choice never runs after a
+newer one; when they cannot be read, an append keeps the text without audio and
+removes nothing. The agent recovers system output from
 `<data_dir>/dictation/mute-recovery.json` before serving dictation. A successful
 restore removes the marker. For a pending mute, the agent attempts to restore output directly and keeps the
 marker until it can confirm the restore. Startup and retention
@@ -1777,9 +1780,10 @@ agent; `delete` and `clear` go through the agent.
 `broscribe settings dictation-retention [show|set [--history-max <n>]
 [--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
 Recent settings of Settings › Dictation. When `set` would remove saved
-dictations or audio, or cannot tell, it reports the counts and changes nothing
-without `--yes`. After saving it applies the setting at once; a cleanup that
-fails leaves the setting saved, sets `cleanup_error` and exits nonzero. MCP has
+dictations or audio files, or cannot tell, it reports the counts and changes
+nothing without `--yes`. It holds the config lock and then the store lock from
+reading both to the end of the cleanup, so what it announces is what it would
+remove. A cleanup that fails leaves the setting saved, sets `cleanup_error` and exits nonzero. MCP has
 no tool for it.
 All of these commands accept `--json`.
 

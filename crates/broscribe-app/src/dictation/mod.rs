@@ -1269,17 +1269,15 @@ impl DictationController {
 
     /// Applies a tightened history or audio setting now instead of at the
     /// agent's next sweep; the number of files removed. Only committed entries
-    /// are pruned, under the store lock, so this is safe while the agent is
-    /// capturing.
+    /// are pruned, under the store lock and the policy saved by then, so this
+    /// is safe while the agent is capturing.
     pub fn apply_retention_now(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Task<broscribe_core::Result<usize>> {
         let store = self.store();
-        let config = self.config(cx).clone();
         let prune = cx.background_spawn(async move {
-            let now = chrono::Local::now().fixed_offset();
-            store.prune_retained(now, config.history_max, config.keep_audio)
+            store.prune_retained(chrono::Local::now().fixed_offset())
         });
         cx.spawn(async move |this, cx| {
             let result = prune.await;

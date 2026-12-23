@@ -941,18 +941,19 @@ impl Manager {
                 reason: reason.map(str::to_owned),
             },
         };
-        let config = match self.history_config_cache.load(&self.data_dir) {
-            Ok(config) => config.dictation.clone(),
+        // Only whether to read the clip: the store applies the policy itself.
+        let keep_audio = match self.history_config_cache.load(&self.data_dir) {
+            Ok(config) => config.dictation.keep_audio,
             Err(error) => {
                 self.invalidate_worker();
                 self.issue(format!(
                     "Dictation settings could not be read ({})",
                     error.code()
                 ));
-                return self.store.append_without_retention(entry);
+                DictationAudioRetention::Never
             }
         };
-        let bytes = match (config.keep_audio, wav) {
+        let bytes = match (keep_audio, wav) {
             (DictationAudioRetention::Never, _) | (_, None) => None,
             (_, Some(path)) => match std::fs::read(path) {
                 Ok(bytes) => Some(bytes),
@@ -962,13 +963,7 @@ impl Manager {
                 }
             },
         };
-        self.store.append(
-            entry,
-            bytes.as_deref(),
-            config.history_max,
-            config.keep_audio,
-            now(),
-        )
+        self.store.append(entry, bytes.as_deref(), now())
     }
 
     fn tick(&self) -> Duration {
@@ -1006,16 +1001,12 @@ impl Manager {
         };
         if sweep {
             match self.refresh() {
-                Ok(config) => {
+                Ok(_) => {
                     let mut state = lock(&self.state);
                     state.last_sweep = Some(time);
                     state.last_sweep_error = None;
                     drop(state);
-                    if let Err(error) = self.store.sweep(
-                        now(),
-                        config.dictation.history_max,
-                        config.dictation.keep_audio,
-                    ) {
+                    if let Err(error) = self.store.sweep(now()) {
                         self.issue(format!(
                             "Could not apply dictation retention ({})",
                             error.code()
@@ -2525,8 +2516,6 @@ mod tests {
                         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
                     },
                     None,
-                    10,
-                    DictationAudioRetention::Never,
                     now(),
                 )
                 .unwrap()
@@ -3193,8 +3182,6 @@ mod tests {
                         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
                     },
                     None,
-                    5,
-                    DictationAudioRetention::Never,
                     now_ts,
                 )
                 .unwrap();
@@ -3265,6 +3252,7 @@ mod tests {
             5
         );
 
+        std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
         let now_ts = now();
         for n in 0..6 {
             fixture
@@ -3286,15 +3274,12 @@ mod tests {
                         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
                     },
                     None,
-                    10,
-                    DictationAudioRetention::Never,
                     now_ts,
                 )
                 .unwrap();
         }
         assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
 
-        std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
         {
             let mut state = lock(&fixture.manager.state);
             state.checked_config = None;

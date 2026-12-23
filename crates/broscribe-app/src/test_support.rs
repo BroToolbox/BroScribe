@@ -578,6 +578,6 @@ pub(crate) fn save_recent(
         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
     };
     DictationStore::new(data_dir)
-        .append_without_retention(entry)
+        .append(entry, None, chrono::Local::now().fixed_offset())
         .unwrap()
 }

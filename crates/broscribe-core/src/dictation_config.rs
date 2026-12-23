@@ -197,7 +197,7 @@ fn invalid_unload_policy() -> Error {
     )
 }
 
-pub(crate) fn validate_history_max(history_max: u16) -> Result<()> {
+fn validate_history_max(history_max: u16) -> Result<()> {
     if !matches!(history_max, 5 | 10 | 25 | 50 | 100) {
         return Err(Error::InvalidInput(
             "Dictation history_max must be 5, 10, 25, 50, or 100".into(),

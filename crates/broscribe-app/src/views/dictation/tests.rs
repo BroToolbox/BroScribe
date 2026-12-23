@@ -590,22 +590,18 @@ fn the_tab_loads_the_model_ahead_only_when_a_shortcut_is_on(cx: &mut TestAppCont
 #[gpui::test]
 fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let state = dictation_state(cx, dir.path(), quiet);
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.keep_audio =
+            broscribe_core::dictation_config::DictationAudioRetention::Days3;
+    });
     let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     let now = chrono::Local::now().fixed_offset();
     let mut entry = save_recent(&data, "Synthetic kept audio.", None, None);
     let store = DictationStore::new(&data);
     store.remove(&entry.id).unwrap();
     entry.id = DictationId::generate();
-    let saved = store
-        .append(
-            entry,
-            Some(b"RIFF synthetic"),
-            10,
-            broscribe_core::dictation_config::DictationAudioRetention::Days3,
-            now,
-        )
-        .unwrap();
+    let saved = store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
     std::fs::remove_file(store.audio_path(&saved).unwrap().unwrap()).unwrap();
     attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     let vcx = mount(&state, cx);

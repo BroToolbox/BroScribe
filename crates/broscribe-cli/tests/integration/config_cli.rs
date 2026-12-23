@@ -1201,6 +1201,12 @@ fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() 
 fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::DictationStore {
     use broscribe_core::dictation::*;
     let store = DictationStore::new(data);
+    Config::update(data, |config| {
+        config.dictation.keep_audio =
+            broscribe_core::dictation_config::DictationAudioRetention::Months3;
+        Ok(())
+    })
+    .unwrap();
     let now = broscribe_cli::system_clock().now().fixed_offset();
     for n in 0..count {
         let entry = DictationEntry {
@@ -1217,10 +1223,7 @@ fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::Dictation
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::Pasted,
         };
-        let keep = broscribe_core::dictation_config::DictationAudioRetention::Months3;
-        store
-            .append(entry, Some(b"RIFF synthetic"), 100, keep, now)
-            .unwrap();
+        store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
     }
     store
 }
