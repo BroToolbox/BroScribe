@@ -288,8 +288,8 @@ fn csv_fields(line: &str, separator: char) -> Vec<String> {
 }
 
 // The header labels of a contacts file in English, Portuguese and French,
-// without case, accents and hyphens. "Nome" or "Nom" alone holds the whole
-// name; beside "Sobrenome" or "Prénom" it holds one half.
+// without case, accents, hyphens and digits. "Nome" or "Nom" alone holds the
+// whole name; beside "Sobrenome" or "Prénom" it holds one half.
 const FULL_NAME: &[&str] = &[
     "name",
     "full name",
@@ -321,11 +321,21 @@ const LAST_NAME: &[&str] = &[
 ];
 const EMAIL: &[&str] = &[
     "email",
+    "email value",
     "email address",
     "mail",
+    "primary email",
+    "secondary email",
+    "work email",
+    "personal email",
+    "email profissional",
+    "email pessoal",
+    "email professionnel",
+    "email personnel",
     "endereco de email",
     "correio eletronico",
     "courriel",
+    "courrier electronique",
     "adresse email",
     "adresse mail",
     "adresse electronique",
@@ -344,10 +354,11 @@ fn cell_addresses(cell: &str) -> Vec<&str> {
     }
 }
 
-/// The contacts of a CSV file, read by content: the addresses of a row are its
-/// cells holding addresses, whatever their label. A header (a first row
-/// without an address and with a known label) names the name columns; without
-/// one the name is the first cell that is no address.
+/// The contacts of a CSV file. A header is a first row without an address and
+/// with a known label. Its e-mail columns are the only ones read for
+/// addresses, since another ("Manager e-mail") can hold someone else's;
+/// without such columns every cell is. Without a header the name is the first
+/// cell that is no address.
 fn parse_csv(text: &str) -> Vec<Contact> {
     let has_address = |row: &Vec<String>| row.iter().any(|c| !cell_addresses(c).is_empty());
     // One separator per file, the one that sets the most addresses apart: the
@@ -370,16 +381,21 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     };
     let labels: Vec<String> = first
         .iter()
-        .map(|cell| names::fold_search_text(cell).replace('-', ""))
+        .map(|cell| {
+            let label =
+                names::fold_search_text(cell).replace(|c: char| c == '-' || c.is_ascii_digit(), "");
+            label.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
         .collect();
     let column = |known: &[&str]| {
         known
             .iter()
             .find_map(|label| labels.iter().position(|l| l == label))
     };
-    let [full, given, family, email] = [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
-    let has_header =
-        !has_address(first) && [full, given, family, email].iter().any(Option::is_some);
+    let columns = [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
+    let has_header = !has_address(first) && columns.iter().any(Option::is_some);
+    let [full, given, family, email] = columns;
+    let any_cell = !has_header || email.is_none();
     rows.iter()
         .skip(usize::from(has_header))
         .map(|row| {
@@ -398,7 +414,12 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             } else {
                 Some(cell(full).to_owned())
             };
-            let emails = row.iter().flat_map(|c| cell_addresses(c));
+            let is_email = |i: usize| labels.get(i).is_some_and(|l| EMAIL.contains(&l.as_str()));
+            let emails = row
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| any_cell || is_email(*i))
+                .flat_map(|(_, cell)| cell_addresses(cell));
             Contact {
                 name,
                 emails: emails.map(str::to_owned).collect(),

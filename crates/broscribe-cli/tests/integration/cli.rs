@@ -1111,6 +1111,25 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
                 ("Modèle", &["modele@example.com"]),
             ],
         ),
+        // Someone else's address in its own column joins nobody.
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,ana@example.com,cy@example.com\n\
+             Bo Test,bo@example.com,cy@example.com\nCy Sample,cy@example.com,\n",
+            &[
+                ("Ana Example", &["ana@example.com"]),
+                ("Bo Test", &["bo@example.com"]),
+                ("Cy Sample", &["cy@example.com"]),
+            ],
+        ),
+        (
+            "Name,E-mail 1 - Value,E-mail 2 Address,Manager e-mail\n\
+             Ana Example,ana@example.com,,cy@example.com\n\
+             Bo Test,,bo@example.com,cy@example.com\n",
+            &[
+                ("Ana Example", &["ana@example.com"]),
+                ("Bo Test", &["bo@example.com"]),
+            ],
+        ),
         // Excel "CSV UTF-8", without and with a header; a comma in a name.
         (
             "\u{feff}Ana Example;ana@gmail.com\r\n",
