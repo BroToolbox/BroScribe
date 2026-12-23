@@ -27,12 +27,15 @@ use super::{
 };
 use crate::index::Index;
 use crate::live_identity;
-use crate::publication::TranscriptRevision;
+use crate::names::{fold_search_text, folded_match_ranges, is_whole_word};
+use crate::publication::{TranscriptRevision, transcript_revision};
 use crate::queue;
+use crate::render::PeopleLookup;
 use crate::schema::{
     self, Assignment, AutoNameSource, Meeting, RecordingState, Segment, Speaker, UtterancePerson,
     Word, sha256_hex,
 };
+use crate::transcript::{TranscriptFilter, TranscriptLine, merge_lines, transcript};
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx, learning};
 
 /// Maximum UTF-8 byte length accepted for one edited transcript segment.
@@ -464,6 +467,148 @@ pub fn edit_transcript_text(
         model,
         "editing transcript text",
     )
+}
+
+/// What correcting one word in many lines would write.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextReplacement {
+    pub edits: Vec<SegmentTextEdit>,
+    /// Matches the edits correct.
+    pub replaced: usize,
+    /// Matches left alone: they cross two segments, or their segment can't
+    /// take the new text.
+    pub skipped: usize,
+}
+
+/// Where `find` occurs in `text`, matched as Find does. Text that already
+/// reads `with` is left out.
+pub fn replacement_matches(
+    text: &str,
+    find: &str,
+    with: &str,
+    whole_words: bool,
+) -> Vec<std::ops::Range<usize>> {
+    let whole = |range: &std::ops::Range<usize>| !whole_words || is_whole_word(text, range);
+    let corrected: Vec<_> = text
+        .match_indices(with)
+        .map(|(at, found)| at..at + found.len())
+        .filter(whole)
+        .collect();
+    folded_match_ranges(text, &fold_search_text(find.trim()))
+        .into_iter()
+        .filter(|range| {
+            whole(range)
+                && !corrected
+                    .iter()
+                    .any(|done| done.start <= range.start && range.end <= done.end)
+        })
+        .collect()
+}
+
+/// Plans correcting `find` to `with` in `lines`, the displayed lines of
+/// `meeting`. A segment has its own times and voice, so a match that crosses
+/// two of them is counted and left alone.
+pub fn plan_text_replacement<'a>(
+    meeting: &Meeting,
+    lines: impl IntoIterator<Item = &'a TranscriptLine>,
+    find: &str,
+    with: &str,
+    whole_words: bool,
+) -> Result<TextReplacement> {
+    if find.trim().is_empty() {
+        return Err(Error::InvalidInput("Give the words to find.".into()));
+    }
+    let with = validate_transcript_text(with)?;
+    let segments: std::collections::HashMap<u32, &Segment> =
+        meeting.segments.iter().map(|s| (s.id, s)).collect();
+    let mut plan = TextReplacement::default();
+    for line in lines {
+        let mut matches = replacement_matches(&line.text, find, &with, whole_words)
+            .into_iter()
+            .peekable();
+        // Where the segment starts in the line: its segments' words, joined by spaces.
+        let mut start = 0;
+        for id in &line.segment_ids {
+            if matches.peek().is_none() {
+                break;
+            }
+            let segment = segments
+                .get(id)
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+            let text = segment.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let end = start + text.len();
+            let (mut edited, mut copied, mut count) = (String::new(), 0, 0);
+            while let Some(found) = matches.next_if(|found| found.start < end) {
+                if found.end > end {
+                    plan.skipped += 1;
+                    continue;
+                }
+                edited.push_str(&text[copied..found.start - start]);
+                edited.push_str(&with);
+                copied = found.end - start;
+                count += 1;
+            }
+            if count > 0 {
+                edited.push_str(&text[copied..]);
+                if let Ok(text) = validate_transcript_text(&edited) {
+                    plan.edits.push(SegmentTextEdit {
+                        fingerprint: segment_fingerprint(segment),
+                        text,
+                    });
+                    plan.replaced += count;
+                } else {
+                    plan.skipped += count;
+                }
+            }
+            start = end + 1;
+        }
+    }
+    Ok(plan)
+}
+
+/// [`plan_text_replacement`] in every line of the saved transcript.
+pub fn plan_meeting_replacement(
+    meeting: &Meeting,
+    find: &str,
+    with: &str,
+    whole_words: bool,
+) -> Result<TextReplacement> {
+    let lines = merge_lines(&transcript(
+        meeting,
+        &PeopleLookup::default(),
+        &TranscriptFilter::default(),
+    ));
+    plan_text_replacement(meeting, &lines, find, with, whole_words)
+}
+
+/// Corrects `find` to `with` in the whole transcript in one write, refused
+/// when the transcript is no longer at `revision`
+/// ([`transcript_revision`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replace_transcript_text(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    find: &str,
+    with: &str,
+    whole_words: bool,
+    revision: Option<&str>,
+    model: Option<&str>,
+) -> Result<TextReplacement> {
+    let meeting = tx.load_meeting(meeting_id)?;
+    if let Some(revision) = revision
+        && revision != transcript_revision(&meeting)?
+    {
+        return Err(Error::InvalidInput("the transcript changed; reload".into()));
+    }
+    let plan = plan_meeting_replacement(&meeting, find, with, whole_words)?;
+    if !plan.edits.is_empty() {
+        edit_transcript_text(tx, index, meeting_id, &plan.edits, None, model)?;
+    }
+    Ok(plan)
 }
 
 /// Restores edited segments back to their stored `original_text`.
@@ -3108,11 +3253,9 @@ fn merge_ranges(mut ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 mod tests {
     use super::*;
     use crate::queue::Queue;
-    use crate::render::PeopleLookup;
     use crate::schema::{
         Centroid, ProcessingStatus, Source, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
     };
-    use crate::transcript::{TranscriptFilter, merge_lines, transcript};
 
     fn sid(n: u32) -> SpeakerId {
         SpeakerId::new(n).unwrap()
@@ -3345,6 +3488,93 @@ mod tests {
         );
         assert_eq!(loaded.segments[0].original_text, None);
         assert_eq!(loaded.utterance_people[0].text_sha256, fp.text_sha256);
+    }
+
+    #[test]
+    fn replace_all_corrects_whole_words_once_and_undoes_in_one_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let say = |m: &mut Meeting, ix: usize, speaker: u32, text: &str| {
+            let seg = &mut m.segments[ix];
+            let word_s = (seg.end - seg.start) / text.split_whitespace().count() as f64;
+            seg.words = text
+                .split_whitespace()
+                .enumerate()
+                .map(|(n, word)| Word {
+                    text: word.to_owned(),
+                    start: seg.start + word_s * n as f64,
+                    end: seg.start + word_s * (n + 1) as f64,
+                })
+                .collect();
+            seg.text = text.to_owned();
+            seg.speaker = Some(sid(speaker));
+        };
+        // "jóse", "JOSE\u{301}" and "Jose" are matches. "Joseph" is another
+        // word, "Zé" is already right, and "Jose Lima" is split between the
+        // two segments of one line.
+        say(
+            &mut m,
+            0,
+            1,
+            "Oi jóse, a Joseph e JOSE\u{301} ligaram. Jose",
+        );
+        say(&mut m, 1, 1, "Lima e Zé saíram, Jose.");
+        say(&mut m, 2, 2, "Nada aqui.");
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let before = lib.load_meeting(&m.id).unwrap();
+
+        let split = plan_meeting_replacement(&before, "jose lima", "Zé Lima", true).unwrap();
+        assert_eq!((split.replaced, split.skipped), (0, 1));
+        let inside = plan_meeting_replacement(&before, "jose", "Zé", false).unwrap();
+        assert_eq!((inside.replaced, inside.skipped), (5, 0));
+        assert!(plan_meeting_replacement(&before, " ", "Zé", true).is_err());
+        assert!(plan_meeting_replacement(&before, "jose", " ", true).is_err());
+
+        let revision = transcript_revision(&before).unwrap();
+        let replace = |revision: &str| {
+            super::super::with_index(&lib, |tx, idx| {
+                super::super::record_review_edit(tx, idx, "test", |tx, idx| {
+                    replace_transcript_text(
+                        tx,
+                        idx,
+                        &m.id,
+                        "Jose",
+                        "Zé",
+                        true,
+                        Some(revision),
+                        None,
+                    )
+                })
+            })
+        };
+        let (plan, edit) = replace(&revision).unwrap();
+        assert_eq!((plan.replaced, plan.skipped), (4, 0));
+        let after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.segments[0].text, "Oi Zé, a Joseph e Zé ligaram. Zé");
+        assert_eq!(after.segments[1].text, "Lima e Zé saíram, Zé.");
+        for (was, now) in before.segments.iter().zip(&after.segments).take(2) {
+            assert_eq!(now.original_text.as_deref(), Some(was.text.as_str()));
+            assert_eq!((now.start, now.end), (was.start, was.end));
+            assert_eq!(now.words[0], was.words[0]);
+            assert_eq!(now.words.len(), was.words.len());
+        }
+        assert_eq!(after.segments[2], before.segments[2]);
+
+        // The transcript is no longer the one that was read.
+        assert!(replace(&revision).is_err());
+        // What already reads "Zé" is not corrected again.
+        let again = plan_meeting_replacement(&after, "ze", "Zé", true).unwrap();
+        assert_eq!(again, TextReplacement::default());
+
+        edit.unwrap().replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, before.segments);
     }
 
     #[test]

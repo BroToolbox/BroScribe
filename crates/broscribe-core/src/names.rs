@@ -451,6 +451,16 @@ pub fn folded_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize
     ranges
 }
 
+/// Whether `range` of `text` is not part of a longer word. As in Search, a
+/// word ends at anything but a letter or digit, so "Ana's" holds "Ana".
+pub fn is_whole_word(text: &str, range: &std::ops::Range<usize>) -> bool {
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || is_combining_mark(c));
+    let (before, after) = (&text[..range.start], &text[range.end..]);
+    let found = &text[range.clone()];
+    !(in_word(before.chars().next_back()) && in_word(found.chars().next()))
+        && !(in_word(found.chars().next_back()) && in_word(after.chars().next()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +473,22 @@ mod tests {
         );
         assert_eq!(folded_name("Solís, Dária (External)"), "daria solis");
         assert_ne!(folded_name("Dária"), folded_name("Dária Solís"));
+    }
+
+    #[test]
+    fn whole_words_end_at_punctuation_but_not_at_accents() {
+        let whole = |text: &str, word: &str| {
+            let range = folded_match_ranges(text, word).remove(0);
+            is_whole_word(text, &range)
+        };
+        for text in ["Don's plan", "(don)", "l'Don", "don't"] {
+            assert!(whole(text, "don"), "{text}");
+        }
+        for text in ["donut", "Gordon", "don\u{303}a"] {
+            assert!(!whole(text, "don"), "{text}");
+        }
+        assert!(whole("in C++.", "c++"));
+        assert!(!whole("cafe\u{301}s", "cafe"));
     }
 
     #[test]
