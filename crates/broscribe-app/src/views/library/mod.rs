@@ -831,6 +831,8 @@ pub struct LibraryView {
     focus: FocusHandle,
     pending_search: Option<Task<()>>,
     pending_scroll: Option<(SearchQuery, ListPosition)>,
+    /// Where the last frame showed the list.
+    drawn: Option<(SearchQuery, ListPosition)>,
     focus_results: bool,
     initial_load: Option<Task<()>>,
     show_loading: bool,
@@ -1103,6 +1105,7 @@ impl LibraryView {
             focus: cx.focus_handle(),
             pending_search: None,
             pending_scroll: None,
+            drawn: None,
             focus_results: false,
             initial_load: None,
             show_loading: false,
@@ -1718,6 +1721,17 @@ impl LibraryView {
                 }
             }
             self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today, locale);
+            // Rows added or removed above must not move what is being read.
+            if self.pending_scroll.is_none()
+                && let Some((query, mut position)) = self.drawn.take()
+                && query == *search.query()
+                && position.offset.y < px(0.)
+                && let Some(anchor) = &mut position.anchor
+                && meeting_row(&self.rows, hits, &anchor.meeting).is_some()
+            {
+                anchor.inset += self.scroll.base_handle().offset().y - position.offset.y;
+                self.pending_scroll = Some((query, position));
+            }
             self.measured = None;
             self.set_size = 0;
             // Each meeting's index among the meetings, from 0 (see
@@ -4964,6 +4978,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn a_refresh_keeps_the_first_visible_meeting_in_place(cx: &mut gpui::TestAppContext) {
+        let titles: Vec<_> = (0..40).map(|n| format!("Synthetic {n}")).collect();
+        let titles: Vec<_> = titles.iter().map(String::as_str).collect();
+        let (_dir, lib, state, window, view, ids) = setup_library_test(cx, &titles);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            view.select(next_meeting_row(&view.rows, None, true), cx);
+        });
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            let offset = point(px(0.), px(-1234.));
+            view.scroll.base_handle().set_offset(offset);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+        let place = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.refresh().unwrap();
+            view.read_with(vcx, |view, cx| {
+                let anchor = view.list_position(cx).anchor.unwrap();
+                (anchor.meeting, anchor.inset)
+            })
+        };
+        let before = place(&mut vcx);
+        assert_ne!(before.0, ids[0]);
+
+        let newest = broscribe_core::schema::Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            broscribe_core::schema::now() + chrono::TimeDelta::days(2),
+        );
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&newest)?;
+            tx.save_meeting(&newest)?;
+            index.upsert_meeting(tx, &newest)
+        })
+        .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        assert_eq!(place(&mut vcx), before);
+        let first = view.read_with(&vcx, |view, cx| {
+            view.state.read(cx).search().results()[0].meeting_id.clone()
+        });
+        assert_eq!(first, newest.id);
+
+        broscribe_core::ops::with_index(&lib, |tx, index| index.remove_meeting(tx, &newest.id))
+            .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        assert_eq!(place(&mut vcx), before);
     }
 
     /// A transcript page that fails during Load more: the meetings stay,

@@ -2056,6 +2056,10 @@ impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
+        self.drawn = Some((
+            self.state.read(cx).search().query().clone(),
+            self.list_position(cx),
+        ));
         let locale = i18n::locale(cx);
         let (
             error,
