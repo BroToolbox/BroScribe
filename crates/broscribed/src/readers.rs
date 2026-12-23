@@ -80,8 +80,7 @@ pub(crate) fn new_incarnation(s: &Shared, active: &mut Active) -> u64 {
 /// stopped it after a failed snapshot or abandoned it without a word has
 /// forgotten it, so the announcement restarts it through `reader.attach`
 /// from the incarnation that is current now; a host running it ignores
-/// it. Opens the accessory host when a reader should run and no host is
-/// subscribed.
+/// it. Opens the accessory host when a reader should run and no app is open.
 pub(crate) fn tick(s: &Shared) {
     tick_at(s, Instant::now());
 }
@@ -102,7 +101,7 @@ pub(crate) fn tick_at(s: &Shared, now: Instant) {
     if changed {
         s.publish_state();
     }
-    if started && s.bus.subscriber_count() == 0 {
+    if started {
         s.launch_accessory();
     }
 }

@@ -251,21 +251,26 @@ fn calls_round_trip_and_subscriptions_stream_events() {
                 others_dbfs: -30.0,
             }],
         ),
+        // An agent from before `watch`.
+        Call::Watch => Reply::Respond(Response::err(
+            request.id.clone(),
+            IpcError::new(IpcError::INVALID_REQUEST, "unknown variant"),
+        )),
         _ => Reply::Respond(Response::ok(request.id.clone(), json!({"ok": true}))),
     });
     let mut client = Client::connect_daemon(&daemon.endpoint, Duration::from_secs(5))
         .unwrap()
         .unwrap();
     assert_eq!(client.call(Call::Status).unwrap(), json!({"ok": true}));
-    let mut events = Client::connect_daemon(&daemon.endpoint, Duration::from_secs(5))
-        .unwrap()
-        .unwrap()
-        .subscribe()
-        .unwrap();
-    assert!(matches!(
-        events.next_event().unwrap(),
-        Some(Event::Meters { .. })
-    ));
+    for open in [Client::subscribe, Client::watch] {
+        let client = Client::connect_daemon(&daemon.endpoint, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            open(client).unwrap().next_event().unwrap(),
+            Some(Event::Meters { .. })
+        ));
+    }
 }
 
 #[test]

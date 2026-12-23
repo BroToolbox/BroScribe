@@ -4,7 +4,7 @@
 //!   (`params` absent for methods without parameters).
 //! - Response: `{"v":9,"id":"r-…","ok":true,"result":…}` or
 //!   `{"v":9,"id":"r-…","ok":false,"error":{"code","message"}}`.
-//! - Event (only on a connection that called `subscribe`):
+//! - Event (only on a connection that called `subscribe` or `watch`):
 //!   `{"v":9,"event":"state",…}`. Live-preview events name the recording
 //!   whose worker produced them (`session_id`); consumers refuse another
 //!   session's before applying or relaying them.
@@ -292,9 +292,14 @@ pub enum Call {
     /// Result: [`RequestState`] of an earlier request.
     #[serde(rename = "request.status")]
     RequestStatus { request_id: RequestId },
-    /// Turns the connection into an event stream after the response.
+    /// Turns the connection into the desktop app's event stream after the
+    /// response: this client runs meeting readers and shows notices.
     #[serde(rename = "subscribe")]
     Subscribe,
+    /// The same stream for a client that only looks (CLI, MCP): the agent
+    /// still opens the app when a reader or a notice needs it.
+    #[serde(rename = "watch")]
+    Watch,
     /// Stops the daemon (an active recording is stopped and queued first).
     #[serde(rename = "daemon.stop")]
     Shutdown,
@@ -306,8 +311,8 @@ pub enum Call {
     #[serde(rename = "daemon.stop_acquire")]
     ShutdownAcquire,
     /// Asks the running app to show its main window (a second app launch
-    /// hands off here); result `{"subscribers": n}`, the number of
-    /// subscribers the request reached.
+    /// hands off here); result `{"subscribers": n}`, the number of open
+    /// apps the request reached.
     #[serde(rename = "app.show")]
     AppShow,
 
@@ -596,6 +601,7 @@ impl Call {
             Call::Status => "status",
             Call::RequestStatus { .. } => "request.status",
             Call::Subscribe => "subscribe",
+            Call::Watch => "watch",
             Call::Shutdown => "daemon.stop",
             Call::ShutdownIfIdle => "daemon.stop_if_idle",
             Call::ShutdownAcquire => "daemon.stop_acquire",
@@ -674,6 +680,7 @@ impl Call {
                 | Call::DictationRecentsList { .. }
                 | Call::RequestStatus { .. }
                 | Call::Subscribe
+                | Call::Watch
                 | Call::AppShow
                 | Call::RecordStatus
                 | Call::RecordLive { .. }

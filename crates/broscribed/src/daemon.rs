@@ -865,7 +865,7 @@ impl Shared {
     }
 
     fn launch_accessory_with_reason(&self, at_login: bool) {
-        if self.bus.subscriber_count() != 0 {
+        if self.bus.app_open() {
             return;
         }
         let mut attempted = lock(&self.accessory_attempt);
@@ -1412,6 +1412,10 @@ impl Daemon {
         self.shared.bus.subscribe()
     }
 
+    pub fn watch(&self) -> Subscriber {
+        self.shared.bus.watch()
+    }
+
     pub fn trigger_shutdown(&self) {
         self.shared.shutdown.trigger();
     }
@@ -1693,7 +1697,7 @@ impl Daemon {
                 )),
             };
         }
-        if matches!(call, Call::Subscribe)
+        if matches!(call, Call::Subscribe | Call::Watch)
             && connection
                 .is_some_and(|client| self.shared.dictation.has_dictation_for(client.lifetime.id))
         {
@@ -1784,7 +1788,7 @@ impl Daemon {
             )),
             Call::Status => blocking(move || to_value(&s.state())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
-            Call::Subscribe => Ok(json!({ "subscribed": true })),
+            Call::Subscribe | Call::Watch => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
                 "subscribers": s.bus.publish(Event::ShowMainWindow),
             })),

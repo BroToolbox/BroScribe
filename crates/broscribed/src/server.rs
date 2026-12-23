@@ -287,12 +287,19 @@ async fn serve_requests(
                 continue;
             }
         };
-        let subscribe = matches!(request.call, Call::Subscribe);
+        let watch = matches!(request.call, Call::Watch);
+        let subscribe = watch || matches!(request.call, Call::Subscribe);
         let response = client.handle(request).await;
         if client.is_closed() {
             return Ok(());
         }
-        let subscriber = (subscribe && response.outcome.is_ok()).then(|| daemon.subscribe());
+        let subscriber = (subscribe && response.outcome.is_ok()).then(|| {
+            if watch {
+                daemon.watch()
+            } else {
+                daemon.subscribe()
+            }
+        });
         write
             .write_line(response.to_line().map_err(io::Error::other)?)
             .await?;
@@ -388,6 +395,14 @@ mod tests {
 
     #[tokio::test]
     async fn idle_subscriber_disconnect_releases_connection() {
+        for watch in [false, true] {
+            subscriber_disconnects(watch).await;
+        }
+    }
+
+    /// A subscriber (or a client that only watches, which never counts as
+    /// the app) that leaves while idle is forgotten.
+    async fn subscriber_disconnects(watch: bool) {
         use std::time::Duration;
 
         let temp = tempfile::tempdir().unwrap();
@@ -395,7 +410,7 @@ mod tests {
         let snapshot_len = daemon.subscription_snapshot().len();
         let endpoint = ipc::Endpoint::new(temp.path());
         let mut listener = Listener::bind(temp.path()).unwrap();
-        let server_daemon = daemon.clone();
+        let (server_daemon, agent) = (daemon.clone(), daemon.clone());
         let mut server = tokio::spawn(async move {
             serve_connection(server_daemon, listener.accept().await.unwrap()).await
         });
@@ -403,11 +418,16 @@ mod tests {
             let client = ipc::Client::connect_daemon(&endpoint, Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
-            let mut subscription = client.subscribe().unwrap();
+            let mut subscription = if watch {
+                client.watch().unwrap()
+            } else {
+                client.subscribe().unwrap()
+            };
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             for _ in 0..snapshot_len {
                 assert!(subscription.next_event_before(deadline).unwrap().is_some());
             }
+            assert_eq!(agent.shared.bus.app_open(), !watch);
         })
         .await
         .unwrap();
