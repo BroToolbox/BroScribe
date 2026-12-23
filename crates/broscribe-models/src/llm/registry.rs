@@ -239,6 +239,12 @@ impl ProviderEntry {
             }
         }
         text.push_str(" Audio and voice data are never sent.");
+        if self.purpose == ProviderPurpose::Llm {
+            text.push_str(
+                " Summaries and templates also send the meeting date, timestamped notes, \
+                 bookmarks and your instructions.",
+            );
+        }
         if let Some(url) = &self.terms_url {
             text.push_str(&format!(" Terms: {url}"));
         }
