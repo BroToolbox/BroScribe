@@ -112,8 +112,8 @@ use super::settings::parse_models_list;
 use super::settings::{
     ChoiceGroup, ModelRow, PullCancel, PullState, RetentionGuard, RetentionTrigger, args, choice,
     error_line, hotword_note, mark_setup_completed, mark_step, muted, reload_config,
-    request_retention_change, required_profile_models, row, spawn_pull, storage_section,
-    update_config,
+    request_retention_change, required_profile_models, retention_days_text, row, spawn_pull,
+    storage_section, update_config,
 };
 use crate::daemon::DaemonEvent;
 use crate::i18n::{self, Key, Locale};
@@ -2712,6 +2712,8 @@ pub struct SetupAssistant {
 
     // 9 Storage
     retention_days: Entity<InputState>,
+    /// The saved text of `retention_days`: only an edit differs from it.
+    seen_retention_days: String,
     retention: RetentionGuard,
     calendars: Option<Entity<crate::views::integrations::IntegrationsView>>,
 
@@ -2756,14 +2758,11 @@ impl SetupAssistant {
                 .rows(6)
                 .placeholder(i18n::t(Key::SetupWordsHint, cx))
         });
-        let days = match config.retention {
-            Retention::DeleteAfterDays { days } => days,
-            _ => 30,
-        };
+        let seen_retention_days = retention_days_text(&config);
         let retention_days = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupDaysHint, cx))
-                .default_value(days.to_string())
+                .default_value(seen_retention_days.clone())
         });
         let downloads = state.read(cx).model_downloads().clone();
         let model_catalog = state.read(cx).model_catalog().clone();
@@ -2804,10 +2803,11 @@ impl SetupAssistant {
                     this.save_retention_days(window, cx);
                 }
             }),
-            cx.observe(&state, |this, _, cx| {
+            cx.observe_in(&state, window, |this, _, window, cx| {
                 this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
+                this.sync_retention_days(window, cx);
                 cx.notify();
             }),
             // Quitting: invalidate an enrollment token under the lock, then
@@ -3052,6 +3052,7 @@ impl SetupAssistant {
             detection_off: false,
             policy_errors: BTreeMap::new(),
             retention_days,
+            seen_retention_days,
             retention,
             calendars: None,
             agents,
@@ -5583,17 +5584,37 @@ impl SetupAssistant {
 
     // ---- 7 Words and people ----
 
+    /// Shows a policy saved elsewhere, unless the user is editing the field.
+    fn sync_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = retention_days_text(self.state.read(cx).config());
+        if saved == self.seen_retention_days {
+            return;
+        }
+        if self.retention_days.read(cx).value().trim() == self.seen_retention_days {
+            self.retention_days
+                .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
+        }
+        self.seen_retention_days = saved;
+    }
+
     fn save_retention_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.retention.checking_or_confirming() {
             return;
         }
-        let text = self.retention_days.read(cx).value().to_string();
+        let text = self.retention_days.read(cx).value().trim().to_owned();
+        // Leaving the field without an edit is not a choice: it shows a
+        // default while recordings are kept forever.
+        if text == self.seen_retention_days {
+            return;
+        }
         match super::settings::parse_retention_days(&text) {
             Some(days) => {
-                let retention = Retention::DeleteAfterDays { days };
-                if self.state.read(cx).config().retention != retention {
-                    self.request_retention(retention, RetentionTrigger::DaysSave, window, cx);
-                }
+                self.request_retention(
+                    Retention::DeleteAfterDays { days },
+                    RetentionTrigger::DaysSave,
+                    window,
+                    cx,
+                );
             }
             None => {
                 self.legacy_outcome =
@@ -11688,6 +11709,70 @@ mod tests {
     #[gpui::test]
     fn r52_setup_confirms_when_only_staged_audio_is_due(cx: &mut TestAppContext) {
         setup_confirms_staged_copies(cx, 0);
+    }
+
+    /// Tabbing through the days field is not a choice to delete recordings:
+    /// it shows 30 while they are kept forever. An edit still saves.
+    #[gpui::test]
+    fn only_an_edited_days_field_turns_on_deletion(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        paths.library_from_env = None;
+        // The library the settings name, so its policy may change here.
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, Config::default(), library, |req, _| {
+                    let edited = req.joined().contains("days:45");
+                    Ok(serde_json::json!({
+                        "dry_run": true, "policy": if edited { "days:45" } else { "days:30" },
+                        "recordings": 0, "bytes": 0, "kept_for_live_jobs": 0,
+                        "kept_for_live_jobs_bytes": 0, "enrollment_files_removed": 0,
+                        "unreadable": 0, "unreadable_people": 0,
+                    }))
+                }),
+                cx,
+            )
+        });
+        cx.update(crate::ui::theme::init);
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SetupAssistant>>>> =
+            Default::default();
+        let (out, for_window) = (slot.clone(), state.clone());
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(for_window, fake_deps(), window, cx));
+            *out.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = slot.borrow().clone().unwrap();
+        view.update(visual, |this, cx| this.go_to(Step::Storage, cx));
+        visual.run_until_parked();
+        let days = view.read_with(visual, |this, _| this.retention_days.clone());
+        let leave = |visual: &mut gpui::VisualTestContext, text: Option<&'static str>| {
+            visual.update(|window, cx| {
+                days.update(cx, |input, cx| {
+                    if let Some(text) = text {
+                        input.set_value(text, window, cx);
+                    }
+                    cx.emit(InputEvent::Blur);
+                });
+            });
+            visual.run_until_parked();
+            state.read_with(visual, |state, _| state.config().retention)
+        };
+        assert_eq!(leave(visual, None), Retention::KeepForever);
+        assert_eq!(
+            leave(visual, Some("45")),
+            Retention::DeleteAfterDays { days: 45 }
+        );
+        // Another window goes back to keeping recordings: the untouched
+        // field follows, and leaving it still changes nothing.
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.retention = Retention::KeepForever;
+            state.set_config(config, cx);
+        });
+        assert_eq!(leave(visual, None), Retention::KeepForever);
+        assert_eq!(days.read_with(visual, |days, _| days.value()), "30");
     }
 
     fn setup_confirms_staged_copies(cx: &mut TestAppContext, kept: usize) {

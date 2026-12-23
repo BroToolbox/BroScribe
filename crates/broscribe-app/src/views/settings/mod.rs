@@ -4606,7 +4606,7 @@ fn language_text(config: &Config) -> String {
 
 /// The retention-days field's text for `config` (30 when retention is not
 /// by days).
-fn retention_days_text(config: &Config) -> String {
+pub(crate) fn retention_days_text(config: &Config) -> String {
     match config.retention {
         Retention::DeleteAfterDays { days } => days,
         _ => 30,
