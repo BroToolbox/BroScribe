@@ -1189,6 +1189,7 @@ mod tests {
         assert!(!index.exists(), "the preview must not create an index");
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn a_meeting_missing_from_the_index_is_read_once_to_check_it() {
         use broscribe_core::library::{meeting_reads, reset_read_counters};

@@ -3301,6 +3301,7 @@ mod tests {
     #[gpui::test]
     fn a_result_is_parsed_again_only_when_its_markdown_changes(cx: &mut TestAppContext) {
         use crate::ui::spoken_log;
+        #[cfg(debug_assertions)]
         use broscribe_core::index::windows::window_revisions;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3348,11 +3349,13 @@ mod tests {
         draw(cx);
         let opened = parse_count();
         assert_eq!(opened, closed + 1);
+        #[cfg(debug_assertions)]
         let hashed = window_revisions();
         for _ in 0..4 {
             draw(cx);
         }
         assert_eq!(parse_count(), opened, "redraws parse nothing");
+        #[cfg(debug_assertions)]
         assert_eq!(window_revisions(), hashed, "redraws hash no transcript");
 
         meeting.template_results.last_mut().unwrap().markdown = "# Plan\n\nShip Tuesday.".into();

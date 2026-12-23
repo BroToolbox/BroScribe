@@ -984,7 +984,7 @@ impl Shared {
                 .meeting_id
                 .as_deref()
                 .and_then(|id| MeetingId::parse(id).ok())
-                && matches!(lookup.load(&id), Err(Error::NotFound(_)))
+                && matches!(lookup.find_without_segments(&id), Err(Error::NotFound(_)))
             {
                 let mut pending = lock(&self.pending);
                 if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created, _)) if *created == at)

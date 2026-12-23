@@ -196,8 +196,10 @@ fn the_translation_is_stored_beside_an_unchanged_transcript() {
     let fx = Fixture::new();
     let id = basic(&fx);
     let before = fx.lib.load_meeting(&id).unwrap();
+    #[cfg(debug_assertions)]
     broscribe_core::library::reset_read_counters();
     let job = enqueue(&fx, &id, "PT-br").unwrap();
+    #[cfg(debug_assertions)]
     assert_eq!(broscribe_core::library::transcript_reads().1, 0);
     let queue = Queue::open(fx.lib.root()).unwrap();
     let queued = queue.get(&job).unwrap();
@@ -1346,6 +1348,7 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
     let secrets = broscribe_platform::fakes::FakeSecretStore::default();
     let lease2 = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
     let inp2 = parse_job_input(&lease2.claimed_job().input).unwrap();
+    #[cfg(debug_assertions)]
     broscribe_core::library::reset_read_counters();
     let out2 = run_translate_job(
         &fx.env(),
@@ -1355,6 +1358,7 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
         Some(&lease2),
     )
     .unwrap();
+    #[cfg(debug_assertions)]
     assert_eq!(broscribe_core::library::transcript_reads().1, 0);
     lease2.release(&fx.lib).unwrap();
 

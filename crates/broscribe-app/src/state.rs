@@ -3863,6 +3863,7 @@ mod tests {
 
     #[gpui::test]
     fn a_batch_of_job_titles_scans_the_folders_once(cx: &mut TestAppContext) {
+        #[cfg(debug_assertions)]
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
         use broscribe_core::schema::{self, Meeting, Source};
 
@@ -3880,6 +3881,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        #[cfg(debug_assertions)]
         reset_read_counters();
         // The third meeting does not exist.
         for n in 1..=3 {
@@ -3889,6 +3891,7 @@ mod tests {
             )));
         }
         cx.run_until_parked();
+        #[cfg(debug_assertions)]
         assert_eq!(scan_meeting_folders_count(), 1);
         state.read_with(cx, |s, _| {
             let titles = [1, 2, 3].map(|n| s.job_meeting_title(&id(n)));

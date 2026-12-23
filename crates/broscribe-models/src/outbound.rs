@@ -661,6 +661,7 @@ mod tests {
         meeting.title = Some("Renamed meeting".into());
         library.write(|tx| tx.save_meeting(&meeting)).unwrap();
 
+        #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
         let allowed = dispatch(
             None,
@@ -676,6 +677,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(allowed, "sent");
+        #[cfg(debug_assertions)]
         assert_eq!(broscribe_core::library::transcript_reads(), (1, 0));
 
         meeting.segments[0].text = "Changed line".into();

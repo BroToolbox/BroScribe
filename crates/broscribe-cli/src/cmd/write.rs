@@ -2494,6 +2494,7 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn speakers_merge_auto_runs_after_identity_on_assignment_only_repair_and_partial_fatal() {
         use broscribe_core::config::{Config, Retention};
