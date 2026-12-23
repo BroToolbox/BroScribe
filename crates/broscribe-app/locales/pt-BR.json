@@ -4418,7 +4418,7 @@
   "today.policy.by_event": "Definido para esta reunião",
   "today.policy.by_series": "Definido para toda a série",
   "today.policy.follow": "Seguir a série ou a regra do app",
-  "today.policy.unreadable": "Não foi possível ler esta escolha, por isso nada é gravado.",
+  "today.policy.unreadable": "Não foi possível ler esta escolha.",
   "today.policy.unconfirmed": "Regra de gravação não confirmada",
   "today.policy.when": "Quando {event} começar",
   "today.recent.all": "Todas as reuniões",

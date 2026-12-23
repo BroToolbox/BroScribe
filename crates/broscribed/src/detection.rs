@@ -1,10 +1,12 @@
 //! One-Hz platform polling, independent of inference and UI availability.
 use crate::{
     Daemon,
+    calendar::{call_policy, detection_policy, read_calendars},
     daemon::{AutoStart, Shared, blocking, lock},
+    integrations::CalendarRead,
 };
 use broscribe_core::config::ConfigCache;
-use broscribe_detect::Policy::{Auto, Off};
+use broscribe_detect::Policy::Off;
 use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
 use broscribe_detect::{DetectEvent, Detector};
 use broscribe_ipc::{IpcError, NoticeKind, NotificationRequest, RecordStartParams};
@@ -12,7 +14,6 @@ use broscribe_platform_native::NativePlatform;
 use std::{
     cell::OnceCell,
     sync::{Arc, atomic::Ordering},
-    time::SystemTime,
 };
 
 /// The answer to a changed rule, and what it changed about open detections.
@@ -110,8 +111,9 @@ pub(crate) fn poll(
         detector.set_watched(watched);
         let cache = OnceCell::new();
         // A failed poll leaves the candidates to `auto_stop_poll_failed`.
-        let events = detector.poll_with_event_policy(|app, at| {
-            crate::calendar::detection_policy(s, &cache, app, at.wall.into())
+        let events = detector.poll_with_event_policy(|app, at, known| {
+            let read = cache.get_or_init(|| read_calendars(s));
+            call_policy(s, read.as_ref(), app, known, at.wall.into())
         })?;
         // Silent when unsure: no readable config, or not every calendar read.
         static CONFIG: ConfigCache = ConfigCache::new();
@@ -123,7 +125,7 @@ pub(crate) fn poll(
         let call = detector
             .browser_call(s.is_recording(), on)
             .filter(|(app, _)| {
-                let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
+                let (choice, _) = detection_policy(s, &cache, app, now);
                 !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
             });
         let notice = call.and_then(|(app, browser)| {
@@ -167,21 +169,19 @@ fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
     }
 }
 
-/// Judges what is detected, but not what is `recording`, by the calendar and the choices of
-/// now, as a changed app rule is. The caller holds the session lock.
+/// Judges the open calls that `judged` picks by the calendar and the choices of now, as a
+/// changed app rule is. `saved`: the meeting the user just set to Record automatically. The
+/// caller holds the session lock and read the calendar before it.
 pub(crate) fn rejudge(
     s: &Shared,
     detector: &mut Detector,
-    recording: Option<&str>,
+    read: Option<&CalendarRead>,
+    judged: impl Fn(&str) -> bool,
+    saved: &[String],
 ) -> Vec<DetectEvent> {
-    let (cache, now) = (OnceCell::new(), detector.reading().wall);
-    detector.resample(recording, |app, detected_at| {
-        let read = |at: SystemTime| crate::calendar::detection_policy(s, &cache, app, at.into());
-        match read(detected_at) {
-            // It was in no meeting then, but one can have begun since.
-            (Cap(Auto), ids) if ids.is_empty() => read(now),
-            found => found,
-        }
+    let now = detector.reading().wall.into();
+    detector.resample(judged, saved, |app, call| {
+        call_policy(s, read, app, Some(call), now)
     })
 }
 

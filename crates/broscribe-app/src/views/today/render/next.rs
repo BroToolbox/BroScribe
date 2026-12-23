@@ -430,11 +430,8 @@ impl TodayView {
                     });
                 Some(chip.into_any_element())
             });
-        let mut policy = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(kit::SPACE_2)
+        // The rule stays under the outcome it explains, whatever wraps beside them.
+        let outcome = column(kit::SPACE_HALF)
             .child(policy_line("today-next-policy", first, cx))
             .children(first.decided_by.map(|rule| {
                 let words = match rule {
@@ -444,6 +441,12 @@ impl TodayView {
                 };
                 caption("today-next-rule", i18n::t(words, cx), cx)
             }));
+        let mut policy = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .child(outcome);
         if let Some(id) = &first.event_id {
             policy = policy.child(kit::focus_target(
                 self.policy_trigger(first, id, window, cx),
@@ -590,7 +593,10 @@ impl TodayView {
                 let series = event.series.is_some();
                 // Not a choice of the group: arrow keys save each choice they pass.
                 let follow = event.own.map(|_| {
-                    let words = i18n::t(Key::TodayPolicyFollow, cx);
+                    let words = match event.series {
+                        Some(_) => i18n::t(Key::TodayPolicyFollow, cx),
+                        None => i18n::t(Key::TodayPolicySeriesDefault, cx),
+                    };
                     kit::text_action("today-policy-follow", words, cx, save(event, None, false))
                 });
                 column(kit::SPACE_2)
@@ -604,7 +610,9 @@ impl TodayView {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
-                    .children(series.then(|| choice_group("today-policy-series", event, true, cx)))
+                    .children(series.then(|| {
+                        choice_group("today-policy-series", event, true, cx).pt(kit::SPACE_2)
+                    }))
                     .child(kit::text_action(
                         "today-recording-settings",
                         i18n::t(Key::SetupStepsRecordingSettings, cx),
@@ -662,7 +670,10 @@ fn choice_group(
     for (ix, (words, policy)) in options.into_iter().enumerate() {
         let checked = saved == Some(policy.map_or(SavedChoice::Default, SavedChoice::Policy));
         let (id, words, save) = ((name, ix), i18n::t(words, cx), save(event, policy, series));
-        group = group.option(kit::radio_option(id, words, checked, true, cx, save));
+        let option = kit::radio_option(id, words, checked, true, cx, save);
+        // A saved choice that does not decide can be made to by saving it again.
+        let again = !series && event.decided_by != Some(PolicySource::Event);
+        group = group.option(option.allow_reselect(again));
     }
     let note = |ix: usize, words| caption((name, ix), i18n::t(words, cx), cx);
     let broken = saved == Some(SavedChoice::Unreadable);

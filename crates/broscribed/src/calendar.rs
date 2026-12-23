@@ -5,7 +5,8 @@ use std::{cell::OnceCell, collections::BTreeMap, path::Path};
 
 use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
 use broscribe_detect::{
-    DetectState, Detector, OpenDetection, Policy, PolicyChoice, Rearm, same_occurrence,
+    DetectState, Detector, OpenDetection, Policy, PolicyChoice, PolicySample, Rearm,
+    same_occurrence,
 };
 use broscribe_integrations::{
     CalendarCache, CalendarEvent,
@@ -79,14 +80,18 @@ pub(crate) fn upcoming(
     };
     let matcher = AttendeeMatcher::new(&people);
     let (apps, open) = {
+        let session = lock(&shared.session);
+        let recording = session.as_ref().and_then(|active| active.app.as_deref());
         let detector = lock(&shared.detector);
-        (
-            app_policies(detector.as_ref()),
-            detector
-                .as_ref()
-                .map(Detector::open_detections)
-                .unwrap_or_default(),
-        )
+        // What is not recorded yet is shown as its start will decide it.
+        let calls = |detector: &Detector| {
+            let judged = |app: &str| Some(app) != recording;
+            detector.outlook(judged, |app, call| {
+                call_policy(shared, Some(&read), app, Some(call), now)
+            })
+        };
+        let open = detector.as_ref().map(calls).unwrap_or_default();
+        (app_policies(detector.as_ref()), open)
     };
 
     let events = rows
@@ -97,11 +102,8 @@ pub(crate) fn upcoming(
             let choice = saved.rule();
             let chosen = choice.ok().flatten();
             let (own, ids) = (saved.own, saved.ids);
-            let app_policy = event
-                .app
-                .as_deref()
-                .and_then(|app| apps.get(app))
-                .map(|facts| from_detection(facts.configured));
+            let facts = event.app.as_deref().and_then(|app| apps.get(app));
+            let app_policy = facts.map(|facts| from_detection(facts.configured));
             let (mut policy, mut effective_policy, mut detected) =
                 describe_policy(&apps, cache, event, &ids, chosen);
             if incomplete {
@@ -132,6 +134,8 @@ pub(crate) fn upcoming(
                 // Stop, Ignore or an unreadable title decided, not a rule.
                 _ if saved.explicit => None,
                 (None, series) if explains(series) => Some(PolicySource::Series),
+                // Without a readable config.toml the app's policy is only a stand-in.
+                _ if facts.is_some_and(|facts| facts.config_unreadable) => None,
                 _ => explains(app_policy.map(SavedChoice::Policy)).then_some(PolicySource::App),
             };
             UpcomingEvent {
@@ -337,24 +341,67 @@ fn describe_policy(
     (Some(desired), effective, detected)
 }
 
-/// Sample only once per poll, lazily, when an app with a matching rule holds
-/// the mic. The machine keeps the result until this detection ends. An
-/// explicit occurrence choice replaces the app rule; everything else, including
-/// a legacy saved choice and any failed or incomplete read, can only lower it.
+/// The local copy of every calendar, or `None` when they can't be read.
+pub(crate) fn read_calendars(shared: &Shared) -> Option<CalendarRead> {
+    let read = cached_calendars(shared, false).inspect_err(|error| {
+        tracing::warn!(code = %error.code, "could not check the cached calendar recording policy");
+    });
+    read.ok().map(|(read, _)| read)
+}
+
+/// What the calendar says now about a call of `app`. A call that already has its meeting
+/// (`known`) follows the choices of that meeting, whatever its time is now. `None`: there is
+/// nothing new, as the meeting is gone or can't be read. Any other call is matched by the time
+/// it was detected, or by `now` if it was in no meeting then.
+pub(crate) fn call_policy(
+    shared: &Shared,
+    read: Option<&CalendarRead>,
+    app: &str,
+    known: Option<&PolicySample>,
+    now: DateTime<Utc>,
+) -> Option<(PolicyChoice, Vec<String>)> {
+    let at = |at| policy_at(shared, read, app, at);
+    let Some(known) = known else {
+        return Some(at(now));
+    };
+    if known.occurrence_ids.is_empty() {
+        return Some(match at(known.detected_at.into()) {
+            (PolicyChoice::Cap(Policy::Auto), ids) if ids.is_empty() => at(now),
+            found => found,
+        });
+    }
+    let read = read?;
+    let event = read.cache.events.iter().find(|event| {
+        let id = event.recording_policy_id();
+        id.is_some_and(|id| same_occurrence(&read.ids(&id), &known.occurrence_ids))
+    })?;
+    let saved = Saved::read(shared, read, event);
+    let choice = sampled_choice(saved.rule());
+    // While another calendar can't be read, this one can only restrict.
+    (!read.incomplete || choice == choice.at_most_ask()).then_some((choice, saved.ids))
+}
+
+/// [`policy_at`] for one poll, which reads the calendars only when an app holds the mic.
 pub(crate) fn detection_policy(
     shared: &Shared,
     cached: &OnceCell<Option<CalendarRead>>,
     app: &str,
     at: DateTime<Utc>,
 ) -> (PolicyChoice, Vec<String>) {
-    let read = cached.get_or_init(|| match cached_calendars(shared, false) {
-        Ok((read, _)) => Some(read),
-        Err(error) => {
-            tracing::warn!(code = %error.code, "could not check the cached calendar recording policy");
-            None
-        }
-    });
-    let Some(read) = read.as_ref().filter(|read| !read.incomplete) else {
+    let read = cached.get_or_init(|| read_calendars(shared));
+    policy_at(shared, read.as_ref(), app, at)
+}
+
+/// What the calendar says about a call of `app` at this time. An explicit occurrence choice
+/// replaces the app rule; everything else, including a legacy saved choice and any failed or
+/// incomplete read, can only lower it.
+fn policy_at(
+    shared: &Shared,
+    read: Option<&CalendarRead>,
+    app: &str,
+    at: DateTime<Utc>,
+) -> (PolicyChoice, Vec<String>) {
+    let Some(read) = read.filter(|read| !read.incomplete) else {
         return (PolicyChoice::IncompleteCalendar, Vec::new());
     };
     let fitting = read.cache.events.iter();
@@ -548,8 +595,12 @@ pub(crate) fn set_policy(
             IpcError::new(public.code, public.message)
         })?;
     let saved = Saved::read(shared, &read, event);
-    let judged = |detector: &mut Detector| rejudge(shared, detector, recording);
-    let events = detector.as_mut().map(judged).unwrap_or_default();
+    let auto = explicit_override && policy == Some(EventPolicy::Auto);
+    let events = detector.as_mut().map(|detector| {
+        let judged = |app: &str| Some(app) != recording;
+        let started = if auto { &ids[..] } else { &[] };
+        rejudge(shared, detector, Some(&read), judged, started)
+    });
     // Missing sources can hide another restriction. They must never prevent
     // silencing a matching hold, or authorize a more permissive change. A series
     // never starts a held call: an older choice for this occurrence could.
@@ -574,7 +625,7 @@ pub(crate) fn set_policy(
     let mut reply = row.cloned().unwrap_or_default();
     reply["event_id"] = json!(event_id);
     reply["policy"] = json!(policy);
-    Ok((reply, events))
+    Ok((reply, events.unwrap_or_default()))
 }
 
 fn policy_label(effective: Option<EventPolicy>) -> &'static str {
@@ -934,7 +985,7 @@ mod prop_tests {
             };
 
             let events = detector
-                .poll_with_event_policy(|app, at| compute_choice(app, at.wall.into()))
+                .poll_with_event_policy(|app, at, _| Some(compute_choice(app, at.wall.into())))
                 .unwrap();
 
             // The decision table, written out independently of `sampled_choice`.

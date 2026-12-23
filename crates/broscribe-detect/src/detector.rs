@@ -133,7 +133,7 @@ impl Detector {
         self.policies = policies;
         self.machine.set_config_unreadable(config_unreadable);
         self.machine
-            .reclassify(&self.rules, &self.policies, recording)
+            .reclassify(&self.rules, &self.policies, |app| Some(app) != recording)
     }
 
     pub fn config_unreadable(&self) -> bool {
@@ -236,7 +236,7 @@ impl Detector {
     /// holds the mic, a detection is open (to confirm its end) or an app is
     /// watched. A failure clears the last observation.
     pub fn poll(&mut self) -> Result<Vec<DetectEvent>> {
-        self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), Vec::new()))
+        self.poll_with_event_policy(|_, _, _| Some((PolicyChoice::Cap(Policy::Auto), Vec::new())))
     }
 
     /// Non-blocking fast path when no apps are open or watched and the mic
@@ -266,7 +266,7 @@ impl Detector {
             &self.rules,
             &self.policies,
             &sightings,
-            |_| None,
+            |_, _| None,
         );
         self.last = Some(Observation {
             at,
@@ -278,10 +278,15 @@ impl Detector {
 
     /// Resolve the calendar's say on a new meeting when an app holds the mic
     /// with a matching rule, with the IDs of any occurrence linked at that time.
-    /// Both remain with the detection through policy reloads.
+    /// Both remain with the detection through policy reloads. It is asked again with the
+    /// sample of a quiet hold when the app's rule rearms that; `None`: nothing new.
     pub fn poll_with_event_policy(
         &mut self,
-        mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Vec<String>),
+        mut event_policy: impl FnMut(
+            &str,
+            ClockReading,
+            Option<&PolicySample>,
+        ) -> Option<(PolicyChoice, Vec<String>)>,
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
         let users = self.mic.mic_users()?;
@@ -313,8 +318,8 @@ impl Detector {
             &self.rules,
             &self.policies,
             &sightings,
-            |app| {
-                let (choice, occurrence_ids) = event_policy(app, at);
+            |app, known| {
+                let (choice, occurrence_ids) = event_policy(app, at, known)?;
                 Some(PolicySample {
                     choice,
                     occurrence_ids,
@@ -381,15 +386,27 @@ impl Detector {
         Some(call)
     }
 
-    /// Judges every detection but `recording`'s by what `read` says for its app and time.
+    /// See [`DetectionMachine::resample`].
     pub fn resample(
         &mut self,
-        recording: Option<&str>,
-        read: impl Fn(&str, SystemTime) -> (PolicyChoice, Vec<String>),
+        judged: impl Fn(&str) -> bool,
+        saved: &[String],
+        read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) -> Vec<DetectEvent> {
-        self.machine.resample(recording, read);
-        self.machine
-            .reclassify(&self.rules, &self.policies, recording)
+        self.machine.resample(&judged, saved, read);
+        self.machine.reclassify(&self.rules, &self.policies, judged)
+    }
+
+    /// The open calls as [`resample`](Self::resample) would leave them now, to show them.
+    pub fn outlook(
+        &self,
+        judged: impl Fn(&str) -> bool,
+        read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
+    ) -> Vec<OpenDetection> {
+        let mut machine = self.machine.clone();
+        machine.resample(&judged, &[], read);
+        machine.reclassify(&self.rules, &self.policies, judged);
+        machine.open_detections()
     }
 
     /// The user's Record / Ignore answer for `app_id`.

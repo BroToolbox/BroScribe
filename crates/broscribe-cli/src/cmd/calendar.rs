@@ -100,7 +100,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
             }
             for (choice, what) in [(event.own, "this meeting"), (event.series, "the series")] {
                 if choice == Some(SavedChoice::Unreadable) {
-                    writeln!(out, "  The choice for {what} can't be read; not recorded.")?;
+                    writeln!(out, "  The choice for {what} can't be read.")?;
                 }
             }
             for link in event.join_links {

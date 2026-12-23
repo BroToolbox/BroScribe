@@ -220,6 +220,17 @@ pub enum PolicyChoice {
     Override(Policy),
 }
 
+impl PolicyChoice {
+    /// The same, but it never starts a recording by itself.
+    pub fn at_most_ask(self) -> Self {
+        match self {
+            Self::Cap(Policy::Auto) => Self::Cap(Policy::Ask),
+            Self::Override(Policy::Auto) => Self::Override(Policy::Ask),
+            other => other,
+        }
+    }
+}
+
 /// The occurrence association and its policy choice when the mic was detected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicySample {
@@ -235,7 +246,7 @@ pub fn same_occurrence(a: &[String], b: &[String]) -> bool {
     a.iter().any(|id| b.contains(id))
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DetectionMachine {
     states: HashMap<String, AppState>,
     /// `config.toml` does not load, so the app policies are only a fail-safe cap.
@@ -363,7 +374,7 @@ impl DetectionMachine {
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
     ) -> Vec<DetectEvent> {
-        self.step_with_event_policy(now, rules, overrides, sightings, |_| None)
+        self.step_with_event_policy(now, rules, overrides, sightings, |_, _| None)
     }
 
     pub(crate) fn step_with_event_policy(
@@ -372,7 +383,7 @@ impl DetectionMachine {
         rules: &DetectRules,
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
-        mut event_policy: impl FnMut(&str) -> Option<PolicySample>,
+        mut event_policy: impl FnMut(&str, Option<&PolicySample>) -> Option<PolicySample>,
     ) -> Vec<DetectEvent> {
         let timing = rules.timing();
         let policies = Policies {
@@ -415,18 +426,18 @@ impl DetectionMachine {
     ///   a start the user accepted stays;
     /// - `auto`: `Asking` → `Active` (prompt withdrawn, [`DetectEvent::MeetingDetected`]).
     ///
-    /// `keep` is the app whose recording runs: it is left as it is, so the
-    /// end of its meeting still stops the recording.
+    /// Only the apps that `judged` picks: the one whose recording runs is left
+    /// as it is, so the end of its meeting still stops the recording.
     pub fn reclassify(
         &mut self,
         rules: &DetectRules,
         overrides: &PolicyOverrides,
-        keep: Option<&str>,
+        judged: impl Fn(&str) -> bool,
     ) -> Vec<DetectEvent> {
         let mut ids: Vec<_> = self
             .states
             .keys()
-            .filter(|id| Some(id.as_str()) != keep)
+            .filter(|id| judged(id))
             .cloned()
             .collect();
         ids.sort();
@@ -518,28 +529,35 @@ impl DetectionMachine {
         events
     }
 
-    /// Takes what the calendar says now about each detection but `keep`'s. A Record already
-    /// answered stays, and only [`Self::update_off_held`] can lift a quiet hold.
+    /// Takes what the calendar says now (`read`) about the `judged` calls that wait to start
+    /// or for an answer; a Record already answered stays. `None` leaves a call as it is.
+    ///
+    /// The calendar never starts a call that waits for an answer. Only the user does, by
+    /// setting its meeting to Record automatically: `saved` has the IDs of that meeting.
     pub fn resample(
         &mut self,
-        keep: Option<&str>,
-        read: impl Fn(&str, SystemTime) -> (PolicyChoice, Vec<String>),
+        judged: impl Fn(&str) -> bool,
+        saved: &[String],
+        read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) {
         for (app, state) in &mut self.states {
-            let (sample, held) = match state {
-                _ if keep == Some(app.as_str()) => continue,
-                AppState::Active { pending, .. } if pending.policy == Policy::Ask => continue,
-                AppState::Active { pending, .. } | AppState::Asking { pending, .. } => {
-                    (&mut pending.sample, false)
+            let (pending, asking) = match state {
+                AppState::Active { pending, .. } if pending.policy == Policy::Auto => {
+                    (pending, false)
                 }
-                AppState::OffHeld { sample, .. } => (sample, true),
+                AppState::Asking { pending, .. } => (pending, true),
                 _ => continue,
             };
-            let Some(sample) = sample else { continue };
-            (sample.choice, sample.occurrence_ids) = read(app, sample.detected_at);
-            if let (true, PolicyChoice::Override(policy)) = (held, sample.choice) {
-                sample.choice = PolicyChoice::Cap(policy);
+            let Some(sample) = pending.sample.as_mut().filter(|_| judged(app)) else {
+                continue;
+            };
+            let Some((mut choice, ids)) = read(app, sample) else {
+                continue;
+            };
+            if asking && choice != sample.choice && !same_occurrence(&ids, saved) {
+                choice = choice.at_most_ask();
             }
+            (sample.choice, sample.occurrence_ids) = (choice, ids);
         }
     }
 
@@ -609,7 +627,7 @@ fn advance(
     rule: &AppRule,
     policies: Policies<'_>,
     sighting: &Sighting,
-    event_policy: &mut impl FnMut(&str) -> Option<PolicySample>,
+    event_policy: &mut impl FnMut(&str, Option<&PolicySample>) -> Option<PolicySample>,
 ) -> Option<DetectEvent> {
     if let AppState::Cooldown { until } = state {
         if now < *until {
@@ -650,7 +668,7 @@ fn advance(
                     ..
                 } => match rearm {
                     Some(Rearm::Occurrence(expected)) => {
-                        let current = event_policy(&rule.id)?;
+                        let current = event_policy(&rule.id, None)?;
                         if current.choice == PolicyChoice::IncompleteCalendar {
                             return None;
                         }
@@ -663,41 +681,23 @@ fn advance(
                         Some(current)
                     }
                     Some(Rearm::AppRule) => {
-                        // Keep a sampled safety cap even after the occurrence
-                        // ended or a failed source recovered during this hold.
-                        match sample {
-                            Some(sample)
-                                if matches!(
-                                    sample.choice,
-                                    PolicyChoice::Cap(Policy::Ask)
-                                        | PolicyChoice::IncompleteCalendar
-                                ) =>
-                            {
-                                Some(sample.clone())
+                        // By what its meeting says now. A doubt lasts for the whole hold,
+                        // and so does a meeting that nothing is known of any more.
+                        let held = sample.clone();
+                        let now = event_policy(&rule.id, held.as_ref());
+                        let limit = |held: &PolicySample| held.choice == held.choice.at_most_ask();
+                        let doubt = now.is_none() || held.as_ref().is_some_and(limit);
+                        now.or(held).map(|mut sample| {
+                            if doubt {
+                                sample.choice = sample.choice.at_most_ask();
                             }
-                            Some(original) if !original.occurrence_ids.is_empty() => {
-                                // Apply the app rule to the existing call. A different
-                                // meeting's Auto must never lift this call above it.
-                                match event_policy(&rule.id) {
-                                    Some(current)
-                                        if same_occurrence(
-                                            &current.occurrence_ids,
-                                            &original.occurrence_ids,
-                                        ) || current.choice
-                                            == PolicyChoice::IncompleteCalendar =>
-                                    {
-                                        Some(current)
-                                    }
-                                    _ => Some(original.clone()),
-                                }
-                            }
-                            _ => event_policy(&rule.id),
-                        }
+                            sample
+                        })
                     }
                     None => return None,
                 },
                 // An explicit choice can lift an app that is off or asks.
-                _ => event_policy(&rule.id),
+                _ => event_policy(&rule.id, None),
             };
             let policy = effective_policy(rule, policies, titles_unknown, sample.as_ref());
             let pending = Pending {
@@ -1025,7 +1025,8 @@ mod tests {
             .iter()
             .map(|(a, p)| ((*a).to_owned(), *p))
             .collect();
-        tl.machine.reclassify(&tl.rules, &tl.overrides, keep)
+        tl.machine
+            .reclassify(&tl.rules, &tl.overrides, |app| Some(app) != keep)
     }
 
     #[test]
@@ -1241,7 +1242,7 @@ mod tests {
         let map = BTreeMap::from([(app.to_owned(), held(title))]);
         let events =
             tl.machine
-                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_, _| {
                     choice.map(|choice| PolicySample {
                         choice,
                         occurrence_ids: match choice {
@@ -1367,7 +1368,7 @@ mod tests {
                     &tl.rules,
                     &tl.overrides,
                     &map,
-                    |_| {
+                    |_, _| {
                         calls.set(calls.get() + 1);
                         choice.map(|choice| PolicySample {
                             choice,
@@ -1452,16 +1453,20 @@ mod tests {
         assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], Some("teams")).is_empty());
         assert!(
             tl.machine
-                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_, _| {
                     panic!("settings leave the recording app's detection alone")
                 })
                 .is_empty()
         );
         // Upgrading the app rule lets the next qualifying poll detect it.
         assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], None).is_empty());
-        let events =
-            tl.machine
-                .step_with_event_policy(tl.t0 + S, &tl.rules, &tl.overrides, &map, |_| None);
+        let events = tl.machine.step_with_event_policy(
+            tl.t0 + S,
+            &tl.rules,
+            &tl.overrides,
+            &map,
+            |_, held| held.cloned(),
+        );
         assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
     }
 
@@ -1485,7 +1490,7 @@ mod tests {
             &tl.rules,
             &tl.overrides,
             &sightings,
-            |_| {
+            |_, _| {
                 Some(PolicySample {
                     choice: PolicyChoice::Override(Policy::Auto),
                     occurrence_ids: vec!["next".into()],
@@ -1527,46 +1532,52 @@ mod tests {
                 &tl.rules,
                 &tl.overrides,
                 &sightings,
-                |_| {
-                    Some(PolicySample {
-                        choice: PolicyChoice::Override(Policy::Auto),
-                        occurrence_ids: vec!["next".into()],
-                        detected_at: SystemTime::UNIX_EPOCH + S,
-                    })
-                },
+                |_, held| held.cloned(),
             );
             assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
         }
     }
 
+    /// A doubt when the hold began lasts, also when its meeting is gone. The calendar can
+    /// only tighten it.
     #[test]
-    fn off_held_preserves_calendar_ask_caps_after_an_app_rule_upgrade() {
-        for choice in [
-            PolicyChoice::Cap(Policy::Ask),
-            PolicyChoice::IncompleteCalendar,
+    fn off_held_keeps_a_calendar_doubt_after_an_app_rule_upgrade() {
+        use PolicyChoice::{Cap, IncompleteCalendar, Override};
+        let (ask, doubt) = (Cap(Policy::Ask), IncompleteCalendar);
+        for (held_under, now, asks) in [
+            (ask, None, true),
+            (doubt, None, true),
+            (Cap(Policy::Auto), None, true),
+            (ask, Some(Cap(Policy::Auto)), true),
+            (doubt, Some(Override(Policy::Auto)), true),
+            (ask, Some(Cap(Policy::Off)), false),
+            (doubt, Some(Override(Policy::Off)), false),
         ] {
-            let (mut tl, events) = start_with(
-                "zoom",
-                Policy::Off,
-                TitleState::NotRequired,
-                Some(choice),
-                false,
-            );
+            let title = TitleState::NotRequired;
+            let (mut tl, events) =
+                start_with("zoom", Policy::Off, title.clone(), Some(held_under), false);
             assert!(events.is_empty());
             assert!(tl.machine.is_off_held("zoom"));
             assert!(reclassify(&mut tl, &[("zoom", Policy::Auto)], None).is_empty());
 
-            let map = BTreeMap::from([("zoom".into(), held(TitleState::NotRequired))]);
+            let map = BTreeMap::from([("zoom".into(), held(title))]);
             let events = tl.machine.step_with_event_policy(
                 tl.t0 + S * 3600,
                 &tl.rules,
                 &tl.overrides,
                 &map,
-                |_| panic!("a calendar Ask cap is already sampled for this hold"),
+                |_, held| {
+                    let held = held.unwrap();
+                    assert_eq!(held.choice, held_under);
+                    now.map(|choice| PolicySample {
+                        choice,
+                        ..held.clone()
+                    })
+                },
             );
-            assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
-            let open = tl.machine.open_detections();
-            assert_eq!(open[0].sample.as_ref().unwrap().choice, choice);
+            let asked = matches!(&events[..], [DetectEvent::AskUser { .. }]);
+            assert_eq!(asked, asks, "{held_under:?} {now:?}");
+            assert_eq!(events.len(), usize::from(asks));
         }
     }
 
@@ -1587,7 +1598,7 @@ mod tests {
             &tl.rules,
             &tl.overrides,
             &sightings,
-            |_| panic!("Stop must prevent sampling while the app holds the mic"),
+            |_, _| panic!("Stop must prevent sampling while the app holds the mic"),
         );
         assert!(events.is_empty());
     }
@@ -1606,7 +1617,7 @@ mod tests {
                     &tl.rules,
                     &tl.overrides,
                     &map,
-                    |_| {
+                    |_, _| {
                         calls.set(calls.get() + 1);
                         choice.map(|choice| PolicySample {
                             choice,
@@ -1659,7 +1670,7 @@ policy = "{policy}"
             let mut poll = |at, title| {
                 let map = BTreeMap::from([("teams".to_owned(), held(title))]);
                 tl.machine
-                    .step_with_event_policy(at, &tl.rules, &tl.overrides, &map, |_| {
+                    .step_with_event_policy(at, &tl.rules, &tl.overrides, &map, |_, _| {
                         Some(PolicySample {
                             choice: PolicyChoice::Override(Policy::Auto),
                             occurrence_ids: vec!["synthetic-occurrence".into()],
@@ -1706,7 +1717,7 @@ policy_without_titles = "off"
                     &tl.rules,
                     &tl.overrides,
                     &map,
-                    |_| {
+                    |_, _| {
                         calls.set(calls.get() + 1);
                         None
                     },

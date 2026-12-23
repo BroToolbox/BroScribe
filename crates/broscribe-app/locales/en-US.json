@@ -4625,7 +4625,7 @@
   "today.policy.by_event": "Set for this meeting",
   "today.policy.by_series": "Set for the whole series",
   "today.policy.follow": "Follow the series or the app’s rule",
-  "today.policy.unreadable": "This choice can’t be read, so nothing is recorded.",
+  "today.policy.unreadable": "This choice can’t be read.",
   "today.policy.unconfirmed": "Recording policy unconfirmed",
   "today.policy.when": "When {event} starts",
   "today.recent.all": "All meetings",

@@ -1501,6 +1501,8 @@ mod cases {
                 own,
                 series,
                 decided_by,
+                // What will happen is no choice of this meeting's.
+                effective_policy: Some(EventRecordingPolicy::Never),
                 ..Default::default()
             }],
         };
@@ -1567,8 +1569,10 @@ mod cases {
         );
         // A file that can't be read says so beside its own choices, and names no rule.
         let unreadable = Some(SavedChoice::Unreadable);
+        let auto = Some(SavedChoice::Policy(EventRecordingPolicy::Auto));
         for (own, series, beside) in [
-            (None, unreadable, "today-policy-series-4"),
+            // It promises nothing: this meeting's own choice still counts.
+            (auto, unreadable, "today-policy-series-4"),
             (
                 unreadable,
                 Some(SavedChoice::Default),
@@ -1577,13 +1581,16 @@ mod cases {
         ] {
             let tree = open(visual, own, series, None);
             let said = tree.read(tree.find(beside)).1;
-            assert!(said.contains("can’t be read"), "{said}");
+            assert_eq!(said, "This choice can’t be read.");
             assert!(tree.all("today-next-rule").is_empty());
             press(visual, "escape");
             visual.run_until_parked();
         }
-        let tree = open(visual, None, None, None);
+        // Without a series there is only the app's rule to go back to.
+        let tree = open(visual, auto, None, None);
         assert!(tree.all("today-policy-series").is_empty());
+        let follow = tree.read(tree.find("today-policy-follow"));
+        assert_eq!(follow, ("Button", "Use the app’s rule"));
         press(visual, "escape");
         visual.run_until_parked();
 
@@ -2237,10 +2244,12 @@ mod cases {
                     app: Some("teams".into()),
                     meeting_app_detected: false,
                     attendees: vec![],
-                    policy: Some(EventRecordingPolicy::Ask),
+                    policy: Some(EventRecordingPolicy::Auto),
                     app_policy: Some(EventRecordingPolicy::Ask),
                     policy_overridden: true,
-                    own: Some(SavedChoice::Policy(EventRecordingPolicy::Ask)),
+                    // Saved while another calendar did not list it, so the app's rule decides.
+                    own: Some(SavedChoice::Policy(EventRecordingPolicy::Auto)),
+                    decided_by: Some(PolicySource::App),
                     explicit_override: false,
                     policy_applies: true,
                     effective_policy: Some(EventRecordingPolicy::Ask),
@@ -2287,7 +2296,7 @@ mod cases {
             }
             assert_eq!(
                 checked(window),
-                [r#"NamedInteger("today-policy-options", 1)"#]
+                [r#"NamedInteger("today-policy-options", 0)"#]
             );
         });
         let settings = Arc::new(Mutex::new(None));

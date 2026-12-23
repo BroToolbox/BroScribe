@@ -53,7 +53,8 @@ use tokio::sync::{Notify, OwnedMutexGuard};
 
 use crate::admission::{Admission, ConnectionId};
 use crate::bus::{self, EventBus, Subscriber};
-use crate::calendar::set_policy;
+use crate::calendar::{read_calendars, set_policy};
+use crate::integrations::CalendarRead;
 use crate::live::{self, LiveQueue, LiveRun, LiveSettings};
 use crate::requests::{Begin, RequestLog};
 use crate::scheduler;
@@ -4641,6 +4642,8 @@ fn start_recording(
             return Err(error);
         }
     };
+    let detected = admit == Admit::WhileDetected;
+    let read = detected.then(|| read_calendars(s)).flatten();
     // Commit: the reservation must still be this start's and uncancelled.
     let mut session = lock(&s.session);
     let cancelled = {
@@ -4657,7 +4660,7 @@ fn start_recording(
             _ if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() => {
                 Some("BroScribe Agent is stopping".to_owned())
             }
-            _ if admit == Admit::WhileDetected && !still_wanted(s, &params, &rt) => {
+            _ if detected && !still_wanted(s, &params, read.as_ref()) => {
                 Some(MEETING_ENDED.to_owned())
             }
             _ => None,
@@ -5013,15 +5016,15 @@ impl Daemon {
                     }
                 }
                 MEETING_ENDED => {
-                    if origin == AutoStart::Answered {
-                        let s = Arc::clone(&self.shared);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            s.notify(answered_start_ended(
-                                meeting_app_name(&s, &params).as_deref(),
-                            ));
-                        })
-                        .await;
-                    }
+                    let d = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || match origin {
+                        AutoStart::Answered => d.shared.notify(answered_start_ended(
+                            meeting_app_name(&d.shared, &params).as_deref(),
+                        )),
+                        // Not ended if its rule of now is to ask.
+                        AutoStart::Detected => drop(d.ask_to_record_if_asking(params)),
+                    })
+                    .await;
                     return;
                 }
                 // Another start won the race, or the daemon is going away.
@@ -5043,13 +5046,12 @@ impl Daemon {
 }
 
 /// The one decision to record a detected call, under the session lock: its rule of now still
-/// says so. A choice saved later finds a running recording.
-fn still_wanted(s: &Arc<Shared>, params: &RecordStartParams, rt: &tokio::runtime::Handle) -> bool {
-    let judge = |detector: &mut _| crate::detection::rejudge(s, detector, None);
-    let events = lock(&s.detector).as_mut().map(judge).unwrap_or_default();
-    let shared = Arc::clone(s);
-    let judged = move |_: &Shared| Ok((Value::Null, events));
-    rt.spawn(async move { Daemon { shared }.reclassify(judged).await });
+/// says so. A choice saved later finds a running recording. `read`: the calendar just before.
+fn still_wanted(s: &Shared, params: &RecordStartParams, read: Option<&CalendarRead>) -> bool {
+    if let (Some(detector), Some(app)) = (lock(&s.detector).as_mut(), params.app.as_deref()) {
+        // A call that is to be asked about now is asked about by the refused start.
+        crate::detection::rejudge(s, detector, read, |judged| judged == app, &[]);
+    }
     detected_meeting_on(s, params)
 }
 
@@ -5380,19 +5382,32 @@ fn dismiss_covered(
 /// After a stop: starts every other meeting app detected while recording
 /// (still `Active`) and asks about every one still `Asking` without a
 /// prompt, so a meeting that began during another's recording is not lost.
-/// The detector's state already follows the current policies
-/// (`Detector::set_policies` reclassifies), and admission checks it again.
+/// They are judged by the calendar of now first: a known Don't record neither
+/// asks nor opens a device.
 fn resume_detections(s: &Arc<Shared>) {
     if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
         return;
     }
-    let open = lock(&s.detector)
-        .as_ref()
-        .map(broscribe_detect::Detector::open_detections)
-        .unwrap_or_default();
+    let read = read_calendars(s);
+    let (events, open) = {
+        let session = lock(&s.session);
+        let recording = session.as_ref().and_then(|active| active.app.as_deref());
+        let judged = |app: &str| Some(app) != recording;
+        let mut detector = lock(&s.detector);
+        let Some(detector) = detector.as_mut() else {
+            return;
+        };
+        let events = crate::detection::rejudge(s, detector, read.as_ref(), judged, &[]);
+        (events, detector.open_detections())
+    };
     let daemon = Daemon {
         shared: Arc::clone(s),
     };
+    for event in events {
+        if let broscribe_detect::DetectEvent::AskExpired { app_id } = event {
+            daemon.expire_prompt_if_not_asking(&app_id);
+        }
+    }
     for open in open {
         let params = crate::detection::detected_start(open.app_id, open.title);
         match open.state {
@@ -7826,17 +7841,17 @@ pub(crate) mod tests {
         on_mic: Vec<broscribe_platform::MicUser>,
         events: &[&broscribe_integrations::CalendarEvent],
     ) -> Daemon {
-        two_source_daemon_on(Engine::default(), tmp, rule, on_mic, events)
+        two_source_daemon_on(Arc::default(), tmp, rule, on_mic, events)
     }
 
     fn two_source_daemon_on(
-        engine: Engine,
+        engine: Arc<Engine>,
         tmp: &std::path::Path,
         rule: broscribe_detect::Policy,
         on_mic: Vec<broscribe_platform::MicUser>,
         events: &[&broscribe_integrations::CalendarEvent],
     ) -> Daemon {
-        let d = daemon(tmp, Arc::new(engine));
+        let d = daemon(tmp, engine);
         let mut detector = broscribe_detect::Detector::new(
             broscribe_detect::DetectRules::builtin().unwrap(),
             Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(on_mic)),
@@ -8116,6 +8131,17 @@ pub(crate) mod tests {
         assert_eq!(named(&d).await[0], (Some(Choice::Auto), Some(By::Event)));
         stop(&d);
         assert_eq!(named(&d).await, [(never, None), app, nobody]);
+        // Nor is the stand-in for an unreadable config.toml the app's rule.
+        let stand_in = |policy| {
+            let policies = [("zoom".to_owned(), policy)].into();
+            let mut detector = lock(&d.shared.detector);
+            let _ = detector
+                .as_mut()
+                .unwrap()
+                .set_policies(policies, None, true);
+        };
+        stand_in(Policy::Ask);
+        assert_eq!(named(&d).await[1], (ask, None));
     }
 
     fn zoom_on_mic() -> Vec<broscribe_platform::MicUser> {
@@ -8156,10 +8182,10 @@ pub(crate) mod tests {
             };
             let (opening_tx, opening_rx) = std::sync::mpsc::channel();
             let (open_tx, open_rx) = std::sync::mpsc::channel();
-            let engine = Engine {
+            let engine = Arc::new(Engine {
                 start_gate: Mutex::new(Some((opening_tx, open_rx))),
                 ..Default::default()
-            };
+            });
             let tmp = tempfile::tempdir().unwrap();
             let both = [&this, &next];
             let d = two_source_daemon_on(engine, tmp.path(), Policy::Auto, zoom_on_mic(), &both);
@@ -8174,7 +8200,14 @@ pub(crate) mod tests {
             match how {
                 "event" => drop(choose(&d, &id(&this), choice).await),
                 "series" => drop(choose_series(&d, &id(&next), Some(choice)).await.unwrap()),
-                _ => store(&d, &both),
+                _ => {
+                    store(&d, &both);
+                    // The agenda already says what the start will do.
+                    let row = agenda(&d).await.remove(0);
+                    assert_eq!(row.effective_policy, Some(choice));
+                    let series = broscribe_integrations::upcoming::PolicySource::Series;
+                    assert_eq!(row.decided_by, Some(series));
+                }
             }
             open_tx.send(()).unwrap();
             until("the start ends", || lock(&d.shared.starting).is_none()).await;
@@ -8238,13 +8271,15 @@ pub(crate) mod tests {
     }
 
     /// The call of this week waits behind another recording while its series is excluded
-    /// through next week's event. What counts is the rule when the recording would start.
+    /// through next week's event. What counts is the rule when the recording would start,
+    /// and a call that is not to be recorded opens no device.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_waiting_call_starts_by_the_rule_of_that_moment() {
         use broscribe_core::calendar::EventRecordingPolicy as Choice;
         use broscribe_detect::{DetectState, Policy};
-        // Joined in the matching window, or too early for the event to count then.
-        for joined_early in [false, true] {
+        // Joined in the matching window, or too early for the event to count then. Or a sync
+        // moves the event out of that window, or brings it with a series excluded before.
+        for how in ["in time", "early", "moved", "synced"] {
             for (rule, policy, state) in [
                 (Policy::Auto, None, DetectState::Active),
                 (Policy::Auto, Some(Choice::Ask), DetectState::Asking),
@@ -8261,8 +8296,20 @@ pub(crate) mod tests {
                 later.start += chrono::TimeDelta::minutes(20);
                 later.end += chrono::TimeDelta::minutes(20);
                 let tmp = tempfile::tempdir().unwrap();
-                let first = if joined_early { &later } else { &this };
-                let d = two_source_daemon(tmp.path(), rule, zoom_on_mic(), &[first, &next]);
+                let (then, now) = match how {
+                    "early" => (&later, &this),
+                    "moved" => (&this, &later),
+                    _ => (&this, &this),
+                };
+                let engine = Arc::new(Engine::default());
+                let both = [then, &next];
+                let on_mic = zoom_on_mic();
+                let d = two_source_daemon_on(engine.clone(), tmp.path(), rule, on_mic, &both);
+                let id = next.recording_policy_id().unwrap();
+                if how == "synced" {
+                    choose_series(&d, &id, policy).await.unwrap();
+                    store(&d, &[&next]);
+                }
                 // Of a named app: stopping one of no app covers every call detected meanwhile.
                 let start = d.handle(call(Call::RecordStart(RecordStartParams {
                     app: Some("teams".into()),
@@ -8276,9 +8323,10 @@ pub(crate) mod tests {
                     _ => DetectState::Asking,
                 };
                 assert_eq!(zoom_state(&d), waits);
-                store(&d, &[&this, &next]);
-                let id = next.recording_policy_id().unwrap();
-                choose_series(&d, &id, policy).await.unwrap();
+                store(&d, &[now, &next]);
+                if how != "synced" {
+                    choose_series(&d, &id, policy).await.unwrap();
+                }
                 let session_id = other.clone();
                 d.handle(call(Call::RecordStop { session_id }))
                     .await
@@ -8293,7 +8341,7 @@ pub(crate) mod tests {
                     DetectState::Active => until("the call is recorded", recorded).await,
                     _ => until("the rule is read again", || zoom_state(&d) == state).await,
                 }
-                let what = format!("{rule:?}, {policy:?}, joined early: {joined_early}");
+                let what = format!("{rule:?}, {policy:?}, {how}");
                 assert_eq!(zoom_state(&d), state, "{what}");
                 assert_eq!(recorded(), state == DetectState::Active, "{what}");
                 if state == DetectState::Asking {
@@ -8301,7 +8349,107 @@ pub(crate) mod tests {
                 }
                 let asked = d.shared.has_detection_ask();
                 assert_eq!(asked, state == DetectState::Asking, "{what}");
+                let opened = 1 + usize::from(state == DetectState::Active);
+                assert_eq!(lock(&engine.started).len(), opened, "{what}");
             }
+        }
+    }
+
+    /// The question is on screen when a sync moves its meeting, cancels it, or its calendar
+    /// is signed out or can't be read. Then the user saves a choice. Only Record
+    /// automatically for this meeting starts it, and Don't record always ends the question.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_calendar_change_never_answers_a_question_on_screen() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        let (auto, ask, never) = (Some(Choice::Auto), Some(Choice::Ask), Some(Choice::Never));
+        for (change, saved_for, choice, state) in [
+            ("nothing", "this", never, DetectState::Ignored),
+            ("nothing", "series", None, DetectState::Asking),
+            ("moved", "this", never, DetectState::Ignored),
+            ("moved", "series", never, DetectState::Ignored),
+            ("moved", "series", None, DetectState::Asking),
+            ("moved", "other", ask, DetectState::Asking),
+            ("moved", "this", auto, DetectState::Active),
+            ("cancelled", "other", ask, DetectState::Asking),
+            ("signed out", "other", never, DetectState::Asking),
+            ("unreadable", "other", auto, DetectState::Asking),
+            // A calendar that can't be read could hold a restriction.
+            ("another unreadable", "this", auto, DetectState::Asking),
+            // Asked against the app's rule, which does not take over a meeting that is gone.
+            ("cancelled, app off", "other", ask, DetectState::Asking),
+        ] {
+            let link = Some("https://zoom.us/j/1");
+            let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+            let event = |days| {
+                let start = soon + chrono::TimeDelta::days(days);
+                two_source_event(start, "google", "weekly", Some("weekly"), link)
+            };
+            let (mut this, mut next) = (event(0), event(7));
+            let tomorrow = soon + chrono::TimeDelta::days(1);
+            let other = two_source_event(tomorrow, "system-calendar", "other", None, link);
+            let tmp = tempfile::tempdir().unwrap();
+            let all = [&this, &next, &other];
+            let (rule, own) = match change {
+                "cancelled, app off" => (Policy::Off, true),
+                _ => (Policy::Auto, false),
+            };
+            let d = two_source_daemon(tmp.path(), rule, zoom_on_mic(), &all);
+            let id = next.recording_policy_id().unwrap();
+            choose_series(&d, &id, ask).await.unwrap();
+            if own {
+                choose(&d, &this.recording_policy_id().unwrap(), Choice::Ask).await;
+            }
+            crate::detection::tick(&d).await;
+            until("the user is asked", || d.shared.has_detection_ask()).await;
+
+            match change {
+                "moved" => {
+                    this.start += chrono::TimeDelta::minutes(20);
+                    this.end += chrono::TimeDelta::minutes(20);
+                    store(&d, &[&this, &next, &other]);
+                }
+                "cancelled" | "cancelled, app off" => store(&d, &[&next, &other]),
+                "signed out" => {
+                    for event in [&mut this, &mut next] {
+                        event.google.as_mut().unwrap().generation = 2;
+                    }
+                    store(&d, &[&this, &next, &other]);
+                }
+                "unreadable" | "another unreadable" => {
+                    use broscribe_integrations::{IntegrationId, account_dir};
+                    let calendar = match change {
+                        "unreadable" => IntegrationId::Google,
+                        _ => IntegrationId::SystemCalendar,
+                    };
+                    let dir = account_dir(&d.shared.cfg.data_dir, calendar);
+                    std::fs::write(dir.join("calendar.json"), "not json").unwrap();
+                }
+                _ => {}
+            }
+            let choose = |event: &broscribe_integrations::CalendarEvent| {
+                let event_id = event.recording_policy_id().unwrap();
+                let policy = choice.unwrap();
+                d.handle(call(Call::CalendarPolicyOverride { event_id, policy }))
+            };
+            match saved_for {
+                "this" => drop(choose(&this).await.outcome.unwrap()),
+                "other" => drop(choose(&other).await.outcome.unwrap()),
+                _ => drop(choose_series(&d, &id, choice).await.unwrap()),
+            }
+            let what = format!("{change}, then {choice:?} for {saved_for}");
+            assert_eq!(zoom_state(&d), state, "{what}");
+            let asked = d.shared.has_detection_ask();
+            assert_eq!(asked, state == DetectState::Asking, "{what}");
+            if state == DetectState::Active {
+                until("the call is recorded", || d.state().recording.is_some()).await;
+            }
+            assert_eq!(
+                d.state().recording.is_some(),
+                state == DetectState::Active,
+                "{what}"
+            );
+            d.finish().await;
         }
     }
 

@@ -3238,7 +3238,8 @@ mod tests {
             (!initially_authorized).then_some(EventRecordingPolicy::Never)
         );
         *lock(&accounts.calendar_failure) = None;
-        assert_eq!(save(None).await, ("auto".into(), DetectState::Active));
+        // The app's rule alone does not answer the question.
+        assert_eq!(save(None).await, ("ask".into(), DetectState::Asking));
         assert_eq!(event_policy(&data, &event_id).unwrap(), None);
         let silenced = save(Some(EventRecordingPolicy::Never)).await;
         assert_eq!(silenced, ("never".into(), DetectState::Ignored));

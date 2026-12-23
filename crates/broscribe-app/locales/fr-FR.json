@@ -4418,7 +4418,7 @@
   "today.policy.by_event": "Défini pour cette réunion",
   "today.policy.by_series": "Défini pour toute la série",
   "today.policy.follow": "Suivre la série ou la règle de l’application",
-  "today.policy.unreadable": "Ce choix est illisible, rien n’est donc enregistré.",
+  "today.policy.unreadable": "Ce choix est illisible.",
   "today.policy.unconfirmed": "Règle d’enregistrement non confirmée",
   "today.policy.when": "Au début de {event}",
   "today.recent.all": "Toutes les réunions",
