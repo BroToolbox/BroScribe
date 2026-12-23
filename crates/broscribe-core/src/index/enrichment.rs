@@ -831,6 +831,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
     }
     if let Some(owner) = &q.owner {
         let n = sql.bind(owner.as_str().to_owned());
+        // A written name counts only while it names nobody else.
         sql.push(&format!(
             " AND (EXISTS (SELECT 1 FROM speakers s WHERE s.meeting_id = x.meeting_id
                     AND s.speaker_id = x.owner_speaker AND s.person_id = ?{n}
@@ -839,10 +840,14 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
                     AND s.speaker_id = x.owner_speaker AND s.person_id IS NOT NULL
                     AND s.assignment IN ('confirmed', 'auto'))
                    AND (x.owner_name = '{{{{' || ?{n} || '}}}}'
-                        OR x.owner_name_fold IN (
+                        OR (x.owner_name_fold IN (
                             SELECT name_fold FROM people WHERE id = ?{n}
                             UNION SELECT alias_fold FROM person_aliases
-                            WHERE person_id = ?{n}))))"
+                            WHERE person_id = ?{n})
+                          AND NOT EXISTS (SELECT 1 FROM people o
+                            WHERE o.name_fold = x.owner_name_fold AND o.id <> ?{n})
+                          AND NOT EXISTS (SELECT 1 FROM person_aliases o
+                            WHERE o.alias_fold = x.owner_name_fold AND o.person_id <> ?{n})))))"
         ));
     }
     if !sql.text_filter(
