@@ -52,6 +52,7 @@ mod recording;
 mod review;
 mod review_history;
 mod review_voice_files;
+mod saved_voices;
 mod short_review;
 mod transcript_edits;
 
@@ -68,6 +69,8 @@ pub use identity_checks::{
     keep_identification, keep_sample_outlier, remove_voice_sample, remove_voice_sample_preview,
     reopen_identification, reopen_sample_outlier,
 };
+
+pub use saved_voices::{SavedVoice, SavedVoiceDoubt, SavedVoices, check_saved_voices};
 
 pub(crate) use attribution::generated_is_stale;
 pub use attribution::{
@@ -6873,14 +6876,16 @@ fn holds_own_speech(
         .speaker(speaker)
         .is_some_and(|own| has_saved_speech(meeting, &own.track));
     let own = learnable_speech(meeting, speaker);
-    !analysed
-        || ranges.all(|range| {
-            let [start, end] = range.map(f64::from);
-            let inside = own
-                .iter()
-                .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
-            attribution::continues_turn(inside.sum(), end - start)
-        })
+    !analysed || ranges.all(|range| is_own_speech(&own, range))
+}
+
+/// One range of [`holds_own_speech`], with the speaker's learnable speech.
+fn is_own_speech(own: &[(f64, f64)], range: [f32; 2]) -> bool {
+    let [start, end] = range.map(f64::from);
+    let inside = own
+        .iter()
+        .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
+    attribution::continues_turn(inside.sum(), end - start)
 }
 
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;

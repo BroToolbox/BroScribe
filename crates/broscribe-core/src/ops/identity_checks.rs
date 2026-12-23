@@ -142,6 +142,8 @@ pub struct RemoveSamplePreview {
     pub model: String,
     pub kind: VoiceprintKind,
     pub strength: Strength,
+    /// The same audio kept for other voice models, removed with it.
+    pub copies: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -552,7 +554,7 @@ fn resolve_person_name(
     loaded
 }
 
-fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
+pub(super) fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
     let ids = crate::lifecycle::person_ids(lib)?;
     Ok(ids
         .into_iter()
@@ -566,6 +568,21 @@ fn key(meeting: &MeetingId, speaker: SpeakerId, model: &str) -> String {
 
 fn sample_key(sample_id: &str, model: &str) -> String {
     format!("{SAMPLE_KEY_PREFIX}{sample_id}/{model}")
+}
+
+/// How a kept doubt of [`super::check_saved_voices`] is saved.
+pub(super) fn saved_voice_entry(print: &Voiceprint, revision: &str) -> (String, KeptValue) {
+    let key = sample_key(&print.id, &saved_voice_scope(&print.model));
+    (key, KeptValue::Legacy(revision.to_owned()))
+}
+
+/// Takes the place of the model in the key of a kept sample.
+fn saved_voice_scope(model: &str) -> String {
+    format!("saved-voice/{model}")
+}
+
+pub(super) fn sample_changed() -> Error {
+    Error::InvalidInput("The voice sample or its evidence changed. Check it again.".into())
 }
 
 /// Immutable meeting-side inputs to the confirmed-name comparison. The
@@ -2060,6 +2077,9 @@ pub fn keep_sample_outlier(
     let lib = tx.library().clone();
     super::check_profile_write(&lib, &decision.person_id)?;
     let model = &config.profile.speaker_embedding;
+    if (decision.revision).starts_with(super::saved_voices::REVISION) {
+        return super::saved_voices::keep(tx, decision, model);
+    }
     let below = config.identity_checks.similarity_floor;
     let profile = load_profile(
         &lib,
@@ -2076,9 +2096,7 @@ pub fn keep_sample_outlier(
         .iter()
         .find(|(print, _, _)| print.id == decision.sample_id)
     else {
-        return Err(Error::InvalidInput(
-            "The voice sample or its evidence changed. Check it again.".into(),
-        ));
+        return Err(sample_changed());
     };
     let mut kept_map = (*profile.kept).clone();
     let skey = sample_key(&decision.sample_id, model);
@@ -2130,9 +2148,7 @@ pub fn keep_sample_outlier(
     let Some((outlier, base_revision, _)) =
         current.filter(|(outlier, _, _)| outlier.revision == decision.revision)
     else {
-        return Err(Error::InvalidInput(
-            "The voice sample or its evidence changed. Check it again.".into(),
-        ));
+        return Err(sample_changed());
     };
     let next_kept = KeptValue::from_parts(
         base_revision,
@@ -2173,7 +2189,7 @@ pub fn reopen_identification(
                 let key_model = parse_sample_key(k)
                     .map(|(_, m)| m)
                     .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
-                key_model != Some(model)
+                key_model != Some(model) && key_model != Some(&saved_voice_scope(model))
             });
         }
         _ => {
@@ -2205,7 +2221,10 @@ pub fn reopen_sample_outlier(
     super::check_profile_write(&lib, person_id)?;
     let _ = lib.load_person(person_id)?;
     let mut kept = read_kept(&lib, person_id)?;
-    let removed = usize::from(kept.remove(&sample_key(sample_id, model)).is_some());
+    let before = kept.len();
+    kept.remove(&sample_key(sample_id, model));
+    kept.remove(&sample_key(sample_id, &saved_voice_scope(model)));
+    let removed = usize::from(kept.len() != before);
     if removed == 0 {
         return Ok(0);
     }
@@ -2288,6 +2307,33 @@ fn preflight_remove_voice_sample(
     Ok((vps, pos))
 }
 
+/// The same audio as `sample` on other voice models, for the kinds that leave
+/// no removal record: converting such a copy would bring the sample back.
+fn copies_on_other_models(
+    lib: &Library,
+    prints: &Voiceprints,
+    sample: &Voiceprint,
+) -> BTreeSet<String> {
+    let source = &sample.source;
+    let unrecorded = matches!(source.kind, VoiceprintKind::Hint | VoiceprintKind::Auto)
+        && sample.strength == Strength::Confirmed;
+    let Some(meeting) = source.meeting_id.as_ref().filter(|_| unrecorded) else {
+        return BTreeSet::new();
+    };
+    let meeting = lib.load_meeting_without_words(meeting).ok();
+    let track_of = |source| super::saved_voices::track_of(meeting.as_ref(), source);
+    // A copy can lack the digest. Of unknown tracks it can be another voice.
+    let copies = prints.embeddings.iter().filter(|e| {
+        let (a, b) = (&e.source, source);
+        e.model != sample.model
+            && (a.kind, &a.meeting_id) == (b.kind, &b.meeting_id)
+            && (a.sha256 == b.sha256 || a.sha256.is_none() || b.sha256.is_none())
+            && track_of(a).is_some_and(|track| track_of(b) == Some(track))
+            && a.audio_ranges().eq(b.audio_ranges())
+    });
+    copies.map(|e| e.id.clone()).collect()
+}
+
 /// Validates and previews removing a single stored voice sample from
 /// `person_id`, running the exact same ownership, profile-write and live-auto
 /// checks as [`remove_voice_sample`] without writing any files.
@@ -2305,6 +2351,7 @@ pub fn remove_voice_sample_preview(
         model: sample.model.clone(),
         kind: sample.source.kind,
         strength: sample.strength,
+        copies: copies_on_other_models(lib, &vps, sample).len(),
     })
 }
 
@@ -2334,6 +2381,11 @@ pub fn remove_voice_sample(
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let mut removed = vps.embeddings.remove(pos);
+    let mut sample_ids = copies_on_other_models(&lib, &vps, &removed);
+    for copy in (vps.embeddings).extract_if(.., |e| sample_ids.contains(&e.id)) {
+        learning::request(tx, &copy.model, copy.source.meeting_id.as_ref())?;
+    }
+    sample_ids.insert(removed.id.clone());
     // Older confirmations lack track provenance. Use the original speaker
     // only in its own namespace, or a recording's sole track. Otherwise
     // leave the removal unscoped so no automatic refresh can bypass it.
@@ -2343,17 +2395,10 @@ pub fn remove_voice_sample(
         && let Some(id) = &source.meeting_id
         && let Ok(meeting) = lib.load_meeting(id)
     {
-        source.speaker_track = match meeting.tracks.as_slice() {
-            [track] => Some(track.id.clone()),
-            _ if source.speaker_namespace == meeting.speaker_namespace => source
-                .speaker_id
-                .and_then(|id| meeting.speaker(id))
-                .map(|s| s.track.clone()),
-            _ => None,
-        };
+        let track = super::saved_voices::track_of(Some(&meeting), source);
+        source.speaker_track = track.map(str::to_owned);
     }
     vps.mark_removed(&removed);
-    let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {
         let mut next = kept.clone();
         next.retain(|k, _| !sample_key_matches(k, &sample_ids));

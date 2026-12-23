@@ -1175,6 +1175,53 @@ mod tests {
         );
     }
 
+    /// Hints and automatic samples leave no removal record, so the copy on
+    /// the earlier model used to bring a removed one back, also one from
+    /// before hints named their track.
+    #[test]
+    fn a_removed_hint_does_not_return_from_an_earlier_model() {
+        let fx = crate::testutil::Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let old_model = fx.config.profile.speaker_embedding.as_str();
+        let embedder = ToneEmbedder::new("new", 8);
+        for kind in [VoiceprintKind::Hint, VoiceprintKind::Auto] {
+            let source = source(kind, Some(out.meeting_id.clone()), None);
+            let person = save_prints(&fx, vec![old_print("old", old_model, &[1.0, 0.0], source)]);
+            let prints = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+            reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+            let mut new = prints().into_iter().find(|p| p.model == "new").unwrap();
+            new.source.speaker_track = Some("t0".into());
+            fx.lib
+                .write(|tx| tx.upsert_voiceprints(&person.id, vec![new.clone()]))
+                .unwrap();
+            // A later analysis found nobody. The track is still the only one.
+            fx.lib
+                .write(|tx| {
+                    tx.update_meeting(&out.meeting_id, |m| {
+                        m.speakers.clear();
+                        m.segments.clear();
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            let preview = ops::remove_voice_sample_preview(&fx.lib, &person.id, &new.id);
+            assert_eq!(preview.unwrap().copies, 1);
+            let (_, undo) = ops::with_index(&fx.lib, |tx, index| {
+                ops::record_review_edit(tx, index, "new", |tx, _| {
+                    ops::remove_voice_sample(tx, &person.id, &new.id)
+                })
+            })
+            .unwrap();
+            reembed(&fx.lib, &fx.chain, &embedder).unwrap();
+            assert!(prints().is_empty(), "{kind:?}");
+            // An automatic sample returns only to a speaker with the name.
+            let undone = undo.unwrap().replay(&fx.lib, false).is_ok();
+            let returned = if kind == VoiceprintKind::Hint { 2 } else { 0 };
+            assert_eq!((undone, prints().len()), (returned > 0, returned));
+        }
+    }
+
     /// A file kept in place can hold another recording later: its speech is
     /// never learned, or played, as this meeting's.
     #[test]

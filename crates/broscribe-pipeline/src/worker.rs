@@ -4154,6 +4154,15 @@ endpoint = "embeddings"
             confirmed: [true, true],
             ..music
         };
+        let early_words = Case {
+            name: "an early first word after each of two turns",
+            lines: &[(1, 0.0, 2.6), (1, 6.0, 8.6), (2, 2.7, 4.0), (2, 8.7, 11.0)],
+            clean: &[[0.0, 3.0], [6.0, 9.0]],
+            learned: &[[0.0, 3.0], [6.0, 9.0]],
+            foreign: [9.0, 14.0],
+            confirmed: [true, true],
+            ..music
+        };
         let switched = Case {
             name: "a new voice model after an automatic name",
             lines: &[(1, 0.0, 3.0), (1, 5.0, 8.0)],
@@ -4170,6 +4179,8 @@ endpoint = "embeddings"
             (&someone_else, true),
             (&early_word, false),
             (&early_word, true),
+            (&early_words, false),
+            (&early_words, true),
             (&switched, true),
         ] {
             let mut fx = Fixture::new();
@@ -4256,6 +4267,10 @@ endpoint = "embeddings"
                 let speaker = meeting.speaker(s1).unwrap();
                 assert_eq!(speaker.assignment, Assignment::Confirmed, "{name}");
                 assert_eq!(speaker.person_id.as_ref(), Some(&person.id), "{name}");
+                // What naming just learned is never offered for removal.
+                let model = &fx.config.profile.speaker_embedding;
+                let saved = ops::check_saved_voices(&fx.lib, Some(&person.id), model).unwrap();
+                assert_eq!(saved.samples, [], "{name}");
             };
             check("at once", case.confirmed[0]);
             let confirm = ConfirmInput {

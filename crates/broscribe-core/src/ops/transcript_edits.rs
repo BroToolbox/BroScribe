@@ -3270,7 +3270,7 @@ pub(super) fn subtract_ranges(base: &[[f64; 2]], cut: &[(f64, f64)]) -> Vec<[f64
     merge_ranges(current)
 }
 
-fn intersect_ranges(base: &[[f64; 2]], keep: &[(f64, f64)]) -> Vec<[f64; 2]> {
+pub(super) fn intersect_ranges(base: &[[f64; 2]], keep: &[(f64, f64)]) -> Vec<[f64; 2]> {
     let mut out = Vec::new();
     for &[a, b] in base {
         if !a.is_finite() || !b.is_finite() || b <= a {
