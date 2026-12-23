@@ -17,9 +17,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// System calendars are local and cheap to read: refreshed on the one-minute maintenance
-/// tick (with margin for its own duration), more often than the remote providers.
-const NATIVE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(55);
 /// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
 const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
@@ -569,11 +566,12 @@ impl IntegrationMaintenance for AccountMaintenance {
                 }
                 continue;
             }
-            let every = match id.calendar_provider() {
-                Some(CalendarProvider::EventKit) => NATIVE_SYNC_EVERY,
-                None => REMOTE_SYNC_EVERY,
-            };
-            let stale = state.last_sync.is_none_or(|at| now - at >= every);
+            // System calendars are local and cheap to read: every pass reads them, and
+            // their `last_sync` may be older than the last read.
+            let stale = id.is_native_calendar()
+                || state
+                    .last_sync
+                    .is_none_or(|at| now - at >= REMOTE_SYNC_EVERY);
             let (needs_retry, backing_off) = {
                 let mut failures = lock(&self.sync_failures);
                 if failures.get(&context).is_some_and(|failure| {
@@ -2178,9 +2176,8 @@ mod tests {
             lock(&accounts.synced).len()
         };
         assert_eq!(at(0), 1);
-        assert_eq!(at(54), 1);
-        assert_eq!(at(55), 2);
-        assert_eq!(at(110), 3);
+        assert_eq!(at(60), 2);
+        assert_eq!(at(120), 3);
         assert_eq!(
             *lock(&accounts.synced),
             [IntegrationId::SystemCalendar; 3],
