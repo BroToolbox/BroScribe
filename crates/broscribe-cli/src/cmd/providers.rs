@@ -386,12 +386,16 @@ pub(super) fn enable(
 
 pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
-    let entry = registry.require(id)?;
+    let entry = registry.get(id);
     let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
+        // Consent can outlive its provider, and still be withdrawn.
+        if entry.is_none() && c.provider(id).is_none() {
+            registry.require(id)?;
+        }
         Ok(withdraw_consent(c, id))
     })?;
-    if changed && can_use_for_dictation(&config, entry) {
+    if changed && entry.is_some_and(|entry| can_use_for_dictation(&config, entry)) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
     }
     ctx.emit(json!({ "id": id, "enabled": false }), |out| {
@@ -1025,6 +1029,22 @@ mod tests {
         assert_eq!(code, 0, "{v}");
         assert_eq!(Config::load(&data).unwrap().revision(), c.revision());
         assert!(!typo.exists(), "a config-only command created the library");
+    }
+
+    /// Consent given to a provider that is gone from the registry can still
+    /// be withdrawn, so an entry added later under its ID never inherits it.
+    #[test]
+    fn disable_withdraws_consent_from_a_provider_no_longer_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+        Config::update(&data, |config| Ok(grant_consent(config, "gemini-cli"))).unwrap();
+        let (code, v) = run_json(&deps, &["providers", "disable", "gemini-cli"]);
+        assert_eq!(code, 0, "{v}");
+        let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.provider("gemini-cli").unwrap().consented_at, None);
+        let (code, v) = run_json(&deps, &["providers", "disable", "never-listed"]);
+        assert_eq!((code, &v["error"]["code"]), (1, &json!("not_found")));
     }
 
     #[test]

@@ -317,7 +317,6 @@
   "templates.builtin_meddic_description": "Sales qualification: metrics, economic buyer, decision criteria and process, pain points and internal champion.",
   "settings.providers.consent_sent_heading": "What is sent",
   "settings.providers.terms_server": "the server at the configured base URL",
-  "settings.providers.terms_opencode": "the model provider configured in opencode",
   "settings_library.already_open": "That library is already open.",
   "settings_library.canceled": "Library switch canceled.",
   "settings_library.changes": "BroScribe restarts after recording and background jobs finish. Choose an existing BroScribe library or an empty folder to create one. Your saved Keep recordings policy applies there.",

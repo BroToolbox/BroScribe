@@ -460,31 +460,14 @@ mod tests {
     #[test]
     fn builtin_providers_parse() {
         let reg = ProviderRegistry::builtin().unwrap();
-        for id in [
-            "claude-cli",
-            "codex-cli",
-            "grok-cli",
-            "agy-cli",
-            "gemini-cli",
-            "opencode-cli",
-            "openai-http",
-        ] {
+        for id in ["claude-cli", "codex-cli", "grok-cli", "openai-http"] {
             assert!(reg.get(id).is_some(), "{id}");
         }
-        for id in ["claude-cli", "codex-cli", "grok-cli"] {
-            assert_ne!(
-                reg.get(id).unwrap().prompt_transport,
-                PromptTransport::Unverified,
-                "{id}"
-            );
-        }
-        for id in ["agy-cli", "gemini-cli", "opencode-cli"] {
-            assert_eq!(
-                reg.get(id).unwrap().prompt_transport,
-                PromptTransport::Unverified,
-                "{id}"
-            );
-        }
+        // Nothing ships that could only be refused.
+        assert!(reg.providers.iter().all(|p| {
+            p.runtime != ProviderRuntime::AgentCli
+                || p.prompt_transport != PromptTransport::Unverified
+        }));
         let codex = reg.get("codex-cli").unwrap();
         assert!(codex.disable_features.is_some());
         assert_eq!(codex.output, OutputSource::File);
@@ -494,9 +477,7 @@ mod tests {
     fn every_agent_cli_has_safety_flags() {
         let reg = ProviderRegistry::builtin().unwrap();
         for p in &reg.providers {
-            if p.runtime == ProviderRuntime::AgentCli
-                && p.prompt_transport != PromptTransport::Unverified
-            {
+            if p.runtime == ProviderRuntime::AgentCli {
                 assert!(
                     p.args.iter().any(|a| a.need == ArgNeed::Safety),
                     "{} lists no safety flag",
@@ -576,9 +557,7 @@ endpoint = "chat/completions"
         assert_eq!(format("codex-cli"), Some(ModelListFormat::CodexJson));
         assert_eq!(format("grok-cli"), Some(ModelListFormat::MarkedLines));
         assert_eq!(format("openai-http"), Some(ModelListFormat::OpenaiModels));
-        for id in ["agy-cli", "gemini-cli", "opencode-cli", "openai-embeddings"] {
-            assert_eq!(format(id), None, "{id}");
-        }
+        assert_eq!(format("openai-embeddings"), None);
         let codex = reg.get("codex-cli").unwrap().models.clone().unwrap();
         assert_eq!(codex.args, ["debug", "models"]);
     }

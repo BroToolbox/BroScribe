@@ -317,7 +317,6 @@
   "templates.builtin_meddic_description": "Qualificação de vendas: métricas, responsável pelo orçamento, critérios e processo de decisão, dificuldades e defensor interno.",
   "settings.providers.consent_sent_heading": "O que será enviado",
   "settings.providers.terms_server": "o servidor no endereço base configurado",
-  "settings.providers.terms_opencode": "o provedor do modelo configurado no opencode",
   "settings_library.already_open": "Essa biblioteca já está aberta.",
   "settings_library.canceled": "Troca de biblioteca cancelada.",
   "settings_library.changes": "O BroScribe reinicia quando a gravação e as tarefas em segundo plano terminam. Escolha uma biblioteca do BroScribe ou uma pasta vazia para criar uma. A regra salva em Guardar o áudio também vale para essa biblioteca.",

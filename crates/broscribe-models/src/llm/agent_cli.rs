@@ -971,14 +971,16 @@ printf '{"summary":"ok"}' > "$of"
         #[test]
         fn unverified_transport_refused_even_when_installed() {
             let tmp = tempfile::tempdir().unwrap();
-            let search = fake_cli(tmp.path(), "agy", "  --print\n  --sandbox", "true");
-            let reg = ProviderRegistry::builtin().unwrap();
-            let agy = reg.get("agy-cli").unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "true");
+            // Nothing built in is unverified; `models.toml` can name such a CLI.
+            let mut unverified = entry(STDIN_ENTRY);
+            unverified.prompt_transport = PromptTransport::Unverified;
             let x = ctx();
-            let d = detect(agy, &search, &x);
+            let d = detect(&unverified, &search, &x);
             assert_eq!(d.status, Availability::Refused);
-            assert_eq!(d.version.as_deref(), Some("agy 9.9.9"));
-            let err = AgentCliProvider::new(agy, &consented(), &search, None, &x).unwrap_err();
+            assert_eq!(d.version.as_deref(), Some("fakecli 9.9.9"));
+            let err =
+                AgentCliProvider::new(&unverified, &consented(), &search, None, &x).unwrap_err();
             assert!(err.to_string().contains("refused"), "{err}");
             assert!(
                 !tmp.path().join("log/argv").exists(),

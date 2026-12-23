@@ -833,8 +833,10 @@ Options:
     fn no_listing_is_source_none() {
         let reg = ProviderRegistry::builtin().unwrap();
         let (_, execution) = crate::execution::test_context();
+        let mut unlisted = reg.get("grok-cli").unwrap().clone();
+        unlisted.models = None;
         let list = list_models(
-            reg.get("gemini-cli").unwrap(),
+            &unlisted,
             &consented(),
             &SearchPaths::default(),
             None,

@@ -317,7 +317,6 @@
   "templates.builtin_meddic_description": "Qualification commerciale : indicateurs, responsable du budget, critères et processus de décision, difficultés et soutien interne.",
   "settings.providers.consent_sent_heading": "Ce qui est envoyé",
   "settings.providers.terms_server": "le serveur à l’URL de base configurée",
-  "settings.providers.terms_opencode": "le fournisseur de modèles configuré dans opencode",
   "settings_library.already_open": "Cette bibliothèque est déjà ouverte.",
   "settings_library.canceled": "Changement de bibliothèque annulé.",
   "settings_library.changes": "BroScribe redémarre à la fin de l’enregistrement et des tâches en arrière-plan. Choisissez une bibliothèque BroScribe existante ou un dossier vide pour en créer une. Le réglage Conserver l’audio s’applique aussi à cette bibliothèque.",

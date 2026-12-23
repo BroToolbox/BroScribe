@@ -53,8 +53,6 @@ use super::render::{
 };
 use crate::views::settings::{args, muted, outcome, reload_config, row};
 
-const AGY_CLI_ID: &str = "agy-cli";
-const GEMINI_CLI_ID: &str = "gemini-cli";
 const MODEL_CHOICE_DEFAULT: &str = " broscribe:default";
 const MODEL_CHOICE_OTHER: &str = " broscribe:other";
 const PURPOSE_LLM: &str = "llm";
@@ -67,15 +65,6 @@ fn is_llm_provider(row: &ProviderRow) -> bool {
 
 fn is_search_provider(row: &ProviderRow) -> bool {
     row.purpose.as_deref() == Some(PURPOSE_SEARCH)
-}
-
-fn hide_legacy_gemini_cli(row: &ProviderRow, agy_present: bool, config: &Config) -> bool {
-    agy_present
-        && row.id == GEMINI_CLI_ID
-        && row.not_installed()
-        && !row.enabled
-        && !row.consented
-        && config.provider(GEMINI_CLI_ID).is_none()
 }
 
 fn configured_model<'a>(config: &'a Config, id: &str) -> Option<&'a str> {
@@ -2107,16 +2096,15 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
     } else {
         Key::SettingsProvidersTermsAgent
     };
-    // Two stock entries describe their destination instead of naming a
+    // The HTTP entries describe their destination instead of naming a
     // company. Preserve all proper names and custom registry values.
+    let server = Key::SettingsProvidersTermsServer;
     let wording = |lang| {
-        let destination = [
-            Key::SettingsProvidersTermsServer,
-            Key::SettingsProvidersTermsOpencode,
-        ]
-        .into_iter()
-        .find(|key| i18n::t_in(Locale::EnUs, *key) == vendor)
-        .map_or(vendor, |key| i18n::t_in(lang, key));
+        let destination = if i18n::t_in(Locale::EnUs, server) == vendor {
+            i18n::t_in(lang, server)
+        } else {
+            vendor
+        };
         let mut text = i18n::fmt_in(
             lang,
             key,
@@ -2493,14 +2481,9 @@ impl Render for ProvidersView {
             ));
         }
         let rows = self.visible_rows(&config);
-        let all_summaries: Vec<_> = rows.iter().filter(|row| !is_search_provider(row)).collect();
-        let agy_present = all_summaries.iter().any(|row| row.id == AGY_CLI_ID);
-        let summaries: Vec<_> = all_summaries
-            .into_iter()
-            .filter(|row| !hide_legacy_gemini_cli(row, agy_present, &config))
-            .collect();
-        let (missing, available): (Vec<_>, Vec<_>) =
-            summaries.into_iter().partition(|row| row.not_installed());
+        let (missing, available): (Vec<_>, Vec<_>) = (rows.iter())
+            .filter(|row| !is_search_provider(row))
+            .partition(|row| row.not_installed());
 
         if self.shows_default_card() {
             group = group.child(self.render_default_summary_card(locale, &config, cx));
@@ -3362,7 +3345,6 @@ pub(crate) mod tests {
                 assert_ne!(shown, terms);
                 assert!(shown.contains(&entry.name));
                 let recipient = match entry.id.as_str() {
-                    "opencode-cli" => i18n::t_in(locale, Key::SettingsProvidersTermsOpencode),
                     "openai-http" | "openai-embeddings" => {
                         i18n::t_in(locale, Key::SettingsProvidersTermsServer)
                     }
@@ -5361,90 +5343,6 @@ pub(crate) mod tests {
         view.read_with(cx, |this, _| {
             assert!(this.other_model.is_none());
         });
-    }
-
-    #[gpui::test]
-    fn legacy_gemini_cli_hidden_only_when_agy_present_and_unconfigured(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = providers_state(cx, dir.path());
-
-        let render_names = |cx: &mut TestAppContext,
-                            providers_json: serde_json::Value,
-                            config: Config|
-         -> Vec<String> {
-            std::fs::write(
-                dir.path().join("providers.json"),
-                providers_json.to_string(),
-            )
-            .unwrap();
-            state.update(cx, |s, cx| s.set_config(config, cx));
-            let window = providers_window(cx, &state, ProviderScope::All);
-            let spoken = window
-                .update(cx, |this, window, cx| {
-                    this.show_missing = true;
-                    crate::ui::spoken_log::while_building(|| Render::render(this, window, cx)).1
-                })
-                .unwrap();
-            spoken
-                .into_iter()
-                .filter(|(id, role, _)| id.starts_with("provider-name-") && *role == Role::Label)
-                .map(|(id, _, _)| id)
-                .collect()
-        };
-
-        // Case 1: agy-cli present + gemini-cli not_installed & unconfigured -> gemini-cli hidden.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{AGY_CLI_ID}")));
-        assert!(!ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 2: agy-cli present + gemini-cli ready -> gemini-cli shown.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 3: agy-cli present + gemini-cli not_installed BUT configured in config.providers -> shown.
-        let mut cfg = Config::default();
-        cfg.providers
-            .insert(GEMINI_CLI_ID.into(), ProviderConfig::default());
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            cfg,
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 4: agy-cli absent + gemini-cli not_installed -> shown.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
     }
 
     #[gpui::test]

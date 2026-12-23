@@ -9980,8 +9980,14 @@ fn providers_models_lists_only_with_consent() {
     assert!(text.contains("g-2  (default)"), "{text}");
 
     // No listing for this provider: says so and runs nothing.
-    f.json(&["providers", "enable", "gemini-cli", "--accept"]);
-    let v = f.json(&["providers", "models", "gemini-cli"]);
+    std::fs::write(
+        f.data_dir().join("models.toml"),
+        "[[provider]]\nid = \"custom-cli\"\nname = \"Custom\"\nvendor = \"Nobody\"\n\
+         runtime = \"agent-cli\"\nbinary = \"custom\"\n",
+    )
+    .unwrap();
+    f.json(&["providers", "enable", "custom-cli", "--accept"]);
+    let v = f.json(&["providers", "models", "custom-cli"]);
     assert_eq!(v["source"], "none");
     assert_eq!(v["models"], serde_json::json!([]));
 
