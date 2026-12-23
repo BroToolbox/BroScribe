@@ -36,9 +36,9 @@ struct ParticipantArg {
 
 fn parse_participant(s: &str) -> Result<ParticipantArg> {
     let invalid = || {
-        Error::InvalidInput(format!(
-            "not a participant (expected \"Name <email>\", a name or an e-mail): {s:?}"
-        ))
+        Error::InvalidInput(
+            "not a participant (expected \"Name <email>\", a name or an e-mail)".into(),
+        )
     };
     let s = s.trim();
     if let Some((name, rest)) = s.split_once('<') {
@@ -897,7 +897,9 @@ mod tests {
             "Ana <ana@@example.com>",
             "Ana <<ana@example.com>>",
         ] {
-            assert!(parse_participant(bad).is_err(), "{bad}");
+            let error = parse_participant(bad).unwrap_err().to_string();
+            // It can reach a log: never the participant itself.
+            assert!(!error.contains("example.com"), "{error}");
         }
     }
 
