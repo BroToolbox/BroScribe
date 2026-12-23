@@ -81,16 +81,13 @@ impl Surface {
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
-        self.view.update(cx, |view, cx| {
-            view.pane = Pane::Actions;
-            view.advanced = due_today;
-            view.clear(window, cx);
-            if due_today {
-                view.filters.due = Due::Today;
-                view.filters.status = Status::Open;
-                view.filter_changed(false, cx);
-            }
-        });
+        let mut filters = Filters::default();
+        if due_today {
+            filters.due = Due::Today;
+            filters.status = Status::Open;
+        }
+        self.view
+            .update(cx, |view, cx| view.arrive(filters, due_today, window, cx));
     }
 
     pub(crate) fn show_linked(
@@ -100,15 +97,15 @@ impl Surface {
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
-        self.view.update(cx, |view, cx| {
-            view.pane = Pane::Actions;
-            // The meeting filter sits behind Filters.
-            view.advanced = meeting.is_some();
-            view.clear(window, cx);
-            view.filters.meeting = meeting;
-            view.filters.owner = owner;
-            view.filter_changed(false, cx);
-        });
+        // The meeting filter sits behind Filters.
+        let advanced = meeting.is_some();
+        let filters = Filters {
+            meeting,
+            owner,
+            ..Default::default()
+        };
+        self.view
+            .update(cx, |view, cx| view.arrive(filters, advanced, window, cx));
     }
 
     pub(crate) fn open_count(&self, cx: &gpui::App) -> Option<String> {
@@ -454,15 +451,38 @@ impl ActionsView {
     }
 
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filters = Filters::default();
+        self.set_filters(Filters::default(), window, cx);
+        self.focus_words(window, cx);
+    }
+
+    fn set_filters(&mut self, filters: Filters, window: &mut Window, cx: &mut Context<Self>) {
+        self.filters = filters;
         self.dates.update(cx, |date, cx| {
             date.set_date(kit::DateSelection::Range(None), window, cx)
         });
-        self.words.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
-        });
+        self.words
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.filter_changed(false, cx);
+    }
+
+    /// Another page opens Actions with these filters. The rows of the filters
+    /// before go at once, so a slow or failed read never shows them.
+    fn arrive(
+        &mut self,
+        filters: Filters,
+        advanced: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane = Pane::Actions;
+        self.advanced = advanced;
+        self.resume_focus = None;
+        self.results = None;
+        self.rows = Default::default();
+        for pane in &self.panes {
+            pane.list.reset(0);
+        }
+        self.set_filters(filters, window, cx);
     }
 
     fn read(&mut self, refresh: bool, debounce: bool, cx: &mut Context<Self>) {

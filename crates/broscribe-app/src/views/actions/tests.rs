@@ -10,7 +10,7 @@ use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
 use broscribe_platform::resolve_paths;
 use gpui::component::Root;
 use gpui::component::searchable_list::SearchableListItem as _;
-use gpui::{App, AppContext as _, TestAppContext, VisualTestContext, px, size};
+use gpui::{App, AppContext as _, Focusable as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
 use super::*;
@@ -1861,5 +1861,97 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
         assert_eq!(app.read(cx).route(), &Route::Actions);
         assert_eq!(view.filters.owner.as_ref(), Some(&person));
         assert_eq!(view.results.as_ref().unwrap().actions.len(), 2);
+    });
+}
+
+#[test]
+fn a_profile_cannot_complete_an_action_reassigned_to_someone_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, _, person) = seed(&lib, 0);
+    let complete = || {
+        let shown = items(&lib)
+            .into_iter()
+            .find(|a| a.meeting_id.as_ref() == Some(&meeting))
+            .unwrap();
+        let mut edit = Edit::toggle(&shown);
+        edit.owner = Some(person.clone());
+        edit
+    };
+    let undo = data::write(&lib, complete()).unwrap();
+    data::write(&lib, undo).unwrap();
+    let edit = complete();
+    ops::with_index(&lib, |tx, index| {
+        let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Kim Example");
+        tx.save_person(&other)?;
+        index.upsert_person(tx, &other)?;
+        let change = ops::ActionEdit {
+            owner: Some(other.id),
+            ..Default::default()
+        };
+        ops::edit_action(tx, index, &meeting, &edit.key.id, change)
+    })
+    .unwrap();
+    assert_eq!(
+        data::write(&lib, edit).err().unwrap().code(),
+        "action_changed"
+    );
+    assert!(items(&lib).iter().all(|a| a.status == ActionStatus::Open));
+}
+
+#[gpui::test]
+fn actions_opened_from_a_meeting_never_show_the_rows_of_the_one_before(cx: &mut TestAppContext) {
+    use crate::state::AppEvent;
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, _) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let open = |visual: &mut VisualTestContext, meeting: &MeetingId| {
+        app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
+        visual.run_until_parked();
+        app.update(visual, |_, cx| {
+            cx.emit(AppEvent::OpenLinkedActions {
+                meeting: Some(meeting.clone()),
+                owner: None,
+            })
+        });
+        visual.run_until_parked();
+    };
+    let shown = |visual: &VisualTestContext| {
+        view.read_with(visual, |view, _| {
+            view.results.as_ref().map(|results| {
+                results
+                    .actions
+                    .iter()
+                    .map(|a| a.meeting_id.clone().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    open(visual, &first);
+    assert_eq!(shown(visual), Some(vec![first.clone()]));
+    // The next read fails: its error stands alone.
+    std::fs::remove_dir_all(lib.root().join(".index")).unwrap();
+    open(visual, &second);
+    assert_eq!(shown(visual), None);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("actions-read-error");
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("Calibrate compass"))
+        );
+    });
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    click(visual, "actions-retry", gpui::Role::Button);
+    visual.run_until_parked();
+    assert_eq!(shown(visual), Some(vec![second]));
+    visual.update(|window, cx| {
+        let words = view.read(cx).words.clone();
+        assert!(words.read(cx).focus_handle(cx).contains_focused(window, cx));
     });
 }

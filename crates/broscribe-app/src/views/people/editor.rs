@@ -457,6 +457,7 @@ impl PeopleView {
         self.record_after_forget = false;
         self.undo = None;
         self.identity_undo = None;
+        self.action_outcome = None;
         self.editor_generation += 1;
         let mut subscriptions: Vec<_> = [&name, &emails, &company, &role, &aliases]
             .into_iter()
@@ -685,11 +686,9 @@ impl PeopleView {
                     self.editor = None;
                     self.message = Some(PeopleMessage::Saved(saved_name));
                     self.message_kind = StatusKind::Done;
-                    self.undo =
-                        undo_id.map(|undo_id| Self::offer_undo(person.clone(), undo_id, cx));
-                    if self.undo.is_some() {
-                        self.identity_undo = None;
-                        self.own_voice_undo = None;
+                    if let Some(undo_id) = undo_id {
+                        self.drop_undo_offers();
+                        self.undo = Some(Self::offer_undo(person.clone(), undo_id, cx));
                     }
                 }
                 self.reload(cx);

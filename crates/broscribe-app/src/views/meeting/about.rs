@@ -166,7 +166,7 @@ impl MeetingView {
                 .items_center()
                 .gap(kit::SPACE_2)
                 .child(count)
-                .child(kit::focus_target(kit::text_action(
+                .child(kit::text_action(
                     "meeting-open-actions",
                     i18n::t(Key::PeopleListAllActions, cx),
                     cx,
@@ -179,7 +179,7 @@ impl MeetingView {
                             })
                         });
                     },
-                ))),
+                )),
         )
     }
 

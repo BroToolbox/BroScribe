@@ -2040,6 +2040,7 @@ pub struct PeopleView {
     action_write: Option<Task<()>>,
     /// The last status change on this profile, and its Undo.
     action_outcome: Option<(StatusKind, Key, Option<ActionEdit>)>,
+    action_undo_focus: FocusHandle,
     more: kit::KitPopover,
     more_focus: FocusHandle,
     more_action_focus: FocusHandle,
@@ -2218,7 +2219,9 @@ impl PeopleView {
             &self.identity_undo,
             Some(IdentityUndo::Ready { person, .. }) if self.selected.as_ref() == Some(person)
         );
-        (self.undo.as_ref().is_some_and(|undo| !undo.running) || has_identity_undo)
+        (self.undo.as_ref().is_some_and(|undo| !undo.running)
+            || has_identity_undo
+            || self.action_undo().is_some())
             && self.detail_focus.contains_focused(window, cx)
     }
 
@@ -2365,6 +2368,7 @@ impl PeopleView {
                     }
                     this.own_voice_undo = None;
                     this.identity_undo = None;
+                    this.action_outcome = None;
                     if this.undo.take().is_some()
                         && matches!(this.message, Some(PeopleMessage::Saved(_)))
                     {
@@ -2453,6 +2457,7 @@ impl PeopleView {
             actions_expanded: false,
             action_write: None,
             action_outcome: None,
+            action_undo_focus: cx.focus_handle(),
             more,
             more_focus,
             more_action_focus: cx.focus_handle(),
@@ -2741,13 +2746,10 @@ impl PeopleView {
         self.confirm = None;
         self.message = None;
         self.record_after_forget = false;
-        self.own_voice_undo = None;
+        self.drop_undo_offers();
         self.show_kept_checks = false;
-        self.identity_undo = None;
         self.samples_expanded = false;
         self.actions_expanded = false;
-        self.action_outcome = None;
-        self.undo = None;
         self.pending_selection = None;
         self.directory.open = false;
         self.directory.reset();
@@ -2803,6 +2805,7 @@ impl PeopleView {
             self.single_detail = false;
         }
         self.editor = None;
+        self.action_outcome = None;
         self.list_action_on_load = None;
         self.directory.open = false;
         if self.more.is_open(cx) {
@@ -3388,29 +3391,57 @@ impl PeopleView {
     }
 
     /// Completes an assigned action, or undoes that, as Today and Actions do.
-    fn save_action(&mut self, edit: ActionEdit, undo: bool, cx: &mut Context<Self>) {
-        if self.action_write.is_some() {
+    /// `last`: no row takes its place, so keyboard focus moves on to Undo.
+    fn save_action(
+        &mut self,
+        edit: ActionEdit,
+        undo: bool,
+        last: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity_busy() {
             return;
         }
-        let person = self.selected.clone();
+        let focus_undo = last && self.detail_focus.contains_focused(window, cx);
+        let previous = self.action_undo().cloned();
         let lib = self.state.read(cx).library().clone();
         self.action_outcome = Some((StatusKind::Pending, Key::CommonSaving, None));
-        let job = cx.background_spawn(async move { (actions::write(&lib, edit.clone()), edit) });
-        self.action_write = Some(cx.spawn(async move |weak, cx| {
-            let (result, edit) = job.await;
-            let _ = weak.update(cx, |view, cx| {
+        let job = cx.background_spawn(async move { actions::write(&lib, edit) });
+        self.action_write = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
                 view.action_write = None;
-                if view.selected == person {
+                // Leaving the profile ended this receipt.
+                if view.action_outcome.is_some() {
                     view.action_outcome = Some(match result {
-                        Ok(_) if undo => (StatusKind::Done, Key::ActionsReopened, None),
-                        Ok(reverse) => (StatusKind::Done, Key::ActionsMarkedDone, Some(reverse)),
+                        Ok(reverse) => {
+                            view.drop_undo_offers();
+                            if undo {
+                                if view.action_undo_focus.is_focused(window) {
+                                    view.detail_focus.focus(window, cx);
+                                }
+                                (StatusKind::Done, Key::ActionsReopened, None)
+                            } else {
+                                if focus_undo && view.editor.is_none() {
+                                    view.action_undo_focus.focus(window, cx);
+                                }
+                                (StatusKind::Done, Key::ActionsMarkedDone, Some(reverse))
+                            }
+                        }
                         Err(error) => match actions::published_warning(&error) {
-                            Some(key) => (StatusKind::Attention, key, None),
+                            Some(key) => {
+                                view.drop_undo_offers();
+                                (StatusKind::Attention, key, None)
+                            }
+                            // Nothing was written: the last completion can
+                            // still be undone, a refused Undo only if the
+                            // library was busy.
                             None => (
                                 StatusKind::Failed,
                                 actions::failure_key(&error),
-                                // Undo can only be repeated if nothing was written.
-                                (undo && matches!(error, Error::LibraryBusy(_))).then_some(edit),
+                                previous
+                                    .filter(|_| !undo || matches!(error, Error::LibraryBusy(_))),
                             ),
                         },
                     });
@@ -3440,8 +3471,23 @@ impl PeopleView {
 
     // ---- voice samples and kept identifications ----
 
+    /// An identity or action write, or an Undo of one, is running.
     pub(super) fn identity_busy(&self) -> bool {
-        self.identity_action_busy || matches!(self.identity_undo, Some(IdentityUndo::Replaying(_)))
+        self.identity_action_busy
+            || self.action_write.is_some()
+            || matches!(self.identity_undo, Some(IdentityUndo::Replaying(_)))
+    }
+
+    /// Only the newest change on a profile offers Undo.
+    pub(super) fn drop_undo_offers(&mut self) {
+        self.undo = None;
+        self.own_voice_undo = None;
+        self.identity_undo = None;
+        self.action_outcome = None;
+    }
+
+    pub(super) fn action_undo(&self) -> Option<&ActionEdit> {
+        self.action_outcome.as_ref()?.2.as_ref()
     }
 
     fn run_identity_action(
@@ -3477,8 +3523,7 @@ impl PeopleView {
                 match result {
                     Ok(done) => {
                         if let Some((edit, label, undone_message, undo_fail_prefix)) = done.undo {
-                            view.undo = None;
-                            view.own_voice_undo = None;
+                            view.drop_undo_offers();
                             view.identity_undo = Some(IdentityUndo::Ready {
                                 person: person_id.clone(),
                                 label,

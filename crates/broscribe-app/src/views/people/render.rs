@@ -766,7 +766,7 @@ impl PeopleView {
                     .iter()
                     .take(shown)
                     .enumerate()
-                    .map(|(i, item)| self.person_action(i, item, cx)),
+                    .map(|(i, item)| self.person_action(i, i + 1 == items.len(), item, cx)),
             ),
         };
         let card = card.children(self.action_outcome.as_ref().map(|(kind, key, undo)| {
@@ -783,15 +783,17 @@ impl PeopleView {
                 ))
                 .children(undo.clone().map(|edit| {
                     let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
-                    kit::focus_target(
-                        kit::text_action(
-                            "person-action-undo",
-                            i18n::t(Key::ActionsUndo, cx),
-                            cx,
-                            move |this: &mut Self, _, cx| this.save_action(edit.clone(), true, cx),
-                        )
-                        .accessibility_label(label),
+                    kit::text_action(
+                        "person-action-undo",
+                        i18n::t(Key::ActionsUndo, cx),
+                        cx,
+                        move |this: &mut Self, window, cx| {
+                            this.save_action(edit.clone(), true, false, window, cx)
+                        },
                     )
+                    .accessibility_label(label)
+                    .disabled(self.identity_busy())
+                    .track_focus(&self.action_undo_focus)
                 }))
         }));
         card.when(count.is_some_and(|n| n > INITIAL), |card| {
@@ -827,22 +829,23 @@ impl PeopleView {
         ))
     }
 
-    fn person_action(&self, i: usize, item: &ActionItem, cx: &Context<Self>) -> Div {
+    fn person_action(&self, i: usize, last: bool, item: &ActionItem, cx: &Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let today = chrono::Local::now().date_naive();
-        let edit = ActionEdit::toggle(item);
+        let mut edit = ActionEdit::toggle(item);
+        edit.owner = self.selected.clone();
         // Until the list is read again its rows may show the previous status.
         let checkbox = kit::Checkbox::new(("person-action-done", i))
             .checked(false)
-            .disabled(self.action_write.is_some() || self.detail_loading)
+            .disabled(self.identity_busy() || self.detail_loading)
             .accessibility_label(i18n::fmt(
                 Key::ActionsDoneNamed,
                 &[("text", &item.text)],
                 cx,
             ))
-            .on_change(
-                cx.listener(move |this, _, _, cx| this.save_action(edit.clone(), false, cx)),
-            );
+            .on_change(cx.listener(move |this, _, window, cx| {
+                this.save_action(edit.clone(), false, last, window, cx)
+            }));
         let due = item.due.map(|day| {
             let overdue = day < today;
             let (mut shown, spoken) = due_in(locale, day, today, overdue);
@@ -858,30 +861,28 @@ impl PeopleView {
         });
         let meeting = item.meeting_id.clone().map(|id| {
             let title = actions::meeting_title(item.meeting_title.as_deref(), locale);
-            kit::focus_target(
-                kit::design_button(
-                    ("person-action-meeting", i),
-                    title.to_owned(),
-                    kit::ActionStyle {
-                        variant: kit::ActionVariant::Link,
-                        size: kit::ActionSize::Small,
-                        ..Default::default()
-                    },
-                    cx,
-                    move |this: &mut Self, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.open_meeting(id.clone(), cx))
-                    },
-                )
-                .text_color(cx.theme().muted_foreground)
-                .tooltip(i18n::t(Key::ActionsOpenMeeting, cx)),
+            kit::design_button(
+                ("person-action-meeting", i),
+                title.to_owned(),
+                kit::ActionStyle {
+                    variant: kit::ActionVariant::Link,
+                    size: kit::ActionSize::Small,
+                    ..Default::default()
+                },
+                cx,
+                move |this: &mut Self, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.open_meeting(id.clone(), cx))
+                },
             )
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(i18n::t(Key::ActionsOpenMeeting, cx))
         });
         div()
             .flex()
             .items_start()
             .gap(kit::SPACE_2)
-            .child(kit::focus_target(checkbox))
+            .child(checkbox)
             .child(
                 kit::stack()
                     .flex_1()
@@ -926,8 +927,14 @@ impl PeopleView {
             .debug_selector(|| "person-detail-viewport".into())
             .track_focus(&self.detail_focus)
             .key_context("PeopleDetail")
-            .on_action(cx.listener(|this, _: &Undo, _, cx| {
-                if this.editor.is_none() && !this.identity_busy() && this.undo.is_some() {
+            .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                if this.editor.is_none()
+                    && !this.identity_busy()
+                    && let Some(edit) = this.action_undo().cloned()
+                {
+                    this.save_action(edit, true, false, window, cx);
+                    cx.stop_propagation();
+                } else if this.editor.is_none() && !this.identity_busy() && this.undo.is_some() {
                     this.undo_edit(cx);
                     cx.stop_propagation();
                 } else if this.editor.is_none()

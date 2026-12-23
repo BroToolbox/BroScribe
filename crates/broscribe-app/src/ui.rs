@@ -544,17 +544,18 @@ impl MainWindow {
                     if let crate::state::AppEvent::OpenTodayActions { due_today } = event
                         && matches!(this.state.read(cx).route(), Route::Today)
                     {
+                        // Filters first: showing the page then reads once.
+                        this.actions.show_today(*due_today, window, cx);
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions.show_today(*due_today, window, cx);
                     }
                     if let crate::state::AppEvent::OpenLinkedActions { meeting, owner } = event {
+                        this.actions
+                            .show_linked(meeting.clone(), owner.clone(), window, cx);
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions
-                            .show_linked(meeting.clone(), owner.clone(), window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
                         && matches!(this.state.read(cx).route(), Route::Actions | Route::Today)
