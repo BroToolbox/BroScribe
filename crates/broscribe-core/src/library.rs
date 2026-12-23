@@ -1000,6 +1000,14 @@ impl Library {
         }
     }
 
+    /// [`Self::load_voiceprints`] to change and save them. A save goes to the
+    /// person the file names, so one that names somebody else is refused.
+    pub fn load_own_voiceprints(&self, id: &PersonId) -> Result<Voiceprints> {
+        let voiceprints = self.load_voiceprints(id)?;
+        crate::ops::validate_voiceprints_owner(id, &voiceprints)?;
+        Ok(voiceprints)
+    }
+
     /// Counts a person's stored voiceprints without allocating base64 vectors,
     /// using the same schema-version default and field validation as
     /// [`Self::voiceprint_summary`].
@@ -2544,8 +2552,7 @@ impl WriteTx<'_> {
         person: &PersonId,
         prints: Vec<Voiceprint>,
     ) -> Result<Voiceprints> {
-        let mut vps = self.lib.load_voiceprints(person)?;
-        crate::ops::validate_voiceprints_owner(person, &vps)?;
+        let mut vps = self.lib.load_own_voiceprints(person)?;
         vps.upsert(prints);
         self.save_voiceprints(&vps)?;
         Ok(vps)

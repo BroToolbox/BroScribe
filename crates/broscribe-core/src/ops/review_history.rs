@@ -2937,6 +2937,11 @@ impl ReviewEdit {
             }
             profiles.insert(id.clone(), profile);
         }
+        if self.merge.is_none() {
+            for id in self.meetings.keys() {
+                super::check_sample_owners(&lib, &originals[id])?;
+            }
+        }
         // A restored caption can make a group member count as confirmed.
         // Validate the profiles replay will publish, including withdrawals,
         // before writing any of them.
@@ -3049,7 +3054,7 @@ impl ReviewEdit {
             }
         }
         for (person_id, drop_ids) in &self.pending_sample_withdrawals {
-            let mut vps = lib.load_voiceprints(person_id)?;
+            let mut vps = lib.load_own_voiceprints(person_id)?;
             for vp in &vps.embeddings {
                 if drop_ids.contains(&vp.id) {
                     models.insert(vp.model.clone());

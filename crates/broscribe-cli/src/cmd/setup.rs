@@ -653,7 +653,7 @@ fn enroll_me(
                 }
             })
             .collect();
-        let before = tx.library().load_voiceprints(&me.id)?;
+        let before = tx.library().load_own_voiceprints(&me.id)?;
         let mut voiceprints = before.clone();
         voiceprints.upsert(prints);
         ops::cap_confirmed_voiceprints(&mut voiceprints, &model)?;

@@ -2658,7 +2658,7 @@ pub(crate) fn write_caption_names(
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
-        if prints.explicitly_removed(print) {
+        if !ops::voiceprints_match(person, &prints) || prints.explicitly_removed(print) {
             continue;
         }
         prints.upsert(vec![print.clone()]);

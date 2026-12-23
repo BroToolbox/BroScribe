@@ -1205,7 +1205,7 @@ fn enroll_passage(
         let (me, _) = upsert_me(tx, index, input.name, input.emails)?;
         let person_dir = tx.library().person_dir(&me.id);
         // Redo: earlier passage enrollments and kept passages go.
-        let before = tx.library().load_voiceprints(&me.id)?;
+        let before = tx.library().load_own_voiceprints(&me.id)?;
         let mut vps = before.clone();
         let mut affected_models = std::collections::BTreeSet::from([model.clone()]);
         vps.embeddings.retain(|e| {

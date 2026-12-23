@@ -258,13 +258,14 @@ pub fn drop_member_auto_samples(
     meeting: &Meeting,
     members: &[SpeakerId],
 ) -> Result<()> {
-    for &m in members {
-        let Some(s) = meeting.speaker(m) else {
-            continue;
-        };
-        let (Assignment::Auto, Some(person)) = (s.assignment, &s.person_id) else {
-            continue;
-        };
+    let named: Vec<_> = members
+        .iter()
+        .filter_map(|&m| meeting.speaker(m))
+        .filter(|s| s.assignment == Assignment::Auto)
+        .filter_map(|s| Some((s.id, s.person_id.as_ref()?)))
+        .collect();
+    super::check_voiceprint_owners(tx.library(), named.iter().map(|&(_, person)| person))?;
+    for (m, person) in named {
         let auto_id = super::weak_sample(meeting, m, person)?.map(|v| v.id);
         let mut prints = tx.library().load_voiceprints(person)?;
         let before = prints.embeddings.len();

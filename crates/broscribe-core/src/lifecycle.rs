@@ -3352,6 +3352,7 @@ fn meeting_samples(lib: &Library, id: &MeetingId) -> Result<(LearnedSamples, BTr
             })
             .collect();
         if !ids.is_empty() {
+            crate::ops::validate_voiceprints_owner(&person, &prints)?;
             samples.push((person, ids));
         }
     }
@@ -3415,6 +3416,13 @@ fn plan_discard_samples(
             true
         });
         if prints.embeddings.len() != before {
+            if let Err(e) = crate::ops::validate_voiceprints_owner(&person, &prints) {
+                removal.failed(
+                    &e,
+                    &lib.person_dir(&person).join(crate::paths::VOICEPRINTS_JSON),
+                );
+                continue;
+            }
             updates.push(prints);
         }
     }

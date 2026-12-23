@@ -125,7 +125,7 @@ fn preview_person_merge_with_clips(
     let index = Index::open_unmigrated(lib.root())?;
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
-        let prints = lib.load_voiceprints(id)?;
+        let prints = lib.load_own_voiceprints(id)?;
         let sample = super::reference_sample(&prints, id, Some(model));
         let meetings: BTreeSet<_> = index
             .person_meeting_candidates(id)?
@@ -365,7 +365,10 @@ fn visit_duplicates(
         {
             continue;
         }
-        if let Some(voice) = duplicate_voice(id.clone(), read_prints(lib, &id)?, model)? {
+        let prints = read_prints(lib, &id)?;
+        if super::voiceprints_match(&id, &prints)
+            && let Some(voice) = duplicate_voice(id, prints, model)?
+        {
             voices.push(voice);
         }
     }

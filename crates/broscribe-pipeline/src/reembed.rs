@@ -104,6 +104,9 @@ fn reembed_in(
             continue;
         }
         let vps = lib.load_voiceprints(&person.id)?;
+        if !ops::voiceprints_match(&person.id, &vps) {
+            continue;
+        }
         let have: BTreeSet<&str> = vps
             .embeddings
             .iter()

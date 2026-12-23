@@ -816,6 +816,46 @@ pub fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Re
     Ok(())
 }
 
+/// For scans that can go on without this profile: `false`, logged, when its
+/// voiceprints name another person.
+pub fn voiceprints_match(person: &PersonId, prints: &Voiceprints) -> bool {
+    let owned = prints.person_id == *person;
+    if !owned {
+        tracing::warn!(
+            person = %person,
+            owner = %prints.person_id,
+            "skipping voiceprints whose embedded person_id belongs to a different profile"
+        );
+    }
+    owned
+}
+
+/// Checks every profile that can lose line or live samples when `meeting`
+/// changes ([`Library::load_own_voiceprints`]). An edit calls it before its
+/// first write, so a refusal never leaves only some profiles changed.
+pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
+    let lines = meeting
+        .utterance_people
+        .iter()
+        .filter(|line| line.live_decision.is_none())
+        .map(|line| &line.person_id);
+    let live = meeting
+        .speakers
+        .iter()
+        .filter_map(|s| s.live_promotion.as_ref().map(|p| &p.person_id));
+    check_voiceprint_owners(lib, lines.chain(live))
+}
+
+fn check_voiceprint_owners<'a>(
+    lib: &Library,
+    people: impl IntoIterator<Item = &'a PersonId>,
+) -> Result<()> {
+    for person in people.into_iter().collect::<BTreeSet<_>>() {
+        lib.load_own_voiceprints(person)?;
+    }
+    Ok(())
+}
+
 /// Observed on-disk candidate snapshot of a source meeting consulted while
 /// validating `Captions` / `UiActivity` voiceprints.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -925,12 +965,7 @@ fn load_person_samples_inner(
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
     for person in lib.list_people()? {
         let mut vps = lib.load_voiceprints(&person.id)?;
-        if vps.person_id != person.id {
-            tracing::warn!(
-                person = %person.id,
-                owner = %vps.person_id,
-                "skipping voiceprints whose embedded person_id belongs to a different profile"
-            );
+        if !voiceprints_match(&person.id, &vps) {
             continue;
         }
         vps.embeddings.retain(|vp| vp.model == model);
@@ -2339,6 +2374,7 @@ pub fn reject_suggestion(
         });
     }
     let retention = if changed {
+        lib.load_own_voiceprints(&rejected)?;
         if !separated.is_empty() {
             let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }
@@ -6350,6 +6386,9 @@ pub fn migrate_sample_speakers(
     let mut changed = 0;
     for person in tx.library().list_people()? {
         let mut vps = tx.library().load_voiceprints(&person.id)?;
+        if !voiceprints_match(&person.id, &vps) {
+            continue;
+        }
         let mut dirty = false;
         let mut relearn = BTreeSet::new();
         vps.embeddings.retain_mut(|e| {
