@@ -333,3 +333,46 @@ fn one_meetings_actions_are_only_its_own() {
     assert_eq!(ids(Some(M1)), ["a1"]);
     assert!(ids(Some("m-00dead")).is_empty());
 }
+
+#[test]
+fn last_shared_meeting_needs_most_of_the_people_and_a_finished_meeting() {
+    use crate::schema::{ActionStatus, ProcessingStatus};
+    let (_tmp, lib) = setup();
+    let mut ms = related_meetings();
+    let action = |id: &str, status: ActionStatus| serde_json::json!({"id": id, "text": format!("Synthetic {id}"), "status": status});
+    ms[0].enrichment = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "synthetic", "created_at": "2026-11-10T14:00:00Z",
+            "actions": [
+                action("a1", ActionStatus::Done),
+                action("a2", ActionStatus::Open),
+                action("a3", ActionStatus::Open),
+                action("a4", ActionStatus::Open),
+            ],
+        }))
+        .unwrap(),
+    );
+    save(&lib, &ms);
+    rebuild(&lib);
+    let last = |people: &[&str]| {
+        let people = people.iter().map(|person| pid(person)).collect();
+        reader(&lib).last_shared_meeting(&people, 2).unwrap()
+    };
+    let id = |people: &[&str]| last(people).map(|last| last.meeting_id);
+    assert_eq!(id(&[BRUNO]), Some(mid(M2)));
+    // M2 is newer, but there Ana is only a live name waiting for review.
+    let shared = last(&[ANA, BRUNO]).unwrap();
+    assert_eq!(shared.meeting_id, mid(M1));
+    assert_eq!(shared.title.as_deref(), Some("Roadmap review"));
+    let open: Vec<_> = shared.open_actions.iter().map(|a| &*a.action_id).collect();
+    assert_eq!(open, ["a2", "a3"]);
+    // Half of the people is not most of them; three of four is.
+    assert_eq!(id(&[CAIO, "p-dddddd"]), None);
+    assert_eq!(id(&[ANA, BRUNO, CAIO, "p-dddddd"]), Some(mid(M1)));
+    assert_eq!(id(&[]), None);
+
+    ms[1].processing.status = ProcessingStatus::Provisional;
+    save(&lib, &ms);
+    rebuild(&lib);
+    assert_eq!(id(&[BRUNO]), Some(mid(M1)));
+}

@@ -340,6 +340,15 @@ pub struct PersonMeetingCandidate {
     pub relations: Vec<PersonRelation>,
 }
 
+/// [`Index::last_shared_meeting`]'s answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedMeeting {
+    pub meeting_id: MeetingId,
+    pub title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+    pub open_actions: Vec<super::ActionItem>,
+}
+
 /// Turns user text into a safe FTS5 query: each whitespace-separated term is
 /// quoted (inner `"` doubled) and the terms are joined by `AND`, so operators,
 /// `*`, `-`, `^`, column filters and parentheses are plain text. Terms without
@@ -3480,6 +3489,64 @@ impl Index {
             .collect())
     }
 
+    fn require_relations(&self) -> Result<()> {
+        if !self.relations_ready()? {
+            return Err(Error::Schema(
+                "the index predates its person relations; run `broscribe index rebuild`".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The newest finished meeting that more than half of `people` spoke in or were invited
+    /// to, with its first `actions` open actions. Refused like
+    /// [`Self::person_meeting_candidates`] while the index lacks person relations.
+    pub fn last_shared_meeting(
+        &self,
+        people: &BTreeSet<PersonId>,
+        actions: usize,
+    ) -> Result<Option<SharedMeeting>> {
+        self.read_snapshot_without_vectors(|| {
+            self.require_relations()?;
+            let sql = format!(
+                "SELECT m.id, m.title, m.started_at
+                 FROM person_meetings r JOIN {} m ON m.id = r.meeting_id
+                 WHERE r.person_id IN ({}) AND r.relation != 'live_review'
+                   AND m.processing_status != 'provisional'
+                 GROUP BY m.id HAVING 2 * count(DISTINCT r.person_id) > {}
+                 ORDER BY m.started_unix DESC, m.id LIMIT 1",
+                self.dated_meetings(),
+                vec!["?"; people.len()].join(","),
+                people.len(),
+            );
+            let row: Option<(String, Option<String>, String)> = self
+                .conn
+                .query_row(
+                    &sql,
+                    params_from_iter(people.iter().map(PersonId::as_str)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            let Some((id, title, started_at)) = row else {
+                return Ok(None);
+            };
+            let meeting_id = meeting_id(&id)?;
+            let open_actions = self.list_actions(&super::ActionQuery {
+                meeting: Some(meeting_id.clone()),
+                status: Some(crate::schema::ActionStatus::Open),
+                limit: Some(actions),
+                ..Default::default()
+            })?;
+            Ok(Some(SharedMeeting {
+                meeting_id,
+                title,
+                started_at: timestamp(&started_at)?,
+                open_actions,
+            }))
+        })
+    }
+
     /// Like [`Self::person_meeting_candidates`], also returning each
     /// meeting's indexed relative `dir` so canonical readers can open
     /// candidates directly without walking the whole library tree.
@@ -3488,11 +3555,7 @@ impl Index {
         id: &PersonId,
     ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
-            if !self.relations_ready()? {
-                return Err(Error::Schema(
-                    "the index predates its person relations; run `broscribe index rebuild`".into(),
-                ));
-            }
+            self.require_relations()?;
             let meetings = self.dated_meetings();
             let rows: Vec<(String, String, String, String)> = {
                 let mut stmt = self

@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
+
+use broscribe_core::PersonId;
 use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_integrations::calendar::upcoming::UpcomingEvent;
 use chrono::{Local, Utc};
 use gpui::component::ActiveTheme as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, AppContext as _, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    Role, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use super::{body, caption, column, label, row, section};
@@ -16,7 +19,9 @@ use crate::ui::kit::{
 };
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, format, text_line};
-use crate::views::today::{Calendar, Feedback, TodayView, data::attendee_hue};
+use crate::views::actions::data::meeting_title;
+use crate::views::today::data::{attendee_hue, last_time};
+use crate::views::today::{Calendar, Feedback, TodayView};
 
 impl Calendar {
     fn upcoming(&self, now: chrono::DateTime<Utc>) -> impl Iterator<Item = &UpcomingEvent> {
@@ -56,7 +61,8 @@ impl TodayView {
         }
     }
 
-    pub(super) fn sync_invitee_focus(&mut self, cx: &mut Context<Self>) {
+    /// Follows the next meeting: a focus target per matched guest, and "Last time" for them.
+    pub(super) fn sync_next(&mut self, cx: &mut Context<Self>) {
         let mut old = std::mem::take(&mut self.invitee_focus);
         let next = self.calendar.upcoming(Utc::now()).next();
         self.invitee_focus = next
@@ -68,6 +74,68 @@ impl TodayView {
                 (key, focus)
             })
             .collect();
+        // The rows, once read, prove that the index is current for this library version.
+        let guests = next.map(known_guests).filter(|guests| !guests.is_empty());
+        let version = self.library_version.clone();
+        let wanted = version.filter(|_| self.rows.is_some()).zip(guests);
+        if self.library_read.is_some() || wanted == self.last_time_for {
+            return;
+        }
+        self.last_time_for = wanted.clone();
+        self.last_time_read = wanted.map(|(_, guests)| {
+            let lib = self.state.read(cx).library().clone();
+            let known = guests.clone();
+            let read = cx.background_spawn(async move { last_time(&lib, known) });
+            cx.spawn(async move |view, cx| {
+                let last = read.await.unwrap_or_else(|error| {
+                    tracing::warn!(code = error.code(), "reading the last shared meeting");
+                    None
+                });
+                let _ = view.update(cx, |view, cx| {
+                    view.last_time = last.map(|last| (guests, last));
+                    cx.notify();
+                });
+            })
+        });
+    }
+
+    fn last_time(&self, event: &UpcomingEvent, cx: &Context<Self>) -> Option<Div> {
+        let (guests, last) = self.last_time.as_ref()?;
+        if self.rows.is_none() || *guests != known_guests(event) {
+            return None;
+        }
+        let locale = i18n::locale(cx);
+        let title = meeting_title(last.title.as_deref(), locale);
+        let date = format::local_date_in(locale, &last.started_at);
+        let id = last.meeting_id.clone();
+        let link = kit::text_action(
+            "today-last-time",
+            i18n::fmt(Key::TodayLastTime, &[("title", title), ("date", &date)], cx),
+            cx,
+            move |view, _, cx| view.open_meeting(id.clone(), cx),
+        );
+        let actions = last.open_actions.iter().enumerate().map(|(ix, item)| {
+            let text = match self.owner_label(item, locale) {
+                Some(owner) => format!("{} · {owner}", item.text),
+                None => item.text.clone(),
+            };
+            caption(("today-last-action", ix), text, cx).role(Role::ListItem)
+        });
+        let open = i18n::t(Key::TodayLastTimeOpen, cx);
+        Some(
+            column(kit::SPACE_1)
+                .items_start()
+                .child(kit::focus_target(link))
+                .when(!last.open_actions.is_empty(), |el| {
+                    el.child(caption("today-last-open", open, cx)).child(
+                        column(kit::SPACE_1)
+                            .id("today-last-actions")
+                            .role(Role::List)
+                            .aria_label(open)
+                            .children(actions),
+                    )
+                }),
+        )
     }
 
     /// Slot 0 is the next event; earlier ones that are still running follow.
@@ -408,6 +476,7 @@ impl TodayView {
                             })
                             .children(attendees),
                     )
+                    .children(self.last_time(first, cx))
                     .child(policy)
                     .children(card.map(line)),
             )
@@ -538,6 +607,12 @@ impl TodayView {
             cx,
         )
     }
+}
+
+/// The people the agent matched to this event's invitees, without the user.
+fn known_guests(event: &UpcomingEvent) -> BTreeSet<PersonId> {
+    let others = event.attendees.iter().filter(|a| !a.attendee.is_self);
+    others.filter_map(|a| a.person_id.clone()).collect()
 }
 
 fn event_title<'a>(event: &'a UpcomingEvent, cx: &App) -> &'a str {

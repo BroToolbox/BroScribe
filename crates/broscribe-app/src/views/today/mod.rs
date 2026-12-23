@@ -5,7 +5,7 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -464,6 +464,10 @@ pub(crate) struct TodayView {
     next_focus: FocusHandle,
     /// By place and person: two invitees can be the same person.
     invitee_focus: HashMap<(usize, PersonId), FocusHandle>,
+    /// The last meeting with the next event's known guests, which it is shown for.
+    last_time: Option<(BTreeSet<PersonId>, broscribe_core::index::SharedMeeting)>,
+    last_time_for: Option<(LibraryVersion, BTreeSet<PersonId>)>,
+    last_time_read: Option<Task<()>>,
     /// The meeting link the browser could not open.
     join_failed: Option<String>,
     policy_feedback: Option<(String, Feedback)>,
@@ -554,6 +558,9 @@ impl TodayView {
             policy_target: None,
             next_focus: cx.focus_handle(),
             invitee_focus: HashMap::new(),
+            last_time: None,
+            last_time_for: None,
+            last_time_read: None,
             join_failed: None,
             policy_feedback: None,
             policy_opener,

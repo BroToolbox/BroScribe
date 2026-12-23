@@ -482,6 +482,11 @@ opens through `BrowserLauncher`, and only while the current snapshot still
 holds it. A failure shows an alert without the link, which can contain the
 meeting's password. A guest the agent matched to one person opens that person.
 Other guests and the user stay labels; Today never matches by the shown name.
+“Last time” links the newest finished meeting that more than half of the next
+event's known guests spoke in or were invited to, with up to three of its open
+actions. It is one index read off the UI thread, repeated when those guests or
+the library change. Without such a meeting nothing is shown. It does not prove
+that the meeting was an earlier occurrence of the same event.
 Changing a recording policy affects the selected
 occurrence. The save message confirms the preference. The agenda shows the
 effective recording policy from the latest snapshot. Needs you shows counts

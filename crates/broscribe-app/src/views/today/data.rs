@@ -1,10 +1,10 @@
 //! Bounded library reads and display data for Today.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::{
-    ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery,
+    ActionItem, CursorRequest, Index, IndexDatabase, MeetingHit, SearchQuery, SharedMeeting,
 };
 use broscribe_core::render::PeopleLookup;
 use broscribe_core::schema::{Meeting, Person};
@@ -19,6 +19,7 @@ pub(super) const RECENT_LIMIT: usize = 6;
 pub(super) const NEEDS_LIMIT: usize = 4;
 const PREVIEW_CHARS: usize = 220;
 const ACTION_PREVIEW_LIMIT: usize = 5;
+const LAST_TIME_ACTIONS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct LibraryRows {
@@ -362,6 +363,21 @@ fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
         due_count: today.len(),
         today,
     })
+}
+
+/// The newest meeting shared with most of the next event's known guests.
+pub(super) fn last_time(
+    lib: &Library,
+    mut guests: BTreeSet<PersonId>,
+) -> Result<Option<SharedMeeting>> {
+    // The calendar can miss that an invitee is the user, who is in every meeting.
+    if let Some(me) = lib.self_person()? {
+        guests.remove(&me.id);
+    }
+    if guests.is_empty() {
+        return Ok(None);
+    }
+    Index::open_for_actions(lib)?.last_shared_meeting(&guests, LAST_TIME_ACTIONS)
 }
 
 fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {

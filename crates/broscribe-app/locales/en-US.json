@@ -4573,6 +4573,8 @@
   "today.capture.unsupported": "System audio capture is unavailable here",
   "today.join": "Join",
   "today.join.event": "Join {event}",
+  "today.last_time": "Last time: {title}, {date}",
+  "today.last_time.open": "Still open",
   "today.needs.check_recording": "Check the recording for “{title}”",
   "today.needs.checking": "Checking for decisions…",
   "today.needs.conflicts": {

@@ -1422,6 +1422,97 @@ mod cases {
     }
 
     #[gpui::test]
+    fn next_meeting_shows_the_last_one_with_most_known_guests(cx: &mut TestAppContext) {
+        use broscribe_core::PersonId;
+        use broscribe_core::schema::{Meeting, Participant, Source};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        let now = Utc::now();
+        let [casey, drew, stranger] = std::array::from_fn(|_| PersonId::random());
+        let mut last = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        last.title = Some("Synthetic review".into());
+        last.participants = [&casey, &drew]
+            .map(|person| Participant {
+                person_id: Some(person.clone()),
+                ..Default::default()
+            })
+            .into();
+        last.enrichment = Some(
+            serde_json::from_value(json!({
+                "provider": "synthetic", "created_at": now,
+                "actions": [
+                    {"id": "a1", "text": "Send the plan", "owner_name": "Casey Example"},
+                    {"id": "a2", "text": "Book the room", "status": "done"},
+                ],
+            }))
+            .unwrap(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&last)?;
+            tx.save_meeting(&last)?;
+            index.upsert_meeting(tx, &last)
+        })
+        .unwrap();
+        let agenda = |guests: &[&PersonId]| -> UpcomingCalendar {
+            let attendees: Vec<_> = guests
+                .iter()
+                .map(|person| json!({"name": "Guest", "email": null, "is_self": false, "person_id": person}))
+                .collect();
+            serde_json::from_value(json!({
+                "read_at": now, "sources": [],
+                "events": [{
+                    "title": "Workshop planning", "app": null, "join_links": [],
+                    "start": now + TimeDelta::hours(1), "end": now + TimeDelta::hours(2),
+                    "attendees": attendees, "meeting_app_detected": false,
+                    "policy_overridden": false, "policy_applies": false, "policy_label": "",
+                }],
+            }))
+            .unwrap()
+        };
+        let (view, visual) = crate::ui::kit::root_window(cx, 1280., 960., |window, cx| {
+            cx.new(|cx| {
+                let mut view = TodayView::new(state.clone(), cx);
+                view.set_active(true, window, cx);
+                view
+            })
+        });
+        let show = |visual: &mut VisualTestContext, guests: &[&PersonId]| {
+            view.update(visual, |view, cx| {
+                view.calendar = Calendar::Current(agenda(guests));
+                cx.notify();
+            });
+            visual.run_until_parked();
+            visual.update(a11y_tree::draw_and_read)
+        };
+        let tree = show(visual, &[&casey, &drew, &stranger]);
+        let date = crate::ui::format::local_date_in(Locale::EnUs, &last.started_at);
+        tree.assert_button_label(
+            "today-last-time",
+            &format!("Last time: Synthetic review, {date}"),
+        );
+        assert_eq!(
+            tree.read(tree.find("today-last-actions")),
+            ("List", "Still open")
+        );
+        assert_eq!(
+            tree.read(tree.find("today-last-action-0")),
+            ("ListItem", "Send the plan · Casey Example")
+        );
+        assert!(tree.all("today-last-action-1").is_empty());
+        // One of two known guests is not most of them.
+        let tree = show(visual, &[&casey, &stranger]);
+        assert!(tree.all("today-last-time").is_empty());
+        show(visual, &[&drew]);
+        crate::ui::kit::dialog_gate::click(visual, "today-last-time", gpui::Role::Button);
+        state.read_with(visual, |state, _| {
+            assert_eq!(state.route(), &Route::Meeting { id: last.id });
+        });
+    }
+
+    #[gpui::test]
     fn earlier_agenda_opens_only_the_saved_occurrence_even_when_titles_match(
         cx: &mut TestAppContext,
     ) {
