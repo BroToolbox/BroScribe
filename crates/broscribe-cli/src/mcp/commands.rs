@@ -441,10 +441,15 @@ mod tests {
         }
     }
 
-    /// Runs `command` for a request cancelled while it waits for its lock:
-    /// its token reads as cancelled only while the library or the settings
-    /// are locked, and its handler is never dropped.
-    fn run_cancelled_at_its_lock(deps: &Deps, root: &Path, command: Command) -> Result<Value> {
+    /// Runs `command` for a request cancelled at its last check: its token
+    /// reads as cancelled from the first time it is asked while the library
+    /// or the settings are locked, or a verified download waits to be
+    /// installed. Its handler is never dropped.
+    fn run_cancelled_at_its_last_check(
+        deps: &Deps,
+        root: &Path,
+        command: Command,
+    ) -> Result<Value> {
         let locks = [
             root.join("library").join(broscribe_core::paths::LOCK_FILE),
             root.join("data")
@@ -454,13 +459,18 @@ mod tests {
             std::fs::File::open(path)
                 .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
         };
+        let staged = installed_vad(&root.join("data")).join(".partial/.verified");
+        let cancelled = AtomicBool::new(false);
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let (tx, mut rx) = oneshot::channel();
         let job = CommandJob {
             library: root.join("library"),
             command,
             input: None,
-            cancel: Cancel(Arc::new(move || locks.iter().any(held))),
+            cancel: Cancel(Arc::new(move || {
+                let now = locks.iter().any(held) || staged.is_file();
+                cancelled.fetch_or(now, Ordering::SeqCst) || now
+            })),
             cancel_flag: Arc::default(),
             progress: tokio::sync::watch::channel(None).0,
             edit_history: Arc::default(),
@@ -474,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_or_model_change_cancelled_at_its_lock_saves_nothing() {
+    fn a_setup_or_model_change_cancelled_at_its_last_check_saves_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (data, library) = (root.join("data"), root.join("library"));
@@ -540,6 +550,17 @@ mod tests {
                 }),
             ),
             (
+                "pull_model",
+                Command::Models {
+                    action: ModelsCmd::Pull {
+                        id: Config::default().profile.vad,
+                        allow_unverified_license: false,
+                        force: true,
+                        cancel_on_stdin_eof: false,
+                    },
+                },
+            ),
+            (
                 "enroll_voice",
                 step(SetupCmd::Voice(VoiceArgs {
                     from: Some(meeting.to_string()),
@@ -573,11 +594,12 @@ mod tests {
             let state = || {
                 (
                     super::super::tests::library_files(&library),
+                    super::super::tests::library_files(&installed_vad(&data)),
                     std::fs::read(Config::path(&data)).unwrap(),
                 )
             };
             let before = state();
-            let result = run_cancelled_at_its_lock(&deps, root, command);
+            let result = run_cancelled_at_its_last_check(&deps, root, command);
             let code = result.as_ref().err().map(Error::code);
             if code != Some(CANCELLED) || state() != before {
                 saved.push((tool, result));
@@ -589,9 +611,29 @@ mod tests {
         );
     }
 
-    /// Lists the active profile's models as installed, as tiny synthetic files.
+    fn installed_vad(data: &Path) -> PathBuf {
+        data.join("models").join(Config::default().profile.vad)
+    }
+
+    /// Lists the active profile's models as installed, as tiny synthetic
+    /// files that a loopback server offers for download.
     fn install_active_models(data: &Path) {
+        use std::io::{Read as _, Write as _};
         let body = b"synthetic model bytes";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
         let sha256 = broscribe_core::schema::sha256_hex(body);
         let profile = Config::default().profile;
         let mut registry = String::new();
@@ -605,7 +647,7 @@ mod tests {
                 "[[model]]\nid = \"{id}\"\nroles = [{roles}]\nruntime = \"onnx\"\n\
                  languages = [\"*\"]\nlicense = \"MIT\"\nlicense_verified = true\n\
                  accepts_hotwords = false\n[[model.files]]\n\
-                 url = \"https://models.example.invalid/{id}.onnx\"\nsha256 = \"{sha256}\"\n\
+                 url = \"http://127.0.0.1:{port}/{id}.onnx\"\nsha256 = \"{sha256}\"\n\
                  bytes = {}\narchive = false\n\n",
                 body.len()
             ));

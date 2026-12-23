@@ -416,7 +416,7 @@ impl Cancel {
         Self(Arc::new(move || token.is_cancelled()))
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         (self.0)()
     }
 
@@ -1238,7 +1238,8 @@ struct Server {
 #[derive(Clone, Default)]
 struct Hooks {
     /// Called once a write passed its first cancellation check, before the
-    /// enabled check and the library lock.
+    /// enabled check and the library lock, or once an edit preview passed
+    /// both, before it waits for the edit history.
     admitted: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called when a write's blocking work ended: its error code, if any.
     ended: Option<Arc<dyn Fn(Option<&'static str>) + Send + Sync>>,
@@ -5001,7 +5002,7 @@ mod tests {
 
     /// Edit previews wait for a running edit without holding up the
     /// connection: other requests are answered and a waiting preview can be
-    /// cancelled.
+    /// cancelled. One still waiting when MCP is turned off reads nothing.
     #[test]
     fn edit_previews_waiting_for_an_edit_leave_the_connection_free() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5009,10 +5010,12 @@ mod tests {
         let id = seed(&lib_dir);
         let deps = deps(tmp.path());
         let lib = Library::open_existing(&lib_dir).unwrap();
-        let (server, requests) = Server::new(&deps, lib, tmp.path().join("data"));
+        let data_dir = tmp.path().join("data");
+        let (mut server, requests) = Server::new(&deps, lib, data_dir.clone());
+        let (admitted_tx, admitted) = std_mpsc::channel();
+        server.hooks.admitted = Some(Arc::new(move || admitted_tx.send(()).unwrap()));
         // As an edit does while it waits for the library.
         let history = Arc::clone(&server.edit_history);
-        let shared = Arc::clone(&history);
         let (held_tx, held) = std_mpsc::channel();
         let (release, release_rx) = std_mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
@@ -5025,7 +5028,6 @@ mod tests {
             let preview = json!({ "edit": {
                 "action": "remove_sample", "person": "Ana Example", "sample_id": "vp-synthetic",
             }});
-            let idle = Arc::strong_count(&shared);
             c.call(1, "edit_meeting_session", preview).await;
             c.call(
                 2,
@@ -5033,22 +5035,24 @@ mod tests {
                 json!({ "edit": { "action": "unconfirm", "meeting": id.as_str(), "speaker": "S1" } }),
             )
             .await;
-            // Each preview shares the history once it is at its lock.
-            let waiting = async {
-                while Arc::strong_count(&shared) < idle + 2 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            tokio::time::timeout(BARRIER, waiting)
-                .await
-                .expect("both previews reached the history");
+            for _ in 0..2 {
+                admitted
+                    .recv_timeout(BARRIER)
+                    .expect("both previews reached the history");
+            }
             c.cancel(1).await;
             c.call(3, "get_meeting", json!({ "meeting_id": id.as_str() }))
                 .await;
             c.ok(3).await;
+            Config::update(&data_dir, |config| {
+                config.mcp.enabled = Some(false);
+                Ok(())
+            })
+            .unwrap();
             release.send(()).unwrap();
-            // S1 has no confirmed name to withdraw: any answer will do.
-            c.answer(2).await;
+            let refused = c.answer(2).await;
+            let error = &refused["result"]["structuredContent"]["error"];
+            assert_eq!(error["code"], "mcp_disabled", "{refused}");
             assert!(
                 !c.seen
                     .iter()

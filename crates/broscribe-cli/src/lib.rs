@@ -584,6 +584,19 @@ impl Ctx<'_> {
             .map_or(Ok(()), mcp::Cancel::check)
     }
 
+    /// Whether `flag` was raised or this request cancelled, for work that
+    /// stops itself.
+    pub(crate) fn stop_check(
+        &self,
+        flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let (flag, token) = (flag.clone(), self.request_token.clone());
+        std::sync::Arc::new(move || {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+                || token.as_ref().is_some_and(mcp::Cancel::is_cancelled)
+        })
+    }
+
     pub(crate) fn input_json<T: serde::de::DeserializeOwned>(&self, command: &str) -> Result<T> {
         match self.request_input.as_deref() {
             Some(input) => serde_json::from_str(input).map_err(|e| {

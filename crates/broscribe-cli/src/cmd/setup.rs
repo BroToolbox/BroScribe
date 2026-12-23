@@ -855,10 +855,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         }
     }
     let pulled = if let (true, Some(registry)) = (a.pull_models, &registry) {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::{Arc, atomic::AtomicBool};
         let mut opts = PullOptions::from_env(a.allow_unverified_license);
         let cancel = match &ctx.request_cancel {
             Some(cancel) => Arc::clone(cancel),
@@ -875,7 +872,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
                 cancel
             }
         };
-        opts.cancel = Some(Arc::clone(&cancel));
+        let stopped = ctx.stop_check(&cancel);
+        opts.cancel = Some(Arc::clone(&stopped));
         let speech = &target.as_ref().unwrap_or(&config).profile;
         let entries = profile_models(registry, speech)?;
         let space = model_space(&data_dir, entries.iter().map(|(entry, _)| *entry), false)?;
@@ -906,7 +904,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             };
             let outcome = match pull(entry, &data_dir, &opts, &mut progress, &ctx.deps.execution) {
                 Ok(outcome) => outcome,
-                Err(_) if cancel.load(Ordering::SeqCst) => {
+                Err(_) if stopped() => {
                     return Err(Error::Service {
                         code: "cancelled",
                         message: format!("download of {id} cancelled; completed installs are kept"),

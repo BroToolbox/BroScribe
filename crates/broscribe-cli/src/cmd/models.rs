@@ -758,7 +758,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     cancel
                 }
             };
-            opts.cancel = Some(Arc::clone(&cancel));
+            let stopped = ctx.stop_check(&cancel);
+            opts.cancel = Some(Arc::clone(&stopped));
             let progress_updates = ctx.request_progress.clone();
             let err = &mut *ctx.err;
             let mut last_pct = u64::MAX;
@@ -774,7 +775,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             };
             let outcome = match pull(entry, &data_dir, &opts, &mut progress, &ctx.deps.execution) {
                 Ok(outcome) => outcome,
-                Err(_) if cancel.load(Ordering::SeqCst) => {
+                Err(_) if stopped() => {
                     let kept = if store.is_entry_installed(entry) {
                         "; the earlier install is kept"
                     } else {

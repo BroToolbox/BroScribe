@@ -309,7 +309,7 @@ impl Server {
     /// A read-only preview beside the session's Undo and Redo state. A
     /// running edit holds the history while it waits for the library, so its
     /// lock is taken off the protocol thread and released before the preview
-    /// reads anything.
+    /// reads anything. MCP may have been turned off during that wait.
     async fn session_preview(
         &self,
         ctx: &RequestContext<RoleServer>,
@@ -317,12 +317,20 @@ impl Server {
     ) -> CallToolResult {
         let history = Arc::clone(&self.edit_history);
         let cancel = Cancel::of(ctx);
+        let data_dir = self.data_dir.clone();
+        #[cfg(test)]
+        let admitted = self.hooks.admitted.clone();
         let result = self.gated(ctx, move |lib, _| {
+            #[cfg(test)]
+            if let Some(admitted) = &admitted {
+                admitted();
+            }
             let (can_undo, can_redo) = history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .status();
             cancel.check()?;
+            enabled_config(&data_dir)?;
             Ok(json!({ "result": preview(&lib)?, "can_undo": can_undo, "can_redo": can_redo }))
         });
         reply_value(result.await)
