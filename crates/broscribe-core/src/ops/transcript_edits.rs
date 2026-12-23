@@ -1833,7 +1833,7 @@ pub fn split_transcript_line(
 
 // The meeting rename commits the edit and its follow-ups together. Failures
 // after that point must still return a receipt to the session's Undo stack.
-fn publish_with_confirmations(
+pub(super) fn publish_with_confirmations(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting: &mut Meeting,
@@ -1842,7 +1842,21 @@ fn publish_with_confirmations(
     let has_requests = !requests.is_empty();
     meeting.pending_confirmations.extend(requests);
     meeting.updated_at = schema::now();
-    let mut followup_warnings = publish_and_index(tx, index, meeting)?;
+    let mut followup_warnings = Vec::new();
+    if let Some(error) = tx.publish_meeting_edit(meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "transcript edit published; meeting save incomplete"
+        );
+        followup_warnings.push("meeting_save_incomplete");
+    }
+    if let Err(error) = index.upsert_meeting(tx, meeting) {
+        tracing::warn!(
+            code = error.code(),
+            "transcript edit saved; index refresh failed"
+        );
+        followup_warnings.push("index_refresh_failed");
+    }
     let reembed_queued = match queue::dispatch_confirmations(tx, meeting) {
         Ok(()) => has_requests,
         Err(error) => {
@@ -1856,28 +1870,6 @@ fn publish_with_confirmations(
     };
 
     Ok((reembed_queued, followup_warnings))
-}
-
-/// An error means nothing was saved; the warnings name what a saved edit
-/// still lacks.
-pub(super) fn publish_and_index(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    meeting: &Meeting,
-) -> Result<Vec<&'static str>> {
-    let mut warnings = Vec::new();
-    if let Some(error) = tx.publish_meeting_edit(meeting)? {
-        tracing::warn!(
-            code = error.code(),
-            "edit published; meeting save incomplete"
-        );
-        warnings.push("meeting_save_incomplete");
-    }
-    if let Err(error) = index.upsert_meeting(tx, meeting) {
-        tracing::warn!(code = error.code(), "edit saved; index refresh failed");
-        warnings.push("index_refresh_failed");
-    }
-    Ok(warnings)
 }
 
 // ---- Merging adjacent lines ----

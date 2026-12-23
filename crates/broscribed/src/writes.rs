@@ -284,6 +284,18 @@ mod tests {
             broscribe_core::schema::now(),
         );
         m.processing.status = ProcessingStatus::Done;
+        m.recording = Some(broscribe_core::schema::Recording {
+            state: broscribe_core::schema::RecordingState::Available,
+            handling: broscribe_core::schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "ab".repeat(32),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 1,
+            retention_override: None,
+            delete_after: None,
+        });
         let config = Config::default();
         let model = config.profile.speaker_embedding.clone();
         for (n, talk) in [(1u32, 30.0), (2, 10.0)] {

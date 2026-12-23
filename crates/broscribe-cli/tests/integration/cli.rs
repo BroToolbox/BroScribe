@@ -5504,6 +5504,44 @@ fn queue_confirmation_commit_runs_after_naming_retention() {
     assert!(untouched_audio.is_file());
 }
 
+/// A voice with no turn long enough to sample leaves no job behind, so
+/// "delete at once when everyone is named" deletes with the name.
+#[test]
+fn naming_a_last_voice_without_a_usable_turn_deletes_the_recording_at_once() {
+    let f = Fixture::new();
+    let id = import_one(&f, "short-turns.wav");
+    f.json(&["speakers", "name", &id, "S1", "Robin Synthetic"]);
+    f.json(&["queue", "work"]);
+    let lib = f.library();
+    let mid = MeetingId::parse(&id).unwrap();
+    let last = broscribe_core::SpeakerId::parse("S2").unwrap();
+    lib.write(|tx| {
+        tx.update_meeting(&mid, |m| {
+            for segment in m.segments.iter_mut().filter(|s| s.speaker == Some(last)) {
+                segment.end = segment.start + 1.0;
+                segment.words.clear();
+            }
+            for turn in &mut m.speaker_mut(last).unwrap().clean_speech {
+                turn[1] = turn[0] + 1.0;
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    let mut config = Config::load(&f.data_dir()).unwrap();
+    config.retention = broscribe_core::config::Retention::DeleteImmediately {
+        wait_until_named: true,
+    };
+    config.save(&f.data_dir()).unwrap();
+    let named = f.json(&["speakers", "name", &id, "S2", "Morgan Synthetic"]);
+    assert_eq!(named["samples_pending"], false, "{named}");
+    assert!(named.get("confirm_job_id").is_none(), "{named}");
+    assert_eq!(
+        lib.load_meeting(&mid).unwrap().recording.unwrap().state,
+        broscribe_core::schema::RecordingState::Deleted
+    );
+}
+
 #[test]
 fn integrations_sync_all_continues_after_failing_account() {
     use broscribe_integrations::{AccountState, AccountStatus, IntegrationId, account_dir};

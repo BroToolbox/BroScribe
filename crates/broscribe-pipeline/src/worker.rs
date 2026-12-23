@@ -2942,6 +2942,11 @@ fn commit_confirmation(
     let Some(kind) = publication.speaker_sample_kind(&lib, &meeting, inp)? else {
         return done("skipped: the speaker or recording changed".into());
     };
+    // The request still stands, so the recording waited for it alone.
+    let nothing_learned = |message: &str| {
+        let target = publication.current_target(&meeting)?;
+        Ok((message.into(), target, Next::DoneAndRelease))
+    };
     // Undo can restore a turn while this same request is running. Enqueue
     // deduplicates it, so repeat extraction under the original permission
     // if the current selection includes a turn we could not have sampled.
@@ -2961,7 +2966,7 @@ fn commit_confirmation(
         }
     }
     if samples.is_empty() {
-        return done("no audio to sample: the centroid voiceprint stays".into());
+        return nothing_learned("no audio to sample: the centroid voiceprint stays");
     }
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
     let current_runs = broscribe_core::ops::learnable_speech(&meeting, shown_speaker);
@@ -2995,7 +3000,7 @@ fn commit_confirmation(
         .collect();
     let n = prints.len();
     if n == 0 {
-        return done("no eligible audio to sample".into());
+        return nothing_learned("no eligible audio to sample");
     }
     let mut vps = lib.load_own_voiceprints(&inp.person_id)?;
     let before = vps.clone();
@@ -8374,7 +8379,8 @@ mod follow_up_tests {
             })
             .unwrap();
         let commit = |publication_revision| {
-            fx.lib
+            let (message, target, _) = fx
+                .lib
                 .write(|tx| {
                     commit_confirmation(
                         tx,
@@ -8388,16 +8394,20 @@ mod follow_up_tests {
                         },
                     )
                 })
-                .unwrap()
-                .0
+                .unwrap();
+            (message, target.is_some())
         };
         let original = TranscriptRevision::capture(&before_split).unwrap();
-        assert!(commit(None).starts_with("skipped"));
-        assert!(commit(Some(original)).starts_with("skipped"));
+        assert!(commit(None).0.starts_with("skipped"));
+        assert!(commit(Some(original)).0.starts_with("skipped"));
         // Even a current revision cannot authorize the old combined audio.
         let current =
             TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap()).unwrap();
-        assert_eq!(commit(Some(current)), "no eligible audio to sample");
+        // With nothing to learn, the recording need not wait any longer.
+        assert_eq!(
+            commit(Some(current)),
+            ("no eligible audio to sample".into(), true)
+        );
         // Restore centroid to None, then run forget-voice for Ana BEFORE queue work runs.
         fx.lib
             .write(|tx| {

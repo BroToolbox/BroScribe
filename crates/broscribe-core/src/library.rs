@@ -42,6 +42,8 @@ thread_local! {
     /// Test hook: the next [`WriteTx::save_meeting`] on this thread stops
     /// right after writing `meeting.json`, as a crash there would.
     pub(crate) static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same, but the writer dies there instead of returning.
+    pub(crate) static CRASH_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PERSON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2405,6 +2407,8 @@ impl WriteTx<'_> {
                 }
                 fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             }
+            #[cfg(test)]
+            assert!(!CRASH_AFTER_MEETING_JSON.replace(false), "test crash");
             #[cfg(test)]
             if FAIL_AFTER_MEETING_JSON.replace(false) {
                 return Err(Error::Internal("failpoint after meeting.json".into()));

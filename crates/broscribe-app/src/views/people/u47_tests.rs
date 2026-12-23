@@ -1878,6 +1878,17 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
         .speaker_embedding;
     let mut speaker = Speaker::new(id, "mixed");
     speaker.centroid = Some(Centroid::new(&model, &[1., 0.], 2));
+    meeting.segments.push(broscribe_core::schema::Segment {
+        id: 1,
+        track: "mixed".into(),
+        speaker: Some(id),
+        start: 0.,
+        end: 3.,
+        text: "Synthetic words".into(),
+        original_text: None,
+        words: Vec::new(),
+        speech_overlap: Vec::new(),
+    });
     let revision = ops::speaker_revision(&meeting, &speaker);
     meeting.speakers.push(speaker);
     lib.write(|tx| tx.save_meeting(&meeting)).unwrap();

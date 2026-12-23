@@ -1247,13 +1247,9 @@ fn a_batch_stopped_by_an_error_returns_the_names_it_saved() {
     );
 }
 
-/// Once a name is saved, a queue that cannot take its voice work is a
-/// warning: the meeting keeps the request until the queue can.
-#[test]
-#[cfg(unix)]
-fn a_saved_name_keeps_its_voice_request_when_the_queue_cannot_take_it() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut m = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+/// A meeting whose recording is still there.
+fn recorded(id: &str, day: u32, speakers: Vec<Speaker>) -> Meeting {
+    let mut m = meeting(id, day, speakers);
     m.recording = Some(schema::Recording {
         state: RecordingState::Available,
         handling: schema::Handling::Copy,
@@ -1266,25 +1262,34 @@ fn a_saved_name_keeps_its_voice_request_when_the_queue_cannot_take_it() {
         retention_override: None,
         delete_after: None,
     });
-    let (_tmp, lib) = setup(Vec::new(), vec![m]);
-    // The speaker recheck already has its job, so only new jobs fail.
-    lib.write(|tx| learning::request(tx, MODEL, None)).unwrap();
-    let queue = Queue::open(lib.root()).unwrap();
-    let before = fs::metadata(queue.dir()).unwrap().permissions();
-    fs::set_permissions(queue.dir(), fs::Permissions::from_mode(0o500)).unwrap();
-    let out = with_index(&lib, |tx, index| {
-        name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
-    });
-    fs::set_permissions(queue.dir(), before).unwrap();
-    let out = out.unwrap();
-    assert_eq!(out.followup_warnings, ["voice_refresh_pending"]);
-    assert!(out.samples_pending && out.confirm_job_id.is_none());
+    m
+}
 
+/// A writer that dies right after it saved a name loses nothing: the voice
+/// request came with the name and holds the recording until it is queued.
+#[test]
+fn a_name_is_saved_together_with_its_voice_request() {
+    let (tmp, lib) = setup(
+        Vec::new(),
+        vec![recorded(MA, 1, vec![spk(1, Some(basis(0)))])],
+    );
+    crate::library::CRASH_AFTER_MEETING_JSON.set(true);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_index(&lib, |tx, index| {
+            name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
+        })
+    }));
+    assert!(crashed.is_err());
+    drop(lib);
+
+    let lib = Library::open(tmp.path()).unwrap();
+    let queue = Queue::open(lib.root()).unwrap();
+    assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
     let mut saved = lib.load_meeting(&mid(MA)).unwrap();
-    assert_eq!(saved.speakers[0].named_person(), Some(&out.person_id));
-    let key = saved.pending_confirmations[0].key.clone();
+    assert!(saved.speakers[0].named_person().is_some());
+    assert!(confirmations_hold_recording(&lib, &saved, true));
     lib.write(|tx| queue::dispatch_confirmations(tx, &mut saved))
         .unwrap();
     assert!(saved.pending_confirmations.is_empty());
-    assert_eq!(queue.list(CONFIRM_KIND).unwrap()[0].key, key);
+    assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
 }

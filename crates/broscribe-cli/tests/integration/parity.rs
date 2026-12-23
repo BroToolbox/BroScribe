@@ -1190,8 +1190,6 @@ fn speaker_merging_reads_the_same_on_cli_and_mcp() {
     assert_eq!(person("Bia Example")["meetings"], json!(0));
 
     // Unmerge remembers the pair: never merged or suggested again.
-    // Grouping waits for the voice samples the naming queued.
-    f.cli_ok(&["queue", "work"]);
     let unmerged = f.cli_ok(&["speakers", "unmerge", &split, "g1"]);
     assert_eq!(unmerged["group"]["id"], "G1");
     assert_eq!(unmerged["not_same_added"], json!([["S1", "S3"]]));

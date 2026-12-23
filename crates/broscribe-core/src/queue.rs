@@ -1129,14 +1129,15 @@ impl Queue {
         input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
-        let request = Self::authorize_confirmation(tx, key, input, revision)?;
+        let request = Self::authorize_confirmation(tx, None, key, input, revision)?;
         self.enqueue(tx, CONFIRM_KIND, &request.key, request.input)
     }
 
     /// The request [`Self::enqueue_confirmation`] queues, for a caller that
-    /// must keep it when the queue cannot take it.
+    /// publishes it with `meeting` first; `None` is the saved meeting.
     pub(crate) fn authorize_confirmation(
         tx: &mut WriteTx<'_>,
+        meeting: Option<&crate::schema::Meeting>,
         key: &str,
         mut input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
@@ -1193,8 +1194,10 @@ impl Queue {
         let key = if explicit && input.get("speaker_id").is_some() {
             let speaker =
                 crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
-            let meeting = tx.load_meeting(revision.meeting())?;
-            let (grant, conflicts) = naming_scope(&meeting, speaker, None)?;
+            let (grant, conflicts) = match meeting {
+                Some(meeting) => naming_scope(meeting, speaker, None)?,
+                None => naming_scope(&tx.load_meeting(revision.meeting())?, speaker, None)?,
+            };
             input["naming_revision"] = grant.into();
             input["naming_conflicts"] = serde_json::json!(conflicts);
             let digest = sha256_hex(input.to_string().as_bytes());

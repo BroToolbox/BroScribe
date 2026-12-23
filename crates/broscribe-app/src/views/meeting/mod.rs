@@ -9585,6 +9585,7 @@ mod tests {
     #[gpui::test]
     fn line_naming_scopes_take_their_paths(cx: &mut TestAppContext) {
         let (window, _app, lib, s, dir) = open_edited(cx, merged);
+        crate::views::retention_fixtures::due_recording(&lib, &s.meeting);
         window
             .update(cx, |view, _, _| {
                 let ids: Vec<Vec<u32>> = view
