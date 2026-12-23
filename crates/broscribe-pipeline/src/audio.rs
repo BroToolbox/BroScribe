@@ -1,12 +1,14 @@
 //! Audio input: decode through the [`DecoderChain`], convert to 16 kHz mono
 //! f32 (design §6.3) and hash the source file.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub use broscribe_capture::resample::{Resample16k, TARGET_RATE};
-use broscribe_core::{Error, Result};
+use broscribe_core::{Error, Result, ops};
 #[cfg(test)]
 use broscribe_platform::PcmSink;
 use broscribe_platform::ffmpeg_decoder::FfmpegDecoder;
@@ -21,6 +23,8 @@ pub struct TrackSource {
     pub track_index: usize,
     pub offset_s: f64,
     pub sha256: String,
+    /// The file's saved size (0: only its hash was saved).
+    pub bytes: u64,
 }
 
 /// Resolve logical tracks without mixing audio. Relative paths are relative to
@@ -47,6 +51,7 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
                 track_index: s.track_index,
                 offset_s: s.offset_s,
                 sha256: s.sha256.clone(),
+                bytes: 0,
             })
             .collect();
     }
@@ -57,6 +62,7 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
             track_index: 0,
             offset_s: 0.0,
             sha256: recording.sha256.clone(),
+            bytes: recording.bytes,
         }];
     }
     meeting
@@ -69,31 +75,71 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
             track_index: i,
             offset_s: 0.0,
             sha256: recording.sha256.clone(),
+            bytes: recording.bytes,
         })
         .collect()
 }
 
+/// The files outside the library one operation has hashed, with the size and
+/// modification time each had: a file is hashed again only when those change.
+#[derive(Default)]
+pub struct CheckedFiles(HashMap<PathBuf, (Stamp, String)>);
+
+type Stamp = (u64, Option<SystemTime>);
+
+impl CheckedFiles {
+    /// [`file_sha256`], read once.
+    pub fn hash(&mut self, path: &Path) -> Result<(String, u64)> {
+        let meta = std::fs::metadata(path).map_err(|e| Error::io_at(path, e))?;
+        let stamp = (meta.len(), meta.modified().ok());
+        if let Some((seen, sha)) = self.0.get(path)
+            && *seen == stamp
+        {
+            return Ok((sha.clone(), stamp.0));
+        }
+        let (sha, bytes) = file_sha256(path)?;
+        self.0.insert(path.to_owned(), (stamp, sha.clone()));
+        Ok((sha, bytes))
+    }
+
+    /// Refuses a file that no longer holds the audio saved as `sha256`,
+    /// `bytes` long (0: not saved). Without a saved hash there is nothing to
+    /// compare. Call it again after reading the file.
+    pub fn check(&mut self, path: &Path, sha256: &str, bytes: u64) -> Result<()> {
+        if sha256.is_empty() {
+            return Ok(());
+        }
+        let meta = std::fs::metadata(path).map_err(|e| Error::io_at(path, e))?;
+        if (bytes != 0 && bytes != meta.len()) || self.hash(path)?.0 != sha256 {
+            return Err(ops::recording_changed(path));
+        }
+        Ok(())
+    }
+
+    /// [`Self::check`] of a referenced track; the library's own copies
+    /// (relative paths) are not checked.
+    pub(crate) fn check_track(&mut self, source: &TrackSource) -> Result<()> {
+        if source.path.is_absolute() {
+            self.check(&source.path, &source.sha256, source.bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodes one stored track. A referenced file must hold the audio it was
+/// imported with.
 pub fn decode_meeting_track(
     lib: &broscribe_core::Library,
     decoders: &DecoderChain,
     meeting: &broscribe_core::schema::Meeting,
     source: &TrackSource,
+    checked: &mut CheckedFiles,
 ) -> Result<Vec<f32>> {
-    let path = if source.path.is_absolute() {
-        source.path.clone()
-    } else {
-        lib.meeting_dir(&meeting.id)?.join(&source.path)
-    };
-    crate::multitrack::decode_source(
-        decoders,
-        &crate::manifest::ManifestSource {
-            path,
-            audio_track_index: Some(source.track_index),
-            role: broscribe_core::schema::TrackRole::Mixed,
-            person_hint: None,
-            offset_s: source.offset_s,
-        },
-    )
+    let path = crate::confirm::resolve_confirmation_track_path(lib, meeting, source)?;
+    checked.check_track(source)?;
+    let samples = decode_track_16k(decoders, &path, source.track_index)?.samples;
+    checked.check_track(source)?;
+    Ok(samples)
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -103,9 +149,10 @@ pub fn playback_mix(
     meeting: &broscribe_core::schema::Meeting,
 ) -> Result<Vec<f32>> {
     let mut mix = Vec::new();
+    let mut checked = CheckedFiles::default();
     for source in meeting_tracks(meeting) {
         let offset = crate::multitrack::offset_frames(source.offset_s)?;
-        let samples = decode_meeting_track(lib, decoders, meeting, &source)?;
+        let samples = decode_meeting_track(lib, decoders, meeting, &source, &mut checked)?;
         let skip = offset.saturating_neg().max(0) as usize;
         let start = offset.max(0) as usize;
         if mix.is_empty() && skip == 0 && start == 0 {
@@ -429,6 +476,38 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_hashed_once_and_compared_with_what_was_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("call.wav");
+        std::fs::write(&path, "first").unwrap();
+        let sha = file_sha256(&path).unwrap().0;
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let write = |text: &str, seconds| {
+            std::fs::write(&path, text).unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            let later = time + std::time::Duration::from_secs(seconds);
+            file.set_modified(later).unwrap();
+        };
+        let mut checked = CheckedFiles::default();
+        let mut refused = |sha: &str, bytes| match checked.check(&path, sha, bytes) {
+            Ok(()) => false,
+            Err(e) => {
+                assert!(ops::is_recording_changed(&e), "{e}");
+                true
+            }
+        };
+        assert!(!refused("", 9), "no hash was saved");
+        assert!(refused(&sha, 9), "another size");
+        assert!(!refused(&sha, 5));
+        write("other", 0);
+        assert!(!refused(&sha, 5), "same size and time: not hashed again");
+        write("other", 1);
+        assert!(refused(&sha, 5), "another time: hashed again");
+        write("first", 2);
+        assert!(!refused(&sha, 5), "the same bytes saved again");
+    }
+
+    #[test]
     fn playback_mix_rejects_unbounded_offsets_and_preserves_zero_offset_move_path() {
         use broscribe_core::schema::{
             Handling, Meeting, Recording, RecordingSource, RecordingState, Source, now,
@@ -459,7 +538,7 @@ mod tests {
                     path: track_path.clone(),
                     track_index: 0,
                     offset_s: bad_offset,
-                    sha256: "0".repeat(64),
+                    sha256: file_sha256(&track_path).unwrap().0,
                 }],
                 retention_override: None,
                 delete_after: None,
