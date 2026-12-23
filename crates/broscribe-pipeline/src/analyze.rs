@@ -89,7 +89,7 @@ fn run_asr_and_diarization(
 
 /// [`analyze`] with the meeting's language spans: speech is split at span
 /// boundaries and each piece is decoded in its span's language
-/// ([`transcribe_speech`]). VAD+ASR and diarization operate on independent
+/// ([`transcribe_regions`]). VAD+ASR and diarization operate on independent
 /// models over the same read-only PCM buffer, so they run concurrently.
 pub fn analyze_with_languages(
     samples: &[f32],
@@ -177,21 +177,6 @@ pub(crate) fn assemble(
 /// VAD, then ASR per speech region (cut at [`MAX_ASR_S`] and at language-span
 /// boundaries; each piece decoded with its span's language, none outside
 /// the spans).
-pub fn transcribe_speech(
-    samples: &[f32],
-    models: &mut ModelSet,
-    languages: &[LanguageSpan],
-    progress: Option<&dyn ProgressSink>,
-) -> Result<Vec<AsrRegion>> {
-    transcribe_regions(
-        samples,
-        models.vad.as_mut(),
-        models.asr.as_ref(),
-        languages,
-        progress,
-    )
-}
-
 pub(crate) fn transcribe_regions(
     samples: &[f32],
     vad: &mut dyn Vad,
@@ -768,20 +753,21 @@ pub fn centroid_of(
     ranges: &[Range],
     embedder: &dyn SpeakerEmbedder,
 ) -> Result<Option<Centroid>> {
-    let embedded = embed_ranges(samples, ranges, embedder)?;
-    let (ranges, vectors): (Vec<_>, Vec<_>) = embedded.into_iter().unzip();
-    Ok(mean_normalized(&vectors).map(|c| {
-        let mut centroid = Centroid::new(
-            embedder.model_id(),
-            &c,
-            u32::try_from(vectors.len()).unwrap_or(u32::MAX),
-        );
-        centroid.ranges = ranges
-            .into_iter()
-            .map(|(a, b)| [a as f32, b as f32])
-            .collect();
-        centroid
-    }))
+    let parts = embed_ranges(samples, ranges, embedder)?;
+    Ok(centroid_from(parts, embedder.model_id()))
+}
+
+/// Centroid of what [`embed_ranges`] returned; `None` without a usable part.
+pub(crate) fn centroid_from(parts: Vec<(Range, Vec<f32>)>, model: &str) -> Option<Centroid> {
+    let (ranges, vectors): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let mean = mean_normalized(&vectors)?;
+    let count = u32::try_from(vectors.len()).unwrap_or(u32::MAX);
+    let mut centroid = Centroid::new(model, &mean, count);
+    centroid.ranges = ranges
+        .into_iter()
+        .map(|(a, b)| [a as f32, b as f32])
+        .collect();
+    Some(centroid)
 }
 
 /// One unassigned speaker per diarized cluster, with talk time and the

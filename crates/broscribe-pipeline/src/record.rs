@@ -479,20 +479,8 @@ fn mic_centroid(
     });
     entries.truncate(analyze::MAX_CLEAN_TURNS);
     entries.sort_by(|(x, _), (y, _)| x.0.total_cmp(&y.0));
-    let (ranges, vectors): (Vec<_>, Vec<_>) =
-        entries.into_iter().flat_map(|(_, parts)| parts).unzip();
-    broscribe_core::identity::mean_normalized(&vectors).map(|c| {
-        let mut centroid = schema::Centroid::new(
-            model_id,
-            &c,
-            u32::try_from(vectors.len()).unwrap_or(u32::MAX),
-        );
-        centroid.ranges = ranges
-            .into_iter()
-            .map(|(a, b)| [a as f32, b as f32])
-            .collect();
-        centroid
-    })
+    let parts = entries.into_iter().flat_map(|(_, parts)| parts).collect();
+    analyze::centroid_from(parts, model_id)
 }
 
 /// Execute a claimed recording job, including publication and final cleanup.

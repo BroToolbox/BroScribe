@@ -542,12 +542,8 @@ fn audio_available(lib: &Library, meeting: &Meeting) -> Result<bool> {
         return Ok(false);
     }
     for track in &tracks {
-        let path = if track.path.is_absolute() {
-            track.path.clone()
-        } else {
-            dir.join(&track.path)
-        };
-        if !broscribe_core::cleanup::is_file(&path)? {
+        // `join` keeps an absolute path as it is.
+        if !broscribe_core::cleanup::is_file(&dir.join(&track.path))? {
             return Ok(false);
         }
     }
@@ -881,11 +877,7 @@ fn reprocess_published(
     let inputs: Vec<_> = sources
         .iter()
         .map(|source| crate::manifest::ManifestSource {
-            path: if source.path.is_absolute() {
-                source.path.clone()
-            } else {
-                dir.join(&source.path)
-            },
+            path: dir.join(&source.path),
             audio_track_index: Some(source.track_index),
             offset_s: source.offset_s,
             role: track_role(&meeting, &source.track),
@@ -930,25 +922,14 @@ fn reprocess_published(
         )?;
         // Analysis allocates track-local t0/t1 labels. Keep the durable track IDs,
         // including legacy single-track labels, for identity-overlap matching.
-        for speaker in &mut analysis.speakers {
-            let i = speaker
-                .track
+        let speakers = analysis.speakers.iter_mut().map(|s| &mut s.track);
+        let segments = analysis.segments.iter_mut().map(|s| &mut s.track);
+        for track in speakers.chain(segments) {
+            let i = track
                 .strip_prefix('t')
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or_else(|| Error::Internal("analysis returned an invalid track ID".into()))?;
-            speaker.track = sources
-                .get(i)
-                .ok_or_else(|| Error::Internal("analysis returned an unknown track".into()))?
-                .track
-                .clone();
-        }
-        for segment in &mut analysis.segments {
-            let i = segment
-                .track
-                .strip_prefix('t')
-                .and_then(|s| s.parse::<usize>().ok())
-                .ok_or_else(|| Error::Internal("analysis returned an invalid track ID".into()))?;
-            segment.track = sources
+            *track = sources
                 .get(i)
                 .ok_or_else(|| Error::Internal("analysis returned an unknown track".into()))?
                 .track
