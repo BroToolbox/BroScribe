@@ -477,6 +477,7 @@ pub(super) fn upsert_me(
         // No meeting names a person created here.
         let known = (!created).then_some((&before, &me));
         let refresh = ops::meetings_to_refresh(tx, known)?;
+        tx.mark_meetings(&refresh)?;
         tx.save_person(&me)?;
         index.upsert_person(tx, &me)?;
         ops::rerender_meetings(tx, index, &refresh)?;
@@ -615,6 +616,7 @@ fn seed_people(
             .map(|(&idx, note)| (&people[idx], note.as_str()))
             .collect();
         let refresh = ops::meetings_to_refresh(tx, known.iter().map(|(a, b)| (a, *b)))?;
+        tx.mark_meetings(&refresh)?;
         let saved = tx.save_people_batch_returning(&batch)?;
         index.upsert_saved_people(tx, &saved)?;
         ops::rerender_meetings(tx, index, &refresh)?;
@@ -1545,6 +1547,35 @@ mod seed_tests {
         let kept = &activity.cleanup_details["template-files"].text;
         for file in &templates {
             assert!(kept.contains(&file.display().to_string()), "{kept}");
+        }
+
+        // Stopped right after the person's file, either way leaves every
+        // meeting to the next index repair.
+        let contacts = [Contact {
+            name: Some("Beta Example".into()),
+            emails: vec!["second@example.test".into()],
+        }];
+        let mut beta = lib.load_person(&guest.id).unwrap();
+        beta.emails.clear();
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&beta)?;
+            index.upsert_person(tx, &beta)
+        })
+        .unwrap();
+        for (seeding, new) in [(false, "Alpha Again"), (true, "second@example.test")] {
+            broscribe_core::fsutil::fail_next_dir_sync_for(Some(paths::PERSON_MD));
+            ops::with_index(&lib, |tx, index| {
+                if seeding {
+                    seed_people(tx, index, &contacts).map(drop)
+                } else {
+                    upsert_me(tx, index, Some("Alpha Again"), &[], false).map(drop)
+                }
+            })
+            .unwrap_err();
+            assert!(!shows(new));
+            assert_eq!(Index::health(lib.root()).unwrap().meetings.len(), 2);
+            lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+            assert!(shows(new));
         }
     }
 }

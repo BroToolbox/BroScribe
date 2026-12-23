@@ -122,6 +122,28 @@ fn r38_forget_reports_retained_items_at_standard_size(cx: &mut TestAppContext) {
     forget_reports_retained_items(cx, ReadingSize::Standard);
 }
 
+#[test]
+fn the_forget_report_reads_each_meeting_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic person");
+    save_people(&lib, &[&person]);
+    for n in 1..=3 {
+        meeting_for(&lib, &person, n);
+    }
+    let items = lib
+        .write(|tx| {
+            let mut index = Index::open(tx.root())?;
+            let outcome = broscribe_core::ops::forget_person(tx, &mut index, person.id.as_str())?;
+            let before = broscribe_core::library::meeting_reads();
+            let items = retained_after_forget(tx, &outcome, ForgetKind::Person, i18n::Locale::EnUs);
+            assert_eq!(broscribe_core::library::meeting_reads() - before, 3);
+            Ok(items)
+        })
+        .unwrap();
+    assert_eq!(items.titles.len(), 3);
+}
+
 #[gpui::test]
 fn r38_forget_reports_retained_items_in_a_single_pane(cx: &mut TestAppContext) {
     forget_reports_retained_items(cx, ReadingSize::Largest);
