@@ -440,12 +440,7 @@ impl SettingsView {
             if let Some(lang_summary) = model_language_summary(row, cx) {
                 facts.push(lang_summary);
             }
-            let runtime = row
-                .runtime_label
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
-            if let Some(runtime) = runtime {
+            if let Some(runtime) = row.runtime_name() {
                 facts.push(runtime.to_owned());
             }
         }
@@ -871,7 +866,7 @@ impl SettingsView {
         let incomplete = row.is_incomplete();
         let is_recommended_top = recommended_id == Some(row.id.as_str());
         let avg_fit = (!langs.is_empty()).then(|| fit_score(row, langs)).flatten();
-        let dimmed = !row.platform_supported || avg_fit.is_some_and(|score| score < 2.0);
+        let dimmed = row.dimmed(avg_fit);
         let key = row.id.as_str();
 
         // Badges
@@ -1192,12 +1187,7 @@ impl SettingsView {
         if let Some(lang_summary) = model_language_summary(row, cx) {
             metrics = metrics.child(muted(format!("speech-card-{key}-langs"), lang_summary, cx));
         }
-        let runtime_label = row
-            .runtime_label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
-        if let Some(runtime) = runtime_label {
+        if let Some(runtime) = row.runtime_name() {
             let tip = i18n::t(Key::SpeechModelsRuntimeTooltip, cx).to_owned();
             metrics = metrics.child(
                 div()

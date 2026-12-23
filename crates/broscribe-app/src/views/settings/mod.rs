@@ -4878,32 +4878,14 @@ pub(crate) fn speech_model_choices<V: 'static>(
         let avg_fit = (!languages.is_empty())
             .then(|| crate::model_catalog::fit_score(row, languages))
             .flatten();
-        let dimmed = !row.platform_supported || avg_fit.is_some_and(|score| score < 2.0);
-        let multilingual = row.languages.iter().any(|lang| lang == "*");
-        let mut facts = Vec::new();
-        if multilingual {
-            facts.push(i18n::t(Key::SpeechManyLanguages, cx).to_owned());
-        } else if row.languages.len() == 1 {
-            facts.push(crate::ui::format::language_name_in(
-                i18n::locale(cx),
-                &row.languages[0],
-            ));
-        } else if !row.languages.is_empty() {
-            facts.push(i18n::fmt(
-                Key::SpeechLanguages,
-                &[("count", &row.languages.len().to_string())],
-                cx,
-            ));
-        }
+        let dimmed = row.dimmed(avg_fit);
+        let mut facts: Vec<_> = speech_models::model_language_summary(row, cx)
+            .into_iter()
+            .collect();
         if row.bytes > 0 {
             facts.push(crate::ui::format::bytes_in(locale, row.bytes));
         }
-        let runtime_label = row
-            .runtime_label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
-        if let Some(runtime) = runtime_label {
+        if let Some(runtime) = row.runtime_name() {
             facts.push(runtime.to_owned());
         }
         let lang_badges: Vec<_> = badge_langs

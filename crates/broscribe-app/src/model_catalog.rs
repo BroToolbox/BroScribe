@@ -94,6 +94,18 @@ impl ModelRow {
         self.state == INSTALLED
     }
 
+    /// The runtime's label, or its ID where the registry gives none.
+    pub(crate) fn runtime_name(&self) -> Option<&str> {
+        (self.runtime_label.as_deref().filter(|s| !s.is_empty()))
+            .or(Some(self.runtime.as_str()).filter(|s| !s.is_empty()))
+    }
+
+    /// Whether to show the model as a poor choice: it can't run here, or its
+    /// [`fit_score`] for the user's languages is low.
+    pub(crate) fn dimmed(&self, fit: Option<f32>) -> bool {
+        !self.platform_supported || fit.is_some_and(|score| score < 2.0)
+    }
+
     pub(crate) fn is_corrupt(&self) -> bool {
         self.state.starts_with(CORRUPT_PREFIX)
     }
