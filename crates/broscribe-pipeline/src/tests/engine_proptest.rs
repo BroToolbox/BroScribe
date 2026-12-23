@@ -36,7 +36,7 @@ use proptest::prelude::*;
 use crate::Env;
 use crate::batch::{FAIL_AT, FailPoint};
 use crate::import::{
-    FORCE_COPY, ImportOptions, MOVE_FAIL_AT, MoveStep, import_file, recover_moves,
+    FORCE_COPY, ImportOptions, MOVE_FAIL_AT, MoveOutcome, MoveStep, import_file, recover_moves,
 };
 use crate::record::{self, RecordInput};
 use crate::retention::{self, Locations, RecordingOutcome, RetentionOptions, RetryOutcome};
@@ -1289,7 +1289,7 @@ impl EngineHarness {
         };
         for rec in &recoveries {
             match rec.outcome {
-                crate::import::MoveOutcome::RolledBack => {
+                MoveOutcome::RolledBack => {
                     // Original must exist intact after rollback!
                     assert!(
                         rec.source.is_file(),
@@ -1306,7 +1306,7 @@ impl EngineHarness {
                         );
                     }
                 }
-                crate::import::MoveOutcome::Completed => {
+                MoveOutcome::Completed => {
                     // If the published copy in the meeting folder was replaced/removed before
                     // recovery settled the move (`!placed`), `finish_source` intentionally keeps
                     // the original source in place so the user doesn't lose their only intact copy.
@@ -1339,7 +1339,7 @@ impl EngineHarness {
                         );
                     }
                 }
-                crate::import::MoveOutcome::Conflict => {
+                MoveOutcome::Conflict => {
                     // Conflict keeps the outside file at `rec.source` untouched.
                 }
             }
@@ -2631,6 +2631,7 @@ fn prop_move_import_crash_recovery_every_step() {
             let src = h.inbox.join(format!("move-crash-{n}.wav"));
             write_fast_wav(&src, n);
             let original = sha256_file(&src);
+            assert!(original.is_some());
             let opts = ImportOptions {
                 handling: Some(Handling::Move),
                 title: Some("Move Crash Fixture".into()),
@@ -2660,6 +2661,19 @@ fn prop_move_import_crash_recovery_every_step() {
             let recoveries = recover_moves(&h.env()).unwrap();
             let published = h.lib.list_meeting_ids().unwrap();
             let committed = matches!(step, Committed | SourceDeleted);
+            let expected = match step {
+                Committed | SourceDeleted => Some(MoveOutcome::Completed),
+                // Audio already in the meeting folder waits there for another try.
+                Placed if place_conflict => None,
+                _ if place_conflict => Some(MoveOutcome::Conflict),
+                _ => Some(MoveOutcome::RolledBack),
+            };
+            let outcomes: Vec<_> = recoveries.iter().map(|r| (&r.source, r.outcome)).collect();
+            assert_eq!(
+                outcomes,
+                Vec::from_iter(expected.map(|outcome| (&src, outcome))),
+                "{ctx} place_conflict={place_conflict}"
+            );
             assert_eq!(
                 published.len(),
                 usize::from(committed),
@@ -2677,6 +2691,17 @@ fn prop_move_import_crash_recovery_every_step() {
                     conflict,
                     "Property 1 violated: {ctx}: recover_moves changed the outside file at {src:?}"
                 );
+                let kept = if expected.is_none() {
+                    // Its place is free again: the retry puts the audio back.
+                    fs::remove_file(&src).unwrap();
+                    recover_moves(&h.env()).unwrap();
+                    Some(&src)
+                } else {
+                    recoveries[0].kept.as_ref()
+                };
+                if !committed {
+                    assert_eq!(sha256_file(kept.unwrap()), original, "{ctx} lost the audio");
+                }
             } else {
                 // Published: the original is settled. Rolled back: its exact bytes are there.
                 assert_eq!(
@@ -2718,6 +2743,7 @@ fn prop_preview_confirm_exact_match() {
             h.create_fast_current_meeting(setup != Setup::NoPlayback);
         }
         let MeetingModel {
+            id,
             recording_path,
             playback_cache,
             dir,
@@ -2734,6 +2760,7 @@ fn prop_preview_confirm_exact_match() {
             h.replace_file(playback_cache.as_ref().unwrap(), true);
         }
 
+        let plan = lifecycle::delete_plan(&h.lib, &h.probe, &h.delete_options(), &id).unwrap();
         let compared = if delete_whole_meeting {
             h.act_delete_meeting(0, true, &ctx);
             MEETING_CONFIRMED
@@ -2751,9 +2778,16 @@ fn prop_preview_confirm_exact_match() {
         // Only unchanged files this version made go; the folder stays while one is in it.
         let audio_stays = is_legacy || replace_audio;
         assert_eq!(audio.exists(), audio_stays, "{ctx}");
+        let cache_goes =
+            !is_legacy && matches!(setup, Setup::Playback | Setup::PlaybackAndOutsideFile);
         if let Some(cache) = playback_cache {
-            let replaced = setup == Setup::ReplacedPlayback;
-            assert_eq!(cache.exists(), is_legacy || replaced, "{ctx}");
+            assert_eq!(cache.exists(), !cache_goes, "{ctx}");
+        }
+        if delete_whole_meeting {
+            let shown = plan.owned_audio.iter().map(|path| h.lib.root().join(path));
+            let removed = Vec::from_iter((!audio_stays).then_some(audio));
+            assert_eq!(shown.collect::<Vec<_>>(), removed, "{ctx}");
+            assert_eq!(plan.playback_caches, usize::from(cache_goes), "{ctx}");
         }
         let outside = setup == Setup::PlaybackAndOutsideFile;
         assert_eq!(
@@ -2824,44 +2858,8 @@ fn delete_meeting_keeps_and_reports_replaced_roster_without_ledger() {
     }
 }
 
-/// Minimal fixed regression for Property 1 failure found by `prop_engine_state_machine`:
-/// Replacing `roster.json` (or any other `CAPTURE_METADATA` file) inside a capture journal
-/// under the same name with outside bytes is silently deleted by `lifecycle::discard_session`,
-/// because `CaptureWalk::folder` (`crates/broscribe-core/src/cleanup/removal.rs:1073-1128`)
-/// matches `CAPTURE_METADATA` by filename alone without checking any creation mark.
-#[test]
-fn known_replaced_journal_metadata_deleted_by_discard() {
-    let mut h = EngineHarness::new();
-    let (session_id, journal_dir) = h.create_journal(true, true);
-    let roster = journal_dir.join("roster.json");
-    let outside_bytes = b"outside user roster replacement\n";
-    fs::write(&roster, outside_bytes).unwrap();
-    let expected = (
-        schema::sha256_hex(outside_bytes),
-        outside_bytes.len() as u64,
-    );
-
-    lifecycle::write_discard_intent(&h.journal_root, &session_id).unwrap();
-    let opts = h.delete_options();
-    let report = lifecycle::discard_session(
-        &h.lib,
-        &h.probe,
-        &opts,
-        &session_id,
-        CaptureOwnership::NoneRunning,
-    )
-    .unwrap();
-
-    assert!(report.left_in_place.iter().any(|item| item.path == roster));
-    assert_eq!(
-        sha256_file(&roster),
-        Some(expected),
-        "Property 1 violated: replaced journal metadata file {roster:?} must never be deleted"
-    );
-}
-
-/// The same through the actions of `prop_engine_state_machine`, for every file of a journal
-/// but its manifest, with and without a damaged journal ledger while the queue runs.
+/// Discard keeps the whole recording when an outside program changed one file of its journal:
+/// every file but the manifest, with and without a damaged journal ledger while the queue runs.
 #[test]
 fn replaced_journal_files_survive_discard_retry_and_restart() {
     let new = || {
@@ -2883,7 +2881,14 @@ fn replaced_journal_files_survive_discard_retry_and_restart() {
     }) {
         let ctx = format!("{file:?} in_place={in_place} damaged_ledger={damaged_ledger}");
         let mut h = new();
-        h.replace_file(&h.journal_root.join(file), in_place);
+        let changed = h.journal_root.join(file);
+        h.replace_file(&changed, in_place);
+        let journal = h.sessions[0].journal_dir.clone();
+        let audio = || {
+            Track::ALL.map(|track| sha256_file(&journal.join(track.as_str()).join("000000.f32")))
+        };
+        let audio_before = audio();
+        assert!(audio_before.iter().all(Option::is_some));
         if damaged_ledger {
             h.act_damage_ledger(0, LedgerStoreKind::Journal, false);
             h.act_prepare_audio(0, &ctx);
@@ -2902,19 +2907,28 @@ fn replaced_journal_files_survive_discard_retry_and_restart() {
         {
             h.execute(action, step);
         }
-        // The discard ran and says that it kept the recording.
-        let target = Target::Session(h.sessions[0].session_id.clone());
-        let pending = cleanup::pending_entry(h.lib.root(), &target).unwrap();
+        // One more try says that the recording stays, and which file is in the way.
+        let report = lifecycle::discard_session(
+            &h.lib,
+            &h.probe,
+            &h.delete_options(),
+            &h.sessions[0].session_id,
+            CaptureOwnership::NoneRunning,
+        )
+        .unwrap();
         assert!(
-            pending.as_ref().is_some_and(|entry| {
-                entry.items.iter().any(|item| {
-                    item.path == h.sessions[0].journal_dir
-                        && item.reason == cleanup::Doubt::RetainedCapture
-                })
+            report.left_in_place.iter().any(|item| item.path == changed),
+            "{ctx}: {report:?}"
+        );
+        let pending = report.pending.unwrap();
+        assert!(
+            pending.items.iter().any(|item| {
+                item.path == journal && item.reason == cleanup::Doubt::RetainedCapture
             }),
             "{ctx}: {pending:?}"
         );
         h.assert_property_5_no_permanent_stuck_state();
+        assert_eq!(audio(), audio_before, "{ctx}: audio changed");
     }
 }
 
@@ -3158,6 +3172,11 @@ fn known_discard_reports_deleted_journal_as_left_in_place_after_partial_adopt() 
     // Preparing audio runs the queue: the record-final job adopts the library ledger and
     // fails on the damaged journal ledger.
     h.act_prepare_audio(0, "prepare audio");
+    let owner = Owner::Session(h.sessions[0].session_id.clone());
+    let adopted = Store::library(h.lib.root()).read(&owner).unwrap().unwrap();
+    assert!(adopted.meeting.is_some());
+    let journal = Store::journal(&h.journal_root, h.lib.root());
+    assert!(journal.read(&owner).is_err(), "no longer damaged");
 
     h.act_discard_session(0, "blocked-discard");
     // Restore the damaged journal ledger and retry discard.
