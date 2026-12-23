@@ -794,20 +794,12 @@ pub fn library_blocked(code: &str) -> bool {
 /// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
 /// whole manifest is rewritten on every change.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
-    write_manifest_tracked(dir, manifest, &mut false)
+    write_manifest_bytes(dir, manifest, &mut false).map(|_| ())
 }
 
-/// [`write_manifest`], setting `*published = true` once the new `session.json`
-/// rename has completed (before the parent directory sync runs).
-pub fn write_manifest_tracked(
-    dir: &Path,
-    manifest: &SessionManifest,
-    published: &mut bool,
-) -> Result<()> {
-    write_manifest_bytes(dir, manifest, published).map(|_| ())
-}
-
-/// [`write_manifest_tracked`], returning `(bytes_written, sha256_hex)`.
+/// [`write_manifest`], returning `(bytes_written, sha256_hex)` and setting
+/// `*published = true` once the new `session.json` rename has completed
+/// (before the parent directory sync runs).
 fn write_manifest_bytes(
     dir: &Path,
     manifest: &SessionManifest,

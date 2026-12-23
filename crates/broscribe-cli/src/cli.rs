@@ -3502,7 +3502,7 @@ pub(crate) enum RecordCmd {
         #[arg(long)]
         session: String,
     },
-    /// Save a legacy recording in the open library or discard its journal.
+    /// Discard the journal of a legacy recording that names no library.
     #[command(group(ArgGroup::new("journal_confirmation").required(true).args(["yes", "dry_run"])))]
     ResolveJournal {
         #[arg(value_enum)]
@@ -3675,17 +3675,7 @@ pub(crate) enum RecordCmd {
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub(crate) enum JournalResolutionArg {
-    Adopt,
     Discard,
-}
-
-impl From<JournalResolutionArg> for broscribe_ipc::JournalResolution {
-    fn from(value: JournalResolutionArg) -> Self {
-        match value {
-            JournalResolutionArg::Adopt => Self::Adopt,
-            JournalResolutionArg::Discard => Self::Discard,
-        }
-    }
 }
 
 #[derive(

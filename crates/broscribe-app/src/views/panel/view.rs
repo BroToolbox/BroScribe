@@ -2088,7 +2088,6 @@ impl RecordingPanel {
         &mut self,
         session: String,
         library_revision: Option<u64>,
-        resolution: JournalResolution,
         opener: gpui::FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2122,28 +2121,13 @@ impl RecordingPanel {
         .ok();
         let panel = cx.weak_entity();
         let target = session.clone();
-        let discard = resolution == JournalResolution::Discard;
         kit::confirm_dialog(
             opener,
             window,
             cx,
             move |cx| {
-                let title = i18n::t(
-                    if discard {
-                        Key::ActivityDiscardTitlePlain
-                    } else {
-                        Key::PanelJournalSaveTitle
-                    },
-                    cx,
-                );
-                let action = i18n::t(
-                    if discard {
-                        Key::ActivityDiscardConfirm
-                    } else {
-                        Key::PanelJournalSave
-                    },
-                    cx,
-                );
+                let title = i18n::t(Key::ActivityDiscardTitlePlain, cx);
+                let action = i18n::t(Key::ActivityDiscardConfirm, cx);
                 let mut spec = kit::ConfirmSpec::new(
                     kit::confirm_line("legacy-journal-confirmation", title),
                     "legacy-journal-body",
@@ -2153,27 +2137,23 @@ impl RecordingPanel {
                 );
                 spec.warning = Some(kit::confirm_line(
                     "legacy-journal-effect",
-                    if discard {
-                        folder.as_ref().map_or_else(
-                            || i18n::t(Key::PanelJournalOldAudio, cx).into(),
-                            |path| {
-                                i18n::fmt(
-                                    Key::PanelJournalFolder,
-                                    &[("folder", &path.display().to_string())],
-                                    cx,
-                                )
-                            },
-                        )
-                    } else {
-                        i18n::t(Key::PanelJournalEffect, cx).into()
-                    },
+                    folder.as_ref().map_or_else(
+                        || i18n::t(Key::PanelJournalOldAudio, cx).into(),
+                        |path| {
+                            i18n::fmt(
+                                Key::PanelJournalFolder,
+                                &[("folder", &path.display().to_string())],
+                                cx,
+                            )
+                        },
+                    ),
                 ));
                 spec.caveat = Some(kit::confirm_line(
                     "legacy-journal-session",
                     i18n::fmt(Key::PanelJournalSession, &[("session", &target)], cx),
                 ));
-                spec.primary_action = !discard;
-                spec.irreversible = discard;
+                spec.primary_action = false;
+                spec.irreversible = true;
                 Some(spec)
             },
             |_, _| true,
@@ -2191,21 +2171,17 @@ impl RecordingPanel {
                         Call::RecordResolveJournal {
                             session_id: session.clone(),
                             request_id: RequestId::random(),
-                            resolution,
+                            resolution: JournalResolution::Discard,
                             library_root: library_root.clone(),
                             confirmed: true,
                         },
                         window,
                         cx,
                         move |_, value, _, _, _| {
-                            if discard && value["status"] == "left_in_place" {
+                            if value["status"] == "left_in_place" {
                                 legacy_discard_status(&value)
                             } else {
-                                ControlStatus::done(if discard {
-                                    Key::PanelJournalDiscard
-                                } else {
-                                    Key::PanelJournalAdded
-                                })
+                                ControlStatus::done(Key::PanelJournalDiscard)
                             }
                         },
                     );
