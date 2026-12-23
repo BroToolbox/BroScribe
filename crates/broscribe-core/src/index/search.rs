@@ -630,7 +630,26 @@ struct MeetingDetails {
     provisional_session_id: Option<String>,
 }
 
-fn matched_person(conn: &Connection, meeting: &str, people: &str) -> Result<Option<String>> {
+/// SQL for the people meeting `?1` links: participants, named speakers and
+/// people a line is attributed to. `relations`: [`Index::relations_ready`].
+pub(super) fn meeting_people_sql(relations: bool) -> &'static str {
+    if relations {
+        "SELECT person_id FROM person_meetings
+         WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')"
+    } else {
+        "SELECT person_id FROM participants WHERE meeting_id = ?1
+         UNION SELECT person_id FROM speakers
+         WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
+         UNION SELECT person_id FROM utterances WHERE meeting_id = ?1"
+    }
+}
+
+fn matched_person(
+    conn: &Connection,
+    meeting: &str,
+    people: &str,
+    relations: bool,
+) -> Result<Option<String>> {
     use crate::names::folded_name;
     let matches: Vec<_> = people
         .split('\u{1f}')
@@ -640,19 +659,15 @@ fn matched_person(conn: &Connection, meeting: &str, people: &str) -> Result<Opti
         .filter(|term| !term.is_empty())
         .collect();
     let mut statement = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
                 coalesce(t.name, '') || ' ' || coalesce(t.email, '')
          FROM participants t LEFT JOIN people p ON p.id = t.person_id
          WHERE t.meeting_id = ?1
          UNION ALL
-         SELECT p.name, p.name FROM people p WHERE p.id IN (
-             SELECT person_id FROM participants WHERE meeting_id = ?1
-             UNION SELECT person_id FROM speakers WHERE meeting_id = ?1
-                AND assignment IN ('confirmed', 'auto')
-             UNION SELECT person_id FROM utterances WHERE meeting_id = ?1
-         )",
-        )
+         SELECT p.name, p.name FROM people p WHERE p.id IN ({})",
+            meeting_people_sql(relations)
+        ))
         .map_err(db)?;
     let mut candidates = statement.query([meeting]).map_err(db)?;
     let mut best = None;
@@ -762,17 +777,28 @@ impl Sql {
 
     /// Filters meeting alias `m` on the person: named speakers,
     /// participants (linked person, name or e-mail) and people a line is
-    /// attributed to.
-    fn meeting_person_filter(&mut self, q: &SearchQuery) {
+    /// attributed to. `relations`: [`Index::relations_ready`].
+    fn meeting_person_filter(&mut self, q: &SearchQuery, relations: bool) {
         if let Some(person) = &q.person {
             let n = self.bind(fold(person));
             let ids = person_ids_sql(n);
+            let linked = if relations {
+                format!(
+                    "SELECT meeting_id FROM person_meetings
+                     WHERE relation IN ('participant', 'speaker', 'line') AND person_id IN ({ids})"
+                )
+            } else {
+                format!(
+                    "SELECT meeting_id FROM speakers
+                     WHERE assignment IN ('confirmed', 'auto') AND person_id IN ({ids})
+                     UNION SELECT meeting_id FROM participants WHERE person_id IN ({ids})
+                     UNION SELECT meeting_id FROM utterances WHERE person_id IN ({ids})"
+                )
+            };
             self.push(&format!(
-                " AND (m.id IN (SELECT meeting_id FROM speakers
-                               WHERE assignment IN ('confirmed', 'auto') AND person_id IN ({ids}))
+                " AND (m.id IN ({linked})
                        OR m.id IN (SELECT meeting_id FROM participants
-                                   WHERE person_id IN ({ids}) OR email_fold = ?{n} OR name_fold = ?{n})
-                       OR m.id IN (SELECT meeting_id FROM utterances WHERE person_id IN ({ids})))"
+                                   WHERE email_fold = ?{n} OR name_fold = ?{n}))"
             ));
         }
     }
@@ -2414,7 +2440,7 @@ impl Index {
                 " AND m.id IN (SELECT value FROM json_each(?{param}))"
             ));
         }
-        sql.meeting_person_filter(q);
+        sql.meeting_person_filter(q, self.relations_ready()?);
         sql.meeting_filters(q, voices)?;
         if text.is_some() {
             sql.push(" ORDER BY bm25(meetings_fts), m.started_unix DESC, m.id, meetings_fts.rowid");
@@ -2496,7 +2522,7 @@ impl Index {
             let mut sql = Sql::new(format!(
                 "SELECT {MEETING_COLUMNS}, NULL, NULL, NULL, m.started_unix FROM {meetings} m WHERE 1 = 1",
             ));
-            sql.meeting_person_filter(q);
+            sql.meeting_person_filter(q, self.relations_ready()?);
             sql.meeting_filters(q, voices)?;
             match after {
                 None => {}
@@ -2555,7 +2581,7 @@ impl Index {
         ));
         let n = sql.bind(text.clone());
         sql.push(&format!(" AND meetings_fts MATCH ?{n}"));
-        sql.meeting_person_filter(q);
+        sql.meeting_person_filter(q, self.relations_ready()?);
         sql.meeting_filters(q, voices)?;
         sql.push(") SELECT fts_row, score, started, mid FROM hits WHERE 1 = 1");
         match after {
@@ -2621,6 +2647,14 @@ impl Index {
         Ok(hits.into_iter().zip(page_keys).collect())
     }
 
+    /// Whether `person_meetings` holds every indexed meeting's people. It
+    /// does not before layout 8, nor after an upgrade from there until the
+    /// next rebuild: read the source tables then.
+    fn relations_ready(&self) -> Result<bool> {
+        Ok(self.version >= RELATIONS_VERSION
+            && !super::schema::relations_rebuild_required(&self.conn)?)
+    }
+
     /// Batch-loads summary/status/import-kind facts and top-N participants for
     /// all distinct meeting IDs in `ids_json` using 2 SQL queries instead of
     /// 2*N per-meeting queries. Shared by [`Self::hydrate_meeting_hits`] and
@@ -2675,9 +2709,7 @@ impl Index {
             "0"
         };
         let name = display_name_sql("p");
-        let attendees = if self.version >= RELATIONS_VERSION
-            && !super::schema::relations_rebuild_required(&self.conn)?
-        {
+        let attendees = if self.relations_ready()? {
             "SELECT DISTINCT pm.meeting_id, pm.person_id
              FROM person_meetings pm
              JOIN target_ids t ON t.meeting_id = pm.meeting_id
@@ -2817,6 +2849,7 @@ impl Index {
         // 2 & 3. Batch facts and top-N participants via shared helper.
         let mut details_by_meeting = self.batch_meeting_details(&ids_json, voices, true)?;
 
+        let relations = self.relations_ready()?;
         let mut out = Vec::with_capacity(rows.len());
         for raw in rows {
             let (
@@ -2852,7 +2885,7 @@ impl Index {
                 metadata_match: metadata_match.map(parse_enum).transpose()?,
                 matched_person: people
                     .and_then(|people| people.contains('\u{1f}').then_some(people))
-                    .map(|people| matched_person(&self.conn, &id, &people))
+                    .map(|people| matched_person(&self.conn, &id, &people, relations))
                     .transpose()?
                     .flatten(),
             });
@@ -3356,9 +3389,7 @@ impl Index {
         id: &PersonId,
     ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
-            if self.version < RELATIONS_VERSION
-                || super::schema::relations_rebuild_required(&self.conn)?
-            {
+            if !self.relations_ready()? {
                 return Err(Error::Schema(
                     "the index predates its person relations; run `broscribe index rebuild`".into(),
                 ));

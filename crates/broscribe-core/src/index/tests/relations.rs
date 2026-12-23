@@ -172,3 +172,52 @@ fn upgraded_indexes_refuse_person_relations_until_rebuilt() {
     assert_eq!(relations(&reader(&lib), ANA).len(), 2);
     assert_eq!(relations(&reader(&lib), CAIO).len(), 1);
 }
+
+/// Person reads use the relations, never the transcript's rows, and an
+/// index that still waits for its rebuild answers the same without them.
+#[test]
+fn person_queries_answer_alike_from_relations_and_source_rows() {
+    let (_tmp, lib) = setup();
+    save(&lib, &related_meetings());
+    rebuild(&lib);
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    let rename = |name: &str| {
+        let mut caio = people().remove(2);
+        caio.name = name.into();
+        let mut idx = Index::open(lib.root()).unwrap();
+        lib.write(|tx| idx.upsert_person(tx, &caio)).unwrap();
+        let hits = idx.search_meetings(&text(name)).unwrap();
+        assert_eq!(meeting_keys(&hits), [M1], "{name}");
+        assert_eq!(hits[0].matched_person.as_deref(), Some(name));
+    };
+    let check = || {
+        let idx = reader(&lib);
+        for (who, expected) in [
+            // M2 only holds a live decision about Ana to review.
+            (ANA, vec![M1]),
+            ("aninha", vec![M1]),
+            ("ana@example.com", vec![M1]),
+            (BRUNO, vec![M2, M1]),
+            // One corrected line; a participant without a profile.
+            (CAIO, vec![M1]),
+            ("dora guest", vec![M1]),
+            ("dora@example.net", vec![M1]),
+            ("nobody", vec![]),
+        ] {
+            let q = person(who);
+            assert_eq!(meeting_keys(&idx.search_meetings(&q).unwrap()), expected);
+            let page = idx.search_meetings_page(&q, &CursorRequest::first(9));
+            assert_eq!(meeting_keys(&page.unwrap().items), expected, "{who}");
+        }
+    };
+    conn.execute("INSERT INTO meta VALUES ('rebuild_required', 'test')", [])
+        .unwrap();
+    check();
+    rename("Unrelated");
+    conn.execute("DELETE FROM meta WHERE key = 'rebuild_required'", [])
+        .unwrap();
+    conn.execute("UPDATE utterances SET person_id = NULL", [])
+        .unwrap();
+    check();
+    rename("Related");
+}
