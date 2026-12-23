@@ -26,7 +26,7 @@ pub use detector::{Clock, ClockReading, Detector, FakeClock, Observation, System
 pub use glob::glob_match;
 pub use machine::{
     Answer, DetectEvent, DetectState, DetectionMachine, EndReason, OpenDetection, PolicyChoice,
-    Rearm,
+    Rearm, same_occurrence,
 };
 pub use observe::{Sighting, TitleState, observe};
 pub use rules::{AppRule, DetectRules, HelperRule, Policy, PolicyOverrides, Timing};

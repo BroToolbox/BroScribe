@@ -3801,7 +3801,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            (!exclude_call).then(|| Rearm::Occurrence(id.clone()))
+            (!exclude_call).then(|| Rearm::Occurrence(vec![id.clone()]))
         );
         if exclude_call {
             broscribe_core::config::Config::update(&data, |config| {
@@ -4033,7 +4033,10 @@ mod tests {
         };
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         daemon
@@ -4046,7 +4049,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         // While the browser tab is hidden, the cache changes which
@@ -4062,7 +4068,10 @@ mod tests {
         crate::detection::tick(&daemon).await;
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+            (
+                DetectState::Idle,
+                Some(Rearm::Occurrence(vec![meet_id.clone()]))
+            )
         );
 
         lock(&windows)[0].title = Some("Meet - Browser sync".into());
@@ -4089,7 +4098,7 @@ mod tests {
         crate::detection::tick(&daemon).await;
         assert_eq!(
             held(),
-            (DetectState::Idle, Some(Rearm::Occurrence(meet_id)))
+            (DetectState::Idle, Some(Rearm::Occurrence(vec![meet_id])))
         );
 
         CalendarCache {
@@ -4164,7 +4173,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            Some(Rearm::Occurrence(teams_id.clone()))
+            Some(Rearm::Occurrence(vec![teams_id.clone()]))
         );
         crate::detection::tick(&daemon).await;
         assert_eq!(
@@ -4173,7 +4182,7 @@ mod tests {
                 .unwrap()
                 .pending_rearm("teams")
                 .cloned(),
-            Some(Rearm::Occurrence(teams_id.clone()))
+            Some(Rearm::Occurrence(vec![teams_id.clone()]))
         );
 
         mic.set(vec![MicUser {
