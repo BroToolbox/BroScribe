@@ -173,6 +173,10 @@ pub fn migrate_library(tx: &WriteTx<'_>) -> Result<()> {
     let queue = Queue::open_existing(lib.root())?;
     let pending = cleanup::pending_entries(lib.root())?;
     for (dir, meeting) in &survey.meetings {
+        // The ledger is the meeting's: it never lists a copy's files.
+        if !crate::library::is_meeting_home(dir, &meeting.id) {
+            continue;
+        }
         let owner = Owner::Meeting(meeting.id.clone());
         let file = store.file(&owner);
         if store.awaiting_repair(&file)

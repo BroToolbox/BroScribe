@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{UserSpeakerEvidence, caption_proven, group_of, review, save_and_index};
+use super::{
+    UserSpeakerEvidence, caption_proven, check_voiceprint_owners, group_of, review, save_and_index,
+};
 use crate::config::LiveConfig;
 use crate::index::Index;
 use crate::live_identity::{self, LiveOutcome, LivePromotion, LiveSpeakerNaming, NEVER_FORGOTTEN};
@@ -375,13 +377,18 @@ pub fn retract_live_samples(
     meeting: &Meeting,
 ) -> Result<()> {
     let current = live_identity::speaker_namings(meeting);
-    for old in live_identity::speaker_namings(before) {
-        if !current
+    let mut retracted = live_identity::speaker_namings(before);
+    retracted.retain(|old| {
+        !current
             .iter()
             .any(|new| same_promotion(&new.promotion, &old.promotion))
-        {
-            let _ = remove_samples(tx, before, meeting, &old)?;
-        }
+    });
+    check_voiceprint_owners(
+        tx.library(),
+        retracted.iter().map(|old| &old.promotion.person_id),
+    )?;
+    for old in &retracted {
+        let _ = remove_samples(tx, before, meeting, old)?;
     }
     Ok(())
 }
@@ -393,7 +400,7 @@ fn remove_samples(
     naming: &LiveSpeakerNaming,
 ) -> Result<usize> {
     let person = &naming.promotion.person_id;
-    let mut prints = tx.library().load_voiceprints(person)?;
+    let mut prints = tx.library().load_own_voiceprints(person)?;
     let before_count = prints.embeddings.len();
     let models = withdraw_promotion_samples(&mut prints, meeting, naming.speaker_id);
     if !models.is_empty() {
@@ -650,6 +657,18 @@ fn publish_line_evidence(
     changes: Vec<super::SpeakerChange>,
 ) -> Result<LineEvidenceChange> {
     let mut out = LineEvidenceChange::default();
+    check_voiceprint_owners(
+        tx.library(),
+        retracted
+            .iter()
+            .map(|naming| &naming.promotion.person_id)
+            .chain(
+                changes
+                    .iter()
+                    .flat_map(|change| [change.before.auto_person(), change.after.auto_person()])
+                    .flatten(),
+            ),
+    )?;
     for naming in retracted {
         let removed = remove_samples(tx, meeting, meeting, &naming)?;
         out.voiceprints_withdrawn += removed;
