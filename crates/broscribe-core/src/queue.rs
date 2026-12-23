@@ -3804,6 +3804,27 @@ impl ConfirmationRequest {
         Ok(self)
     }
 
+    /// Whether the request would teach `person`'s voice.
+    pub(crate) fn names(&self, person: &crate::PersonId) -> bool {
+        self.input["person_id"] == person.as_str()
+            || self.input["reconfirm_speakers"]
+                .as_object()
+                .is_some_and(|named| named.values().any(|name| name[0] == person.as_str()))
+    }
+
+    /// Takes a forgotten person out; `false` when nothing is left to ask. A
+    /// refresh of several voices goes on without theirs.
+    pub(crate) fn forget(&mut self, person: &crate::PersonId) -> bool {
+        if let Some(named) = self
+            .input
+            .get_mut("reconfirm_speakers")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            named.retain(|_, name| name[0] != person.as_str());
+        }
+        !self.names(person)
+    }
+
     pub(crate) fn still_pending(
         &self,
         queue: &Queue,

@@ -1363,6 +1363,35 @@ fn grouping_waits_for_a_voice_request_the_queue_never_got() {
     }
 }
 
+/// Forgetting a person, or only their voice, takes back a voice request the
+/// queue never got: no ID stays in the meeting and nothing holds the audio.
+#[test]
+fn forgetting_removes_a_voice_request_the_queue_never_got() {
+    for voice_only in [false, true] {
+        let (_tmp, lib) = named_then_crashed();
+        let ana = lib.list_people().unwrap().remove(0).id;
+        with_index(&lib, |tx, index| {
+            if voice_only {
+                // The request alone still leads to the meeting.
+                unconfirm_speaker(tx, index, &mid(MA), sid(1), None, MODEL, None)?;
+                forget_voice(tx, index, ana.as_str())
+            } else {
+                forget_person(tx, index, ana.as_str())
+            }
+        })
+        .unwrap();
+        let saved = lib.load_meeting(&mid(MA)).unwrap();
+        assert!(saved.pending_confirmations.is_empty());
+        assert!(!confirmations_hold_recording(&lib, &saved, false));
+        let record = lib
+            .meeting_dir(&mid(MA))
+            .unwrap()
+            .join(crate::paths::MEETING_JSON);
+        let named = fs::read_to_string(record).unwrap().contains(ana.as_str());
+        assert_eq!(named, voice_only, "only the rejection of a kept person");
+    }
+}
+
 /// "Can't tell" on another voice changes nothing the voice job is bound to,
 /// so it does not wait for it.
 #[test]

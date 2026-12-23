@@ -5338,11 +5338,12 @@ fn plan_forget(
             let promoted = s.live_promotion.as_ref().map(|p| &p.person_id);
             [named, suggested, promoted].contains(&Some(id))
         };
-        let changes = if anonymise {
-            meeting_references_person(&m, id) || has_anonymise_reference
-        } else {
-            m.speakers.iter().any(has_voice)
-        };
+        let changes = m.pending_confirmations.iter().any(|r| r.names(id))
+            || if anonymise {
+                meeting_references_person(&m, id) || has_anonymise_reference
+            } else {
+                m.speakers.iter().any(has_voice)
+            };
         if changes {
             if load_full {
                 Ok(Some(lib.load_meeting_at(meeting_dir)?))
@@ -5622,6 +5623,7 @@ fn forget_records(
             }
         }
         live_speaker::forget_live_promotion(&mut meeting, id);
+        meeting.pending_confirmations.retain_mut(|r| r.forget(id));
         for s in &mut meeting.speakers {
             if s.person_id.as_ref() == Some(id) {
                 s.centroid = None;
