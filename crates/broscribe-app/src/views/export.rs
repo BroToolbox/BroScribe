@@ -459,6 +459,8 @@ pub(super) async fn remember_export_dir(
 pub enum ExportEvent {
     /// The form was closed.
     Closed,
+    /// The CLI refused Saved Notes the page has not loaded yet.
+    NotesChanged,
     Saved(PathBuf),
 }
 
@@ -632,6 +634,7 @@ impl ExportForm {
                     Ok(_) => cx.emit(ExportEvent::Saved(path)),
                     Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED => {
                         this.withhold_saved_notes();
+                        cx.emit(ExportEvent::NotesChanged);
                         this.notice = Some(ExportError::NotesChanged);
                     }
                     Err(error) => this.notice = Some(error),
