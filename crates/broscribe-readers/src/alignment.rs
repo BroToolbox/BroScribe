@@ -253,7 +253,8 @@ fn content_words(text: &str) -> HashSet<String> {
 }
 
 /// Aliases/exact names, then an exact roster-email join. Never partial names.
-/// Ambiguous matches are deliberately unresolved rather than merged.
+/// Ambiguous matches are deliberately unresolved rather than merged, and
+/// someone else's caption never matches the local user.
 pub fn match_person<'a>(
     naming: &CaptionNaming,
     people: &'a [Person],
@@ -273,7 +274,9 @@ pub fn match_person<'a>(
     let exact: Vec<_> = people
         .iter()
         .filter(|p| {
-            folded_name(&p.name) == name || p.aliases.iter().any(|a| folded_name(a) == name)
+            !p.is_self
+                && (folded_name(&p.name) == name
+                    || p.aliases.iter().any(|a| folded_name(a) == name))
         })
         .collect();
     if !exact.is_empty() {
@@ -281,16 +284,17 @@ pub fn match_person<'a>(
     }
     let emails: Vec<_> = roster
         .iter()
-        .filter(|r| folded_name(&r.name) == name)
+        .filter(|r| !r.is_self && folded_name(&r.name) == name)
         .filter_map(|r| r.email.as_ref())
         .collect();
     unique(
         people
             .iter()
             .filter(|p| {
-                p.emails
-                    .iter()
-                    .any(|email| emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
+                !p.is_self
+                    && p.emails
+                        .iter()
+                        .any(|email| emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
             })
             .collect(),
     )
@@ -872,6 +876,43 @@ mod tests {
             )
             .is_some()
         );
+    }
+    #[test]
+    fn someone_elses_caption_never_matches_the_local_user() {
+        let person = |id: &str, name: &str, is_self| Person {
+            is_self,
+            aliases: vec!["Alex Example".into()],
+            emails: vec![format!("{id}@example.invalid")],
+            ..Person::new(PersonId::parse(id).unwrap(), name)
+        };
+        let me = person("p-aaaaaa", "Morgan Example", true);
+        let remote = person("p-bbbbbb", "Daria Solis", false);
+        let naming = |name: &str, is_self| CaptionNaming {
+            speaker_id: SpeakerId::new(1).unwrap(),
+            name: name.into(),
+            is_self,
+            distinct_spans: 1,
+            purity: 1.0,
+            start_s: 0.0,
+            end_s: 1.0,
+            ranges: vec![[0.0, 1.0]],
+        };
+        let row = |of: &Person, is_self| RosterMember {
+            name: "New Label".into(),
+            email: of.emails.first().cloned(),
+            is_self,
+        };
+        let only_me = [me.clone()];
+        assert!(match_person(&naming("Alex Example", false), &only_me, &[]).is_none());
+        let label = naming("New Label", false);
+        assert!(match_person(&label, &only_me, &[row(&me, false)]).is_none());
+        let both = [me.clone(), remote.clone()];
+        assert!(match_person(&label, &both, &[row(&remote, true)]).is_none());
+        // The remote person who shares the name is still found, and so is
+        // the user by their own caption.
+        let found = |naming: &CaptionNaming| match_person(naming, &both, &[]).map(|p| &p.id);
+        assert_eq!(found(&naming("Alex Example", false)), Some(&remote.id));
+        assert_eq!(found(&naming("You", true)), Some(&me.id));
     }
     #[test]
     fn simultaneous_conflicting_caption_ids_do_not_arbitrarily_name() {
