@@ -175,9 +175,6 @@ fn an_unfinished_last_word_matches_only_with_prefix() {
             assert_eq!(v[key].as_array().unwrap().len(), found, "{name} {args:?}");
         }
     }
-    let (ok, v) = search(tmp.path(), &["memo", "--in", "template", "--prefix"], "");
-    assert!(!ok);
-    assert_eq!(v["error"]["code"], "invalid_input", "{v}");
 }
 
 #[test]

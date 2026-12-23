@@ -9,8 +9,8 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use broscribe_core::config::Config;
 use broscribe_core::export::{self, ExportDoc, ExportFormat, ExportSection};
 use broscribe_core::index::{
-    ActionItem, ActionQuery, ActionSource, CursorRequest, DecisionQuery, Index, MAX_PAGE_SIZE,
-    Page, PageCursor, SearchQuery, TemplateHit,
+    ActionItem, ActionQuery, ActionSource, CursorRequest, DecisionQuery, GeneratedHit,
+    GeneratedKind, Index, MAX_PAGE_SIZE, Page, PageCursor, SearchQuery,
 };
 use broscribe_core::ops;
 use broscribe_core::render;
@@ -320,17 +320,18 @@ pub(crate) fn template_result_view(
     }))
 }
 
-/// Template results matching every word (keyword only), for `search --in
-/// template` and `search_templates`. Words are required: there is no
-/// listing of every result.
-pub(crate) fn template_hits(
+/// Summaries or template results matching every word (keyword only), for
+/// `search --in summary|template`, `search_summaries` and
+/// `search_templates`. Words are required: there is no listing of every one.
+pub(crate) fn generated_hits(
     lib: &Library,
+    kind: GeneratedKind,
     query: Option<&str>,
+    prefix: bool,
     limit: usize,
-) -> Result<Vec<TemplateHit>> {
-    let words = text(query)
-        .ok_or_else(|| Error::InvalidInput("give words to find in template results".into()))?;
-    Index::open_readonly(lib.root())?.search_templates(&words, Some(limit))
+) -> Result<Vec<GeneratedHit>> {
+    let words = text(query).ok_or_else(|| Error::InvalidInput("give words to find".into()))?;
+    Index::open_readonly(lib.root())?.search_generated(&[kind], &words, prefix, Some(limit))
 }
 
 /// The export of `export` and `export_meeting`: `include` names sections

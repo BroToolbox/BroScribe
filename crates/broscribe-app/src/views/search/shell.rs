@@ -39,6 +39,17 @@ impl Surface {
                         view.show_tag_meetings(tag.clone(), window, cx);
                     });
                 }
+                SearchEvent::OpenGenerated(id, tab) => {
+                    // The section, not the usual page entry, takes the focus.
+                    shell.list_selection = true;
+                    shell.go(Route::meeting(id.clone()), cx);
+                    shell.sync_route(window, cx);
+                    if let Some((shown, meeting)) = &shell.meeting
+                        && shown == id
+                    {
+                        meeting.update(cx, |view, cx| view.open_generated(*tab, window, cx));
+                    }
+                }
             }),
             cx.subscribe_in(state, window, |shell, _, event: &AppEvent, window, cx| {
                 if let AppEvent::ForgetSearches = event {

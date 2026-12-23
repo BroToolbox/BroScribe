@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::index::{
-    CURSOR_MISMATCH, CURSOR_STALE, CatalogCursor, CatalogPage, CursorRequest, INVALID_CURSOR,
-    Index, IndexDatabase, MAX_PAGE_SIZE, MeetingHit, PageCursor, PersonSearchHit, SearchMode,
-    SearchQuery,
+    CURSOR_MISMATCH, CURSOR_STALE, CatalogCursor, CatalogPage, CursorRequest, GeneratedHit,
+    INVALID_CURSOR, Index, IndexDatabase, MAX_PAGE_SIZE, MeetingHit, PageCursor, PersonSearchHit,
+    SearchMode, SearchQuery,
 };
 use broscribe_core::{Error, Library, MeetingId, SpeakerId};
 use chrono::{DateTime, FixedOffset};
@@ -39,6 +39,7 @@ pub(super) struct Cursors {
     meetings: PageAfter<PageCursor>,
     people: PageAfter<CatalogCursor>,
     tags: PageAfter<CatalogCursor>,
+    generated: PageAfter<CatalogCursor>,
     moments: PageAfter<String>,
 }
 
@@ -47,6 +48,7 @@ impl Cursors {
         !matches!(self.meetings, PageAfter::Done)
             || !matches!(self.people, PageAfter::Done)
             || !matches!(self.tags, PageAfter::Done)
+            || !matches!(self.generated, PageAfter::Done)
             || (include_moments && !matches!(self.moments, PageAfter::Done))
     }
 
@@ -55,6 +57,7 @@ impl Cursors {
             meetings: PageAfter::Done,
             people: PageAfter::Done,
             tags: PageAfter::Done,
+            generated: PageAfter::Done,
             moments: PageAfter::Done,
         }
     }
@@ -118,6 +121,7 @@ pub(super) struct Batch {
     pub meetings: Vec<MeetingHit>,
     pub people: Vec<PersonSearchHit>,
     pub tags: Vec<(String, u32)>,
+    pub generated: Vec<GeneratedHit>,
     pub moments: Vec<Moment>,
     pub mode: Option<MatchMode>,
     pub transcript_error: Option<SearchCause>,
@@ -131,6 +135,7 @@ impl Batch {
             meetings: Vec::new(),
             people: Vec::new(),
             tags: Vec::new(),
+            generated: Vec::new(),
             moments: Vec::new(),
             mode: None,
             transcript_error: None,
@@ -143,6 +148,7 @@ impl Batch {
         self.meetings.is_empty()
             && self.people.is_empty()
             && self.tags.is_empty()
+            && self.generated.is_empty()
             && self.moments.is_empty()
     }
 }
@@ -179,11 +185,12 @@ fn is_cursor_error(code: &str) -> bool {
     matches!(code, CURSOR_STALE | CURSOR_MISMATCH | INVALID_CURSOR)
 }
 
+#[derive(Clone)]
 pub(super) struct Read {
     pub query: String,
     pub cursors: Cursors,
     pub replace: bool,
-    /// Pages of meetings, people and tags to read, and Moments to read.
+    /// Pages of every list but Moments to read, and Moments to read.
     pub pages: usize,
     pub moments: usize,
     /// What the presented list already holds of each: a continuation whose
@@ -247,12 +254,22 @@ impl Read {
         Err(ReadError::Failed(IndexFailure::Message(reason)))
     }
 
-    fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
-        let query = SearchQuery {
+    /// Every list but Moments, to show while the transcripts are searched.
+    /// [`Self::run`] reads them again and reports what fails.
+    pub fn local(&self, lib: &Library) -> Option<Batch> {
+        let index = Index::open_readonly(lib.root()).ok()?;
+        self.local_lists(&index, &self.search_query()).ok()
+    }
+
+    fn search_query(&self) -> SearchQuery {
+        SearchQuery {
             text: Some(self.query.clone()),
             prefix: true,
             ..SearchQuery::default()
-        };
+        }
+    }
+
+    fn local_lists(&self, index: &Index, query: &SearchQuery) -> Result<Batch, ReadError> {
         let mut batch = Batch::new(self.cursors.clone(), self.replace);
         batch.people = self.catalog_pages(&mut batch.cursors.people, self.pages, |after| {
             index.search_people_page(&self.query, PAGE_SIZE, after)
@@ -260,6 +277,10 @@ impl Read {
         batch.tags = self.catalog_pages(&mut batch.cursors.tags, self.pages, |after| {
             index.search_tags_page(&self.query, PAGE_SIZE, after)
         })?;
+        batch.generated =
+            self.catalog_pages(&mut batch.cursors.generated, self.pages, |after| {
+                index.search_generated_page(&self.query, PAGE_SIZE, after)
+            })?;
         for _ in 0..self.pages {
             self.check_cancelled()?;
             let after = match &batch.cursors.meetings {
@@ -269,7 +290,7 @@ impl Read {
             };
             let page = index
                 .search_meetings_page(
-                    &query,
+                    query,
                     &CursorRequest {
                         page_size: PAGE_SIZE,
                         after,
@@ -280,6 +301,12 @@ impl Read {
             batch.meetings.extend(page.items);
             batch.cursors.meetings = page.next_cursor.into();
         }
+        Ok(batch)
+    }
+
+    fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
+        let query = self.search_query();
+        let mut batch = self.local_lists(index, &query)?;
         let mut left = self.moments;
         while left > 0 {
             self.check_cancelled()?;
@@ -482,6 +509,14 @@ mod tests {
         let library = Library::open(dir.path().join("library")).unwrap();
         let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
         meeting.tags = (0..=PAGE_SIZE).map(|n| format!("Orbit {n:03}")).collect();
+        for n in 0..=PAGE_SIZE {
+            let result = serde_json::json!({
+                "template_id": format!("t{n:03}"), "template_name": "Recap",
+                "instructions_sha256": "00", "provider": "agent-a",
+                "created_at": "2026-11-15T00:00:00Z", "markdown": "Orbit budget"
+            });
+            meeting.set_template_result(serde_json::from_value(result).unwrap());
+        }
         broscribe_core::ops::with_index(&library, |tx, index| {
             for n in 0..=PAGE_SIZE {
                 let person = Person::new(PersonId::random(), format!("Orbit {n:03}"));
@@ -514,6 +549,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.people.len(), PAGE_SIZE);
         assert_eq!(first.tags.len(), PAGE_SIZE);
+        assert_eq!(first.generated.len(), PAGE_SIZE);
         let failure = first.transcript_error.unwrap();
         for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
             assert_eq!(
@@ -529,6 +565,9 @@ mod tests {
         assert!(!next.replace);
         assert_eq!(next.people[0].name, format!("Orbit {PAGE_SIZE:03}"));
         assert_eq!(next.tags, [(format!("Orbit {PAGE_SIZE:03}"), 1)]);
+        let last = format!("t{PAGE_SIZE:03}");
+        assert_eq!(next.generated.len(), 1);
+        assert_eq!(next.generated[0].template_id, Some(last));
         assert!(!next.cursors.has_more(false));
 
         let index = Index::open_readonly(library.root()).unwrap();

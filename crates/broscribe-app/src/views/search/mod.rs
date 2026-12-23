@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use broscribe_core::index::{MeetingHit, PersonSearchHit};
+use broscribe_core::index::{GeneratedHit, MeetingHit, PersonSearchHit};
 use broscribe_core::{MeetingId, PersonId};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
@@ -19,6 +19,7 @@ use crate::i18n::Key;
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
+use crate::views::meeting::MeetingTab;
 use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, PAGE_SIZE, Read, ReadError};
 pub(crate) use render::keywords_only_toggle;
 
@@ -29,6 +30,8 @@ pub(crate) enum SearchEvent {
     FocusToolbar,
     Clear,
     OpenTag(String),
+    /// A summary (Overview) or a template result (Templates).
+    OpenGenerated(MeetingId, MeetingTab),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,7 @@ enum Section {
     Meetings,
     People,
     Tags,
+    Generated,
     Moments,
 }
 
@@ -44,6 +48,8 @@ enum ResultKey {
     Meeting(MeetingId),
     Person(PersonId),
     Tag(String),
+    /// The meeting's summary, or its result of this template.
+    Generated(MeetingId, Option<String>),
     Moment(MeetingId, u32),
 }
 
@@ -60,6 +66,7 @@ struct Results {
     meetings: Vec<MeetingHit>,
     people: Vec<PersonSearchHit>,
     tags: Vec<(String, u32)>,
+    generated: Vec<GeneratedHit>,
     groups: Vec<Vec<Moment>>,
     group_by_id: HashMap<MeetingId, usize>,
     line_by_id: HashMap<(MeetingId, u32), usize>,
@@ -73,6 +80,7 @@ impl Results {
         self.meetings.append(&mut batch.meetings);
         self.people.append(&mut batch.people);
         self.tags.append(&mut batch.tags);
+        self.generated.append(&mut batch.generated);
         for moment in batch.moments.drain(..) {
             let line = (moment.meeting_id.clone(), moment.segment_id);
             if self.line_by_id.contains_key(&line) {
@@ -137,6 +145,15 @@ impl Results {
                     .map(|(tag, _)| Row::Result(ResultKey::Tag(tag.clone()))),
             );
         }
+        if !self.generated.is_empty() {
+            rows.push(Row::Heading(Section::Generated, self.generated.len()));
+            rows.extend(self.generated.iter().map(|hit| {
+                Row::Result(ResultKey::Generated(
+                    hit.meeting_id.clone(),
+                    hit.template_id.clone(),
+                ))
+            }));
+        }
         if !self.groups.is_empty() {
             rows.push(Row::Heading(Section::Moments, self.line_by_id.len()));
             for (index, group) in self.groups.iter().enumerate() {
@@ -197,7 +214,7 @@ pub(crate) struct SearchView {
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
     cursors: Cursors,
-    /// Pages of meetings, people and tags presented.
+    /// Pages of every list but Moments presented.
     depth: usize,
     /// Pages of Moments a refresh reads: the most presented for this query,
     /// so neither a failed page nor a failed refresh changes it.
@@ -243,12 +260,14 @@ impl SearchView {
             if !matches!(state.read(cx).route(), Route::Search { .. }) {
                 view.hide();
             }
-            if view.revisions != next {
-                view.revisions = next;
-                view.dirty = true;
-                if view.visible && !view.query.is_empty() {
-                    view.read(Load::Refresh, window, cx);
-                }
+            let changed = view.revisions != next;
+            view.revisions = next;
+            view.dirty |= changed;
+            // Also when leaving cut the refresh after an edit short.
+            if !view.visible && view.dirty {
+                view.forget_results(cx);
+            } else if changed && !view.query.is_empty() {
+                view.read(Load::Refresh, window, cx);
             }
         });
         let focus = cx.focus_handle();
@@ -257,10 +276,7 @@ impl SearchView {
         // R14B-1).
         let shown =
             crate::ui::kit::on_keyboard_focus(&focus, window, cx, |this: &mut Self, _, cx| {
-                if let Some(index) = this
-                    .active
-                    .as_ref()
-                    .and_then(|key| this.rows.iter().position(|row| row.key() == Some(key)))
+                if let Some(index) = this.active_row()
                     && crate::ui::kit::show_list_item(&this.list, index)
                 {
                     cx.notify();
@@ -394,7 +410,7 @@ impl SearchView {
         self.dirty = false;
         self.error = None;
         let skip_moments = kind == Load::More && self.transcript_error.is_some();
-        if kind == Load::Retry {
+        if kind != Load::More {
             self.transcript_error = None;
         }
         self.generation += 1;
@@ -429,8 +445,19 @@ impl SearchView {
             keywords_only: state.keywords_only(cx),
             cancel: cancel.clone(),
         };
-        let work = cx.background_spawn(async move { read.run(&library, &cli) });
         let task = cx.spawn_in(window, async move |view, cx| {
+            if kind == Load::Refresh {
+                let (read, library) = (read.clone(), library.clone());
+                let local = cx.background_spawn(async move { read.local(&library) });
+                if let Some(batch) = local.await {
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        if view.generation == generation && view.running.is_some() {
+                            view.show_local(batch, window, cx);
+                        }
+                    });
+                }
+            }
+            let work = cx.background_spawn(async move { read.run(&library, &cli) });
             let result = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if view.generation != generation || view.running.is_none() {
@@ -452,8 +479,16 @@ impl SearchView {
                         let shown = view.results.line_by_id.len().div_ceil(PAGE_SIZE);
                         view.moment_pages = view.moment_pages.max(shown);
                         view.rebuild_rows(cx);
+                        if view.active_row().is_none() {
+                            view.active = view.first_row();
+                        }
                     }
-                    Err(ReadError::Failed(error)) => view.error = Some((kind, error)),
+                    Err(ReadError::Failed(error)) => {
+                        view.error = Some((kind, error));
+                        if kind == Load::Refresh {
+                            view.forget_results(cx);
+                        }
+                    }
                     Err(ReadError::Cancelled) => return,
                     Err(ReadError::Stale) => {
                         unreachable!("stale cursors are retried by the reader")
@@ -480,6 +515,31 @@ impl SearchView {
         if kind != Load::Refresh {
             cx.notify();
         }
+    }
+
+    /// Drops every row: after an edit they may name someone who was
+    /// forgotten or renamed. The next read goes as deep and finds the
+    /// selected row again.
+    fn forget_results(&mut self, cx: &mut Context<Self>) {
+        self.results = Results::default();
+        self.mode = None;
+        self.rebuild_rows(cx);
+    }
+
+    /// Lists what a refresh found in the library, beside the shown Moments
+    /// until the transcript search answers.
+    fn show_local(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus_handle().is_focused(window);
+        let old = std::mem::take(&mut self.results);
+        self.results.apply(&mut batch);
+        self.results.groups = old.groups;
+        self.results.group_by_id = old.group_by_id;
+        self.results.line_by_id = old.line_by_id;
+        self.rebuild_rows(cx);
+        if focused {
+            self.focus_handle().focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
@@ -510,23 +570,19 @@ impl SearchView {
         }
         self.rows = rows;
         self.results_height = None;
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|key| !self.row_focus.contains_key(key))
-        {
-            self.active = self.first_row();
-        }
+    }
+
+    /// Where the selected row is; `None` while its results are read again.
+    fn active_row(&self) -> Option<usize> {
+        let active = self.active.as_ref()?;
+        self.rows.iter().position(|row| row.key() == Some(active))
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let index = self
-            .active
-            .as_ref()
-            .and_then(|active| self.rows.iter().position(|row| row.key() == Some(active)));
+        let index = self.active_row();
         let list_focused = self.focus.is_focused(window) || self.focus_handle().is_focused(window);
         match event.keystroke.key.as_str() {
             "escape" => cx.emit(SearchEvent::FocusToolbar),
@@ -591,6 +647,10 @@ impl SearchView {
     }
 
     fn activate(&mut self, key: ResultKey, cx: &mut Context<Self>) {
+        // A click can land on a row of the last frame that is gone by now.
+        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
+            return;
+        }
         self.active = Some(key.clone());
         match key {
             ResultKey::Meeting(id)
@@ -605,6 +665,13 @@ impl SearchView {
             }
             ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
             ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
+            ResultKey::Generated(id, template) => {
+                let tab = match template {
+                    Some(_) => MeetingTab::Templates,
+                    None => MeetingTab::Overview,
+                };
+                cx.emit(SearchEvent::OpenGenerated(id, tab));
+            }
             ResultKey::Moment(id, segment) => {
                 self.open_moment(self.results.moment(&id, segment), cx)
             }
@@ -772,6 +839,34 @@ mod tests {
         assert_eq!(read(&view, &fake, cx, refresh), shown);
     }
 
+    /// It can land before the next frame, on a row that is gone.
+    #[gpui::test]
+    fn a_second_click_after_leaving_during_a_refresh_opens_nothing(cx: &mut TestAppContext) {
+        use crate::state::AppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = search_view(dir.path(), cx);
+        let opened = Arc::new(Mutex::new(0));
+        let count = opened.clone();
+        let state = view.read_with(cx, |view, _| view.state.clone());
+        let _opened = cx.update(|_, cx| {
+            cx.subscribe(&state, move |_, event: &AppEvent, _| {
+                if matches!(event, AppEvent::OpenMatchedMeetingLine { .. }) {
+                    *count.lock().unwrap() += 1;
+                }
+            })
+        });
+        let id = MeetingId::parse("m-00000a").unwrap();
+        let moment = ResultKey::Moment(id.clone(), 0);
+        view.update_in(cx, |view, window, cx| {
+            view.read(Load::Refresh, window, cx);
+        });
+        for key in [moment.clone(), moment, ResultKey::Meeting(id)] {
+            view.update(cx, |view, cx| view.activate(key, cx));
+        }
+        assert_eq!(*opened.lock().unwrap(), 1);
+    }
+
     #[gpui::test]
     fn retrying_a_failed_transcript_page_reads_it_alone_and_adds_nothing_to_refreshes(
         cx: &mut TestAppContext,
@@ -783,6 +878,8 @@ mod tests {
         };
         let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
             view.read(Load::Refresh, window, cx);
+            // Its Try again would go on after a page that is read again.
+            assert!(view.transcript_error.is_none());
         };
         fake.lock().unwrap().failures = 4;
         assert_eq!(read(&view, &fake, cx, more), (50, vec![(50, 50)]));

@@ -65,7 +65,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 
 pub use enrichment::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, TemplateHit,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, GeneratedHit, GeneratedKind,
 };
 pub use page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, INVALID_CURSOR, IndexRevision, MAX_CURSOR_LEN,
@@ -517,7 +517,7 @@ impl Index {
     /// upgraded in place first; when the database cannot be written it is
     /// read as it is, and the queries that need a newer layout return
     /// nothing (e.g. [`Index::resolved_models`] below 5, template results
-    /// and [`Index::search_templates`] below 6) or less (unnamed speakers
+    /// and [`Index::search_generated`] below 6) or less (unnamed speakers
     /// show as `Voice N` below 7).
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
         Self::open_read(lib_root, true)

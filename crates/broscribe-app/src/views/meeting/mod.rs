@@ -3097,6 +3097,7 @@ pub struct MeetingView {
     library_match: Option<(u32, Vec<String>)>,
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
+    pending_generated: Option<MeetingTab>,
     find_input: Entity<InputState>,
     find_open: bool,
     find_hits: Vec<usize>,
@@ -3467,6 +3468,7 @@ impl MeetingView {
             library_match: None,
             pending_library_match: None,
             pending_library_command: None,
+            pending_generated: None,
             find_input,
             find_open: false,
             find_hits: Vec::new(),
@@ -3796,7 +3798,11 @@ impl MeetingView {
         let step = if forward { 1 } else { tabs.len() - 1 };
         let section = tabs[(self.selected_tab() + step) % tabs.len()].0;
         self.set_tab(section, cx);
-        match section {
+        self.focus_tab(section, window, cx);
+    }
+
+    fn focus_tab(&mut self, tab: MeetingTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
             MeetingTab::Transcript => {
                 if let Some(row) = self.active_transcript_row() {
                     self.select_entry(row, window, cx);
@@ -4559,6 +4565,9 @@ impl MeetingView {
         if let Some(command) = self.pending_library_command.take() {
             self.open_library_command(command, window, cx);
         }
+        if let Some(tab) = self.pending_generated.take() {
+            self.open_generated(tab, window, cx);
+        }
         // A meeting can receive focus while it is still loading. Transfer
         // that focus when its transcript arrives if the user has stayed there.
         if first_load && self.detail_focus.is_focused(window) {
@@ -4626,6 +4635,22 @@ impl MeetingView {
         } else {
             self.pending_library_match = Some(focus);
         }
+    }
+
+    /// Shows the summary (Overview) or the template results (Templates) that
+    /// a search found, once the meeting is read.
+    pub(crate) fn open_generated(
+        &mut self,
+        tab: MeetingTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.is_none() {
+            self.pending_generated = Some(tab);
+            return;
+        }
+        self.set_tab(tab, cx);
+        self.focus_tab(tab, window, cx);
     }
 
     fn reveal_library_match(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
