@@ -1990,7 +1990,7 @@ fn name_with_history_checked(
             work(tx, index).map(|outcome| (outcome, None))
         }
     })?;
-    let people = lib.people_lookup()?;
+    let people = lib.people_lookup_for_ids([&outcome.person_id])?;
     Ok((
         Naming {
             speaker_id: outcome.speaker_id,
@@ -2106,7 +2106,7 @@ pub(crate) fn unconfirm_with_history(
         super::apply_retention_after_edit(cli, [target.revision()]);
     }
     let after_name = outcome.after.person_id.as_ref().and_then(|id| {
-        lib.people_lookup()
+        lib.people_lookup_for_ids([id])
             .ok()
             .map(|lookup| PersonLabel::receipt(&lookup, id))
     });

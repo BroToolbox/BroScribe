@@ -319,9 +319,14 @@ pub(super) fn attribute(
             .find(|a| a.segment_id == *first && a.line)?
             .person_id
     });
-    let name = person_id
-        .as_ref()
-        .and_then(|p| lib.people_lookup().ok()?.display_name(p).map(str::to_owned));
+    let name = person_id.as_ref().and_then(|p| {
+        Some(
+            lib.people_lookup_for_ids([p])
+                .ok()?
+                .display_name(p)?
+                .to_owned(),
+        )
+    });
     let list = ids
         .iter()
         .map(u32::to_string)
@@ -1450,7 +1455,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let agent_notified = super::kick_recheck(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids([&outcome.person_id])?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             value["person_name"] = json!(people.display_name(&outcome.person_id));
@@ -1510,7 +1515,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let _ = super::kick_agent(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids(
+                std::iter::once(&outcome.rejected).chain(&outcome.after.person_id),
+            )?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             ctx.emit(value, |out| {
@@ -1556,7 +1563,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let agent_notified = super::kick_recheck(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids(
+                std::iter::once(&outcome.previous_person_id).chain(&outcome.after.person_id),
+            )?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             value["previous_person_name"] = json!(people.display_name(&outcome.previous_person_id));
