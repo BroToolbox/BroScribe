@@ -332,9 +332,19 @@ impl MeetingView {
             .with_uniform_item_height((self.transcript_rem * 4.5).max(px(48.)));
     }
 
-    pub(super) fn set_stacked(&mut self, stacked: bool) {
+    pub(super) fn set_stacked(
+        &mut self,
+        stacked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if stacked == self.stacked {
             return;
+        }
+        // Menus were placed for the old layout.
+        self.close_speaker_menu(window, cx);
+        if let Some(menu) = self.transcript_menu.take() {
+            menu.restore_focus(window, cx);
         }
         let scroll = self.transcript_list.logical_scroll_top();
         if stacked {
@@ -345,8 +355,19 @@ impl MeetingView {
             self.transcript_list.splice(0..1, 0);
         }
         self.stacked = stacked;
-        // The rail its menu was placed in moved or went away.
-        self.speaker_menu = None;
+        // Of the two panes only one stays: the one with an open line editor,
+        // else the one with the focus.
+        if stacked {
+            if self.transcript_text_edit.is_some()
+                || self.transcript_split_edit.is_some()
+                || self.pending_merge.is_some()
+                || self.focused_transcript_row(window).is_some()
+            {
+                self.set_tab(MeetingTab::Transcript, cx);
+            } else if self.rail_focus.contains_focused(window, cx) {
+                self.set_tab(MeetingTab::Speakers, cx);
+            }
+        }
         // An untouched meeting starts at the top, including its header.
         if scroll.item_ix == 0 && scroll.offset_in_item == gpui::Pixels::ZERO {
             self.place_transcript().scroll_to(scroll);

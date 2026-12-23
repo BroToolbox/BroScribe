@@ -7388,7 +7388,7 @@ impl MeetingView {
         let width = size.width;
         // A wide, short window also needs a scrollable header. Measure the
         // actual content area after the shell, sidebar and notices.
-        self.set_stacked(width < rem * 56. || size.height < rem * 35.);
+        self.set_stacked(width < rem * 56. || size.height < rem * 35., window, cx);
         if width < rem * 40. {
             self.header_narrow = true;
         }
@@ -17731,5 +17731,57 @@ mod lane_tests {
             "line-drafts",
             &["Edit text at 0:05", "Edit text at 0:45"],
         );
+    }
+
+    #[gpui::test]
+    fn a_narrower_window_keeps_the_pane_in_use(cx: &mut TestAppContext) {
+        let (meeting, visual, _app, _lib, _s, _dir) = fixture::open_edited_rooted(cx, |_, _| {});
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        // A line editor stays, although the rail was used last.
+        fixture::click_meeting_control(visual, "speaker-details-1");
+        visual.simulate_keystrokes("escape");
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            input.update(cx, |input, cx| input.set_value("Typed", window, cx));
+            assert_eq!(view.tab, MeetingTab::Speakers);
+        });
+        let tree = visual.update(draw_and_read);
+        assert_ne!(tree.read(tree.find("tab-1")).1, "Transcript");
+        crate::ui::kit::resize(visual, 800., 900.);
+        draw(visual);
+        assert!(visual.debug_bounds("line-text-editor-0").is_some());
+        meeting.update_in(visual, |view, window, cx| {
+            assert!(view.stacked);
+            view.cancel_transcript_text_edit(window, cx);
+        });
+
+        // Menus close, and what opened them has the focus on screen.
+        crate::ui::kit::resize(visual, 1440., 900.);
+        fixture::click_meeting_control(visual, "speaker-more-2");
+        crate::ui::kit::resize(visual, 800., 900.);
+        assert!(focused(visual, "speaker-more-2"));
+        assert!(meeting.read_with(visual, |view, _| view.speaker_menu.is_none()));
+
+        crate::ui::kit::resize(visual, 1440., 900.);
+        draw(visual);
+        meeting.update_in(visual, |view, window, cx| {
+            assert_eq!(view.tab, MeetingTab::Speakers);
+            view.select_transcript_row(1, window, cx);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("shift-f10");
+        assert!(meeting.read_with(visual, |view, _| view.transcript_menu.is_some()));
+        crate::ui::kit::resize(visual, 800., 900.);
+        draw(visual);
+        meeting.update_in(visual, |view, window, _| {
+            assert!(view.transcript_menu.is_none());
+            assert_eq!(view.tab, MeetingTab::Transcript);
+            assert_eq!(view.focused_transcript_row(window), Some(1));
+        });
     }
 }
