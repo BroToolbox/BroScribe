@@ -383,7 +383,6 @@ impl DateField {
     }
 
     /// Open the calendar, as the button does.
-    #[cfg(test)]
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.popover.is_open(cx) {
             self.toggle(window, cx);

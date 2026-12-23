@@ -4232,6 +4232,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/actions/mod.rs" | "views/library/mod.rs" => {
                         tail.as_deref() == Some("DateField::range")
                     }
+                    "views/actions/editor.rs" => tail.as_deref() == Some("DateField::single"),
                     "views/search/render.rs" => matches!(
                         tail.as_deref(),
                         Some(

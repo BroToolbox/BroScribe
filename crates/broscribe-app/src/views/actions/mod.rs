@@ -260,6 +260,13 @@ impl ActionsView {
                     editor.text.update(cx, |input, cx| {
                         input.set_placeholder(i18n::t(CopyKey::ActionsWhat, cx), window, cx)
                     });
+                    editor.date.update(cx, |date, cx| {
+                        date.relabel(
+                            i18n::t(CopyKey::ActionsDue, cx),
+                            i18n::t(CopyKey::MeetingActionChooseDate, cx),
+                            cx,
+                        )
+                    });
                 }
                 this.results_revision = None;
                 if this.active {
