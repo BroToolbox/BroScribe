@@ -12023,7 +12023,7 @@ mod tests {
                     "Your confirmation reading matched your first reading."
                 );
                 assert!(tree.all("voice-comparison").is_empty());
-                before(&tree, "voice-kept", "Open Voices settings");
+                before(&tree, "voice-kept", "Open voice settings");
             });
             click(visual, "Details");
             visual.update(|window, cx| {
@@ -12033,7 +12033,7 @@ mod tests {
                     "voice similarity 0.91, needed 0.70"
                 );
             });
-            click(visual, "Open Voices settings");
+            click(visual, "Open voice settings");
             visual.run_until_parked();
             let id = visual.window_handle().window_id();
             let settings = visual.update(|_, cx| {
