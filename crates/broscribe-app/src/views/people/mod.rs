@@ -1854,7 +1854,7 @@ struct PersonUndo {
     undo_id: String,
     running: bool,
     /// Withdraws the offer after [`UNDO_WINDOW`].
-    _expiry: Task<()>,
+    expiry: Task<()>,
 }
 
 /// Undo of a removed voice sample or reopened kept identification.
@@ -3500,7 +3500,10 @@ impl PeopleView {
 
     /// Only the newest change on a profile offers Undo.
     pub(super) fn drop_undo_offers(&mut self) {
-        self.undo = None;
+        // The timer runs on: it also ends the edit's "Saved" line.
+        if let Some(undo) = self.undo.take() {
+            undo.expiry.detach();
+        }
         self.own_voice_undo = None;
         self.identity_undo = None;
         self.action_outcome = None;

@@ -730,22 +730,24 @@ impl PeopleView {
             person,
             undo_id,
             running: false,
-            _expiry: expiry,
+            expiry,
         }
     }
 
     pub(super) fn expire_undo(&mut self, undo_id: &str, cx: &mut Context<Self>) {
+        // A newer change can have ended the offer before its time.
         if self
             .undo
             .as_ref()
-            .is_some_and(|undo| undo.undo_id == undo_id && !undo.running)
+            .is_some_and(|undo| undo.undo_id != undo_id || undo.running)
         {
-            if matches!(self.message, Some(PeopleMessage::Saved(_))) {
-                self.message = None;
-            }
-            self.undo = None;
-            cx.notify();
+            return;
         }
+        if matches!(self.message, Some(PeopleMessage::Saved(_))) {
+            self.message = None;
+        }
+        self.undo = None;
+        cx.notify();
     }
 
     /// Restores the values the last saved edit replaced, through `people

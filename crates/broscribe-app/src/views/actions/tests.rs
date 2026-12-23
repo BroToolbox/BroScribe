@@ -1878,34 +1878,35 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
     });
 }
 
-#[test]
-fn a_profile_cannot_complete_an_action_reassigned_to_someone_else() {
+#[gpui::test]
+fn a_profile_cannot_complete_an_action_reassigned_to_someone_else(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     let (first, second, person) = seed(&lib, 0);
-    let complete = |meeting: &MeetingId| {
-        let shown = items(&lib)
-            .into_iter()
-            .find(|a| a.meeting_id.as_ref() == Some(meeting))
-            .unwrap();
-        let mut edit = Edit::toggle(&shown);
-        edit.owner = Some(person.clone());
-        edit
+    let app = state(cx, dir.path(), lib.clone());
+    let profile = Route::People {
+        person: Some(person),
     };
-    let refused = |edit: Edit| {
-        let meeting = edit.key.meeting.clone().unwrap();
-        assert_eq!(
-            data::write(&lib, edit).err().unwrap().code(),
-            "action_changed"
-        );
-        let saved = lib.load_meeting(&meeting).unwrap().enrichment.unwrap();
+    app.update(cx, |s, cx| s.navigate(profile, cx));
+    let (_, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1440., 900.);
+    visual.run_until_parked();
+    // The page has not heard of the change: its first row still offers Done.
+    let refused = |visual: &mut VisualTestContext, meeting: &MeetingId| {
+        crate::ui::kit::dialog_gate::click(visual, "person-action-done-0", gpui::Role::CheckBox);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("person-action-status")).1,
+                i18n::t(CopyKey::ActionsChanged, cx)
+            );
+        });
+        let saved = lib.load_meeting(meeting).unwrap().enrichment.unwrap();
         assert_eq!(saved.actions[0].status, ActionStatus::Open);
     };
-    let undo = data::write(&lib, complete(&first)).unwrap();
-    data::write(&lib, undo).unwrap();
 
     let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Kim Example");
-    let edit = complete(&first);
     ops::with_index(&lib, |tx, index| {
         tx.save_person(&other)?;
         index.upsert_person(tx, &other)?;
@@ -1913,13 +1914,12 @@ fn a_profile_cannot_complete_an_action_reassigned_to_someone_else() {
             owner: Some(other.id.clone()),
             ..Default::default()
         };
-        ops::edit_action(tx, index, &first, &edit.key.id, change)
+        ops::edit_action(tx, index, &first, "action-1", change)
     })
     .unwrap();
-    refused(edit);
+    refused(visual, &first);
 
-    // Saved, but not indexed yet: the list still names the previous owner.
-    let edit = complete(&second);
+    // Saved, but not indexed yet: the index still names the previous owner.
     lib.write(|tx| {
         let mut saved = tx.library().load_meeting(&second)?;
         let result = saved.enrichment.as_mut().unwrap();
@@ -1927,7 +1927,7 @@ fn a_profile_cannot_complete_an_action_reassigned_to_someone_else() {
         tx.save_meeting(&saved)
     })
     .unwrap();
-    refused(edit);
+    refused(visual, &second);
 }
 
 #[gpui::test]

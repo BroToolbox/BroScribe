@@ -2715,7 +2715,7 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             person: person.id.clone(),
             undo_id: "synthetic-undo-id".into(),
             running: false,
-            _expiry: Task::ready(()),
+            expiry: Task::ready(()),
         });
         view.message = Some(PeopleMessage::Saved(person_label(&person)));
         cx.notify();
@@ -2889,9 +2889,24 @@ fn an_action_receipt_keeps_its_undo_and_ends_with_the_visit(cx: &mut TestAppCont
         })
     };
 
+    // Completing ends the Undo of a contact edit, not the time of its "Saved".
+    people.update(&mut visual, |view, cx| {
+        view.undo = Some(PeopleView::offer_undo(
+            person.id.clone(),
+            "pu-older".into(),
+            cx,
+        ));
+        view.message = Some(PeopleMessage::Saved(person_label(&person)));
+    });
     click(&mut visual, "person-action-done-0", Role::CheckBox);
     visual.run_until_parked();
     let first = undo(&visual).unwrap();
+    people.read_with(&visual, |view, _| {
+        assert!(view.undo.is_none() && view.message.is_some())
+    });
+    visual.executor().advance_clock(UNDO_WINDOW);
+    visual.run_until_parked();
+    people.read_with(&visual, |view, _| assert!(view.message.is_none()));
     // A refused completion leaves the one before it undoable.
     let lock = broscribe_core::lock::LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
     click(&mut visual, "person-action-done-0", Role::CheckBox);
