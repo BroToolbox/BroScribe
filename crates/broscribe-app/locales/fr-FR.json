@@ -491,7 +491,7 @@
   "maintenance.bulk_button": "Résumer les réunions",
   "maintenance.bulk_changes": "L’aperçu a trouvé {meetings} sans résumé. BroScribe revérifie la bibliothèque au début du traitement et l’autorisation du fournisseur avant chaque résumé. En cas de réussite, il enregistre le résumé et peut ajouter des décisions, des actions à mener, des sujets et des tags.",
   "maintenance.bulk_result": "Résumés générés {done} · En attente {queued} · Résumés déjà enregistrés {skipped} · Échecs {failed}.",
-  "maintenance.bulk_sharing": "BroScribe peut envoyer les transcriptions et le contexte textuel associé à {destinations}. L’audio et les données vocales restent sur cet ordinateur.",
+  "maintenance.bulk_sharing": "BroScribe peut envoyer les dates des réunions, les transcriptions et le contexte textuel associé à {destinations}. L’audio et les données vocales restent sur cet ordinateur.",
   "maintenance.bulk_stays": "Les transcriptions et les résumés existants.",
   "maintenance.bulk_title": "Résumer les réunions par lot ?",
   "maintenance.changed": "Réunions modifiées depuis l’aperçu",

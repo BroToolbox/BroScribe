@@ -491,7 +491,7 @@
   "maintenance.bulk_button": "Resumir reuniões",
   "maintenance.bulk_changes": "A prévia encontrou {meetings} sem resumo. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
   "maintenance.bulk_result": "Resumos gerados {done} · Na fila {queued} · Resumos já salvos {skipped} · Falhas {failed}.",
-  "maintenance.bulk_sharing": "O BroScribe pode enviar o texto das transcrições e o contexto em texto relacionado para {destinations}. O áudio e os dados de voz ficam neste computador.",
+  "maintenance.bulk_sharing": "O BroScribe pode enviar as datas das reuniões, o texto das transcrições e o contexto em texto relacionado para {destinations}. O áudio e os dados de voz ficam neste computador.",
   "maintenance.bulk_stays": "Transcrições e resumos existentes.",
   "maintenance.bulk_title": "Resumir reuniões em lote?",
   "maintenance.changed": "Reuniões alteradas desde a prévia",

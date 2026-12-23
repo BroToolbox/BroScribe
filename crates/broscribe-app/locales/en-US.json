@@ -491,7 +491,7 @@
   "maintenance.bulk_button": "Summarize meetings",
   "maintenance.bulk_changes": "The preview found {meetings} without a summary. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
   "maintenance.bulk_result": "Summarized {done} · Queued {queued} · Summaries already saved {skipped} · Failed {failed}.",
-  "maintenance.bulk_sharing": "BroScribe can send transcript text and related text context to {destinations}. Audio and voice data stay on this computer.",
+  "maintenance.bulk_sharing": "BroScribe can send meeting dates, transcript text and related text context to {destinations}. Audio and voice data stay on this computer.",
   "maintenance.bulk_stays": "Transcripts and existing summaries.",
   "maintenance.bulk_title": "Summarize meetings in bulk?",
   "maintenance.changed": "Meetings changed since preview",

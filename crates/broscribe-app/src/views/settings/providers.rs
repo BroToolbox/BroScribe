@@ -2253,7 +2253,7 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
             key,
             &[("provider", &provider.name), ("destination", destination)],
         );
-        if !is_search_provider(provider) {
+        if is_llm_provider(provider) {
             text.push(' ');
             text.push_str(i18n::t_in(lang, Key::SettingsProvidersTermsSummaries));
         }
