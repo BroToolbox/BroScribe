@@ -1249,7 +1249,7 @@ impl Index {
         let mut skipped_meetings = BTreeSet::new();
         if let Some(lookup) = lookup {
             for id in &health.meetings {
-                match lookup.load(id) {
+                match lookup.find_without_segments(id) {
                     Ok(_) | Err(Error::NotFound(_)) => {}
                     Err(_) => {
                         skipped_meetings.insert(id.clone());
@@ -1368,8 +1368,8 @@ impl Index {
             let mut skipped = PendingRepair::default();
             let mut updates = Vec::new();
             for id in ids.difference(&health.meetings) {
-                match lookup.load(id) {
-                    Ok(m) => updates.push((id, m.import_kind)),
+                match lookup.find_without_segments(id) {
+                    Ok((_, m)) => updates.push((id, m.import_kind)),
                     Err(error) => {
                         skipped.meetings.insert(id.clone());
                         report.skipped.push(SkippedFile {
@@ -3033,7 +3033,8 @@ fn write_meeting_rows(
             .execute(params![id, rowid])
             .map_err(db)?;
         }
-        WriteMode::Incremental => refresh_meeting_fts_inner(conn, id, false)?,
+        // This meeting's relations were written above.
+        WriteMode::Incremental => refresh_meeting_fts(conn, id, false, true)?,
     }
 
     enrichment::write_rows(conn, m, &data.window_rev, data.attr_rev.as_deref())?;
@@ -3046,11 +3047,13 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 
 /// Rewrites the meeting's `meetings_fts` row from the other tables: title,
 /// tags, participants (names, e-mails, linked people) and named speakers.
-fn refresh_meeting_fts(conn: &Connection, id: &str) -> Result<()> {
-    refresh_meeting_fts_inner(conn, id, true)
-}
-
-fn refresh_meeting_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
+/// `relations`: `person_meetings` holds this meeting's people.
+fn refresh_meeting_fts(
+    conn: &Connection,
+    id: &str,
+    delete_existing: bool,
+    relations: bool,
+) -> Result<()> {
     if delete_existing {
         delete_meeting_fts_rows(conn, id)?;
     }
@@ -3070,26 +3073,10 @@ fn refresh_meeting_fts_inner(conn: &Connection, id: &str, delete_existing: bool)
     )?;
     // Fixed order (participants as listed, then people by name), so the
     // text is the same however the rows were written.
-    let mut participants = collect_strings(
-        conn,
-        "SELECT coalesce(name, '') || ' ' || coalesce(email, '') FROM participants
-         WHERE meeting_id = ?1 ORDER BY rowid",
-        id,
-    )?;
-    participants.extend(collect_strings(
-        conn,
-        "SELECT name FROM people WHERE id IN (
-             SELECT person_id FROM participants WHERE meeting_id = ?1
-             UNION
-             SELECT person_id FROM speakers
-             WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
-             UNION
-             SELECT person_id FROM utterances
-             WHERE meeting_id = ?1 AND person_id IS NOT NULL
-         )
-         ORDER BY name_fold, id",
-        id,
-    )?);
+    let participants: Vec<String> = search::people_texts(conn, id, relations)?
+        .into_iter()
+        .map(|(.., text)| text)
+        .collect();
     conn.prepare_cached(
         "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
          VALUES (?1, ?2, ?3, ?4)",
@@ -3136,15 +3123,21 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     if people.is_empty() {
         return Ok(());
     }
+    let relations = !schema::relations_rebuild_required(conn)?;
+    // A line's person is its correction's, else its named speaker's.
+    let lines = if relations {
+        "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'"
+    } else {
+        "SELECT meeting_id FROM utterances WHERE person_id = ?1"
+    };
     let mut unique = BTreeSet::new();
     for &person in people {
+        unique.extend(collect_strings(conn, lines, person)?);
         for id in collect_strings(
             conn,
             "SELECT meeting_id FROM speakers WHERE person_id = ?1
              UNION
              SELECT meeting_id FROM participants WHERE person_id = ?1
-             UNION
-             SELECT meeting_id FROM utterances WHERE person_id = ?1
              UNION
              SELECT meeting_id FROM enrichments WHERE instr(summary, '{{' || ?1 || '}}') > 0
              UNION
@@ -3165,7 +3158,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     }
     let ids: Vec<String> = unique.into_iter().collect();
     if ids.len() == 1 {
-        refresh_meeting_fts(conn, &ids[0])?;
+        refresh_meeting_fts(conn, &ids[0], true, relations)?;
         enrichment::refresh_fts(conn, &ids[0])?;
         return Ok(());
     }
@@ -3197,7 +3190,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     )
     .map_err(db)?;
     for id in &ids {
-        refresh_meeting_fts_inner(conn, id, false)?;
+        refresh_meeting_fts(conn, id, false, relations)?;
         enrichment::refresh_fts_inner(conn, id, false)?;
     }
     Ok(())

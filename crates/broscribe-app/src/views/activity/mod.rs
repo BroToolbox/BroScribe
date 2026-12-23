@@ -55,14 +55,15 @@ struct ActivityAnnouncements {
 impl ActivityAnnouncements {
     fn new(controller: &Entity<ActivityController>, cx: &mut Context<Self>) -> Self {
         let seen_revision = controller.read(cx).announcement_revision;
-        let last = render::announcement_keys(&model::rows(controller.read(cx), cx));
+        // The page shows the same rows: whoever reads them first builds them.
+        let last = render::announcement_keys(&controller.update(cx, |c, cx| c.ensure_rows(cx)));
         let _watch = cx.observe(controller, |this, controller, cx| {
             let rev = controller.read(cx).announcement_revision;
             if rev == this.seen_revision {
                 return;
             }
             this.seen_revision = rev;
-            let next = render::announcement_keys(&model::rows(controller.read(cx), cx));
+            let next = render::announcement_keys(&controller.update(cx, |c, cx| c.ensure_rows(cx)));
             if next != this.last {
                 this.last = next;
                 cx.notify();
@@ -920,6 +921,7 @@ mod tests {
         assert!(after_initial > 0);
 
         // Progress percentage tick must NOT re-notify ActivityAnnouncements.
+        let built = model::rows_built();
         feed.update(cx, |feed, cx| {
             feed.set_local_items(
                 "p3b-ann",
@@ -936,6 +938,12 @@ mod tests {
             announces.load(Ordering::Acquire),
             after_initial,
             "progress ticks must not re-announce"
+        );
+        controller.update(cx, |controller, cx| controller.ensure_rows(cx));
+        assert_eq!(
+            model::rows_built() - built,
+            1,
+            "the page and its announcements share one build"
         );
 
         // Lazy ModelDisplayNames resolution updates visible failure text WITHOUT

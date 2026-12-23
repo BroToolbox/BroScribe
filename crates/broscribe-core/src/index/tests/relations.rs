@@ -172,3 +172,164 @@ fn upgraded_indexes_refuse_person_relations_until_rebuilt() {
     assert_eq!(relations(&reader(&lib), ANA).len(), 2);
     assert_eq!(relations(&reader(&lib), CAIO).len(), 1);
 }
+
+/// Person reads use the relations, never the transcript's rows, and an
+/// index that still waits for its rebuild answers the same without them.
+#[test]
+fn person_queries_answer_alike_from_relations_and_source_rows() {
+    let (_tmp, lib) = setup();
+    save(&lib, &related_meetings());
+    rebuild(&lib);
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    let rename = |name: &str| {
+        let mut caio = people().remove(2);
+        caio.name = name.into();
+        let mut idx = Index::open(lib.root()).unwrap();
+        lib.write(|tx| idx.upsert_person(tx, &caio)).unwrap();
+        let hits = idx.search_meetings(&text(name)).unwrap();
+        assert_eq!(meeting_keys(&hits), [M1], "{name}");
+        assert_eq!(hits[0].matched_person.as_deref(), Some(name));
+    };
+    let check = || {
+        let idx = reader(&lib);
+        for (who, expected) in [
+            // M2 only holds a live decision about Ana to review.
+            (ANA, vec![M1]),
+            ("aninha", vec![M1]),
+            ("ana@example.com", vec![M1]),
+            (BRUNO, vec![M2, M1]),
+            // One corrected line; a participant without a profile.
+            (CAIO, vec![M1]),
+            ("dora guest", vec![M1]),
+            ("dora@example.net", vec![M1]),
+            ("nobody", vec![]),
+        ] {
+            let q = person(who);
+            assert_eq!(meeting_keys(&idx.search_meetings(&q).unwrap()), expected);
+            let page = idx.search_meetings_page(&q, &CursorRequest::first(9));
+            assert_eq!(meeting_keys(&page.unwrap().items), expected, "{who}");
+        }
+    };
+    conn.execute("INSERT INTO meta VALUES ('rebuild_required', 'test')", [])
+        .unwrap();
+    check();
+    rename("Unrelated");
+    conn.execute("DELETE FROM meta WHERE key = 'rebuild_required'", [])
+        .unwrap();
+    conn.execute("UPDATE utterances SET person_id = NULL", [])
+        .unwrap();
+    check();
+    rename("Related");
+}
+
+fn guest(name: &str, email: Option<&str>) -> Participant {
+    Participant {
+        name: Some(name.into()),
+        email: email.map(Into::into),
+        ..Default::default()
+    }
+}
+
+/// The person matching both words is named, not one whose address repeats a
+/// word, nor one matching a single word because the other person's words are
+/// split between their roster entry and their profile.
+#[test]
+fn a_full_name_outweighs_a_repeated_first_name() {
+    let (_tmp, lib) = setup();
+    let mut idx = index_incrementally(&lib);
+    let mut green = people().remove(2);
+    green.name = "A. Green".into();
+    lib.write(|tx| idx.upsert_person(tx, &green)).unwrap();
+    let linked = Participant {
+        person_id: Some(green.id),
+        ..guest("Ann", Some("ann@example.net"))
+    };
+    let repeated = |email| vec![guest("Ann Brown", Some(email)), guest("Ann Green", None)];
+    let mut m = meetings().remove(0);
+    let q = text("ann green");
+    for (guests, expected) in [
+        (repeated("ann.brown@example.net"), "Ann Green"),
+        (repeated("ann@ann.example"), "Ann Green"),
+        (vec![guest("Beth Green", None), linked], "A. Green"),
+    ] {
+        m.participants = guests;
+        for _ in 0..2 {
+            lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
+            let page = idx.search_meetings_page(&q, &CursorRequest::first(9));
+            for hits in [idx.search_meetings(&q).unwrap(), page.unwrap().items] {
+                let named = hits[0].matched_person.as_deref();
+                assert_eq!(named, Some(expected), "{:?}", m.participants);
+            }
+            m.participants.reverse();
+        }
+    }
+}
+
+/// A people match names the person whose text matched, never someone whose
+/// name only contains the words.
+#[test]
+fn a_people_match_names_the_person_it_highlights() {
+    let (_tmp, lib) = setup();
+    let mut idx = index_incrementally(&lib);
+    let mut m = meetings().remove(0);
+    m.participants = vec![
+        guest("Joanne Red", None),
+        guest("Ann Green", Some("green@example.net")),
+        guest("Zélia Blue", None),
+        Participant {
+            email: Some("ana@example.com".into()),
+            person_id: Some(pid(ANA)),
+            ..Default::default()
+        },
+    ];
+    for _ in 0..2 {
+        lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
+        for (words, expected) in [
+            ("ann", Some("Ann Green")),
+            ("joanne", Some("Joanne Red")),
+            ("ann green", Some("Ann Green")),
+            ("green@example.net", Some("Ann Green")),
+            ("zelia", Some("Zélia Blue")),
+            ("ana@example.com", Some("Ana Example")),
+            // Named as a speaker only.
+            ("bruno", Some("Bruno Sample")),
+            // One match across two people is neither's.
+            ("red-ann", None),
+            ("example-bruno", None),
+        ] {
+            let hits = idx.search_meetings(&text(words)).unwrap();
+            let named = hits.first().and_then(|h| h.matched_person.as_deref());
+            assert_eq!(named, expected, "{words}");
+        }
+        m.participants.reverse();
+    }
+}
+
+/// One meeting's actions leave out a manual one without a meeting and one
+/// whose meeting is not indexed.
+#[test]
+fn one_meetings_actions_are_only_its_own() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    for (id, meeting) in [("a1", Some(M1)), ("a2", None), ("a3", Some("m-00dead"))] {
+        conn.execute(
+            "INSERT INTO manual_actions(action_id, text, meeting_id, status, created_at,
+                                        created_key, revision)
+             VALUES (?1, 'Send notes', ?2, 'open', '2026-11-10T10:00:00Z', '', 'r')",
+            params![id, meeting],
+        )
+        .unwrap();
+    }
+    let ids = |meeting: Option<&str>| -> Vec<String> {
+        let q = ActionQuery {
+            meeting: meeting.map(mid),
+            ..Default::default()
+        };
+        let items = reader(&lib).list_actions(&q).unwrap();
+        items.into_iter().map(|a| a.action_id).collect()
+    };
+    assert_eq!(ids(None).len(), 3);
+    assert_eq!(ids(Some(M1)), ["a1"]);
+    assert!(ids(Some("m-00dead")).is_empty());
+}
