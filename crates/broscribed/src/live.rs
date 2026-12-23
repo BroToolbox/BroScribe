@@ -495,7 +495,7 @@ pub(crate) struct WorkerProcess {
 impl WorkerProcess {
     pub(crate) fn spawn(mut cmd: Command) -> std::io::Result<(Self, ChildStdin, ChildStdout)> {
         #[cfg(test)]
-        test_support::may_start(0)?;
+        test_support::may_start(0, "process")?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -520,7 +520,7 @@ impl WorkerProcess {
         work: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         #[cfg(test)]
-        test_support::may_start(self.threads.len() + 1)?;
+        test_support::may_start(self.threads.len() + 1, name)?;
         let admission = Arc::clone(admission);
         self.threads.push(
             std::thread::Builder::new()
@@ -870,12 +870,10 @@ pub(crate) mod test_support {
             const { std::cell::Cell::new(None) };
     }
 
-    pub(super) fn may_start(launch: usize) -> std::io::Result<()> {
+    pub(super) fn may_start(launch: usize, name: &str) -> std::io::Result<()> {
         if FAILS_TO_START.get() == Some(launch) {
             FAILS_TO_START.set(None);
-            // What started before it gets to run.
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            return Err(std::io::Error::other("synthetic start failure"));
+            return Err(std::io::Error::other(format!("synthetic failure: {name}")));
         }
         Ok(())
     }
@@ -1390,7 +1388,8 @@ mod tests {
             run.queue.push(frame(Track::Mic, i * 100, 100));
         }
         test_support::FAILS_TO_START.set(Some(2));
-        assert!(spawn_worker(&run).is_err());
+        let failed = spawn_worker(&run).err().unwrap().to_string();
+        assert_eq!(failed, "synthetic failure: live-sender", "not the last");
         assert_eq!(Arc::strong_count(&run.admission), 1, "a thread still runs");
         run.queue.close();
         let mut next = spawn_worker(&run).unwrap();

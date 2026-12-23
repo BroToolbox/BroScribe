@@ -32,8 +32,9 @@ struct TrackState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Step {
     pub windows: usize,
-    /// Closed audio read and not analysed yet, all tracks (seconds). An
-    /// unreadable chunk was reported as a gap and is no work left to do.
+    /// Closed audio read and not analysed yet, on the track with most of it
+    /// (seconds): each track needs a hop of its own to advance. An unreadable
+    /// chunk was reported as a gap and is no work left to do.
     pub pending_s: f64,
     /// The session stopped and everything durable was analysed, or its
     /// journal is gone: the worker should exit.
@@ -380,7 +381,8 @@ impl Driver {
             }
             let state = &self.tracks[track.index()];
             let analysed = state.analysed_to.unwrap_or(0);
-            step.pending_s += seconds(state.tail.end().saturating_sub(analysed));
+            let left = seconds(state.tail.end().saturating_sub(analysed));
+            step.pending_s = step.pending_s.max(left);
             if !(caught_up && state.tail.end() <= analysed.max(state.tail.start())) {
                 all_done = false;
             }

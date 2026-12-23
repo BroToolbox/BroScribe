@@ -721,8 +721,8 @@ pub enum SpeakersEvent {
         embedder: String,
     },
     /// Sign of life, about once a second, from a thread independent of
-    /// inference: closed audio waiting for analysis and how long the
-    /// current window has been running (0 when idle).
+    /// inference: closed audio waiting for analysis, on the track with most
+    /// of it, and how long the current window has been running (0 when idle).
     Heartbeat {
         pending_s: f64,
         busy_ms: u64,

@@ -1142,6 +1142,29 @@ fn record_live_driver_is_idle_after_a_replaced_last_chunk() {
     assert!(last.finished);
 }
 
+/// An ordinary pause that leaves each track less than a hop: neither can
+/// advance, so what both have left does not add up to pending work.
+#[test]
+fn record_live_driver_is_idle_with_two_partial_tracks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = journal(tmp.path());
+    j.begin_segment(CaptureTrack::Mic, 0, None, DEVICE_RATE, 0)
+        .unwrap();
+    for t in 0..8u64 {
+        for track in CaptureTrack::ALL {
+            let audio = cached_tone_1s(200.0);
+            j.append(track, t * 1_000_000_000, &audio).unwrap();
+        }
+    }
+    j.pause(8_000_000_000).unwrap();
+    let mut ev = evidence(&[], None);
+    let embedder = ToneEmbedder::new("tone", 16);
+    let mut driver = Driver::new(&start(j.dir())).unwrap();
+    drain(&mut driver, &mut ev, &embedder);
+    let (again, idle) = drain(&mut driver, &mut ev, &embedder);
+    assert_eq!((again, idle.windows, idle.pending_s), (Vec::new(), 0, 3.0));
+}
+
 #[test]
 fn record_live_replay_anchors_round_trip_through_pause_and_final_timeline() {
     let tmp = tempfile::tempdir().unwrap();
