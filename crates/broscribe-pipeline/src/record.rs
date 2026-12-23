@@ -169,7 +169,7 @@ pub(crate) fn analyze_tracks_with(
         // When resampling is needed, drop the high-rate AEC buffer immediately
         // before resampling the system track or running inference.
         let mic = resample_to_target(echo_mic, rate);
-        let system = resample_borrowed_to_target(system, rate);
+        let system = resample_to_target(std::borrow::Cow::Borrowed(system), rate);
         let mic_analysis =
             analyze::analyze_with_languages(&mic, models, options, languages, env.progress)?;
         let system_analysis =
@@ -180,7 +180,7 @@ pub(crate) fn analyze_tracks_with(
         // the system track needs diarization. System audio is read-only during
         // echo cancellation and mic/system ASR, so system diarization runs
         // concurrently with `process_echo` + mic ASR + system ASR.
-        let system_16k = resample_borrowed_to_target(system, rate);
+        let system_16k = resample_to_target(std::borrow::Cow::Borrowed(system), rate);
         let (front_res, diar_res) = std::thread::scope(|s| {
             let diarizer = models.diarizer.as_mut();
             let system_ref: &[f32] = &system_16k;
@@ -452,18 +452,6 @@ fn resample_to_target<'a>(
     }
 }
 
-fn resample_borrowed_to_target(samples: &[f32], rate: u32) -> std::borrow::Cow<'_, [f32]> {
-    if rate == TARGET_RATE {
-        std::borrow::Cow::Borrowed(samples)
-    } else {
-        std::borrow::Cow::Owned(broscribe_capture::resample::resample(
-            samples,
-            f64::from(rate),
-            f64::from(TARGET_RATE),
-        ))
-    }
-}
-
 type EmbeddedPart = (crate::ranges::Range, Vec<f32>);
 
 /// Centroid of the [`analyze::MAX_CLEAN_TURNS`] longest clean mic segments,
@@ -479,8 +467,7 @@ fn mic_centroid(
     });
     entries.truncate(analyze::MAX_CLEAN_TURNS);
     entries.sort_by(|(x, _), (y, _)| x.0.total_cmp(&y.0));
-    let parts = entries.into_iter().flat_map(|(_, parts)| parts).collect();
-    analyze::centroid_from(parts, model_id)
+    analyze::centroid_from(entries.into_iter().flat_map(|(_, parts)| parts), model_id)
 }
 
 /// Execute a claimed recording job, including publication and final cleanup.

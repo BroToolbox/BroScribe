@@ -173,7 +173,10 @@ fn exact_rational(step: f64) -> Option<(u64, u64)> {
     for den in 1..=(PHASES as u64) {
         let scaled = step * den as f64;
         let num = scaled.round();
-        if num >= 1.0 && (scaled - num).abs() < 1e-11 {
+        // A whole step has one row for every output, so a clock fitted a hair
+        // off it must keep interpolating.
+        let tolerance = if den == 1 { 1e-12 } else { 1e-11 };
+        if num >= 1.0 && (scaled - num).abs() < tolerance {
             return Some((num as u64, den));
         }
     }
@@ -1025,6 +1028,32 @@ mod tests {
             "2% slack should avoid late Vec reallocation"
         );
         assert_eq!(sink.out.capacity(), cap_after_hint);
+    }
+
+    #[test]
+    fn a_clock_a_hair_off_a_whole_step_keeps_its_phase() {
+        let mut input = vec![0.0f32; 48_128];
+        input[48_003] = 1.0;
+        let whole = resample(&input, 48_000.000_000_12, 16_000.0);
+        // One row for every output, as at exactly 48 kHz, would give this.
+        let one_row = resample(&input, 48_000.0, 16_000.0);
+        assert_ne!(whole[16_000], one_row[16_000]);
+
+        let mut r = Resampler::new(48_000.000_000_12, 16_000.0);
+        let mut streamed = Vec::new();
+        let mut buf = [0.0f32; 173];
+        for block in input.chunks(509) {
+            r.push(block);
+            while let n @ 1.. = r.pull(&mut buf) {
+                streamed.extend_from_slice(&buf[..n]);
+            }
+        }
+        r.finish();
+        while streamed.len() < whole.len() {
+            let n = r.pull(&mut buf);
+            streamed.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(streamed[..whole.len()], whole);
     }
 
     #[test]

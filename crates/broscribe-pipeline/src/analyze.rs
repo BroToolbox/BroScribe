@@ -758,7 +758,10 @@ pub fn centroid_of(
 }
 
 /// Centroid of what [`embed_ranges`] returned; `None` without a usable part.
-pub(crate) fn centroid_from(parts: Vec<(Range, Vec<f32>)>, model: &str) -> Option<Centroid> {
+pub(crate) fn centroid_from(
+    parts: impl IntoIterator<Item = (Range, Vec<f32>)>,
+    model: &str,
+) -> Option<Centroid> {
     let (ranges, vectors): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
     let mean = mean_normalized(&vectors)?;
     let count = u32::try_from(vectors.len()).unwrap_or(u32::MAX);

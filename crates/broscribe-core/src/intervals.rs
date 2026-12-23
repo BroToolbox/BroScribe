@@ -12,7 +12,12 @@ pub struct IntervalIndex<T> {
 
 impl<T> IntervalIndex<T> {
     pub fn new(mut items: Vec<(f64, f64, T)>) -> Self {
-        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A start that is not a number goes last, whatever its sign: before the
+        // others it would break the binary search.
+        items.sort_by(|a, b| {
+            let nan_last = a.0.is_nan().cmp(&b.0.is_nan());
+            nan_last.then_with(|| a.0.total_cmp(&b.0))
+        });
         let mut latest = f64::NEG_INFINITY;
         let latest_end = items
             .iter()
@@ -27,9 +32,9 @@ impl<T> IntervalIndex<T> {
     /// Items that overlap or only touch the range: `start <= to` and
     /// `end >= from`, by start.
     pub fn touching(&self, from: f64, to: f64) -> impl Iterator<Item = &(f64, f64, T)> + Clone {
-        let lo = self.latest_end.partition_point(|&end| end < from);
         let hi = self.items.partition_point(|(start, _, _)| *start <= to);
-        self.items[lo..hi.max(lo)]
+        let lo = self.latest_end[..hi].partition_point(|&end| end < from);
+        self.items[lo..hi]
             .iter()
             .filter(move |(_, end, _)| *end >= from)
     }
@@ -51,6 +56,14 @@ impl IntervalIndex<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_that_are_not_a_number_hide_no_interval() {
+        let damaged = (-f64::NAN, 1.0, 0);
+        let index = IntervalIndex::new(vec![damaged, damaged, (2.0, 4.0, 2)]);
+        let found: Vec<i32> = index.touching(2.0, 4.0).map(|item| item.2).collect();
+        assert_eq!(found, [2]);
+    }
 
     #[test]
     fn touching_finds_what_a_scan_finds_among_damaged_times() {
