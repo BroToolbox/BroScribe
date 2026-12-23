@@ -61,7 +61,7 @@ use broscribe_core::ops::{
     self, attribution_revision, carry_line_labels, effective_attribution, forget_line_people,
 };
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{Job, JobId, JobState, LeaseHandle, Queue};
+use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue};
 use broscribe_core::render::{format_hms, is_line_label};
 use broscribe_core::schema::{
     self, Action, ActionStatus, Decision, Enrichment, GeneratedContent, Meeting, Source,
@@ -204,7 +204,9 @@ pub fn effective_template(
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
-/// it), idempotently while that meeting's job exists ([`enqueue_automatic`]).
+/// it), idempotently while that meeting's job exists ([`Queue::enqueue`]): a
+/// job that can run keeps its input, so a pass the user asked for is never
+/// turned automatic; a failed one restarts as this pass.
 /// The caller checks the policy before invoking this under its import
 /// transaction ([`automatic_confirmation`]), and the job
 /// checks it again when it starts. No provider is opened and no text is
@@ -222,43 +224,7 @@ pub fn enqueue_enrich(
         revision,
         job_input(&import_pass(meeting_id, true, confirmation))?,
     )?;
-    enqueue_automatic(tx, ENRICH_KIND, meeting_id.as_str(), input)
-}
-
-/// Queues an automatic run. A queued, running or done job of the same key
-/// keeps its input, so a run the user asked for is never turned automatic; a
-/// failed one restarts as this run. The exception is a job still waiting that
-/// could only be refused, because it was queued for an earlier transcript or
-/// under an approval withdrawn since: this run takes its place.
-pub(crate) fn enqueue_automatic(
-    tx: &mut WriteTx<'_>,
-    kind: &str,
-    key: &str,
-    input: Value,
-) -> Result<JobId> {
-    let queue = Queue::open(tx.root())?;
-    let differs = |job: &Job, field: &str| job.input[field] != input[field];
-    let outdated = |job: &Job| {
-        job.state == JobState::Queued
-            && !job.is_interactive()
-            && (differs(job, "publication_revision")
-                || job.input["auto"] == true && differs(job, "provider_confirmation"))
-    };
-    // Decided under the queue lock, which a claim takes too.
-    let mut replaced = false;
-    let written = queue.request(tx, kind, key, |job| {
-        replaced = job.is_some_and(outdated);
-        if replaced {
-            Ok(input.clone())
-        } else {
-            // Writes nothing; answered below.
-            Err(Error::LibraryBusy(key.to_owned()))
-        }
-    });
-    if replaced {
-        return written.map(|job| job.id);
-    }
-    queue.enqueue(tx, kind, key, input)
+    Queue::open(tx.root())?.enqueue(tx, ENRICH_KIND, meeting_id.as_str(), input)
 }
 
 /// Enqueues one enrichment pass the user asked for while importing
@@ -3954,35 +3920,51 @@ pub(crate) mod tests {
     }
 
     /// A summary asked for on a draft that still waits could only fail once
-    /// the final transcript is saved, so the automatic one takes its place.
+    /// the final transcript is saved, so the automatic one takes its place, as
+    /// a run of its own. A request that can still run stays the user's, also
+    /// when a reprocess saved the same transcript again.
     #[test]
-    fn an_automatic_pass_replaces_one_waiting_for_an_earlier_transcript() {
+    fn an_automatic_pass_replaces_only_a_request_that_could_not_run() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
         let queue = Queue::open(fx.lib.root()).unwrap();
-        fx.lib
-            .write(|tx| enqueue_enrich_request(tx, &meeting, None, None, None, None, Some("asked")))
+        let instructions = Some("Only the risks.");
+        let asked = fx
+            .lib
+            .write(|tx| {
+                let local = Some("openai-http");
+                enqueue_enrich_request(tx, &meeting, local, None, instructions, None, Some("asked"))
+            })
             .unwrap();
-        for (final_transcript, auto) in [(false, false), (true, true)] {
-            let revision = fx
-                .lib
-                .write(|tx| {
-                    let saved = tx.update_meeting(&meeting, |m| {
-                        if final_transcript {
-                            m.segments.push(seg(3, 2, 90.0, "One more thing."));
-                        }
-                        Ok(())
-                    })?;
-                    TranscriptRevision::capture(&saved)
+        let asked = queue.get(&asked).unwrap();
+        let enqueue = |revision: &TranscriptRevision| {
+            let id = (fx.lib)
+                .write(|tx| enqueue_enrich(tx, revision, Some("automatic")))
+                .unwrap();
+            assert_eq!(id, asked.id);
+            queue.get(&id).unwrap()
+        };
+        let current = || TranscriptRevision::capture(&fx.lib.load_meeting(&meeting).unwrap());
+        assert_eq!(enqueue(&current().unwrap()), asked);
+        assert_eq!(enqueue(&current().unwrap().search_only()), asked);
+
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&meeting, |m| {
+                    m.segments.push(seg(3, 2, 90.0, "One more thing."));
+                    Ok(())
                 })
-                .unwrap();
-            fx.lib
-                .write(|tx| enqueue_enrich(tx, &revision, Some("automatic")))
-                .unwrap();
-            let jobs = queue.list(ENRICH_KIND).unwrap();
-            assert_eq!(jobs.len(), 1);
-            assert_eq!(parse_job_input(&jobs[0].input).unwrap().auto, auto);
-        }
+            })
+            .unwrap();
+        let automatic = enqueue(&current().unwrap());
+        assert!(parse_job_input(&automatic.input).unwrap().auto);
+        let old = asked.generation_run.as_deref().unwrap();
+        let error = fx
+            .lib
+            .write(|tx| queue.cancel_generation(tx, &asked.id, old))
+            .unwrap_err();
+        assert_eq!(error.code(), "generation_changed");
+        assert_eq!(queue.get(&asked.id).unwrap(), automatic);
     }
 
     /// PL10: an import's `--enrich` for a meeting whose automatic pass is

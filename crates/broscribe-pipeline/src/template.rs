@@ -55,9 +55,9 @@ use crate::Env;
 use crate::enrich::{
     CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, bind_generation_input,
     bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
-    claim_and_run, claim_refusal, date_line, enqueue_automatic, interrupted, job_confirmation,
-    language_line, meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at,
-    publish, reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
+    claim_and_run, claim_refusal, date_line, interrupted, job_confirmation, language_line,
+    meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at, publish,
+    reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -792,7 +792,7 @@ pub(crate) fn queue_auto_templates_bound(
         lib.write(|tx| {
             let value = bind_publication(tx, revision, input.to_value()?)?;
             let key = template_job_key(meeting_id, &template.id);
-            enqueue_automatic(tx, TEMPLATE_KIND, &key, value)
+            Queue::open(tx.root())?.enqueue(tx, TEMPLATE_KIND, &key, value)
         })?;
         queued.push(template.id);
     }
