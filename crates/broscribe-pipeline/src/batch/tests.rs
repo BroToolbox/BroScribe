@@ -884,6 +884,41 @@ fn a_file_replaced_while_an_earlier_entry_runs_teaches_nothing() {
     }
 }
 
+/// Re-embedding for a new voice model treats a replaced file as a missing one:
+/// the retry ends and says to put the recording back.
+#[test]
+fn a_replaced_reference_is_not_offered_again_for_reembedding() {
+    let fx = Fixture::new();
+    let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+    let copy = fx.input.join("copy.wav");
+    std::fs::copy(&file, &copy).unwrap();
+    let options = BatchOptions {
+        handling: Some(Handling::Reference),
+        ..Default::default()
+    };
+    let run = |path: &Path| {
+        let man = manifest(Vec::new(), vec![entry(0, path, 1, Vec::new())]);
+        import_manifest(&fx.env(), &mut models(), &man, &options).unwrap()
+    };
+    assert!(run(&file).failed.is_empty());
+    let id = meeting_by_source(&fx.lib, "other-tool-0").id;
+    fx.lib
+        .write(|tx| {
+            tx.update_meeting(&id, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    fx.wav("call.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+    assert_eq!(run(&copy).reembed_meetings, [id]);
+    let s = run(&copy);
+    assert!(!s.rerun_requested, "{s:?}");
+    assert_eq!(s.reembed_unavailable[0].reason, UnavailableReason::Missing);
+}
+
 /// Files left in the queue's job folders that look like staged audio.
 fn staged_audio(lib: &Library) -> Vec<std::path::PathBuf> {
     let queue = Queue::open(lib.root()).unwrap();

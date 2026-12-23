@@ -42,6 +42,9 @@ pub struct ReembedReport {
     pub voiceprints_kept: usize,
     /// Meetings that needed work but whose recording is not available.
     pub meetings_without_audio: usize,
+    /// Meetings with a referenced file another recording was saved over: as
+    /// with a missing file, their old voices are kept.
+    pub recordings_replaced: usize,
 }
 
 /// Recomputes centroids and voiceprints with `embedder`'s model.
@@ -155,6 +158,7 @@ fn reembed_in(
         enrollments.clear();
         prints.retain(|meeting, _| ids.contains(meeting));
     }
+    let mut checked = CheckedFiles::default();
     for dir in dirs {
         let Some(meeting) = attempt(&mut failed, lib.load_meeting_without_words_at(&dir)) else {
             continue;
@@ -214,7 +218,7 @@ fn reembed_in(
         }
         // Decode one audio track at a time and release its PCM before moving
         // to the next, avoiding holding every track in RAM simultaneously.
-        let mut checked = CheckedFiles::default();
+        let mut replaced = false;
         let mut centroids = Vec::new();
         let mut new_prints: BTreeMap<PersonId, Vec<(Voiceprint, Voiceprint)>> = BTreeMap::new();
         for source in &available_tracks {
@@ -227,6 +231,12 @@ fn reembed_in(
                 continue;
             }
             let decoded = decode_meeting_track(lib, decoders, &meeting, source, &mut checked);
+            if decoded.as_ref().is_err_and(ops::is_recording_changed) {
+                replaced = true;
+                report.speakers_kept += track_speakers.len();
+                report.voiceprints_kept += track_prints.len();
+                continue;
+            }
             let Some(samples) = attempt(&mut failed, decoded) else {
                 continue;
             };
@@ -359,6 +369,7 @@ fn reembed_in(
             Ok((recomputed > 0 || added > 0, recomputed, added))
         })?;
         report.meetings_updated += usize::from(changed);
+        report.recordings_replaced += usize::from(replaced);
         report.speakers_recomputed += recomputed;
         report.speakers_kept += centroids.len() - recomputed;
         report.voiceprints_added += added;
@@ -1147,11 +1158,13 @@ mod tests {
         for refused in [
             sample().map(drop),
             crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
-            reembed(&fx.lib, &fx.chain, &ToneEmbedder::new("new", 8)).map(drop),
         ] {
             let error = refused.unwrap_err();
             assert!(ops::is_recording_changed(&error), "{error}");
         }
+        // Later voice-model switches end like one with a missing file.
+        let report = reembed(&fx.lib, &fx.chain, &ToneEmbedder::new("new", 8)).unwrap();
+        assert_eq!((report.recordings_replaced, report.speakers_kept), (1, 2));
         assert_eq!(saved(), before);
     }
 

@@ -2246,7 +2246,7 @@ impl Run<'_, '_> {
                     }
                 };
                 let mut meeting = load()?;
-                let mut tried = false;
+                let (mut tried, mut replaced) = (false, false);
                 if reembed.contains(&hints.meeting_id)
                     && meeting
                         .as_ref()
@@ -2255,7 +2255,9 @@ impl Run<'_, '_> {
                 {
                     // The person's retry: the step the previous run named.
                     let only = BTreeSet::from([hints.meeting_id.clone()]);
-                    crate::reembed::reembed_meetings(lib, self.env.decoders, embedder, &only)?;
+                    let report =
+                        crate::reembed::reembed_meetings(lib, self.env.decoders, embedder, &only)?;
+                    replaced = report.recordings_replaced > 0;
                     meeting = load()?;
                     tried = true;
                 }
@@ -2265,8 +2267,9 @@ impl Run<'_, '_> {
                     foreign.insert(hints.meeting_id.clone());
                     unfinished = true;
                     // A rerun can only re-embed a recording that opens; one
-                    // that is gone is no step to offer again (R19A-6).
-                    if !crate::reembed::audio_to_reembed(lib, found)? {
+                    // that is gone, or was replaced, is no step to offer
+                    // again (R19A-6).
+                    if replaced || !crate::reembed::audio_to_reembed(lib, found)? {
                         summary
                             .retry_reason
                             .get_or_insert(BatchRetryReason::ReembedUnavailable);
