@@ -5142,6 +5142,8 @@ pub fn preview_forget(
 struct ForgetPlan {
     removal: crate::cleanup::Removal,
     meetings: Vec<Meeting>,
+    /// Meetings an earlier attempt was changing, for this one to finish.
+    earlier: BTreeSet<MeetingId>,
     copies: Vec<crate::cleanup::LeftItem>,
     models: BTreeSet<String>,
     voiceprints: bool,
@@ -5169,6 +5171,18 @@ fn plan_forget(
         entry.check_profile(lib)?;
     }
     let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
+    // What a started attempt was changing. An entry that does not say is from
+    // an older version, and any meeting listed for repair may be one of them.
+    let earlier = match &previous {
+        Some(entry) if !entry.untouched => match &entry.identity.forget_meetings {
+            Some(ids) => ids.clone(),
+            None => Index::pending_review_meetings(lib.root())?,
+        },
+        _ => BTreeSet::new(),
+    };
+    for id in &earlier {
+        removal.prepare_meeting_index(id.clone());
+    }
     if anonymise {
         let saved = previous.as_ref().map(|p| &p.identity.forget_action_ids);
         for action in crate::manual_actions::load(lib)? {
@@ -5241,7 +5255,7 @@ fn plan_forget(
             Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
     }
-    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id))? {
+    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id).chain(&earlier))? {
         removal.doubt(dir, Doubt::DuplicateMeeting);
     }
     // Every model the forgotten evidence could have taught: automatic
@@ -5289,6 +5303,7 @@ fn plan_forget(
     Ok(ForgetPlan {
         removal,
         meetings,
+        earlier,
         copies,
         models,
         voiceprints: had_voiceprints,
@@ -5307,14 +5322,13 @@ fn forget(
     let lib = tx.library().clone();
     let root = tx.root().to_owned();
     crate::cleanup::fenced(&root, || {
-        // Read before this forget lists its own meetings.
-        let left_listed = Index::pending_review_meetings(&root);
         let planned =
             crate::cleanup::decide(|| plan_forget(&lib, id, person, anonymise, true, photos))?;
         let (removal, rest) = planned.unzip(|plan| {
             let ForgetPlan {
                 removal,
                 meetings,
+                earlier,
                 copies,
                 models,
                 voiceprints,
@@ -5323,10 +5337,18 @@ fn forget(
             let actions = removal.forget_action_ids.clone();
             (
                 removal,
-                (meetings, copies, models, voiceprints, folder, actions),
+                (
+                    meetings,
+                    earlier,
+                    copies,
+                    models,
+                    voiceprints,
+                    folder,
+                    actions,
+                ),
             )
         });
-        let (meetings, copies, models, voiceprints, folder, actions) = rest.into_plan();
+        let (meetings, earlier, copies, models, voiceprints, folder, actions) = rest.into_plan();
         // Fence the identity while its profile can still supply names and
         // aliases. Keep the same keys until every record rewrite finishes.
         let mut keys = HintKeys::new(id, person);
@@ -5364,16 +5386,15 @@ fn forget(
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
             // An earlier attempt can have stopped between a meeting's record
-            // and its Markdown or index rows. The record may no longer name
-            // the person, so only the repair list finds it. One that cannot
-            // be repaired keeps the forget pending.
-            for left in &left_listed? {
-                if outcome.meetings_changed.contains(left) {
+            // and its Markdown or index rows. This removal listed it for
+            // repair again; one that cannot be repaired keeps it pending.
+            for id in &earlier {
+                if outcome.meetings_changed.contains(id) {
                     continue;
                 }
-                match tx.meeting_dir(left) {
+                match tx.meeting_dir(id) {
                     Ok(dir) => Index::repair_meeting(tx, &lib.load_meeting_at(&dir)?, &dir)?,
-                    Err(Error::NotFound(_)) => drop(index.remove_meeting(tx, left)?),
+                    Err(Error::NotFound(_)) => drop(index.remove_meeting(tx, id)?),
                     Err(error) => return Err(error),
                 }
             }

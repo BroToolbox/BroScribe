@@ -2159,6 +2159,11 @@ impl WriteTx<'_> {
         for person in Library::referenced_person_ids(&meeting) {
             match self.lib.load_person(&person) {
                 Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(error @ Error::Schema(_)) => {
+                    // Say whose profile it is.
+                    let path = self.lib.person_dir(&person).join(paths::PERSON_MD);
+                    return Err(Error::io_at(&path, std::io::Error::other(error)));
+                }
                 Err(error) => return Err(error),
             }
         }

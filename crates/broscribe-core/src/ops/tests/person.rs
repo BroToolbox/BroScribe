@@ -1296,7 +1296,8 @@ fn indexed(lib: &Library) -> BTreeSet<MeetingId> {
     let db = index_db(lib);
     let mut rows = db
         .prepare(
-            "SELECT meeting_id FROM speakers WHERE person_id = ?1 OR check_evidence IS NOT NULL
+            "SELECT meeting_id FROM speakers WHERE person_id = ?1 OR suggested_person_id = ?1
+                 OR check_evidence IS NOT NULL
              UNION SELECT meeting_id FROM utterances WHERE person_id = ?1",
         )
         .unwrap();
@@ -1315,14 +1316,14 @@ fn ana_heard(meeting_id: &str, day: u32) -> Meeting {
 #[test]
 fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
     for step in ["meeting.json", "meeting.md", "index commit"] {
-        for (repair_first, rebuild_due) in [(false, false), (false, true), (true, false)] {
-            let case = format!("{step}, repair {repair_first}, rebuild due {rebuild_due}");
+        for state in ["", "rebuild due", "repaired", "no index", "older entry"] {
+            let case = format!("{step}, {state}");
             let ana = Person::new(pid(ANA), "Ana Example");
             let (_tmp, lib) = setup(
                 vec![(ana, vec![basis(0)])],
                 vec![ana_heard(MA, 1), ana_heard(MB, 2), ana_heard(MC, 3)],
             );
-            if rebuild_due {
+            if state == "rebuild due" {
                 keep_a_rebuild_due(&lib);
             }
             assert_eq!(indexed(&lib).len(), 3);
@@ -1340,8 +1341,19 @@ fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
             if step == "index commit" {
                 index_db(&lib).execute_batch("DROP TRIGGER stop").unwrap();
             }
-            if repair_first {
-                lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+            match state {
+                "repaired" => lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap(),
+                "no index" => fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap(),
+                // As version 0.6.0 writes it.
+                "older entry" => {
+                    let file = lib.root().join(".cleanup-pending.json");
+                    let mut list: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    let ids = list[0].as_object_mut().unwrap().remove("forget_meetings");
+                    assert_eq!(ids.unwrap().as_array().unwrap().len(), 3);
+                    fs::write(&file, list.to_string()).unwrap();
+                }
+                _ => {}
             }
             forget().unwrap();
             assert_eq!(exposed(), BTreeSet::new(), "{case}");
@@ -1360,12 +1372,24 @@ fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
     let ids: Vec<_> = (0..21).map(|n| format!("m-{n:06x}")).collect();
     for voice_only in [false, true] {
         let ana = Person::new(pid(ANA), "Ana Example");
-        let meetings = ids.iter().map(|id| ana_heard(id, 1)).collect();
+        let mut meetings: Vec<_> = ids.iter().map(|id| ana_heard(id, 1)).collect();
+        // A forgotten voice clears a suggestion, so nothing in this record
+        // names Ana for the retry.
+        let suggested = &mut meetings[20].speakers[0];
+        if voice_only {
+            suggested.person_id = None;
+            suggested.assignment = Assignment::Suggested;
+            suggested.suggestion = Some(schema::Suggestion {
+                person_id: pid(ANA),
+                score: 0.9,
+            });
+        }
         let (_tmp, lib) = setup(vec![(ana, vec![basis(0)])], meetings);
         let vectors = || -> i64 {
             index_db(&lib)
                 .query_row(
-                    "SELECT COUNT(*) FROM speakers WHERE check_evidence IS NOT NULL",
+                    "SELECT COUNT(*) FROM speakers
+                     WHERE check_evidence IS NOT NULL OR suggested_person_id IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )
@@ -1393,6 +1417,125 @@ fn a_retried_forget_stays_pending_until_every_meeting_it_changed_is_indexed() {
         assert_eq!(indexed(&lib).is_empty(), !voice_only, "a name stays");
         assert!(Index::health(lib.root()).unwrap().is_current());
     }
+}
+
+/// A copied folder of `id` whose name also ends with the ID, so no save can
+/// choose between the two.
+fn copy_with_its_id(lib: &Library, id: &str, with_record: bool) -> PathBuf {
+    let dir = lib.meeting_dir(&mid(id)).unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let copy = dir.with_file_name(format!("Copy of {name}"));
+    fs::create_dir(&copy).unwrap();
+    if with_record {
+        let record = paths::MEETING_JSON;
+        fs::copy(dir.join(record), copy.join(record)).unwrap();
+    }
+    copy
+}
+
+fn break_profile(lib: &Library, person: &str) -> (PathBuf, Vec<u8>) {
+    let profile = lib.person_dir(&pid(person)).join(paths::PERSON_MD);
+    let saved = fs::read(&profile).unwrap();
+    fs::write(&profile, "---\nnot: [valid\n").unwrap();
+    (profile, saved)
+}
+
+/// Ana in the first meeting, Cai in the second.
+fn two_people(shared: bool) -> (TempDir, Library) {
+    let mut first = ana_heard(MA, 1);
+    let mut cai = spk(2, None);
+    cai.person_id = Some(pid(CAI));
+    cai.assignment = Assignment::Confirmed;
+    if shared {
+        first.speakers.push(cai.clone());
+    }
+    setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+            (Person::new(pid(CAI), "Cai Example"), vec![]),
+        ],
+        vec![first, meeting(MB, 2, vec![cai])],
+    )
+}
+
+#[test]
+fn an_unrelated_listed_meeting_never_holds_a_forget_back() {
+    for reason in ["another profile", "a copied folder"] {
+        for (stopped, voice_only) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{reason}, stopped {stopped}, voice only {voice_only}");
+            let (_tmp, lib) = two_people(false);
+            lib.write(|tx| tx.mark_meetings(&[mid(MB)])).unwrap();
+            if reason == "another profile" {
+                break_profile(&lib, CAI);
+            } else {
+                copy_with_its_id(&lib, MB, true);
+            }
+            let forget = || {
+                with_index(&lib, |tx, index| {
+                    if voice_only {
+                        forget_voice(tx, index, ANA)
+                    } else {
+                        forget_person(tx, index, ANA)
+                    }
+                })
+            };
+            if stopped {
+                stop_after("meeting.json");
+                forget().unwrap_err();
+            }
+            forget().unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(listed(&lib), [mid(MB)].into(), "{case}: left to the repair");
+            assert_eq!(indexed(&lib).is_empty(), !voice_only, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_forget_names_what_keeps_its_own_meeting_unfinished() {
+    let (_tmp, lib) = two_people(true);
+    let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+    let blockers = || -> Vec<PathBuf> {
+        assert_eq!(forget().unwrap_err().code(), crate::cleanup::PENDING);
+        let target = crate::cleanup::Target::Person(pid(ANA));
+        let entry = crate::cleanup::pending_entry(lib.root(), &target).unwrap();
+        let items = entry.unwrap().items;
+        items.into_iter().map(|item| item.path).collect()
+    };
+    stop_after("meeting.json");
+    forget().unwrap_err();
+
+    // Its record no longer names Ana, but still names Cai.
+    let (profile, saved) = break_profile(&lib, CAI);
+    for _ in 0..2 {
+        assert_eq!(blockers(), std::slice::from_ref(&profile));
+    }
+    fs::write(&profile, saved).unwrap();
+
+    let copy = copy_with_its_id(&lib, MA, true);
+    let home = lib.list_meeting_dirs().unwrap();
+    assert!(blockers().iter().all(|path| home.contains(path)));
+    assert!(blockers().contains(&copy));
+    fs::remove_dir_all(&copy).unwrap();
+
+    forget().unwrap();
+    assert!(!md(&lib, MA).contains("Ana Example"));
+    assert_eq!(indexed(&lib), BTreeSet::new());
+}
+
+#[test]
+fn a_forget_removes_nothing_before_a_repair_list_it_cannot_read() {
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(vec![(ana, vec![basis(0)])], vec![]);
+    kept_enrollment(&lib, &pid(ANA), b"synthetic");
+    let list = lib
+        .root()
+        .join(paths::INDEX_DIR)
+        .join(crate::index::PENDING_REPAIR);
+    fs::create_dir(&list).unwrap();
+    let before = library_files(&lib);
+    let forgot = with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).is_ok();
+    let changed = changed_files(&lib, &before);
+    assert_eq!(forgot, !changed.is_empty(), "{changed:?}");
 }
 
 #[test]

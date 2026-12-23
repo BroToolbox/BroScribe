@@ -388,6 +388,11 @@ pub struct PendingEntry {
 pub struct PendingIdentity {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) forget_action_ids: Vec<String>,
+    /// Every meeting a started forget changes, for its retry: a record it
+    /// already changed no longer names the person. Absent before it starts
+    /// and in an entry an older version wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forget_meetings: Option<std::collections::BTreeSet<MeetingId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manual_actions: Option<crate::lifecycle::AdmittedManualActions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +435,11 @@ impl PendingEntry {
     fn inherit_bindings(&mut self, old: &Self) {
         if self.identity.discard_digest.is_none() {
             self.identity.discard_digest = old.identity.discard_digest;
+        }
+        if self.identity.forget_meetings.is_none() {
+            self.identity
+                .forget_meetings
+                .clone_from(&old.identity.forget_meetings);
         }
         // An untouched request may have been confirmed again against a new preview.
         if !self.is_meeting_preview()
@@ -2287,6 +2297,9 @@ impl Removal {
             .identity
             .forget_action_ids
             .clone_from(&self.forget_action_ids);
+        if self.started() && matches!(self.target, Target::Person(_) | Target::Voice(_)) {
+            entry.identity.forget_meetings = Some(self.meeting_index.iter().cloned().collect());
+        }
         entry
             .identity
             .manual_actions
