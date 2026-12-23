@@ -12,9 +12,10 @@
 # reject Metal in the workspace feature tree (except wgpu's own inert
 # "metal" feature, below), then warning-free Clippy, the dev-only feature check
 # of the shipping packages (full workspace), `cargo test` (which builds and
-# links workspace tests and examples with lld), a `broscribe-app` binary
-# link check (whenever `broscribe-app` is selected), and the third-party licence
-# inventory (full workspace). Linux builds the portable CPU baseline.
+# links workspace tests, examples and `broscribe-app` with lld), then for the
+# full workspace a `cargo check` of the shipping packages with their own
+# features and the third-party licence inventory. BROSCRIBE_LINK_SHIPPING=1
+# also links the shipping packages. Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes by default, never in the host's target/. CI can override them with
@@ -82,6 +83,7 @@ else
   packages="--workspace"
   full_workspace=true
 fi
+shipping="-p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner"
 
 # Packages: PipeWire and ALSA (capture, cpal), clang (bindgen for pipewire-sys),
 # cmake (whisper.cpp), and the X11/Wayland/font/Vulkan headers GPUI's Linux
@@ -146,13 +148,11 @@ fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
 if $full_workspace; then scripts/check-shipping-features.sh "$TRIPLE"; fi
 cargo test --locked --no-fail-fast ${packages}
-selected_packages="\$(cargo tree --locked --depth 0 ${packages})"
-if grep -E '^broscribe-app v' >/dev/null <<<"\$selected_packages"; then
-  # broscribe-app sets test = false on its bin and has no integration tests, so
-  # cargo test alone does not link the shipping GUI executable.
-  cargo build --locked -p broscribe-app --bin broscribe-app
-fi
 if $full_workspace; then
+  # cargo test links broscribe-app with test features; these use the features
+  # that ship.
+  cargo check --locked $shipping
+  if [[ "\${BROSCRIBE_LINK_SHIPPING:-0}" == 1 ]]; then cargo build --locked $shipping; fi
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
 echo "linux build, clippy, tests and feature check passed"
@@ -199,5 +199,6 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_TERM_COLOR \
   -e BROSCRIBE_PROPTEST_LONG \
   -e BROSCRIBE_SCALE_MEETINGS \
+  -e BROSCRIBE_LINK_SHIPPING \
   "${volume_args[@]}" \
   "$IMAGE" bash -c "$inner"

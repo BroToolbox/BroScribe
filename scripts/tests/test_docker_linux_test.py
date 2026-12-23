@@ -111,28 +111,21 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("--platform", calls[0])
         self.assertIn("linux/arm64", calls[0])
-        self.assertIn(
-            'selected_packages="$(cargo tree --locked --depth 0 --workspace)"',
-            inner,
+        self.assertIn("cargo test --locked --no-fail-fast --workspace\nif true; then\n", inner)
+        self.assertIn("-e BROSCRIBE_LINK_SHIPPING", " ".join(calls[0]))
+        shipping = (
+            "-p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner"
         )
+        self.assertIn(f"  cargo check --locked {shipping}\n", inner)
         self.assertIn(
-            "if grep -E '^broscribe-app v' >/dev/null <<<\"$selected_packages\"; then",
-            inner,
+            f'  if [[ "${{BROSCRIBE_LINK_SHIPPING:-0}}" == 1 ]]; then cargo build --locked {shipping}; fi\n', inner
         )
         self.assertIn('if true; then scripts/check-shipping-features.sh "aarch64-unknown-linux-gnu"; fi\n', inner)
 
     def test_package_selector_is_shell_quoted_and_keeps_container_expansion(self):
         calls, inner = self._run_with_stubs("-p", "broscribe-[^a]pp")
         self.assertEqual(len(calls), 1)
-        self.assertIn(
-            'selected_packages="$(cargo tree --locked --depth 0 -p broscribe-\\[\\^a\\]pp )"',
-            inner,
-        )
-        self.assertIn(
-            "if grep -E '^broscribe-app v' >/dev/null <<<\"$selected_packages\"; then",
-            inner,
-        )
-        self.assertIn("if false; then", inner)
+        self.assertIn("cargo test --locked --no-fail-fast -p broscribe-\\[\\^a\\]pp \nif false; then\n", inner)
 
     def test_amd64_builds_ubuntu_baseline_before_running_container(self):
         calls, inner = self._run_with_stubs("--amd64", "-p", "broscribe-core")
@@ -141,10 +134,7 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
         self.assertIn("linux/amd64", calls[0])
         self.assertEqual(calls[1][0], "run")
         self.assertIn("linux/amd64", calls[1])
-        self.assertIn(
-            'selected_packages="$(cargo tree --locked --depth 0 -p broscribe-core )"',
-            inner,
-        )
+        self.assertIn("cargo test --locked --no-fail-fast -p broscribe-core \n", inner)
 
     def test_host_cache_env_vars_bind_mount_instead_of_named_volumes(self):
         with tempfile.TemporaryDirectory() as cache_tmp:

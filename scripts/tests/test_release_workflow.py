@@ -322,9 +322,20 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("    if: success() && github.event_name != 'pull_request'\n", ci)
         for target, lanes in (("aarch64-apple-darwin", 1), ("x86_64-pc-windows-msvc", 2)):
             self.assertEqual(lanes, ci.count(f"run: scripts/check-shipping-features.sh {target}\n"))
-        self.assertIn("build --locked -p broscribe-app --bin broscribe-app", ci)
+        # Every lane checks the shipping packages with the features they ship with.
+        # Pull requests link broscribe-app only through `cargo test`, which builds
+        # a package's binaries for its integration tests.
         docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
-        self.assertIn("cargo build --locked -p broscribe-app --bin broscribe-app", docker_script)
+        shipping = re.search(r'(?m)^shipping="(.+)"$', docker_script).group(1)
+        for target in ("aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
+            self.assertIn(f"scripts/build-target.sh {target} check --locked {shipping}\n", ci)
+        self.assertTrue(list((REPO / "crates/broscribe-app/tests").glob("*.rs")))
+        self.assertIn(
+            "        if: github.event_name != 'pull_request'\n"
+            "        run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app\n",
+            ci,
+        )
+        self.assertIn("BROSCRIBE_LINK_SHIPPING: ${{ github.event_name != 'pull_request' && '1' || '0' }}\n", ci)
         self.assertIn("APT::Update::Error-Mode=any", docker_script)
 
         # Exercise the merge-gate Python snippet directly across PR, push, and failure states.
@@ -385,11 +396,10 @@ class ReleaseWorkflow(unittest.TestCase):
         rel_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
                                 r' +export PATH="\$msvc_bin:\$PATH"\n'
                                 r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_rel)
-        # Dev lane: Clippy, tests (with examples), and broscribe-app binary link check.
+        # Dev lane: Clippy, tests (with examples), and the shipping package check.
         # Release lane: the shipped libraries and executables only.
-        self.assertEqual(dev_builds, ["clippy", "test", "build"])
+        self.assertEqual(dev_builds, ["clippy", "test", "check"])
         self.assertEqual(rel_builds, ["build"])
-        self.assertIn("x86_64-pc-windows-msvc build --locked -p broscribe-app --bin broscribe-app\n", win_dev)
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", win_rel)
         self.assertIn("bin/rust-lld.exe", win_dev)
         self.assertIn("bin/rust-lld.exe", win_rel)

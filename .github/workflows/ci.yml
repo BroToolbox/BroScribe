@@ -301,9 +301,15 @@ jobs:
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
-      # broscribe-app sets test = false on its bin and has no integration tests,
-      # so cargo test alone does not link the shipping GUI executable.
-      - name: Link broscribe-app executable
+      # The tests link broscribe-app (its integration test needs the binary) with
+      # test features. Type-check the shipping packages with the features they
+      # ship with; linking those needs a second code generation, so only pushes
+      # to main and manual runs do it.
+      - name: Check the shipping packages with their own features
+        run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
+
+      - name: Link broscribe-app executable (not on pull requests)
+        if: github.event_name != 'pull_request'
         run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app
 
       - name: Native menu separator paint
@@ -418,6 +424,9 @@ jobs:
           # manual dispatches; pull requests use the fast default budgets.
           BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
+          # Pushes to main and manual runs also link the shipping packages. The
+          # saved cache then holds what screenshots.yml builds.
+          BROSCRIBE_LINK_SHIPPING: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           LINUX_BASELINE: ${{ matrix.args }}
           BROSCRIBE_LINUX_CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry
           BROSCRIBE_LINUX_TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target
@@ -441,7 +450,7 @@ jobs:
 
   # Primary Windows lane (runs on PRs, pushes to main, and manual dispatches):
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
-  # broscribe-app binary link check, and third-party licence inventory.
+  # shipping package check, and third-party licence inventory.
   windows:
     name: Windows x86-64 MSVC (clippy and tests)
     needs: supply-chain
@@ -616,14 +625,14 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
 
-      # broscribe-app sets test = false on its bin and has no integration tests,
-      # so cargo test alone does not link the shipping GUI executable.
-      - name: Link broscribe-app executable
+      # As on macOS; the windows-release job links the shipping executables on
+      # pushes to main and manual runs.
+      - name: Check the shipping packages with their own features
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
           export PATH="$msvc_bin:$PATH"
-          scripts/build-target.sh x86_64-pc-windows-msvc build --locked -p broscribe-app --bin broscribe-app
+          scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Verify the Windows third-party licence inventory
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
