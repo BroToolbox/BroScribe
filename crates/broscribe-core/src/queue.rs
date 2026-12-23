@@ -652,7 +652,8 @@ impl ActiveJobSnapshot {
             .find(|job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting))
         {
             Some(job) => Err(Error::LibraryBusy(format!(
-                "{} (a {} job is working on this meeting; try again when it ends)",
+                "{} (a {} job is working on this meeting; try again when it ends, or run \
+                 `broscribe queue work` if no agent is running)",
                 meeting.id, job.kind
             ))),
             None => Ok(()),
@@ -1126,9 +1127,22 @@ impl Queue {
         &self,
         tx: &mut WriteTx<'_>,
         key: &str,
-        mut input: serde_json::Value,
+        input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
+        let request = Self::authorize_confirmation(tx, None, key, input, revision)?;
+        self.enqueue(tx, CONFIRM_KIND, &request.key, request.input)
+    }
+
+    /// The request [`Self::enqueue_confirmation`] queues, for a caller that
+    /// publishes it with `meeting` first; `None` is the saved meeting.
+    pub(crate) fn authorize_confirmation(
+        tx: &mut WriteTx<'_>,
+        meeting: Option<&crate::schema::Meeting>,
+        key: &str,
+        mut input: serde_json::Value,
+        revision: &crate::publication::TranscriptRevision,
+    ) -> Result<ConfirmationRequest> {
         bind_confirmation_revision(&mut input, revision)?;
         // Only a new naming or line confirmation can renew a removal that
         // already existed when it was requested. A later removal wins, even
@@ -1181,8 +1195,10 @@ impl Queue {
         let key = if explicit && input.get("speaker_id").is_some() {
             let speaker =
                 crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
-            let meeting = tx.load_meeting(revision.meeting())?;
-            let (grant, conflicts) = naming_scope(&meeting, speaker, None)?;
+            let (grant, conflicts) = match meeting {
+                Some(meeting) => naming_scope(meeting, speaker, None)?,
+                None => naming_scope(&tx.load_meeting(revision.meeting())?, speaker, None)?,
+            };
             input["naming_revision"] = grant.into();
             input["naming_conflicts"] = serde_json::json!(conflicts);
             let digest = sha256_hex(input.to_string().as_bytes());
@@ -1192,18 +1208,18 @@ impl Queue {
         };
         // Redo of a speaker or line name must reuse the original removal
         // stamps. A removal made while undone takes precedence.
-        if explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some()) {
-            let profile = tx.library().job_profile().map(str::to_owned);
-            if let Some(edit) = &mut tx.review_edit {
-                edit.manual_confirmations.push(ConfirmationRequest {
-                    key: key.clone(),
-                    input: input.clone(),
-                    revision: revision.clone(),
-                    profile,
-                });
-            }
+        let replayed =
+            explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some());
+        let request = ConfirmationRequest {
+            key,
+            input,
+            revision: revision.clone(),
+            profile: tx.library().job_profile().map(str::to_owned),
+        };
+        if replayed && let Some(edit) = &mut tx.review_edit {
+            edit.manual_confirmations.push(request.clone());
         }
-        self.enqueue(tx, CONFIRM_KIND, &key, input)
+        Ok(request)
     }
 
     /// Enqueues an explicit request for `(kind, key)` with `input`, under the
@@ -3786,6 +3802,49 @@ impl ConfirmationRequest {
         self.input["merge_voice_fence"] = serde_json::to_value(fence)
             .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
         Ok(self)
+    }
+
+    /// Whether the request holds `person`'s ID anywhere.
+    pub(crate) fn names(&self, person: &crate::PersonId) -> bool {
+        self.input.to_string().contains(&format!("\"{person}\""))
+    }
+
+    /// Takes a forgotten person out; `false` when nothing is left to ask. A
+    /// refresh of several voices goes on without theirs, which leaves with
+    /// its fences: without them the worker would rebuild it.
+    pub(crate) fn forget(&mut self, person: &crate::PersonId) -> bool {
+        let person = person.as_str();
+        if self.input["person_id"] == person {
+            return false;
+        }
+        let mut theirs = Vec::new();
+        for named in ["reconfirm_speakers", "forget_fences"] {
+            if let Some(named) = self.input.get_mut(named).and_then(|v| v.as_object_mut()) {
+                theirs.extend(
+                    named
+                        .iter()
+                        .filter(|(_, name)| name[0] == person)
+                        .map(|(speaker, _)| serde_json::Value::from(speaker.as_str())),
+                );
+                named.retain(|_, name| name[0] != person);
+            }
+        }
+        if let Some(fences) = self
+            .input
+            .get_mut("person_forget_fences")
+            .and_then(|v| v.as_object_mut())
+        {
+            fences.remove(person);
+        }
+        let Some(speakers) = self
+            .input
+            .get_mut("speakers")
+            .and_then(|v| v.as_array_mut())
+        else {
+            return true;
+        };
+        speakers.retain(|speaker| !theirs.contains(speaker));
+        !speakers.is_empty()
     }
 
     pub(crate) fn still_pending(

@@ -616,7 +616,6 @@ def palette_rs():
         out += [f'    /// {what}.', f'    pub {role}: &\'static [ShadowLayer],']
     out += ['}', '', '/// The card radius, in pixels.', f'pub const RADIUS_CARD: f32 = {_f(float(re.fullmatch(r"([\d.]+)rem", raw_tokens(False)["light"]["radius-card"].strip()).group(1)) * 16)};', '']
     names = {('light', False): 'LIGHT', ('dark', False): 'DARK', ('light', True): 'LIGHT_CONTRAST', ('dark', True): 'DARK_CONTRAST'}
-    roles_tables = []
     for name, theme, more in VARIANTS:
         t = load(more)[theme]
         raw = raw_tokens(more)[theme]
@@ -633,16 +632,7 @@ def palette_rs():
             out.append(f'    {role}: &[{inner}],')
         out.append('};')
         out.append('')
-        roles_tables.append((name, t))
-    out += ['/// Every resolved role of each variant, by its CSS name with `_` for `-`: what the contrast and',
-            '/// colour-vision tests check.', '#[cfg(test)]', 'pub const ROLES: [(&str, &[(&str, u32)]); 4] = [']
-    for name, t in roles_tables:
-        out.append(f'    (\n        "{name}",\n        &[')
-        for k in sorted(t):
-            out.append(f'            ("{k}", 0x{t[k][1:].lower()}),')
-        out.append('        ],\n    ),')
-    out.append('];')
-    return '\n'.join(out) + '\n'
+    return '\n'.join(out)
 
 
 def generated():

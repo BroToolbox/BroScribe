@@ -1,23 +1,21 @@
 //! Keyboard focus in scroll areas, by construction (docs/design.md,
 //! "Keyboard focus in scroll areas").
 //!
-//! The test reads the app's shipping sources with `syn` and checks:
+//! Nothing scrolls outside the kit, and every list's state comes from
+//! `kit::list_state`: `clippy.toml` bans the raw calls everywhere else. The
+//! test reads the app's shipping sources with `syn` and checks:
 //!
-//! 1. Nothing scrolls outside the kit: no bare `overflow_*_scroll`, toolkit
-//!    scrollbar container or GPUI list outside `ui/kit/focus_scroll.rs`.
-//! 2. No dialog puts content in the toolkit's own scrolling body; dialogs use
+//! 1. No dialog puts content in the toolkit's own scrolling body; dialogs use
 //!    `kit::DialogBody::scroll_body`.
-//! 3. A native toolkit control that the kit does not wrap is a reveal target
+//! 2. A native toolkit control that the kit does not wrap is a reveal target
 //!    in the function that builds it.
-//! 4. Every kit scroll area is listed in [`REGIONS`] with the Tab-through
+//! 3. Every kit scroll area is listed in [`REGIONS`] with the Tab-through
 //!    test that covers it, and that test names the region and runs the
 //!    harness on it. A new scroll area fails here until it has a test.
-//! 5. An area that holds only text is built as a text region (it becomes a
+//! 4. An area that holds only text is built as a text region (it becomes a
 //!    named, keyboard-scrollable Tab stop while its text overflows) with the
 //!    name its entry gives; one that a focusable owner scrolls with its keys
 //!    names that owner.
-//! 6. Every list's state comes from `kit::list_state`, which lays out rows
-//!    past the viewport so the wheel reaches every row.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -138,21 +136,6 @@ const CONSTRUCTORS: &[&str] = &[
     "scroll_body",
 ];
 
-/// Raw scrolling APIs that only `ui/kit/focus_scroll.rs` may call.
-const RAW_METHODS: &[&str] = &[
-    "overflow_scroll",
-    "overflow_x_scroll",
-    "overflow_y_scroll",
-    "overflow_scrollbar",
-    "overflow_x_scrollbar",
-    "overflow_y_scrollbar",
-    // The decoration methods also install their own keyboard scrolling.
-    "scrollbar",
-    "vertical_scrollbar",
-    "horizontal_scrollbar",
-];
-const RAW_FUNCTIONS: &[&str] = &["list", "uniform_list", "v_virtual_list", "h_virtual_list"];
-
 /// Native focusable components the kit does not wrap.
 const NATIVE: &[&str] = &["NumberInput", "Slider", "Select"];
 
@@ -188,10 +171,6 @@ struct Scan {
     functions: Vec<String>,
     /// Kit scroll areas: (function, constructor).
     areas: Vec<(String, String)>,
-    /// Raw scrolling calls: (function, call).
-    raw: Vec<(String, String)>,
-    /// `gpui` imports of a raw list.
-    raw_imports: Vec<String>,
     /// Dialog builders that add children to the toolkit body.
     dialog_children: Vec<String>,
     /// Native components per function, and whether the function wraps
@@ -205,8 +184,6 @@ struct Scan {
     /// popover content in a kit layer.
     toolkit_popovers: Vec<String>,
     layers: Vec<String>,
-    /// Functions that make a list state themselves.
-    list_states: Vec<String>,
 }
 
 impl Scan {
@@ -297,43 +274,6 @@ impl<'ast> Visit<'ast> for Scan {
         }
     }
 
-    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        fn leaves(tree: &syn::UseTree, path: &mut Vec<String>, found: &mut Vec<String>) {
-            match tree {
-                syn::UseTree::Path(next) => {
-                    path.push(next.ident.to_string());
-                    leaves(&next.tree, path, found);
-                    path.pop();
-                }
-                syn::UseTree::Name(name) => {
-                    let name = name.ident.to_string();
-                    if path.first().is_some_and(|root| root == "gpui")
-                        && RAW_FUNCTIONS.contains(&name.as_str())
-                    {
-                        found.push(format!("{}::{name}", path.join("::")));
-                    }
-                }
-                syn::UseTree::Rename(rename) => {
-                    let name = rename.ident.to_string();
-                    if path.first().is_some_and(|root| root == "gpui")
-                        && RAW_FUNCTIONS.contains(&name.as_str())
-                    {
-                        found.push(format!("{}::{name}", path.join("::")));
-                    }
-                }
-                syn::UseTree::Group(group) => {
-                    for tree in &group.items {
-                        leaves(tree, path, found);
-                    }
-                }
-                syn::UseTree::Glob(_) => {}
-            }
-        }
-        if !test_only(&item.attrs) {
-            leaves(&item.tree, &mut Vec::new(), &mut self.raw_imports);
-        }
-    }
-
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func {
             let names: Vec<String> = path
@@ -346,17 +286,11 @@ impl<'ast> Visit<'ast> for Scan {
             if CONSTRUCTORS.contains(&last) {
                 self.areas.push((self.function(), last.to_owned()));
             }
-            if RAW_FUNCTIONS.contains(&last) && names.first().is_some_and(|root| root == "gpui") {
-                self.raw.push((self.function(), names.join("::")));
-            }
             if names.iter().rev().take(2).eq(["new", "KitPopover"].iter()) {
                 self.popovers.push(self.function());
             }
             if names.iter().rev().take(2).eq(["new", "Popover"].iter()) {
                 self.toolkit_popovers.push(self.function());
-            }
-            if names.iter().rev().take(2).eq(["new", "ListState"].iter()) {
-                self.list_states.push(self.function());
             }
             if matches!(last, "layered" | "popover_layer") {
                 self.layers.push(self.function());
@@ -380,9 +314,6 @@ impl<'ast> Visit<'ast> for Scan {
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let method = call.method.to_string();
-        if RAW_METHODS.contains(&method.as_str()) {
-            self.raw.push((self.function(), format!(".{method}()")));
-        }
         if matches!(method.as_str(), "scroll_body" | "scroll_text_body") {
             self.areas.push((self.function(), method.clone()));
         }
@@ -406,65 +337,61 @@ impl<'ast> Visit<'ast> for Scan {
     }
 }
 
-/// The app's sources relative to `src/`.
-pub(super) fn all_sources() -> &'static [(String, String)] {
-    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, found);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    found.push(path);
-                }
+/// Every Rust source under `src`, by its path there.
+pub(super) fn rust_sources(src: &Path) -> Vec<(String, String)> {
+    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
             }
         }
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect(&src, &mut files);
-        files.sort();
-        files
-            .into_iter()
-            .map(|path| {
-                let name = path
-                    .strip_prefix(&src)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                (name, std::fs::read_to_string(&path).unwrap())
-            })
-            .collect()
-    })
+    }
+    let mut files = Vec::new();
+    collect(src, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(src).unwrap().to_string_lossy();
+            let source = std::fs::read_to_string(&path).unwrap();
+            (name.replace('\\', "/"), source)
+        })
+        .collect()
 }
 
-/// Shipping sources: test-only files left out; test items are skipped by
-/// the visitor.
-pub(super) fn shipping() -> &'static [(String, String)] {
-    static SHIPPING: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    SHIPPING.get_or_init(|| {
-        all_sources()
-            .iter()
-            .filter(|(name, _)| {
-                !name.ends_with("_tests.rs")
-                    && !name.ends_with("/tests.rs")
-                    && name != "test_support.rs"
-                    && name != "ui/scroll_regions.rs"
-                    && name != "ui/tab_stop_rules.rs"
-                    && name != "ui/transient_editors.rs"
-                    && name != "ui/kit/focus_harness.rs"
-                    && name != "ui/kit/redesign_tests.rs"
-            })
-            .cloned()
-            .collect()
-    })
+/// The app's sources, read once for every source test.
+pub(super) fn all_sources() -> &'static [(String, String)] {
+    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ALL.get_or_init(|| rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")))
+}
+
+/// Whether the source `name` can hold shipping code: test-only files are left
+/// out here, test-only items by each check.
+pub(super) fn ships(name: &str) -> bool {
+    !name.ends_with("_tests.rs")
+        && !name.ends_with("/tests.rs")
+        && !name.contains("/tests/")
+        && !matches!(
+            name,
+            "test_support.rs"
+                | "ui/scroll_regions.rs"
+                | "ui/tab_stop_rules.rs"
+                | "ui/transient_editors.rs"
+                | "ui/kit/focus_harness.rs"
+        )
+}
+
+pub(super) fn shipping() -> impl Iterator<Item = &'static (String, String)> {
+    all_sources().iter().filter(|(name, _)| ships(name))
 }
 
 fn scans() -> &'static [(String, Scan)] {
     static SCANS: OnceLock<Vec<(String, Scan)>> = OnceLock::new();
     SCANS.get_or_init(|| {
         shipping()
-            .iter()
             .map(|(name, source)| {
                 let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let mut scan = Scan::default();
@@ -506,28 +433,6 @@ fn fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
         i += 1;
     }
     None
-}
-
-#[test]
-fn nothing_scrolls_outside_the_kit() {
-    let mut findings = Vec::new();
-    for (name, scan) in scans() {
-        if name == "ui/kit/focus_scroll.rs" {
-            continue;
-        }
-        for (function, call) in &scan.raw {
-            findings.push(format!("{name}::{function}: {call}"));
-        }
-        for import in &scan.raw_imports {
-            findings.push(format!("{name}: use {import}"));
-        }
-    }
-    assert!(
-        findings.is_empty(),
-        "scroll only through kit::scroll_y, kit::virtual_list, kit::virtual_rows or \
-         kit::DialogBody::scroll_body, which reveal the focused control:\n{}",
-        findings.join("\n")
-    );
 }
 
 #[test]
@@ -635,14 +540,12 @@ fn every_scroll_area_has_a_tab_through_test() {
     }
 }
 
-/// Rule 5: a text-only area is a text region with its entry's name, and
+/// Rule 4: a text-only area is a text region with its entry's name, and
 /// every text region is listed as text-only.
 #[test]
 fn text_only_areas_are_named_keyboard_scrollable_regions() {
-    let sources = shipping();
     let source_of = |file: &str| {
-        sources
-            .iter()
+        shipping()
             .find(|(name, _)| name == file)
             .map(|(_, source)| source.as_str())
             .unwrap_or_else(|| panic!("{file} not found"))
@@ -684,29 +587,6 @@ fn text_only_areas_are_named_keyboard_scrollable_regions() {
         }
     }
     assert!(findings.is_empty(), "{}", findings.join("\n"));
-}
-
-/// Rule 6: a GPUI list counts a row it has not measured as empty and
-/// measures only what it lays out. A list state made with no overdraw ended
-/// its scroll range at the rows measured on its first frame, so the wheel
-/// stopped there (the review queue past its first screen).
-#[test]
-fn list_states_lay_out_past_their_viewport() {
-    let mut findings = Vec::new();
-    for (name, scan) in scans() {
-        if name == "ui/kit/focus_scroll.rs" {
-            continue;
-        }
-        for function in &scan.list_states {
-            findings.push(format!("{name}::{function}"));
-        }
-    }
-    assert!(
-        findings.is_empty(),
-        "make list states with kit::list_state, which lays out rows past the \
-         viewport so the wheel reaches every row:\n{}",
-        findings.join("\n")
-    );
 }
 
 /// A popover drawn by a kit virtual list item stays in that list's Tab

@@ -454,10 +454,11 @@ fn link_elements(
                     .id(SharedString::from(format!("{}-{i}-row-{k}", links.id)))
                     .debug_selector(move || format!("{id}-{i}-row-{k}"))
             };
+            #[expect(clippy::disallowed_methods, reason = "a link")]
+            let el = el.cursor_pointer();
             let el = el
                 .w(row.size.width)
                 .h(row.size.height)
-                .cursor_pointer()
                 .on_click(move |event: &ClickEvent, window, cx| {
                     if opens_link(event, || selects(cx)) {
                         // A click, not a selection: drop what the pointer's

@@ -2454,10 +2454,10 @@ impl ReviewView {
             let result = task.await;
             this.update(cx, |view, cx| {
                 view.saving = None;
-                view.message_kind = if result.is_ok() {
-                    StatusKind::Done
-                } else {
-                    StatusKind::Failed
+                view.message_kind = match &result {
+                    Ok(Done::Named(naming, _)) if naming.warning.is_some() => StatusKind::Attention,
+                    Ok(_) => StatusKind::Done,
+                    Err(_) => StatusKind::Failed,
                 };
                 view.message = Some(ReviewText::new(|locale| {
                     let label = voice_label_in(speaker_id, meeting_title.as_deref(), locale);

@@ -575,6 +575,11 @@ impl Render for Gallery {
             .child(self.actions(cx))
             .child(markers(cx))
             .child(self.visors(cx));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a local preview, never shipped; the kit's scroll area is private"
+        )]
+        let scrolled = div().id("gallery-scroll").overflow_y_scroll();
         div()
             .size_full()
             .flex()
@@ -592,47 +597,37 @@ impl Render for Gallery {
                 cx,
             ))
             .child(
-                div()
-                    .id("gallery-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(SPACE_4)
-                            .p(SPACE_6)
-                            .child(self.bro_faces(cx))
-                            .child(
-                                desk_card("notice-card", cx).child(notice_line(
-                                    "gallery-notice",
-                                    StatusKind::Info,
-                                    "Transcript ready.",
-                                    "Check how a voice was named.",
-                                    Some(
-                                        text_action(
-                                            "notice-action",
-                                            "Review voices",
-                                            cx,
-                                            |_, _, _| {},
-                                        )
+                scrolled.flex_1().min_h_0().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_4)
+                        .p(SPACE_6)
+                        .child(self.bro_faces(cx))
+                        .child(
+                            desk_card("notice-card", cx).child(notice_line(
+                                "gallery-notice",
+                                StatusKind::Info,
+                                "Transcript ready.",
+                                "Check how a voice was named.",
+                                Some(
+                                    text_action("notice-action", "Review voices", cx, |_, _, _| {})
                                         .into_any_element(),
-                                    ),
-                                    cx,
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .when(!horizontal, |layout| layout.flex_col())
-                                    .items_start()
-                                    .gap(SPACE_4)
-                                    .child(left.w_full())
-                                    .child(right.w_full()),
-                            )
-                            .child(notice_samples(cx)),
-                    ),
+                                ),
+                                cx,
+                            )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .when(!horizontal, |layout| layout.flex_col())
+                                .items_start()
+                                .gap(SPACE_4)
+                                .child(left.w_full())
+                                .child(right.w_full()),
+                        )
+                        .child(notice_samples(cx)),
+                ),
             )
     }
 }

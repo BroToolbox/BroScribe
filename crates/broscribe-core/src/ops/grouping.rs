@@ -579,24 +579,36 @@ pub fn check_speaker_fence_at(
     )
 }
 
-/// The meeting, if grouping may change it now: processing done and no job
-/// working on it ([`crate::queue::Queue::check_meeting_idle`]).
-pub(super) fn writable_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
+/// The meeting, if "Can't tell" may change it now: processing done and no job
+/// working on it ([`crate::queue::Queue::check_meeting_idle`]). A voice job
+/// learns the same turns whatever is dismissed.
+pub(super) fn dismissable_meeting(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
+    super::editable_meeting(
+        tx,
+        meeting_id,
+        WRITING,
+        super::EditBusy::ExceptConfirmAndVectors,
+    )
+}
+
+/// [`dismissable_meeting`] for grouping, which changes the turns a voice job is
+/// bound to and so waits for it.
+pub(super) fn writable_meeting(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
     super::editable_meeting(tx, meeting_id, WRITING, super::EditBusy::ExceptVectors)
 }
 
 const WRITING: &str = "changing its speakers";
 
-/// [`writable_meeting`] checked against `jobs`, read under a cleanup fence
+/// [`dismissable_meeting`] checked against `jobs`, read under a cleanup fence
 /// the caller holds until the meeting is saved.
-pub(super) fn writable_meeting_in(
+pub(super) fn dismissable_meeting_in(
     tx: &WriteTx<'_>,
     meeting_id: &MeetingId,
     jobs: &crate::queue::ActiveJobSnapshot,
 ) -> Result<Meeting> {
     debug_assert!(crate::cleanup::fence_held());
     let meeting = super::processed_meeting(tx, meeting_id, WRITING)?;
-    jobs.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?;
+    jobs.check_meeting_idle_except(&meeting, super::BESIDE_CONFIRM)?;
     Ok(meeting)
 }
 
@@ -1164,8 +1176,17 @@ fn auto_group_meeting_inner(
     }
     out.speakers_before = count_shown(&meeting);
     out.speakers_after = out.speakers_before;
+    // As `editable_meeting`; the jobs read before do not list these.
+    let queued = !meeting.pending_confirmations.is_empty();
+    let waiting = if queued {
+        let mut saved = tx.load_meeting(meeting_id)?;
+        super::queue_saved_requests(tx, &mut saved).err()
+    } else {
+        None
+    };
     let editable_err = match meeting.processing.status {
-        ProcessingStatus::Done => match active_jobs {
+        ProcessingStatus::Done if waiting.is_some() => waiting,
+        ProcessingStatus::Done => match active_jobs.filter(|_| !queued) {
             Some(snapshot) => snapshot
                 .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
                 .err(),

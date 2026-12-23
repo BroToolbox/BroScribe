@@ -15,7 +15,6 @@ use crate::{
     config::Thresholds,
     identity,
     index::Index,
-    queue::Queue,
     schema::{Assignment, Centroid, Meeting, ProcessingStatus},
 };
 
@@ -437,6 +436,12 @@ pub struct IdentifyOutcome {
     pub named: Vec<NameOutcome>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_conflicts: Vec<IdentityOccurrence>,
+    /// Voices not named, or not known to be, because an error stopped the
+    /// batch after it had named others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<IdentityOccurrence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
 }
 
 /// Verify the whole selection under the writer lock before applying any
@@ -454,7 +459,7 @@ pub fn identify_batch(
         ));
     }
     let lib = tx.library().clone();
-    let (person, created) = resolve_or_new_person(&lib, &batch.person)?;
+    let (mut person, created) = resolve_or_new_person(&lib, &batch.person)?;
     let mut files = ReviewFiles::new(&lib);
     let entries = super::read_review_entries(&lib, 0.0, &mut files)?;
     let groups = identity_groups_using(&lib, &entries, model, thresholds, &mut files)?;
@@ -508,49 +513,55 @@ pub fn identify_batch(
             "Your earlier speaker decisions conflict with this name.".into(),
         ));
     }
-    let meetings: BTreeSet<_> = eligible.iter().map(|o| &o.meeting_id).collect();
-    // Create the profile once, so a batch never resolves the typed name
-    // differently between meetings. The regular write clears needs_review.
-    if created {
-        tx.save_person(&person)?;
-        index.upsert_person(tx, &person)?;
-    }
-    let queue = Queue::open(tx.root())?;
+    // The first name creates the profile and the others use its ID, so a
+    // batch never resolves the typed name differently between meetings.
+    let mut reference = if created {
+        batch.person.clone()
+    } else {
+        person.id.to_string()
+    };
+    let mut meetings = BTreeSet::new();
     let mut named = Vec::with_capacity(eligible.len());
-    for occurrence in eligible {
-        let meeting = &occurrence.meeting_id;
-        let (outcome, revision) = super::name_speaker_with_revision(
+    let mut incomplete = Vec::new();
+    let mut error = None;
+    for (at, occurrence) in eligible.iter().enumerate() {
+        match super::name_and_queue(
             tx,
             index,
-            meeting,
+            &occurrence.meeting_id,
             occurrence.speaker_id,
-            person.id.as_str(),
-            Vec::new(),
+            &reference,
             model,
-        )?;
-        let speaker = outcome.speaker_id;
-        let person = &outcome.person_id;
-        queue.enqueue_confirmation(
-            tx,
-            &format!("{meeting}/{speaker}/{person}/{model}"),
-            serde_json::json!({
-                "meeting_id": meeting,
-                "speaker_id": speaker,
-                "person_id": person,
-                "model": model,
-            }),
-            &revision,
-        )?;
-        if !outcome.separated.is_empty() {
-            crate::queue::request_vectors(tx, meeting, None)?;
+        ) {
+            Ok(outcome) => {
+                person.id.clone_from(&outcome.person_id);
+                reference = person.id.to_string();
+                meetings.insert(&occurrence.meeting_id);
+                named.push(outcome);
+            }
+            Err(e) if named.is_empty() => return Err(e),
+            // The names already saved keep their receipt and Undo.
+            Err(e) => {
+                tracing::warn!(code = e.code(), "batch identification stopped");
+                error = Some(e.code());
+                incomplete = eligible[at..].iter().map(|o| (*o).clone()).collect();
+                break;
+            }
         }
-        named.push(outcome);
     }
     for (occurrence, conflict) in &skipped {
-        let mut meeting = tx.load_meeting(&occurrence.meeting_id)?;
-        if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
-            speaker.identity_conflict = Some(conflict.clone());
-            super::save_and_index(tx, index, &mut meeting)?;
+        // Only a note on a voice that stays in Review.
+        if let Err(e) = tx
+            .load_meeting(&occurrence.meeting_id)
+            .and_then(|mut meeting| {
+                if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
+                    speaker.identity_conflict = Some(conflict.clone());
+                    super::save_and_index(tx, index, &mut meeting)?;
+                }
+                Ok(())
+            })
+        {
+            tracing::warn!(code = e.code(), "conflicting name not noted");
         }
     }
     let person_name = super::review_person_name(&person);
@@ -563,6 +574,8 @@ pub fn identify_batch(
             .into_iter()
             .map(|(occurrence, _)| occurrence.clone())
             .collect(),
+        incomplete,
+        error,
     })
 }
 

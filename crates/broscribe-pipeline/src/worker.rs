@@ -2200,6 +2200,19 @@ impl ConfirmationPublication {
         }
     }
 
+    /// What the storage rule looks at when the job ends: the meeting as it is
+    /// now, since other names may have been given while the job waited and it
+    /// alone held the recording. Deletion checks it once more. A request from
+    /// before assignments were recorded authorizes nothing.
+    fn finished_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
+        match &self.publication_revision {
+            Some(revision) if revision.retention_target().is_some() => {
+                Ok(TranscriptRevision::capture(meeting)?.retention_target())
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn request_recheck(
         &self,
         tx: &mut broscribe_core::WriteTx<'_>,
@@ -2942,6 +2955,11 @@ fn commit_confirmation(
     let Some(kind) = publication.speaker_sample_kind(&lib, &meeting, inp)? else {
         return done("skipped: the speaker or recording changed".into());
     };
+    // The request still stands, so the recording waited for it alone.
+    let nothing_learned = |message: &str| {
+        let target = publication.finished_target(&meeting)?;
+        Ok((message.into(), target, Next::DoneAndRelease))
+    };
     // Undo can restore a turn while this same request is running. Enqueue
     // deduplicates it, so repeat extraction under the original permission
     // if the current selection includes a turn we could not have sampled.
@@ -2961,7 +2979,7 @@ fn commit_confirmation(
         }
     }
     if samples.is_empty() {
-        return done("no audio to sample: the centroid voiceprint stays".into());
+        return nothing_learned("no audio to sample: the centroid voiceprint stays");
     }
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
     let current_runs = broscribe_core::ops::learnable_speech(&meeting, shown_speaker);
@@ -2995,7 +3013,7 @@ fn commit_confirmation(
         .collect();
     let n = prints.len();
     if n == 0 {
-        return done("no eligible audio to sample".into());
+        return nothing_learned("no eligible audio to sample");
     }
     let mut vps = lib.load_own_voiceprints(&inp.person_id)?;
     let before = vps.clone();
@@ -3062,20 +3080,21 @@ fn save_confirmed_samples(
         }
         n += 1;
     }
+    let target = publication.finished_target(meeting)?;
     // Only retire the fallback if an authorized turn survived both
     // individual sample removals and the profile's size limit.
     if replacing_centroid && !vps.embeddings.iter().any(|p| replacements.contains(&p.id)) {
-        return Ok(("0 voice samples confirmed".into(), None));
+        return Ok(("0 voice samples confirmed".into(), target));
     }
     let message = format!("{n} voice samples confirmed");
-    let target = publication.current_target(meeting)?;
     if &vps == before {
-        // A single clean turn is the audio naming already saved as its
-        // fallback: nothing to learn, and nothing left to keep it for.
-        return Ok((message, target.filter(|_| n > 0)));
+        // Already saved, or no room for it: nothing to learn, and nothing
+        // left to keep the recording for.
+        return Ok((message, target));
     }
     // Only a durable evidence change can request a recheck.
-    publication.request_recheck(tx, model, target.as_ref())?;
+    let unchanged = publication.current_target(meeting)?;
+    publication.request_recheck(tx, model, unchanged.as_ref())?;
     tx.save_voiceprints(&vps)?;
     let person = tx.library().load_person(&vps.person_id)?;
     let mut index = Index::open(tx.root())?;
@@ -8374,7 +8393,8 @@ mod follow_up_tests {
             })
             .unwrap();
         let commit = |publication_revision| {
-            fx.lib
+            let (message, target, _) = fx
+                .lib
                 .write(|tx| {
                     commit_confirmation(
                         tx,
@@ -8388,16 +8408,20 @@ mod follow_up_tests {
                         },
                     )
                 })
-                .unwrap()
-                .0
+                .unwrap();
+            (message, target.is_some())
         };
         let original = TranscriptRevision::capture(&before_split).unwrap();
-        assert!(commit(None).starts_with("skipped"));
-        assert!(commit(Some(original)).starts_with("skipped"));
+        assert!(commit(None).0.starts_with("skipped"));
+        assert!(commit(Some(original)).0.starts_with("skipped"));
         // Even a current revision cannot authorize the old combined audio.
         let current =
             TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap()).unwrap();
-        assert_eq!(commit(Some(current)), "no eligible audio to sample");
+        // With nothing to learn, the recording need not wait any longer.
+        assert_eq!(
+            commit(Some(current)),
+            ("no eligible audio to sample".into(), true)
+        );
         // Restore centroid to None, then run forget-voice for Ana BEFORE queue work runs.
         fx.lib
             .write(|tx| {
@@ -12975,19 +12999,26 @@ mod follow_up_tests {
             .write(|tx| {
                 tx.save_person(&person)?;
                 tx.save_voiceprints(&existing)?;
-                let (message, _) = save_confirmed_samples(
-                    tx,
-                    &meeting,
-                    &model,
-                    existing.clone(),
-                    &existing,
-                    vec![candidate],
-                    &ConfirmationPublication {
-                        preserve_existing_samples: true,
-                        ..Default::default()
-                    },
-                )?;
-                assert_eq!(message, "0 voice samples confirmed");
+                // Also when the job would have replaced the naming's fallback.
+                let mut with_fallback = existing.clone();
+                with_fallback.embeddings.push(candidate.clone());
+                for before in [&existing, &with_fallback] {
+                    let (message, target) = save_confirmed_samples(
+                        tx,
+                        &meeting,
+                        &model,
+                        existing.clone(),
+                        before,
+                        vec![candidate.clone()],
+                        &ConfirmationPublication {
+                            preserve_existing_samples: true,
+                            publication_revision: Some(TranscriptRevision::capture(&meeting)?),
+                            ..Default::default()
+                        },
+                    )?;
+                    assert_eq!(message, "0 voice samples confirmed");
+                    assert!(target.is_some(), "the recording need not wait");
+                }
                 Ok(())
             })
             .unwrap();

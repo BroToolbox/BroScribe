@@ -223,9 +223,10 @@ pub(crate) fn focus_list_item(
 /// measured on its first frame: the wheel could not go further.
 pub(crate) const LIST_OVERDRAW: Pixels = px(200.);
 
-/// The state of a kit virtual list (a source check holds every list to it):
+/// The state of a kit virtual list (clippy.toml holds every list to it):
 /// it lays out at least [`LIST_OVERDRAW`] past its viewport, so the wheel
 /// reaches every row.
+#[expect(clippy::disallowed_methods, reason = "the one caller")]
 pub(crate) fn list_state(alignment: gpui::ListAlignment, overdraw: Pixels) -> ListState {
     ListState::new(0, alignment, overdraw.max(LIST_OVERDRAW))
 }
@@ -300,11 +301,11 @@ pub(crate) fn virtual_list(
             None => item,
         }
     });
+    let draw = build.clone();
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let list = gpui::list(state.clone(), move |ix, window, cx| draw(ix, window, cx));
     VirtualList {
-        list: gpui::list(state.clone(), {
-            let build = build.clone();
-            move |ix, window, cx| build(ix, window, cx)
-        }),
+        list,
         build,
         id,
         slot,
@@ -405,8 +406,10 @@ pub(crate) fn virtual_rows<R: IntoElement, V: gpui::Render>(
     + Fn(&mut V, std::ops::Range<usize>, &mut Window, &mut gpui::Context<V>) -> Vec<R>,
 ) -> VirtualRows {
     let id = id.into();
+    #[expect(clippy::disallowed_methods, reason = "the one caller")]
+    let list = gpui::component::v_virtual_list(view, id.clone(), sizes, render);
     VirtualRows {
-        list: gpui::component::v_virtual_list(view, id.clone(), sizes, render).track_scroll(handle),
+        list: list.track_scroll(handle),
         id,
         scroll: handle.base_handle().clone(),
     }
@@ -693,7 +696,9 @@ impl Element for ScrollArea {
         if self.scrolls {
             ring_room(area.style(), true);
             keep_capped_height(area.style());
-            area = area.overflow_y_scroll();
+            #[expect(clippy::disallowed_methods, reason = "the kit's scroll area")]
+            let scrolled = area.overflow_y_scroll();
+            area = scrolled;
         }
         // Whether the text overflowed is known from the last layout; a new
         // area becomes a stop on its second frame.

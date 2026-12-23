@@ -2057,12 +2057,36 @@ mod tests {
                 .unwrap();
         }
 
+        /// The first voice, with a suggested name, in `meeting` and a new `other`.
+        fn suggested_in_two_meetings(lib: &Library, meeting: &MeetingId, other: &MeetingId) {
+            use broscribe_core::schema::{Meeting, Source};
+
+            let mut first = lib.load_meeting(meeting).unwrap();
+            fixtures::set_voice(&mut first, 1, &[1., 0.]);
+            first.speakers[0].talk_s = 45.;
+            first.speakers[0].assignment = first.speakers[1].assignment;
+            first.speakers[0].suggestion = first.speakers[1].suggestion.clone();
+            let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
+            second.title = Some("Another meeting".into());
+            second.processing = first.processing.clone();
+            second.speakers = vec![first.speakers[0].clone()];
+            second.speakers[0].talk_s = 5.;
+            second.segments = vec![first.segments[0].clone()];
+            ops::with_index(lib, |tx, index| {
+                tx.save_meeting(&first)?;
+                index.upsert_meeting(tx, &first)?;
+                tx.create_meeting_dir(&second)?;
+                tx.save_meeting(&second)?;
+                index.upsert_meeting(tx, &second)
+            })
+            .unwrap();
+        }
+
         #[gpui::test]
         fn a_refreshed_voice_selection_never_acts_on_the_unchecked_meeting(
             cx: &mut TestAppContext,
         ) {
             use super::super::super::tests::open_review_with;
-            use broscribe_core::schema::Source;
 
             for (identify, stage_name, action) in [
                 (true, true, "d"),
@@ -2074,25 +2098,7 @@ mod tests {
             ] {
                 let other = MeetingId::random();
                 let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
-                    let mut first = lib.load_meeting(&fixture.meeting).unwrap();
-                    fixtures::set_voice(&mut first, 1, &[1., 0.]);
-                    first.speakers[0].talk_s = 45.;
-                    first.speakers[0].assignment = first.speakers[1].assignment;
-                    first.speakers[0].suggestion = first.speakers[1].suggestion.clone();
-                    let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
-                    second.title = Some("Another meeting".into());
-                    second.processing = first.processing.clone();
-                    second.speakers = vec![first.speakers[0].clone()];
-                    second.speakers[0].talk_s = 5.;
-                    second.segments = vec![first.segments[0].clone()];
-                    ops::with_index(lib, |tx, index| {
-                        tx.save_meeting(&first)?;
-                        index.upsert_meeting(tx, &first)?;
-                        tx.create_meeting_dir(&second)?;
-                        tx.save_meeting(&second)?;
-                        index.upsert_meeting(tx, &second)
-                    })
-                    .unwrap();
+                    suggested_in_two_meetings(lib, &fixture.meeting, &other);
                 });
                 let primary = (fixture.meeting.clone(), sid(1));
                 if identify {
@@ -2163,6 +2169,65 @@ mod tests {
                     .unwrap();
                 window
                     .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            }
+        }
+
+        /// The checklist goes once part of its group is named, whether the
+        /// rest was unchecked or an error stopped the batch.
+        #[gpui::test]
+        fn naming_part_of_a_group_drops_its_old_checklist(cx: &mut TestAppContext) {
+            use super::super::super::tests::open_review_with;
+
+            for stopped in [false, true] {
+                let other = MeetingId::random();
+                let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                    suggested_in_two_meetings(lib, &fixture.meeting, &other);
+                });
+                let primary = (fixture.meeting.clone(), sid(1));
+                app.update(cx, |state, cx| state.open_identify(None, cx));
+                cx.run_until_parked();
+                press(&window, cx, "1");
+                window
+                    .update(cx, |view, _, _| {
+                        assert!(view.identification_for(&primary).is_some())
+                    })
+                    .unwrap();
+                if stopped {
+                    let record = lib.meeting_dir(&other).unwrap().join("meeting.md");
+                    std::fs::remove_file(&record).unwrap();
+                    std::fs::create_dir(&record).unwrap();
+                }
+                window
+                    .update(cx, |view, _, cx| {
+                        assert_eq!(view.displayed_group(&primary).unwrap().meeting_count(), 2);
+                        view.focus_include(primary.clone(), fixture.meeting.clone(), stopped, cx);
+                    })
+                    .unwrap();
+                press(&window, cx, "enter");
+                cx.run_until_parked();
+                let named = |id| {
+                    lib.load_meeting(id)
+                        .unwrap()
+                        .speaker(sid(1))
+                        .unwrap()
+                        .assignment
+                        == Assignment::Confirmed
+                };
+                assert_eq!((named(&primary.0), named(&other)), (stopped, !stopped));
+                window
+                    .update(cx, |view, window, _| {
+                        assert!(view.displayed_group(&primary).is_none());
+                        assert!(view.replay_target(false).is_some());
+                        let message = view.message().unwrap();
+                        assert!(message.contains("in 1 meeting"), "{message}");
+                        assert_eq!(
+                            message.contains("could not verify 1 voice as applied"),
+                            stopped,
+                            "{message}"
+                        );
+                        window.remove_window();
+                    })
                     .unwrap();
             }
         }

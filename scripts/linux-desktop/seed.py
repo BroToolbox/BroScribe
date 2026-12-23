@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -251,6 +252,11 @@ def showcase():
     cli(env, "providers", "enable", "showcase-notes", "--accept")
     for spec in show.MEETINGS:
         cli(env, "enrich", spec["id"], "--provider", "showcase-notes")
+    # Naming queued voice samples of a recording that is silence, and there is
+    # no speaker model here: the screens show a library with nothing to do.
+    for job in (library / ".queue").iterdir():
+        if job.is_dir():
+            shutil.rmtree(job)
     cli(env, "index", "rebuild")
 
 

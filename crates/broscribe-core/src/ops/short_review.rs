@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use super::grouping::writable_meeting_in;
+use super::grouping::dismissable_meeting_in;
 use super::review::shown_group;
 use super::{ReviewFiles, ReviewQueue, configured_review_queue};
 use crate::cleanup::{FenceGuard, claim_fence};
@@ -431,7 +431,7 @@ fn open_in_group(
     }
     let group = group.as_mut().expect("the group was just read");
     group.meetings_left -= 1;
-    writable_meeting_in(tx, id, &group.jobs)
+    dismissable_meeting_in(tx, id, &group.jobs)
 }
 
 fn open_for_change<'a>(

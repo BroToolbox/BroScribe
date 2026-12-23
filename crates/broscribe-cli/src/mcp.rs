@@ -23,11 +23,11 @@
 //!   follow-ups of a committed write (search vectors, retention, the speaker
 //!   recheck) run even when the request is cancelled meanwhile; what they
 //!   catch up on stays pending durably if the connection ends first.
-//! - Requests run concurrently. Only the work needing the borrowed models,
-//!   decoders and process probe of [`Deps`] (confirmation samples and
-//!   retention) runs on the thread that called [`serve`], fed by a bounded
-//!   queue; searches and vector refreshes use the shared secrets and model
-//!   [`ExecutionContext`] on blocking threads, so they never wait behind it.
+//! - Requests run concurrently. Only the work needing the borrowed process
+//!   probe of [`Deps`] (retention) runs on the thread that called [`serve`],
+//!   fed by a bounded queue; searches and vector refreshes use the shared
+//!   secrets and model [`ExecutionContext`] on blocking threads, so they
+//!   never wait behind it.
 //! - A client's `notifications/cancelled` cancels only that request: queued
 //!   work it owned is never started, its later phases never run and its
 //!   answer is dropped. A request carrying `_meta.progressToken` gets
@@ -56,14 +56,14 @@ use broscribe_core::index::{
     QueryVector, SearchHit, SearchMode, SearchQuery,
 };
 use broscribe_core::manual_actions::{self, ActionKey};
-use broscribe_core::ops::{self, ConfirmationSample};
+use broscribe_core::ops;
 use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
 use broscribe_core::schema::{ActionStatus, Meeting};
 use broscribe_core::transcript::{self, TranscriptFilter};
 use broscribe_core::translation;
-use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
-use broscribe_models::{ExecutionContext, SpeakerEmbedder};
+use broscribe_core::{Error, Library, MeetingId, Result};
+use broscribe_models::ExecutionContext;
 use broscribe_pipeline::retention::RetentionReport;
 use broscribe_pipeline::vectors::{SearchPublication, indexed_publications};
 use broscribe_pipeline::{retention, vectors};
@@ -253,10 +253,6 @@ where
     let paths = runtime_mode.resolve_paths(deps, &server.data_dir)?;
     server.lib = crate::library_on_profile(deps, &paths, server.lib);
     let lib = server.lib.clone();
-    let text_models_ttl = server.text_models.ttl;
-    let embedder_clock: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
-    let evict_wake = Arc::clone(&server.text_models.wake);
-    let protocol_embedder_clock = Arc::clone(&embedder_clock);
     let runtime = runtime_mode
         .build_tokio()
         .map_err(|e| Error::io("starting the MCP runtime", e))?;
@@ -266,32 +262,9 @@ where
             runtime.block_on(async move {
                 let text_models = Arc::clone(&server.text_models);
                 let wake = Arc::clone(&server.text_models.wake);
-                let weak_jobs = server.jobs.downgrade();
                 let evictor = tokio::spawn(async move {
                     loop {
-                        let text_deadline = text_models.evict_if_idle();
-                        let embedder_deadline = {
-                            let mut guard = protocol_embedder_clock
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            match *guard {
-                                Some(t) if t.elapsed() >= text_models.ttl => {
-                                    *guard = None;
-                                    drop(guard);
-                                    if let Some(tx) = weak_jobs.upgrade() {
-                                        let _ = tx.try_send(WorkerJob::EvictIdleEmbedder);
-                                    }
-                                    None
-                                }
-                                Some(t) => Some(t + text_models.ttl),
-                                None => None,
-                            }
-                        };
-                        let next = match (text_deadline, embedder_deadline) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (a, b) => a.or(b),
-                        };
-                        match next {
+                        match text_models.evict_if_idle() {
                             Some(at) => {
                                 tokio::select! {
                                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
@@ -324,23 +297,8 @@ where
     // Independent command jobs have bounded admission and borrow the same
     // platform adapters. Keep their lifetime within the server's mode lease.
     std::thread::scope(|scope| {
-        let mut embedder: Option<Box<dyn SpeakerEmbedder + Send>> = None;
         while let Some(job) = requests.blocking_recv() {
-            if embedder.is_some() {
-                let evict = {
-                    let mut guard = embedder_clock.lock().unwrap_or_else(|e| e.into_inner());
-                    let expired = guard.is_none_or(|t| t.elapsed() >= text_models_ttl);
-                    if expired {
-                        *guard = None;
-                    }
-                    expired
-                };
-                if evict {
-                    embedder = None;
-                }
-            }
             match job {
-                WorkerJob::EvictIdleEmbedder => {}
                 WorkerJob::Command(mut job) => {
                     let reply = Arc::new(Mutex::new(job.reply.take()));
                     let thread_reply = Arc::clone(&reply);
@@ -354,27 +312,6 @@ where
                     {
                         let _ = tx.send(Err(Error::io("starting MCP command thread", err)));
                     }
-                }
-                WorkerJob::Samples(job) => {
-                    // Cancelled (or abandoned) while queued: never computed.
-                    if job.cancel.is_cancelled() || job.reply.is_closed() {
-                        let _ = job.reply.send(Err(cancelled()));
-                        continue;
-                    }
-                    let samples = confirmation_samples(
-                        deps,
-                        &lib,
-                        &mut embedder,
-                        &job.meeting,
-                        job.speaker,
-                        &job.model,
-                    );
-                    *embedder_clock.lock().unwrap_or_else(|e| e.into_inner()) =
-                        embedder.is_some().then(std::time::Instant::now);
-                    if embedder.is_some() {
-                        evict_wake.notify_one();
-                    }
-                    let _ = job.reply.send(samples);
                 }
                 WorkerJob::Retention { target, reply } => {
                     let result = retention::apply_targets(
@@ -492,62 +429,16 @@ impl Progress {
     }
 }
 
-/// A request for confirmation samples, answered by the thread owning [`Deps`].
-struct SampleJob {
-    meeting: MeetingId,
-    speaker: SpeakerId,
-    /// Speaker-embedding model of the active profile.
-    model: String,
-    /// The requesting call: a cancelled one is skipped, not computed.
-    cancel: Cancel,
-    reply: oneshot::Sender<Result<Vec<ConfirmationSample>>>,
-}
-
 /// Work requiring the borrowed platform dependencies stays on their owning
 /// thread.
 enum WorkerJob {
     Command(Box<commands::CommandJob>),
-    Samples(SampleJob),
-    /// Wakes the worker thread to drop an idle speaker embedder once its TTL expires.
-    EvictIdleEmbedder,
     /// Retention after a committed naming (its follow-up, whatever happens
     /// to the request).
     Retention {
         target: RetentionTarget,
         reply: oneshot::Sender<Result<RetentionReport>>,
     },
-}
-
-/// Clean-turn samples of the speaker (the pipeline helper the CLI uses);
-/// empty when the recording is not available, so `ops::name_speaker` falls
-/// back to the centroid. The embedder is loaded once and kept while the
-/// profile's model stays the same.
-fn confirmation_samples(
-    deps: &Deps,
-    lib: &Library,
-    cache: &mut Option<Box<dyn SpeakerEmbedder + Send>>,
-    meeting_id: &MeetingId,
-    speaker: SpeakerId,
-    model: &str,
-) -> Result<Vec<ConfirmationSample>> {
-    let meeting = lib.load_meeting_without_words(meeting_id)?;
-    if lib.meeting_audio_path(&meeting)?.is_none() {
-        return Ok(Vec::new());
-    }
-    let embedder = match cache.take() {
-        Some(e) if e.model_id() == model => e,
-        _ => match deps.models.load_embedder(model) {
-            Ok(e) => e,
-            // Like the CLI: without the model, naming uses the centroid.
-            Err(Error::ModelMissing(m)) => {
-                tracing::warn!("{m}; naming with the speaker's stored centroid");
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(e),
-        },
-    };
-    let embedder: &dyn SpeakerEmbedder = &**cache.insert(embedder);
-    broscribe_pipeline::confirmation_samples(lib, &deps.decoder, embedder, meeting_id, speaker)
 }
 
 /// The query vector a semantic or hybrid page was ranked with, kept under
@@ -2366,7 +2257,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm who a speaker is, teach the voice (a new name creates the person) and queue a recheck of unconfirmed speakers.",
+        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2935,36 +2826,6 @@ impl Server {
         result.err().map(|e| e.code())
     }
 
-    /// Confirmation samples from the [`Deps`] thread: waiting for queue
-    /// space and for the answer both end when the request is cancelled, and
-    /// a job cancelled while queued is never computed.
-    async fn samples(
-        &self,
-        ctx: &RequestContext<RoleServer>,
-        meeting: MeetingId,
-        speaker: SpeakerId,
-        model: String,
-    ) -> Result<Vec<ConfirmationSample>> {
-        let (reply_to, answer) = oneshot::channel();
-        let job = WorkerJob::Samples(SampleJob {
-            meeting,
-            speaker,
-            model,
-            cancel: Cancel::of(ctx),
-            reply: reply_to,
-        });
-        until_cancelled(ctx, async {
-            self.jobs
-                .send(job)
-                .await
-                .map_err(|_| Error::Internal("the sample worker has stopped".into()))?;
-            answer
-                .await
-                .map_err(|_| Error::Internal("the sample worker dropped the request".into()))?
-        })
-        .await
-    }
-
     /// Retention after a committed naming or rejection, on the [`Deps`] thread.
     async fn retention(&self, target: RetentionTarget) -> Result<RetentionReport> {
         let (send, answer) = oneshot::channel();
@@ -3035,89 +2896,39 @@ impl Server {
 
     async fn name(&self, ctx: &RequestContext<RoleServer>, p: NameSpeakerParams) -> Result<Value> {
         self.require_normal()?;
-        let mut progress = Progress::of(ctx, 4);
-        progress.phase("reading the speaker").await;
+        let mut progress = Progress::of(ctx, 2);
         let meeting = meeting_id(&p.meeting_id)?;
         let speaker = speaker_id(&p.speaker_id)?;
 
-        // A merged member names its group's kept speaker: its samples are
-        // computed first, outside the lock, and the fence refuses the naming
-        // if the speakers were regrouped meanwhile.
-        let read = meeting.clone();
-        let revision = p.revision.clone();
-        let (model, fence, kept, search_config) = self
-            .gated(ctx, move |lib, config| {
-                let m = lib.load_meeting_without_words(&read)?;
-                if let Some(expected) = revision {
-                    ops::check_speaker_revision(&m, speaker, &expected)?;
-                }
-                if m.speaker(speaker).is_none() {
-                    return Err(Error::NotFound(format!(
-                        "speaker {speaker} in meeting {read}"
-                    )));
-                }
-                Ok((
-                    config.profile.speaker_embedding.clone(),
-                    ops::SpeakerFence::of(&m),
-                    ops::effective_speaker(&m, speaker),
-                    config,
-                ))
-            })
-            .await?;
-        progress.phase("computing voice samples").await;
-        let samples = self
-            .samples(ctx, meeting.clone(), kept, model.clone())
-            .await;
-        // Like the CLI: the name is saved without learning from the file.
-        let replaced = samples.as_ref().is_err_and(ops::is_recording_changed);
-        let samples = if replaced { Vec::new() } else { samples? };
-
+        // Core queues the voice samples and any search refresh in the same
+        // write: nothing here waits for a model.
         progress.phase("saving the name").await;
-        let saved = meeting.clone();
         let (mut value, target) = self
-            .gated_write(ctx, move |lib, _, cancel| {
+            .gated_write(ctx, move |lib, config, cancel| {
+                let model = &config.profile.speaker_embedding;
                 let outcome = ops::with_index_checked(
                     &lib,
                     || cancel.check(),
                     |tx, index| {
-                        let current = tx.load_meeting_without_segments(&saved)?;
-                        ops::check_speaker_fence(&current, &fence)?;
                         if let Some(expected) = &p.revision {
+                            let current = tx.load_meeting_without_segments(&meeting)?;
                             ops::check_speaker_revision(&current, speaker, expected)?;
                         }
-                        ops::name_speaker(tx, index, &saved, speaker, &p.person, samples, &model)
+                        ops::name_and_queue(tx, index, &meeting, speaker, &p.person, model)
                     },
                 )?;
                 let person_name = lib.load_person(&outcome.person_id)?.name;
                 let mut v = crate::to_value(&outcome)?;
-                v["meeting_id"] = saved.as_str().into();
+                v["meeting_id"] = meeting.as_str().into();
                 v["person_name"] = person_name.into();
                 Ok((v, outcome.retention))
             })
             .await?;
 
         // Committed: what follows runs whatever happens to the request.
-        progress.phase("updating search and retention").await;
-        // Members separated from their group change what the transcript
-        // shows: embed the new windows.
+        progress.phase("applying retention").await;
         if let Some(target) = target {
-            if value["separated"].as_array().is_some_and(|s| !s.is_empty())
-                && let Some(code) = self
-                    .refresh_vectors(vec![target.revision().clone()], search_config)
-                    .await
-            {
-                value["vectors_error"] = code.into();
-            }
             self.report_retention(target, &mut value).await?;
-        }
-        if replaced {
-            tracing::warn!(
-                code = "recording_replaced",
-                "named without new voice samples"
-            );
-            value["warning"] = "The original recording was replaced. The name is saved; no voice \
-                 was learned from the new file."
-                .into();
         }
         value["agent_notified"] = self.kick_agent().await.into();
         Ok(value)
@@ -4368,6 +4179,7 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
+    use broscribe_core::SpeakerId;
     use broscribe_core::schema::{
         Centroid, ProcessingStatus, Segment, Source, Speaker, Track, TrackRole,
     };

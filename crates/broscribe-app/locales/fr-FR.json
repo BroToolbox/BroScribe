@@ -2374,6 +2374,7 @@
   "meeting.voice.includes": "inclut {members}",
   "meeting.voice.incomplete": "Vérifiez la bibliothèque avant de fermer. L’enregistrement n’a pas abouti.",
   "meeting.voice.index_failed": "Impossible de mettre à jour l’index de la bibliothèque.",
+  "meeting.voice.search_failed": "Impossible d’ajouter la mise à jour de la recherche à la file d’attente.",
   "meeting.voice.kept": "{kept} a été conservée, car c’est la voix confirmée ou celle qui parle le plus.",
   "meeting.voice.learn_tip": "BroScribe apprend à reconnaître cette voix à partir des extraits de la personne",
   "meeting.voice.line": "{found}{playing}{label} à {time}{correction} : {text}",

@@ -1,160 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
-use super::{copy_shipping_literals, interface_sources, retired_words, shipping_text};
+use super::{retired_words, sources};
 use crate::i18n::{ALL_ENTRIES, Locale};
-use crate::ui::scroll_regions::test_only;
-use proc_macro2::TokenTree;
+use crate::ui::scroll_regions::{rust_sources, shipping, test_only};
+use proc_macro2::{TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Expr, Item, Lit, Macro, Pat, Stmt, Token, Type};
-
-fn check_literals(rule: &str, check: impl Fn(&str, &str) -> bool) {
-    let findings: Vec<_> = copy_shipping_literals()
-        .iter()
-        .flat_map(|(path, literals)| {
-            let check = &check;
-            literals
-                .iter()
-                .filter(move |(_, words)| check(path, words))
-                .map(move |(line, words)| format!("{path}:{line}: {words}"))
-        })
-        .collect();
-    assert!(findings.is_empty(), "{rule}\n{}", findings.join("\n"));
-}
+use syn::{BinOp, Expr, Lit, Pat, Stmt, Token, Type};
 
 fn tokens(words: &str) -> impl Iterator<Item = &str> {
     words
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '\'' | '’'))
         .filter(|word| !word.is_empty())
-}
-
-#[test]
-fn copy_uses_british_spelling_and_email() {
-    check_literals(
-        "Use British spelling and email in visible copy.",
-        |_, words| {
-            let lower = words.to_ascii_lowercase();
-            tokens(&lower).any(|word| {
-                matches!(
-                    word,
-                    "recognized"
-                        | "recognizing"
-                        | "summarize"
-                        | "summarized"
-                        | "summarizing"
-                        | "organization"
-                        | "organizations"
-                        | "canceled"
-                        | "canceling"
-                        | "customize"
-                        | "customized"
-                        | "coloring"
-                        | "behavior"
-                        | "behaviors"
-                )
-            })
-        },
-    );
-}
-
-#[test]
-fn field_hints_use_one_example_without_eg() {
-    check_literals(
-        "Use a single example without e.g. in field hints.",
-        |_, words| words.to_ascii_lowercase().contains("e.g."),
-    );
-}
-
-#[test]
-fn voice_scores_are_labelled_and_never_percentages() {
-    check_literals(
-        "Use voice 0.74, spoken as voice similarity 0.74.",
-        |path, words| {
-            if !path.starts_with("views/") {
-                return false;
-            }
-            let lower = words.to_ascii_lowercase();
-            if lower == "voice similarity" || (lower.contains("similarity") && lower.contains('%'))
-            {
-                return true;
-            }
-            lower.match_indices(":.2}").any(|(at, _)| {
-                let Some((label, _)) = lower[..at].rsplit_once('{') else {
-                    return true;
-                };
-                !label.ends_with("voice ")
-                    && !label.ends_with("voice similarity ")
-                    && !(path == "views/setup/mod.rs"
-                        && (label.ends_with(" · needed ") || label.ends_with(", needed ")))
-            })
-        },
-    );
-}
-
-#[test]
-fn prose_has_no_commands_variables_or_filenames() {
-    check_literals(
-        "Move troubleshooting syntax out of prose and into selectable details.",
-        |path, words| {
-            let lower = words.to_ascii_lowercase();
-            let verbatim = matches!(
-                (path, words),
-                ("launch.rs", "broscribe maintenance disable")
-                | ("views/settings/update.rs", "broscribe update settings set --spec-stdin")
-                | ("views/settings/integrations.rs", "broscribe integrations setup google --client-secret-stdin")
-                // A Rust compiler note.
-                | ("jobs.rs", "await `finished` when cleanup must wait for the reaping")
-            );
-            if verbatim {
-                return false;
-            }
-
-            // A bare URI, filename, environment key or flag is also used by the
-            // implementation. Look for those tokens embedded in human sentences.
-            if !words.contains(' ') || words.contains("\\n") && words.contains("printf") {
-                return false;
-            }
-            let command = [
-                "agents",
-                "app",
-                "config",
-                "daemon",
-                "diagnostics",
-                "integrations",
-                "maintenance",
-                "mcp",
-                "providers",
-                "setup",
-                "update",
-            ]
-            .iter()
-            .any(|verb| lower.contains(&format!("broscribe {verb} ")));
-            let variable = words
-                .split_whitespace()
-                .any(|word| word.contains("BROSCRIBE_"));
-            let filename = [".toml", ".json", ".yaml", ".plist", ".exe", ".ndjson"]
-                .iter()
-                .any(|suffix| lower.contains(suffix));
-            command || variable || filename || words.contains('`')
-        },
-    );
-}
-
-#[test]
-fn settings_paths_and_fact_lines_use_the_house_separator() {
-    check_literals(
-        "Use › for settings paths and middle dots for facts.",
-        |_, words| {
-            words.contains("Settings →")
-                || words.contains("Settings >")
-                || words.contains("Security →")
-                || words.contains("Security >")
-                || words.starts_with("Disk: {free}")
-                || words.starts_with("Third-party licences: {} components")
-        },
-    );
 }
 
 #[test]
@@ -184,141 +43,17 @@ fn macos_permission_purpose_strings_match_in_app_and_agent() {
     }
 }
 
-/// The en-US texts of each catalogue key by its Rust variant name, without
-/// the title-case form of native macOS menus.
-static ENGLISH: LazyLock<BTreeMap<String, Vec<&str>>> = LazyLock::new(|| {
+/// The en-US texts of each catalogue key by its path in the code
+/// (`Key::CommonCancel`), without the title-case form of native macOS menus.
+static ENGLISH: LazyLock<BTreeMap<&str, Vec<&str>>> = LazyLock::new(|| {
     let mut texts = BTreeMap::<_, Vec<_>>::new();
     for entry in ALL_ENTRIES {
         if entry.locale == Locale::EnUs && entry.variant != "mac" {
-            let variant = entry
-                .key
-                .split(['.', '_'])
-                .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
-                .collect();
-            texts.entry(variant).or_default().push(entry.text);
+            texts.entry(entry.path).or_default().push(entry.text);
         }
     }
     texts
 });
-
-#[derive(Default)]
-struct ControlLabels(Vec<(usize, String)>);
-
-/// Collects the English text of every catalogue key in a label expression.
-struct CatalogueText<'a>(&'a mut ControlLabels);
-
-impl<'ast> Visit<'ast> for CatalogueText<'_> {
-    fn visit_path(&mut self, path: &'ast syn::Path) {
-        let mut names = path.segments.iter().rev().map(|segment| &segment.ident);
-        if let (Some(key), Some(kind)) = (names.next(), names.next())
-            && (kind == "Key" || kind == "PluralKey" || kind == "MenuKey")
-        {
-            let texts = &ENGLISH[&key.to_string()];
-            let line = key.span().start().line;
-            self.0
-                .0
-                .extend(texts.iter().map(|text| (line, (*text).to_owned())));
-        }
-        visit::visit_path(self, path);
-    }
-}
-
-impl ControlLabels {
-    fn label(&mut self, expr: &Expr) {
-        self.literal(expr);
-        CatalogueText(self).visit_expr(expr);
-    }
-
-    fn literal(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Lit(expr) => {
-                if let Lit::Str(text) = &expr.lit {
-                    self.0.push((text.span().start().line, text.value()));
-                }
-            }
-            Expr::If(expr) => {
-                self.branch(&expr.then_branch);
-                if let Some((_, other)) = &expr.else_branch {
-                    self.literal(other);
-                }
-            }
-            Expr::Block(expr) => self.branch(&expr.block),
-            Expr::Call(expr) if matches!(expr.func.as_ref(), Expr::Path(path) if path.path.segments.last().is_some_and(|segment| matches!(segment.ident.to_string().as_str(), "line" | "confirm_line"))) => {
-                if let Some(text) = expr.args.iter().nth(1) {
-                    self.literal(text);
-                }
-            }
-            Expr::Match(expr) => {
-                for arm in &expr.arms {
-                    self.literal(&arm.body);
-                }
-            }
-            Expr::MethodCall(expr)
-                if matches!(expr.method.to_string().as_str(), "into" | "to_owned") =>
-            {
-                self.literal(&expr.receiver);
-            }
-            Expr::Macro(expr) if expr.mac.path.is_ident("format") => {
-                if let Some(proc_macro2::TokenTree::Literal(token)) =
-                    expr.mac.tokens.clone().into_iter().next()
-                    && let Ok(text) = syn::parse_str::<syn::LitStr>(&token.to_string())
-                {
-                    self.0.push((token.span().start().line, text.value()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn branch(&mut self, block: &syn::Block) {
-        if let Some(Stmt::Expr(expr, None)) = block.stmts.last() {
-            self.literal(expr);
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for ControlLabels {
-    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if matches!(
-            call.method.to_string().as_str(),
-            "label" | "accessibility_label" | "title"
-        ) && let Some(label) = call.args.first()
-        {
-            self.label(label);
-        }
-        visit::visit_expr_method_call(self, call);
-    }
-
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Expr::Path(func) = call.func.as_ref()
-            && let Some(segment) = func.path.segments.last()
-        {
-            let label = match segment.ident.to_string().as_str() {
-                "heading" | "dialog_heading" | "button" | "design_button" | "text_action"
-                | "choice" | "radio_option" | "disclosure" | "section" | "settings_link" => {
-                    call.args.iter().nth(1)
-                }
-                "new"
-                    if func
-                        .path
-                        .segments
-                        .iter()
-                        .any(|segment| segment.ident == "ConfirmSpec") =>
-                {
-                    if let Some(label) = call.args.first() {
-                        self.label(label);
-                    }
-                    call.args.last()
-                }
-                _ => None,
-            };
-            if let Some(label) = label {
-                self.label(label);
-            }
-        }
-        visit::visit_expr_call(self, call);
-    }
-}
 
 fn control_words(label: &str) -> Vec<&str> {
     // Product names retain their spelling. Replace by token filtering
@@ -377,54 +112,46 @@ fn control_words(label: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Why `label` is no wording for a control inside a window.
+fn control_problem(label: &str) -> Option<&'static str> {
+    let plain = strip_placeholders(label);
+    let first_person = tokens(&plain).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().replace('’', "'").as_str(),
+            "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "mine"
+        )
+    });
+    // Deliberately worded as the user's own action or choice.
+    let requested = matches!(
+        label,
+        "Use my voice from a meeting"
+            | "Use my voice from a meeting…"
+            | "Remember my choice"
+            | "Remind me when I reopen BroScribe"
+    );
+    let title_case = control_words(&plain)
+        .into_iter()
+        .skip(1)
+        .any(|word| word.starts_with(char::is_uppercase));
+    if first_person && !requested {
+        Some("first person")
+    } else {
+        title_case.then_some("title case")
+    }
+}
+
 #[test]
-fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_person() {
+fn in_window_controls_use_sentence_case_and_second_person() {
+    assert_eq!(control_problem("Change my languages"), Some("first person"));
+    assert_eq!(control_problem("Change Languages"), Some("title case"));
     let mut findings = Vec::new();
-    for (path, source) in interface_sources() {
-        let mut labels = ControlLabels::default();
-        let shipping = shipping_text(source);
-        let live_lines: Vec<_> = shipping
-            .lines()
-            .map(|line| !line.trim().is_empty())
-            .collect();
-        let parsed = syn::parse_file(source).unwrap_or_else(|e| panic!("{path}: {e}"));
-        labels.visit_file(&parsed);
-        for (line, label) in labels.0 {
-            if !live_lines
-                .get(line.saturating_sub(1))
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let plain = label
-                .split('}')
-                .map(|piece| piece.split('{').next().unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let first_person = tokens(&plain).any(|word| {
-                matches!(
-                    word.to_ascii_lowercase().replace('’', "'").as_str(),
-                    "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "mine"
-                )
-            });
-            let glyph = plain.contains([
-                '✓', '✔', '✕', '×', '☑', '☐', '▸', '▾', '▶', '▼', '←', '→', '➜', '●', '○',
-            ]);
-            let title_case = control_words(&plain)
-                .into_iter()
-                .skip(1)
-                .any(|word| word.starts_with(char::is_uppercase));
-            // Deliberately worded as the user's own action or choice.
-            let requested_first_person = matches!(
-                label.as_str(),
-                "Use my voice from a meeting"
-                    | "Use my voice from a meeting…"
-                    | "Remember my choice"
-                    | "Remind me when I reopen BroScribe"
-            );
-            if (first_person && !requested_first_person) || glyph || title_case {
-                findings.push(format!("{path}:{line}: {label} (first person {first_person}, glyph {glyph}, capitalisation {title_case})"));
+    for copy in &*APP_COPY {
+        let path = &copy.path;
+        for (line, key) in &copy.control_keys {
+            for label in &ENGLISH[key.as_str()] {
+                if let Some(problem) = control_problem(label) {
+                    findings.push(format!("{path}:{line}: {problem}: {label}"));
+                }
             }
         }
     }
@@ -435,24 +162,127 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
     );
 }
 
+/// A settings path written with an arrow; the house separator is "›".
+fn settings_arrow(text: &str) -> Option<&'static str> {
+    [
+        "Settings →",
+        "Settings >",
+        "Security →",
+        "Security >",
+        "Configurações →",
+        "Configurações >",
+        "Paramètres →",
+        "Paramètres >",
+        "Réglages →",
+        "Réglages >",
+    ]
+    .into_iter()
+    .find(|arrow| text.contains(arrow))
+}
+
+/// A command, variable or file name inside a sentence. It belongs in
+/// selectable details.
+fn troubleshooting_syntax(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let command = [
+        "agents",
+        "app",
+        "config",
+        "daemon",
+        "diagnostics",
+        "integrations",
+        "maintenance",
+        "mcp",
+        "providers",
+        "setup",
+        "update",
+    ]
+    .iter()
+    .any(|verb| lower.contains(&format!("broscribe {verb} ")));
+    let filename = [".toml", ".json", ".yaml", ".plist", ".exe", ".ndjson"]
+        .iter()
+        .any(|suffix| lower.contains(suffix));
+    text.contains(' ') && (command || filename || text.contains("BROSCRIBE_") || text.contains('`'))
+}
+
+/// The agent's and the platform crates' English texts are outside the
+/// catalogue: older clients and system prompts show them as they are.
 #[test]
-fn control_labels_include_the_english_text_of_translated_controls() {
-    let file = syn::parse_file(
-        r#"
-        fn view() {
-            kit::design_button("close", i18n::t(Key::CommonClose, cx), style, cx, close);
-            Button::new("save").label(i18n::t(
-                if saved { Key::CommonCancel } else { Key::PeopleSectionOwnTitle },
-                cx,
-            ));
+fn agent_and_platform_texts_follow_the_copy_rules() {
+    let mut findings = Vec::new();
+    for source in sources().iter().filter(|source| source.raw.is_none()) {
+        let path = &source.name;
+        for (line, words) in &source.literals {
+            // A session purpose and two flags on disk and on the command line.
+            let protocol = path == "broscribed/sample.rs"
+                && matches!(
+                    words.as_str(),
+                    "enrollment" | "--delete-enrollment" | "--keep-as-enrollment"
+                );
+            // A shell script, not a sentence.
+            let script = words.contains("\\n") && words.contains("printf");
+            let problem = if let Some(retired) = retired_words(words)
+                && !protocol
+            {
+                retired
+            } else if let Some(arrow) = settings_arrow(words) {
+                arrow
+            } else if words.to_ascii_lowercase().contains("e.g.") {
+                "e.g."
+            } else if troubleshooting_syntax(words) && !script {
+                "a command, variable or file name in a sentence"
+            } else {
+                continue;
+            };
+            findings.push(format!("{path}:{line}: {problem}: {words}"));
         }
-        "#,
-    )
-    .unwrap();
-    let mut labels = ControlLabels::default();
-    labels.visit_file(&file);
-    let labels: Vec<_> = labels.0.into_iter().map(|(_, label)| label).collect();
-    assert_eq!(labels, ["Close", "Cancel", "Use my voice from a meeting"]);
+    }
+    assert!(
+        findings.is_empty(),
+        "Use the words in docs/design.md §4.4:\n{}",
+        findings.join("\n")
+    );
+}
+
+/// A voice score that isn't written "voice 0.74", spoken "voice similarity
+/// 0.74". It is never a percentage.
+fn unlabelled_voice_score(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Setup compares the {voice} score with the one {needed}. Elsewhere
+    // {voice} is a speaker.
+    let score = if lower.contains("{needed}") {
+        "{voice}"
+    } else {
+        "{score}"
+    };
+    lower == "voice similarity"
+        || (lower.contains("similarity") && lower.contains('%'))
+        || lower.match_indices(score).any(|(at, _)| {
+            !lower[..at].ends_with("voice ") && !lower[..at].ends_with("voice similarity ")
+        })
+}
+
+#[test]
+fn catalog_voice_scores_are_labelled_and_never_percentages() {
+    for bad in [
+        "{name} {score}",
+        "{voice} · needed {needed}",
+        "Similarity {score}%",
+        "Voice similarity",
+    ] {
+        assert!(unlabelled_voice_score(bad), "{bad}");
+    }
+    for entry in ALL_ENTRIES {
+        // A speech model's {score} is its rating out of five.
+        if entry.locale == Locale::EnUs && !entry.key.starts_with("speech_models.") {
+            assert!(
+                !unlabelled_voice_score(entry.text),
+                "{}: use voice 0.74, spoken as voice similarity 0.74: {:?}",
+                entry.key,
+                entry.text
+            );
+        }
+    }
 }
 
 fn strip_placeholders(text: &str) -> String {
@@ -638,24 +468,11 @@ fn catalog_universal_checks_across_all_locales() {
                 entry.locale, entry.key, entry.variant
             ));
         }
-        for bad_arrow in [
-            "Settings →",
-            "Settings >",
-            "Security →",
-            "Security >",
-            "Configurações →",
-            "Configurações >",
-            "Paramètres →",
-            "Paramètres >",
-            "Réglages →",
-            "Réglages >",
-        ] {
-            if text.contains(bad_arrow) {
-                findings.push(format!(
-                    "{:?} {} ({}): use '›' instead of {bad_arrow:?}",
-                    entry.locale, entry.key, entry.variant
-                ));
-            }
+        if let Some(arrow) = settings_arrow(text) {
+            findings.push(format!(
+                "{:?} {} ({}): use '›' instead of {arrow:?}",
+                entry.locale, entry.key, entry.variant
+            ));
         }
         for forbidden in ["...", "!", "this mac", "este mac", "ce mac"] {
             if lower.contains(forbidden) {
@@ -671,32 +488,11 @@ fn catalog_universal_checks_across_all_locales() {
                 entry.locale, entry.key, entry.variant
             ));
         }
-        if text.contains(' ') {
-            let cli = [
-                "agents",
-                "app",
-                "config",
-                "daemon",
-                "diagnostics",
-                "integrations",
-                "maintenance",
-                "mcp",
-                "providers",
-                "setup",
-                "update",
-            ]
-            .iter()
-            .any(|verb| lower.contains(&format!("broscribe {verb} ")));
-            let env_key = text.split_whitespace().any(|w| w.contains("BROSCRIBE_"));
-            let file_ext = [".toml", ".json", ".yaml", ".plist", ".exe", ".ndjson"]
-                .iter()
-                .any(|ext| lower.contains(ext));
-            if cli || env_key || file_ext || text.contains('`') {
-                findings.push(format!(
-                    "{:?} {} ({}): prose contains CLI syntax, env var, or filename: {text:?}",
-                    entry.locale, entry.key, entry.variant
-                ));
-            }
+        if troubleshooting_syntax(text) {
+            findings.push(format!(
+                "{:?} {} ({}): prose contains CLI syntax, env var, or filename: {text:?}",
+                entry.locale, entry.key, entry.variant
+            ));
         }
         if text.contains([
             '✓', '✔', '✕', '×', '☑', '☐', '▸', '▾', '▶', '▼', '←', '→', '➜', '●', '○',
@@ -874,7 +670,7 @@ fn agent_notices_include_display_data() {
     }
     let mut notices = Notices::default();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../broscribed/src");
-    for (name, source) in super::rust_sources(&src) {
+    for (name, source) in rust_sources(&src) {
         if !source.contains("NotificationRequest") {
             continue;
         }
@@ -886,3636 +682,731 @@ fn agent_notices_include_display_data() {
     assert!(notices.0 > 0);
 }
 
-#[test]
-fn no_new_hardcoded_ui_copy_in_shipping_app() {
-    let app = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut findings = Vec::new();
-    for (path, literals) in app_copy_findings(&app.join("src")) {
-        for (line, message) in literals {
-            findings.push(format!("{path}:{line}: {message}"));
-        }
-    }
-    assert!(
-        findings.is_empty(),
-        "Translate user-facing text through the catalogue.\n{}",
-        findings.join("\n")
-    );
+/// Text the toolkit shows or reads out: a call and the position of the text.
+const TOOLKIT_TEXT: &[(&str, usize)] = &[
+    (".accessibility_label", 0),
+    (".aria_description", 0),
+    (".aria_label", 0),
+    (".aria_value", 0),
+    (".child", 0),
+    (".description", 0),
+    (".label", 0),
+    (".placeholder", 0),
+    (".set_placeholder", 0),
+    (".title", 0),
+    (".tooltip", 0),
+    (".tooltip_with_action", 0),
+    ("Label::new", 0),
+    ("Menu::new", 0),
+    ("MenuItem::action", 0),
+    ("MenuItem::os_action", 0),
+    ("StyledText::new", 0),
+    ("Tooltip::new", 0),
+];
+
+/// Text that names a control, whose wording has its own rules.
+const CONTROLS: &[(&str, usize)] = &[
+    (".accessibility_label", 0),
+    (".label", 0),
+    (".settings_link", 1),
+    (".title", 0),
+    ("ConfirmSpec::new", 0),
+    ("ConfirmSpec::new", 4),
+    ("button", 1),
+    ("choice", 1),
+    ("design_button", 1),
+    ("dialog_heading", 1),
+    ("disclosure", 1),
+    ("heading", 1),
+    ("radio_option", 1),
+    ("section", 1),
+    ("text_action", 1),
+    ("wrapping_action", 1),
+];
+
+/// Calls and macros that match or log a literal and never show it.
+const INPUT_METHODS: &[&str] = &[
+    "contains",
+    "ends_with",
+    "expect",
+    "find",
+    "replace",
+    "split_once",
+    "starts_with",
+    "strip_prefix",
+    "strip_suffix",
+];
+const INPUT_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "debug",
+    "debug_assert",
+    "debug_assert_eq",
+    "error",
+    "info",
+    "matches",
+    "panic",
+    "unreachable",
+    "warn",
+];
+
+/// What a display call may show as it is written: a name, a command to type,
+/// and the menu title AppKit looks for.
+const SHOWN_AS_WRITTEN: &[(&str, &str)] = &[
+    ("menu.rs", "Window"),
+    ("ui/kit.rs", "Bro_"),
+    (
+        "views/settings/update.rs",
+        "broscribe update settings set --spec-stdin",
+    ),
+];
+
+/// Sentences that no display call shows: names, and texts that the log,
+/// Details or a comparison take while the screen shows a catalogue text.
+#[rustfmt::skip]
+const INTERNAL_SENTENCES: &[(&str, &str)] = &[
+    ("ui/format.rs", "Norsk bokmål"),
+    ("ui/theme.rs", "BroScribe Light (more contrast)"),
+    ("ui/theme.rs", "BroScribe Dark (more contrast)"),
+    ("daemon.rs", "BroScribe Agent isn't running"),
+    ("daemon.rs", "Agent protocol {protocol}"),
+    ("daemon.rs", "BroScribe Agent isn't ready to record yet."),
+    ("daemon.rs", "The connection to BroScribe Agent closed"),
+    ("jobs.rs", "BroScribe's settings file can't be read. Fix or remove it, then try again."),
+    ("jobs.rs", "MCP is turned off in BroScribe:"),
+    ("jobs.rs", "CLI profile does not match startup admission"),
+    ("jobs/activity.rs", "Recording session: {session} {details}"),
+    ("launch.rs", "Unknown BroScribe taskbar action"),
+    ("launch.rs", "Agent protocol: {}"),
+    ("launch.rs", "Agent connection timed out after 20 seconds."),
+    ("launch.rs", "Agent startup failed."),
+    ("state.rs", "Settings reload was cancelled."),
+    ("views/actions/data.rs", "Missing action meeting."),
+    ("views/import_sheet.rs", "Couldn’t open the file picker."),
+    ("views/settings/maintenance.rs", "Leftover cleanup"),
+    // The CLI's plan texts, matched to word them in the app's language.
+    ("views/settings/uninstall.rs", "A saved recording's original audio is kept at {path}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it."),
+    ("views/settings/uninstall.rs", "Unsaved or processing recordings may remain at {path}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files."),
+    ("views/settings/uninstall.rs", "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."),
+    ("views/settings/uninstall.rs", "The helper folder {path} is missing. Applying this plan clears the obsolete reference."),
+];
+
+/// Reads which app functions, methods (`.name`) and associated functions
+/// (`Type::name`) take text, from their signatures: a `SharedString` that is
+/// not an ID, or a string named `title` or `label` after the first argument.
+/// Each is kept by name and number of arguments.
+#[derive(Default)]
+struct TextParameters {
+    owner: String,
+    found: BTreeMap<(String, usize), BTreeSet<usize>>,
 }
 
-fn app_copy_findings(src: &Path) -> BTreeMap<String, Vec<(usize, String)>> {
-    let src = src.canonicalize().unwrap();
-    let mut pending = vec![src.join("lib.rs"), src.join("main.rs")];
-    let mut seen = BTreeSet::new();
-    let mut findings = BTreeMap::new();
-    while let Some(file) = pending.pop() {
-        let file = file
-            .canonicalize()
-            .unwrap_or_else(|err| panic!("{}: {err}", file.display()));
-        if !seen.insert(file.clone()) {
-            continue;
-        }
-        let path = file
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let raw = std::fs::read_to_string(&file).unwrap();
-        let ast = syn::parse_file(&raw).unwrap_or_else(|err| panic!("{path}: {err}"));
-        if test_only(&ast.attrs) {
-            continue;
-        }
-        let parent = file.parent().unwrap();
-        let module_dir =
-            if matches!(path.as_str(), "lib.rs" | "main.rs") || file.ends_with("mod.rs") {
-                parent.to_path_buf()
-            } else {
-                file.with_extension("")
-            };
-        shipping_modules(&ast.items, parent, &module_dir, &mut pending);
-
-        let mut visitor = HardcodedUiVisitor::new(&path);
-        visitor.visit_file(&ast);
-        let literals = visitor.findings;
-        if !literals.is_empty() {
-            findings.insert(path, literals);
-        }
-    }
-    findings
-}
-
-// shortcut: follow Rust modules and plain #[path] attributes from the two app targets.
-// Extend discovery if the app gains more targets or generated source modules.
-fn shipping_modules(
-    items: &[Item],
-    path_dir: &Path,
-    module_dir: &Path,
-    pending: &mut Vec<PathBuf>,
-) {
-    for item in items {
-        let Item::Mod(module) = item else { continue };
-        if test_only(&module.attrs) {
-            continue;
-        }
-        let name = module.ident.to_string();
-        let directory = module_dir.join(&name);
-        if let Some((_, items)) = &module.content {
-            shipping_modules(items, &directory, &directory, pending);
-        } else if let Some(path) = module.attrs.iter().find_map(|attr| {
-            if attr.path().is_ident("path")
-                && let syn::Meta::NameValue(value) = &attr.meta
-                && let Expr::Lit(literal) = &value.value
-                && let Lit::Str(path) = &literal.lit
-            {
-                Some(path.value())
-            } else {
-                None
-            }
-        }) {
-            pending.push(path_dir.join(path));
-        } else {
-            let flat = module_dir.join(format!("{name}.rs"));
-            pending.push(if flat.is_file() {
-                flat
-            } else {
-                directory.join("mod.rs")
-            });
-        }
-    }
-}
-
-#[test]
-fn app_copy_finds_new_shipping_modules_and_skips_test_modules() {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, source) in [
-        (
-            "lib.rs",
-            "#[path = \"new-view.rs\"] mod new_view; #[cfg(test)] mod fixture;",
-        ),
-        ("main.rs", ""),
-        ("fixture.rs", "const TITLE: &str = \"Test copy\";"),
-        (
-            "new-view.rs",
-            r#"
-            #[cfg(test)] fn fixture() { label("Test label"); }
-            fn render(meeting: Meeting) {
-                button("button-id", "Save").tooltip(format!("Open {name}"));
-                button("meeting-title", format!("{title}", title = meeting.title));
-                div().id("meeting-container").child(meeting.title);
-                button.label("meeting_update");
-                if matches!(meeting.status, "in_progress") {
-                    show(i18n::t(Key::FormatToday, cx));
-                }
-                match meeting.kind {
-                    "conference" => show(meeting.title),
-                    _ => {},
-                }
-            }
-        "#,
-        ),
-    ] {
-        std::fs::write(dir.path().join(name), source).unwrap();
-    }
-    let findings = app_copy_findings(dir.path());
-    let literals = &findings["new-view.rs"];
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!(literals.len(), 3, "{literals:?}");
-    assert!(literals[0].1.contains("Save"), "{literals:?}");
-    assert!(literals[1].1.contains("Open"), "{literals:?}");
-    assert!(literals[2].1.contains("meeting_update"), "{literals:?}");
-}
-
-#[test]
-fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
-    let sources = [
-        (
-            "views/example.rs".to_owned(),
-            r#"
-        struct DemoView {
-            saving: std::collections::HashSet<&'static str>,
-            root_dir: std::path::PathBuf,
-        }
-        impl DemoView {
-            fn render_general(&self, cx: &mut App) -> Result<(), ()> {
-                let id_ok = button("demo-btn", i18n::t(Key::CommonCancel, cx))
-                    .id("demo-btn-wrap")
-                    .aria_id("demo-aria")
-                    .debug_selector(|| "demo-debug".into())
-                    .key_context("DemoContext");
-                let idx = 1usize;
-                let _dbg_fmt = div().debug_selector(move || format!("demo-debug-{idx}"));
-                let _clear = input.set_value("");
-                let _sw = switch_setting(
-                    "sw-title",
-                    "sw-state",
-                    i18n::t(Key::CommonClose, cx),
-                    ("sw-note", i18n::t(Key::FormatToday, cx)),
-                );
-                let _fmt = i18n::fmt(
-                    Key::SettingsAppLanguageSystem,
-                    &[("language", Locale::PtBr.autonym())],
-                    cx,
-                );
-                let _menu = i18n::fmt_menu_in(locale, MenuKey::NotifyUpdateAvailableTitle, true, &[("version", version)]);
-                let _sep = format!("{} · {}", 1, 2);
-                let _sep_named = format!("{a} · {b}");
-                let mut buf = String::new();
-                let _ = write!(&mut buf, "{a} · {b}");
-                let _ = writeln!(&mut buf, "{a} / {b}");
-                let _app = ("BroScribe", " - BroScribe", " — BroScribe", "");
-                let _env = (
-                    std::env::var("HOME"),
-                    std::path::Path::new("locales").join("en"),
-                    self.root_dir.join("child"),
-                );
-                let _saving = self.saving.contains("app-language");
-                let _notice = self.setting_notice("app-language", cx);
-                let _picker = Switch::new("sw-ctl");
-                let _pk = Picker::new("pk-ctl");
-                let _link = self.settings_link("link-id", i18n::t(Key::CommonClose, cx));
-                let _dlg = dialog.scroll_text_body(
-                    "dlg-body-id",
-                    i18n::t(Key::ShellRegionNotices, cx),
-                    None,
-                    id_ok,
-                );
-                let _fr = kit::field_row(
-                    "fr-label",
-                    i18n::t(Key::CommonClose, cx),
-                    Some(("fr-help".into(), i18n::t(Key::CommonCancel, cx).into())),
-                    false,
-                    |_| kit::design_button("fr-btn", i18n::t(Key::CommonClose, cx)),
-                    cx,
-                );
-                let _cg = ChoiceGroup::new(layout, "cg-id", i18n::t(Key::CommonClose, cx)).option(
-                    kit::radio_option(("ro-id", idx), i18n::t(Key::CommonCancel, cx)),
-                );
-                let _fh = kit::field_heading(
-                    "fh-id",
-                    i18n::t(Key::CommonClose, cx),
-                    Some(("fh-help".into(), i18n::t(Key::CommonCancel, cx).into())),
-                    |_| div(),
-                    cx,
-                );
-                let _cs = kit::ConfirmSpec::new(
-                    kit::confirm_line("cs-title", i18n::t(Key::CommonClose, cx)),
-                    "cs-body",
-                    "cs-footer",
-                    "cs-cancel",
-                    kit::confirm_line("cs-action", i18n::t(Key::CommonCancel, cx)),
-                );
-                let _sl = kit::status_line(("sl-id", idx), StatusKind::Done, i18n::t(Key::CommonClose, cx), cx);
-                let _sw = kit::status_without_wait_clock("sl-wait-id", StatusKind::Done, i18n::t(Key::CommonClose, cx), cx);
-                let _ab = kit::app_banner("ab-id", StatusKind::Done, i18n::t(Key::CommonClose, cx), "", [], cx);
-                let _cd = kit::card("cd-id", cx);
-                let _dh = kit::dialog_heading("dh-id", i18n::t(Key::CommonClose, cx));
-                let _sr = kit::start_recovery_button("sr-id", refusal, &state, cx);
-                let _dyn_id = div().id(SharedString::from(format!("sidebar-controls-{idx}-recording")));
-                let _tip = btn.tooltip_with_action(i18n::t(Key::CommonClose, cx), &Act, Some("BroScribeMain"));
-                let _ctx = window.context_stack().iter().any(|context| context.contains("Input"));
-                if event.keystroke.key == "escape" {}
-                match event.keystroke.key.as_str() {
-                    "up" | "down" | "home" | "end" | "enter" | "space" => {}
-                    _ => {}
-                }
-                let _cause = match error.code.as_str() {
-                    "not_found" => Key::PeopleEditUndoGone,
-                    _ => Key::PeopleEditUndoFailed,
-                };
-                let _icon = gpui::svg().path("icons/settings.svg");
-                Err(()).inspect_err(|error| tracing::warn!(%error, "shortcut warn"))?;
-                Ok(())
-            }
-            fn shortcuts() -> Vec<Shortcut> {
-                let mac = true;
-                let main = Some("BroScribeMain");
-                let mut out = Vec::new();
-                macro_rules! group {
-                    ($group:expr; $(($label:expr, $action:expr, $keys:expr, $ctx:expr)),* $(,)?) => {};
-                }
-                group!(Key::CommonClose;
-                    (Key::CommonCancel, Dummy, Some("ctrl-k"), main),
-                    (Key::CommonClose, Dummy, mac.then_some("cmd-h"), main),
-                    (Key::CommonClose, Dummy, (!mac).then_some("f10"), main),
-                );
-                out.push(Shortcut {
-                    group: Key::CommonClose,
-                    label: Key::CommonCancel,
-                    keys: "cmd-w",
-                    action: Box::new(Dummy),
-                    context: Some("BroScribeMain"),
-                });
-                out
-            }
-        }
-        "#.to_owned(),
-        ),
-        ("views/example.rs".to_owned(),r#"
-        impl DemoView {
-            fn render_bad(&self, cx: &mut App) {
-                let _cause = match error.code.as_str() {
-                    "not_found" => "Missing person",
-                    _ => "Undo failed",
-                };
-                let _bad_btn = button("ok-id", "Hardcoded button");
-                let _bad_fmt = format!("Hardcoded {} message", 1);
-                let mut buf = String::new();
-                let _ = write!(&mut buf, "Hardcoded write {}", 1);
-                let _bad_concat = concat!("Hard", "coded concat");
-                let _bad_join = names.join(" and ");
-                let _bad_win = "Window";
-                let _bad_body = dialog.scroll_text_body("ok-body", "Hardcoded region", None, buf);
-                let _bad_i18n_val = i18n::fmt(Key::SettingsAppLanguageSystem, &[("language", "Hardcoded arg")], cx);
-                let _bad_menu_arg = i18n::fmt_menu_in(locale, MenuKey::NotifyUpdateAvailableTitle, true, &[("version", "Hardcoded version")]);
-                let _bad_sw = switch_setting("ok-1", "ok-2", "Hardcoded switch", ("ok-note", "Hardcoded note"));
-                let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
-                let _bad_set_value = input.set_value("Hardcoded input text");
-                let _bad_dbg_arg = div().debug_selector(|| format!("ok-{}", "Hardcoded debug arg"));
-                let _bad_fr = kit::field_row(
-                    "fr-id",
-                    "Hardcoded field label",
-                    Some(("fr-help".into(), "Hardcoded help text".into())),
-                    false,
-                    |_| div(),
-                    cx,
-                );
-                let _bad_ro = kit::radio_option(("ro-id", 0), "Hardcoded radio");
-                let _bad_cg = ChoiceGroup::new(div(), "cg-id", "Hardcoded group title");
-                let _bad_cs = kit::ConfirmSpec::new(
-                    ("t", "Hardcoded confirm title"),
-                    "body",
-                    "footer",
-                    "cancel",
-                    ("a", "Hardcoded confirm action"),
-                );
-                let _bad_dh = kit::dialog_heading("dh-id", "Hardcoded dialog heading");
-                let _bad_ab = kit::app_banner("ab-id", StatusKind::Done, "Hardcoded banner title", "Hardcoded banner body", [], cx);
-                let _bad_tip = btn.tooltip_with_action("Hardcoded tooltip", &Act, Some("BroScribeMain"));
-                let _bad_id_words = div().id(SharedString::from(format!("Bad sentence {idx}")));
-                let _bad_win_title = windows::title("Hardcoded window title");
-                let _test_only_block = #[cfg(test)] {
-                    "Ignored test expression literal"
-                };
-            }
-            fn render_bad_shortcuts() {
-                group!("Hardcoded group";
-                    ("Hardcoded shortcut", Dummy, Some("cmd-1"), Some("BroScribeMain")),
-                );
-            }
-        }
-        #[cfg(test)]
-        mod tests {
-            const OK_IN_TEST: &str = "Test string only";
-        }
-        #[cfg(test)]
-        fn ignored_test_helper() -> &'static str {
-            "Test string only"
-        }
-        "#
-            .to_owned(),
-        ),
-        (
-            "menu.rs".to_owned(),
-            r#"
-        fn build_window_menu() {
-            let _win = Menu::new("Window");
-        }
-        fn build_bad_menu() {
-            let _help = Menu::new("Help");
-        }
-        "#
-            .to_owned(),
-        ),
-    ];
-
-    let clean = check_sources(&sources[..1]);
-    assert!(clean.is_empty(), "expected IDs and keys to pass: {clean:?}");
-    let bad = check_sources(&sources[1..]);
-    assert!(!bad.iter().any(|f| f.contains("BroScribeMain")), "{bad:?}");
-    assert_eq!(
-        bad.iter().filter(|f| f.starts_with("menu.rs:")).count(),
-        1,
-        "{bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded button")),
-        "missing button label finding: {bad:?}"
-    );
-    assert!(bad.iter().any(|f| f.contains("Missing person")));
-    assert!(
-        bad.iter()
-            .any(|f| f.contains("hardcoded format template") && f.contains("Hardcoded")),
-        "missing format! finding: {bad:?}"
-    );
-    assert!(
-        bad.iter()
-            .any(|f| f.contains("hardcoded format template") && f.contains("write")),
-        "missing write! finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(
-            |f| f.contains("hardcoded string in macro `concat`!") && f.contains("coded concat")
-        ),
-        "missing concat! finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains(" and ")),
-        "missing non-path .join finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("\"Window\"")),
-        "missing non-menu Window literal finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("\"Help\"")),
-        "missing Menu::new(\"Help\") finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded region")),
-        "missing scroll_text_body name finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded arg"))
-            && bad.iter().any(|f| f.contains("Hardcoded version")),
-        "missing translated argument value finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded switch")),
-        "missing switch label finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded note")),
-        "missing switch note text finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded in unknown macro")),
-        "missing unknown macro finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded input text")),
-        "missing set_value hardcoded text finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded debug arg")),
-        "missing debug_selector closure format arg finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded group")),
-        "missing group! heading finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded field label")),
-        "missing field_row label finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded help text")),
-        "missing field_row help finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded radio")),
-        "missing radio_option label finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded group title")),
-        "missing ChoiceGroup::new title finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded confirm title"))
-            && bad.iter().any(|f| f.contains("Hardcoded confirm action")),
-        "missing ConfirmSpec::new title/action finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded dialog heading")),
-        "missing dialog_heading title finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded banner title"))
-            && bad.iter().any(|f| f.contains("Hardcoded banner body")),
-        "missing app_banner title/body finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded tooltip")),
-        "missing tooltip_with_action text finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Bad sentence")),
-        "missing whitespace format ID finding: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded window title")),
-        "missing windows::title finding: {bad:?}"
-    );
-    assert!(
-        !bad.iter()
-            .any(|f| f.contains("Ignored test expression literal")),
-        "expected #[cfg(test)] expression literal to be skipped: {bad:?}"
-    );
-    assert!(
-        bad.iter().any(|f| f.contains("Hardcoded shortcut")),
-        "missing group! shortcut label finding: {bad:?}"
-    );
-    assert!(
-        !bad.iter().any(|f| f.contains("Test string only")),
-        "expected #[cfg(test)] items to be skipped: {bad:?}"
-    );
-}
-
-#[test]
-fn copy_gate_distinguishes_commands_and_control_ids_from_labels() {
-    let people = "views/people/mod.rs";
-    let next = "views/today/render/next.rs";
-    let now = "views/today/render/now.rs";
-    let library = "views/today/render/library.rs";
-    let actions = "views/actions/data.rs";
-    let leaks = check_sources(
-        &[
-            (people.into(),r#"fn ui() {
-                text("Visible name");
-                line("Visible explanation");
-            }"#.into()),
-            (library.into(),r#"fn ui() {
-                kit::meeting_card(format!("today-recent-card-{id}"),card,cx,open);
-                caption((id,"context"), "Visible detail",cx);
-                self.start_button("today-empty-start", "Visible start",cx);
-            }"#.into()),
-            (actions.into(),r#"fn edit() {
-                let _ = Error::Service {code: "action_changed", message:"The action changed.".into()};
-                let _ = Error::InvalidInput("Missing action meeting.".into());
-                button.label("The action changed.");
-                button.label("Missing action meeting.");
-            }"#.into()),
-            (
-                next.into(),
-                r#"fn ui() {
-                let _ = ("auto", "Visible choice", policy);
-                caption(("today-later-policy", i), "Visible policy", cx);
-            }"#
-                .into(),
-            ),
-            (
-                now.into(),
-                r#"fn ui() {
-                visor_action(format!("today-controls-{id}"), "Visible action", cx);
-                self.recording_button("today-stop", "Visible stop", cx);
-            }"#
-                .into(),
-            ),
-        ]
-    );
-    assert_eq!(leaks.len(), 10, "{leaks:?}");
-    assert!(
-        leaks
-            .iter()
-            .all(|finding| finding.contains("Visible ") || finding.starts_with(actions)),
-        "{leaks:?}"
-    );
-    for diagnostic in ["The action changed.", "Missing action meeting."] {
-        assert_eq!(
-            leaks
-                .iter()
-                .filter(|finding| finding.contains(diagnostic))
-                .count(),
-            1
-        );
-    }
-    let overview = "views/meeting/overview.rs";
-    let controls = r#"
-        fn ui() {
-            let _ = ("sort-action-due", "Visible heading", label);
-            result_document("summary", 0, "Visible title", blocks, open, cx);
-            kit::layered("action-editor-layer", "Visible layer", build);
-            DateField::single("action-due-date", "Visible field", "Visible hint", window, cx);
-            timestamp(("action-at", ix), at, cx);
-            self.edit_line(target, ("action-status", ix), cx);
-            Popover::new(format!("action-editor-{}", id));
-        }"#;
-    let leaks = check_sources(&[(overview.into(), controls.into())]);
-    assert_eq!(leaks.len(), 5, "{leaks:?}");
-    assert!(
-        leaks.iter().all(|finding| finding.contains("Visible ")),
-        "{leaks:?}"
-    );
-    let meeting = "views/meeting/mod.rs";
-    let attributes = r#"
-        fn attribute_args() { super::settings::args(["transcript", "attribute"]) }
-        fn ui() {
-            vec!["title"];
-            json!({"model": "model"});
-        }
-    "#;
-    let leaks = check_sources(&[(meeting.into(), attributes.into())]);
-    assert_eq!(leaks.len(), 2, "{leaks:?}");
-    assert!(leaks[0].ends_with(r#""title""#) && leaks[1].ends_with(r#""model""#));
-    let path = "views/review/render/row.rs";
-    let source = r#"
-        fn row() {
-            kit::card_header("card-id", "Hardcoded heading", None, [], cx);
-            kit::retry_line_with_id(("line-id", ix), ("retry-id", ix), "Hardcoded retry", cx, retry);
-            self.decision_button(("action-id", ix), Decision::Accept, (&key, "Hardcoded target", fence), cx, apply);
-        }
-    "#;
-    let generate = "views/generate.rs";
-    let controls = r#"
-        fn controls() {
-            button(self.live_id("cancel"), "Hardcoded cancel", true, cx, cancel);
-            args(["queue", "cancel", job.as_str(), "--run", token]);
-            args([format!("Hardcoded expression")]);
-        }
-    "#;
-    let panel = "views/panel/view/render.rs";
-    let recording = r#"
-        fn panel() {
-            control("panel-stop", "Hardcoded stop label");
-            LiveRowAction { id: "confirm", label: "Hardcoded accept", shortcut: "enter", description: "Hardcoded description" };
-            let id = ("live-turn", "Hardcoded id neighbor");
-            if reply["status"] == "saved" && labels["text"] == "Hardcoded label" { done() }
-            match status { "saved" => "Hardcoded result", _ => label }
-            format!("stop-{suffix}-{}-{}", id, "Hardcoded argument");
-        }
-    "#;
-    let assistant = "views/setup/mod.rs";
-    let assistant_controls = r#"
-        impl Preview {
-            fn id(self) -> &'static str { "Hardcoded caption" }
-            fn render(self) {
-                let args = [("Hardcoded action", true)];
-                button.label(args[0].0);
-            }
-        }
-    "#;
-    let setup = "views/setup/render/voice.rs";
-    let voice = r#"
-        fn voice() {
-            StepAction { id: "voice-stop", label: "Hardcoded stop" };
-            error_line("voice-identity-save", "Hardcoded failure", cx);
-            ("voice-confirm", "Hardcoded confirmation");
-        }
-    "#;
-    let maintenance = "views/settings/maintenance.rs";
-    let maintenance_controls = r#"
-        fn preview() {
-            args(["library", "repair", format!("Hardcoded nested command")]);
-            text_line("settings-retention-warning", Role::Alert, "Hardcoded warning");
-            json!({"total": "Hardcoded maintenance value"});
-        }
-    "#;
-    let update = "views/settings/update.rs";
-    let update_controls = r#"
-        fn prompt() {
-            match status { "failed" if label == "Hardcoded guard" => "Hardcoded update", _ => label }
-            Button::new("updates-auto-state").label("Hardcoded channel");
-        }
-    "#;
-    let calendars = "views/settings/integrations.rs";
-    let calendar_controls = r#"
-        fn calendar() {
-            text_line(node_id(provider, "heading"), Role::Label, "Hardcoded calendar");
-            text_line(account_node_id(id, account, "routes"), Role::Status, "Hardcoded routes");
-            match role { "reader" => "Hardcoded role", _ => label }
-            json!({"targets": ["Hardcoded nested text"]});
-        }
-    "#;
-    let models = "views/settings/render.rs";
-    let model_controls = r#"
-        fn models() {
-            let id = format!("model-{role}-{tag}");
-            let missing = state == "missing";
-            Button::new(id).label("Hardcoded download");
-            format!("Hardcoded model {name}");
-        }
-    "#;
-    let naming = "views/settings/speaker_naming.rs";
-    let naming_controls = r#"
-        fn naming() {
-            args(["settings", "speaker-naming", "standard"]);
-            text_line("speaker-naming-validation", Role::Alert, "Hardcoded validation");
-        }
-    "#;
-    let agents = "views/settings/agents.rs";
-    let agent_controls = r#"
-        fn agents() {
-            args(["mcp", "enable"]);
-            lines_el("agents-item-line", vec![(false, "Hardcoded result")], None, cx);
-            switch_with_words("agents-mcp-state", "Hardcoded switch", enabled, control, cx);
-        }
-    "#;
-    let providers = "views/settings/providers.rs";
-    let provider_controls = r#"
-        fn providers() {
-            args(["providers", "enable", id, "--accept"]);
-            let refusal = raw.strip_prefix("invalid input: ");
-            kit::confirm_line("provider-terms-text", "Hardcoded terms");
-        }
-    "#;
-    let templates = "views/settings/templates.rs";
-    let template_controls = r#"
-        fn templates() {
-            args(["templates", "edit", id, "--stdin"]);
-            Button::new("template-save").label("Hardcoded save");
-        }
-    "#;
-    let activity = "views/activity/model.rs";
-    let activity_actions = "views/activity/actions.rs";
-    let activity_rows = r#"
-        fn ui() {
-            ActivityAction::cli(ActivityVerb::Open, ["show", "Hardcoded argument"]);
-            match words { "Done" => "Hardcoded status", _ => label }
-            json!({"template_name": "Hardcoded template"});
-        }
-    "#;
-    for (path, label) in [
-        ("jobs.rs", "queue"),
-        ("jobs.rs", "invalid input: "),
-        ("ui/format.rs", "Português"),
-        ("ui/format.rs", "Monday"),
-        ("ui_state.rs", "window"),
-        ("ui/theme.rs", "BroScribe Dark"),
-        ("ui/chrome.rs", "window-title"),
-        ("ui/fonts.rs", "Inter"),
-        ("ui/assets.rs", "brand/visor-smile.svg"),
-        ("ui/type_scale.rs", "tnum"),
-        ("i18n.rs", "fr"),
-        ("ui.rs", "first-launch"),
-        ("daemon.rs", "meter-me"),
-        ("entry.rs", "denied"),
-        ("launch.rs", "install"),
-        ("menu.rs", "record"),
-        ("jobs/activity.rs", "queue:"),
-        ("views/activity/receipts.rs", "profile-copy"),
-        (activity, "Done"),
-        (activity, "embedding split speakers"),
-        (activity, "job-cancel"),
-        (activity, "show"),
-        (activity_actions, "pending"),
-        (activity_actions, "activity-discard-audio"),
-        (
-            activity_actions,
-            "The original generation instructions are unavailable.",
-        ),
-        ("ui/kit.rs", "tab"),
-        ("ui/kit/date_field.rs", "pageup"),
-        ("ui/kit/focus_scroll.rs", "reveal"),
-        ("ui/kit/layers.rs", "panel"),
-        ("ui/kit/list_tab.rs", "KitList"),
-        ("ui/kit/menu.rs", "kit-menu"),
-        ("ui/kit/people.rs", "static-person-chip-name"),
-        ("ui/select.rs", "detect automatically"),
-        (providers, "test"),
-        (agents, "skills"),
-        (models, "download"),
-        (models, "delete"),
-        (models, "asr"),
-        (templates, "delete"),
-        (generate, "other"),
-        ("views/meeting/templates.rs", "template"),
-        ("views/meeting/recording_actions.rs", "keep"),
-        ("views/meeting/header.rs", "reprocess"),
-        ("views/meeting/header.rs", "participant"),
-        ("views/meeting/overview.rs", "summary"),
-        (meeting, "title"),
-        (meeting, "model"),
-        ("views/meeting/history.rs", "The edited value changed."),
-        ("views/meeting/saved_transcript.rs", "marker"),
-        ("views/meeting/speakers.rs", "SpeakerList"),
-        ("views/person_picker.rs", "ArrowUp ArrowDown Enter Escape"),
-        ("learning.rs", "outcome"),
-        ("views/review/mod.rs", "review-row"),
-        ("views/review/focus.rs", "enter"),
-        ("views/review/identity.rs", "invalid_input"),
-        ("views/review/identity_checks.rs", "identity-check/kept"),
-        ("views/review/short_reviews.rs", "library_busy"),
-        ("views/people/editor.rs", "edit"),
-        ("views/people/mod.rs", "The recording was deleted."),
-        ("views/people/mod.rs", "query"),
-        ("views/people/render.rs", "people-rows"),
-        ("views/people/sections.rs", "reference"),
-        ("views/people/own_voice.rs", "Save voice"),
-        ("views/search/mod.rs", "home"),
-        ("views/search/read.rs", "no text vectors yet"),
-        ("views/search/read.rs", "cancelled"),
-        ("views/search/render.rs", "search-people"),
-        ("views/mod.rs", "apply-publications"),
-        ("views/settings/mod.rs", "system-checks"),
-        ("views/settings/mod.rs", "library"),
-        ("views/settings/mod.rs", "bytes"),
-        ("views/settings/mod.rs", "not_a_library"),
-        ("model_catalog.rs", "installed"),
-        ("model_catalog.rs", "models"),
-        ("model_catalog.rs", "speaker_embedding"),
-        ("model_catalog.rs", "no"),
-        ("state.rs", "started"),
-        ("state.rs", "Settings reload was cancelled."),
-        ("state.rs", "imports"),
-        ("views/setup/mod.rs", "voice"),
-        ("views/setup/mod.rs", "microphone"),
-        ("views/setup/mod.rs", "manifest"),
-        ("views/setup/mod.rs", "Ocrs Tile OCR (Linux)"),
-        ("views/about.rs", "Unresolved"),
-        ("views/about.rs", "diagnostics"),
-        ("views/delete_meeting.rs", "delete"),
-        ("views/delete_meeting.rs", "deleted"),
-        ("views/export.rs", "export"),
-        ("views/removal_result.rs", "wav"),
-        ("views/import_sheet.rs", "reference"),
-        ("views/import_sheet.rs", "title"),
-        ("views/import_sheet/transcript.rs", "import"),
-        (
-            "views/import_sheet/transcript.rs",
-            "Could not read the temporary transcript.",
-        ),
-        ("views/library/mod.rs", "week"),
-        ("views/library/pages.rs", "search"),
-        ("views/library/pages.rs", "query"),
-        ("views/library/render.rs", "oldest"),
-        ("views/library/render.rs", "person"),
-        ("views/library/render.rs", "library-search-error"),
-        ("generation.rs", "worker crashed"),
-        ("generation.rs", "provider"),
-        ("generation.rs", "queue:"),
-        ("notify.rs", "record"),
-        ("notify.rs", "disk-low-"),
-        ("notify.rs", "__denied"),
-        ("notify.rs", "meeting_id"),
-        ("jobs.rs", "the transcript changed; reload"),
-    ] {
-        let method = if path.starts_with("views/activity/") || path.starts_with("views/library/") {
-            "child"
-        } else {
-            "placeholder"
-        };
-        let snippet = format!(
-            r#"fn ui() {{
-                Button::new("id").label("{label}");
-                input.{method}("{label}");
-                text_line("id", Role::Label, "{label}");
-                div().id("id").spoken(Role::Label, "{label}");
-                button("id", "{label}", true, cx, press);
-                kit::wrapping_action(button, SharedString::from("{label}"), size);
-                switch_with_words(id, "{label}", enabled, control, cx);
-            }}"#
-        );
-        let leaks = check_sources(&[(path.into(), snippet)]);
-        assert_eq!(
-            leaks
-                .iter()
-                .filter(|finding| finding.ends_with(&format!(r#""{label}""#)))
-                .count(),
-            7,
-            "{leaks:?}"
-        );
-    }
-    let findings = check_sources(&[
-        (
-            "views/library/render.rs".into(),
-            r#"fn ui() {
-            OptionItem::new("recorded", "recorded");
-            row.child("recorded".to_owned());
-        }"#
-            .into(),
-        ),
-        (
-            "jobs.rs".into(),
-            r#"fn run() {
-            CliError::new("io", format!("reading output: {e}"));
-            CliError::new("invalid_input", format!("Retry {x}"));
-            Error::InvalidInput("Visible refusal".into());
-        }"#
-            .into(),
-        ),
-    ]);
-    assert_eq!(
-        findings.iter().filter(|s| s.contains("recorded")).count(),
-        2,
-        "{findings:?}"
-    );
-    assert!(findings.iter().any(|s| s.contains("Retry")), "{findings:?}");
-    assert!(
-        findings.iter().any(|s| s.contains("Visible refusal")),
-        "{findings:?}"
-    );
-    assert!(
-        !findings.iter().any(|s| s.contains("reading output")),
-        "{findings:?}"
-    );
-    let findings = check_sources(&[
-        (activity.into(), activity_rows.into()),
-        (maintenance.into(), maintenance_controls.into()),
-        (update.into(), update_controls.into()),
-        (calendars.into(), calendar_controls.into()),
-        (models.into(), model_controls.into()),
-        (naming.into(), naming_controls.into()),
-        (agents.into(), agent_controls.into()),
-        (providers.into(), provider_controls.into()),
-        (templates.into(), template_controls.into()),
-        (panel.into(), recording.into()),
-        (assistant.into(), assistant_controls.into()),
-        (setup.into(), voice.into()),
-        (path.into(), source.into()),
-        (generate.into(), controls.into()),
-    ]);
-    assert_eq!(findings.len(), 37, "{findings:?}");
-    assert!(
-        findings
-            .iter()
-            .all(|finding| finding.contains("Hardcoded "))
-    );
-}
-
-fn check_sources(sources: &[(String, String)]) -> Vec<String> {
-    let mut findings = Vec::new();
-    for (path, raw) in sources {
-        let file = syn::parse_file(raw).unwrap();
-        let mut visitor = HardcodedUiVisitor::new(path);
-        visitor.visit_file(&file);
-        for (line, message) in visitor.findings {
-            findings.push(format!("{path}:{line}: {message}"));
-        }
-    }
-    findings
-}
-
-fn type_name(ty: &Type) -> Option<String> {
+/// Whether `ty` is `SharedString`, or an `Option`, an `impl Into` or an
+/// `impl IntoIterator` of it.
+fn takes_text(ty: &Type) -> bool {
+    let holds_text = |path: &syn::Path, holders: &[&str]| {
+        path.segments.last().is_some_and(|last| {
+            holders.iter().any(|holder| last.ident == holder)
+                && matches!(&last.arguments, syn::PathArguments::AngleBracketed(generic)
+                    if matches!(generic.args.first(), Some(
+                        syn::GenericArgument::Type(ty)
+                        | syn::GenericArgument::AssocType(syn::AssocType { ty, .. })
+                    ) if takes_text(ty)))
+        })
+    };
     match ty {
-        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
-        Type::Reference(r) => type_name(&r.elem),
-        _ => None,
+        Type::Path(ty) => {
+            let last = ty.path.segments.last();
+            last.is_some_and(|last| last.ident == "SharedString")
+                || holds_text(&ty.path, &["Option"])
+        }
+        Type::ImplTrait(ty) => ty.bounds.iter().any(|bound| {
+            matches!(bound, syn::TypeParamBound::Trait(bound)
+                if holds_text(&bound.path, &["Into", "IntoIterator"]))
+        }),
+        _ => false,
     }
 }
 
-struct HardcodedUiVisitor<'a> {
-    path: &'a str,
-    findings: Vec<(usize, String)>,
-    function: String,
-}
-
-impl<'a> HardcodedUiVisitor<'a> {
-    fn new(path: &'a str) -> Self {
-        Self {
-            path,
-            findings: Vec::new(),
-            function: String::new(),
-        }
-    }
-
-    fn flag_literal(&mut self, line: usize, value: &str, kind: &str) {
-        self.findings.push((line, format!("{kind}: {value:?}")));
-    }
-
-    fn is_always_allowed_literal(value: &str) -> bool {
-        matches!(value, "BroScribe" | " - BroScribe" | " — BroScribe")
-            || matches!(value.trim(), "- BroScribe" | "— BroScribe")
-            || !value.chars().any(char::is_alphabetic)
-    }
-
-    // Keep literal exceptions local to the function that interprets the value.
-    // In particular a command word, font name or unit in a label is still copy.
-    #[rustfmt::skip]
-    fn shared_literal(&self, value: &str, kind: &str) -> bool {
-        let context = (self.path, self.function.as_str(), value);
-        if kind == "hardcoded format template" {
-            return matches!(context,
-                // Locale-specific date grammar and conventional units.
-                ("ui/format.rs", "month_day_year", "  de   de  ")
-                | ("ui/format.rs", "today_banner_date_in" | "date_for_in", " ,   de  ")
-                | ("ui/format.rs", "calendar_day_in", " ,   de   de  ")
-                | ("ui/format.rs", "length_in", "  s" | "  min" | "  h" | "  h   min")
-                | ("ui/format.rs", "seconds_in", "  s" | " \u{a0}s")
-                | ("ui/once.rs", "claim", " -shown")
-                // CLI flags bind IDs beginning with a hyphen to their option.
-                | ("views/generate.rs", "generate_args", "--provider= ")
-                | ("views/generate.rs", "submit", "--template= " | "--retry-template= ")
-                | ("views/settings/templates.rs", "set_summary_default", "--expect= ")
-                // Pre-serialization diagnostics. Views map these to localized, path-free keys.
-                | ("jobs.rs", "unsendable_path", "  can't be  : its name isn't valid UTF-8. Rename it, then try again.")
-                | ("ui_state.rs", "save", "serialising UI state:  ")
-                | ("jobs.rs", "record_failure", "event: ")
-                | ("launch.rs", "copy_details", "Agent protocol:  " | "BroScribe   (protocol  )\n ")
-            );
-        }
-        matches!(context,
-            ("ui/format.rs", "bytes_in", "o" | "ko" | "Mo" | "Go" | "To")
-            | ("ui/format.rs", "time_in", "AM" | "PM")
-            | ("ui/type_scale.rs", "tabular", "tnum")
-            | ("ui_state.rs", "nested_fields", "x" | "y" | "width" | "height" | "main_window" | "window"
-                | "about_window" | "settings_window" | "mode" | "frame" | "display" | "recording_controls"
-                | "frames" | "last_display" | "update_notices" | "last_attempt" | "feed_scope"
-                | "outstanding_offer" | "notified_build" | "claimed_build" | "dismissed_build"
-                | "prior_notified_builds" | "prior_notified_order" | "at" | "failed" | "version" | "build")
-            // English-only fallback in the redactor for a free-form English refusal.
-            | ("jobs.rs", "file_name", "a folder")
-            | ("launch.rs", "fmt", "listening")
-            | ("daemon.rs", "record_start_pending", "record.start")
-            | ("entry.rs", "refresh_agent_skill", "agents" | "refresh")
-            | ("jobs.rs", "worker_args", "--library" | "queue" | "work" | "--json-progress")
-            | ("jobs.rs", "uninstall_after_exit", "--confirmation" | "--after-app-exit" | "--report-file")
-            | ("jobs.rs", "operation_name", "command")
-            | ("jobs.rs", "has_pending_jobs", "worker crashed")
-            | ("jobs.rs", "cli_result_inner", "internal" | "the command failed")
-            | ("launch.rs", "start_work", "daemon" | "install" | "start")
-            | ("launch.rs", "copy_details", "Unknown" | "Agent connection timed out after 20 seconds." | "Agent startup failed.")
-            | ("menu.rs", "from_id", "record" | "ignore")
-        )
-    }
-
-    fn check_literal_str(&mut self, line: usize, value: &str, kind: &str) {
-        // Wire values from permissions, detection policies, recording checks
-        // and model roles. None are the captions of the corresponding controls.
-        let wire_token = match self.path {
-            "views/import_sheet.rs" | "views/import_sheet/transcript.rs" => {
-                import_protocol_literal(self.path, value, kind)
-            }
-            "views/people/mod.rs" => value == "Google",
-            "views/people/sections.rs" => matches!(value, "Google" | "Microsoft"),
-            path if path.starts_with("views/library/") => library_protocol_literal(path, value),
-            // Exact CLI, key binding, option and panel identifiers only.
-            "views/generate.rs" => {
-                generation_protocol_literal(value)
-                    || (kind == "hardcoded format template"
-                        && matches!(
-                            value,
-                            "template: "
-                                | "model: "
-                                | "generate-summary- "
-                                | "generate-template- - "
-                        ))
-            }
-            // Document, link, list and table selectors from the Markdown renderer.
-            "views/meeting/templates.rs" => {
-                value == "template"
-                    || (kind == "hardcoded format template"
-                        && matches!(
-                            value,
-                            " -a- - "
-                                | " -li- - "
-                                | " -li-text- - "
-                                | " -li- - - "
-                                | " -tr- - "
-                                | " -th- - "
-                                | " -th-text- - "
-                                | " -td- - - "
-                                | " -td-text- - - "
-                        ))
-            }
-            "views/meeting/recording_actions.rs" => recording_protocol_literal(value),
-            "dictation/shortcuts.rs" => dictation_shortcut_literal(value, kind),
-            "views/meeting/mod.rs" => {
-                kind == "hardcoded format template"
-                    && matches!(value, "speaker- " | "live-review- ")
-            }
-            "views/meeting/saved_transcript.rs" => {
-                kind == "hardcoded format template" && value == "label: "
-            }
-            // These fixed selectors identify controls in the meeting pane.
-            "views/meeting/translation.rs" => matches!(
-                value,
-                "transcript" | "translate" | "--to" | "--queue" | "--expect-providers"
-            ),
-            "views/meeting/document.rs" => matches!(
-                value,
-                "meeting-tabs" | "meeting-notes-card" | "meeting-notes-status"
-            ),
-            "views/meeting/about.rs" => matches!(
-                value,
-                "about-actions"
-                    | "about-decisions"
-                    | "about-details"
-                    | "about-speakers"
-                    | "about-summary"
-                    | "about-templates"
-                    | "about-timeline"
-                    | "about-topics"
-                    | "meeting-about"
-                    | "meeting-rail"
-                    | "meeting-recording-file"
-            ),
-            "views/meeting/render.rs" => matches!(
-                value,
-                "check-review-note-status"
-                    | "translation-credit"
-                    | "transcript-navigation-hint"
-                    | "live-review-status"
-                    | "meeting-ai-stale"
-                    | "meeting-merge-status"
-                    | "meeting-identity-conflicts"
-                    | "meeting-name-voices"
-                    | "meeting-transcript-card"
-                    | "settled-live-review"
-                    | "settled-voice-review"
-                    | "setup-calendars-tip"
-                    | "setup-words-tip"
-                    | "stacked-transcript-start"
-                    | "voice-review-line-status"
-                    | "voice-review-play-line"
-                    | "voice-review-play-status"
-                    | "voice-review-reference"
-                    | "voice-review-reference-status"
-                    | "voice-review-sample-line"
-                    | "voice-review-status"
-            ),
-            "views/meeting/header.rs" => matches!(
-                value,
-                "meeting-date-status"
-                    | "meeting-retention-write"
-                    | "meeting-tag-combobox"
-                    | "meeting-tags-status"
-                    | "meeting-title-status"
-                    | "meeting-transcription-write"
-                    | "meeting-voice-chip"
-                    | "next-meeting"
-                    | "playback-back"
-                    | "playback-forward"
-                    | "previous-meeting"
-                    | "suggested-tag"
-                    | "reprocess"
-                    | "--queue"
-                    | "--asr-only"
-                    | "--profile"
-                    | "--lang"
-                    | "--expect-speech-profile"
-                    | "--expect-retention"
-                    | "--expect-search"
-            ),
-            "views/template_catalog.rs" => matches!(
-                value,
-                "meeting-notes" | "meeting-outline" | "follow-up-email" | "meddic" | "bant"
-            ),
-            "views/settings/agents.rs"
-            | "views/settings/integrations.rs"
-            | "views/settings/providers.rs"
-            | "views/settings/templates.rs" => {
-                settings_protocol_literal(self.path, &self.function, value, kind)
-            }
-            "views/settings/mod.rs" => {
-                control_id(value, "retention-confirm-")
-                    || matches!(
-                        value,
-                        "enrollment-confirm"
-                            | "enrollment-confirm-changes"
-                            | "enrollment-confirm-question"
-                            | "enrollment-confirm-stays"
-                            | "enrollment-delete-yes"
-                    )
-            }
-            "views/settings/speaker_naming.rs" => {
-                control_id(value, "speaker-naming-")
-                    || matches!(
-                        value,
-                        "settings"
-                            | "speaker-naming"
-                            | "standard"
-                            | "conservative"
-                            | "custom"
-                            | "--expected-model"
-                            | "--minimum-lead"
-                            | "--name-at"
-                            | "--suggest-at"
-                    )
-            }
-            "views/settings/render.rs" => {
-                matches!(
-                    value,
-                    "text_embedding"
-                        | "speaker_embedding"
-                        | "asr"
-                        | "missing"
-                        | "corrupt:"
-                        | "settings-speaker-model"
-                ) || (kind == "hardcoded format template"
-                    && matches!(
-                        value,
-                        "speech-card- - "
-                            | "model- - "
-                            | " -details"
-                            | " -use"
-                            | " -delete"
-                            | " -row"
-                    ))
-            }
-            "views/settings/render_maintenance.rs" => {
-                control_id(value, "settings-cleanup-")
-                    || value == "settings-retention-copy"
-                    || (kind == "hardcoded format template" && value == " -copy")
-            }
-            "views/settings/maintenance.rs" => maintenance_protocol_literal(value, kind),
-            "views/settings/update.rs" => update_protocol_literal(value),
-            "views/settings/uninstall.rs" => {
-                matches!(
-                    value,
-                    "--yes"
-                        | "--dry-run"
-                        | "--from-settings"
-                        | "--remove-data"
-                        | "--remove-library"
-                        | "uninstall-data"
-                        | "uninstall-library"
-                        | "{path}"
-                        | "invalid_input"
-                        | "invalid input: "
-                        // Journal warnings received during uninstall preview.
-                        | "A saved recording's original audio is kept at {path}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it."
-                        | "Unsaved or processing recordings may remain at {path}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files."
-                        | "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."
-                ) || super::glossary_protocol_literal(self.path, value)
-            }
-            "views/activity/receipts.rs" => value == "captions.jsonl",
-            "views/activity/cleanup.rs" => matches!(value, "item " | "items "),
-            "views/setup/render/access.rs" | "views/setup/render/landing.rs" => matches!(
-                value,
-                "microphone"
-                    | "system_audio"
-                    | "granted"
-                    | "denied"
-                    | "unsupported"
-                    | "not_determined"
-                    | "auto"
-                    | "ask"
-            ),
-            "views/setup/render/models.rs" => value == "asr",
-            "views/panel/view.rs" => {
-                matches!(
-                    value,
-                    "auto" | "stale_" | "not_found" | "at_s" | "session_id"
-                )
-            }
-            "views/panel/view/render.rs" => matches!(value, "visor-retry" | "attention" | "row"),
-            "views/panel/dock_view.rs" => value == "Enter", // aria-keyshortcuts
-
-            _ => false,
-        };
-        if !Self::is_always_allowed_literal(value)
-            && !wire_token
-            && !self.shared_literal(value, kind)
+impl Visit<'_> for TextParameters {
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        if let Type::Path(ty) = &*item.self_ty
+            && let Some(name) = ty.path.segments.last()
         {
-            self.flag_literal(line, value, kind);
+            self.owner = name.ident.to_string();
         }
+        visit::visit_item_impl(self, item);
+        self.owner.clear();
     }
 
-    // Display arguments take precedence over a module's protocol vocabulary.
-    fn visit_caption(&mut self, expr: &Expr) {
-        if let Expr::Call(call) = expr
-            && call.args.len() == 1
-            && matches!(
-                path_tail_two(&call.func).as_deref(),
-                Some("SharedString::from" | "SharedString::new" | "Some")
-            )
-        {
-            self.visit_caption(&call.args[0]);
-        } else if let Some(text) = string_literal(expr) {
-            let value = text.value();
-            if !Self::is_always_allowed_literal(&value) {
-                self.flag_literal(text.span().start().line, &value, "hardcoded UI string");
-            }
+    fn visit_signature(&mut self, sig: &syn::Signature) {
+        let typed = sig.inputs.iter().filter_map(|input| match input {
+            syn::FnArg::Typed(parameter) => Some(parameter),
+            syn::FnArg::Receiver(_) => None,
+        });
+        let count = typed.clone().count();
+        let name = if count < sig.inputs.len() {
+            format!(".{}", sig.ident)
+        } else if self.owner.is_empty() {
+            sig.ident.to_string()
         } else {
-            self.visit_expr(expr);
-        }
-    }
-
-    fn visit_allowlisted_string_expr(&mut self, expr: &Expr) {
-        self.visit_string_arg(expr, false);
-    }
-
-    fn visit_string_arg(&mut self, expr: &Expr, diagnostic: bool) {
-        match expr {
-            Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
-            Expr::Tuple(tuple)
-                if self.path == "ui/kit/layers.rs"
-                    && tuple.elems.len() == 2
-                    && matches!(
-                        string_value(&tuple.elems[1]).as_deref(),
-                        Some("dialog-text-scroll" | "panel" | "focus")
-                    ) =>
-            {
-                self.visit_expr(&tuple.elems[0]);
-            }
-            Expr::Tuple(tuple)
-                if tuple.elems.len() == 2
-                    && path_last(&tuple.elems[0]).as_deref() == Some("id")
-                    && matches!(
-                        (self.path, string_value(&tuple.elems[1]).as_deref()),
-                        ("views/today/render/library.rs", Some("context"))
-                            | ("ui/kit/surfaces.rs", Some("caption"))
-                    ) => {}
-            Expr::Tuple(tuple) if !tuple.elems.is_empty() => {
-                self.visit_allowlisted_string_expr(&tuple.elems[0]);
-                for elem in tuple.elems.iter().skip(1) {
-                    self.visit_expr(elem);
-                }
-            }
-            Expr::Reference(r) => self.visit_allowlisted_string_expr(&r.expr),
-            Expr::Paren(p) => self.visit_allowlisted_string_expr(&p.expr),
-            Expr::MethodCall(call)
-                if matches!(
-                    call.method.to_string().as_str(),
-                    "into" | "to_owned" | "as_str" | "clone" | "to_string"
-                ) && call.args.is_empty() =>
-            {
-                self.visit_allowlisted_string_expr(&call.receiver);
-            }
-            Expr::MethodCall(call) if call.method == "then_some" && call.args.len() == 1 => {
-                self.visit_expr(&call.receiver);
-                self.visit_allowlisted_string_expr(&call.args[0]);
-            }
-            Expr::Call(call)
-                if matches!(
-                    path_tail_two(&call.func).as_deref(),
-                    Some("Some" | "SharedString::from" | "SharedString::new")
-                ) || path_last(&call.func).as_deref() == Some("Some")
-                    && call.args.len() == 1 =>
-            {
-                if call.args.len() == 1 {
-                    self.visit_allowlisted_string_expr(&call.args[0]);
-                } else {
-                    self.visit_expr_call(call);
-                }
-            }
-            Expr::If(if_expr) => {
-                self.visit_expr(&if_expr.cond);
-                self.visit_allowlisted_block(&if_expr.then_branch);
-                if let Some((_, else_expr)) = &if_expr.else_branch {
-                    self.visit_allowlisted_string_expr(else_expr);
-                }
-            }
-            Expr::Match(m) => {
-                self.visit_expr(&m.expr);
-                for arm in &m.arms {
-                    if let Some((_, guard)) = &arm.guard {
-                        self.visit_expr(guard);
-                    }
-                    self.visit_allowlisted_string_expr(&arm.body);
-                }
-            }
-            Expr::Block(b) => self.visit_allowlisted_block(&b.block),
-            Expr::Return(r) if self.path == "menu.rs" => {
-                if let Some(value) = &r.expr {
-                    self.visit_allowlisted_string_expr(value);
-                }
-            }
-            Expr::Macro(mac) if mac.mac.path.is_ident("format") => {
-                if let Ok(args) = mac
-                    .mac
-                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-                {
-                    for (idx, arg) in args.iter().enumerate() {
-                        if idx == 0 {
-                            if let Expr::Lit(lit) = arg
-                                && let Lit::Str(s) = &lit.lit
-                                && (!s.value().contains(char::is_whitespace)
-                                    || diagnostic
-                                    || (self.path == "ui/kit.rs"
-                                        && s.value() == "choice-label: {label}"))
-                            {
-                                continue;
-                            }
-                            self.visit_expr(arg);
-                            continue;
-                        }
-                        self.visit_expr(arg);
-                    }
-                }
-            }
-            _ => self.visit_expr(expr),
-        }
-    }
-
-    fn visit_allowlisted_debug_selector(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Closure(closure) => self.visit_allowlisted_string_expr(&closure.body),
-            Expr::Paren(p) => self.visit_allowlisted_debug_selector(&p.expr),
-            _ => self.visit_allowlisted_string_expr(expr),
-        }
-    }
-
-    fn visit_allowlisted_block(&mut self, block: &syn::Block) {
-        for (idx, stmt) in block.stmts.iter().enumerate() {
-            if idx + 1 == block.stmts.len()
-                && let Stmt::Expr(expr, None) = stmt
-            {
-                self.visit_allowlisted_string_expr(expr);
-            } else {
-                self.visit_stmt(stmt);
+            format!("{}::{}", self.owner, sig.ident)
+        };
+        for (at, parameter) in typed.enumerate() {
+            let Pat::Ident(parameter_name) = &*parameter.pat else {
+                continue;
+            };
+            let word = parameter_name.ident.to_string();
+            let id = word == "id" || word == "key" || word.ends_with("_id");
+            let titled = at > 0
+                && matches!(word.as_str(), "title" | "label")
+                && matches!(*parameter.ty, Type::Reference(_));
+            if titled || (!id && takes_text(&parameter.ty)) {
+                let found = self.found.entry((name.clone(), count)).or_default();
+                found.insert(at);
             }
         }
     }
+}
 
-    fn visit_i18n_fmt_args(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Reference(r) => self.visit_i18n_fmt_args(&r.expr),
-            Expr::Array(arr) => {
-                for elem in &arr.elems {
-                    if let Expr::Tuple(pair) = elem
-                        && pair.elems.len() == 2
-                    {
-                        self.visit_allowlisted_string_expr(&pair.elems[0]);
-                        self.visit_expr(&pair.elems[1]);
-                    } else {
-                        self.visit_expr(elem);
-                    }
+/// What one app source says outside the catalogue, and the catalogue keys its
+/// controls show, each with its line.
+///
+/// A literal is reported when it reaches a text argument of a display call
+/// (through `if`, `match`, `+`, `format!`, lists, closures, conversions,
+/// constants and names bound in the same function), or when it reads as a
+/// sentence, wherever it is. Not reported: text that is no sentence (one word,
+/// lowercase or Title Case) when another function returns it, when a field, a
+/// tuple or a mapped list holds it, or when an app function takes it as a plain
+/// string.
+struct AppCopy<'a> {
+    parameters: &'a TextParameters,
+    /// What the constants, and the names bound in this function, stand for.
+    values: Vec<(String, Expr)>,
+    /// The literals a display call shows, then those that read as a sentence.
+    shown: BTreeSet<(usize, String)>,
+    sentences: BTreeSet<(usize, String)>,
+    control_keys: Found,
+}
+
+/// The string literals in a macro's tokens, without those in attributes and
+/// doc comments.
+fn token_literals(tokens: TokenStream) -> Vec<syn::LitStr> {
+    let mut found = Vec::new();
+    let mut attribute = false;
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) if !attribute => found.extend(token_literals(group.stream())),
+            TokenTree::Literal(token) => {
+                if let Ok(mut text) = syn::parse_str::<syn::LitStr>(&token.to_string()) {
+                    text.set_span(token.span());
+                    found.push(text);
                 }
             }
-            _ => self.visit_expr(expr),
-        }
-    }
-
-    fn visit_macro(&mut self, mac: &Macro) {
-        let last = mac.path.segments.last().map(|s| s.ident.to_string());
-        let first = mac.path.segments.first().map(|s| s.ident.to_string());
-        if self.path == "lib.rs"
-            && first.as_deref() == Some("rust_i18n")
-            && last.as_deref() == Some("i18n")
-        {
-            return; // Widget catalog directory.
-        }
-        if matches!(first.as_deref(), Some("tracing" | "log"))
-            || matches!(
-                last.as_deref(),
-                Some(
-                    "debug"
-                        | "info"
-                        | "warn"
-                        | "error"
-                        | "trace"
-                        | "assert"
-                        | "assert_eq"
-                        | "assert_ne"
-                        | "debug_assert"
-                        | "debug_assert_eq"
-                        | "debug_assert_ne"
-                        | "panic"
-                        | "unreachable"
-                        | "todo"
-                        | "unimplemented"
-                        | "include"
-                        | "include_str"
-                        | "include_bytes"
-                        | "env"
-                        | "option_env"
-                        | "cfg"
-                        | "matches"
-                        | "macro_rules"
-                        | "actions"
-                )
-            )
-        {
-            return;
-        }
-
-        match last.as_deref() {
-            Some("format" | "vec" | "write" | "writeln") => {
-                if let Ok(args) =
-                    mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-                {
-                    let fmt_idx = match last.as_deref() {
-                        Some("format") => Some(0usize),
-                        Some("write" | "writeln") => Some(1usize),
-                        _ => None,
-                    };
-                    for (idx, arg) in args.iter().enumerate() {
-                        if fmt_idx == Some(idx)
-                            && let Expr::Lit(lit) = arg
-                            && let Lit::Str(s) = &lit.lit
-                        {
-                            // IDs built inside closures, selector comparisons and control keys.
-                            // Row IDs and the original Copy details diagnostic.
-                            if self.path == "generation.rs"
-                                && matches!(
-                                    s.value().as_str(),
-                                    "generation-{}-summary" | "generation-{}-template-{id}"
-                                )
-                            {
-                                continue;
-                            }
-                            if self.path == "jobs/activity.rs"
-                                && matches!(
-                                    s.value().as_str(),
-                                    "removal-result:{}"
-                                        | "discard-result:{session}"
-                                        | "settings-download:{model}:"
-                                        | "Recording session: {session}\n{details}"
-                                )
-                            {
-                                continue;
-                            }
-                            if self.path == "views/activity/model.rs"
-                                && s.value() == "local:{}"
-                                && args.len() == 2
-                                && matches!(&args[1], Expr::MethodCall(call) if call.method == "to_rfc3339")
-                            {
-                                continue;
-                            }
-                            if self.path == "views/meeting/render.rs"
-                                && s.value() == "voice-review-play-line-{id}-{ix}"
-                            {
-                                continue;
-                            }
-                            if self.path.starts_with("views/panel/")
-                                && matches!(
-                                    s.value().as_str(),
-                                    "dock-person-{person}"
-                                        | "dock-person-{person}-{}"
-                                        | "status-{:?}-{}-{}"
-                                        | "stop-{suffix}-{}-{}"
-                                        | "retry-{session}"
-                                )
-                            {
-                                continue;
-                            }
-                            if self.path == "views/settings/integrations.rs"
-                                && matches!(
-                                    s.value().as_str(),
-                                    "calendar-{}-{part}"
-                                        | "calendar-{}-{}-{part}"
-                                        | "calendar-status-{}"
-                                        | "calendar-status-{}-{}"
-                                        | "{status_id}-message"
-                                        | "remote-{}-{index}"
-                                        | "integration-login-{}"
-                                        | "integration-login-{id}"
-                                )
-                            {
-                                continue;
-                            }
-                            let outside = strip_placeholders(&s.value());
-                            self.check_literal_str(
-                                s.span().start().line,
-                                &outside,
-                                "hardcoded format template",
-                            );
-                            continue;
-                        }
-                        self.visit_expr(arg);
-                    }
-                    return;
-                }
-            }
-            // Parse the statics so doc comments are not mistaken for labels.
-            Some("thread_local") if let Ok(items) = mac.parse_body::<syn::File>() => {
-                self.visit_file(&items);
-                return;
-            }
-            Some("group") if self.visit_keymap_group_macro(mac) => {
-                return;
+            TokenTree::Punct(token) if token.as_char() == '#' => {
+                attribute = true;
+                continue;
             }
             _ => {}
         }
-
-        self.flag_token_stream_strings(
-            &mac.tokens,
-            &format!(
-                "hardcoded string in macro `{}`!",
-                last.as_deref().unwrap_or("unknown")
-            ),
-        );
+        attribute = false;
     }
-
-    fn visit_keymap_group_macro(&mut self, mac: &Macro) -> bool {
-        let Ok((group_expr, entries)) = mac.parse_body_with(|input: syn::parse::ParseStream| {
-            let group_expr: Expr = input.parse()?;
-            let _: Token![;] = input.parse()?;
-            let entries = Punctuated::<Expr, Token![,]>::parse_terminated(input)?;
-            Ok((group_expr, entries))
-        }) else {
-            return false;
-        };
-
-        self.visit_expr(&group_expr);
-        for entry in &entries {
-            if let Expr::Tuple(tuple) = entry
-                && tuple.elems.len() == 4
-            {
-                self.visit_expr(&tuple.elems[0]);
-                self.visit_expr(&tuple.elems[1]);
-                self.visit_allowlisted_string_expr(&tuple.elems[2]);
-                self.visit_allowlisted_string_expr(&tuple.elems[3]);
-                continue;
-            }
-            self.visit_expr(entry);
-        }
-        true
-    }
-
-    fn flag_token_stream_strings(&mut self, stream: &proc_macro2::TokenStream, kind: &str) {
-        let mut tokens = stream.clone().into_iter().peekable();
-        while let Some(tt) = tokens.next() {
-            match tt {
-                TokenTree::Group(g) => self.flag_token_stream_strings(&g.stream(), kind),
-                TokenTree::Literal(lit) => {
-                    if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
-                        // Only keys in the CLI payloads, never the values.
-                        if kind == "hardcoded string in macro `json`!"
-                            && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
-                            && matches!(
-                                (self.path, s.value().as_str()),
-                                ("views/import_sheet.rs", "path" | "title" | "participants")
-                                    | (
-                                        "views/import_sheet/transcript.rs",
-                                        "transcript" | "out" | "format" | "timestamps" | "path"
-                                    )
-                                    | ("views/setup/mod.rs", "emails" | "people_file" | "manifest")
-                                    | ("views/library/pages.rs", "query" | "person")
-                                    | ("views/activity/model.rs", "template_name")
-                                    | ("views/people/mod.rs", "query")
-                                    | (
-                                        "views/meeting/mod.rs",
-                                        "fingerprints"
-                                            | "fence"
-                                            | "meeting_id"
-                                            | "speaker_id"
-                                            | "person_id"
-                                            | "model"
-                                    )
-                            )
-                        {
-                            continue;
-                        }
-                        self.check_literal_str(lit.span().start().line, &s.value(), kind);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    found
 }
 
-fn path_last(expr: &Expr) -> Option<String> {
-    if let Expr::Path(p) = expr {
-        p.path.segments.last().map(|s| s.ident.to_string())
-    } else {
-        None
-    }
+fn macro_args(mac: &syn::Macro) -> syn::Result<Punctuated<Expr, Token![,]>> {
+    mac.parse_body_with(Punctuated::parse_terminated)
 }
 
-fn path_tail_two(expr: &Expr) -> Option<String> {
-    let Expr::Path(p) = expr else {
+/// The line of `text`, and its words.
+fn place(text: &syn::LitStr) -> (usize, String) {
+    let value = text.value();
+    let words: Vec<_> = value.split_whitespace().collect();
+    (text.span().start().line, words.join(" "))
+}
+
+/// `name` or `Type::name`, whatever module comes before.
+fn call_name(function: &Expr) -> Option<String> {
+    let Expr::Path(function) = function else {
         return None;
     };
-    let segs: Vec<String> = p
+    let mut names = function
         .path
         .segments
         .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
-    match segs.as_slice() {
-        [.., a, b] => Some(format!("{a}::{b}")),
-        [a] => Some(a.clone()),
-        _ => None,
-    }
+        .rev()
+        .map(|s| s.ident.to_string());
+    let last = names.next()?;
+    Some(match names.next() {
+        Some(owner) if owner.starts_with(char::is_uppercase) => format!("{owner}::{last}"),
+        _ => last,
+    })
 }
 
-fn receiver_looks_like_saving(expr: &Expr) -> bool {
-    match expr {
-        Expr::Field(f) => matches!(&f.member, syn::Member::Named(id) if id == "saving"),
-        Expr::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "saving"),
-        Expr::Reference(r) => receiver_looks_like_saving(&r.expr),
-        _ => false,
-    }
-}
-
-fn receiver_looks_like_path(expr: &Expr) -> bool {
-    let looks_path_ident = |ident: &str| {
-        ident.ends_with("path")
-            || ident.ends_with("dir")
-            || ident.ends_with("root")
-            || ident.ends_with("folder")
-    };
-    match expr {
-        Expr::Call(call) => matches!(
-            path_tail_two(&call.func).as_deref(),
-            Some("Path::new" | "PathBuf::from")
-        ),
-        Expr::Path(p) => p
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| looks_path_ident(&s.ident.to_string())),
-        Expr::Field(f) => {
-            matches!(&f.member, syn::Member::Named(id) if looks_path_ident(&id.to_string()))
-        }
-        Expr::MethodCall(call) => {
-            matches!(
-                call.method.to_string().as_str(),
-                "join" | "to_path_buf" | "as_path" | "parent"
-            ) && receiver_looks_like_path(&call.receiver)
-        }
-        Expr::Reference(r) => receiver_looks_like_path(&r.expr),
-        _ => false,
-    }
-}
-
-fn pat_ident_name(pat: &Pat) -> Option<String> {
-    match pat {
-        Pat::Ident(id) => Some(id.ident.to_string()),
-        Pat::Type(t) => pat_ident_name(&t.pat),
-        _ => None,
-    }
-}
-
-fn expr_is_keystroke_key(expr: &Expr) -> bool {
-    match expr {
-        Expr::MethodCall(call) if call.method == "as_str" && call.args.is_empty() => {
-            expr_is_keystroke_key(&call.receiver)
-        }
-        Expr::Field(field) => {
-            matches!(&field.member, syn::Member::Named(id) if id == "key")
-                && matches!(
-                    &*field.base,
-                    Expr::Field(inner)
-                        if matches!(&inner.member, syn::Member::Named(id) if id == "keystroke")
-                )
-        }
-        _ => false,
-    }
-}
-
-// Core errors expose code(), while CLI errors have a code field.
-fn expr_is_error_code(expr: &Expr) -> bool {
-    let Expr::MethodCall(call) = expr else {
-        return false;
-    };
-    if !call.args.is_empty() {
-        return false;
-    }
-    match (call.method.to_string().as_str(), call.receiver.as_ref()) {
-        ("code", _) => true,
-        ("as_str", Expr::Field(field)) => {
-            matches!(&field.member, syn::Member::Named(id) if id == "code")
-        }
-        _ => false,
-    }
-}
-
-fn control_id(value: &str, prefix: &str) -> bool {
-    value.starts_with(prefix) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-}
-
-// Import arguments, file formats, activity IDs and exact matches against CLI notes.
-#[rustfmt::skip]
-fn import_protocol_literal(path: &str, value: &str, kind: &str) -> bool {
-    match path {
-        "views/import_sheet/transcript.rs" => matches!(value, "import" | "--spec-stdin"
-            | "save-transcript" | "export-transcript" | "--handling" | "transcript.json" | "broscribe-"),
-        "views/import_sheet.rs" => matches!(value,
-            "%Y-%m-%d %H:%M" | "copy" | "reference" | "move"
-            | "import" | "imported" | "show" | "--handling" | "--transcribe-only" | "--kind"
-            | "other-audio" | "--lang" | "--auto-language" | "--date" | "--spec-stdin"
-            | "mp4" | "mov" | "m4v" | "mkv" | "webm" | "json" | "\"format\""
-            | "decode" | "reembed_meetings" | "reembed_unavailable" | "--lang "
-            | "failed" | "issues" | "deleted" | "no_usable_speech" | "missing" | "closing" | "bad_path"
-            | "its recording is not available to re-embed, so it was not resolved" | "meeting "
-            | "hints changed in another manifest" | "the hint evidence of this batch kept changing"
-            | "Entry " | " was copied into the library from BroScribe storage."
-        ) || (kind == "hardcoded format template" && matches!(value, "import-sheet: " | "“ ” is not an email address")),
-        _ => false,
-    }
-}
-
-// Exact date, picker and command values, never the translated captions.
-#[rustfmt::skip]
-fn library_protocol_literal(path: &str, value: &str) -> bool {
-    match path {
-        "views/library/mod.rs" => matches!(value, "start_failed" | "index_repair" | "%Y"
-            | "today" | "week" | "month" | "year"),
-        "views/library/pages.rs" => matches!(value, "index_repair" | "library_changed" | "recording:"
-            | "search" | "--query-stdin" | "--mode" | "auto" | "keyword" | "--prefix" | "--page-size" | "--cursor" | "--app"
-            | "--source" | "recorded" | "imported" | "--since" | "--until" | "--needs-names" | "--has-summary"),
-        _ => false,
-    }
-}
-
-#[rustfmt::skip]
-fn generation_protocol_literal(value: &str) -> bool {
-    matches!(value, "--no-template" | "template:" | "--instructions-stdin" | "llm" | "none" | "consent_required"
-        | "BroScribeGenerationOptions" | "secondary-enter" | "default" | "other" | "model:"
-        | "generate-options" | "generate-options-layer" | "summary-no-provider-title"
-        | "summary-empty" | "credit-instructions-popover" | "credit-instructions-layer" | "credit-instructions-run")
-}
-
-/// Shortcut chords as the config stores them, key names as keycaps show them
-/// (the platform's own key labels, not translated), and the config's
-/// shortcut names in conflict reports.
-fn dictation_shortcut_literal(value: &str, kind: &str) -> bool {
-    if kind == "hardcoded format template" {
-        return value == "F ";
-    }
-    matches!(
-        value,
-        "Fn" | "RightCtrl"
-            | "Option+Space"
-            | "Option+Shift+Space"
-            | "Ctrl+Shift+Space"
-            | "Ctrl+Alt+Space"
-            | "Space"
-            | "Esc"
-            | "Enter"
-            | "Tab"
-            | "Backspace"
-            | "Ctrl"
-            | "Alt"
-            | "Shift"
-            | "Win"
-            | "Ctrl+"
-            | "Option+"
-            | "Shift+"
-            | "Command+"
-            | "hold"
-            | "toggle"
-            | "ai"
-    )
-}
-
-// Deletion preview and retry wire values, CLI arguments and stable control IDs.
-#[rustfmt::skip]
-fn recording_protocol_literal(value: &str) -> bool {
-    matches!(value, "legacy_recording_kept" | "legacy_audio" | "already_absent" | "cannot_inspect" | "override"
-        | "keep" | "deleted" | "library_busy" | "delete_now" | "available" | "retention" | "delete-now"
-        | "--dry-run" | "--record-refusal" | "--yes" | "--expected-recording" | "models" | "list"
-        | "details-delete-recording" | "popover-keep-recording" | "details-keep-recording"
-        | "more-recording-retention" | "meeting-recording-retention" | "popover-retention-write"
-        | "popover-delete-recording" | "--from-other-profile" | "confirm_recording" | "cleanup_not_pending")
-}
-
-// The maintenance report is a projection of CLI JSON. Keep the vocabulary
-// explicit so adjacent text, including expressions in json!(), is checked.
-#[rustfmt::skip]
-fn maintenance_protocol_literal(value: &str, kind: &str) -> bool {
-    if kind == "hardcoded string in macro `json`!" {
-        return matches!(value, "enriched" | "queued" | "failed" | "first_error" | "message" | "skipped_existing"
-            | "retention" | "total" | "meetings" | "people" | "vectors_pruned"
-            | "skipped" | "error" | "vectors_error" | "vectors" | "checks" | "pending");
-    }
-    if kind == "hardcoded format template" {
-        // Dynamic row id and the two verbatim Copy details templates.
-        return matches!(value, "settings-repair-goes- " | "Recording  " | "Processed  .");
-    }
-    control_id(value, "settings-") || matches!(value, "Leftover cleanup"
-            | "index" | "temps" | "deletions" | "identity" | "running" | "auto_named" | "suggested"
-            | "demoted" | "cleared" | "skipped_busy" | "recordings"
-            | "recordings_left_in_place" | "recordings_already_absent"
-            | "recording_files" | "kept_for_live_jobs" | "leftovers_removed"
-            | "enrollment_files_removed" | "due_dates_updated"
-            | "remote_search_provider" | "unreadable" | "unreadable_jobs"
-            | "search_confirmation" | "--expect-search" | "preview_confirmation"
-            | "--expect-preview" | "orphan_temp_files" | "samples_to_remove"
-            | "retention" | "left_in_place" | "check" | "state" | "required" | "clean"
-            | "lifecycle" | "queue" | "error" | "legacy_recording_kept"
-            | "interruption" | "title" | "recording_outcome" | "status"
-            | "agent_notified" | "code" | "message" | "person_id" | "person_name"
-            | "repaired" | "narrowed_since_preview" | "removed" | "samples_removed"
-            | "rechecks_requested" | "readings:" | "library_busy" | "meetings"
-            | "people" | "vectors_pruned" | "pending" | "embedded" | "stale"
-            | "retention_policy_changed" | "pending_deletions" | "pending_discards"
-            | "unpublished_meetings" | "unidentified_folders" | "unaccounted_staged"
-            | "unreadable_deletion_markers" | "unusable_samples"
-            | "unreadable_voiceprints" | "unreadable_live_sidecars" | "due_deletions"
-            | "unreadable_meetings" | "partly_done" | "skipped" | "preview_changed"
-            | "failed")
-}
-
-// CLI argv, JSON keys, diagnostic and the copyable administrator command.
-#[rustfmt::skip]
-fn update_protocol_literal(value: &str) -> bool {
-    control_id(value, "updates-") || matches!(value, "main-update-install" | "main-update-hold" | "main-update-rollback"
-            | "the updater's state couldn't be read"
-            | "broscribe update settings set --spec-stdin" | "stable" | "nightly" | "from" | "to"
-            | "internal" | "install" | "built_in" | "bad_output" | "en" | "progress"
-            | "download" | "update" | "status" | "check" | "discard"
-            | "--expectation-stdin" | "confirm" | "rollback" | "recover" | "settings"
-            | "set" | "--enabled" | "true" | "false" | "--expect-revision"
-            | "--channel" | "-darwin" | "--expect-feed-scope" | "not_configured"
-            | "cancelled" | "handed_off" | "not_running" | "recording_active")
-}
-
-// Match only the wire values and control IDs in each Settings view.
-// A label in the same expression still goes through the copy gate.
-#[rustfmt::skip]
-fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str) -> bool {
-    if path == "views/settings/providers.rs" {
-        return matches!(value, "agy-cli" | "gemini-cli" | " broscribe:default" | " broscribe:other"
-            | "llm" | "text_embedding" | "none" | "providers" | "list" | "prefer" | "models"
-            | "configure" | "enable" | "disable" | "test" | "set-key" | "delete-key" | "set-model"
-            | "--model" | "--default" | "--base-url" | "--expect-origin" | "--accept"
-            | "openai-compatible-http" | "local" | "cloud" | "cli"
-            | "model" | "message" | "detail" | "inference" | "inference error: " | " returned "
-            | "an unusable reply (" | "a vector of 0 values" | "internal" | "invalid_input" | "invalid input: "
-            | "consent_required" | "consent required: " | "the provider server changed; review its consent again")
-            || (kind == "hardcoded format template" && matches!(value, "provider-consent-result- " | "provider-key-result- " | "provider-result- "));
-    }
-    if path == "views/settings/templates.rs" {
-        return matches!(value, "id" | "name" | "description" | "body" | "enrich" | "set" | "clear" | "template_changed" | "already_exists"
-            | "templates" | "edit" | "new" | "--stdin" | "auto" | "add" | "remove" | "--expect" | "template" | "reset" | "delete")
-            || (kind == "hardcoded format template" && matches!(value," -copy" | " -copy- "));
-    }
-    let agents = path == "views/settings/agents.rs";
-    if kind == "hardcoded string in macro `json`!" {
-        return if agents {
-            matches!(value, "mcpServers" | "broscribe" | "command" | "args" | "mcp")
-                || (function == "save_tools" && matches!(value, "expected_enabled" | "tools"))
-        } else {
-            matches!(value, "calendar_ids" | "targets" | "target")
-        };
-    }
-    if agents {
-        return matches!((function, value),
-            ("", "agents" | "skill:" | "link" | "ours" | "other" | "foreign" | "unsupported"
-                | "already_exists" | "timed out" | "mcp-tools" | "gemini" | "setting:skill_enabled"
-                | "current" | "outdated" | "missing" | "copy" | "more_than_40_tools"
-                | "more_than_128_tools" | "not_found" | "agent_command_failed" | "mcp_tools_changed"
-                | "enable" | "disable" | "register" | "unregister")
-            | ("parse_tools_summary_value" | "parse_tools_report",
-                "preset" | "enabled_count" | "total_count" | "tokens" | "defaulted_from_upgrade")
-            | ("parse_tools_report", "groups" | "enabled_tools" | "warnings" | "unknown_tools" | "mcp_enabled")
-            | ("parse_status", "path" | "state" | "link" | "skill_enabled" | "mcp"))
-            || (kind == "hardcoded format template"
-                && ((function == "mcp_command" && value.trim() == "mcp")
-                    || (function == "mcp_agent_selector" && value == "mcp-agent- ")));
-    }
-    matches!(value,
-        "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
-        | "grant-account" | "reconnect-account"
-        | "--attempt" | "--generation" | "--selection-generation" | "--account" | "--permission"
-        | "--yes" | "--spec-stdin" | "--revoke-at-google" | "--client-id" | "--client-secret-stdin"
-        | "--clear-client-secret" | "sync" | "conditional_access_blocked" | "io" | "directory"
-        | "people-read" | "shared_calendars" | "microsoft365_groups"
-        | "https://myaccount.google.com/permissions" | "http://127.0.0.1" | "http://localhost"
-        | "client_id" | "config.toml" | "workspace" | "broscribe integrations setup google --client-secret-stdin"
-        | "native-disconnect" | "integration-revoke-open-google"
-        | "integration-login-google" | "integration-login-microsoft-graph" | "choose" | "more")
-}
-
-fn is_str_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))
-}
-
-// Protocol data can be borrowed or converted to String/OsString at the call site.
-fn string_value(expr: &Expr) -> Option<String> {
-    string_literal(expr).map(syn::LitStr::value)
-}
-
-fn string_literal(expr: &Expr) -> Option<&syn::LitStr> {
-    match expr {
-        Expr::Lit(syn::ExprLit {
-            lit: Lit::Str(s), ..
-        }) => Some(s),
-        Expr::Reference(r) => string_literal(&r.expr),
-        Expr::Paren(p) => string_literal(&p.expr),
-        Expr::MethodCall(call)
-            if call.args.is_empty()
-                && (call.method == "into"
-                    || call.method == "to_owned"
-                    || call.method == "to_string") =>
-        {
-            string_literal(&call.receiver)
-        }
-        _ => None,
-    }
-}
-
-// Accepted only as inputs to the named protocol operations, so the same
-// words still fail the gate inside .child(), .label() and accessible names.
-#[rustfmt::skip]
-fn protocol_input(path: &str, operation: &str, arg: &Expr) -> bool {
-    if !path.starts_with("views/activity/") && !path.starts_with("ui/kit/")
-        && !matches!(path, "jobs.rs" | "daemon.rs" | "launch.rs" | "menu.rs" | "watch.rs" | "ui/format.rs"
-            | "i18n.rs" | "jobs/activity.rs" | "generation.rs" | "notify.rs" | "views/setup/mod.rs"
-            | "views/settings/mod.rs" | "views/library/render.rs" | "model_catalog.rs" | "state.rs")
-    {
-        return false;
-    }
-    // Optional codes arrive in comparisons or in the permission request.
-    if let Expr::Call(call) = arg
-        && matches!(operation, "compare" | "refresh_permissions")
-        && path_last(&call.func).as_deref() == Some("Some") && call.args.len() == 1
-    {
-        return matches!((path, operation, string_value(&call.args[0]).as_deref()),
-            ("views/setup/mod.rs", "compare", Some("confirmation_unconfirmed"))
-            | ("views/setup/mod.rs", "refresh_permissions", Some("microphone" | "system_audio"))
-            | ("views/settings/mod.rs", "compare", Some("speaker_embedding")));
-    }
-    let Some(value) = string_value(arg) else { return false };
-    matches!((path, operation, value.as_str()),
-        ("i18n.rs", "compare", "n")
-        | ("views/library/render.rs", "compare", "custom" | "oldest" | "index_repair" | "clear-library-filters")
-        | ("ui/format.rs", "eq_ignore_ascii_case", "auto")
-        | ("watch.rs", "ends_with", "-shm")
-        | ("menu.rs", "strip_prefix", "prompt:")
-        | ("daemon.rs", "strip_prefix", "Agent protocol " | "protocol version ")
-        | ("daemon.rs", "split_once", "this side speaks ")
-        | ("jobs.rs", "compare", "consent_required" | "cancelled" | "io")
-        | ("jobs.rs", "contains", "timed out")
-        | ("jobs.rs", "strip_prefix", "invalid input: " | "consent required: " | "loading the models failed: ")
-        | ("jobs.rs", "rsplit_once", "(os error ")
-        | ("jobs.rs", "get", "error")
-        | ("jobs.rs", "prefix", "broscribe-removal-")
-        | ("jobs.rs", "join", "report.json")
-        | ("jobs.rs", "name", "queue-worker-reader" | "queue-worker-progress" | "cli-input" | "cli-output" | "cli-stderr")
-        | ("launch.rs", "debug_struct", "AppInstance")
-        | ("launch.rs", "ok_or", "Unknown BroScribe taskbar action")
-        | ("ui/kit/date_field.rs", "format", "%m/%d/%Y" | "%d/%m/%Y")
-        | ("ui/kit/focus_scroll.rs", "aria_keyshortcuts", "ArrowUp ArrowDown PageUp PageDown Home End")
-        | ("ui/kit/list_tab.rs", "compare", "tab")
-        | ("model_catalog.rs", "compare", "cancelled" | "selection_changed" | "model_cache_has_other_files" | "ocr")
-        | ("model_catalog.rs", "push", "--require-installed" | "--allow-unverified-license")
-        | ("state.rs", "compare", "started" | "waiting")
-        | ("state.rs", "get", "baseline")
-        | ("views/settings/mod.rs", "compare", "asr" | "text_embedding" | "not_a_library")
-        | ("views/settings/mod.rs", "remove", "retention" | "retention-days" | "library" | "word-list")
-        | ("views/settings/mod.rs", "contains", "language")
-        | ("views/settings/mod.rs", "count", "recordings" | "bytes" | "kept_for_live_jobs" | "kept_for_live_jobs_bytes"
-            | "enrollment_files_removed" | "unreadable" | "unreadable_people" | "recordings_left_in_place" | "recording_files")
-        | ("views/setup/mod.rs", "compare", "short_speech" | "low_level" | "sample.wav")
-        | ("views/setup/mod.rs", "get", "confirmation")
-        | ("views/setup/mod.rs", "permission_state", "microphone" | "system_audio")
-        | ("views/setup/mod.rs", "push", "--confirm-file" | "--report-unconfirmed" | "--session"
-            | "--keep-as-enrollment" | "--device" | "--spec-stdin" | "--lang" | "--save-as-meeting")
-        | ("generation.rs", "strip_suffix", " (stale_transcript)")
-        | ("generation.rs", "strip_prefix", "queue:")
-        | ("generation.rs", "ends_with", " was interrupted; nothing was saved")
-        | ("notify.rs", "compare", "__post_failed" | "__denied" | "not_found")
-        | ("notify.rs", "starts_with", "failed-")
-        | ("notify.rs", "get", "integration" | "recording_session" | "meeting_id")
-        | ("views/activity/actions.rs", "compare", "--attempt" | "--yes" | "--instructions-stdin" | "pending" | "playback-cache")
-        | ("views/activity/actions.rs", "starts_with", "queue:" | "setup-model-download:" | "setup-linux-ocr-download:")
-        | ("jobs/activity.rs", "starts_with", "queue:")
-        | ("views/activity/receipts.rs", "split_once", "{n}")
-        | ("views/activity/actions.rs", "get", "pending")
-        | ("views/activity/actions.rs" | "views/activity/model.rs", "starts_with", "daemon-recording:")
-        | ("views/activity/actions.rs" | "views/activity/model.rs", "strip_prefix", "import-sheet:")
-        | ("views/activity/model.rs", "compare", "--session" | "template" | "another language" | "In progress" | "and transcribing a recording"
-            | "Waiting to retry" | "Waiting for the previous worker to release the job" | "Stopped" | "Done")
-        | ("views/activity/model.rs", "starts_with", "cleanup-session:" | "discard-result:" | "daemon-discard:" | "daemon-issue:" | "retention after completion failed: ")
-        | ("views/activity/model.rs", "strip_prefix", "Running " | "Translating to " | "Importing ")
-        | ("views/activity/model.rs", "ends_with", "% complete"))
-}
-
-// Keep the exception on the declaration, including the wire text used to
-// recognize stale edits. A matching sentence in a label is still a failure.
-#[rustfmt::skip]
-fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
-    // Localized date tables, language autonyms and permitted CLI commands.
-    let name = item.ident.to_string();
-    let value = string_value(&item.expr);
-    if matches!((path, name.as_str()),
-        ("ui/format.rs", "LANGUAGE_NAMES" | "EN" | "PT" | "FR") | ("jobs.rs", "OPERATIONS"))
-        && matches!(item.expr.as_ref(), Expr::Array(_) | Expr::Reference(_))
-    {
-        return true;
-    }
-    // Settings › Dictation's save-progress keys, one per section.
-    if path == "views/settings/dictation.rs"
-        && name.chars().all(|c| c.is_ascii_uppercase())
-        && value.as_ref().is_some_and(|s| s.starts_with("dictation-"))
-    {
-        return true;
-    }
-    if path == "ui/assets.rs" && value.as_ref().is_some_and(|s| s.starts_with("brand/") && s.ends_with(".svg")) {
-        return true;
-    }
-    matches!((path, name.as_str(), value.as_deref()),
-        ("ui/assets.rs", "APP_ID", Some("org.broscribe.BroScribe"))
-        | ("ui/chrome.rs", "BAR" | "DRAG" | "DRAG_STATE" | "TITLE" | "CONTENT" | "MINIMIZE" | "MAXIMIZE" | "CLOSE",
-            Some("window-bar" | "window-bar-drag" | "window-bar-drag-state" | "window-title"
-                | "window-content" | "window-minimize" | "window-maximize" | "window-close"))
-        | ("ui/fonts.rs", "SANS" | "DISPLAY", Some("Inter" | "Manrope"))
-        | ("ui/theme.rs", "LIGHT" | "DARK" | "LIGHT_CONTRAST" | "DARK_CONTRAST",
-            Some("BroScribe Light" | "BroScribe Dark" | "BroScribe Light (more contrast)" | "BroScribe Dark (more contrast)"))
-        | ("daemon.rs", "AGENT_UNREACHABLE" | "AGENT_UNCERTAIN" | "CAPTURE_FAILED" | "AGENT_NOT_OPERATIONAL",
-            Some("daemon_unavailable" | "uncertain" | "capture_failed" | "agent_not_operational"))
-        | ("ui_state.rs", "FILE_NAME", Some("ui-state.json"))
-        | ("launch.rs", "MAINTENANCE_DISABLE_COMMAND", Some("broscribe maintenance disable"))
-        | ("jobs.rs", "CLI_BIN_ENV" | "CLI_BIN_NAME", Some("BROSCRIBE_CLI_BIN" | "broscribe"))
-        | ("jobs.rs", "SETTINGS_FILE_UNREADABLE" | "LIBRARY_SOURCE_REFUSED", Some(_))
-        | ("ui/kit/list_tab.rs", "CONTEXT", Some("KitList"))
-        | ("ui/kit/menu.rs", "CONTEXT", Some("KitMenu"))
-        | ("ui/kit/menu.rs", "MENU_ID", Some("kit-menu"))
-        | ("ui/select.rs", "AUTO_LANGUAGE_TAG", Some("auto"))
-        | ("model_catalog.rs", "ROLE_VAD", Some("vad"))
-        | ("model_catalog.rs", "ROLE_ASR", Some("asr"))
-        | ("model_catalog.rs", "ROLE_DIARIZATION", Some("diarization"))
-        | ("model_catalog.rs", "ROLE_SPEAKER_EMBEDDING", Some("speaker_embedding"))
-        | ("model_catalog.rs", "ROLE_LIVE", Some("live"))
-        | ("model_catalog.rs", "ROLE_TEXT_EMBEDDING", Some("text_embedding"))
-        | ("model_catalog.rs", "INSTALLED", Some("installed"))
-        | ("model_catalog.rs", "MISSING", Some("missing"))
-        | ("model_catalog.rs", "CORRUPT_PREFIX", Some("corrupt:"))
-        | ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
-        | ("views/settings/mod.rs", "PREFERRED_LANGUAGES_CONTROL", Some("preferred-languages"))
-        | ("views/setup/mod.rs", "ASSISTANT_DONE", Some("assistant"))
-        | ("views/setup/mod.rs", "LANGUAGES_STEP", Some("languages"))
-        | ("views/setup/mod.rs", "CAPTURE_DIR", Some("setup-capture"))
-        | ("views/setup/mod.rs", "LINUX_OCR_NAME", Some("Ocrs Tile OCR (Linux)"))
-        | ("notify.rs", "RECORD", Some("record"))
-        | ("notify.rs", "IGNORE", Some("ignore"))
-        | ("notify.rs", "OPEN", Some("open"))
-        | ("notify.rs", "DISMISS", Some("dismiss"))
-        | ("notify.rs", "CAPTION_TIP", Some("caption-tip"))
-        | ("notify.rs", "MENU_REFUSAL_PREFIX", Some("menu-command-unavailable-"))
-        | ("notify.rs", "GENERATION_PREFIX", Some("generation-"))
-        | ("notify.rs", "REAUTH_PREFIX", Some("integration-reauth-"))
-        | ("notify.rs", "BROWSER_CALL_PREFIX", Some("browser-call-"))
-        | ("notify.rs", "MAIN_WINDOW_CLOSED", Some("window-closed"))
-        | ("notify.rs", "PANEL_CLOSED_WHILE_RECORDING", Some("still-recording"))
-        | ("notify.rs", "UPDATE_AVAILABLE_PREFIX", Some("update-available-"))
-        | ("notify.rs", "FINAL_PREFIX", Some("final-"))
-        | ("jobs.rs", "TRANSCRIPT_EDIT_CHANGED", Some("the transcript changed; reload"))
-        | ("views/review/mod.rs", "WAITING_ROW", Some("review-row"))
-        | ("views/review/mod.rs", "DISMISSED_ROW", Some("review-dismissed"))
-        | ("views/review/mod.rs", "PREVIEW_SAMPLE_PREFIX", Some("identify/"))
-        | ("views/review/focus.rs", "REFERENCE_PREFIX", Some("identify-reference/"))
-        | ("views/activity/model.rs", "CLEANUP_ROW", Some("cleanup-"))
-        | ("views/activity/model.rs", "WORKER_STARTING_ROW", Some("worker-starting"))
-        | ("views/review/focus/waveform.rs", "STOP", Some("review sample waveform complete"))
-        | ("views/meeting/mod.rs", "VOICE_REVIEW_LINE_PREFIX", Some("voice-review-line-"))
-        | ("views/meeting/mod.rs", "REFERENCE_VOICE_PREFIX", Some("reference-voice-"))
-        | ("views/meeting/saved_transcript.rs", "EDIT_PREVIEW_KEY", Some("edit-preview-line"))
-        | ("views/meeting/saved_transcript.rs", "SPLIT_PREVIEW_FIRST_KEY", Some("split-preview-first"))
-        | ("views/meeting/saved_transcript.rs", "SPLIT_PREVIEW_SECOND_KEY", Some("split-preview-second")))
-}
-
-// Stable control IDs and service refusals classified by code before rendering.
-#[rustfmt::skip]
-fn protocol_field(path: &str, owner: Option<&str>, field: &syn::FieldValue) -> bool {
-    let Some("Service" | "Marker" | "SampleKeyboard" | "SystemCheckSpec" | "UseModelRequest" | "Self") = owner else { return false };
-    let syn::Member::Named(name) = &field.member else { return false };
-    if path == "ui/kit.rs" && owner == Some("Self") && name == "headings"
-        && let Expr::Array(ids) = &field.expr {
-        return ids.elems.iter().all(|id| matches!(string_value(id).as_deref(), Some("what-goes" | "what-changes" | "what-stays")));
-    }
-    let Some(value) = string_value(&field.expr) else { return false };
-    matches!((path, owner, name.to_string().as_str(), value.as_str()),
-        ("ui/kit.rs", Some("Self"), "irreversible_id", "confirmation-irreversible")
-        | ("state.rs", Some("Self"), "code", "cancelled")
-        | ("state.rs", Some("Self"), "user_text", "Settings reload was cancelled.")
-        | ("views/settings/mod.rs", Some("SystemCheckSpec"), "id", "microphone" | "system_audio" | "accessibility" | "notifications")
-        | ("views/settings/mod.rs", Some("Service"), "code", "cancelled" | "not_a_library")
-        | ("views/settings/mod.rs", Some("Service"), "message", "superseded")
-        | ("views/setup/mod.rs", Some("UseModelRequest"), "role", "asr")
-        | ("views/actions/data.rs", Some("Service"), "code", "actions_index_missing" | "action_changed")
-        | ("views/actions/data.rs", Some("Service"), "message",
-            "The library index is missing or incomplete." | "The action changed."
-            | "This action item changed. Check its current status and try again.")
-        | ("views/review/identity.rs", Some("Service"), "code",
-            "review_selection_changed" | "review_pending_merge_changed" | "review_duplicate_changed")
-        | ("views/review/mod.rs", Some("Service"), "code", "review_suggestion_changed")
-        | ("views/meeting/history.rs", Some("Service"), "code", "meeting_edit_changed")
-        | ("views/meeting/history.rs", Some("Service"), "message", "The edited value changed.")
-        | ("views/meeting/mod.rs", Some("Service"), "code",
-            "review_suggestion_changed" | "review_profile_changed" | "identity_edit_changed")
-        | ("views/meeting/mod.rs", Some("Service"), "message",
-            "The suggestion changed; review it again."
-            | "Your profile changed. Choose the voice again."
-            | "The identification changed. Check it again."
-            | "the player was taken over")
-        | ("views/meeting/saved_transcript.rs", Some("Marker"), "icon",
-            "icons/bookmark.svg" | "icons/sticky-note.svg")
-        | ("views/meeting/speakers.rs", Some("SampleKeyboard"), "context", "SpeakerList"))
-}
-
-fn is_keystroke_literal(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Lit(lit)
-            if matches!(
-                &lit.lit,
-                Lit::Str(s) if !s.value().is_empty() && s.value().is_ascii() && !s.value().chars().any(char::is_whitespace)
-            )
-    )
-}
-
-fn expr_attrs(expr: &Expr) -> Option<&[syn::Attribute]> {
-    match expr {
-        Expr::Array(e) => Some(&e.attrs),
-        Expr::Assign(e) => Some(&e.attrs),
-        Expr::Async(e) => Some(&e.attrs),
-        Expr::Binary(e) => Some(&e.attrs),
-        Expr::Block(e) => Some(&e.attrs),
-        Expr::Break(e) => Some(&e.attrs),
-        Expr::Call(e) => Some(&e.attrs),
-        Expr::Cast(e) => Some(&e.attrs),
-        Expr::Closure(e) => Some(&e.attrs),
-        Expr::Const(e) => Some(&e.attrs),
-        Expr::Continue(e) => Some(&e.attrs),
-        Expr::Field(e) => Some(&e.attrs),
-        Expr::ForLoop(e) => Some(&e.attrs),
-        Expr::Group(e) => Some(&e.attrs),
-        Expr::If(e) => Some(&e.attrs),
-        Expr::Index(e) => Some(&e.attrs),
-        Expr::Let(e) => Some(&e.attrs),
-        Expr::Lit(e) => Some(&e.attrs),
-        Expr::Loop(e) => Some(&e.attrs),
-        Expr::Macro(e) => Some(&e.attrs),
-        Expr::Match(e) => Some(&e.attrs),
-        Expr::MethodCall(e) => Some(&e.attrs),
-        Expr::Paren(e) => Some(&e.attrs),
-        Expr::Path(e) => Some(&e.attrs),
-        Expr::Range(e) => Some(&e.attrs),
-        Expr::Reference(e) => Some(&e.attrs),
-        Expr::Repeat(e) => Some(&e.attrs),
-        Expr::Return(e) => Some(&e.attrs),
-        Expr::Struct(e) => Some(&e.attrs),
-        Expr::Try(e) => Some(&e.attrs),
-        Expr::Tuple(e) => Some(&e.attrs),
-        Expr::Unary(e) => Some(&e.attrs),
-        Expr::Unsafe(e) => Some(&e.attrs),
-        Expr::While(e) => Some(&e.attrs),
-        Expr::Yield(e) => Some(&e.attrs),
-        _ => None,
-    }
-}
-
-impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
-    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
-
-    fn visit_abi(&mut self, _: &'ast syn::Abi) {}
-
-    fn visit_expr(&mut self, expr: &'ast Expr) {
-        if expr_attrs(expr).is_some_and(test_only) {
-            return;
-        }
-        visit::visit_expr(self, expr);
-    }
-
-    fn visit_item(&mut self, item: &'ast Item) {
-        let attrs = match item {
-            Item::Const(i) => Some(&i.attrs),
-            Item::Enum(i) => Some(&i.attrs),
-            Item::ExternCrate(i) => Some(&i.attrs),
-            Item::Fn(i) => Some(&i.attrs),
-            Item::ForeignMod(i) => Some(&i.attrs),
-            Item::Impl(i) => Some(&i.attrs),
-            Item::Macro(i) => Some(&i.attrs),
-            Item::Mod(i) => Some(&i.attrs),
-            Item::Static(i) => Some(&i.attrs),
-            Item::Struct(i) => Some(&i.attrs),
-            Item::Trait(i) => Some(&i.attrs),
-            Item::TraitAlias(i) => Some(&i.attrs),
-            Item::Type(i) => Some(&i.attrs),
-            Item::Union(i) => Some(&i.attrs),
-            Item::Use(i) => Some(&i.attrs),
-            _ => None,
-        };
-        if attrs.is_some_and(|a| test_only(a)) {
-            return;
-        }
-        // Only Step::id returns the saved step names. Check every other method.
-        if self.path == "views/setup/mod.rs"
-            && let Item::Impl(block) = item
-            && type_name(&block.self_ty).as_deref() == Some("Step")
-        {
-            for member in &block.items {
-                if let syn::ImplItem::Fn(method) = member
-                    && method.sig.ident == "id"
-                {
-                    self.visit_allowlisted_block(&method.block);
-                } else {
-                    self.visit_impl_item(member);
+impl AppCopy<'_> {
+    /// Reports the literals `expr` can show.
+    fn shown(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Lit(expr) => {
+                if let Lit::Str(text) = &expr.lit {
+                    self.shown_literal(text);
                 }
             }
-            return;
-        }
-        // Each entry is either a wire value or an ID followed by localized keys.
-        if let Item::Const(c) = item
-            && let Expr::Array(items) = c.expr.as_ref()
-            && matches!(
-                (self.path, c.ident.to_string().as_str()),
-                ("ui/select.rs", "AUTOMATIC_SEARCH_TERMS")
-                    | ("views/settings/mod.rs", "MODEL_ROLES")
-                    | (
-                        "views/setup/mod.rs",
-                        "DETECT_POLICIES" | "VOICE_LANGUAGES" | "SETUP_LABELS" | "ECHO_HANDLINGS"
-                    )
-            )
-        {
-            for entry in &items.elems {
-                self.visit_allowlisted_string_expr(entry);
+            Expr::Macro(expr)
+                if expr.mac.path.is_ident("format") || expr.mac.path.is_ident("vec") =>
+            {
+                if let Ok(args) = macro_args(&expr.mac) {
+                    args.iter().for_each(|arg| match arg {
+                        Expr::Assign(named) => self.shown(&named.right),
+                        arg => self.shown(arg),
+                    });
+                }
             }
-            return;
-        }
-        if let Item::Const(c) = item
-            && protocol_constant(self.path, c)
-        {
-            return;
-        }
-        if self.path == "views/panel/mod.rs"
-            && matches!(item, Item::Const(c) if c.ident == "OVERLAY_NOTICE_ID")
-        {
-            return;
-        }
-        if self.path == "ui/keymap.rs"
-            && let Item::Const(c) = item
-            && matches!(
-                c.ident.to_string().as_str(),
-                "STARTUP_ERROR" | "TRANSIENT_EDITORS" | "CANCELABLE_SURFACE"
-            )
-        {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        let attrs = match item {
-            syn::ImplItem::Const(i) => Some(&i.attrs),
-            syn::ImplItem::Fn(i) => Some(&i.attrs),
-            syn::ImplItem::Type(i) => Some(&i.attrs),
-            syn::ImplItem::Macro(i) => Some(&i.attrs),
-            _ => None,
-        };
-        if attrs.is_some_and(|a| test_only(a)) {
-            return;
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        match stmt {
-            Stmt::Local(l) if test_only(&l.attrs) => return,
-            Stmt::Macro(m) if test_only(&m.attrs) => return,
+            Expr::Array(expr) => expr.elems.iter().for_each(|text| self.shown(text)),
+            Expr::Reference(expr) => self.shown(&expr.expr),
+            Expr::Paren(expr) => self.shown(&expr.expr),
+            Expr::Closure(expr) => self.shown(&expr.body),
+            Expr::Block(expr) => self.last_shown(&expr.block),
+            Expr::If(expr) => {
+                self.last_shown(&expr.then_branch);
+                if let Some((_, other)) = &expr.else_branch {
+                    self.shown(other);
+                }
+            }
+            Expr::Match(expr) => expr.arms.iter().for_each(|arm| self.shown(&arm.body)),
+            Expr::Binary(expr) if matches!(expr.op, BinOp::Add(_)) => {
+                self.shown(&expr.left);
+                self.shown(&expr.right);
+            }
+            Expr::Call(call) => {
+                if let Some("SharedString::from" | "SharedString::new" | "String::from" | "Some") =
+                    call_name(&call.func).as_deref()
+                {
+                    call.args.iter().for_each(|arg| self.shown(arg));
+                }
+            }
+            Expr::MethodCall(call) => {
+                match call.method.to_string().as_str() {
+                    // A condition.
+                    "then" | "then_some" => {}
+                    "and_then" | "clone" | "into" | "map" | "map_or" | "map_or_else" | "or"
+                    | "or_else" | "to_owned" | "to_string" | "unwrap_or" | "unwrap_or_else" => {
+                        self.shown(&call.receiver);
+                    }
+                    _ => return,
+                }
+                call.args.iter().for_each(|arg| self.shown(arg));
+            }
+            Expr::Path(path) => {
+                if let Some(at) = bound(&self.values, &path.path) {
+                    // Only what was bound before: `let name = name.into();`.
+                    let later = self.values.split_off(at);
+                    self.shown(&later[0].1);
+                    self.values.extend(later);
+                }
+            }
             _ => {}
         }
-        visit::visit_stmt(self, stmt);
     }
 
-    fn visit_item_fn(&mut self, func: &'ast syn::ItemFn) {
-        if test_only(&func.attrs) {
-            return;
-        }
-        if matches!(
-            (self.path, func.sig.ident.to_string().as_str()),
-            (
-                "views/review/identity_checks.rs",
-                "group_id" | "naming_id" | "check_prefix"
-            ) | (
-                "views/activity/model.rs",
-                "group_band_id" | "button_element_id"
-            ) | ("views/today/render/next.rs", "join_id" | "guest_id")
-                | ("model_catalog.rs", "normalize_lang_tag")
-                | ("i18n.rs", "component_tag")
-                | ("ui_state.rs", "display_key")
-        ) {
-            self.visit_allowlisted_block(&func.block);
-            return;
-        }
-        let prev = std::mem::replace(&mut self.function, func.sig.ident.to_string());
-        visit::visit_item_fn(self, func);
-        self.function = prev;
-    }
-
-    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
-        if test_only(&method.attrs) {
-            return;
-        }
-        if matches!(
-            (self.path, method.sig.ident.to_string().as_str()),
-            (
-                "ui/kit/date_field.rs" | "ui/kit/list_tab.rs" | "ui.rs",
-                "id"
-            ) | ("ui/kit.rs", "glyph_path")
-                | ("ui_state.rs", "key")
-                | ("menu.rs", "as_str" | "id" | "tray_word")
-        ) {
-            self.visit_allowlisted_block(&method.block);
-            return;
-        }
-        if (self.path == "ui/sidebar.rs" && method.sig.ident == "icon_selector")
-            || (matches!(self.path, "ui/sidebar.rs" | "views/search/render.rs")
-                && method.sig.ident == "id")
+    fn shown_literal(&mut self, text: &syn::LitStr) {
+        let words = strip_placeholders(&text.value());
+        if words.contains(char::is_alphabetic) && words.trim_matches([' ', '-', '—']) != "BroScribe"
         {
-            return;
+            self.shown.insert(place(text));
         }
-        let prev = std::mem::replace(&mut self.function, method.sig.ident.to_string());
-        visit::visit_impl_item_fn(self, method);
-        self.function = prev;
     }
 
-    fn visit_item_macro(&mut self, mac: &'ast syn::ItemMacro) {
-        if mac.mac.path.is_ident("macro_rules") || test_only(&mac.attrs) {
-            return;
-        }
-        self.visit_macro(&mac.mac);
-    }
-
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        if let Some(init) = &local.init {
-            match (self.path, pat_ident_name(&local.pat).as_deref()) {
-                ("views/settings/render.rs", Some("suffix"))
-                    if self.function == "speech_card_focus" =>
-                {
-                    self.visit_allowlisted_string_expr(&init.expr);
-                    return;
-                }
-                ("views/library/render.rs", Some("selected_date"))
-                    if self.function == "filter_pickers" =>
-                {
-                    self.visit_allowlisted_string_expr(&init.expr);
-                    return;
-                }
-                ("jobs.rs", Some("kinds"))
-                    if self.function == "stored_error"
-                        && let Expr::Array(kinds) = init.expr.as_ref() =>
-                {
-                    for kind in &kinds.elems {
-                        self.visit_allowlisted_string_expr(kind);
-                    }
-                    return;
-                }
-                ("entry.rs", Some("status"))
-                    if matches!(init.expr.as_ref(), Expr::Match(m)
-                    if matches!(m.expr.as_ref(),Expr::MethodCall(call) if call.method == "authorization")) =>
-                {
-                    self.visit_allowlisted_string_expr(&init.expr);
-                    return;
-                }
-                ("views/speaker_review.rs", Some("play_id"))
-                    if self.function == "sample_buttons" =>
-                {
-                    self.visit_allowlisted_string_expr(&init.expr);
-                    return;
-                }
-                (
-                    "views/people/own_voice.rs"
-                    | "views/people/sections.rs"
-                    | "views/review/live_conflicts.rs",
-                    Some("key"),
-                ) if matches!(init.expr.as_ref(), Expr::MethodCall(call)
-                        if call.method == "into" && matches!(call.receiver.as_ref(), Expr::Macro(m) if m.mac.path.is_ident("format"))) =>
-                {
-                    // Stable sample playback keys, never the clip label.
-                    self.visit_allowlisted_string_expr(&init.expr);
-                    return;
-                }
-                ("views/people/mod.rs", Some("named")) => {
-                    self.visit_i18n_fmt_args(&init.expr);
-                    return;
-                }
+    fn last_shown(&mut self, block: &syn::Block) {
+        let outer = self.values.len();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => self.bind(local),
+                Stmt::Expr(expr, None) => self.shown(expr),
                 _ => {}
             }
         }
-        if test_only(&local.attrs) {
-            return;
+        self.values.truncate(outer);
+    }
+
+    fn bind(&mut self, local: &syn::Local) {
+        let pat = match &local.pat {
+            Pat::Type(typed) => &typed.pat,
+            pat => pat,
+        };
+        if let (Pat::Ident(name), Some(init)) = (pat, &local.init) {
+            self.values
+                .push((name.ident.to_string(), (*init.expr).clone()));
         }
-        if self.path == "views/panel/view/render.rs"
-            && let Some(init) = &local.init
-            && pat_ident_name(&local.pat).is_some_and(|name| {
-                matches!(
-                    name.as_str(),
-                    "id" | "selector"
-                        | "row_id"
-                        | "undo_group_id"
-                        | "grace"
-                        | "controls"
-                        | "open_scope"
-                )
-            })
-        {
-            self.visit_allowlisted_string_expr(&init.expr);
-            return;
-        }
-        if matches!(
-            self.path,
-            "views/search/render.rs" | "views/today/render/now.rs"
-        ) && pat_ident_name(&local.pat).as_deref() == Some("id")
-            && let Some(init) = &local.init
-        {
-            self.visit_allowlisted_string_expr(&init.expr);
-            return;
-        }
-        if self.path == "views/actions/render.rs"
-            && let Some(init) = &local.init
-        {
-            // Generated row identifiers share a tuple with the spoken label.
-            // Only the identifier is exempt. Check the label as usual.
-            if matches!(&local.pat, syn::Pat::Tuple(tuple) if tuple.elems.first().and_then(pat_ident_name).as_deref() == Some("id"))
-                || pat_ident_name(&local.pat)
-                    .is_some_and(|name| matches!(name.as_str(), "id" | "shortcuts"))
-            {
-                self.visit_allowlisted_string_expr(&init.expr);
-                return;
+    }
+
+    fn call(&mut self, name: &str, args: &Punctuated<Expr, Token![,]>) {
+        let own = self.parameters.found.get(&(name.to_owned(), args.len()));
+        for (at, arg) in args.iter().enumerate() {
+            if own.is_some_and(|own| own.contains(&at)) || TOOLKIT_TEXT.contains(&(name, at)) {
+                self.shown(arg);
+            }
+            if CONTROLS.contains(&(name, at)) {
+                let (mut label, mut values) = (arg, &self.values[..]);
+                while let Some(at) = variable(label).and_then(|name| bound(values, name)) {
+                    (label, values) = (&values[at].1, &values[..at]);
+                }
+                ControlKeys(&mut self.control_keys).visit_expr(label);
             }
         }
-        if self.function == "shortcuts"
-            && let Some(ident) = pat_ident_name(&local.pat)
-            && matches!(
-                ident.as_str(),
-                "main" | "outside_input" | "playback" | "delete_meeting"
-            )
-            && let Some(init) = &local.init
-        {
-            self.visit_allowlisted_string_expr(&init.expr);
-            return;
+    }
+}
+
+impl<'ast> Visit<'ast> for AppCopy<'_> {
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+
+    /// The constants come first: one can stand below its use.
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        let constant = |item: &&syn::Item| matches!(item, syn::Item::Const(_));
+        let (constants, rest): (Vec<_>, Vec<_>) = file.items.iter().partition(constant);
+        constants
+            .into_iter()
+            .chain(rest)
+            .for_each(|item| self.visit_item(item));
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_mod(self, item);
         }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_impl(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_impl_item_fn(self, item);
+        }
+    }
+
+    /// Forgets the names bound in the block.
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let outer = self.values.len();
+        visit::visit_block(self, block);
+        self.values.truncate(outer);
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_const(self, item);
+            self.values
+                .push((item.ident.to_string(), (*item.expr).clone()));
+        }
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
         visit::visit_local(self, local);
+        self.bind(local);
     }
 
-    fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
-        // Stable key bindings and element ID suffixes, never the text they accompany.
-        if self.path.starts_with("ui/kit") && tuple.elems.len() == 2 {
-            let first = &tuple.elems[0];
-            let second = &tuple.elems[1];
-            if self.path == "ui/kit.rs" {
-                match (
-                    string_value(first).as_deref(),
-                    string_value(second).as_deref(),
-                ) {
-                    (Some("cmd-]"), Some("cmd-[")) | (Some("ctrl-]"), Some("ctrl-[")) => return,
-                    (Some("tab" | "shift-tab"), _) => return self.visit_expr(second),
-                    _ => {}
-                }
-            }
-            if matches!(
-                (self.path, string_value(second).as_deref()),
-                ("ui/kit/focus_scroll.rs", Some("tab" | "reveal"))
-                    | ("ui/kit/layers.rs", Some("layer"))
-            ) {
-                self.visit_expr(first);
-                return;
-            }
-        }
-        // Forget kind, button ID, note ID, then the two captions and focus handle.
-        if self.path == "views/people/sections.rs"
-            && tuple.elems.len() == 6
-            && matches!(
-                path_tail_two(&tuple.elems[0]).as_deref(),
-                Some("ForgetKind::Voice" | "ForgetKind::Person")
-            )
-        {
-            for arg in tuple.elems.iter().skip(3) {
-                self.visit_expr(arg);
-            }
-            return;
-        }
-        // A control's ID may precede its name and sort hint. Check the
-        // remaining members even when the first is a known selector.
-        if let Some(Expr::Lit(l)) = tuple.elems.first()
-            && let Lit::Str(s) = &l.lit
-            && matches!(
-                (self.path, s.value().as_str()),
-                (
-                    "views/meeting/overview.rs",
-                    "sort-action-owner" | "sort-action-due"
-                ) | ("views/meeting/mod.rs", "voice-review-other")
-                    | (
-                        "views/setup/mod.rs",
-                        "setup-linux-ocr-download" | "setup-model-download" | "voice" | "needed"
-                    )
-                    | ("views/today/render/next.rs", "auto" | "ask" | "never")
-                    | (
-                        "views/library/render.rs",
-                        "person" | "tag" | "app" | "source" | "date" | "count"
-                    )
-                    | (
-                        "views/panel/view/render.rs",
-                        "track-explanation" | "recording-details-scroll" | "live-page-scroll"
-                    )
-            )
-        {
-            for elem in tuple.elems.iter().skip(1) {
-                self.visit_expr(elem);
-            }
-            return;
-        }
-        if self.path.starts_with("views/setup/render/")
-            && matches!(tuple.elems.first(), Some(Expr::Lit(l)) if matches!(&l.lit, Lit::Str(s)
-                if s.value().starts_with("setup-welcome-") || matches!(s.value().as_str(),
-                    "setup-model-privacy" | "setup-model-later" | "voice-retry-confirm" | "voice-confirm")))
-        {
-            for elem in tuple.elems.iter().skip(1) {
-                self.visit_expr(elem);
-            }
-            return;
-        }
-        visit::visit_expr_tuple(self, tuple);
-    }
-
-    fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
-        let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
-        for field in &st.fields {
-            if protocol_field(self.path, struct_name.as_deref(), field) {
-                continue;
-            }
-            let panel_id = self.path.starts_with("views/panel/")
-                && match struct_name.as_deref() {
-                    Some("DiscardItemIds") => true,
-                    Some("LiveRowAction") => {
-                        matches!(&field.member, syn::Member::Named(id) if id == "id" || id == "shortcut")
-                    }
-                    Some("CompactIconButton") => {
-                        matches!(&field.member, syn::Member::Named(id) if id == "id")
-                    }
-                    Some("NotificationAction") => {
-                        matches!(&field.member, syn::Member::Named(id) if id == "action")
-                    }
-                    _ => false,
-                };
-            let is_allowed = panel_id
-                || (self.path == "views/setup/mod.rs"
-                    && struct_name.as_deref() == Some("CaptureSample")
-                    && matches!(&field.member, syn::Member::Named(id) if id == "purpose"))
-                || (self.path == "views/activity/actions.rs"
-                    && struct_name.as_deref() == Some("DiscardItemIds"))
-                || (self.path == "views/activity/model.rs"
-                    && struct_name.as_deref() == Some("ActivityItem")
-                    && matches!(&field.member, syn::Member::Named(id) if id == "id"))
-                || (self.path.starts_with("views/setup/render/")
-                    && struct_name.as_deref() == Some("StepAction")
-                    && matches!(&field.member, syn::Member::Named(id) if id == "id"))
-                || (self.path.starts_with("views/review/")
-                    && struct_name.as_deref() == Some("SampleKeyboard")
-                    && matches!(&field.member, syn::Member::Named(id) if id == "context"))
-                || (struct_name.as_deref() == Some("Shortcut")
-                    && matches!(
-                        &field.member,
-                        syn::Member::Named(id) if id == "keys" || id == "context"
-                    ))
-                || (matches!(
-                    struct_name.as_deref(),
-                    Some("NotificationRequest" | "FilterPicker")
-                ) && matches!(&field.member, syn::Member::Named(id) if id == "id"));
-            if is_allowed {
-                self.visit_allowlisted_string_expr(&field.expr);
-            } else {
-                self.visit_expr(&field.expr);
-            }
-        }
-        if let Some(rest) = &st.rest {
-            self.visit_expr(rest);
+    /// A pattern matches a literal; it never shows it.
+    fn visit_pat(&mut self, pat: &'ast Pat) {
+        if !matches!(pat, Pat::Lit(_)) {
+            visit::visit_pat(self, pat);
         }
     }
 
-    // A literal in a match pattern is input. Always check guards and outputs.
-    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if test_only(&arm.attrs) {
-            return;
-        }
-        if let Some((_, guard)) = &arm.guard {
-            self.visit_expr(guard);
-        }
-        self.visit_expr(&arm.body);
-    }
-
-    fn visit_expr_index(&mut self, expr: &'ast syn::ExprIndex) {
-        self.visit_expr(&expr.expr);
-        if matches!(
-            &*expr.index,
-            Expr::Lit(lit)
-                if matches!(
-                    &lit.lit,
-                    Lit::Str(s)
-                        if !s.value().is_empty()
-                            && s.value()
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                )
-        ) {
-            return;
-        }
-        self.visit_expr(&expr.index);
-    }
-
+    /// A comparison reads a literal; `+` joins it to a text.
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
-        if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
-            if (self.path == "views/today/render/now.rs"
-                && matches!(
-                    (
-                        path_last(&expr.left).as_deref(),
-                        string_value(&expr.right).as_deref()
-                    ),
-                    (Some("record"), Some("record"))
-                        | (Some("retry"), Some("retry"))
-                        | (Some("flag"), Some("--session"))
-                ))
-                || protocol_input(self.path, "compare", &expr.right)
-                || (self.path == "views/today/mod.rs"
-                    && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "code"))
-                    && string_value(&expr.right).as_deref() == Some("library_changed"))
-                || (self.path == "views/delete_meeting.rs"
-                    && matches!(
-                        string_value(&expr.right).as_deref(),
-                        Some("deleted" | "dismissed" | "cleanup_pending" | "library_busy")
-                    ))
-                || (self.path == "views/removal_result.rs"
-                    && string_value(&expr.right).as_deref() == Some("wav"))
-                || (self.path == "views/review/identity.rs"
-                    && expr_is_error_code(&expr.left)
-                    && matches!(
-                        string_value(&expr.right).as_deref(),
-                        Some(
-                            "review_selection_changed" | "invalid_input" | "identity_edit_changed"
-                        )
-                    ))
-                || (self.path == "views/meeting/history.rs"
-                    && expr_is_error_code(&expr.left)
-                    && string_value(&expr.right).as_deref() == Some("meeting_edit_changed"))
-                || (self.path == "views/meeting/speakers.rs"
-                    && path_last(&expr.left).as_deref() == Some("key")
-                    && string_value(&expr.right).as_deref() == Some("pagedown"))
-                || (self.path == "views/people/mod.rs"
-                    && matches!(expr.left.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "key"))
-                    && string_value(&expr.right).as_deref() == Some("space"))
-                || (self.path == "views/search/mod.rs"
-                    && path_last(&expr.left).as_deref() == Some("direction")
-                    && string_value(&expr.right).as_deref() == Some("home"))
-                || (self.path == "views/search/read.rs"
-                    && matches!(expr.left.as_ref(), Expr::Field(f)
-                        if matches!(&f.member, syn::Member::Named(n) if n == "code"))
-                    && string_value(&expr.right).as_deref() == Some("cancelled"))
-            {
-                self.visit_expr(&expr.left);
-                return;
-            }
-            // The panel compares JSON status fields and dispatches keystrokes by name.
-            if self.path.starts_with("views/panel/")
-                && is_str_literal(&expr.right)
-                && (matches!(expr.left.as_ref(), Expr::Index(field)
-                    if matches!(field.index.as_ref(), Expr::Lit(literal)
-                        if matches!(&literal.lit, Lit::Str(key) if matches!(key.value().as_str(), "status" | "cleanup"))))
-                    || (self.path == "views/panel/view.rs"
-                        && path_last(&expr.left).as_deref() == Some("key")))
-            {
-                self.visit_expr(&expr.left);
-                return;
-            }
-            if expr_is_keystroke_key(&expr.left) && is_str_literal(&expr.right) {
-                self.visit_expr(&expr.left);
-                return;
-            }
-            if expr_is_keystroke_key(&expr.right) && is_str_literal(&expr.left) {
-                self.visit_expr(&expr.right);
-                return;
-            }
-        }
-        visit::visit_expr_binary(self, expr);
-    }
-
-    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        // The recording preview matches a closed list of notification ID prefixes.
-        if self.path == "notify.rs"
-            && call.method == "iter"
-            && let Expr::Array(prefixes) = call.receiver.as_ref()
-            && prefixes.elems.iter().all(|e| {
-                matches!(
-                    string_value(e).as_deref(),
-                    Some(
-                        "stopped-"
-                            | "auto-stopped-"
-                            | "failed-"
-                            | "disk-low-"
-                            | "autorecord-"
-                            | "recording-"
-                            | "still-recording"
-                    )
-                )
-            })
-        {
-            return;
-        }
-        self.visit_expr(&call.receiver);
-        let method = call.method.to_string();
-        if self.path == "entry.rs" && method == "reply" && call.args.len() == 1 {
-            self.visit_allowlisted_string_expr(&call.args[0]);
-            return;
-        }
-        if call.args.len() == 1 && protocol_input(self.path, &method, &call.args[0]) {
-            return;
-        }
-        if self.path == "ui/kit/menu.rs"
-            && method == "unwrap_or_else"
-            && let Some(Expr::Closure(fallback)) = call.args.first()
-            && matches!(
-                string_value(&fallback.body).as_deref(),
-                Some("kit-menu-button" | "kit-context-menu")
-            )
-        {
-            return;
-        }
-        if self.path == "state.rs"
-            && method == "set_local_items"
-            && call.args.first().and_then(string_value).as_deref() == Some("imports")
-        {
-            for arg in call.args.iter().skip(1) {
-                self.visit_expr(arg);
-            }
-            return;
-        }
-        if self.path == "views/activity/actions.rs" && call.args.len() == 1 {
-            if method == "push"
-                && path_last(&call.receiver).as_deref() == Some("confirmed_command")
-                && string_value(&call.args[0]).as_deref() == Some("--yes")
-            {
-                return;
-            }
-            if method == "extend"
-                && path_last(&call.receiver).as_deref() == Some("command")
-                && let Expr::Array(argv) = &call.args[0]
-                && argv.elems.first().and_then(string_value).as_deref() == Some("--confirm-discard")
-            {
-                for arg in argv.elems.iter().skip(1) {
-                    self.visit_expr(arg);
-                }
-                return;
-            }
-        }
-        if self.path == "views/review/identity_checks.rs"
-            && method == "starts_with"
-            && call.args.len() == 1
-            && string_value(&call.args[0]).as_deref() == Some("identity-check/")
-        {
-            return;
-        }
-        if matches!(
-            method.as_str(),
-            "label"
-                | "accessibility_label"
-                | "aria_label"
-                | "aria_description"
-                | "aria_value"
-                | "placeholder"
-                | "child"
-                | "tooltip"
-        ) && call.args.len() == 1
-        {
-            self.visit_caption(&call.args[0]);
-            return;
-        }
-        if method == "spoken" && call.args.len() == 2 {
-            self.visit_expr(&call.args[0]);
-            self.visit_caption(&call.args[1]);
-            return;
-        }
-        // Deletion appends a preview token and the selected disposition to argv.
-        if self.path == "views/delete_meeting.rs"
-            && method == "extend"
-            && path_last(&call.receiver).as_deref() == Some("args")
-            && let Some(Expr::Array(argv)) = call.args.first()
-        {
-            for arg in &argv.elems {
-                self.visit_allowlisted_string_expr(arg);
-            }
-            return;
-        }
-        // Review's private helpers take an element ID first. The second
-        // argument of identity_play is the playback key, never its caption.
-        let review = self.path.starts_with("views/review/");
-        let speaker = self.path == "views/meeting/speakers.rs";
-        let transcript = self.path == "views/meeting/saved_transcript.rs";
-        let clip_ids = self.path == "views/people/sections.rs" && method == "kept_clip_button";
-        let allow_arg0 = clip_ids
-            || (self.path == "views/settings/mod.rs"
-                && (matches!(method.as_str(), "report_setting" | "begin_save" | "finish_save_cause")
-                    || (method == "insert" && matches!(call.receiver.as_ref(), Expr::Field(f)
-                        if matches!(&f.member, syn::Member::Named(n) if n == "setting_notices")))))
-            || (method == "refresh_permissions" && call.args.first().is_some_and(|arg| protocol_input(self.path, &method, arg)))
-            || (review
-                && matches!(
-                    method.as_str(),
-                    "decision_button" | "identity_play" | "identify_list" | "aria_keyshortcuts"
-                ))
-            || ((review || speaker)
-                && matches!(method.as_str(), "line" | "status")
-                && path_last(&call.receiver).as_deref() == Some("samples"))
-            || (self.path == "views/review/render/row.rs"
-                && method == "render"
-                && path_last(&call.receiver).as_deref() == Some("popover"))
-            || (self.path == "views/actions/render.rs" && method == "person")
-            || (self.path == "views/search/render.rs"
-                && matches!(method.as_str(), "failure" | "action_row" | "aria_keyshortcuts"))
-            // Search matches CLI fallback notes but displays only a local key.
-            || (self.path == "views/search/read.rs"
-                && method == "contains"
-                && path_last(&call.receiver).as_deref() == Some("note"))
-            || (self.path == "views/generate.rs" && method == "live_id")
-            || ((speaker
-                || transcript
-                || matches!(
-                    self.path,
-                    "views/person_picker.rs" | "views/import_sheet/render.rs"
-                ))
-                && method == "aria_keyshortcuts")
-            || (speaker
-                && matches!(
-                    method.as_str(),
-                    "sample_button" | "reference_voice_button" | "reference_voice_status"
-                ))
-            || (speaker
-                && method == "buttons"
-                && path_last(&call.receiver).as_deref() == Some("samples"))
-            || (transcript && matches!(method.as_str(), "group" | "group_hover"))
-            || (transcript
-                && method == "content"
-                && path_last(&call.receiver).as_deref() == Some("marker"))
-            || (transcript
-                && method == "contains"
-                && path_last(&call.receiver).as_deref() == Some("followup_warnings")
-                && matches!(
-                    call.args.first().and_then(string_value).as_deref(),
-                    Some(
-                        "meeting_save_incomplete"
-                            | "index_refresh_failed"
-                            | "voice_refresh_pending"
-                    )
-                ))
-            || (self.path == "views/removal_result.rs" && method == "get"
-                && path_last(&call.receiver).as_deref() == Some("report"))
-            || (matches!(self.path, "views/delete_meeting.rs" | "views/export.rs" | "views/people/mod.rs")
-                && method == "push"
-                && path_last(&call.receiver).as_deref() == Some("args"))
-            || (self.path == "views/meeting/mod.rs"
-                && method == "push"
-                && path_last(&call.receiver).as_deref() == Some("args")
-                && call.args.first().and_then(string_value).as_deref() == Some("--clear"))
-            || ((speaker || transcript || self.path.starts_with("views/panel/"))
-                && method == "render"
-                && (matches!(call.receiver.as_ref(),Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n=="popover"))
-                    || path_last(&call.receiver).as_deref() == Some("popover")))
-            || (self.path.starts_with("views/panel/")
-                && matches!(
-                    method.as_str(),
-                    "transcript_row_frame" | "retry_button" | "aria_keyshortcuts"
-                ))
-            || (self.path.starts_with("views/setup/render/")
-                && matches!(
-                    method.as_str(),
-                    "open_system_setup_settings"
-                        | "settings_error_line"
-                        | "system_settings_button"
-                        | "step_summary"
-                        | "try_voice_status"
-                        | "group"
-                        | "group_hover"
-                ))
-            || (self.path == "views/today/render/next.rs"
-                && (method == "start_button" || (method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))
-                    || (method == "render" && matches!(call.receiver.as_ref(), Expr::Field(f)
-                        if matches!(&f.member, syn::Member::Named(n) if n == "policy_popover")))))
-            || (self.path == "views/today/render/library.rs"
-                && (method == "start_button"
-                    || (method == "line" && path_last(&call.receiver).as_deref() == Some("feedback"))))
-            || (self.path == "views/today/render/now.rs" && matches!(method.as_str(), "recording_button" | "start_button"))
-            || (self.path == "views/people/render.rs" && method == "render"
-                && call.args.first().and_then(string_value).as_deref() == Some("person-more-popover"))
-            || (matches!(self.path, "views/people/render.rs" | "views/people/sections.rs")
-                && method == "record_voice_button")
-            || (self.path == "views/library/render.rs" && method == "clear_filters_button")
-            || matches!(
-                method.as_str(),
-                "id" | "aria_id"
-                    | "focus_trap"
-                    | "key_context"
-                    | "scroll_body"
-                    | "scroll_text_body"
-                    | "settings_link"
-                    | "apply_setting"
-                    | "try_apply_setting"
-                    | "setting_notice"
-                    | "use_keyed_state"
-                    | "arg"
-                    | "args"
-                    | "env"
-                    | "expect"
-            )
-            || (matches!(method.as_str(), "contains" | "insert" | "remove")
-                && receiver_looks_like_saving(&call.receiver))
-            || (method == "contains"
-                && path_last(&call.receiver)
-                    .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
-            || (method == "join" && receiver_looks_like_path(&call.receiver));
-        let allow_arg1 = clip_ids
-            || (review && method == "identity_play")
-            || ((speaker || transcript)
-                && matches!(method.as_str(), "edit_line" | "naming_edit_line"))
-            || (self.path == "views/meeting/overview.rs" && method == "edit_line")
-            || matches!(method.as_str(), "binding_for" | "hold_banner");
-        let allow_arg2 = clip_ids || method == "tooltip_with_action";
-        let allow_icon_path = method == "path"
-            && matches!(
-                call.args.first(),
-                Some(Expr::Lit(lit)) if matches!(&lit.lit, Lit::Str(s) if s.value().starts_with("icons/"))
-            );
-
-        for (idx, arg) in call.args.iter().enumerate() {
-            if idx == 0 && method == "debug_selector" {
-                self.visit_allowlisted_debug_selector(arg);
-            } else if (idx == 0 && (allow_arg0 || allow_icon_path))
-                || (idx == 1 && allow_arg1)
-                || (idx == 2 && allow_arg2)
-            {
-                self.visit_allowlisted_string_expr(arg);
-            } else {
-                self.visit_expr(arg);
+        let joined = matches!(expr.op, BinOp::Add(_) | BinOp::AddAssign(_));
+        for side in [&expr.left, &expr.right] {
+            if joined || !matches!(**side, Expr::Lit(_)) {
+                self.visit_expr(side);
             }
         }
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        self.visit_expr(&call.func);
-        let last = path_last(&call.func);
-        let tail = path_tail_two(&call.func);
-        if self.path == "views/setup/mod.rs" && call.args.len() == 2 {
-            match last.as_deref() {
-                Some("unique_name") if is_str_literal(&call.args[0]) => {
-                    self.visit_expr(&call.args[1]);
-                    return;
-                }
-                Some("unsendable_path")
-                    if string_value(&call.args[1]).as_deref() == Some("used") =>
-                {
-                    self.visit_expr(&call.args[0]);
-                    return;
-                }
-                _ => {}
+        if let Some(name) = call_name(&call.func) {
+            if name.starts_with("CliError::") {
+                return;
             }
+            self.call(&name, &call.args);
         }
-        if last.as_deref() == Some("count")
-            && call.args.len() == 1
-            && protocol_input(self.path, "count", &call.args[0])
-        {
-            return;
-        }
-        if self.path == "generation.rs"
-            && last.as_deref() == Some("input_text")
-            && call.args.len() == 2
-            && matches!(
-                string_value(&call.args[1]).as_deref(),
-                Some("provider" | "model")
-            )
-        {
-            self.visit_expr(&call.args[0]);
-            return;
-        }
-        if self.path == "views/activity/actions.rs"
-            && tail.as_deref() == Some("CliError::answered")
-            && call.args.len() == 2
-            && string_value(&call.args[0]).as_deref() == Some("not_found")
-            && string_value(&call.args[1]).as_deref()
-                == Some("The original generation instructions are unavailable.")
-        {
-            return;
-        }
-        if self.path == "views/activity/model.rs"
-            && tail.as_deref() == Some("ActivityAction::cli")
-            && call.args.len() == 2
-            && let Expr::Array(argv) = &call.args[1]
-            && argv.elems.first().and_then(string_value).as_deref() == Some("show")
-        {
-            self.visit_expr(&call.args[0]);
-            for arg in argv.elems.iter().skip(1) {
-                self.visit_expr(arg);
-            }
-            return;
-        }
+        visit::visit_expr_call(self, call);
+    }
 
-        if self.path == "learning.rs"
-            && last.as_deref() == Some("id")
-            && call.args.len() == 1
-            && matches!(
-                string_value(&call.args[0]).as_deref(),
-                Some("outcome" | "line" | "error")
-            )
+    /// The screen words an error by its code; its message is for the log and
+    /// Details, as in `CliError` above.
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        if !expr
+            .path
+            .segments
+            .last()
+            .is_some_and(|last| last.ident == "Service")
         {
-            return;
+            visit::visit_expr_struct(self, expr);
         }
+    }
 
-        // Picker and parser diagnostics. The form translates the failure by field.
-        if self.path == "views/import_sheet.rs"
-            && last.as_deref() == Some("Err")
-            && call.args.len() == 1
-            && matches!(
-                string_value(&call.args[0]).as_deref(),
-                Some(
-                    "Couldn’t open the file picker."
-                        | "missing “>” after the email"
-                        | "nothing may follow “<email>”"
-                        | "missing “<” before the email"
-                        | "give a name, an email or both"
-                )
-            )
-        {
-            return;
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.call(&format!(".{}", call.method), &call.args);
+        if INPUT_METHODS.contains(&call.method.to_string().as_str()) {
+            self.visit_expr(&call.receiver);
+        } else {
+            visit::visit_expr_method_call(self, call);
         }
-        // Temporary transcript failures are mapped to localized keys before display.
-        if self.path == "views/import_sheet/transcript.rs"
-            && tail.as_deref() == Some("CliError::new")
-            && call.args.len() == 2
-            && matches!(
-                string_value(&call.args[0]).as_deref(),
-                Some("io" | "invalid_input" | "invalid_output")
-            )
-        {
-            if !is_str_literal(&call.args[1]) {
-                self.visit_expr(&call.args[1]);
-            }
-            return;
-        }
-        // These fallback diagnostics are never used as UI text.
-        if matches!(
-            self.path,
-            "state.rs"
-                | "views/settings/integrations.rs"
-                | "views/settings/update.rs"
-                | "views/meeting/mod.rs"
-                | "views/people/mod.rs"
-                | "views/people/editor.rs"
-        ) && tail.as_deref() == Some("CliError::new")
-            && call.args.len() == 2
-            && matches!(&call.args[0], Expr::Lit(literal) if matches!(&literal.lit, Lit::Str(code) if code.value() == "bad_output"))
-            && is_str_literal(&call.args[1])
-        {
-            return;
-        }
-        // These controls pass literal command words to settings::args.
-        // Keep checking expressions inside argv and all of the button labels.
-        let command = match self.path {
-            "state.rs"
-            | "views/mod.rs"
-            | "views/meeting/mod.rs"
-            | "views/library/mod.rs"
-            | "views/people/editor.rs"
-            | "views/people/mod.rs"
-            | "views/today/mod.rs"
-            | "views/about.rs"
-            | "views/delete_meeting.rs"
-            | "views/export.rs" => tail.as_deref() == Some("settings::args"),
-            "model_catalog.rs"
-            | "views/generate.rs"
-            | "views/settings/mod.rs"
-            | "views/setup/mod.rs"
-            | "views/settings/agents.rs"
-            | "views/settings/update.rs"
-            | "views/settings/maintenance.rs"
-            | "views/settings/uninstall.rs"
-            | "views/activity/actions.rs" => last.as_deref() == Some("args"),
-            _ => false,
-        };
-        if command
-            && call.args.len() == 1
-            && let Expr::Array(argv) = &call.args[0]
-        {
-            for arg in &argv.elems {
-                if matches!(
-                    self.path,
-                    "views/delete_meeting.rs" | "views/settings/mod.rs"
-                ) && matches!(arg, Expr::If(_))
-                {
-                    self.visit_allowlisted_string_expr(arg);
-                } else if !is_str_literal(arg) {
-                    self.visit_expr(arg);
-                }
-            }
-            return;
-        }
+    }
 
-        if self.path == "menu.rs"
-            && last.as_deref() == Some("keys")
-            && call.args.len() == 1
-            && let Expr::Reference(r) = &call.args[0]
-            && let Expr::Array(arr) = &*r.expr
-            && arr.elems.iter().all(is_keystroke_literal)
-        {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let name = mac.path.segments.last().unwrap().ident.to_string();
+        if INPUT_MACROS.contains(&name.as_str()) {
             return;
         }
-
-        if self.path == "menu.rs"
-            && tail.as_deref() == Some("Menu::new")
-            && let Some(arg0) = call.args.first()
-            && matches!(arg0, Expr::Lit(lit) if matches!(&lit.lit, Lit::Str(s) if s.value() == "Window"))
-        {
-            for arg in call.args.iter().skip(1) {
-                self.visit_expr(arg);
-            }
-            return;
-        }
-
-        if last.as_deref() == Some("switch_setting") {
-            for (idx, arg) in call.args.iter().enumerate() {
-                if idx == 0 || idx == 1 {
-                    self.visit_allowlisted_string_expr(arg);
-                } else if idx == 3
-                    && let Expr::Tuple(tuple) = arg
-                    && tuple.elems.len() >= 2
-                {
-                    self.visit_allowlisted_string_expr(&tuple.elems[0]);
-                    for elem in tuple.elems.iter().skip(1) {
-                        self.visit_expr(elem);
-                    }
-                } else {
-                    self.visit_expr(arg);
-                }
-            }
-            return;
-        }
-
-        if matches!(
-            last.as_deref(),
-            Some("field" | "field_row" | "field_heading" | "settings_section")
-        ) {
-            for (idx, arg) in call.args.iter().enumerate() {
-                if idx == 0 {
-                    self.visit_allowlisted_string_expr(arg);
-                } else if idx == 2
-                    && let Expr::Call(some_call) = arg
-                    && path_last(&some_call.func).as_deref() == Some("Some")
-                    && some_call.args.len() == 1
-                    && let Expr::Tuple(tuple) = &some_call.args[0]
-                    && tuple.elems.len() >= 2
-                {
-                    self.visit_allowlisted_string_expr(&tuple.elems[0]);
-                    for elem in tuple.elems.iter().skip(1) {
-                        self.visit_expr(elem);
-                    }
-                } else {
-                    self.visit_expr(arg);
-                }
-            }
-            return;
-        }
-
-        if let Some(slice_idx) = match last.as_deref() {
-            Some("fmt") => Some(1usize),
-            Some("fmt_in" | "fmt_plural") => Some(2usize),
-            Some("fmt_menu_in" | "fmt_plural_in") => Some(3usize),
-            _ => None,
-        } {
-            for (idx, arg) in call.args.iter().enumerate() {
-                if idx == slice_idx {
-                    self.visit_i18n_fmt_args(arg);
-                } else {
-                    self.visit_expr(arg);
-                }
-            }
-            return;
-        }
-
-        let path = self.path;
-        // Only transport errors with fixed localized feedback can omit the
-        // diagnostic template. A refusal may be displayed in English.
-        let diagnostic = match (path, tail.as_deref()) {
-            ("jobs.rs", Some("CliError::new"))
-                if matches!(
-                    call.args.first().and_then(string_value).as_deref(),
-                    Some("io" | "spawn" | "exit" | "cancelled" | "bad_output" | "output_too_large")
-                ) =>
-            {
-                Some(1)
-            }
-            ("daemon.rs", Some("IpcError::new"))
-                if matches!(
-                    call.args.first().and_then(path_last).as_deref(),
-                    Some("AGENT_UNREACHABLE" | "AGENT_NOT_OPERATIONAL" | "UNSUPPORTED_VERSION")
-                ) =>
-            {
-                Some(1)
-            }
-            ("jobs.rs", Some("WorkerMsg::Crashed")) => Some(0),
-            _ => None,
-        };
-        let allow_idx = |idx: usize| -> bool {
-            if matches!(
-                (path, last.as_deref(), idx),
-                ("daemon.rs", Some("recording_meter"), 0)
-                    | ("ui.rs", Some("claim_notice"), 0)
-                    | ("views/generate.rs", Some("retry_line_with_id"), 1)
-                    | (
-                        "views/import_sheet.rs",
-                        Some("parse_from_str" | "unsendable_path"),
-                        1
-                    )
-                    | ("views/settings/agents.rs", Some("quoted"), 1)
-                    | ("views/settings/render.rs", Some("local_model_option"), 2)
-            ) || matches!(
-                (path, tail.as_deref(), idx),
-                ("jobs.rs" | "entry.rs", Some("Error::io"), 0)
-                    | ("jobs.rs", Some("IoError::new"), 1)
-                    | ("jobs.rs", Some("CliError::new"), 0)
-                    | ("launch.rs", Some("EnvFilter::new"), 0)
-            ) {
-                return true;
-            }
-            if path == "ui/kit.rs"
-                && tail.as_deref() == Some("StyledText::new")
-                && idx == 0
-                && string_value(&call.args[0]).as_deref() == Some("Bro_")
-            {
-                return true; // The wordmark.
-            }
-            if matches!(
-                (path, tail.as_deref(), idx),
-                ("ui/kit.rs", Some("Tab::new" | "SelectableText::new"), 0)
-                    | (
-                        "ui/kit/menu.rs",
-                        Some("ElementId::NamedInteger" | "ElementId::Name"),
-                        0
-                    )
-            ) || matches!(
-                (path, last.as_deref(), idx),
-                ("ui/kit.rs", Some("retry_line_with_id"), 0 | 1)
-                    | ("ui/kit/people.rs", Some("chip_content"), 1)
-            ) {
-                return true;
-            }
-            if matches!(
-                (path, last.as_deref(), idx),
-                ("views/people/editor.rs", Some("input"), 1 | 3)
-                    | (
-                        "views/people/sections.rs",
-                        Some("play_clip" | "render_recheck"),
-                        0
-                    )
-                    | ("views/people/render.rs", Some("claim"), 1)
-            ) || matches!(
-                (path, tail.as_deref(), idx),
-                (
-                    "views/people/render.rs" | "views/people/sections.rs",
-                    Some("kit::retry_line_with_id"),
-                    0 | 1
-                ) | (
-                    "views/people/render.rs",
-                    Some(
-                        "kit::virtual_list"
-                            | "kit::empty_state"
-                            | "kit::desk_card"
-                            | "removal_result::copy_details"
-                    ),
-                    0
-                ) | (
-                    "views/people/sections.rs",
-                    Some("kit::list_row" | "kit::layered" | "Popover::new"),
-                    0
-                )
-            ) {
-                return true;
-            }
-            if path == "views/library/render.rs"
-                && matches!(
-                    (tail.as_deref(), idx),
-                    (Some("kit::virtual_rows"), 1)
-                        | (Some("kit::retry_line_with_id"), 0 | 1)
-                        | (Some("Picker::new"), 3)
-                )
-            {
-                return true;
-            }
-            if idx == 1
-                && matches!(
-                    (path, last.as_deref()),
-                    ("views/delete_meeting.rs", Some("count" | "listed"))
-                        | ("views/export.rs", Some("unsendable_path"))
-                        | ("views/meeting/history.rs", Some("render"))
-                        | ("views/meeting/mod.rs", Some("claim"))
-                )
-            {
-                return true;
-            }
-            // The final node component is an ID. The account command is a CLI verb.
-            if path == "views/settings/integrations.rs"
-                && matches!(
-                    (last.as_deref(), idx),
-                    (Some("node"), 0)
-                        | (Some("node_id"), 1)
-                        | (
-                            Some("account_node_id" | "account_args" | "route_command"),
-                            2
-                        )
-                )
-            {
-                return true;
-            }
-            if idx == 0
-                && match path {
-                    "views/activity/actions.rs" => {
-                        tail.as_deref() == Some("Error::NotFound")
-                            && call.args.first().and_then(string_value).as_deref() == Some("job")
-                    }
-                    "views/actions/data.rs" | "jobs.rs" | "readers.rs" => {
-                        tail.as_deref() == Some("Error::InvalidInput")
-                            && matches!(
-                                (path, string_value(&call.args[0]).as_deref()),
-                                ("views/actions/data.rs", Some("Missing action meeting."))
-                                    | (
-                                        "jobs.rs",
-                                        Some("CLI profile does not match startup admission")
-                                    )
-                                    | ("readers.rs", Some("invalid reader timeline anchor"))
-                            )
-                    }
-                    // Only the ID argument, never the document name, title or field label.
-                    "views/about.rs" => {
-                        matches!(
-                            last.as_deref(),
-                            Some("fact" | "alert" | "disclosure_button")
-                        ) || tail.as_deref() == Some("CliError::new")
-                    }
-                    "views/meeting/mod.rs" => last.as_deref() == Some("show_folder"),
-                    "views/meeting/speakers.rs" => matches!(
-                        last.as_deref(),
-                        Some("caption" | "render_recheck" | "scope_note")
-                    ),
-                    "views/meeting/saved_transcript.rs" => matches!(
-                        tail.as_deref(),
-                        Some(
-                            "kit::list_row"
-                                | "kit::virtual_list"
-                                | "kit::focus_list_item"
-                                | "InteractiveText::new"
-                        )
-                    ),
-                    "views/person_picker.rs" => last.as_deref() == Some("option_group"),
-                    "views/meeting/overview.rs" => {
-                        matches!(
-                            last.as_deref(),
-                            Some("result_document" | "timestamp" | "layered")
-                        ) || matches!(tail.as_deref(), Some("Popover::new" | "DateField::single"))
-                    }
-                    "views/settings/agents.rs" => {
-                        matches!(last.as_deref(), Some("lines_el" | "switch_with_words"))
-                            || tail.as_deref() == Some("SelectableText::new")
-                    }
-                    path if path.starts_with("views/panel/") => matches!(
-                        last.as_deref(),
-                        Some(
-                            "track_bars"
-                                | "layered"
-                                | "control"
-                                | "visor_status"
-                                | "scope_note"
-                                | "show_folder"
-                                | "copy_details"
-                                | "unconfirmed"
-                                | "row"
-                                | "id"
-                                | "virtual_list"
-                                | "notice_line"
-                                | "announcement"
-                                | "desk_card"
-                                | "person_avatar"
-                        )
-                    ),
-                    path if path.starts_with("views/setup/render/") => matches!(
-                        last.as_deref(),
-                        Some(
-                            "error_line"
-                                | "outcome_line"
-                                | "level_meter"
-                                | "inset_box"
-                                | "speech_model_choices"
-                                | "transcript_box"
-                        )
-                    ),
-                    "views/actions/render.rs" => matches!(
-                        last.as_deref(),
-                        Some(
-                            "empty_state"
-                                | "tabs"
-                                | "metadata"
-                                | "caption_link"
-                                | "notice_line"
-                                | "virtual_list"
-                        )
-                    ),
-                    "views/actions/mod.rs" | "views/library/mod.rs" => {
-                        tail.as_deref() == Some("DateField::range")
-                    }
-                    "views/actions/editor.rs" => tail.as_deref() == Some("DateField::single"),
-                    "views/search/render.rs" => matches!(
-                        tail.as_deref(),
-                        Some(
-                            "kit::desk_card"
-                                | "kit::notice_line"
-                                | "kit::meeting_row"
-                                | "kit::empty_state"
-                                | "kit::virtual_list"
-                                | "kit::person_avatar"
-                                | "group_heading"
-                        )
-                    ),
-                    "views/activity/render.rs" | "views/import_sheet/render.rs" => {
-                        tail.as_deref() == Some("kit::virtual_list")
-                    }
-                    "views/library/render.rs" => {
-                        matches!(
-                            tail.as_deref(),
-                            Some(
-                                "kit::list_row"
-                                    | "kit::empty_state"
-                                    | "kit::virtual_list"
-                                    | "Picker::shared"
-                                    | "Popover::new"
-                                    | "kit::layered"
-                                    | "labelled_picker"
-                                    | "removal_result::show_folder"
-                                    | "removal_result::copy_details"
-                            )
-                        )
-                    }
-                    "views/today/render/next.rs" => matches!(
-                        last.as_deref(),
-                        Some(
-                            "desk_card"
-                                | "body"
-                                | "person_chip"
-                                | "row"
-                                | "label"
-                                | "caption"
-                                | "policy_line"
-                                | "event_date"
-                        )
-                    ),
-                    "views/today/render/now.rs" => {
-                        matches!(last.as_deref(), Some("visor_status" | "visor_action"))
-                    }
-                    "views/today/render/library.rs" => matches!(
-                        last.as_deref(),
-                        Some(
-                            "need"
-                                | "notice_line"
-                                | "desk_card"
-                                | "row"
-                                | "body"
-                                | "caption"
-                                | "empty_state"
-                                | "meeting_card"
-                        )
-                    ),
-                    _ => false,
-                }
-            {
-                return true;
-            }
-            if path == "views/person_picker.rs" && tail.as_deref() == Some("kit::list_row") {
-                return idx == 0;
-            }
-            if path.starts_with("views/review/") {
-                if last.as_deref() == Some("retry_line_with_id") {
-                    return idx < 2;
-                }
-                if idx == 0
-                    && (matches!(
-                        last.as_deref(),
-                        Some(
-                            "card_header"
-                                | "desk_card"
-                                | "empty_state"
-                                | "person_avatar"
-                                | "scope_note"
-                                | "section_disclosure"
-                                | "playback_status_line"
-                                | "render_recheck"
-                                | "tabs_with_content"
-                                | "virtual_list"
-                                | "key_hint"
-                        )
-                    ) || (path == "views/review/identity/render.rs"
-                        && last.as_deref() == Some("button_for"))
-                        || (path == "views/review/identity_checks/render.rs"
-                            && last.as_deref() == Some("id")))
-                {
-                    return true;
-                }
-            }
-            if tail.as_deref() == Some("KeyBinding::new") {
-                return idx == 0 || idx == 2;
-            }
-            if tail.as_deref() == Some("Kbd::binding_for_action")
-                || tail.as_deref() == Some("ChoiceGroup::new")
-            {
-                return idx == 1;
-            }
-            if tail.as_deref() == Some("ConfirmSpec::new") {
-                return matches!(idx, 1..=3);
-            }
-            if idx == 0
-                && last.as_deref() == Some("title")
-                && call.args.len() == 2
-                && tail.as_deref() != Some("windows::title")
-            {
-                return true;
-            }
-            idx == 0
-                && (matches!(
-                    last.as_deref(),
-                    Some(
-                        "button"
-                            | "text_action"
-                            | "keywords_only_toggle"
-                            | "progress"
-                            | "heading"
-                            | "subheading"
-                            | "state_badge"
-                            | "section"
-                            | "section_divider"
-                            | "disclosure"
-                            | "text_line"
-                            | "timer_line"
-                            | "banner"
-                            | "muted"
-                            | "status_line"
-                            | "status_line_role"
-                            | "status_without_wait_clock"
-                            | "retry_line"
-                            | "start_recovery_button"
-                            | "dialog_heading"
-                            | "app_banner"
-                            | "card"
-                            | "card_header"
-                            | "card_header_with_caption"
-                            | "person_card"
-                            | "person_chip_button"
-                            | "design_button"
-                            | "fact_row"
-                            | "confirm_line"
-                            | "choice"
-                            | "radio_option"
-                            | "recording_file_choices"
-                            | "scroll_y"
-                            | "scroll_x"
-                            | "scroll_both"
-                            | "window_drag_strip"
-                            | "a11y_host"
-                            | "var"
-                            | "var_os"
-                    )
-                ) || matches!(
-                    tail.as_deref(),
-                    Some(
-                        "Switch::new"
-                            | "Picker::new"
-                            | "Picker::add_language"
-                            | "Picker::languages"
-                            | "DateField::date_time"
-                            | "PreferredLanguagesEditor::new"
-                            | "Button::new"
-                            | "Checkbox::new"
-                            | "OptionItem::new"
-                            | "MenuItemSpec::new"
-                            | "Command::new"
-                            | "Path::new"
-                            | "PathBuf::from"
-                            | "Keystroke::parse"
-                    )
-                ))
-        };
-
-        for (idx, arg) in call.args.iter().enumerate() {
-            if diagnostic == Some(idx) {
-                self.visit_string_arg(arg, true);
-            } else if allow_idx(idx) {
-                self.visit_allowlisted_string_expr(arg);
-            } else if idx > 0 {
-                // IDs and wire tokens commonly occupy the first slot. A
-                // later literal needs an explicit non-display role, even
-                // when a helper wraps another control instead of taking an ID.
-                self.visit_caption(arg);
-            } else {
-                self.visit_expr(arg);
+        if let Ok(args) = macro_args(mac) {
+            args.iter().for_each(|arg| self.visit_expr(arg));
+        } else {
+            for text in token_literals(mac.tokens.clone()) {
+                self.visit_lit_str(&text);
             }
         }
     }
 
-    fn visit_expr_macro(&mut self, expr_mac: &'ast syn::ExprMacro) {
-        self.visit_macro(&expr_mac.mac);
+    /// A capital, then a word in lowercase: a sentence.
+    fn visit_lit_str(&mut self, text: &'ast syn::LitStr) {
+        let words = strip_placeholders(&text.value());
+        let mut words = words.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|word| word.starts_with(char::is_uppercase))
+            && words.any(|word| word.starts_with(char::is_lowercase))
+        {
+            self.sentences.insert(place(text));
+        }
     }
+}
 
-    fn visit_stmt_macro(&mut self, stmt_mac: &'ast syn::StmtMacro) {
-        self.visit_macro(&stmt_mac.mac);
-    }
+/// Collects the catalogue keys in an expression.
+struct ControlKeys<'a>(&'a mut Found);
 
-    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
-        self.check_literal_str(s.span().start().line, &s.value(), "hardcoded UI string");
+impl<'ast> Visit<'ast> for ControlKeys<'_> {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut names = path.segments.iter().rev().map(|segment| &segment.ident);
+        if let (Some(key), Some(kind)) = (names.next(), names.next())
+            && (kind == "Key" || kind == "PluralKey" || kind == "MenuKey")
+        {
+            let line = key.span().start().line;
+            self.0.push((line, format!("{kind}::{key}")));
+        }
+        visit::visit_path(self, path);
     }
+}
+
+/// The variable that `expr` passes on: `label`, `&label` or `label.clone()`.
+fn variable(expr: &Expr) -> Option<&syn::Path> {
+    match expr {
+        Expr::Path(expr) => Some(&expr.path),
+        Expr::Reference(expr) => variable(&expr.expr),
+        Expr::MethodCall(call) if call.args.is_empty() => variable(&call.receiver),
+        _ => None,
+    }
+}
+
+/// Where the name `path` was last bound.
+fn bound(values: &[(String, Expr)], path: &syn::Path) -> Option<usize> {
+    values.iter().rposition(|(name, _)| path.is_ident(name))
+}
+
+type Found = Vec<(usize, String)>;
+
+/// What [`AppCopy`] finds in one app source.
+struct FileCopy {
+    path: String,
+    shown: Found,
+    sentences: Found,
+    control_keys: Found,
+}
+
+fn app_copy<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<FileCopy> {
+    let files: Vec<_> = sources
+        .into_iter()
+        .map(|(path, source)| {
+            let file = syn::parse_file(source).unwrap_or_else(|err| panic!("{path}: {err}"));
+            (path, file)
+        })
+        .filter(|(_, file)| !test_only(&file.attrs))
+        .collect();
+    let mut parameters = TextParameters::default();
+    files
+        .iter()
+        .for_each(|(_, file)| parameters.visit_file(file));
+    files
+        .iter()
+        .map(|(path, file)| {
+            let mut copy = AppCopy {
+                parameters: &parameters,
+                values: Vec::new(),
+                shown: BTreeSet::new(),
+                sentences: BTreeSet::new(),
+                control_keys: Vec::new(),
+            };
+            copy.visit_file(file);
+            FileCopy {
+                path: (*path).clone(),
+                shown: copy.shown.into_iter().collect(),
+                sentences: copy.sentences.into_iter().collect(),
+                control_keys: copy.control_keys,
+            }
+        })
+        .collect()
+}
+
+static APP_COPY: LazyLock<Vec<FileCopy>> = LazyLock::new(|| app_copy(shipping()));
+
+#[test]
+fn app_texts_come_from_the_catalogue() {
+    let accepted = [SHOWN_AS_WRITTEN, INTERNAL_SENTENCES];
+    let mut unused: BTreeSet<_> = accepted.concat().into_iter().collect();
+    let mut findings = BTreeSet::new();
+    for copy in &*APP_COPY {
+        let path = &copy.path;
+        for (found, accepted) in [&copy.shown, &copy.sentences].into_iter().zip(accepted) {
+            for (line, words) in found {
+                let text = (path.as_str(), words.as_str());
+                unused.remove(&text);
+                if !accepted.contains(&text) {
+                    findings.insert(format!("{path}:{line}: {words}"));
+                }
+            }
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "Translate user-facing text through the catalogue.\n{}",
+        findings.into_iter().collect::<Vec<_>>().join("\n")
+    );
+    assert!(unused.is_empty(), "no longer in the app: {unused:?}");
+}
+
+#[test]
+fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
+    let found = |source: &str| {
+        let kit = r#"
+            fn design_button(id: impl Into<ElementId>, label: impl Into<SharedString>) {}
+            fn section(id: &'static str, title: &'static str) {}
+            fn tabs(id: impl Into<ElementId>, labels: impl IntoIterator<Item = SharedString>) {}
+            impl Editor { fn row(&self, row_id: SharedString, name: Option<SharedString>) {} }
+        "#;
+        let sources = [kit, source].map(|source| ("view.rs".to_owned(), source.to_owned()));
+        let copy = app_copy(&sources).pop().unwrap();
+        [copy.shown, copy.sentences, copy.control_keys]
+            .map(|found| found.into_iter().map(|(_, words)| words).collect())
+    };
+    let bad = r#"
+        const TITLE: &str = "Title";
+        fn render(&self) {
+            div().child("child").aria_label(format!("Open {name}")).child(TITLE);
+            kit::design_button("save", if saved { "Saved" } else { "Save" });
+            self.row("id".into(), Some("Row".into()));
+            section("needs", "Needs");
+            let tip = match kind { Kind::A => "tip", _ => { "other".into() } };
+            button.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+            vec![div().placeholder(hint.unwrap_or("Search"))];
+            button.tooltip_with_action("Find", &Find, Some("FindBar"));
+            Menu::new("Captions").items([MenuItem::action("Show Live", ShowLive)]);
+            MenuItem::os_action("Copy", Copy, OsAction::Copy);
+            div().child("By ".to_owned() + name);
+            div().child("The file changed.");
+            text += " Was removed from this computer";
+            let text = name + "Something went wrong";
+            kit::tabs("pages", ["Overview".into(), "Notes".into()]);
+            div().child(format!("{}: {a}", "Speaker", a = "Named"));
+            div().child({ let label = "Block"; label });
+            div().child(BELOW);
+        }
+        const BELOW: &str = "Below";
+        fn failure() -> String { "The file changed.".to_owned() }
+        fn retry(name: &str) -> String { format!("Couldn't read {name}") }
+    "#;
+    let [shown, sentences, _]: [Vec<String>; 3] = found(bad);
+    assert_eq!(
+        shown,
+        [
+            "Title",
+            "Open {name}",
+            "child",
+            "Save",
+            "Saved",
+            "Row",
+            "Needs",
+            "other",
+            "tip",
+            "Search",
+            "Find",
+            "Captions",
+            "Show Live",
+            "Copy",
+            "By",
+            "The file changed.",
+            "Notes",
+            "Overview",
+            "Named",
+            "Speaker",
+            "Block",
+            "Below",
+        ]
+    );
+    assert_eq!(
+        sentences,
+        [
+            "The file changed.",
+            "Was removed from this computer",
+            "Something went wrong",
+            "The file changed.",
+            "Couldn't read {name}",
+        ]
+    );
+    let good = r#"
+        /// Never a sentence here.
+        const KEYS: &str = "ArrowUp Home";
+        fn render(&self) {
+            div().id("save-row").key_context("SaveRow").child(" · ").aria_label("BroScribe");
+            kit::design_button("close", i18n::t(Key::CommonClose, cx));
+            self.row("row".into(), Some(i18n::t(Key::CommonCancel, cx).into()));
+            div().child(format!("{a} / {b}")).child(name.clone());
+            button.tooltip_with_action(i18n::t(Key::CommonSearch, cx), &Find, Some("FindBar"));
+            let label = i18n::t(Key::CommonSave, cx);
+            { let label = "row"; div().id(label); }
+            let label = label.clone();
+            Switch::new("save").accessibility_label(label);
+            kit::wrapping_action("discard", i18n::t(Key::CommonDiscard, cx));
+            div().child((mode == "live").then_some(name.clone()));
+            button.label((mode != "busy").then(|| i18n::t(Key::CommonStop, cx)).unwrap_or(close));
+            div().child({ match kind { Kind::A => tag = "alpha", _ => {} } name.clone() });
+            self.settings_link("settings", i18n::t(Key::CommonSettings, cx));
+            tracing::warn!("Couldn't read the file");
+            let failure = CliError::new("io", "Couldn't read the file");
+            if text == "The file changed." || text.contains("The file moved") {}
+            match text { "The file is gone." => {} _ => {} }
+        }
+        #[cfg(test)]
+        fn fixture() { div().child("Test label"); }
+    "#;
+    let [shown, sentences, keys]: [Vec<String>; 3] = found(good);
+    assert_eq!((shown, sentences), (vec![], vec![]));
+    assert_eq!(
+        keys,
+        [
+            "Key::CommonClose",
+            "Key::CommonSave",
+            "Key::CommonDiscard",
+            "Key::CommonStop",
+            "Key::CommonSettings",
+        ]
+    );
 }

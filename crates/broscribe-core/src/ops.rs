@@ -29,6 +29,7 @@ use crate::identity::{self, MAX_CONFIRMED, MAX_WEAK, PersonSamples, Resolution};
 use crate::index::{Index, ReviewItem};
 use crate::learning::{self, LearningRequest};
 use crate::publication::{RetentionTarget, TranscriptRevision};
+use crate::queue::{self, CONFIRM_KIND, JobId, Queue};
 use crate::schema::{
     self, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Segment, Speaker,
     Strength, Suggestion, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
@@ -217,6 +218,14 @@ pub struct NameOutcome {
     pub previous_person_id: Option<PersonId>,
     /// `false` without samples or a centroid that holds only their speech.
     pub voiceprint_added: bool,
+    /// The recording's clean turns are still to be learned, by the
+    /// `confirm-samples` job [`name_and_queue`] requested.
+    pub samples_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm_job_id: Option<JobId>,
+    /// The search-vector refresh for the separated members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_vectors_job_id: Option<JobId>,
     /// Weak samples attributable to this speaker promoted to confirmed.
     pub promoted: usize,
     /// Confirmed members of the speaker's group named the same person with
@@ -231,6 +240,9 @@ pub struct NameOutcome {
     /// queue's worker runs it, this meeting first ([`crate::learning`]).
     /// Nothing else changed yet.
     pub learning: LearningRequest,
+    /// The name is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Why a grouped member was taken out of its group by an identity write.
@@ -541,35 +553,55 @@ pub(crate) enum EditBusy {
     Enrichment,
 }
 
+/// The jobs [`EditBusy::ExceptConfirmAndVectors`] lets run.
+const BESIDE_CONFIRM: &[&str] = &[
+    crate::queue::CONFIRM_KIND,
+    crate::queue::VECTORS_KIND,
+    crate::queue::PLAYBACK_KIND,
+];
+
 /// The meeting, if a user edit (`what`, e.g. "correcting lines") may change
 /// it now: processing done (`invalid_input` after a failure, else
-/// `library_busy`) and no job of the `busy` set working on it.
+/// `library_busy`) and no job of the `busy` set working on it. An edit that
+/// waits for voice jobs first queues the requests the meeting still keeps.
 pub(crate) fn editable_meeting(
-    tx: &WriteTx<'_>,
+    tx: &mut WriteTx<'_>,
     meeting_id: &MeetingId,
     what: &str,
     busy: EditBusy,
 ) -> Result<Meeting> {
-    let meeting = processed_meeting(tx, meeting_id, what)?;
+    let mut meeting = processed_meeting(tx, meeting_id, what)?;
+    if matches!(busy, EditBusy::AnyMeetingJob | EditBusy::ExceptVectors) {
+        queue_saved_requests(tx, &mut meeting)?;
+    }
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
         EditBusy::AnyMeetingJob => queue.check_meeting_idle(&meeting)?,
         EditBusy::ExceptVectors => {
             queue.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?
         }
-        EditBusy::ExceptConfirmAndVectors => queue.check_meeting_idle_except(
-            &meeting,
-            &[
-                crate::queue::CONFIRM_KIND,
-                crate::queue::VECTORS_KIND,
-                crate::queue::PLAYBACK_KIND,
-            ],
-        )?,
+        EditBusy::ExceptConfirmAndVectors => {
+            queue.check_meeting_idle_except(&meeting, BESIDE_CONFIRM)?
+        }
         EditBusy::Enrichment => {
             queue.check_idle(crate::queue::ENRICH_KIND, meeting_id.as_str())?;
         }
     }
     Ok(meeting)
+}
+
+/// Queues the voice requests the meeting still keeps. One that stays, which
+/// only its own profile can queue, makes the meeting as busy as its job would.
+fn queue_saved_requests(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
+    queue::dispatch_confirmations(tx, meeting)?;
+    if meeting.pending_confirmations.is_empty() {
+        return Ok(());
+    }
+    Err(Error::LibraryBusy(format!(
+        "{} (voice samples requested by another profile are waiting; try again when it has \
+         learned them)",
+        meeting.id
+    )))
 }
 
 /// The meeting, if its processing is done.
@@ -1856,7 +1888,64 @@ pub fn name_speaker(
     samples: Vec<ConfirmationSample>,
     embedder_model: &str,
 ) -> Result<NameOutcome> {
-    name_speaker_with_revision(
+    name_speaker_saved(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        Some(samples),
+        embedder_model,
+    )
+}
+
+/// [`name_speaker`] from the stored centroid, with the rest of the voice
+/// work queued: the recording's clean turns (`confirm-samples`), requested
+/// in the same meeting write as the name, and search vectors for separated
+/// members. Without a running agent both wait in the queue.
+///
+/// An error means the name was not saved. Work that cannot be queued after
+/// it is saved is reported in `followup_warnings`.
+pub fn name_and_queue(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    model: &str,
+) -> Result<NameOutcome> {
+    let mut outcome =
+        name_speaker_saved(tx, index, meeting_id, speaker_id, person_ref, None, model)?;
+    if !outcome.separated.is_empty() {
+        match queue::request_vectors(tx, meeting_id, None) {
+            Ok(job) => outcome.refresh_vectors_job_id = Some(job),
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "name saved; search refresh could not be queued"
+                );
+                outcome.followup_warnings.push("search_refresh_failed");
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// `samples`: those the caller took, or `None` to have the queue take them.
+/// The profiles change before the meeting, so a name that is not saved takes
+/// its voice samples, and a profile created for it, back.
+fn name_speaker_saved(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_ref: &str,
+    samples: Option<Vec<ConfirmationSample>>,
+    embedder_model: &str,
+) -> Result<NameOutcome> {
+    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = name_speaker_locked(
         tx,
         index,
         meeting_id,
@@ -1864,21 +1953,22 @@ pub fn name_speaker(
         person_ref,
         samples,
         embedder_model,
-    )
-    .map(|(outcome, _)| outcome)
+    );
+    tx.finish_transcript_merge(result)
 }
 
-pub(super) fn name_speaker_with_revision(
+fn name_speaker_locked(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     person_ref: &str,
-    samples: Vec<ConfirmationSample>,
+    samples: Option<Vec<ConfirmationSample>>,
     embedder_model: &str,
-) -> Result<(NameOutcome, TranscriptRevision)> {
+) -> Result<NameOutcome> {
+    let queue_samples = samples.is_none();
+    let samples = samples.unwrap_or_default();
     let lib = tx.library().clone();
-    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
     let mut meeting = tx.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));
@@ -1959,11 +2049,11 @@ pub(super) fn name_speaker_with_revision(
 
     // A session can renew a removed turn even if the name and centroid
     // stay the same. Undo must invalidate that particular learning request.
-    let can_sample = meeting
+    let recorded = meeting
         .recording
         .as_ref()
-        .is_some_and(|r| r.state == RecordingState::Available)
-        && transcript_edits::has_eligible_turn(&meeting, speaker_id);
+        .is_some_and(|r| r.state == RecordingState::Available);
+    let can_sample = recorded && transcript_edits::has_eligible_turn(&meeting, speaker_id);
     // A later transcript edit can build a centroid under this permission
     // even though naming itself leaves the speaker's centroid untouched.
     if speaker.centroid.is_none()
@@ -2037,7 +2127,6 @@ pub(super) fn name_speaker_with_revision(
     let learning = learning::request_for_publication(tx, embedder_model, &revision)?;
     if created || review_cleared {
         tx.save_person(&person)?;
-        index.upsert_person(tx, &person)?;
     }
 
     // Promote only samples attributable to the speaker being confirmed.
@@ -2149,10 +2238,42 @@ pub(super) fn name_speaker_with_revision(
         identity_checks::clear_sample_kept_checks(tx, q, &removed_ids)?;
     }
 
-    meeting.updated_at = schema::now();
-    tx.save_meeting(&meeting)?;
-    index.upsert_meeting(tx, &meeting)?;
-    let saved_revision = TranscriptRevision::capture(&meeting)?;
+    let mut requests = Vec::new();
+    // The turns the worker samples: without one, a job could learn nothing.
+    let evidence = UserSpeakerEvidence::of(&meeting);
+    if queue_samples
+        && recorded
+        && learnable_speech(&meeting, speaker_id)
+            .iter()
+            .any(|&(a, b)| b - a >= MIN_CLEAN_S && evidence.allows_sample(speaker_id, &pid, a, b))
+    {
+        requests.push(Queue::authorize_confirmation(
+            tx,
+            Some(&meeting),
+            &format!("{meeting_id}/{speaker_id}/{pid}/{embedder_model}"),
+            serde_json::json!({
+                "meeting_id": meeting_id,
+                "speaker_id": speaker_id,
+                "person_id": pid,
+                "model": embedder_model,
+            }),
+            &revision,
+        )?);
+    }
+    let confirm_job_id = requests
+        .first()
+        .map(|request| JobId::for_key(CONFIRM_KIND, &request.key));
+    let (queued, mut followup_warnings) =
+        transcript_edits::publish_with_confirmations(tx, index, &mut meeting, requests)?;
+    // A name that was not saved never reaches the index.
+    if (created || review_cleared)
+        && let Err(error) = index.upsert_person(tx, &person)
+    {
+        tracing::warn!(code = error.code(), "name saved; index refresh failed");
+        if !followup_warnings.contains(&"index_refresh_failed") {
+            followup_warnings.push("index_refresh_failed");
+        }
+    }
     let changed = created
         || review_cleared
         || renewed
@@ -2160,22 +2281,23 @@ pub(super) fn name_speaker_with_revision(
         || meeting.speakers != before_speakers
         || !regroup.separated.is_empty();
 
-    Ok((
-        NameOutcome {
-            retention: changed.then(|| revision.retention_target()).flatten(),
-            person_id: pid,
-            speaker_id,
-            redirected_from,
-            created,
-            previous_person_id: previous,
-            voiceprint_added,
-            promoted,
-            members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
-            separated: regroup.separated,
-            learning,
-        },
-        saved_revision,
-    ))
+    Ok(NameOutcome {
+        retention: changed.then(|| revision.retention_target()).flatten(),
+        person_id: pid,
+        speaker_id,
+        redirected_from,
+        created,
+        previous_person_id: previous,
+        voiceprint_added,
+        samples_pending: confirm_job_id.is_some(),
+        confirm_job_id: confirm_job_id.filter(|_| queued),
+        refresh_vectors_job_id: None,
+        promoted,
+        members_renamed: regroup.renamed.into_iter().map(|(m, _)| m).collect(),
+        separated: regroup.separated,
+        learning,
+        followup_warnings,
+    })
 }
 
 /// What naming a group's kept speaker does to its members
@@ -5239,11 +5361,12 @@ fn plan_forget(
             let promoted = s.live_promotion.as_ref().map(|p| &p.person_id);
             [named, suggested, promoted].contains(&Some(id))
         };
-        let changes = if anonymise {
-            meeting_references_person(&m, id) || has_anonymise_reference
-        } else {
-            m.speakers.iter().any(has_voice)
-        };
+        let changes = m.pending_confirmations.iter().any(|r| r.names(id))
+            || if anonymise {
+                meeting_references_person(&m, id) || has_anonymise_reference
+            } else {
+                m.speakers.iter().any(has_voice)
+            };
         if changes {
             if load_full {
                 Ok(Some(lib.load_meeting_at(meeting_dir)?))
@@ -5523,6 +5646,7 @@ fn forget_records(
             }
         }
         live_speaker::forget_live_promotion(&mut meeting, id);
+        meeting.pending_confirmations.retain_mut(|r| r.forget(id));
         for s in &mut meeting.speakers {
             if s.person_id.as_ref() == Some(id) {
                 s.centroid = None;

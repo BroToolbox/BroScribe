@@ -278,7 +278,7 @@ impl NativePlatform {
         Box::new(imp::WinDeviceInfo)
     }
     pub fn mic_usage_monitor() -> Box<dyn MicUsageMonitor> {
-        Box::new(imp::WinMicUsageMonitor)
+        Box::new(imp::WinMicUsageMonitor::default())
     }
     pub fn window_inspector() -> Box<dyn WindowInspector> {
         Box::new(imp::WinWindowInspector)
@@ -397,7 +397,7 @@ impl NativePlatform {
         Box::new(imp::LinuxDeviceInfo)
     }
     pub fn mic_usage_monitor() -> Box<dyn MicUsageMonitor> {
-        Box::new(imp::LinuxMicUsageMonitor)
+        Box::new(imp::LinuxMicUsageMonitor::default())
     }
     pub fn window_inspector() -> Box<dyn WindowInspector> {
         Box::new(imp::LinuxWindowInspector)

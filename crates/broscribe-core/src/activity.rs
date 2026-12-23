@@ -442,6 +442,10 @@ pub fn model_missing_id(stored: &str) -> Option<&str> {
     Some(token)
 }
 
+/// The cause of a job refused with [`crate::ops::RECORDING_CHANGED`].
+pub const RECORDING_REPLACED: &str =
+    "The recording file was replaced. Put the original back, or import the new one.";
+
 /// Plain, path-free cause for a failed queue job's stored error.
 pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str> {
     const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
@@ -457,6 +461,9 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
     }
     if error.starts_with(RECORDING_REFERENCE_UNMATCHED) {
         return Some(RECORDING_REFERENCE_UNMATCHED);
+    }
+    if error.ends_with(crate::ops::RECORDING_CHANGED) {
+        return Some(RECORDING_REPLACED);
     }
     match error {
         "worker crashed" | "worker exited without completing the job" => {
@@ -2813,6 +2820,16 @@ mod tests {
             ),
             Some("A speech model it needs isn't installed.")
         );
+        for path in [
+            "/synthetic/Private call.wav",
+            r"C:\synthetic\Private call.wav",
+        ] {
+            let stored = crate::ops::recording_changed(std::path::Path::new(path)).to_string();
+            assert_eq!(
+                failed_job_cause(crate::queue::CONFIRM_KIND, Some(&stored)),
+                Some(RECORDING_REPLACED)
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! A transcript merge changes profiles before it publishes meeting.json.
+//! A transcript merge or a naming changes profiles before it publishes
+//! meeting.json.
 //! The library has one writer. Keep the old contents of just the files
 //! touched until the meeting rename commits the change.
 use super::*;
@@ -199,6 +200,8 @@ pub(super) fn recover(tx: &WriteTx<'_>, cleanup: Option<&MeetingId>) -> Result<(
             } else {
                 fs::remove_file(&path).map_err(|e| Error::io_at(&path, e))?;
                 fsutil::sync_dir(&dir)?;
+                // Only the empty folder of a profile this change created.
+                let _ = fs::remove_dir(&dir);
             }
         }
     }

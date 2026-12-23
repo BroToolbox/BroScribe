@@ -247,8 +247,37 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
         .map(|ids| format!("uia-doc-{}", ids.join(".")))
 }
 
+/// What [`Walk::node`] reads of every element, fetched with the element in one
+/// call instead of one call each. Of that element alone, never of what is
+/// inside it; document text and runtime ids stay separate calls after the
+/// scope check.
+fn element_fields(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let cache = automation.CreateCacheRequest()?;
+        cache.SetTreeScope(TreeScope_Element)?;
+        // The walker alone chooses the elements: the request filters none.
+        cache.SetTreeFilter(&automation.RawViewCondition()?)?;
+        for property in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AriaRolePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ValueValuePropertyId,
+        ] {
+            cache.AddProperty(property)?;
+        }
+        cache.AddPattern(UIA_ValuePatternId)?;
+        cache.AddPattern(UIA_ScrollPatternId)?;
+        Ok(cache)
+    }
+}
+
 struct Walk<'a> {
     walker: &'a IUIAutomationTreeWalker,
+    /// [`element_fields`]: every element read here was fetched with it.
+    cache: &'a IUIAutomationCacheRequest,
     scope: &'a AxScope,
     limits: AxLimits,
     deadline: Instant,
@@ -257,25 +286,39 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The next element of a traversal: a null result ends it, any other
-    /// failure ends it as a read failure.
-    fn next(
-        &mut self,
-        result: windows::core::Result<IUIAutomationElement>,
-    ) -> Option<IUIAutomationElement> {
-        match result {
-            Ok(element) => Some(element),
-            Err(e) if e.code() == windows::core::Error::empty().code() => None,
-            Err(_) => {
-                self.incomplete.read_failed = true;
-                None
-            }
-        }
+    /// Whether the time is up, asked when there is more to read: marks the cut.
+    fn expired(&mut self) -> bool {
+        let expired = Instant::now() >= self.deadline;
+        self.incomplete.time_budget |= expired;
+        expired
     }
 
-    /// Reads `element` and, within the limits, its subtree. `hidden`: the
-    /// top-level window's minimized state; `window`: its token, for the
-    /// top-level window itself.
+    /// The next element of a traversal: a null result ends it. A failure is
+    /// marked at once, since the element may be gone at the second try: `alone`
+    /// fetches it bare, [`Self::node`] fails for it only, and its siblings are
+    /// still read. After the deadline neither is called.
+    fn next(
+        &mut self,
+        fetch: impl FnOnce() -> windows::core::Result<IUIAutomationElement>,
+        alone: impl FnOnce() -> windows::core::Result<IUIAutomationElement>,
+    ) -> Option<IUIAutomationElement> {
+        if self.expired() {
+            return None;
+        }
+        match fetch() {
+            Ok(element) => return Some(element),
+            Err(e) if e.code() == windows::core::Error::empty().code() => return None,
+            Err(_) => self.incomplete.read_failed = true,
+        }
+        if self.expired() {
+            return None;
+        }
+        alone().ok()
+    }
+
+    /// Reads `element`, which was fetched with [`Self::cache`], and, within
+    /// the limits, its subtree. `hidden`: the top-level window's minimized
+    /// state; `window`: its token, for the top-level window itself.
     fn node(
         &mut self,
         element: &IUIAutomationElement,
@@ -283,26 +326,27 @@ impl Walk<'_> {
         hidden: Option<bool>,
         window: Option<String>,
     ) -> windows::core::Result<AxNode> {
+        // One fetched bare has no fields: it fails here and takes no place.
+        let control_type = unsafe { element.CachedControlType() }?;
         self.count += 1;
-        let control_type = unsafe { element.CurrentControlType() }?;
         let incomplete = &mut self.incomplete;
         let fields = Fields {
-            name: text(unsafe { element.CurrentName() }, incomplete),
-            aria_role: text(unsafe { element.CurrentAriaRole() }, incomplete),
-            automation_id: text(unsafe { element.CurrentAutomationId() }, incomplete),
-            class_name: text(unsafe { element.CurrentClassName() }, incomplete),
+            name: text(unsafe { element.CachedName() }, incomplete),
+            aria_role: text(unsafe { element.CachedAriaRole() }, incomplete),
+            automation_id: text(unsafe { element.CachedAutomationId() }, incomplete),
+            class_name: text(unsafe { element.CachedClassName() }, incomplete),
             value: unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                element.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             }
             .ok()
-            .and_then(|pattern| text(unsafe { pattern.CurrentValue() }, incomplete)),
+            .and_then(|pattern| text(unsafe { pattern.CachedValue() }, incomplete)),
             scrollable: window.is_none()
                 && control_type == UIA_PaneControlTypeId
                 && unsafe {
-                    element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                    element.GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
                 }
                 .is_ok(),
-            frame: unsafe { element.CurrentBoundingRectangle() }
+            frame: unsafe { element.CachedBoundingRectangle() }
                 .ok()
                 .and_then(|r| {
                     let rect = AxRect {
@@ -316,12 +360,14 @@ impl Walk<'_> {
         };
         let window = window.map(|token| {
             // Only a known, not-minimized state makes a window visible.
-            let minimized = unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
-            }
-            .ok()
-            .and_then(|pattern| unsafe { pattern.CurrentWindowVisualState() }.ok())
-            .map(|state| state == WindowVisualState_Minimized);
+            let minimized = (!self.expired())
+                .then(|| unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+                })
+                .and_then(Result::ok)
+                .filter(|_| !self.expired())
+                .and_then(|pattern| unsafe { pattern.CurrentWindowVisualState() }.ok())
+                .map(|state| state == WindowVisualState_Minimized);
             (token, minimized)
         });
         let Placed {
@@ -340,19 +386,24 @@ impl Walk<'_> {
             // Another origin: identity only, nothing inside is read.
             return Ok(node);
         }
-        if node.role == "AXWebArea" && self.scope.policy().document_text {
+        if node.role == "AXWebArea" && self.scope.policy().document_text && !self.expired() {
             let document = unsafe {
                 element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             }
             .ok()
+            .filter(|_| !self.expired())
             .and_then(|pattern| unsafe { pattern.DocumentRange() }.ok())
+            .filter(|_| !self.expired())
             .map(|range| unsafe { range.GetText(MAX_TEXT as i32 + 1) });
             if let Some(document) = document {
                 node.value = text(document, &mut self.incomplete);
             }
         }
-        let walker = self.walker;
-        let mut child = self.next(unsafe { walker.GetFirstChildElement(element) });
+        let (walker, cache) = (self.walker, self.cache);
+        let mut child = self.next(
+            || unsafe { walker.GetFirstChildElementBuildCache(element, cache) },
+            || unsafe { walker.GetFirstChildElement(element) },
+        );
         if depth >= self.limits.max_depth {
             if child.is_some() {
                 self.incomplete.depth_cap = true;
@@ -364,8 +415,7 @@ impl Walk<'_> {
                 self.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= self.deadline {
-                self.incomplete.time_budget = true;
+            if self.expired() {
                 break;
             }
             match self.node(&current, depth + 1, hidden, None) {
@@ -373,7 +423,10 @@ impl Walk<'_> {
                 // The element vanished or did not answer: partial.
                 Err(_) => self.incomplete.read_failed = true,
             }
-            child = self.next(unsafe { walker.GetNextSiblingElement(&current) });
+            child = self.next(
+                || unsafe { walker.GetNextSiblingElementBuildCache(&current, cache) },
+                || unsafe { walker.GetNextSiblingElement(&current) },
+            );
         }
         Ok(node)
     }
@@ -386,8 +439,11 @@ impl WinAppUiReader {
         let automation = automation(limits.element_timeout)?;
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| crate::error("UI Automation tree walker", e))?;
+        let cache =
+            element_fields(&automation).map_err(|e| crate::error("UI Automation fields", e))?;
         let mut walk = Walk {
             walker: &walker,
+            cache: &cache,
             scope,
             limits,
             deadline: Instant::now() + limits.budget,
@@ -404,11 +460,10 @@ impl WinAppUiReader {
                 walk.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= walk.deadline {
-                walk.incomplete.time_budget = true;
+            if walk.expired() {
                 break;
             }
-            let element = match unsafe { automation.ElementFromHandle(hwnd) } {
+            let element = match unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache) } {
                 Ok(element) => element,
                 // Closed between enumeration and reading, or unanswered.
                 Err(_) => {
@@ -993,6 +1048,136 @@ mod tests {
     #[test]
     fn every_shipped_rule_reads_through_the_uia_mapping() {
         conformance::check(&Uia::default());
+    }
+
+    /// Runs `read` with a walk that ends at `deadline`.
+    fn walk_until<T>(
+        deadline: Instant,
+        read: impl FnOnce(&IUIAutomation, &mut Walk<'_>) -> T,
+    ) -> T {
+        let _com = crate::Com::new().unwrap();
+        let automation = automation(OBSERVER_TIMEOUT).unwrap();
+        let mut walk = Walk {
+            walker: &unsafe { automation.ControlViewWalker() }.unwrap(),
+            cache: &element_fields(&automation).unwrap(),
+            scope: &AxScope::new(PID, AxScopePolicy::default()),
+            limits: AxLimits::default(),
+            deadline,
+            count: 1,
+            incomplete: AxIncomplete::default(),
+        };
+        read(&automation, &mut walk)
+    }
+
+    #[test]
+    fn a_failed_step_stays_marked_and_none_starts_after_the_deadline() {
+        let step = |deadline, first| {
+            walk_until(deadline, |_, walk| {
+                let first: windows::core::Error = first;
+                let calls = std::cell::Cell::new(0);
+                let call = |error| {
+                    calls.set(calls.get() + 1);
+                    Err(error)
+                };
+                let gone = || call(windows::core::Error::empty());
+                assert!(walk.next(|| call(first), gone).is_none());
+                let AxIncomplete {
+                    read_failed,
+                    time_budget,
+                    ..
+                } = walk.incomplete;
+                (calls.get(), read_failed, time_budget)
+            })
+        };
+        let later = Instant::now() + Duration::from_secs(60);
+        // The ordinary end of a list.
+        assert_eq!(
+            step(later, windows::core::Error::empty()),
+            (1, false, false)
+        );
+        // It failed, and was gone at the second try.
+        assert_eq!(step(later, E_FAIL.into()), (2, true, false));
+        assert_eq!(step(Instant::now(), E_FAIL.into()), (0, false, true));
+        // An element that came without its fields takes no place in the limit.
+        walk_until(later, |automation, walk| {
+            let bare = unsafe { automation.GetRootElement() }.unwrap();
+            assert!(walk.node(&bare, 1, None, None).is_err());
+            assert_eq!(walk.count, 1);
+        });
+    }
+
+    /// Through the real UI Automation, on a window of this process with the
+    /// system's own controls: the fields fetched with each element arrive.
+    #[test]
+    fn a_real_window_reads_through_the_fetched_fields() {
+        const TITLE: &str = "BroScribe synthetic call window";
+        let (ready, created) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let create = |class: &str, text: &str, style, parent: Option<HWND>, y| {
+                let (class, text) = (crate::wide(class), crate::wide(text));
+                // SAFETY: both strings outlive the call; the system's classes
+                // need no instance or parameter.
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(class.as_ptr()),
+                        PCWSTR(text.as_ptr()),
+                        style | WS_VISIBLE,
+                        10,
+                        y,
+                        300,
+                        if parent.is_none() { 200 } else { 30 },
+                        parent,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .unwrap()
+            };
+            let top = create("STATIC", TITLE, WS_OVERLAPPEDWINDOW, None, 10);
+            create("BUTTON", "Leave call", WS_CHILD, Some(top), 10);
+            create("EDIT", "synthetic message", WS_CHILD, Some(top), 50);
+            // SAFETY: reads this thread's id.
+            let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            ready.send((thread, top.0 as usize)).unwrap();
+            let mut message = MSG::default();
+            // SAFETY: this thread's own windows and message.
+            unsafe {
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                DestroyWindow(top).unwrap();
+            }
+        });
+        let (thread, top) = created.recv().unwrap();
+        let tree = WinAppUiReader.snapshot(std::process::id(), AxLimits::default());
+        // Again with no time left once the window is fetched.
+        let late = walk_until(Instant::now(), |automation, walk| {
+            let top = HWND(top as *mut _);
+            let top = unsafe { automation.ElementFromHandleBuildCache(top, walk.cache) }?;
+            let node = walk.node(&top, 1, None, Some("late".into()))?;
+            windows::core::Result::Ok((node, walk.incomplete.time_budget))
+        });
+        // SAFETY: ends the loop above, which owns no other work.
+        unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        ui.join().unwrap();
+
+        let tree = tree.unwrap();
+        assert_eq!(tree.incomplete, AxIncomplete::default());
+        let titled = |node: &&AxNode| node.title.as_deref() == Some(TITLE);
+        let window = tree.root.children.iter().find(titled).unwrap();
+        assert_eq!(window.role, "AXWindow");
+        assert!(window.frame.is_some());
+        assert!(!window.document.as_ref().unwrap().hidden());
+        // Its state was not asked for, and an unknown one is never visible.
+        let (late, cut) = late.unwrap();
+        assert!(cut && late.document.unwrap().hidden() && late.children.is_empty());
+        let child = |role: &str| window.children.iter().find(|n| n.role == role).unwrap();
+        assert_eq!(child("AXButton").title.as_deref(), Some("Leave call"));
+        assert!(child("AXButton").classes.contains(&"Button".to_owned()));
+        let typed = child("AXTextField").value.as_deref();
+        assert_eq!(typed, Some("synthetic message"));
     }
 
     #[test]

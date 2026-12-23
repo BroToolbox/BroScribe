@@ -46,6 +46,7 @@ const DISPLAY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// system's current appearance. Call once, before the first window opens; each
 /// window then follows appearance changes through [`follow_appearance`].
 pub fn init(cx: &mut App) {
+    #[expect(clippy::disallowed_methods, reason = "the one place that sets GPUI up")]
     gpui::init(cx);
     super::kit::bind_text_keys(cx);
     // States swap instantly: every gpui-component transition (a Switch's
@@ -53,6 +54,7 @@ pub fn init(cx: &mut App) {
     // instead of requesting frames. gpui-kit otherwise follows the system's
     // preference, which allows motion by default; the explicit choice also
     // keeps a later system reading from switching motion back on.
+    #[expect(clippy::disallowed_methods, reason = "the one place that sets motion")]
     set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
     super::fonts::register(cx);
     // All supported interface languages read left to right. An RTL system locale would
