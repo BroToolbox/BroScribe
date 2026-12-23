@@ -186,11 +186,6 @@ impl ExecutionContext {
         Arc::clone(&self.inner.trust)
     }
 
-    /// The trust choice (reads the OS store on first use).
-    pub fn tls_state(&self) -> &TlsState {
-        &self.http().state
-    }
-
     /// Whether HTTPS trust-store probing has already run on this context and
     /// found the OS store unavailable. Never triggers probing when untouched.
     pub fn tls_is_unavailable(&self) -> bool {
@@ -316,7 +311,7 @@ mod tests {
         let (trust, context) = context(Some(vec![der.clone()]));
         assert!(!context.tls_is_unavailable());
         assert_eq!(trust.reads.load(Ordering::SeqCst), 0, "read on first use");
-        assert_eq!(context.tls_state(), &TlsState::System { roots: 1 });
+        assert_eq!(context.http().state, TlsState::System { roots: 1 });
         assert!(!context.tls_is_unavailable());
         let agent = context.http_agent("https://api.example.org/v1").unwrap();
         let tls = agent.config().tls_config();
@@ -361,7 +356,7 @@ mod tests {
                 assert_eq!(err.code(), TRUST_STORE_UNAVAILABLE, "{url}");
             }
             assert!(context.tls_is_unavailable());
-            assert!(matches!(context.tls_state(), TlsState::Unavailable { .. }));
+            assert!(matches!(context.http().state, TlsState::Unavailable { .. }));
             let agent = context.http_agent("http://127.0.0.1:11434/v1").unwrap();
             let tls = agent.config().tls_config();
             assert!(!tls.disable_verification());

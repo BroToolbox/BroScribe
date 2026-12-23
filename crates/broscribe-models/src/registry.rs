@@ -448,10 +448,6 @@ impl Registry {
             .ok_or_else(|| Error::ModelMissing(format!("{id} is not in the model registry")))
     }
 
-    pub fn with_role(&self, role: Role) -> impl Iterator<Item = &ModelEntry> {
-        self.models.iter().filter(move |m| m.has_role(role))
-    }
-
     /// `id` as the model of `role`: listed, holding the role, and on a
     /// runtime that can load it in that role.
     pub fn require_as(&self, id: &str, role: Role) -> Result<&ModelEntry> {
@@ -708,7 +704,13 @@ mod tests {
         assert!(r.get("nemo-titanet-small").is_none());
         assert!(r.get("whisper-base").is_none());
         assert!(r.profile("whisper-base").is_err());
-        assert_eq!(r.with_role(Role::SpeakerEmbedding).count(), 3);
+        assert_eq!(
+            r.models
+                .iter()
+                .filter(|m| m.has_role(Role::SpeakerEmbedding))
+                .count(),
+            3
+        );
         assert_eq!(r.require("nope").unwrap_err().code(), "model_missing");
     }
 
@@ -739,7 +741,7 @@ mod tests {
             }
         }
         // Every Whisper runtime_label quantisation tag must match its pinned filename.
-        for m in r.with_role(Role::Asr) {
+        for m in r.models.iter().filter(|m| m.has_role(Role::Asr)) {
             assert!(
                 r.live_model(&Profile {
                     asr: m.id.clone(),

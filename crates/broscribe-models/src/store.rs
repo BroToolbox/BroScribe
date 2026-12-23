@@ -195,13 +195,8 @@ impl ModelStore {
     }
 
     /// Refuses an install in progress. A missing cache needs no lock and
-    /// must stay untouched even if a download starts after this probe.
-    pub fn lock_for_removal(&self, entry: &ModelEntry) -> Result<Option<ModelLock>> {
-        self.lock_for_id_removal(&entry.id)
-    }
-
-    /// Registry-free lock probe for deleting a model cache directory by ID
-    /// (including orphaned folders left behind after a model was pruned).
+    /// must stay untouched even if a download starts after this probe. By ID,
+    /// so it also covers a folder left behind after a model was pruned.
     pub fn lock_for_id_removal(&self, id: &str) -> Result<Option<ModelLock>> {
         self.mutable_model_dir(id)?;
         let previous = self.previous_dir(id);
@@ -357,11 +352,6 @@ impl ModelStore {
     /// staging record lists them, along with those records and recognised
     /// Finder and Explorer metadata.
     /// The caller holds the model and config locks.
-    pub fn remove_model_files(&self, entry: &ModelEntry) -> Result<bool> {
-        self.remove_id_files(&entry.id)
-    }
-
-    /// Registry-free counterpart of [`Self::remove_model_files`] for orphaned caches.
     pub fn remove_id_files(&self, id: &str) -> Result<bool> {
         let dir = self.mutable_model_dir(id)?;
         let recovered = self.recover_replacement(&dir, id)?;

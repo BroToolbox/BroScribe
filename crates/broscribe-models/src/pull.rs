@@ -1661,8 +1661,8 @@ mod tests {
                     std::fs::write(path, b"keep").unwrap();
                 }
                 if remove {
-                    let lock = store.lock_for_removal(&model).unwrap().unwrap();
-                    store.remove_model_files(&model).unwrap();
+                    let lock = store.lock_for_id_removal(&model.id).unwrap().unwrap();
+                    store.remove_id_files(&model.id).unwrap();
                     drop(lock);
                     assert!(!partial.join("synthetic/w.onnx").exists());
                 } else {
@@ -1721,8 +1721,8 @@ mod tests {
             let restored = dir.join("synthetic/w.onnx");
             std::fs::write(&restored, b"keep").unwrap();
             if remove {
-                let lock = store.lock_for_removal(&model).unwrap().unwrap();
-                store.remove_model_files(&model).unwrap();
+                let lock = store.lock_for_id_removal(&model.id).unwrap().unwrap();
+                store.remove_id_files(&model.id).unwrap();
                 drop(lock);
             } else {
                 let error = pull(
@@ -1799,8 +1799,8 @@ mod tests {
                     assert_eq!(error.code(), "model_cache_has_other_files");
                 }
                 "remove" => {
-                    let lock = store.lock_for_removal(&model).unwrap().unwrap();
-                    store.remove_model_files(&model).unwrap();
+                    let lock = store.lock_for_id_removal(&model.id).unwrap().unwrap();
+                    store.remove_id_files(&model.id).unwrap();
                     drop(lock);
                 }
                 _ => {
@@ -1830,8 +1830,8 @@ mod tests {
         let mine = dir.join(name);
         std::fs::write(&mine, b"mine").unwrap();
         // Nothing BroScribe installed is there to remove.
-        assert!(store.lock_for_removal(&model).unwrap().is_none());
-        assert!(!store.remove_model_files(&model).unwrap());
+        assert!(store.lock_for_id_removal(&model.id).unwrap().is_none());
+        assert!(!store.remove_id_files(&model.id).unwrap());
         // A download refuses before fetching anything.
         let options = opts(mirror.path());
         std::fs::write(mirror.path().join(name), b"model").unwrap();
@@ -1878,8 +1878,8 @@ mod tests {
             .join(name);
         std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
         std::fs::write(&mine, b"mine").unwrap();
-        let lock = store.lock_for_removal(&model).unwrap().unwrap();
-        assert!(store.remove_model_files(&model).unwrap());
+        let lock = store.lock_for_id_removal(&model.id).unwrap().unwrap();
+        assert!(store.remove_id_files(&model.id).unwrap());
         drop(lock);
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
     }
@@ -1913,8 +1913,8 @@ mod tests {
         pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap();
         assert!(dir.join("synthetic/w.onnx").is_file());
         assert!(!dir.join("synthetic/empty").exists());
-        let lock = store.lock_for_removal(&model).unwrap().unwrap();
-        assert!(store.remove_model_files(&model).unwrap());
+        let lock = store.lock_for_id_removal(&model.id).unwrap().unwrap();
+        assert!(store.remove_id_files(&model.id).unwrap());
         drop(lock);
         assert_eq!(
             pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap(),
@@ -1969,8 +1969,8 @@ mod tests {
             let unknown = dir.join(relative);
             std::fs::create_dir_all(unknown.parent().unwrap()).unwrap();
             std::fs::write(&unknown, b"keep").unwrap();
-            let lock = store.lock_for_removal(&entry).unwrap().unwrap();
-            assert!(store.remove_model_files(&entry).unwrap());
+            let lock = store.lock_for_id_removal(&entry.id).unwrap().unwrap();
+            assert!(store.remove_id_files(&entry.id).unwrap());
             drop(lock);
             let error = pull(&entry, data.path(), &options, &mut |_, _| {}, &x()).unwrap_err();
             assert_eq!(error.code(), "model_cache_has_other_files");
