@@ -119,7 +119,13 @@ fn updates_badge(
     }
 }
 
-fn privacy_local_row(divided: bool, title: Stateful<Div>, note: Stateful<Div>, cx: &App) -> Div {
+fn privacy_local_row(
+    divided: bool,
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+    cx: &App,
+) -> Div {
     let success_color = crate::ui::brand::brand(cx).success;
     settings_card_row(divided, cx).child(
         div()
@@ -138,8 +144,8 @@ fn privacy_local_row(divided: bool, title: Stateful<Div>, note: Stateful<Div>, c
                     .flex_1()
                     .min_w_0()
                     .gap_0()
-                    .child(title.text_role(TextRole::Label))
-                    .child(note),
+                    .child(text_line(id, Role::Label, title).text_role(TextRole::Label))
+                    .child(muted(format!("{id}-note"), note, cx)),
             ),
     )
 }
@@ -172,63 +178,39 @@ impl SettingsView {
     }
 
     fn render_privacy_local_section(&self, locale: Locale, cx: &App) -> Div {
-        let card = settings_card(cx)
-            .child(privacy_local_row(
-                false,
-                text_line(
-                    "privacy-local-audio",
-                    Role::Label,
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalAudioTitle),
-                ),
-                muted(
-                    "privacy-local-audio-note",
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalAudioNote),
+        let rows = [
+            (
+                "privacy-local-audio",
+                Key::SettingsPrivacyLocalAudioTitle,
+                Key::SettingsPrivacyLocalAudioNote,
+            ),
+            (
+                "privacy-local-voices",
+                Key::SettingsPrivacyLocalVoicesTitle,
+                Key::SettingsPrivacyLocalVoicesNote,
+            ),
+            (
+                "privacy-local-transcripts",
+                Key::SettingsPrivacyLocalTranscriptsTitle,
+                Key::SettingsPrivacyLocalTranscriptsNote,
+            ),
+            (
+                "privacy-local-notes",
+                Key::SettingsPrivacyLocalNotesTitle,
+                Key::SettingsPrivacyLocalNotesNote,
+            ),
+        ];
+        let card = settings_card(cx).children(rows.into_iter().enumerate().map(
+            |(ix, (id, title, note))| {
+                privacy_local_row(
+                    ix > 0,
+                    id,
+                    i18n::t_in(locale, title),
+                    i18n::t_in(locale, note),
                     cx,
-                ),
-                cx,
-            ))
-            .child(privacy_local_row(
-                true,
-                text_line(
-                    "privacy-local-voices",
-                    Role::Label,
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalVoicesTitle),
-                ),
-                muted(
-                    "privacy-local-voices-note",
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalVoicesNote),
-                    cx,
-                ),
-                cx,
-            ))
-            .child(privacy_local_row(
-                true,
-                text_line(
-                    "privacy-local-transcripts",
-                    Role::Label,
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalTranscriptsTitle),
-                ),
-                muted(
-                    "privacy-local-transcripts-note",
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalTranscriptsNote),
-                    cx,
-                ),
-                cx,
-            ))
-            .child(privacy_local_row(
-                true,
-                text_line(
-                    "privacy-local-notes",
-                    Role::Label,
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalNotesTitle),
-                ),
-                muted(
-                    "privacy-local-notes-note",
-                    i18n::t_in(locale, Key::SettingsPrivacyLocalNotesNote),
-                    cx,
-                ),
-                cx,
-            ));
+                )
+            },
+        ));
         settings_section(
             "privacy-local",
             i18n::t_in(locale, Key::SettingsPrivacyLocalHeading),
@@ -236,25 +218,6 @@ impl SettingsView {
             card,
             cx,
         )
-    }
-
-    fn privacy_open_button(
-        &self,
-        btn: Button,
-        page: SettingsPage,
-        locale: Locale,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let open_label = i18n::fmt_in(
-            locale,
-            Key::SettingsOpenSection,
-            &[("section", page.title_in(locale))],
-        );
-        btn.label(open_label)
-            .ghost()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.request_page(page, true, window, cx);
-            }))
     }
 
     fn render_privacy_optional_section(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
@@ -271,155 +234,93 @@ impl SettingsView {
             HostPlatform::Windows | HostPlatform::Linux => Key::SettingsPrivacyCalendarsNoteOther,
         };
         let vertical = self.use_vertical_fields(cx);
-
-        let providers_badge = cloud_ai_badge(locale, cloud_ai);
-        let tools_badge = ai_tools_badge(locale, tools_state);
-        let cal_badge = calendars_badge(locale, calendars_state);
-        let upd_badge = updates_badge(locale, updates_state);
-        let dl_badge = (
-            kit::BadgeTone::Quiet,
-            i18n::t_in(locale, Key::SettingsPrivacyBadgeWhenAsked),
-        );
-
-        let providers_open = self.privacy_open_button(
-            Button::new("privacy-open-providers"),
-            providers_page,
-            locale,
-            cx,
-        );
-        let tools_open = self.privacy_open_button(
-            Button::new("privacy-open-tools"),
-            SettingsPage::AiTools,
-            locale,
-            cx,
-        );
-        let cal_open = self.privacy_open_button(
-            Button::new("privacy-open-calendars"),
-            SettingsPage::Calendars,
-            locale,
-            cx,
-        );
-        let upd_open = self.privacy_open_button(
-            Button::new("privacy-open-updates"),
-            SettingsPage::Updates,
-            locale,
-            cx,
-        );
-        let dl_open = self.privacy_open_button(
-            Button::new("privacy-open-downloads"),
-            SettingsPage::SpeechModels,
-            locale,
-            cx,
-        );
-
-        let providers_title = i18n::t_in(locale, Key::SettingsPrivacyProvidersTitle);
-        let tools_title = i18n::t_in(locale, Key::SettingsPrivacyToolsTitle);
-        let calendars_title = i18n::t_in(locale, Key::SettingsPrivacyCalendarsTitle);
-        let updates_title = i18n::t_in(locale, Key::SettingsPrivacyUpdatesTitle);
-        let downloads_title = i18n::t_in(locale, Key::SettingsPrivacyDownloadsTitle);
-
-        let card = settings_card(cx)
-            .child(settings_card_row(false, cx).child(kit::field_row(
-                "privacy-providers",
-                providers_title,
-                Some((
-                    "privacy-providers-note".into(),
-                    i18n::t_in(locale, Key::SettingsPrivacyProvidersNote).into(),
-                )),
+        let channels = [
+            (
+                [
+                    "privacy-providers",
+                    "privacy-badge-providers",
+                    "privacy-open-providers",
+                ],
+                Key::SettingsPrivacyProvidersTitle,
+                Key::SettingsPrivacyProvidersNote,
+                cloud_ai_badge(locale, cloud_ai),
+                providers_page,
+            ),
+            (
+                ["privacy-tools", "privacy-badge-tools", "privacy-open-tools"],
+                Key::SettingsPrivacyToolsTitle,
+                Key::SettingsPrivacyToolsNote,
+                ai_tools_badge(locale, tools_state),
+                SettingsPage::AiTools,
+            ),
+            (
+                [
+                    "privacy-calendars",
+                    "privacy-badge-calendars",
+                    "privacy-open-calendars",
+                ],
+                Key::SettingsPrivacyCalendarsTitle,
+                calendar_note_key,
+                calendars_badge(locale, calendars_state),
+                SettingsPage::Calendars,
+            ),
+            (
+                [
+                    "privacy-updates",
+                    "privacy-badge-updates",
+                    "privacy-open-updates",
+                ],
+                Key::SettingsPrivacyUpdatesTitle,
+                Key::SettingsPrivacyUpdatesNote,
+                updates_badge(locale, updates_state),
+                SettingsPage::Updates,
+            ),
+            (
+                [
+                    "privacy-downloads",
+                    "privacy-badge-downloads",
+                    "privacy-open-downloads",
+                ],
+                Key::SettingsPrivacyDownloadsTitle,
+                Key::SettingsPrivacyDownloadsNote,
+                (
+                    kit::BadgeTone::Quiet,
+                    i18n::t_in(locale, Key::SettingsPrivacyBadgeWhenAsked),
+                ),
+                SettingsPage::SpeechModels,
+            ),
+        ];
+        let mut card = settings_card(cx);
+        for (ix, ([id, badge_id, open_id], title, note, (tone, state), page)) in
+            channels.into_iter().enumerate()
+        {
+            let title = i18n::t_in(locale, title);
+            let open_label = i18n::fmt_in(
+                locale,
+                Key::SettingsOpenSection,
+                &[("section", page.title_in(locale))],
+            );
+            card = card.child(settings_card_row(ix > 0, cx).child(kit::field_row(
+                id,
+                title,
+                Some((format!("{id}-note").into(), i18n::t_in(locale, note).into())),
                 vertical,
                 |_| {
                     row()
                         .child(
-                            kit::badge(providers_badge.0, providers_badge.1, cx)
-                                .id("privacy-badge-providers")
-                                .spoken(
-                                    Role::Label,
-                                    format!("{providers_title} · {}", providers_badge.1),
-                                ),
+                            kit::badge(tone, state, cx)
+                                .id(badge_id)
+                                .spoken(Role::Label, format!("{title} · {state}")),
                         )
-                        .child(providers_open)
-                },
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::field_row(
-                "privacy-tools",
-                tools_title,
-                Some((
-                    "privacy-tools-note".into(),
-                    i18n::t_in(locale, Key::SettingsPrivacyToolsNote).into(),
-                )),
-                vertical,
-                |_| {
-                    row()
-                        .child(
-                            kit::badge(tools_badge.0, tools_badge.1, cx)
-                                .id("privacy-badge-tools")
-                                .spoken(Role::Label, format!("{tools_title} · {}", tools_badge.1)),
-                        )
-                        .child(tools_open)
-                },
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::field_row(
-                "privacy-calendars",
-                calendars_title,
-                Some((
-                    "privacy-calendars-note".into(),
-                    i18n::t_in(locale, calendar_note_key).into(),
-                )),
-                vertical,
-                |_| {
-                    row()
-                        .child(
-                            kit::badge(cal_badge.0, cal_badge.1, cx)
-                                .id("privacy-badge-calendars")
-                                .spoken(
-                                    Role::Label,
-                                    format!("{calendars_title} · {}", cal_badge.1),
-                                ),
-                        )
-                        .child(cal_open)
-                },
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::field_row(
-                "privacy-updates",
-                updates_title,
-                Some((
-                    "privacy-updates-note".into(),
-                    i18n::t_in(locale, Key::SettingsPrivacyUpdatesNote).into(),
-                )),
-                vertical,
-                |_| {
-                    row()
-                        .child(
-                            kit::badge(upd_badge.0, upd_badge.1, cx)
-                                .id("privacy-badge-updates")
-                                .spoken(Role::Label, format!("{updates_title} · {}", upd_badge.1)),
-                        )
-                        .child(upd_open)
-                },
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::field_row(
-                "privacy-downloads",
-                downloads_title,
-                Some((
-                    "privacy-downloads-note".into(),
-                    i18n::t_in(locale, Key::SettingsPrivacyDownloadsNote).into(),
-                )),
-                vertical,
-                |_| {
-                    row()
-                        .child(
-                            kit::badge(dl_badge.0, dl_badge.1, cx)
-                                .id("privacy-badge-downloads")
-                                .spoken(Role::Label, format!("{downloads_title} · {}", dl_badge.1)),
-                        )
-                        .child(dl_open)
+                        .child(Button::new(open_id).label(open_label).ghost().on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.request_page(page, true, window, cx);
+                            }),
+                        ))
                 },
                 cx,
             )));
+        }
         settings_section(
             "privacy-optional",
             i18n::t_in(locale, Key::SettingsPrivacyOptionalHeading),

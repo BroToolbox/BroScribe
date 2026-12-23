@@ -1456,10 +1456,10 @@ pub(super) fn switch_with_words(
 }
 
 pub(super) fn switch_setting(
-    label_id: &'static str,
-    state_id: &'static str,
+    label_id: impl Into<ElementId>,
+    state_id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    note: (&'static str, impl Into<SharedString>),
+    note: (impl Into<ElementId>, impl Into<SharedString>),
     enabled: impl Into<Option<bool>>,
     control: Switch,
     cx: &App,
@@ -1635,6 +1635,39 @@ pub(super) fn settings_landmark_in(locale: crate::i18n::Locale) -> Stateful<Div>
 }
 
 impl SettingsView {
+    /// A switch that saves one field of the config file as soon as it changes,
+    /// with its Saving state and its failure. `ids` name the title, the state,
+    /// the note and the switch; `change` names the save.
+    pub(super) fn config_switch_row<Id: Into<ElementId>>(
+        &self,
+        ids: [Id; 4],
+        change: &'static str,
+        [title, note]: [Key; 2],
+        on: bool,
+        set: impl Fn(&mut Config, bool) + Copy + Send + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let [title_id, state_id, note_id, switch_id] = ids;
+        let control = Switch::new(switch_id)
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains(change))
+            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.apply_setting(change, move |config| set(config, on), cx);
+            }));
+        switch_setting(
+            title_id,
+            state_id,
+            i18n::t(title, cx),
+            (note_id, i18n::t(note, cx)),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice(change, cx))
+    }
+
     fn render_page_header(&self, page: SettingsPage, cx: &App) -> Div {
         let locale = crate::i18n::locale(cx);
         kit::stack()
