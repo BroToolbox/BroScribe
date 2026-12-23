@@ -824,6 +824,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
     }
     if let Some(owner) = &q.owner {
         let n = sql.bind(owner.as_str().to_owned());
+        // A written name counts only while it names nobody else.
         sql.push(&format!(
             " AND (EXISTS (SELECT 1 FROM speakers s WHERE s.meeting_id = x.meeting_id
                     AND s.speaker_id = x.owner_speaker AND s.person_id = ?{n}
@@ -832,10 +833,14 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
                     AND s.speaker_id = x.owner_speaker AND s.person_id IS NOT NULL
                     AND s.assignment IN ('confirmed', 'auto'))
                    AND (x.owner_name = '{{{{' || ?{n} || '}}}}'
-                        OR x.owner_name_fold IN (
+                        OR (x.owner_name_fold IN (
                             SELECT name_fold FROM people WHERE id = ?{n}
                             UNION SELECT alias_fold FROM person_aliases
-                            WHERE person_id = ?{n}))))"
+                            WHERE person_id = ?{n})
+                          AND NOT EXISTS (SELECT 1 FROM people o
+                            WHERE o.name_fold = x.owner_name_fold AND o.id <> ?{n})
+                          AND NOT EXISTS (SELECT 1 FROM person_aliases o
+                            WHERE o.alias_fold = x.owner_name_fold AND o.person_id <> ?{n})))))"
         ));
     }
     if !sql.text_filter(
@@ -1007,8 +1012,13 @@ impl Index {
             .collect()
     }
 
-    /// Open actions for the entire day, including unassigned manual actions.
-    pub fn open_actions_due_on(&self, date: NaiveDate) -> Result<Vec<ActionItem>> {
+    /// Open actions due from `first` to `last`, both included, unassigned
+    /// manual actions too.
+    pub fn open_actions_due_between(
+        &self,
+        first: NaiveDate,
+        last: NaiveDate,
+    ) -> Result<Vec<ActionItem>> {
         self.read_snapshot_without_vectors(|| {
             let query = ActionQuery {
                 status: Some(ActionStatus::Open),
@@ -1017,9 +1027,9 @@ impl Index {
             let Some(mut sql) = action_sql(&query, self.version, self.dated_meetings())? else {
                 return Ok(Vec::new());
             };
-            let due = sql.bind(date.to_string());
+            let (first, last) = (sql.bind(first.to_string()), sql.bind(last.to_string()));
             sql.push(&format!(
-                " AND m.due = ?{due} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
+                " AND m.due BETWEEN ?{first} AND ?{last} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
             ));
             self.action_items(&sql)
         })

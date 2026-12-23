@@ -46,9 +46,7 @@ use crate::ui::kit::{self, BadgeTone, StatusKind};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::generate::{
-    ModelCacheKey, ModelList, model_cache_key, parse_model_list, providers_fingerprint,
-};
+use crate::views::generate::{ModelCacheKey, ModelList, model_cache_key, parse_model_list};
 
 use super::render::{
     settings_card, settings_card_row, settings_list_row, settings_row_list, settings_section,
@@ -276,11 +274,11 @@ struct OtherModelDraft {
 
 #[derive(Clone, PartialEq)]
 struct ProvidersStateSnapshot {
-    providers: String,
+    providers: u64,
     profile_llm: Vec<String>,
     reading_size: broscribe_core::config::ReadingSize,
-    active_model_list: Option<(ModelCacheKey, Option<ModelList>)>,
-    active_model_revision: Option<u64>,
+    /// The default provider's list: its key, whether it is cached, and its revisions.
+    active_model_list: Option<(ModelCacheKey, bool, u64, u64)>,
     provider_key_revision: u64,
     writing_providers: std::collections::BTreeSet<String>,
 }
@@ -461,6 +459,8 @@ pub struct ProvidersView {
     models_loading_for: Option<(ModelCacheKey, u64, u64)>,
     models_error: Option<(ModelCacheKey, u64, u64, ProviderCause)>,
     default_models_enabled: bool,
+    /// No page shows this view; [`Self::reload`] catches up when one does.
+    hidden: bool,
     model_save_generation: u64,
     model_saving: Option<(u64, String)>,
     model_notice: Option<(String, ProviderResult)>,
@@ -516,72 +516,37 @@ fn effective_origin(provider: &ProviderRow, config: &Config) -> Option<String> {
     provider.origin.clone()
 }
 
-fn cloud_ai_flags(
+/// The cloud AI badge on Privacy and the page that changes it. `providers`
+/// lists every purpose, so one read answers for summaries and search.
+pub(crate) fn cloud_ai_privacy(
     config: &Config,
-    summary_providers: &ProvidersView,
-    search_providers: &ProvidersView,
-) -> (bool, bool) {
-    let summary_cloud_on = summary_providers
-        .visible_rows(config)
-        .into_iter()
-        .any(|row| {
-            row.purpose.as_deref() != Some("text_embedding")
-                && !search_providers
-                    .rows
-                    .iter()
-                    .any(|sr| sr.id == row.id && sr.purpose.as_deref() == Some("text_embedding"))
-                && config.provider(&row.id).is_some_and(|p| p.is_consented())
-                && (!row.http || http_configured(config.provider(&row.id)))
-                && is_cloud_destination(&row, config.provider(&row.id))
-        });
-    let search_cloud_on =
-        !broscribe_core::config::is_text_embedding_off(&config.profile.text_embedding)
-            && search_providers.rows().any(|row| {
-                row.id == config.profile.text_embedding
-                    && config.provider(&row.id).is_some_and(|p| p.is_consented())
-                    && (!row.http || http_configured(config.provider(&row.id)))
-                    && is_cloud_destination(row, config.provider(&row.id))
-            });
-    (summary_cloud_on, search_cloud_on)
-}
-
-pub(crate) fn cloud_ai_privacy_state(
-    config: &Config,
-    summary_providers: &ProvidersView,
-    search_providers: &ProvidersView,
-) -> CloudAiPrivacyState {
-    if summary_providers.has_error() || search_providers.has_error() {
-        return CloudAiPrivacyState::Unknown;
+    providers: &ProvidersView,
+) -> (CloudAiPrivacyState, super::SettingsPage) {
+    use super::SettingsPage::{SpeechModels, SummariesAndAi};
+    use broscribe_core::config::is_text_embedding_off;
+    if providers.has_error() {
+        return (CloudAiPrivacyState::Unknown, SummariesAndAi);
     }
-    if !summary_providers.is_loaded() || !search_providers.is_loaded() {
-        return CloudAiPrivacyState::Loading;
+    if !providers.is_loaded() {
+        return (CloudAiPrivacyState::Loading, SummariesAndAi);
     }
-    let (summary_cloud_on, search_cloud_on) =
-        cloud_ai_flags(config, summary_providers, search_providers);
-    if summary_cloud_on || search_cloud_on {
-        CloudAiPrivacyState::On
-    } else {
-        CloudAiPrivacyState::Off
+    let rows = providers.visible_rows(config);
+    let cloud_on = |row: &&ProviderRow| {
+        let saved = config.provider(&row.id);
+        saved.is_some_and(|p| p.is_consented())
+            && (!row.http || http_configured(saved))
+            && is_cloud_destination(row, saved)
+    };
+    let mut on = rows.iter().filter(cloud_on);
+    if on.clone().any(|row| !is_search_provider(row)) {
+        return (CloudAiPrivacyState::On, SummariesAndAi);
     }
-}
-
-pub(crate) fn cloud_ai_privacy_target(
-    config: &Config,
-    summary_providers: &ProvidersView,
-    search_providers: &ProvidersView,
-) -> super::SettingsPage {
-    if !summary_providers.has_error()
-        && !search_providers.has_error()
-        && summary_providers.is_loaded()
-        && search_providers.is_loaded()
+    if !is_text_embedding_off(&config.profile.text_embedding)
+        && on.any(|row| row.id == config.profile.text_embedding)
     {
-        let (summary_cloud_on, search_cloud_on) =
-            cloud_ai_flags(config, summary_providers, search_providers);
-        if !summary_cloud_on && search_cloud_on {
-            return super::SettingsPage::SpeechModels;
-        }
+        return (CloudAiPrivacyState::On, SpeechModels);
     }
-    super::SettingsPage::SummariesAndAi
+    (CloudAiPrivacyState::Off, SummariesAndAi)
 }
 
 impl ProvidersView {
@@ -594,17 +559,19 @@ impl ProvidersView {
             (
                 key_rev,
                 ProvidersStateSnapshot {
-                    providers: providers_fingerprint(config),
+                    providers: state.providers_revision(),
                     profile_llm: config.profile.llm.clone(),
                     reading_size: config.appearance.reading_size,
                     active_model_list: None,
-                    active_model_revision: None,
                     provider_key_revision: key_rev,
                     writing_providers: state.writing_providers().clone(),
                 },
             )
         };
         let _state_observer = cx.observe(&state, |this, _, cx| {
+            if this.hidden {
+                return;
+            }
             let snapshot = this.state_snapshot(cx);
             if snapshot == this.last_state_snapshot {
                 return;
@@ -639,6 +606,7 @@ impl ProvidersView {
             models_loading_for: None,
             models_error: None,
             default_models_enabled: true,
+            hidden: false,
             model_save_generation: 0,
             model_saving: None,
             model_notice: None,
@@ -726,6 +694,10 @@ impl ProvidersView {
         self
     }
 
+    pub(crate) fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
     pub(crate) fn set_default_models_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.default_models_enabled == enabled {
             return;
@@ -739,22 +711,22 @@ impl ProvidersView {
     fn state_snapshot(&self, cx: &App) -> ProvidersStateSnapshot {
         let state = self.state.read(cx);
         let config = state.config();
-        let (active_model_list, active_model_revision) = match self.active_default_provider(config)
-        {
-            Some(provider) => {
-                let key = model_cache_key(&provider.id, config);
-                let list = state.model_list(&key).cloned();
-                let rev = state.model_list_revision(&provider.id);
-                (Some((key, list)), Some(rev))
-            }
-            None => (None, None),
-        };
+        let active_model_list = self.active_default_provider(config).map(|provider| {
+            let key = model_cache_key(&provider.id, config);
+            let cached = state.model_list(&key).is_some();
+            let cache_revision = state.model_list_cache_revision(&provider.id);
+            (
+                key,
+                cached,
+                cache_revision,
+                state.model_list_revision(&provider.id),
+            )
+        });
         ProvidersStateSnapshot {
-            providers: providers_fingerprint(config),
+            providers: state.providers_revision(),
             profile_llm: config.profile.llm.clone(),
             reading_size: config.appearance.reading_size,
             active_model_list,
-            active_model_revision,
             provider_key_revision: state.provider_key_revision(),
             writing_providers: state.writing_providers().clone(),
         }
@@ -918,8 +890,15 @@ impl ProvidersView {
                 if this.models_generation != generation {
                     return;
                 }
-                let current_revision = state.read(cx).model_list_revision(&provider_id);
-                if current_revision != start_revision {
+                let current = {
+                    let state = state.read(cx);
+                    (
+                        state.model_list_revision(&provider_id),
+                        state.model_list_cache_revision(&provider_id),
+                    )
+                };
+                // Another key, or a list a meeting read meanwhile, is newer than this one.
+                if current != (start_revision, start_cache_revision) {
                     if this.models_loading_for.as_ref()
                         == Some(&(key.clone(), start_revision, start_cache_revision))
                     {
@@ -948,10 +927,7 @@ impl ProvidersView {
                         state.update(cx, |s, cx| s.cache_model_list(key, list, cx));
                     }
                     Err(err) => {
-                        let current_cache_revision =
-                            state.read(cx).model_list_cache_revision(&provider_id);
-                        this.models_error =
-                            Some((key, start_revision, current_cache_revision, err));
+                        this.models_error = Some((key, start_revision, start_cache_revision, err));
                     }
                 }
                 this.last_state_snapshot = this.state_snapshot(cx);
@@ -1811,8 +1787,12 @@ impl ProvidersView {
         .detach();
     }
 
-    /// Lists the providers again (detection, consent and key state).
+    /// Lists the providers again (detection, consent and key state). A hidden
+    /// view starts nothing: the page that shows it lists them when it is entered.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.hidden {
+            return;
+        }
         let start_key_revision = self.state.read(cx).provider_key_revision();
         self.last_reloaded_key_revision = start_key_revision;
         self.generation += 1;
@@ -4873,14 +4853,13 @@ pub(crate) mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let state = providers_state(cx, dir.path());
-        let summary = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
-        let search = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Search, cx));
+        let providers = cx.new(|cx| ProvidersView::new(state, ProviderScope::All, cx));
 
-        // Loading while neither view finished reloading.
+        // Loading until the list was read.
         cx.update(|cx| {
             let cfg = Config::default();
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Loading
             );
         });
@@ -4907,20 +4886,15 @@ pub(crate) mod tests {
                 "{addr} should classify as loopback local"
             );
             cx.update(|cx| {
-                summary.update(cx, |v, _| {
+                providers.update(cx, |v, _| {
                     v.loaded = true;
                     v.error = None;
                     v.rows = vec![http_row.clone()];
                 });
-                search.update(cx, |v, _| {
-                    v.loaded = true;
-                    v.error = None;
-                    v.rows = Vec::new();
-                });
                 let mut cfg = Config::default();
                 cfg.providers.insert("local-http".into(), pcfg);
                 assert_eq!(
-                    cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                    cloud_ai_privacy(&cfg, providers.read(cx)).0,
                     CloudAiPrivacyState::Off
                 );
             });
@@ -4930,7 +4904,7 @@ pub(crate) mod tests {
         let legacy_row =
             synthetic_provider_row("legacy-cloud", None, false, ProviderLocation::Cloud);
         cx.update(|cx| {
-            summary.update(cx, |v, _| v.rows = vec![legacy_row]);
+            providers.update(cx, |v, _| v.rows = vec![legacy_row]);
             let mut cfg = Config::default();
             cfg.providers.insert(
                 "legacy-cloud".into(),
@@ -4941,13 +4915,13 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::On
             );
             // Without consent -> Off.
             cfg.providers.get_mut("legacy-cloud").unwrap().consented_at = None;
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Off
             );
         });
@@ -4960,8 +4934,7 @@ pub(crate) mod tests {
             ProviderLocation::Cloud,
         );
         cx.update(|cx| {
-            summary.update(cx, |v, _| v.rows = Vec::new());
-            search.update(cx, |v, _| v.rows = vec![embed_row]);
+            providers.update(cx, |v, _| v.rows = vec![embed_row]);
             let mut cfg = Config::default();
             cfg.profile.text_embedding = "remote-embed".into();
             cfg.providers.insert(
@@ -4974,24 +4947,24 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::On
             );
             cfg.profile.text_embedding = "off".into();
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Off
             );
         });
 
-        // Error in either list with no cloud AI active -> Unknown.
+        // A failed list with no cloud AI active -> Unknown.
         cx.update(|cx| {
-            search.update(cx, |v, _| {
+            providers.update(cx, |v, _| {
                 v.error = Some(ProviderCause::Label(Key::FeedbackCauseCanceled))
             });
             let cfg = Config::default();
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Unknown
             );
         });
@@ -4999,12 +4972,7 @@ pub(crate) mod tests {
         // Astra M1 + Opus Minor #2: empty registry with config-only consented provider
         // classifies by config base_url, and unconfigured HTTP summary rows stay Off.
         cx.update(|cx| {
-            summary.update(cx, |v, _| {
-                v.loaded = true;
-                v.error = None;
-                v.rows = Vec::new();
-            });
-            search.update(cx, |v, _| {
+            providers.update(cx, |v, _| {
                 v.loaded = true;
                 v.error = None;
                 v.rows = Vec::new();
@@ -5020,7 +4988,7 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::On
             );
 
@@ -5028,12 +4996,12 @@ pub(crate) mod tests {
             cfg.providers.get_mut("legacy-unlisted").unwrap().base_url =
                 Some("http://127.0.0.1:11434/v1".into());
             assert_eq!(
-                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Off
             );
 
             // Listed HTTP summary provider consented without base_url/model -> Off.
-            summary.update(cx, |v, _| {
+            providers.update(cx, |v, _| {
                 v.rows = vec![synthetic_provider_row(
                     "remote-unconfigured",
                     Some("llm"),
@@ -5052,7 +5020,7 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy_state(&http_cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&http_cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Off
             );
 
@@ -5063,8 +5031,7 @@ pub(crate) mod tests {
                 true,
                 ProviderLocation::Cloud,
             );
-            summary.update(cx, |v, _| v.rows = Vec::new());
-            search.update(cx, |v, _| v.rows = vec![embed_row]);
+            providers.update(cx, |v, _| v.rows = vec![embed_row]);
             let mut search_only_cfg = Config::default();
             search_only_cfg.profile.text_embedding = "remote-embed".into();
             search_only_cfg.providers.insert(
@@ -5077,11 +5044,11 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy_target(&search_only_cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&search_only_cfg, providers.read(cx)).1,
                 crate::state::SettingsPage::SpeechModels
             );
             assert_eq!(
-                cloud_ai_privacy_target(&cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&cfg, providers.read(cx)).1,
                 crate::state::SettingsPage::SummariesAndAi
             );
 
@@ -5106,29 +5073,24 @@ pub(crate) mod tests {
                     model: None,
                 },
             );
-            summary.update(cx, |v, _| {
-                v.loaded = false;
-                v.error = None;
-                v.rows = Vec::new();
-            });
-            search.update(cx, |v, _| {
+            providers.update(cx, |v, _| {
                 v.loaded = false;
                 v.error = None;
                 v.rows = Vec::new();
             });
             assert_eq!(
-                cloud_ai_privacy_state(&mixed_cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&mixed_cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Loading
             );
-            summary.update(cx, |v, _| {
+            providers.update(cx, |v, _| {
                 v.error = Some(ProviderCause::Label(Key::FeedbackCauseCanceled))
             });
             assert_eq!(
-                cloud_ai_privacy_state(&mixed_cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&mixed_cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Unknown
             );
             assert_eq!(
-                cloud_ai_privacy_target(&search_only_cfg, summary.read(cx), search.read(cx)),
+                cloud_ai_privacy(&search_only_cfg, providers.read(cx)).1,
                 crate::state::SettingsPage::SummariesAndAi
             );
         });
@@ -6153,6 +6115,26 @@ pub(crate) mod tests {
                 this.state.read(cx).model_list(&key).unwrap().models[0].id,
                 "post-key-fresh"
             );
+        });
+
+        // Settings closes while it reads the list; a meeting reads a newer one first.
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "older-late-answer"}]}),
+        );
+        settings_view.update_in(&mut visual, |this, _, cx| {
+            this.fetch_models("http-b".into(), cx);
+            this.set_hidden(true);
+        });
+        let key = state.read_with(cx, |s, _| model_cache_key("http-b", s.config()));
+        state.update(cx, |s, cx| {
+            let newer =
+                serde_json::json!({"source": "api", "models": [{"id": "newer-in-meeting"}]});
+            s.cache_model_list(key.clone(), parse_model_list(&newer).unwrap(), cx);
+        });
+        visual.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.model_list(&key).unwrap().models[0].id, "newer-in-meeting");
         });
     }
 

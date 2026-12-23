@@ -1968,6 +1968,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "--queue"
                     | "--asr-only"
                     | "--profile"
+                    | "--lang"
                     | "--expect-speech-profile"
                     | "--expect-retention"
                     | "--expect-search"
@@ -2947,6 +2948,7 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("notify.rs", "MENU_REFUSAL_PREFIX", Some("menu-command-unavailable-"))
         | ("notify.rs", "GENERATION_PREFIX", Some("generation-"))
         | ("notify.rs", "REAUTH_PREFIX", Some("integration-reauth-"))
+        | ("notify.rs", "BROWSER_CALL_PREFIX", Some("browser-call-"))
         | ("notify.rs", "MAIN_WINDOW_CLOSED", Some("window-closed"))
         | ("notify.rs", "PANEL_CLOSED_WHILE_RECORDING", Some("still-recording"))
         | ("notify.rs", "UPDATE_AVAILABLE_PREFIX", Some("update-available-"))
@@ -3738,7 +3740,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver).as_deref() == Some("marker"))
             || (transcript
                 && method == "contains"
-                && matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "followup_warnings"))
+                && path_last(&call.receiver).as_deref() == Some("followup_warnings")
                 && matches!(
                     call.args.first().and_then(string_value).as_deref(),
                     Some(
@@ -4307,6 +4309,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/actions/mod.rs" | "views/library/mod.rs" => {
                         tail.as_deref() == Some("DateField::range")
                     }
+                    "views/actions/editor.rs" => tail.as_deref() == Some("DateField::single"),
                     "views/search/render.rs" => matches!(
                         tail.as_deref(),
                         Some(

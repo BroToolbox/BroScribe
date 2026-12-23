@@ -148,11 +148,12 @@ pub use short_review::{
 pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
     MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
-    SplitSegmentSpec, SplitSpeakerTarget, apply_transcript_text_edits, edit_transcript_text,
-    line_restore_fingerprints, line_word_slots, merge_transcript_lines, plan_line_merge,
-    plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
-    restore_transcript_text, speaker_voice_is_forgotten, split_transcript_line,
-    validate_transcript_text,
+    SplitSegmentSpec, SplitSpeakerTarget, TextReplacement, apply_transcript_text_edits,
+    edit_transcript_text, line_restore_fingerprints, line_word_slots, merge_transcript_lines,
+    plan_line_merge, plan_line_split, plan_line_text_edits, plan_meeting_replacement,
+    plan_text_replacement, realign_words, reconfirm_job_key, replace_transcript_text,
+    replacement_matches, restore_transcript_text, speaker_voice_is_forgotten,
+    split_transcript_line, validate_replacement, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
@@ -4408,7 +4409,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         }
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
@@ -4465,7 +4466,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
@@ -4623,7 +4624,7 @@ fn indexed_voice_reviews(
         Err(error) => return Err(error),
     };
     index
-        .read_snapshot(|| {
+        .read_snapshot_without_vectors(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
                 indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
@@ -6987,13 +6988,10 @@ fn drop_majority(v: &mut Value, dropped: &BTreeSet<String>) -> usize {
 #[cfg(test)]
 mod tests;
 
-/// The kept enrollment passages of the Me person
+/// The kept enrollment passages of the Me person, `me`
 /// (`<lib>/people/<me>/enrollment/*.wav`): count and bytes.
-pub fn enrollment_files(library: &Library) -> Result<Vec<(PathBuf, u64)>> {
-    let Some(me) = library.self_person()? else {
-        return Ok(Vec::new());
-    };
-    let dir = library.person_dir(&me.id).join("enrollment");
+pub fn enrollment_files(library: &Library, me: &PersonId) -> Result<Vec<(PathBuf, u64)>> {
+    let dir = library.person_dir(me).join("enrollment");
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

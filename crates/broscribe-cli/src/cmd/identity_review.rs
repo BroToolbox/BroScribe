@@ -157,6 +157,13 @@ enum SessionCommand {
         restore: Vec<ops::SegmentFingerprint>,
         fence: Option<ops::SpeakerFence>,
     },
+    ReplaceText {
+        meeting: broscribe_core::MeetingId,
+        find: String,
+        replace: String,
+        whole_words: Option<bool>,
+        revision: Option<String>,
+    },
     SplitTranscriptLine {
         meeting: broscribe_core::MeetingId,
         #[serde(default)]
@@ -479,6 +486,29 @@ fn session_command(
                         refresh = Some(meeting);
                     }
                     json!(outcome)
+                }
+                SessionCommand::ReplaceText {
+                    meeting,
+                    find,
+                    replace,
+                    whole_words,
+                    revision,
+                } => {
+                    let plan = ops::replace_transcript_text(
+                        tx,
+                        index,
+                        &meeting,
+                        &find,
+                        &replace,
+                        whole_words.unwrap_or(true),
+                        revision.as_deref(),
+                        Some(model),
+                    )?;
+                    let value = super::write::replacement_value(&meeting, &plan);
+                    if plan.replaced > 0 {
+                        refresh = Some(meeting);
+                    }
+                    value
                 }
                 SessionCommand::SplitTranscriptLine {
                     meeting,

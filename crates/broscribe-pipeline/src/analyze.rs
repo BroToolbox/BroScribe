@@ -10,7 +10,7 @@ use broscribe_core::{Error, Result, SpeakerId};
 use broscribe_models::{Asr, AsrToken, DiarSegment, ModelSet, SpeakerEmbedder, SpeechModels, Vad};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{TARGET_RATE, slice_s};
+use crate::audio::{Samples, TARGET_RATE, slice_s};
 use crate::ranges::{self, Range};
 
 /// The single track of an imported file.
@@ -689,7 +689,7 @@ pub(crate) fn embed_clip_parts(
 
 /// Embeds actual decoded ranges, subdividing only when a model declares an input limit.
 pub fn embed_ranges(
-    samples: &[f32],
+    samples: &(impl Samples + ?Sized),
     ranges: &[Range],
     embedder: &dyn SpeakerEmbedder,
 ) -> Result<Vec<(Range, Vec<f32>)>> {
@@ -700,14 +700,14 @@ pub fn embed_ranges(
         ));
     }
     let rate = f64::from(crate::audio::TARGET_RATE);
-    let duration = samples.len() as f64 / rate;
+    let duration = samples.total() as f64 / rate;
     let mut out = Vec::with_capacity(ranges.len());
     for &(a, b) in ranges {
         let a = a.max(0.0).min(duration);
         let b = b.max(a).min(duration);
-        let first = ((a * rate) as usize).min(samples.len());
-        let last = ((b * rate) as usize).min(samples.len());
-        let clip = &samples[first..last];
+        let first = ((a * rate) as usize).min(samples.total());
+        let last = ((b * rate) as usize).min(samples.total());
+        let clip = samples.part(first..last)?;
         if clip.is_empty() {
             continue;
         }
@@ -733,7 +733,7 @@ pub fn embed_ranges(
 
 /// Centroid of the embeddings of `ranges`; `None` when nothing could be embedded.
 pub fn centroid_of(
-    samples: &[f32],
+    samples: &(impl Samples + ?Sized),
     ranges: &[Range],
     embedder: &dyn SpeakerEmbedder,
 ) -> Result<Option<Centroid>> {

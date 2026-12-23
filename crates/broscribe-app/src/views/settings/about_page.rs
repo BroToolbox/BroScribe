@@ -121,7 +121,7 @@ impl SettingsView {
                                         let still_about = view
                                             .read_with(cx, |this, _| {
                                                 this.active
-                                                    && this.window_page == Some(SettingsPage::About)
+                                                    && this.window_page == SettingsPage::About
                                             })
                                             .unwrap_or(false);
                                         if !still_about {

@@ -544,10 +544,18 @@ impl MainWindow {
                     if let crate::state::AppEvent::OpenTodayActions { due_today } = event
                         && matches!(this.state.read(cx).route(), Route::Today)
                     {
+                        // Filters first: showing the page then reads once.
+                        this.actions.show_today(*due_today, window, cx);
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions.show_today(*due_today, window, cx);
+                    }
+                    if let crate::state::AppEvent::OpenLinkedActions { meeting, owner } = event {
+                        this.actions
+                            .show_linked(meeting.clone(), owner.clone(), window, cx);
+                        this.state
+                            .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                        this.sync_route(window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingsWithoutSummary)
                         && matches!(this.state.read(cx).route(), Route::Actions | Route::Today)
@@ -1073,14 +1081,16 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(settings) = &self.settings {
-            settings.update(cx, |view, cx| view.set_embedded_active(true, cx));
-        }
         if self.settings_open {
             return;
         }
         self.enter_settings(window, cx);
-        if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
+        if let Some(settings) = self.settings.clone() {
+            let page = settings.update(cx, |view, cx| {
+                let follow_up = crate::views::settings::SettingsPageFollowUp::None;
+                view.on_enter_embedded(None, follow_up, false, window, cx);
+                view.current_page()
+            });
             self.reveal_settings_page_if_changed(page, window);
         }
         self.sync_sidebar_targets(cx);
@@ -1165,9 +1175,6 @@ impl MainWindow {
         self.state.update(cx, |state, _| {
             state.cover_meeting(window.window_handle(), false)
         });
-        self.library.update(cx, |view, cx| {
-            view.set_covered_by_settings(false, window, cx)
-        });
         let route = self.state.read(cx).route().clone();
         self.activity.sync(&route, window, cx);
         self.sync_live_active(window, cx);
@@ -1184,15 +1191,24 @@ impl MainWindow {
         self.update_window_title(window, cx);
         cx.notify();
         if let Some(action) = pending {
+            // The destination first: a Meetings list it replaces is not shown.
             self.run_pending_leave_action(action, window, cx);
+            self.uncover_library(window, cx);
             return;
         }
+        self.uncover_library(window, cx);
         if let Some(focus) = prior_focus {
             focus.focus(window, cx);
             Self::restore_missing_focus(window, cx);
         } else {
             self.focus_on_open(window, cx);
         }
+    }
+
+    fn uncover_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library.update(cx, |view, cx| {
+            view.set_covered_by_settings(false, window, cx)
+        });
     }
 
     fn restore_missing_focus(window: &mut Window, cx: &mut Context<Self>) {
@@ -1239,6 +1255,7 @@ impl MainWindow {
             }
             PendingLeaveAction::Route(route) => {
                 self.go(route, cx);
+                self.uncover_library(window, cx);
                 self.sync_sidebar_targets(cx);
                 self.sync_route(window, cx);
                 self.focus_on_open(window, cx);
@@ -1913,11 +1930,11 @@ impl MainWindow {
                     .review
                     .as_ref()
                     .is_some_and(|view| view.read(cx).can_undo_for_focus(window, cx)),
-            people_undo: matches!(self.shown.route, Route::People { .. })
-                && self
-                    .people
-                    .as_ref()
-                    .is_some_and(|people| people.read(cx).can_undo_for_focus(window, cx)),
+            people_undo: self
+                .people
+                .as_ref()
+                .filter(|_| matches!(self.shown.route, Route::People { .. }))
+                .and_then(|people| people.read(cx).undo_for_focus(window, cx)),
             actions_undo: self.actions.undo_generation(cx),
             find: meeting.is_some()
                 || matches!(

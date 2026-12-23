@@ -13161,7 +13161,13 @@ mod tests {
 
         cx.update(gpui::init);
         let _settings = cx.add_window(|window, cx| {
-            crate::views::settings::SettingsView::new(state.clone(), fake_deps(), window, cx)
+            crate::views::settings::SettingsView::open_for_test(
+                state.clone(),
+                fake_deps(),
+                crate::state::SettingsPage::SpeechModels,
+                window,
+                cx,
+            )
         });
         let (setup, setup_vcx) = cx.add_window_view(|window, cx| {
             let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
@@ -13504,7 +13510,13 @@ mod tests {
         let state = new_state(cx, dir.path());
         cx.update(gpui::init);
         let settings = cx.add_window(|window, cx| {
-            crate::views::settings::SettingsView::new(state.clone(), fake_deps(), window, cx)
+            crate::views::settings::SettingsView::open_for_test(
+                state.clone(),
+                fake_deps(),
+                crate::state::SettingsPage::General,
+                window,
+                cx,
+            )
         });
         let (setup, setup_vcx) = cx.add_window_view(|window, cx| {
             let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);

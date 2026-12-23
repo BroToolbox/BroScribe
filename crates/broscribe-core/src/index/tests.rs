@@ -3250,9 +3250,8 @@ fn v18_to_v19_migration_backfills_fts_rowids_and_due_indexes() {
         .unwrap()
         .is_empty()
     );
-    let due = ro
-        .open_actions_due_on(chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap())
-        .unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+    let due = ro.open_actions_due_between(day, day).unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].action_id, "a-v18");
 }
@@ -3396,4 +3395,56 @@ fn frequent_and_rare_person_listings_and_best_meeting_hits_match_paged_search() 
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_written_owner_two_people_share_is_on_neither_profile() {
+    let (_tmp, lib) = setup();
+    let action = |id: &str, owner: &str| -> crate::schema::Action {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "text": "Send the plan", "owner_name": owner, "at_s": 1.0,
+        }))
+        .unwrap()
+    };
+    let mut meeting = lib.load_meeting(&mid(M1)).unwrap();
+    meeting.enrichment = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "fake", "created_at": "2026-11-10T12:00:00Z",
+            "line_people": {"P1": ANA},
+            "actions": [action("a-written", "Alex Sample"), action("a-chosen", "P1")],
+        }))
+        .unwrap(),
+    );
+    let mut ana = lib.load_person(&pid(ANA)).unwrap();
+    ana.name = "Alex Sample".into();
+    // A repeated name on one profile is still one person.
+    ana.aliases = vec!["alex sample".into()];
+    let mut caio = lib.load_person(&pid(CAIO)).unwrap();
+    caio.aliases = vec!["Alex Sample".into()];
+    lib.write(|tx| {
+        tx.save_meeting(&meeting)?;
+        tx.save_person(&ana)?;
+        tx.save_person(&caio)
+    })
+    .unwrap();
+    rebuild(&lib);
+    let owned = |owner: Option<&str>| -> Vec<String> {
+        reader(&lib)
+            .list_actions(&ActionQuery {
+                owner: owner.map(pid),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|item| item.action_id)
+            .collect()
+    };
+    assert_eq!(owned(Some(ANA)), ["a-chosen"]);
+    assert!(owned(Some(CAIO)).is_empty());
+    assert_eq!(owned(None), ["a-written", "a-chosen"]);
+
+    caio.aliases.clear();
+    lib.write(|tx| tx.save_person(&caio)).unwrap();
+    rebuild(&lib);
+    assert_eq!(owned(Some(ANA)), ["a-written", "a-chosen"]);
 }

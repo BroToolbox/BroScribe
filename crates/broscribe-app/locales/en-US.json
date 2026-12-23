@@ -53,6 +53,21 @@
   "meeting.merge.second": "Keep second speaker",
   "meeting.merge.saved": "Lines merged",
   "meeting.merge.failed": "Couldn’t merge these lines",
+  "meeting.replace.with": "Replace with",
+  "meeting.replace.whole_words": "Whole words",
+  "meeting.replace.all": "Replace all ({count})",
+  "meeting.replace.rule": "Type a word or phrase to find and its correction, up to 200 characters each. What you find must start and end with a letter or digit.",
+  "meeting.replace.none": "Nothing to replace. With Whole words on, parts of longer words are left alone.",
+  "meeting.replace.changed": "Nothing was replaced. The transcript changed, so the matches were counted again.",
+  "meeting.replace.saved": {
+    "one": "Replaced {n} match.",
+    "other": "Replaced {n} matches."
+  },
+  "meeting.replace.skipped": {
+    "one": "{n} match skipped. It is in a translation or in a line with unsaved text, or it needs a line edit.",
+    "other": "{n} matches skipped. They are in a translation or in lines with unsaved text, or they need a line edit."
+  },
+  "meeting.replace.add_word": "Add “{word}” to the word list",
   "meeting.rail.title": "Speakers and bookmarks",
   "update.card.next_launch": "Remind me when I reopen BroScribe",
   "update.card.details": "See all updates",
@@ -239,6 +254,9 @@
   "meeting.reprocess.download_model": "Download a speech model in Settings › Speech models, then try again.",
   "meeting.reprocess.full": "Microphone and system audio need echo cancellation. BroScribe will recognize the words and identify speakers again. Speaker groups may change. Confirmed names carry over when they can be matched without conflict. Other names may need review.",
   "meeting.reprocess.keep": "Your current recording retention settings keep this recording.",
+  "meeting.reprocess.language_help": "This applies to the whole recording.",
+  "meeting.reprocess.language_ignored": "This speech model detects the language itself, so you can't choose one.",
+  "meeting.reprocess.language_keep": "Keep the saved language",
   "meeting.reprocess.legacy": "BroScribe keeps this recording because an older version made it.",
   "meeting.reprocess.model": "Speech model: {model}",
   "meeting.reprocess.queued": "Transcription queued.",
@@ -1710,12 +1728,12 @@
   },
   "setup.words_hint": "Product names, jargon, people's names",
   "notify.actions.body": {
-    "one": "{n} of your action items is due today.",
-    "other": "{n} of your action items are due today."
+    "one": "{n} of your action items is due or overdue.",
+    "other": "{n} of your action items are due or overdue."
   },
   "notify.actions.title": {
-    "mac": "Actions Due Today",
-    "other": "Actions due today"
+    "mac": "Actions Due or Overdue",
+    "other": "Actions due or overdue"
   },
   "notify.auto.app": "The meeting app",
   "notify.auto.ended": "{app} showed the call ended. BroScribe is transcribing it.",
@@ -1724,6 +1742,11 @@
     "mac": "Recording Needs Attention",
     "other": "Recording needs attention"
   },
+  "notify.browser.title": {
+    "mac": "Possible Browser Call",
+    "other": "Possible browser call"
+  },
+  "notify.browser.body": "{app} seems to be open in {browser}. Start the recording yourself if you want it.",
   "notify.auto.held": "{app} still has the microphone, so its next call won't start recording by itself. Start it yourself if you need it.",
   "notify.auto.released": "{app} released the microphone. BroScribe is transcribing it.",
   "notify.auto.title": {
@@ -2004,7 +2027,6 @@
   "export.options": "Export options",
   "export.outside_library": "Choose an existing folder outside the BroScribe library.",
   "export.privacy": "The file contains the transcript. It stays on this computer unless you move or share it.",
-  "export.privacy_original": "The file includes the original transcript. Translations stay in BroScribe. The file stays on this computer unless you move or share it.",
   "export.retry": "Choose another folder and try again.",
   "export.running": "Exporting…",
   "export.save_dialog": "Couldn't open the save dialog.",
@@ -2014,6 +2036,11 @@
   "export.subtitles": "Subtitles (.{extension})",
   "export.text": "Plain text (.{extension})",
   "export.timestamps": "Include timestamps",
+  "export.translation_changed": {
+    "one": "{n} line changed after this translation. Update the translation in Transcript, then export.",
+    "other": "{n} lines changed after this translation. Update the translation in Transcript, then export."
+  },
+  "export.translation_help": "Markdown and subtitles can use a saved translation.",
   "export.unavailable": "{section} (none yet)",
   "feedback.generation.restore_result": "Restore previous result",
   "feedback.generation.restore_summary": "Restore previous summary",
@@ -4762,6 +4789,8 @@
   "settings.recording.meeting_apps_picker_aria": "{name} meetings",
   "settings.recording.meeting_apps_detection_off": "Meeting detection is off, so calls aren’t noticed yet. These choices apply once it’s on.",
   "settings.recording.meeting_apps_empty": "No supported meeting app is configured.",
+  "settings.recording.browser_calls_title": "Tell me about calls in a browser",
+  "settings.recording.browser_calls_note": "Notices Teams, Zoom, Webex and Slack calls joined in a browser, and Google Meet in Firefox. You start these recordings yourself.",
   "settings.recording.policy_auto": "Record automatically",
   "settings.recording.policy_ask": "Ask first",
   "settings.recording.policy_off": "Don’t record",
@@ -4928,7 +4957,7 @@
   "settings.notifications.voices_waiting_note": "At most once a day.",
   "settings.notifications.summary_ready_title": "A summary is ready",
   "settings.notifications.summary_ready_note": "Shown when a summary or template finishes generating.",
-  "settings.notifications.actions_due_title": "One of your actions is due today",
+  "settings.notifications.actions_due_title": "One of your actions is due or overdue",
   "settings.notifications.actions_due_note": "From 9:00 AM, only for actions assigned to you.",
   "settings.notifications.recording_heading": "While recording",
   "settings.notifications.long_recording_title": "Remind if recording passes 2 hours",

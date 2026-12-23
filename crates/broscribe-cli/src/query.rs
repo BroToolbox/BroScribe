@@ -100,6 +100,40 @@ pub(crate) fn page_value<T>(
     Ok(Value::Object(value))
 }
 
+/// The slice of a transcript's segments the CLI or MCP asked for.
+pub(crate) struct TranscriptPage {
+    pub rows: std::ops::Range<usize>,
+    total: usize,
+    sliced: bool,
+}
+
+impl TranscriptPage {
+    pub(crate) fn new(total: usize, offset: Option<usize>, limit: Option<usize>) -> Self {
+        let start = offset.unwrap_or(0).min(total);
+        let end = limit.map_or(total, |n| start.saturating_add(n).min(total));
+        Self {
+            rows: start..end,
+            total,
+            sliced: offset.is_some() || limit.is_some(),
+        }
+    }
+
+    /// Where the next page starts; `None` on the last one.
+    pub(crate) fn next_offset(&self) -> Option<usize> {
+        (self.rows.end < self.total).then_some(self.rows.end)
+    }
+
+    /// Add `total` and `next_offset`; a whole read keeps its old shape.
+    pub(crate) fn describe(&self, value: &mut Value) {
+        if self.sliced {
+            value["total"] = json!(self.total);
+            if let Some(next) = self.next_offset() {
+                value["next_offset"] = json!(next);
+            }
+        }
+    }
+}
+
 /// Filters of a meeting or utterance search, as given (unparsed).
 #[derive(Debug, Default)]
 pub(crate) struct SearchFilters<'a> {
@@ -304,6 +338,8 @@ pub(crate) fn template_hits(
 /// empty means every section the meeting has except private Saved Notes
 /// (`notes_body`), which require the explicit section and opt-in. `srt` is the transcript
 /// as timed cues: only `transcript` may be named, and `timestamps` is ignored.
+/// `translation` puts that saved translation in place of the original
+/// transcript; no provider is ever called.
 /// With `saved_notes_revision`, Saved Notes other than those the user agreed
 /// to include are `notes_changed`.
 #[allow(clippy::too_many_arguments)]
@@ -315,6 +351,7 @@ pub(crate) fn export_doc_with_notes_options(
     timestamps: bool,
     include_saved_notes: bool,
     include_timed_notes: Option<bool>,
+    translation: Option<&str>,
     saved_notes_revision: Option<&str>,
 ) -> Result<ExportDoc> {
     let mut m = if format == ExportFormat::Srt {
@@ -349,12 +386,13 @@ pub(crate) fn export_doc_with_notes_options(
             "an .srt export holds the transcript only (include: transcript)".into(),
         ));
     }
-    export::render_export(
+    export::render_export_in(
         &m,
         &lib.people_lookup_for_meeting(&m)?,
         &sections,
         format,
         timestamps,
+        translation,
     )
 }
 
@@ -425,7 +463,7 @@ pub(crate) fn action_list(
     query: &ActionQuery,
     page: Option<&CursorRequest>,
 ) -> Result<(Vec<ActionItem>, Value)> {
-    let (items, mut value) = index.read_snapshot(|| {
+    let (items, mut value) = index.read_snapshot_without_vectors(|| {
         let mut value =
             json!({ "meetings_without_summary": index.count_meetings_without_summary()? });
         let items = if let Some(request) = page {

@@ -3,9 +3,16 @@ use crate::{
     Daemon,
     daemon::{AutoStart, lock},
 };
+use broscribe_core::config::ConfigCache;
+use broscribe_detect::Policy::Off;
+use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
 use broscribe_detect::{DetectEvent, Detector};
-use broscribe_ipc::RecordStartParams;
-use std::{cell::OnceCell, sync::Arc};
+use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
+use broscribe_platform_native::NativePlatform;
+use std::{
+    cell::OnceCell,
+    sync::{Arc, atomic::Ordering},
+};
 
 impl Daemon {
     /// Install the platform-backed detector before serving; tests may omit it.
@@ -92,7 +99,7 @@ pub(crate) fn poll(
     let watched = lock(&s.session)
         .as_ref()
         .and_then(|a| a.auto_stop.watched_app().map(str::to_owned));
-    let (events, on_mic, candidates_changed) = {
+    let (events, on_mic, candidates_changed, notice) = {
         let mut detector = lock(&s.detector);
         let Some(detector) = detector.as_mut() else {
             return Ok(None);
@@ -103,6 +110,23 @@ pub(crate) fn poll(
         let events = detector.poll_with_event_policy(|app, at| {
             crate::calendar::detection_policy(s, &cache, app, at.wall.into())
         })?;
+        // Silent when unsure: no readable config, or not every calendar read.
+        static CONFIG: ConfigCache = ConfigCache::new();
+        let config = || CONFIG.load(&s.cfg.data_dir);
+        // `checking_audio` stays set until a stopping recorder has stopped.
+        let busy = || s.checking_audio.load(Ordering::Acquire);
+        let on = || !busy() && config().is_ok_and(|c| c.detect.browser_calls_enabled());
+        let now = detector.reading().wall.into();
+        let call = detector
+            .browser_call(s.is_recording(), on)
+            .filter(|(app, _)| {
+                let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
+                !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
+            });
+        let notice = call.and_then(|(app, browser)| {
+            let app = detector.rules().app(app)?.name.clone();
+            Some(browser_call_notice(app, browser.into()))
+        });
         let candidates: Vec<_> = detector
             .candidates()
             .into_iter()
@@ -111,8 +135,12 @@ pub(crate) fn poll(
         let mut slot = lock(&s.auto_stop_candidates);
         let candidates_changed = *slot != candidates;
         *slot = candidates;
-        (events, detector.meeting_app_on_mic(), candidates_changed)
+        let on_mic = detector.meeting_app_on_mic();
+        (events, on_mic, candidates_changed, notice)
     };
+    if let Some(notice) = notice.filter(|_| !s.capturing()) {
+        s.notify(notice);
+    }
     if on_mic {
         crate::daemon::meeting_app_on_mic(s);
     }
@@ -120,6 +148,20 @@ pub(crate) fn poll(
         s.publish_state();
     }
     Ok(Some(events))
+}
+
+fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
+    NotificationRequest {
+        // Of its own, so that a later call is not taken for a repeat.
+        id: format!("browser-call-{}", chrono::Utc::now().timestamp_millis()),
+        title: NativePlatform::notification_title("Possible Browser Call", "Possible browser call"),
+        body: format!(
+            "{app} seems to be open in {browser}. Start the recording yourself if you want it."
+        ),
+        notice: Some(NoticeKind::BrowserCall { app, browser }),
+        actions: Vec::new(),
+        meeting_id: None,
+    }
 }
 
 fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
