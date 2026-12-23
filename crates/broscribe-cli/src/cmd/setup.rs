@@ -2,6 +2,7 @@
 //! on a terminal (prompts on stderr), flag-driven otherwise; `--json` implies
 //! `--non-interactive`. Completed steps are saved in the config.
 
+use std::cmp::Reverse;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
@@ -288,92 +289,84 @@ fn csv_fields(line: &str, separator: char) -> Vec<String> {
 }
 
 // The header labels of a contacts file in English, Portuguese and French,
-// without case, accents, hyphens and digits. "Nome" or "Nom" alone holds the
-// whole name; beside "Sobrenome" or "Prénom" it holds one half.
+// folded to their letters. "Nome" or "Nom" alone holds the whole name; beside
+// "Sobrenome" or "Prénom" it holds one half.
 const FULL_NAME: &[&str] = &[
+    "fullname",
+    "displayname",
+    "contactname",
+    "nomecompleto",
+    "nomeesobrenome",
+    "nomedeexibicao",
+    "nomeparaexibicao",
+    "nomcomplet",
+    "nometprenom",
+    "nomdaffichage",
+    "nomaffiche",
     "name",
-    "full name",
-    "display name",
-    "contact name",
-    "nome completo",
-    "nome de exibicao",
-    "nome para exibicao",
-    "nom complet",
-    "nom d'affichage",
-    "nom affiche",
 ];
 const FIRST_NAME: &[&str] = &[
-    "first name",
-    "given name",
-    "primeiro nome",
-    "nome proprio",
+    "firstname",
+    "givenname",
+    "primeironome",
+    "nomeproprio",
     "nome",
     "prenom",
 ];
 const LAST_NAME: &[&str] = &[
-    "last name",
-    "family name",
+    "lastname",
+    "familyname",
     "surname",
     "sobrenome",
     "apelido",
-    "nom de famille",
+    "nomdefamille",
     "nom",
 ];
 const EMAIL: &[&str] = &[
     "email",
-    "email value",
-    "email address",
+    "emailvalue",
+    "emailaddress",
     "mail",
-    "primary email",
-    "secondary email",
-    "work email",
-    "personal email",
-    "email profissional",
-    "email pessoal",
-    "email professionnel",
-    "email personnel",
-    "endereco de email",
-    "correio eletronico",
+    "enderecodeemail",
+    "correioeletronico",
     "courriel",
-    "courrier electronique",
-    "adresse email",
-    "adresse mail",
-    "adresse electronique",
-    "adresse de messagerie",
+    "courrierelectronique",
+    "adresseemail",
+    "adressemail",
+    "adresseelectronique",
+    "adressedemessagerie",
 ];
 
-/// The addresses of a cell that holds nothing else (Google joins two of them
-/// with `:::`).
-fn cell_addresses(cell: &str) -> Vec<&str> {
-    let parts = cell.split([':', ';', ',']).map(str::trim);
-    let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
-    if parts.iter().all(|part| names::is_email(part)) {
-        parts
-    } else {
-        Vec::new()
-    }
+/// The address a cell starts with. What follows it is never read.
+fn cell_address(cell: &str) -> Option<&str> {
+    let first = cell.split(|c: char| c.is_whitespace() || ";,:".contains(c));
+    first.take(1).find(|part| names::is_email(part))
 }
 
-/// The contacts of a CSV file. A header is a first row without an address and
-/// with a known label. Its e-mail columns are the only ones read for
-/// addresses, since another ("Manager e-mail") can hold someone else's;
-/// without such columns every cell is. Without a header the name is the first
-/// cell that is no address.
+/// The contacts of a CSV file, each with one address: a second one can be a
+/// manager's or a shared mailbox. It is the first in a known e-mail column,
+/// or in any cell when the file has no such column. A header is a first row
+/// without an address and with a known label; without one the name is the
+/// first cell that holds no address.
 fn parse_csv(text: &str) -> Vec<Contact> {
-    let has_address = |row: &Vec<String>| row.iter().any(|c| !cell_addresses(c).is_empty());
-    // One separator per file, the one that sets the most addresses apart: the
-    // others can be part of a name. The comma wins a full tie.
+    // One separator per file, the one that finds an address in the most rows,
+    // then leaves the fewest joined to other text. The comma wins a full tie.
     let rows = [';', '\t', ',']
+        .into_iter()
         .map(|separator| -> Vec<Vec<String>> {
             text.lines()
                 .filter(|line| !line.trim().is_empty())
                 .map(|line| csv_fields(line, separator))
                 .collect()
         })
-        .into_iter()
         .max_by_key(|rows| {
-            let addressed = rows.iter().filter(|row| has_address(row)).count();
-            (addressed, rows.first().map_or(0, Vec::len))
+            let addressed = |row: &&Vec<String>| row.iter().any(|c| cell_address(c).is_some());
+            let joined = |cell: &&String| cell.contains('@') && cell_address(cell).is_none();
+            (
+                rows.iter().filter(addressed).count(),
+                Reverse(rows.iter().flatten().filter(joined).count()),
+                rows.first().map_or(0, Vec::len),
+            )
         })
         .unwrap_or_default();
     let Some(first) = rows.first() else {
@@ -382,9 +375,9 @@ fn parse_csv(text: &str) -> Vec<Contact> {
     let labels: Vec<String> = first
         .iter()
         .map(|cell| {
-            let label =
-                names::fold_search_text(cell).replace(|c: char| c == '-' || c.is_ascii_digit(), "");
-            label.split_whitespace().collect::<Vec<_>>().join(" ")
+            let label = cell.split(['(', '[']).next().unwrap_or_default();
+            let label = names::fold_search_text(label);
+            label.chars().filter(|c| c.is_alphabetic()).collect()
         })
         .collect();
     let column = |known: &[&str]| {
@@ -392,9 +385,15 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             .iter()
             .find_map(|label| labels.iter().position(|l| l == label))
     };
-    let columns = [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
-    let has_header = !has_address(first) && columns.iter().any(Option::is_some);
-    let [full, given, family, email] = columns;
+    let [mut full, mut given, family, email] =
+        [FULL_NAME, FIRST_NAME, LAST_NAME, EMAIL].map(column);
+    let has_header = first.iter().all(|cell| cell_address(cell).is_none())
+        && [full, given, family, email].iter().any(Option::is_some);
+    if [full, given, family].iter().all(Option::is_none) {
+        full = labels.iter().position(|label| label.contains("name"));
+    } else if family.is_some() && given.is_none() && full.is_some_and(|i| labels[i] == "name") {
+        given = full.take();
+    }
     let any_cell = !has_header || email.is_none();
     rows.iter()
         .skip(usize::from(has_header))
@@ -403,7 +402,7 @@ fn parse_csv(text: &str) -> Vec<Contact> {
                 |column: Option<usize>| column.and_then(|i| row.get(i)).map_or("", String::as_str);
             let name = if !has_header {
                 row.iter()
-                    .find(|c| !c.is_empty() && cell_addresses(c).is_empty())
+                    .find(|c| !c.is_empty() && cell_address(c).is_none())
                     .cloned()
             } else if cell(full).is_empty() {
                 Some(
@@ -415,14 +414,14 @@ fn parse_csv(text: &str) -> Vec<Contact> {
                 Some(cell(full).to_owned())
             };
             let is_email = |i: usize| labels.get(i).is_some_and(|l| EMAIL.contains(&l.as_str()));
-            let emails = row
+            let address = row
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| any_cell || is_email(*i))
-                .flat_map(|(_, cell)| cell_addresses(cell));
+                .find_map(|(_, cell)| cell_address(cell));
             Contact {
                 name,
-                emails: emails.map(str::to_owned).collect(),
+                emails: address.map(str::to_owned).into_iter().collect(),
             }
         })
         .collect()
@@ -509,7 +508,9 @@ pub(super) fn upsert_me(
     Ok((me, created))
 }
 
-/// Seeds people from contacts; returns (created, updated).
+/// Seeds people from contacts; returns (created, updated). A contact is the
+/// person with one of its addresses, else the one with its name, unless that
+/// one belongs to another contact with an address: people share names.
 fn seed_people(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -556,6 +557,10 @@ fn seed_people(
 
     let (mut created, mut updated) = (0, 0);
     let mut dirty = BTreeSet::new();
+    let addresses = contacts.iter().flat_map(|c| &c.emails);
+    let mut taken: HashSet<usize> = addresses
+        .filter_map(|e| by_email.get(&fold(e)).copied())
+        .collect();
     for c in contacts {
         let mut found = None;
         for e in &c.emails {
@@ -572,8 +577,12 @@ fn seed_people(
         {
             let k = fold(n);
             if !k.is_empty() {
-                found = by_name.get(&k).copied();
+                let free = |idx: &usize| c.emails.is_empty() || !taken.contains(idx);
+                found = by_name.get(&k).copied().filter(free);
             }
+        }
+        if !c.emails.is_empty() {
+            taken.insert(found.unwrap_or(people.len()));
         }
         match found {
             Some(idx) => {

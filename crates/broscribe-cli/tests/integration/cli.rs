@@ -1066,129 +1066,210 @@ fn setup_flags_create_me_and_doctor_reports() {
 
 #[test]
 fn setup_people_file_saves_every_contact_under_their_own_name() {
-    // (file, the people saved: name, addresses)
-    type People<'a> = &'a [(&'a str, &'a [&'a str])];
-    let cases: &[(&str, People<'_>)] = &[
+    // The people in the library after importing `text`, as "Name <address>".
+    let import = |f: &Fixture, text: &str| -> Vec<String> {
+        let file = f.tmp.path().join("people.csv");
+        std::fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        f.json(&["setup", "--non-interactive", "--people-file", file]);
+        let people = f.library().list_people().unwrap();
+        let mut saved: Vec<String> = people
+            .iter()
+            .map(|p| match p.emails.join(" ") {
+                none if none.is_empty() => p.name.clone(),
+                emails => format!("{} <{emails}>", p.name),
+            })
+            .collect();
+        saved.sort();
+        saved
+    };
+    let cases: &[(&str, &[&str])] = &[
         // No header, with and without names.
         (
             "Ana Example,ana@gmail.com\nBo Test,bo@example.com\n",
-            &[
-                ("Ana Example", &["ana@gmail.com"]),
-                ("Bo Test", &["bo@example.com"]),
-            ],
+            &["Ana Example <ana@gmail.com>", "Bo Test <bo@example.com>"],
         ),
         (
             "ana@hotmail.com\nbo@company.test\n",
             &[
-                ("ana@hotmail.com", &["ana@hotmail.com"]),
-                ("bo@company.test", &["bo@company.test"]),
+                "ana@hotmail.com <ana@hotmail.com>",
+                "bo@company.test <bo@company.test>",
             ],
+        ),
+        (
+            "ana@x.test; bo@x.test; cy@x.test\n",
+            &["ana@x.test <ana@x.test>"],
         ),
         // Google: split names, a label column, two addresses in one cell.
         (
             "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value\n\
-             Ana,,Example,* Work,ana.e@example.com ::: ana@example.org,\n\
-             Ana,,Sample,,,ana.s@example.com\n",
-            &[
-                ("Ana Example", &["ana.e@example.com", "ana@example.org"]),
-                ("Ana Sample", &["ana.s@example.com"]),
-            ],
+             Ana,,Example,* Work,ana.e@x.test ::: ana@y.test,\nAna,,Sample,,,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
+        ),
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value\n\
+             Ana,Luz,Silva,Work,luz@x.test\nAna,Sol,Silva,Work,sol@x.test\n",
+            &["Ana Silva <luz@x.test>", "Ana Silva <sol@x.test>"],
         ),
         // Outlook in Portuguese and French.
         (
             "Título;Nome;Sobrenome;Endereço de e-mail\n\
-             Sra.;Ana;Exemplo;ana.e@example.com\n;Ana;Amostra;ana.a@example.com\n",
-            &[
-                ("Ana Amostra", &["ana.a@example.com"]),
-                ("Ana Exemplo", &["ana.e@example.com"]),
-            ],
+             Sra.;Ana;Exemplo;ana.e@x.test\n;Ana;Amostra;ana.a@x.test\n",
+            &["Ana Amostra <ana.a@x.test>", "Ana Exemplo <ana.e@x.test>"],
         ),
         (
             "Titre;Prénom;Nom;Adresse de messagerie\n\
-             Mme;Ana;Exemple;ana.e@example.com\n;;Modèle;modele@example.com\n",
-            &[
-                ("Ana Exemple", &["ana.e@example.com"]),
-                ("Modèle", &["modele@example.com"]),
-            ],
+             Mme;Ana;Exemple;ana.e@x.test\n;;Modèle;modele@x.test\n",
+            &["Ana Exemple <ana.e@x.test>", "Modèle <modele@x.test>"],
         ),
-        // Someone else's address in its own column joins nobody.
+        // Someone else's address, or a shared one, joins nobody.
         (
-            "Name,E-mail,Manager e-mail\nAna Example,ana@example.com,cy@example.com\n\
-             Bo Test,bo@example.com,cy@example.com\nCy Sample,cy@example.com,\n",
+            "Name,E-mail,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
             &[
-                ("Ana Example", &["ana@example.com"]),
-                ("Bo Test", &["bo@example.com"]),
-                ("Cy Sample", &["cy@example.com"]),
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
             ],
         ),
         (
-            "Name,E-mail 1 - Value,E-mail 2 Address,Manager e-mail\n\
-             Ana Example,ana@example.com,,cy@example.com\n\
-             Bo Test,,bo@example.com,cy@example.com\n",
+            "Name,Business Email,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
             &[
-                ("Ana Example", &["ana@example.com"]),
-                ("Bo Test", &["bo@example.com"]),
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
             ],
+        ),
+        (
+            "Nome;E-mail corporativo;E-mail do gestor\nAna Exemplo;ana@x.test;cy@x.test\n\
+             Bo Teste;bo@x.test;cy@x.test\nCy Amostra;cy@x.test;\n",
+            &[
+                "Ana Exemplo <ana@x.test>",
+                "Bo Teste <bo@x.test>",
+                "Cy Amostra <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example;ana@x.test;cy@x.test\nBo Test;bo@x.test;cy@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "First Name [Required],Last Name [Required],Email Address [Required],Manager Email\n\
+             Ana,Example,ana@x.test,cy@x.test\nBo,Test,bo@x.test,cy@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,E-mail Address,E-mail 2 Address\n\
+             Ana Example,ana@x.test,desk@x.test\nBo Test,bo@x.test,desk@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Manager e-mail,E-mail 1 - Value,E-mail 2 Address\n\
+             Ana Example,cy@x.test,ana@x.test,\nBo Test,cy@x.test,,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
+            &["Bo Test <bo@x.test>", "ana@x.test <ana@x.test>"],
+        ),
+        // Labels as programs write them.
+        (
+            "Employee Name,Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "first_name,last_name,email\nAna,Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nom et prénom;Courriel\nExemple Ana;ana@x.test\n",
+            &["Exemple Ana <ana@x.test>"],
+        ),
+        (
+            "DisplayName,Mail\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name (Original Name),User Email,Guest\nAna Example,ana@x.test,No\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "userPrincipalName,displayName,surname,mail,givenName\n\
+             a@y.test,Ana Silva,Silva,ana@x.test,Ana\nb@y.test,Bo Silva,Silva,bo@x.test,Bo\n",
+            &["Ana Silva <ana@x.test>", "Bo Silva <bo@x.test>"],
+        ),
+        (
+            "Name,Surname,Email\nAna,Example,ana.e@x.test\nAna,Sample,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
+        ),
+        // Two people with one name, by file format.
+        (
+            "Ana;Example;ana.e@x.test\nAna;Sample;ana.s@x.test\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
+        ),
+        (
+            "BEGIN:VCARD\nFN:Ana\nEMAIL:ana.e@x.test\nEND:VCARD\n\
+             BEGIN:VCARD\nFN:Ana\nEMAIL:ana.s@x.test\nEND:VCARD\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
         ),
         // Excel "CSV UTF-8", without and with a header; a comma in a name.
         (
-            "\u{feff}Ana Example;ana@gmail.com\r\n",
-            &[("Ana Example", &["ana@gmail.com"])],
+            "\u{feff}Ana Example;ana@x.test\r\n",
+            &["Ana Example <ana@x.test>"],
         ),
         (
-            "\u{feff}Nome;E-mail\r\nExemplo, Ana;ana@gmail.com\r\n",
-            &[("Exemplo, Ana", &["ana@gmail.com"])],
+            "\u{feff}Nome;E-mail\r\nExemplo, Ana;ana@x.test\r\n",
+            &["Exemplo, Ana <ana@x.test>"],
         ),
         (
             "\u{feff}BEGIN:VCARD\r\nFN:Ana Example\r\nEND:VCARD\r\n",
-            &[("Ana Example", &[])],
+            &["Ana Example"],
         ),
-        // The separator is the file's, not the first row's.
+        // The separator is the file's, not the first row's or a cell's.
         (
-            "Ana Example,ana@work.test;ana@gmail.com\nBo Test,bo@example.com\n",
-            &[
-                ("Ana Example", &["ana@work.test", "ana@gmail.com"]),
-                ("Bo Test", &["bo@example.com"]),
-            ],
+            "Ana Example,ana@x.test;ana@y.test\nBo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
         (
-            "Ari\nBo;bo@example.com\n",
-            &[("Ari", &[]), ("Bo", &["bo@example.com"])],
+            "Ana Example;ana@x.test,ana@y.test\nBo Test;bo@x.test,bo@y.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
         ),
+        ("Ari\nBo;bo@x.test\n", &["Ari", "Bo <bo@x.test>"]),
         // A header alone, or with rows that name nobody.
         ("E-mail\n", &[]),
         ("Email,Notes\n,Call after five\n", &[]),
         // Names that contain "mail" and "name" are no labels.
         (
-            "Maillard\nana@gmail.com\n",
-            &[("Maillard", &[]), ("ana@gmail.com", &["ana@gmail.com"])],
+            "Maillard\nana@x.test\n",
+            &["Maillard", "ana@x.test <ana@x.test>"],
         ),
         (
-            "McNamee,\nBo Test,bo@example.com\n",
-            &[("Bo Test", &["bo@example.com"]), ("McNamee", &[])],
+            "McNamee,\nBo Test,bo@x.test\n",
+            &["Bo Test <bo@x.test>", "McNamee"],
         ),
     ];
     for (text, expected) in cases {
         let f = Fixture::new();
-        let file = f.tmp.path().join("people.csv");
-        std::fs::write(&file, text).unwrap();
-        let file = file.to_str().unwrap();
-        f.json(&["setup", "--non-interactive", "--people-file", file]);
-        let mut saved: Vec<(String, Vec<String>)> = f
-            .library()
-            .list_people()
-            .unwrap()
-            .into_iter()
-            .map(|p| (p.name, p.emails))
-            .collect();
-        saved.sort();
-        let mut expected: Vec<(String, Vec<String>)> = expected
-            .iter()
-            .map(|(name, emails)| ((*name).into(), emails.iter().map(|e| (*e).into()).collect()))
-            .collect();
-        expected.sort();
-        assert_eq!(saved, expected, "{text}");
+        assert_eq!(import(&f, text), *expected, "{text}");
+        assert_eq!(import(&f, text), *expected, "again: {text}");
     }
+
+    // A name alone finds someone from before, unless their address is in the
+    // file too: then the two rows are two people, in either order.
+    let f = Fixture::new();
+    import(&f, "Ana Example,ana@x.test\nBo Test,\n");
+    assert_eq!(
+        import(
+            &f,
+            "Ana Example,ana@y.test\nAna Example,ana@x.test\nBo Test,bo@x.test\n"
+        ),
+        [
+            "Ana Example <ana@x.test>",
+            "Ana Example <ana@y.test>",
+            "Bo Test <bo@x.test>"
+        ]
+    );
 }
 
 #[test]
