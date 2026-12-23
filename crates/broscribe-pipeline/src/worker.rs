@@ -2826,7 +2826,7 @@ fn commit_line_confirmation(
     if prints.is_empty() {
         return Ok(("no eligible transcript line samples".into(), None));
     }
-    let existing = tx.library().load_voiceprints(&inp.person_id)?;
+    let existing = tx.library().load_own_voiceprints(&inp.person_id)?;
     save_confirmed_samples(
         tx,
         &meeting,
@@ -2924,7 +2924,7 @@ fn commit_confirmation(
     if n == 0 {
         return done("no eligible audio to sample".into());
     }
-    let mut vps = lib.load_voiceprints(&inp.person_id)?;
+    let mut vps = lib.load_own_voiceprints(&inp.person_id)?;
     let before = vps.clone();
     if !publication.preserve_existing_samples
         && kind == VoiceprintKind::Confirmation

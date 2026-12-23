@@ -295,11 +295,12 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
 /// computed with a model other than `model`. A file that cannot be read may
 /// hold one: the pass runs and reports it.
 fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
-    let Ok(dirs) = lib.list_meeting_dirs() else {
+    // The meetings a re-embedding covers.
+    let Ok(homes) = lib.meeting_homes(Library::load_meeting_without_segments_at) else {
         return Ok(true);
     };
-    for dir in dirs {
-        let Ok(m) = lib.load_meeting_without_segments_at(&dir) else {
+    for home in homes {
+        let Ok((_, m)) = home else {
             return Ok(true);
         };
         if m.speakers

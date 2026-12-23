@@ -75,6 +75,10 @@ pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> R
                  forget again to remove it."
             )?;
         }
+        if !outcome.left_in_place.is_empty() {
+            let details = broscribe_core::cleanup::LeftItem::details(&outcome.left_in_place);
+            writeln!(out, "Left in place:\n{details}")?;
+        }
         Ok(())
     })
 }
@@ -154,6 +158,12 @@ pub(crate) fn forget_preview(
         changes.push(
             "Their name is removed from linked participant lists and line corrections".to_owned(),
         );
+    }
+    if !plan.left_in_place.is_empty() {
+        stays.push(format!(
+            "{} copied meeting folder(s) that may still hold this person's data",
+            plan.left_in_place.len()
+        ));
     }
     if plan.is_self {
         stays.push("The microphone track still marks your lines as Me".to_owned());
@@ -2136,12 +2146,10 @@ fn merge_auto(
     let ids: Vec<std::result::Result<(Option<PathBuf>, MeetingId), String>> =
         match (all, targets.is_empty()) {
             (true, true) => lib
-                .list_meeting_dirs()?
-                .into_iter()
-                .map(|dir| {
-                    lib.load_meeting_without_segments_at(&dir)
-                        .map(|m| (Some(dir.clone()), m.id))
-                        .map_err(|e| format!("{}: {e}", dir.display()))
+                .meeting_homes(Library::load_meeting_without_segments_at)?
+                .map(|home| {
+                    home.map(|(dir, m)| (Some(dir), m.id))
+                        .map_err(|e| e.to_string())
                 })
                 .collect(),
             (false, false) => targets

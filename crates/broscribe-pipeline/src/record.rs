@@ -2696,7 +2696,7 @@ pub(crate) fn write_caption_names(
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
-        if prints.explicitly_removed(print) {
+        if !ops::voiceprints_match(person, &prints) || prints.explicitly_removed(print) {
             continue;
         }
         prints.upsert(vec![print.clone()]);
@@ -6002,6 +6002,13 @@ mod tests {
         // final pass will. The user confirmed its system voice as Ana, and
         // her confirmation sample names that speaker.
         let shift = |s: SpeakerId| SpeakerId::new(s.number() + 10).unwrap();
+        // An older copy that sorts first never stands in for the meeting.
+        let dir = fixture.lib.meeting_dir(&id).unwrap();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let copy = dir.with_file_name(format!("{}-0-backup", &name[..15]));
+        assert!(copy < dir);
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
         let mut earlier = fixture.lib.load_meeting(&id).unwrap();
         for speaker in &mut earlier.speakers {
             speaker.id = shift(speaker.id);

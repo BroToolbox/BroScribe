@@ -5995,3 +5995,62 @@ fn remember_delete_refusal_checked_rejects_under_writer_lock_without_mutating_pe
         "rejected admission must leave pending cleanup records unchanged"
     );
 }
+
+#[test]
+fn a_copy_that_sorts_first_never_answers_for_a_recording_session() {
+    let fx = Fx::new();
+    fx.journal(SESSION);
+    let mut meeting = recording("m-000001", ProcessingStatus::Provisional);
+    meeting.title = Some("Older text".into());
+    fx.save(&meeting);
+    let dir = fx.dir(&meeting.id);
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let copy = dir.with_file_name(format!("{}-0-backup", &name[..15]));
+    assert!(copy < dir);
+    fs::create_dir(&copy).unwrap();
+    let record = crate::paths::MEETING_JSON;
+    fs::copy(dir.join(record), copy.join(record)).unwrap();
+    // A save does not follow a link either, whatever its name says.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &copy,
+        dir.with_file_name(format!("{}-0-backup-000001", &name[..15])),
+    )
+    .unwrap();
+    meeting.title = Some("Current text".into());
+    fx.save(&meeting);
+
+    let (root, session) = (fx.journal_root(), SESSION.to_owned());
+    let batch = session_meetings_batch(&fx.lib, &root, std::slice::from_ref(&session));
+    let found = batch[&session].as_ref().unwrap();
+    assert_eq!(found[0].title.as_deref(), Some("Current text"));
+    let changed = apply_session_tags(&fx.lib, &root, SESSION, &["new".into()], &[]).unwrap();
+    assert_eq!(changed, [meeting.id.clone()]);
+    let saved = fx.lib.load_meeting(&meeting.id).unwrap();
+    assert_eq!(saved.title.as_deref(), Some("Current text"));
+    assert_eq!(saved.effective_tags(), ["new"]);
+}
+
+#[test]
+fn a_delete_blocked_by_a_misplaced_voice_file_names_that_file_only() {
+    let fx = Fx::new();
+    let (m, person) = populated(&fx, Handling::Copy);
+    let file = fx
+        .lib
+        .person_dir(&person)
+        .join(crate::paths::VOICEPRINTS_JSON);
+    let text = fs::read_to_string(&file).unwrap();
+    for damaged in [
+        text.replacen(person.as_str(), "p-b2b2b2", 1),
+        "{ not json".to_owned(),
+    ] {
+        fs::write(&file, &damaged).unwrap();
+        let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+        let items = plan.pending.unwrap().items;
+        assert!(items.iter().any(|item| item.path == file), "{items:?}");
+        assert!(
+            items.iter().all(|item| item.path != fx.lib.people_dir()),
+            "{items:?}"
+        );
+    }
+}

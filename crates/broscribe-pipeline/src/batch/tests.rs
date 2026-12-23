@@ -1137,6 +1137,18 @@ fn source_id_and_recording_must_agree_with_the_library() {
     .unwrap();
     assert_eq!(s.analyzed, 1);
 
+    // A copy from before the source_id, sorted first, must not answer for it.
+    let dir = fx
+        .lib
+        .meeting_dir(&meeting_by_source(&fx.lib, "other-tool-0").id)
+        .unwrap();
+    let copy = dir.with_file_name("0-backup");
+    std::fs::create_dir(&copy).unwrap();
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meeting.json")).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("source_id");
+    std::fs::write(copy.join("meeting.json"), old.to_string()).unwrap();
+
     // The same source_id with other audio, and the same audio under another
     // source_id: both conflicts, nothing imported.
     let mut other = manifest(
@@ -1147,7 +1159,7 @@ fn source_id_and_recording_must_agree_with_the_library() {
     let s = import_manifest(&fx.env(), &mut models(), &other, &BatchOptions::default()).unwrap();
     assert_eq!(s.failed.len(), 2, "{:?}", s.failed);
     assert!(s.failed.iter().all(|f| f.code == "already_exists"));
-    assert_eq!(fx.lib.list_meeting_dirs().unwrap().len(), 1);
+    assert_eq!(fx.lib.list_meeting_dirs().unwrap(), [copy, dir]);
     assert_eq!(
         meeting_by_source(&fx.lib, "other-tool-0")
             .recording

@@ -539,6 +539,10 @@ impl CanonicalIndex {
                 }
                 meta
             };
+            // What a copy holds must not decide what the meeting accepts.
+            if !broscribe_core::library::is_meeting_home(&dir, &meta.id) {
+                continue;
+            }
             if let Some(sha) = &meta.sha256 {
                 self.by_sha.entry(sha.clone()).or_insert_with(|| {
                     (
@@ -2180,7 +2184,7 @@ impl Run<'_, '_> {
                 let person = people.iter().find(|p| &p.id == pid);
                 let meetings: BTreeSet<&MeetingId> = samples.iter().map(|s| &s.meeting).collect();
                 if agreement.enrolled && person.is_some() {
-                    let mut vps = lib.load_voiceprints(pid)?;
+                    let mut vps = lib.load_own_voiceprints(pid)?;
                     let known: BTreeSet<String> =
                         vps.embeddings.iter().map(|e| e.id.clone()).collect();
                     let new: Vec<Voiceprint> = agreement
