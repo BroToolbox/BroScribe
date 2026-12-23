@@ -1933,9 +1933,9 @@ fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence(
         "reopen-identification",
         person.id.as_str(),
         "--meeting",
-        "m-000001",
+        " m-000001 ",
         "--speaker",
-        "S1",
+        "s1",
     ]);
     assert_eq!(reopened["reopened"], 1);
     let after_reopen = f.json(&["people", "recheck"]);

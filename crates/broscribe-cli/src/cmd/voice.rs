@@ -1199,7 +1199,8 @@ fn enroll_passage(
     let wav = wav_16k_bytes(&input.passage)?;
     let sha = schema::sha256_hex(&wav);
     let data_dir = ctx.data_dir().to_path_buf();
-    let committed = ops::with_index(lib, |tx, index| {
+    let check = || ctx.check_request_cancelled();
+    let committed = ops::with_index_checked(lib, check, |tx, index| {
         // Check-and-commit under the lock the app takes to change the session.
         let current = Config::load(&data_dir)?;
         if let Some(id) = input.session
@@ -1370,7 +1371,8 @@ fn voice_from_meeting(
     let model = config.profile.speaker_embedding.clone();
     let (fence, kept, samples) = super::write::sample_speaker(ctx, lib, &model, &mid, sid, None)?;
     let data_dir = ctx.data_dir().to_path_buf();
-    let (me, outcome) = ops::with_index(lib, |tx, index| {
+    let check = || ctx.check_request_cancelled();
+    let (me, outcome) = ops::with_index_checked(lib, check, |tx, index| {
         // Before Me is saved: a refused naming must leave it as it was. The
         // fence does not notice a speaker removed with their last line.
         let saved = tx.load_meeting(&mid)?;
@@ -1611,7 +1613,13 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         };
         let mut completed = Vec::new();
         let result = if ctx.request_library.is_some() {
-            broscribe_pipeline::import::import_media_without_moves(&env, &mut models, &path, &opts)
+            broscribe_pipeline::import::import_media_without_moves(
+                &env,
+                &mut models,
+                &path,
+                &opts,
+                &|| ctx.check_request_cancelled(),
+            )
         } else {
             import_file_with_recoveries(&env, &mut models, &path, &opts, &mut completed)
         };
@@ -1706,6 +1714,10 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
     let transcript = transcript_lines(&segments, &names);
     if finish_setup && !segments.is_empty() {
         Config::update(ctx.data_dir(), |config| {
+            // A meeting saved above keeps its completed step.
+            if meeting_id.is_none() {
+                ctx.check_request_cancelled()?;
+            }
             super::setup::mark(config, "try");
             Ok(())
         })?;
