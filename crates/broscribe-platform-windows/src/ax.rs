@@ -286,24 +286,34 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The next element of a traversal: a null result ends it, any other
-    /// failure ends it as a read failure. An element that cannot be fetched
-    /// with its fields is fetched bare by `alone`: [`Self::node`] then fails
-    /// for it only, and its siblings are still read.
+    /// Whether the time is up, asked when there is more to read: marks the cut.
+    fn expired(&mut self) -> bool {
+        let expired = Instant::now() >= self.deadline;
+        self.incomplete.time_budget |= expired;
+        expired
+    }
+
+    /// The next element of a traversal: a null result ends it. A failure is
+    /// marked at once, since the element may be gone at the second try: `alone`
+    /// fetches it bare, [`Self::node`] fails for it only, and its siblings are
+    /// still read. After the deadline neither is called.
     fn next(
         &mut self,
-        fetched: windows::core::Result<IUIAutomationElement>,
+        fetch: impl FnOnce() -> windows::core::Result<IUIAutomationElement>,
         alone: impl FnOnce() -> windows::core::Result<IUIAutomationElement>,
     ) -> Option<IUIAutomationElement> {
-        let none = windows::core::Error::empty().code();
-        match fetched.or_else(|e| if e.code() == none { Err(e) } else { alone() }) {
-            Ok(element) => Some(element),
-            Err(e) if e.code() == none => None,
-            Err(_) => {
-                self.incomplete.read_failed = true;
-                None
-            }
+        if self.expired() {
+            return None;
         }
+        match fetch() {
+            Ok(element) => return Some(element),
+            Err(e) if e.code() == windows::core::Error::empty().code() => return None,
+            Err(_) => self.incomplete.read_failed = true,
+        }
+        if self.expired() {
+            return None;
+        }
+        alone().ok()
     }
 
     /// Reads `element`, which was fetched with [`Self::cache`], and, within
@@ -316,8 +326,9 @@ impl Walk<'_> {
         hidden: Option<bool>,
         window: Option<String>,
     ) -> windows::core::Result<AxNode> {
-        self.count += 1;
+        // One fetched bare has no fields: it fails here and takes no place.
         let control_type = unsafe { element.CachedControlType() }?;
+        self.count += 1;
         let incomplete = &mut self.incomplete;
         let fields = Fields {
             name: text(unsafe { element.CachedName() }, incomplete),
@@ -373,7 +384,7 @@ impl Walk<'_> {
             // Another origin: identity only, nothing inside is read.
             return Ok(node);
         }
-        if node.role == "AXWebArea" && self.scope.policy().document_text {
+        if node.role == "AXWebArea" && self.scope.policy().document_text && !self.expired() {
             let document = unsafe {
                 element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             }
@@ -386,7 +397,7 @@ impl Walk<'_> {
         }
         let (walker, cache) = (self.walker, self.cache);
         let mut child = self.next(
-            unsafe { walker.GetFirstChildElementBuildCache(element, cache) },
+            || unsafe { walker.GetFirstChildElementBuildCache(element, cache) },
             || unsafe { walker.GetFirstChildElement(element) },
         );
         if depth >= self.limits.max_depth {
@@ -400,8 +411,7 @@ impl Walk<'_> {
                 self.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= self.deadline {
-                self.incomplete.time_budget = true;
+            if self.expired() {
                 break;
             }
             match self.node(&current, depth + 1, hidden, None) {
@@ -410,7 +420,7 @@ impl Walk<'_> {
                 Err(_) => self.incomplete.read_failed = true,
             }
             child = self.next(
-                unsafe { walker.GetNextSiblingElementBuildCache(&current, cache) },
+                || unsafe { walker.GetNextSiblingElementBuildCache(&current, cache) },
                 || unsafe { walker.GetNextSiblingElement(&current) },
             );
         }
@@ -446,8 +456,7 @@ impl WinAppUiReader {
                 walk.incomplete.node_cap = true;
                 break;
             }
-            if Instant::now() >= walk.deadline {
-                walk.incomplete.time_budget = true;
+            if walk.expired() {
                 break;
             }
             let element = match unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache) } {
@@ -1037,6 +1046,54 @@ mod tests {
         conformance::check(&Uia::default());
     }
 
+    #[test]
+    fn a_failed_step_stays_marked_and_none_starts_after_the_deadline() {
+        let _com = crate::Com::new().unwrap();
+        let automation = automation(OBSERVER_TIMEOUT).unwrap();
+        let walker = unsafe { automation.ControlViewWalker() }.unwrap();
+        let cache = element_fields(&automation).unwrap();
+        let scope = AxScope::new(PID, AxScopePolicy::default());
+        let new = |deadline| Walk {
+            walker: &walker,
+            cache: &cache,
+            scope: &scope,
+            limits: AxLimits::default(),
+            deadline,
+            count: 1,
+            incomplete: AxIncomplete::default(),
+        };
+        let step = |deadline, first: windows::core::Error| {
+            let mut walk = new(deadline);
+            let calls = std::cell::Cell::new(0);
+            let call = |error| {
+                calls.set(calls.get() + 1);
+                Err(error)
+            };
+            let gone = || call(windows::core::Error::empty());
+            assert!(walk.next(|| call(first), gone).is_none());
+            let AxIncomplete {
+                read_failed,
+                time_budget,
+                ..
+            } = walk.incomplete;
+            (calls.get(), read_failed, time_budget)
+        };
+        let later = Instant::now() + Duration::from_secs(60);
+        // The ordinary end of a list.
+        assert_eq!(
+            step(later, windows::core::Error::empty()),
+            (1, false, false)
+        );
+        // It failed, and was gone at the second try.
+        assert_eq!(step(later, E_FAIL.into()), (2, true, false));
+        assert_eq!(step(Instant::now(), E_FAIL.into()), (0, false, true));
+        // An element that came without its fields takes no place in the limit.
+        let bare = unsafe { automation.GetRootElement() }.unwrap();
+        let mut walk = new(later);
+        assert!(walk.node(&bare, 1, None, None).is_err());
+        assert_eq!(walk.count, 1);
+    }
+
     /// Through the real UI Automation, on a window of this process with the
     /// system's own controls: the fields fetched with each element arrive.
     #[test]
@@ -1089,6 +1146,7 @@ mod tests {
         ui.join().unwrap();
 
         let tree = tree.unwrap();
+        assert_eq!(tree.incomplete, AxIncomplete::default());
         let titled = |node: &&AxNode| node.title.as_deref() == Some(TITLE);
         let window = tree.root.children.iter().find(titled).unwrap();
         assert_eq!(window.role, "AXWindow");

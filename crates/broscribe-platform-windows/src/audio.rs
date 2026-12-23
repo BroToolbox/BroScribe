@@ -554,7 +554,9 @@ impl MicUsageMonitor for WinMicUsageMonitor {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         // A kept enumerator is believed only when it lists an endpoint and
         // every read succeeds. Anything else is asked again of a new one, so
-        // a restarted audio service never reads as "nobody".
+        // a restarted audio service never reads as "nobody". A new one that
+        // lists no endpoint does: "unknown" would keep an automatic recording
+        // running for ever on a PC without a microphone.
         let reused = in_apartment.then(|| kept.take()).flatten();
         let reused = reused.and_then(|e| e.users().ok()?.map(|users| (e, users)));
         let mut users = match reused {
