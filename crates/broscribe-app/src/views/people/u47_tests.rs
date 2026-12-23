@@ -512,7 +512,7 @@ fn filtered_contacts_open_assigned_actions_and_return_to_the_same_row(cx: &mut T
                     text: format!("Check gallery {number}"),
                     owner: Some(person.id.clone()),
                     due: chrono::NaiveDate::from_ymd_opt(2000, 1, 1),
-                    meeting_id: None,
+                    ..Default::default()
                 },
             )?;
         }

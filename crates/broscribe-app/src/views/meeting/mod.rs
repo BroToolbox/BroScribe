@@ -14422,6 +14422,7 @@ mod tests {
             "Edit text…",
             "Merge with next line",
             "Split line…",
+            "Create action…",
             "Show only lines by Ana Silva",
             "Copy line",
         ];

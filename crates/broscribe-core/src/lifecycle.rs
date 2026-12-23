@@ -3854,7 +3854,7 @@ impl AdmittedManualActions {
             {
                 return false;
             }
-            action.meeting_id = None;
+            action.link(None);
             action.touch();
             true
         });

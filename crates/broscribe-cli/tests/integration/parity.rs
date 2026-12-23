@@ -2310,6 +2310,35 @@ fn a_due_filter_keeps_its_day_across_pages_on_both_front_ends() {
 }
 
 #[test]
+fn an_action_from_a_transcript_line_keeps_its_place_on_both_front_ends() {
+    let f = Fixture::with_meetings(1);
+    let id = f.ids[0].as_str();
+    let lib = Library::open_existing(f.lib()).unwrap();
+    let start = lib.load_meeting(&f.ids[0]).unwrap().segments[0].start;
+    let at = start.to_string();
+    let add = [
+        "actions",
+        "add",
+        "--text",
+        "Send the quote",
+        "--meeting",
+        id,
+    ];
+    let cli = f.cli_ok(&[&add[..], &["--at-seconds", &at]].concat());
+    let spec = |at_s: f64| json!({"text":"Send the quote", "meeting_id":id, "at_s":at_s});
+    let mcp = f.mcp(vec![("add_action_item", spec(start))]).remove(0);
+    for added in [&cli, &mcp] {
+        assert_eq!(added["action"]["at_s"], json!(start), "{added}");
+    }
+    let refused = f.cli_error(&[&add[..], &["--at-seconds", "99999"]].concat());
+    assert_eq!(refused, "invalid_input");
+    assert_eq!(
+        f.mcp_error("add_action_item", spec(99999.)),
+        "invalid_input"
+    );
+}
+
+#[test]
 fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
     let f = Fixture::with_meetings(3);
     // This meeting has neither a summary nor an action matching the filters.

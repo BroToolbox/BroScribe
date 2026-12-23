@@ -332,6 +332,13 @@ pub(crate) fn verified_daemon_library(
     verify_library_paths(open, reported)
 }
 
+/// The words of a transcript line and the second it starts at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpokenLine {
+    pub text: String,
+    pub start: f64,
+}
+
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppEvent {
@@ -359,7 +366,11 @@ pub enum AppEvent {
     SetupFinished,
     OpenSettings(Option<SettingsPage>),
     OpenSummarySettings(SummarySettingsSection),
-    NewMeetingAction(MeetingId),
+    /// A new action for a meeting, from one of its transcript lines or not.
+    NewMeetingAction {
+        meeting: MeetingId,
+        line: Option<SpokenLine>,
+    },
     OpenTodayActions {
         due_today: bool,
     },

@@ -1215,8 +1215,11 @@ pub(crate) enum ActionsCmd {
         due: Option<chrono::NaiveDate>,
         #[arg(long)]
         meeting: Option<broscribe_core::MeetingId>,
-        /// Read text, owner, due and meeting_id as JSON from stdin.
-        #[arg(long, conflicts_with_all = ["text", "owner", "due", "meeting"])]
+        /// Start of the transcript line it comes from, to open the meeting there.
+        #[arg(long = "at-seconds", value_name = "SECONDS", requires = "meeting")]
+        at_seconds: Option<f64>,
+        /// Read text, owner, due, meeting_id and at_s as JSON from stdin.
+        #[arg(long, conflicts_with_all = ["text", "owner", "due", "meeting", "at_seconds"])]
         spec_stdin: bool,
     },
     /// Edit a manual action or correct a summary action's owner or due date.

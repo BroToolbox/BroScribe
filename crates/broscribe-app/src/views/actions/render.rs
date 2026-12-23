@@ -779,7 +779,7 @@ impl ActionsView {
                         .disabled(busy)
                         .on_click(move |window, cx| {
                             let _ = editor.update(cx, |this, cx| {
-                                this.begin(Some(edit.clone()), None, window, cx)
+                                this.begin(Some(edit.clone()), None, None, window, cx)
                             });
                         }),
                     )

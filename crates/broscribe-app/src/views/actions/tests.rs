@@ -699,6 +699,7 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
     let mut source = Source {
         meeting,
         action: true,
+        manual: false,
         id: "action-1".into(),
         at: 8.,
         stale: false,
@@ -1523,6 +1524,51 @@ fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
     );
     assert_eq!(saved[0].text, "Review the map");
     assert!(view.read_with(visual, |v, _| v.editor.is_none()));
+}
+
+#[gpui::test]
+fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, ..) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
+    visual.run_until_parked();
+    app.update(visual, |_, cx| {
+        cx.emit(AppEvent::NewMeetingAction {
+            meeting: meeting.clone(),
+            line: Some(SpokenLine {
+                text: "A synthetic source line.".into(),
+                start: 6.,
+            }),
+        })
+    });
+    visual.run_until_parked();
+    let tree = visual.update(draw_and_read);
+    assert!(tree.read(tree.find("action-edit-line")).1.contains("6 s"));
+    click(visual, "action-save", gpui::Role::Button);
+    let saved = broscribe_core::manual_actions::load(&lib)
+        .unwrap()
+        .remove(0);
+    assert_eq!(saved.text, "A synthetic source line.");
+    assert_eq!((&saved.meeting_id, saved.at_s), (&Some(meeting), Some(6.)));
+    let source = view.read_with(visual, |view, _| {
+        let actions = &view.results.as_ref().unwrap().actions;
+        let row = actions.iter().position(|item| item.action_id == saved.id);
+        view.row_source(&Row::Action(row.unwrap())).unwrap()
+    });
+    assert_eq!(source.segment(&lib), Some(17));
+    // Without a line there, the link still opens the meeting.
+    lib.write(|tx| {
+        tx.update_meeting(&source.meeting, |meeting| {
+            meeting.segments[0].start = 7.;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(source.segment(&lib), None);
 }
 
 #[gpui::test]

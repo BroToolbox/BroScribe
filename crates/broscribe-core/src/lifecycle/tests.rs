@@ -697,6 +697,7 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     let mut entry = pending.pending.unwrap();
     entry.untouched = false;
     items[3].meeting_id = Some(m.id.clone());
+    items[3].at_s = Some(1.);
     fx.lib
         .write(|tx| {
             cleanup::put_pending(tx, &entry)?;
@@ -715,6 +716,7 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     assert_eq!(saved[0].owner_person_id, changed.owner_person_id);
     assert_eq!(saved[1].owner_person_id, missing_owner.owner_person_id);
     assert_eq!(saved[2].id, items[3].id);
+    assert_eq!(saved[2].at_s, None);
     assert!(saved.iter().all(|action| action.meeting_id.is_none()));
     assert!(!manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
 }

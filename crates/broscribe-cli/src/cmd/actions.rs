@@ -156,6 +156,7 @@ pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
             owner,
             due,
             meeting,
+            at_seconds,
             spec_stdin,
         } => {
             let spec = if spec_stdin {
@@ -166,6 +167,7 @@ pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
                     owner,
                     due,
                     meeting_id: meeting,
+                    at_s: at_seconds,
                 }
             };
             let item = ops::with_index_checked(&lib, check, |tx, index| {

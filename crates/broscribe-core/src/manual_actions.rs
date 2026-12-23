@@ -8,7 +8,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::index::{Index, IndexItem};
-use crate::schema::{self, ActionStatus, ProcessingStatus};
+use crate::schema::{self, ActionStatus, Meeting, ProcessingStatus, Segment};
 use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, lifecycle, ops, paths};
 
 const VERSION: u32 = 1;
@@ -47,7 +47,7 @@ struct File<T> {
     items: T,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualAction {
     pub id: String,
@@ -55,6 +55,10 @@ pub struct ManualAction {
     pub owner_person_id: Option<PersonId>,
     pub due: Option<NaiveDate>,
     pub meeting_id: Option<MeetingId>,
+    /// The second of the meeting its transcript line starts at. Not written
+    /// without one: a version from before this field refuses the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_s: Option<f64>,
     pub status: ActionStatus,
     pub created_at: DateTime<FixedOffset>,
     pub updated_at: DateTime<FixedOffset>,
@@ -64,6 +68,14 @@ pub struct ManualAction {
 impl ManualAction {
     pub fn revision(&self) -> String {
         schema::sha256_hex(&serde_json::to_vec(self).expect("serializable action"))
+    }
+
+    /// Another meeting, or none, no longer holds the line.
+    pub(crate) fn link(&mut self, meeting: Option<MeetingId>) {
+        if self.meeting_id != meeting {
+            self.meeting_id = meeting;
+            self.at_s = None;
+        }
     }
 
     pub(crate) fn touch(&mut self) {
@@ -116,6 +128,8 @@ pub struct Create {
     pub owner: Option<PersonId>,
     pub due: Option<NaiveDate>,
     pub meeting_id: Option<MeetingId>,
+    /// The start of the transcript line it comes from, in seconds.
+    pub at_s: Option<f64>,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -142,6 +156,21 @@ fn text(value: &str) -> Result<&str> {
         ));
     }
     Ok(value)
+}
+
+/// The transcript line spoken at `at`: the one that starts there, else the
+/// only one that covers it. A time survives corrected, split and renamed lines.
+pub fn line_at(meeting: &Meeting, at: f64) -> Option<&Segment> {
+    let starts = meeting.segments.iter().find(|line| line.start == at);
+    starts.or_else(|| {
+        // In a gap or an overlap the time does not identify one line.
+        let mut covering = meeting
+            .segments
+            .iter()
+            .filter(|line| line.start <= at && at < line.end);
+        let line = covering.next()?;
+        covering.next().is_none().then_some(line)
+    })
 }
 
 fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&MeetingId>) -> Result<()> {
@@ -290,6 +319,15 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
     let mut items = load(lib)?;
     let value = text(&spec.text)?;
     check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    if let Some(at) = spec.at_s {
+        let meeting = spec.meeting_id.as_ref();
+        let meeting = meeting.map(|id| lib.load_meeting(id)).transpose()?;
+        if meeting.is_none_or(|meeting| line_at(&meeting, at).is_none()) {
+            return Err(Error::InvalidInput(
+                "Choose a meeting and the start of one of its transcript lines.".into(),
+            ));
+        }
+    }
     let id = loop {
         let id = format!("ma-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);
         if !items.iter().any(|a| a.id == id) {
@@ -302,6 +340,7 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
         text: value.into(),
         owner_person_id: spec.owner,
         meeting_id: spec.meeting_id,
+        at_s: spec.at_s,
         due: spec.due,
         status: ActionStatus::Open,
         created_at: now,
@@ -351,7 +390,7 @@ pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Re
         item.due = spec.due;
     }
     if spec.clear_meeting || spec.meeting_id.is_some() {
-        item.meeting_id = spec.meeting_id;
+        item.link(spec.meeting_id);
     }
     if *item != before {
         item.touch();
@@ -781,5 +820,65 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_line_link_needs_a_line_and_goes_away_with_its_meeting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let mut meeting = schema::tests::sample_meeting();
+        let line = |id, start, end| Segment {
+            id,
+            track: "mic".into(),
+            speaker: None,
+            start,
+            end,
+            text: format!("Synthetic line {id}."),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        };
+        meeting.segments = vec![line(1, 2., 6.), line(2, 4., 8.), line(3, 9., 10.)];
+        let starts = |at| line_at(&meeting, at).map(|line| line.id);
+        assert_eq!([4., 3., 7., 9.].map(starts), [2, 1, 2, 3].map(Some));
+        assert_eq!([5., 8.5, 10., f64::NAN].map(starts), [None; 4]);
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let add = |meeting_id: Option<&MeetingId>, at_s| {
+            ops::with_index(&lib, |tx, index| {
+                let spec = Create {
+                    text: "Send the quote".into(),
+                    meeting_id: meeting_id.cloned(),
+                    at_s,
+                    ..Default::default()
+                };
+                create(tx, index, spec)
+            })
+        };
+        for (meeting_id, at) in [(None, 4.), (Some(&meeting.id), 8.5)] {
+            let error = add(meeting_id, Some(at)).unwrap_err();
+            assert_eq!(error.code(), "invalid_input");
+        }
+        // Without a line the file stays readable for earlier versions.
+        let plain = add(Some(&meeting.id), None).unwrap();
+        assert!(serde_json::to_value(&plain).unwrap().get("at_s").is_none());
+
+        let action = add(Some(&meeting.id), Some(4.)).unwrap();
+        let change =
+            |spec| ops::with_index(&lib, |tx, index| edit(tx, index, &action.id, spec)).unwrap();
+        let kept = change(Edit {
+            text: Some("Send the new quote".into()),
+            meeting_id: Some(meeting.id.clone()),
+            ..Default::default()
+        });
+        assert_eq!(kept.at_s, Some(4.));
+        let unlinked = change(Edit {
+            clear_meeting: true,
+            ..Default::default()
+        });
+        assert_eq!((unlinked.meeting_id, unlinked.at_s), (None, None));
     }
 }

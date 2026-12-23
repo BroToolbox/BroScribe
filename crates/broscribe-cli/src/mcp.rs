@@ -772,6 +772,8 @@ struct AddActionParams {
     owner: Option<String>,
     due: Option<String>,
     meeting_id: Option<String>,
+    /// Start of its transcript line.
+    at_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2023,6 +2025,7 @@ impl Server {
                         .transpose()?,
                     due: action_due(p.due.as_deref())?,
                     meeting_id: p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                    at_s: p.at_s,
                 };
                 let item = ops::with_index_checked(
                     &lib,

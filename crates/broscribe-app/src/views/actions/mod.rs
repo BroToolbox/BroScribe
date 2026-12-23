@@ -8,6 +8,7 @@ pub(crate) mod tests;
 
 use std::time::Duration;
 
+use broscribe_core::index::ActionSource;
 use broscribe_core::schema::ActionStatus;
 use broscribe_core::{MeetingId, PersonId};
 use gpui::component::input::{InputEvent, InputState};
@@ -20,7 +21,7 @@ use gpui::{
 
 use self::data::{Due, Edit, Filters, Key, Results, Source, Status};
 use crate::i18n::{self, Key as CopyKey, PluralKey};
-use crate::state::{AppEvent, AppState, Route, SummarySettingsSection};
+use crate::state::{AppEvent, AppState, Route, SpokenLine, SummarySettingsSection};
 use crate::ui::{MainWindow, kit};
 use editor::Editor;
 
@@ -67,11 +68,12 @@ impl Surface {
     pub(crate) fn begin(
         &self,
         meeting: Option<MeetingId>,
+        line: Option<SpokenLine>,
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
         self.view
-            .update(cx, |view, cx| view.begin(None, meeting, window, cx));
+            .update(cx, |view, cx| view.begin(None, meeting, line, window, cx));
     }
 
     pub(crate) fn show_today(
@@ -677,9 +679,10 @@ impl ActionsView {
                 Some(Source {
                     meeting: item.meeting_id.clone()?,
                     action: true,
+                    manual: item.source == ActionSource::Manual,
                     id: item.action_id.clone(),
                     at: item.at_s,
-                    stale: item.revision.is_some() || item.stale || item.enrichment_stale,
+                    stale: item.stale || item.enrichment_stale,
                 })
             }
             Row::Decision(i) => {
@@ -687,6 +690,7 @@ impl ActionsView {
                 Some(Source {
                     meeting: item.meeting_id.clone(),
                     action: false,
+                    manual: false,
                     id: item.decision_id.clone(),
                     at: item.at_s,
                     stale: item.enrichment_stale,

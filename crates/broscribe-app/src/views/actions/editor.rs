@@ -7,6 +7,7 @@ use broscribe_core::index::{ActionItem, ActionSource, week_end};
 use broscribe_core::manual_actions::{self, Create};
 use broscribe_core::{MeetingId, PersonId, ops};
 use chrono::{Days, Local, NaiveDate};
+use gpui::component::ActiveTheme as _;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -17,8 +18,11 @@ use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
 use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
+use crate::state::SpokenLine;
 use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
 use crate::ui::select::{OptionItem, Picker};
+use crate::ui::type_scale::{TextRole, TextRoleExt as _};
+use crate::ui::{Spoken as _, format};
 use crate::ui::{kit, text_line};
 
 pub(super) struct Editor {
@@ -30,6 +34,8 @@ pub(super) struct Editor {
     unlinked_owner: bool,
     default_owner: bool,
     meeting: Option<MeetingId>,
+    /// Start of the transcript line a new action comes from.
+    at_s: Option<f64>,
     // Keep an explicit relative choice until submit. Without one, or with
     // Choose a date, the day in `date` stays fixed across a local day change.
     pub(super) preset: Option<Key>,
@@ -82,6 +88,7 @@ impl Editor {
             text,
             owner: self.owner.clone(),
             meeting_id: self.meeting.clone(),
+            at_s: self.at_s,
             due,
         })
     }
@@ -127,6 +134,7 @@ impl ActionsView {
         &mut self,
         shown: Option<ActionItem>,
         meeting: Option<MeetingId>,
+        line: Option<SpokenLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -145,10 +153,9 @@ impl ActionsView {
         let previous_outcome = self.outcome.take();
         let text =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ActionsWhat, cx)));
-        if let Some(item) = &shown {
-            text.update(cx, |input, cx| {
-                input.set_value(item.text.clone(), window, cx)
-            });
+        let words = shown.as_ref().map(|item| &item.text);
+        if let Some(words) = words.or(line.as_ref().map(|line| &line.text)) {
+            text.update(cx, |input, cx| input.set_value(words.clone(), window, cx));
         }
         let input = cx.subscribe_in(&text, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.submit(window, cx),
@@ -206,6 +213,7 @@ impl ActionsView {
                 .as_ref()
                 .is_some_and(|item| item.owner.is_some() && item.owner_person_id.is_none()),
             default_owner: shown.is_none(),
+            at_s: line.map(|line| line.start),
             meeting: meeting.or_else(|| shown.as_ref().and_then(|item| item.meeting_id.clone())),
             shown,
             date,
@@ -555,6 +563,7 @@ impl ActionsView {
                                 |this, value, _, cx| {
                                     if let Some(editor) = &mut this.editor {
                                         editor.meeting = MeetingId::parse(value).ok();
+                                        editor.at_s = None;
                                         cx.notify();
                                     }
                                 },
@@ -562,6 +571,21 @@ impl ActionsView {
                             .clearable(t(Key::ActionsNoMeeting))
                             .fit_content()
                             .disabled(busy || catalog.is_none()),
+                        )
+                    })
+                    .when_some(editor.at_s, |row, at| {
+                        let time = format::format_clock(at);
+                        let spoken = format::spoken_position_in(self.locale, at);
+                        row.child(
+                            div()
+                                .id("action-edit-line")
+                                .spoken(
+                                    Role::Label,
+                                    i18n::fmt(Key::ActionsFromLine, &[("time", &spoken)], cx),
+                                )
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::fmt(Key::ActionsFromLine, &[("time", &time)], cx)),
                         )
                     })
                     .child(div().flex_1())

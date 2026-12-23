@@ -575,6 +575,7 @@ pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
 pub(super) struct Source {
     pub meeting: MeetingId,
     pub action: bool,
+    pub manual: bool,
     pub id: String,
     pub at: f64,
     pub stale: bool,
@@ -586,6 +587,13 @@ impl Source {
             return None;
         }
         let meeting = lib.load_meeting_without_words(&self.meeting).ok()?;
+        if self.manual {
+            let action = manual_actions::get(lib, &self.id).ok()?;
+            let at = action
+                .at_s
+                .filter(|_| action.meeting_id.as_ref() == Some(&self.meeting))?;
+            return manual_actions::line_at(&meeting, at).map(|line| line.id);
+        }
         let enrichment = meeting.enrichment.as_ref().filter(|e| !e.stale)?;
         let current = if self.action {
             enrichment
@@ -601,13 +609,7 @@ impl Source {
         if !current {
             return None;
         }
-        // In a gap or an overlap the timestamp does not identify one line.
-        let mut covering = meeting
-            .segments
-            .iter()
-            .filter(|line| line.start <= self.at && self.at < line.end);
-        let line = covering.next()?;
-        covering.next().is_none().then_some(line.id)
+        manual_actions::line_at(&meeting, self.at).map(|line| line.id)
     }
 }
 

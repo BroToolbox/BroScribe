@@ -541,13 +541,14 @@ impl MainWindow {
                 &state,
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
-                    if let crate::state::AppEvent::NewMeetingAction(id) = event
-                        && this.state.read(cx).route() == &Route::meeting(id.clone())
+                    if let crate::state::AppEvent::NewMeetingAction { meeting, line } = event
+                        && this.state.read(cx).route() == &Route::meeting(meeting.clone())
                     {
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions.begin(Some(id.clone()), window, cx);
+                        this.actions
+                            .begin(Some(meeting.clone()), line.clone(), window, cx);
                     }
                     if let crate::state::AppEvent::OpenTodayActions { due_today } = event
                         && matches!(this.state.read(cx).route(), Route::Today)
@@ -2950,7 +2951,7 @@ impl MainWindow {
                             ..Default::default()
                         },
                         cx,
-                        |this, window, cx| this.actions.begin(None, window, cx),
+                        |this, window, cx| this.actions.begin(None, None, window, cx),
                     )
                     .track_focus(&self.actions.new_action_focus(cx)),
                 )
