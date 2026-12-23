@@ -6117,21 +6117,6 @@ fn remove_data_keeps_ordinary_year_archives_and_refuses_a_library_in_an_owned_tr
     }
 }
 
-/// Waits until the update lock of an earlier uninstall is free. A child that
-/// another test thread forks while the lock is held keeps a copy of it until it
-/// starts its own program.
-fn wait_for_update_lock(fixture: &RemovalFixture) {
-    let path = fixture.install.with_file_name(".install.update.lock");
-    let lock = std::fs::File::open(path).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while let Err(e) = lock.try_lock() {
-        assert!(matches!(e, std::fs::TryLockError::WouldBlock), "{e}");
-        assert!(std::time::Instant::now() < deadline, "the lock stays held");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    lock.unlock().unwrap();
-}
-
 #[test]
 fn unjournaled_stage_failure_keeps_update_state_and_retry_uses_its_owner() {
     let fixture = RemovalFixture::new();
@@ -6164,7 +6149,6 @@ fn unjournaled_stage_failure_keeps_update_state_and_retry_uses_its_owner() {
     assert!(report.to_string().contains("broscribe update recover"));
     assert!(updates.join("seen.json").exists() && fixture.install.exists());
     std::fs::remove_file(payload.join("foreign.txt")).unwrap();
-    wait_for_update_lock(&fixture);
     let (code, report) = command(&fixture.deps, &args);
     assert_eq!(code, 0, "{report}");
     assert!(!stage.exists() && !updates.exists() && !fixture.install.exists());
@@ -6218,7 +6202,6 @@ fn failed_staging_cleanup_keeps_the_update_journal_for_a_retry() {
     );
     assert!(fixture.install.exists());
     std::fs::remove_file(stage.join("unexpected.txt")).unwrap();
-    wait_for_update_lock(&fixture);
     let (code, report) = command(&fixture.deps, &args);
     assert_eq!(code, 0, "{report}");
     assert!(!stage.exists() && !updates.exists() && !fixture.install.exists());

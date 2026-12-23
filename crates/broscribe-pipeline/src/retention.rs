@@ -2856,8 +2856,9 @@ mod tests {
             wait_until_named: false,
         };
         let report = apply_to(&fx.lib, &fx.config, &fx.probe, None, &ids).unwrap();
+        let turn = queued.try_recv().expect("a meeting commit ran");
         assert_eq!(
-            queued.recv().unwrap().join().unwrap().unwrap(),
+            turn.join().unwrap().unwrap(),
             [false, true],
             "the queued writer's turn comes between the two deletions"
         );

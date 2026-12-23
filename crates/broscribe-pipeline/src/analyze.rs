@@ -124,7 +124,7 @@ pub fn analyze_speech(
 
 /// A temporary meeting transcript keeps the turns for a possible later
 /// save. No voice centroids are computed until the user chooses to save, so
-/// the speaker embedding model is not loaded.
+/// this takes no speaker embedder.
 pub fn analyze_ephemeral_models(
     samples: &[f32],
     models: &mut broscribe_models::EphemeralModels,

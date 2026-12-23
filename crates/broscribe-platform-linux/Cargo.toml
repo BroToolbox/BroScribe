@@ -37,5 +37,6 @@ ocrs = { version = "=0.14.0", default-features = false, features = ["onnx"] }
 rten = "=0.28.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribe-readers = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true
