@@ -338,12 +338,8 @@ impl ActivityController {
                     let next = model::JobEvents::of(app, include_daemon);
                     let next_rev = app.model_display_names_revision();
                     if next != controller.events || next_rev != controller.model_names_revision {
-                        if !next.same_announcements(&controller.events)
-                            || next_rev != controller.model_names_revision
-                        {
-                            controller.announcement_revision =
-                                controller.announcement_revision.wrapping_add(1);
-                        }
+                        controller.announcement_revision =
+                            controller.announcement_revision.wrapping_add(1);
                         controller.events = next;
                         controller.model_names_revision = next_rev;
                         cx.notify();

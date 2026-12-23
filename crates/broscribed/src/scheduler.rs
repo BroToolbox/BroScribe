@@ -184,16 +184,13 @@ impl<'a> StoppedJobClassifier<'a> {
             return None;
         }
         let probe = self.s.probe.as_ref();
-        let held = self.queue.is_held(j, probe);
-        let state = if held
+        let state = if self.queue.is_held(j, probe)
             || self
                 .running
                 .as_ref()
                 .is_some_and(|r| r.job_id == j.id.as_str())
         {
-            StoppedRecordingState::Running {
-                fraction: j.progress.filter(|_| held),
-            }
+            StoppedRecordingState::Running { fraction: None }
         } else if self.exhausted.contains(&j.id) {
             StoppedRecordingState::Failed {
                 error: Some(EXHAUSTED.into()),
@@ -483,19 +480,14 @@ pub(crate) async fn run(s: Arc<Shared>) {
     }
 }
 
-fn job_progress(
-    job: &Job,
-    phase: &str,
-    fraction: Option<f64>,
-    message: Option<String>,
-) -> JobProgress {
+fn job_progress(job: &Job, phase: &str, message: Option<String>) -> JobProgress {
     JobProgress {
         job_id: job.id.to_string(),
         kind: job.kind.clone(),
         meeting_id: job.meeting_id(),
         failure_attempt: None,
         phase: phase.into(),
-        fraction,
+        fraction: None,
         message,
     }
 }
@@ -513,22 +505,26 @@ fn progress_with_session(
     message: Option<String>,
     failure_attempt: Option<String>,
 ) {
-    let mut event = job_progress(job, phase, fraction, message);
+    let mut event = job_progress(job, phase, message);
     event.failure_attempt = failure_attempt;
+    // Without the percent: the state reads that from the job's current lease.
     lock(&s.jobs).running = Some(event.clone());
     if job.kind == RECORD_FINAL_KIND
         && matches!(phase, "started" | "progress")
         && let Some(session) = local_session
     {
-        // The stopped list follows the run; this event carries each step to
-        // subscribers, the next state published carries the latest.
+        // The stopped list follows the run.
         let states = HashMap::from([(
             session.to_owned(),
-            StoppedRecordingState::Running { fraction },
+            StoppedRecordingState::Running { fraction: None },
         )]);
         crate::daemon::set_stopped_states(s, &states, u64::MAX);
     }
+    event.fraction = fraction;
     s.bus.publish(Event::JobProgress(event));
+    if fraction.is_some() {
+        s.publish_state();
+    }
 }
 
 /// How a run of a job ended, as the queue records it afterwards.
@@ -616,7 +612,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         let s = s.clone();
         let job = job.clone();
         move || {
-            let started = job_progress(&job, "started", None, None);
+            let started = job_progress(&job, "started", None);
             if !s.reserve_job(started) {
                 return (false, None, None);
             }
@@ -1216,13 +1212,85 @@ mod tests {
         let candidate = scan.job.unwrap();
         assert!(
             !d.shared
-                .reserve_job(job_progress(&candidate, "started", None, None))
+                .reserve_job(job_progress(&candidate, "started", None))
         );
         connection.disconnect().await;
         assert!(
             d.shared
-                .reserve_job(job_progress(&candidate, "started", None, None))
+                .reserve_job(job_progress(&candidate, "started", None))
         );
+    }
+
+    #[test]
+    fn a_replaced_workers_event_never_sets_the_percent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path());
+        let lib = &d.shared.lib;
+        let session = "s-20260108-100000-cafe";
+        let queue = Queue::open(lib.root())
+            .unwrap()
+            .with_heartbeat(Duration::from_millis(5));
+        let id = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({
+                        "session_id": session, "journal_dir": d.shared.cfg.journal_root().join(session),
+                    }),
+                )
+            })
+            .unwrap();
+        lock(d.shared.test_stopped())
+            .entries
+            .push(broscribe_ipc::StoppedRecording {
+                session_id: session.into(),
+                title: None,
+                tags: Vec::new(),
+                stopped_at: chrono::Utc::now(),
+                stop_reason: None,
+                frozen_journal_folder: None,
+                state: StoppedRecordingState::Queued { ahead: 0 },
+            });
+        // Another process holds the job now and stored 5 %.
+        let probe = d.shared.probe.as_ref();
+        let lease = queue.claim(lib, &id, probe).unwrap().unwrap();
+        let (sender, stored) = std::sync::mpsc::channel();
+        let listener = Arc::new(sender);
+        lease.report_to(&listener);
+        lease.advance(5);
+        stored.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let job = queue.get(&id).unwrap();
+        let events = d.subscribe();
+        progress_with_session(
+            &d.shared,
+            &job,
+            Some(session),
+            "progress",
+            Some(0.4),
+            None,
+            None,
+        );
+        let expected = StoppedRecordingState::Running {
+            fraction: Some(0.05),
+        };
+        let states: Vec<_> = std::iter::from_fn(|| events.try_next())
+            .filter_map(|event| match event {
+                Event::State(state) => Some(*state),
+                _ => None,
+            })
+            .chain([d.shared.state()])
+            .collect();
+        assert_eq!(states.len(), 2, "the event publishes the state");
+        for state in states {
+            assert_eq!(state.jobs.running.unwrap().fraction, Some(0.05));
+            assert_eq!(state.stopped[0].state, expected);
+        }
+        // Nobody holds it any more: no percent.
+        lease.release(lib).unwrap();
+        assert_eq!(d.shared.state().jobs.running.unwrap().fraction, None);
     }
 
     /// A synthetic worker with equivalent bodies for each platform.

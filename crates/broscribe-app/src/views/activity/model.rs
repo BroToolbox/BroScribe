@@ -243,27 +243,6 @@ impl JobEvents {
             .as_ref()
             .and_then(|f| f.missing_model_id.as_deref())
     }
-
-    /// Whether two `JobEvents` snapshots can produce the exact same accessible
-    /// announcements (ignoring running-job progress percentages, which never
-    /// enter `announcement_keys`).
-    pub(super) fn same_announcements(&self, other: &Self) -> bool {
-        self.worker_starting == other.worker_starting
-            && self.worker_notice == other.worker_notice
-            && self.job_failure == other.job_failure
-            && self.running_jobs.len() == other.running_jobs.len()
-            && self
-                .running_jobs
-                .iter()
-                .zip(&other.running_jobs)
-                .all(|(a, b)| {
-                    a.id == b.id
-                        && a.kind == b.kind
-                        && a.label == b.label
-                        && a.meeting == b.meeting
-                        && a.phase == b.phase
-                })
-    }
 }
 
 /// Progress events can arrive before their queue records or carry finer

@@ -15054,6 +15054,28 @@ mod tests {
             m.processing.status = ProcessingStatus::Provisional;
         });
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        // While the session still records, its own row is not the draft's job.
+        use crate::jobs::activity::{ActiveRecordingSnapshot, DaemonActivitySnapshot};
+        let feed = app.read_with(&visual, |app, _| app.activity().clone());
+        let recording = DaemonActivitySnapshot {
+            active: Some(ActiveRecordingSnapshot {
+                session_id: session.into(),
+                title: None,
+                paused: false,
+                started_at: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for snapshot in [recording, DaemonActivitySnapshot::default()] {
+            feed.update(&mut visual, |feed, cx| {
+                feed.authorize_daemon_for_tests(snapshot, cx);
+            });
+            handle
+                .update(&mut visual, |view, _, cx| {
+                    assert!(view.job_display(cx).processing.is_none());
+                })
+                .unwrap();
+        }
         let job = lib
             .write(|tx| {
                 Queue::open(lib.root())?.enqueue(

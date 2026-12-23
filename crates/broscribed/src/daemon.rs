@@ -642,6 +642,19 @@ impl Shared {
         // concurrent finish_startup() cannot produce an empty inventory paired
         // with startup_pending: false.
         let startup_pending = self.startup_pending.load(Ordering::Acquire);
+        let mut jobs = lock(&self.jobs).clone();
+        if let Some(running) = &mut jobs.running {
+            running.fraction = JobId::parse(&running.job_id)
+                .ok()
+                .and_then(|id| self.stored_percent(&id));
+        }
+        let mut stopped = self.stopped_shown();
+        for entry in &mut stopped {
+            if let StoppedRecordingState::Running { fraction } = &mut entry.state {
+                let id = JobId::for_key(RECORD_FINAL_KIND, &entry.session_id);
+                *fraction = self.stored_percent(&id);
+            }
+        }
         DaemonState {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -650,7 +663,7 @@ impl Shared {
             recording,
             access: *lock(&self.capture_access),
             detection_enabled: lock(&self.detector).is_some(),
-            jobs: lock(&self.jobs).clone(),
+            jobs,
             preview: lock(&self.preview).state.clone(),
             pending_notifications: {
                 let replay: Vec<_> = {
@@ -696,7 +709,7 @@ impl Shared {
                     })
                     .collect()
             },
-            stopped: self.stopped_shown(),
+            stopped,
             saved: lock(&self.saved).iter().cloned().collect(),
             discard_left_in_place,
             discard_receipts,
@@ -706,6 +719,15 @@ impl Shared {
             build: self.cfg.build.clone(),
             startup_pending,
         }
+    }
+
+    /// The percent stored by the lease that holds job `id` now. The agent
+    /// keeps none: the worker it started may have been replaced.
+    fn stored_percent(&self, id: &JobId) -> Option<f64> {
+        let queue = Queue::open_existing(self.lib.root()).ok()??;
+        let job = queue.get(id).ok()?;
+        job.progress
+            .filter(|_| queue.is_held(&job, self.probe.as_ref()))
     }
 
     /// `DaemonState.stopped`. A stopped journal whose recovery failed, or

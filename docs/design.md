@@ -1926,11 +1926,13 @@ one. The percent never goes back within a claim, also when a pass is repeated.
 There is one number: the lease's own five-second heartbeat stores the latest
 percent in `job.json` after checking the token, and only then tells the worker's
 readers. Activity, the meeting page, `queue status` and MCP show only the stored
-percent. An event makes them look again, and its own percent is never shown, so
-one cached from a replaced worker cannot win. The meeting page reads Activity's
-rows, also for a direct reprocessing and for the final pass of an open draft,
-whose warning stays beside the percent. Percentages stay outside announced
-statuses. `queue work` prints a line every 10 % in a terminal. Terminal
+percent. The agent keeps none: its status and its list of stopped recordings
+read it from the job's current lease. An event makes readers look again, and its
+own percent is never shown, so one cached from a replaced worker cannot win. The
+meeting page reads Activity's rows, also for a direct reprocessing and for the
+final pass of an open draft, whose warning stays beside the percent. Percentages
+stay outside announced statuses. `queue work` prints a line every 10 % in a
+terminal. Terminal
 failures say so in their titles, for example “Summary failed” or “Draft
 transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start

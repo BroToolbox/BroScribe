@@ -238,8 +238,9 @@ pub(super) fn status(ctx: &mut Ctx<'_>) -> Result<()> {
             .filter(|_| matches!(job.state, JobState::Running | JobState::Analyzed))
             .and(job.progress);
         let progress = progress
-            .clone()
+            .as_ref()
             .filter(|p| p.job_id == job.id.as_str() && p.kind == job.kind)
+            .cloned()
             .map(|p| broscribe_ipc::JobProgress { fraction, ..p });
         let meeting_id = job
             .meeting_id()
