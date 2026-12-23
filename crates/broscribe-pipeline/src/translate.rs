@@ -339,8 +339,9 @@ pub fn run_translate_job(
 }
 
 /// When a worker retry claims a translation whose canonical publication already
-/// landed in `meeting.json`, repair only the derived search index and finish the
-/// queue job without calling any provider again.
+/// landed in `meeting.json`, repair only what derives from it (the search index,
+/// and the rendered files of an interrupted save) and finish the queue job
+/// without calling any provider again.
 fn finish_already_published(
     lib: &Library,
     input: &TranslateJobInput,

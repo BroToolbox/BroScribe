@@ -470,30 +470,29 @@ pub fn meetings_to_refresh<'a>(
     if people.is_empty() {
         return Ok(ids);
     }
-    for home in tx
-        .library()
-        .meeting_homes(Library::load_meeting_without_segments_at)?
-    {
-        let meeting = match home {
-            Ok((_, meeting)) => meeting,
-            Err(error) => {
-                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
-                continue;
-            }
-        };
-        if people
+    for home in tx.library().pick_meeting_homes(|meeting| {
+        people
             .iter()
             .any(|id| meeting_references_person(&meeting, id))
-        {
-            tx.find_meeting_without_segments(&meeting.id)?;
-            ids.push(meeting.id);
+            .then_some(meeting.id)
+    })? {
+        match home {
+            Ok(id) => {
+                tx.find_meeting_without_segments(&id)?;
+                ids.push(id);
+            }
+            Err(error) => {
+                tracing::warn!(code = error.code(), "not refreshing an unreadable meeting");
+            }
         }
     }
     Ok(ids)
 }
 
 /// Re-renders `meeting.md` (and the index rows) of `meetings`
-/// ([`meetings_to_refresh`]) once the people are saved.
+/// ([`meetings_to_refresh`]) once the people are saved. List them with
+/// [`WriteTx::mark_meetings`] before saving the people: a write that stops
+/// in between leaves the rest to the next index repair.
 pub fn rerender_meetings(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -511,9 +510,9 @@ pub(super) fn rerender_keeping_templates(
     meetings: &[MeetingId],
     kept_templates: &mut Vec<crate::cleanup::LeftItem>,
 ) -> Result<()> {
+    tx.mark_meetings(meetings)?;
     for id in meetings {
-        let m = tx.load_meeting(id)?;
-        tx.save_meeting_keeping_templates(&m, Some(kept_templates))?;
+        let m = tx.rerender_meeting(id, kept_templates)?;
         index.upsert_meeting(tx, &m)?;
     }
     Ok(())
@@ -526,6 +525,7 @@ fn save(
     notes: &str,
     refresh: &[MeetingId],
 ) -> Result<usize> {
+    tx.mark_meetings(refresh)?;
     tx.save_person_with_notes(person, notes)?;
     index.upsert_person(tx, person)?;
     rerender_meetings(tx, index, refresh)?;

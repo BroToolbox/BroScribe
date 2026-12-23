@@ -242,6 +242,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                     ("teams".into(), "ask".into()),
                     ("zoom".into(), "off".into()),
                 ]),
+                browser_calls: Some(false),
             };
             cfg.audio_setup_overrides = vec![AudioSetupOverride {
                 input_uid: "mic-1".into(),

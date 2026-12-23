@@ -614,6 +614,13 @@ pub struct ActiveJobSnapshot {
     jobs: Vec<Job>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: runs after each reading of the active jobs on this thread.
+    pub(crate) static AFTER_ACTIVE_JOBS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ActiveJobSnapshot {
     /// Returns `Error::LibraryBusy` when any active job in this snapshot
     /// (excluding `ignored` kinds) refers to `meeting`.
@@ -1444,6 +1451,8 @@ impl Queue {
             .into_iter()
             .filter(|job| job.kind != TRANSLATE_KIND && job.is_active(at, stale_after))
             .collect();
+        #[cfg(test)]
+        AFTER_ACTIVE_JOBS.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
         Ok(ActiveJobSnapshot { jobs })
     }
 

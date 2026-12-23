@@ -2190,14 +2190,21 @@ fn preserve_accepted_profiles(
     if pending.is_empty() {
         return Ok(());
     }
-    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-        let (_, original) = home?;
+    let confirmed = lib.pick_meeting_homes(|original| {
         let meeting = meetings.get(&original.id).unwrap_or(&original);
-        for speaker in &meeting.speakers {
-            if speaker.assignment == Assignment::Confirmed
-                && let Some(id) = speaker.named_person()
-                && let Some(flag) = pending.remove(id)
-            {
+        let people: Vec<_> = meeting
+            .speakers
+            .iter()
+            .filter(|speaker| speaker.assignment == Assignment::Confirmed)
+            .filter_map(|speaker| speaker.named_person())
+            .filter(|id| pending.contains_key(*id))
+            .cloned()
+            .collect();
+        (!people.is_empty()).then_some(people)
+    })?;
+    for people in confirmed {
+        for id in people? {
+            if let Some(flag) = pending.remove(&id) {
                 *flag = false;
             }
         }
@@ -2424,7 +2431,15 @@ impl ReviewEdit {
                 }
             }
         }
+        // One reading of the queue serves every meeting. Loading them takes a
+        // while, so they are checked again just before the first change.
+        const IGNORED_JOBS: &[&str] = &[
+            queue::CONFIRM_KIND,
+            queue::VECTORS_KIND,
+            queue::PLAYBACK_KIND,
+        ];
         let queue = Queue::open(tx.root())?;
+        let active_jobs = queue.active_jobs()?;
         let mut originals = BTreeMap::new();
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
@@ -2453,14 +2468,7 @@ impl ReviewEdit {
             {
                 return Err(changed());
             }
-            queue.check_meeting_idle_except(
-                &meeting,
-                &[
-                    queue::CONFIRM_KIND,
-                    queue::VECTORS_KIND,
-                    queue::PLAYBACK_KIND,
-                ],
-            )?;
+            active_jobs.check_meeting_idle_except(&meeting, IGNORED_JOBS)?;
             originals.insert(id.clone(), meeting.clone());
             // Replay only the affected decisions, including an explicit
             // renewal of the same name or a legacy forget moved by a merge.
@@ -3009,17 +3017,18 @@ impl ReviewEdit {
         if let Some(merge) = &self.merge
             && redo
         {
-            for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-                let (_, original) = home?;
+            let linked = lib.pick_meeting_homes(|original| {
                 let meeting = meetings.get(&original.id).unwrap_or(&original);
-                if meeting_references_person(meeting, &merge.source)
+                (meeting_references_person(meeting, &merge.source)
                     || meeting
                         .live_attributions
                         .iter()
-                        .any(|turn| turn.person_id.as_ref() == Some(&merge.source))
-                {
-                    return Err(changed());
-                }
+                        .any(|turn| turn.person_id.as_ref() == Some(&merge.source)))
+                .then_some(())
+            })?;
+            if let Some(found) = linked.into_iter().next() {
+                found?;
+                return Err(changed());
             }
             for session in live_identity::list_sidecars(lib.root())? {
                 if !self.sidecars.contains_key(&session)
@@ -3029,6 +3038,14 @@ impl ReviewEdit {
                     return Err(changed());
                 }
             }
+        }
+
+        // Held until this replay returns: no job starts between this check and
+        // its last write. Undoing a failed line merge comes after that.
+        let _fence = crate::cleanup::claim_fence(tx.root())?;
+        let active_jobs = queue.active_jobs()?;
+        for meeting in originals.values() {
+            active_jobs.check_meeting_idle_except(meeting, IGNORED_JOBS)?;
         }
 
         // A completed confirmation is already represented by its samples.
@@ -3050,6 +3067,8 @@ impl ReviewEdit {
             }
             *displaced = pending;
         }
+        // One repair list write for all of them, before the first change.
+        tx.mark_meetings(originals.keys().chain(&refresh))?;
         self.people = people;
         self.pending_sample_withdrawals = extra_sample_withdrawals;
         self.pending_weak_replacements = replaced_weak;

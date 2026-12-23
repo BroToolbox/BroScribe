@@ -37,6 +37,7 @@ pub(crate) fn render(view: Option<&Entity<PeopleView>>) -> gpui::AnyElement {
 
 use crate::i18n::{self, Key};
 use crate::ui::kit::{self, StatusKind, button};
+use crate::views::actions::data::{self as actions, Edit as ActionEdit};
 use crate::views::person_picker::{self, PeopleIndex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -707,7 +708,8 @@ impl SamplePlayback {
 
 /// Polls the player for this view's sample and applies what it reports;
 /// returns whether to keep polling. The clip's end timer starts once audio
-/// plays (not while the player is still loading the file).
+/// plays (not while the player is still loading the file), unless the player
+/// ends clips itself.
 fn observe<V: 'static>(
     view: &mut V,
     state: &Entity<AppState>,
@@ -719,10 +721,12 @@ fn observe<V: 'static>(
         return false;
     }
     let owner = field(view).owner;
+    let mut ends_clips = false;
     let polled = state.update(cx, |s, _| {
-        owner
-            .and_then(|owner| s.player_owned(owner))
-            .map(|p| p.poll())
+        owner.and_then(|owner| s.player_owned(owner)).map(|p| {
+            ends_clips = p.ends_clips();
+            p.poll()
+        })
     });
     let pb = field(view);
     match polled {
@@ -738,6 +742,7 @@ fn observe<V: 'static>(
                 cx.notify();
             }
             if pb.end_timer.is_none()
+                && !ends_clips
                 && let Some(owner) = owner
             {
                 let left = (pb.end_s - position_s).max(0.0);
@@ -1212,7 +1217,7 @@ fn retained_after_forget(
         ));
     }
     for id in &outcome.meetings_changed {
-        let (Ok(meeting), Ok(dir)) = (tx.load_meeting(id), tx.meeting_dir(id)) else {
+        let Ok((dir, meeting)) = tx.find_meeting_without_segments(id) else {
             continue;
         };
         let title = meeting
@@ -1853,7 +1858,7 @@ struct PersonUndo {
     undo_id: String,
     running: bool,
     /// Withdraws the offer after [`UNDO_WINDOW`].
-    _expiry: Task<()>,
+    expiry: Task<()>,
 }
 
 /// Undo of a removed voice sample or reopened kept identification.
@@ -2046,6 +2051,10 @@ pub struct PeopleView {
     identity_undo_serial: u64,
     samples_expanded: bool,
     actions_expanded: bool,
+    action_write: Option<Task<()>>,
+    /// The last status change on this profile, and its Undo.
+    action_outcome: Option<(StatusKind, Key, Option<ActionEdit>)>,
+    action_undo_focus: FocusHandle,
     more: kit::KitPopover,
     more_focus: FocusHandle,
     more_action_focus: FocusHandle,
@@ -2216,7 +2225,17 @@ impl PeopleView {
         self.selected.as_ref()
     }
 
-    pub(crate) fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
+    /// The Edit menu's name for the Undo on offer.
+    pub(crate) fn undo_for_focus(&self, window: &Window, cx: &App) -> Option<i18n::MenuKey> {
+        self.can_undo_for_focus(window, cx)
+            .then_some(if self.action_undo().is_some() {
+                i18n::MenuKey::MenuEditUndoActionStatus
+            } else {
+                i18n::MenuKey::MenuEditUndoEditPerson
+            })
+    }
+
+    fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
         if self.editor.is_some() || self.identity_busy() {
             return false;
         }
@@ -2224,7 +2243,9 @@ impl PeopleView {
             &self.identity_undo,
             Some(IdentityUndo::Ready { person, .. }) if self.selected.as_ref() == Some(person)
         );
-        (self.undo.as_ref().is_some_and(|undo| !undo.running) || has_identity_undo)
+        (self.undo.as_ref().is_some_and(|undo| !undo.running)
+            || has_identity_undo
+            || self.action_undo().is_some())
             && self.detail_focus.contains_focused(window, cx)
     }
 
@@ -2371,6 +2392,7 @@ impl PeopleView {
                     }
                     this.own_voice_undo = None;
                     this.identity_undo = None;
+                    this.action_outcome = None;
                     if this.undo.take().is_some()
                         && matches!(this.message, Some(PeopleMessage::Saved(_)))
                     {
@@ -2457,6 +2479,9 @@ impl PeopleView {
             identity_undo_serial: 0,
             samples_expanded: false,
             actions_expanded: false,
+            action_write: None,
+            action_outcome: None,
+            action_undo_focus: cx.focus_handle(),
             more,
             more_focus,
             more_action_focus: cx.focus_handle(),
@@ -2745,12 +2770,10 @@ impl PeopleView {
         self.confirm = None;
         self.message = None;
         self.record_after_forget = false;
-        self.own_voice_undo = None;
+        self.drop_undo_offers();
         self.show_kept_checks = false;
-        self.identity_undo = None;
         self.samples_expanded = false;
         self.actions_expanded = false;
-        self.undo = None;
         self.pending_selection = None;
         self.directory.open = false;
         self.directory.reset();
@@ -2806,6 +2829,7 @@ impl PeopleView {
             self.single_detail = false;
         }
         self.editor = None;
+        self.action_outcome = None;
         self.list_action_on_load = None;
         self.directory.open = false;
         if self.more.is_open(cx) {
@@ -3390,6 +3414,77 @@ impl PeopleView {
         cx.notify();
     }
 
+    /// Completes an assigned action, or undoes that, as Today and Actions do.
+    /// `last`: no row takes its place, so keyboard focus moves on to Undo.
+    fn save_action(
+        &mut self,
+        edit: ActionEdit,
+        undo: bool,
+        last: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity_busy() {
+            return;
+        }
+        let focus_undo = last && self.detail_focus.contains_focused(window, cx);
+        let previous = self.action_undo().cloned();
+        let lib = self.state.read(cx).library().clone();
+        self.action_outcome = Some((StatusKind::Pending, Key::CommonSaving, None));
+        let job = cx.background_spawn(async move { actions::write(&lib, edit) });
+        self.action_write = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.action_write = None;
+                // Leaving the profile ended this receipt.
+                if view.action_outcome.is_some() {
+                    view.action_outcome = Some(match result {
+                        Ok(reverse) => {
+                            view.drop_undo_offers();
+                            if undo {
+                                if view.action_undo_focus.is_focused(window) {
+                                    view.detail_focus.focus(window, cx);
+                                }
+                                (StatusKind::Done, Key::ActionsReopened, None)
+                            } else {
+                                if focus_undo && view.editor.is_none() {
+                                    view.action_undo_focus.focus(window, cx);
+                                }
+                                (StatusKind::Done, Key::ActionsMarkedDone, Some(reverse))
+                            }
+                        }
+                        Err(error) => match actions::published_warning(&error) {
+                            Some(key) => {
+                                view.drop_undo_offers();
+                                (StatusKind::Attention, key, None)
+                            }
+                            // Nothing was written: the last completion can
+                            // still be undone, a refused Undo only if the
+                            // library was busy.
+                            None => (
+                                StatusKind::Failed,
+                                actions::failure_key(&error),
+                                previous
+                                    .filter(|_| !undo || matches!(error, Error::LibraryBusy(_))),
+                            ),
+                        },
+                    });
+                }
+                view.state.update(cx, |state, cx| {
+                    state.library_changed(
+                        &crate::watch::Changes {
+                            index: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn leave_deleted_profile(&self, id: &PersonId, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             if matches!(state.route(), Route::People { person: Some(current) } if current == id) {
@@ -3400,8 +3495,26 @@ impl PeopleView {
 
     // ---- voice samples and kept identifications ----
 
+    /// An identity or action write, or an Undo of one, is running.
     pub(super) fn identity_busy(&self) -> bool {
-        self.identity_action_busy || matches!(self.identity_undo, Some(IdentityUndo::Replaying(_)))
+        self.identity_action_busy
+            || self.action_write.is_some()
+            || matches!(self.identity_undo, Some(IdentityUndo::Replaying(_)))
+    }
+
+    /// Only the newest change on a profile offers Undo.
+    pub(super) fn drop_undo_offers(&mut self) {
+        // The timer runs on: it also ends the edit's "Saved" line.
+        if let Some(undo) = self.undo.take() {
+            undo.expiry.detach();
+        }
+        self.own_voice_undo = None;
+        self.identity_undo = None;
+        self.action_outcome = None;
+    }
+
+    pub(super) fn action_undo(&self) -> Option<&ActionEdit> {
+        self.action_outcome.as_ref()?.2.as_ref()
     }
 
     fn run_identity_action(
@@ -3437,8 +3550,7 @@ impl PeopleView {
                 match result {
                     Ok(done) => {
                         if let Some((edit, label, undone_message, undo_fail_prefix)) = done.undo {
-                            view.undo = None;
-                            view.own_voice_undo = None;
+                            view.drop_undo_offers();
                             view.identity_undo = Some(IdentityUndo::Ready {
                                 person: person_id.clone(),
                                 label,
@@ -5199,38 +5311,42 @@ mod tests {
                 cx,
             )
         });
-        state.update(cx, |state, _| {
-            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
-        });
         let view = cx.new(|_| Samples {
             playback: SamplePlayback::default(),
         });
-        view.update(cx, |view, cx| {
-            view.playback.play(
-                "short".into(),
-                Clip {
-                    source: ClipSource::Enrollment {
-                        person_id: person,
-                        sha256: "sha".into(),
+        // A player that ends clips itself (ffplay) may only just have started
+        // to sound by then: it is left to finish.
+        for ends_clips in [false, true] {
+            let mut player = FakeAudioPlayer::new(60.0);
+            player.ends_clips = ends_clips;
+            state.update(cx, |state, _| state.set_player(Box::new(player)));
+            view.update(cx, |view, cx| {
+                view.playback.play(
+                    "short".into(),
+                    Clip {
+                        source: ClipSource::Enrollment {
+                            person_id: person.clone(),
+                            sha256: "sha".into(),
+                        },
+                        start_s: 1.0,
+                        end_s: 1.1,
                     },
-                    start_s: 1.0,
-                    end_s: 1.1,
-                },
-                &state,
-                cx,
-                field,
-            )
-        });
-        cx.run_until_parked();
-        state.update(cx, |state, _| {
-            assert!(state.player_mut().unwrap().is_playing())
-        });
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(101));
-        cx.run_until_parked();
-        state.update(cx, |state, _| {
-            assert!(!state.player_mut().unwrap().is_playing())
-        });
+                    &state,
+                    cx,
+                    field,
+                )
+            });
+            cx.run_until_parked();
+            state.update(cx, |state, _| {
+                assert!(state.player_mut().unwrap().is_playing())
+            });
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(101));
+            cx.run_until_parked();
+            state.update(cx, |state, _| {
+                assert_eq!(state.player_mut().unwrap().is_playing(), ends_clips)
+            });
+        }
     }
 
     #[test]

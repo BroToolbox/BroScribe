@@ -130,7 +130,7 @@ impl AppRule {
     }
 }
 
-fn bundle_matches(pattern: &str, bundle_id: &str) -> bool {
+pub(crate) fn bundle_matches(pattern: &str, bundle_id: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => starts_with_ci(bundle_id, prefix),
         None => pattern.eq_ignore_ascii_case(bundle_id),

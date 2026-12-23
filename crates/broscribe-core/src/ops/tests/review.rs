@@ -1046,3 +1046,34 @@ fn bulk_short_review_requires_a_new_preview_if_a_recording_would_lose_its_hold()
     );
     assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
 }
+
+#[test]
+fn a_bulk_dismissal_reads_the_queue_once_per_group_while_no_job_can_start() {
+    let meetings = (0..9)
+        .map(|n| meeting(&format!("m-{n:06x}"), 10 + n, vec![brief(1, 1.0, None)]))
+        .collect();
+    let (_tmp, lib) = setup(Vec::new(), meetings);
+    let config = Config::default();
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (count, root) = (reads.clone(), lib.root().to_owned());
+    crate::queue::AFTER_ACTIVE_JOBS.set(Some(Box::new(move || {
+        count.set(count.get() + 1);
+        let root = root.clone();
+        let claim = std::thread::spawn(move || {
+            crate::lock::CleanupFence::acquire(&root, std::time::Duration::ZERO).is_ok()
+        });
+        assert!(!claim.join().unwrap(), "a claim must wait for the group");
+    })));
+    let (outcome, mut undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(outcome.changed.len(), 9);
+    assert_eq!(reads.replace(0), 2);
+    let (restored, _) = undo.replay(&lib, &config, false).unwrap();
+    assert_eq!(restored.changed.len(), 9);
+    assert_eq!(reads.get(), 2);
+    crate::queue::AFTER_ACTIVE_JOBS.set(None);
+    crate::lock::CleanupFence::acquire(lib.root(), std::time::Duration::ZERO)
+        .expect("the last group lets claims through");
+}

@@ -2177,9 +2177,32 @@ async fn index_maintenance_keeps_a_meeting_a_rebuild_skipped_pending_until_it_re
     std::fs::write(&json, &saved).unwrap();
     d.maintain_index();
     assert_eq!(index_state(&d).await, IndexState::Current);
-    assert_eq!(search(tmp.path(), "okapi"), Some(vec![broken]));
+    assert_eq!(search(tmp.path(), "okapi"), Some(vec![broken.clone()]));
     assert_eq!(search(tmp.path(), "zebra"), Some(vec![kept]));
     assert!(Index::health(&root).unwrap().is_current());
+
+    // A listed meeting whose Markdown cannot be written is not current either,
+    // also when the index has to be rebuilt.
+    let lib = broscribe_core::Library::open(&root).unwrap();
+    lib.write(|tx| tx.mark_meetings(&[broken])).unwrap();
+    let list = root
+        .join(broscribe_core::paths::INDEX_DIR)
+        .join(broscribe_core::index::PENDING_REPAIR);
+    let markdown = json.with_file_name(broscribe_core::paths::MEETING_MD);
+    std::fs::remove_file(&markdown).unwrap();
+    std::fs::create_dir(&markdown).unwrap();
+    for _ in 0..2 {
+        d.maintain_index();
+        assert_eq!(index_state(&d).await, IndexState::Pending { skipped: 1 });
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        value["rebuild"] = true.into();
+        std::fs::write(&list, value.to_string()).unwrap();
+    }
+    std::fs::remove_dir(&markdown).unwrap();
+    d.maintain_index();
+    assert_eq!(index_state(&d).await, IndexState::Current);
+    assert!(markdown.is_file());
 }
 
 #[tokio::test]

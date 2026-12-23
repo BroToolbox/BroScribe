@@ -103,6 +103,43 @@ pub(crate) fn person_reads() -> usize {
     PERSON_READS.get()
 }
 
+/// Runs `read` over `dirs` on up to 8 threads. The results keep their order.
+pub(crate) fn read_each<T: Send>(dirs: &[PathBuf], read: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    let workers = if dirs.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    if workers == 1 {
+        return dirs.iter().map(|dir| read(dir)).collect();
+    }
+    let read = &read;
+    let chunks = dirs.chunks(dirs.len().div_ceil(workers));
+    let mut results: Vec<(Vec<T>, usize)> = chunks.clone().map(|_| (Vec::new(), 0)).collect();
+    std::thread::scope(|s| {
+        for (chunk, slot) in chunks.zip(&mut results) {
+            s.spawn(move || {
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                let reads_before = meeting_reads();
+                slot.0 = chunk.iter().map(|dir| read(dir)).collect();
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                {
+                    slot.1 = meeting_reads() - reads_before;
+                }
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(dirs.len());
+    for (items, _reads) in results {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        add_meeting_reads(_reads);
+        out.extend(items);
+    }
+    out
+}
+
 /// A file that could not be read and was left out of a listing.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SkippedFile {
@@ -555,6 +592,44 @@ impl Library {
         &'a self,
         load: impl Fn(&Self, &Path) -> Result<Meeting> + 'a,
     ) -> Result<impl Iterator<Item = Result<(PathBuf, Meeting)>> + 'a> {
+        let (skipped, dirs) = self.home_dirs()?;
+        let homes = dirs.into_iter().filter_map(move |dir| {
+            let home = Self::load_home(&dir, |dir| load(self, dir)).transpose()?;
+            Some(home.map(|meeting| (dir, meeting)))
+        });
+        Ok(skipped.into_iter().map(Err).chain(homes))
+    }
+
+    /// What `pick` keeps of each meeting [`Self::meeting_homes`] lists, in
+    /// the same order. Read in parallel, without their segments.
+    pub(crate) fn pick_meeting_homes<T: Send>(
+        &self,
+        pick: impl Fn(Meeting) -> Option<T> + Sync,
+    ) -> Result<Vec<Result<T>>> {
+        let (skipped, dirs) = self.home_dirs()?;
+        let picked = read_each(&dirs, |dir| {
+            Self::load_home(dir, |dir| self.load_meeting_without_segments_at(dir))
+                .map(|home| home.and_then(&pick))
+                .transpose()
+        });
+        Ok(skipped
+            .into_iter()
+            .map(Err)
+            .chain(picked.into_iter().flatten())
+            .collect())
+    }
+
+    fn load_home(
+        dir: &Path,
+        load: impl FnOnce(&Path) -> Result<Meeting>,
+    ) -> Result<Option<Meeting>> {
+        let found = Self::load_meeting_candidate_with(dir, load)?;
+        Ok(found.filter(|meeting| is_meeting_home(dir, &meeting.id)))
+    }
+
+    /// The branches that cannot be read, and every folder named after a
+    /// meeting ID, in ID order.
+    fn home_dirs(&self) -> Result<(Vec<Error>, Vec<PathBuf>)> {
         let mut skipped = Vec::new();
         let mut dirs = self.scan_meeting_folders(&mut skipped)?;
         dirs.retain(|dir| {
@@ -565,16 +640,7 @@ impl Library {
             named
         });
         dirs.sort_by_cached_key(|dir| crate::lifecycle::meeting_id_of_folder(dir));
-        let homes = dirs.into_iter().filter_map(move |dir| {
-            Self::load_meeting_candidate_with(&dir, |dir| load(self, dir))
-                .map(|found| {
-                    found
-                        .filter(|meeting| is_meeting_home(&dir, &meeting.id))
-                        .map(|meeting| (dir, meeting))
-                })
-                .transpose()
-        });
-        Ok(skipped.into_iter().map(Err).chain(homes))
+        Ok((skipped, dirs))
     }
 
     /// The folders that keep a save of one of `ids` from choosing its own, by
@@ -1785,10 +1851,7 @@ impl WriteTx<'_> {
     /// Authoritative folder and metadata-only record for `id` (skipping
     /// `segments`/`words`), with the same conflicting-folder checks as
     /// [`Self::meeting_dir`].
-    pub(crate) fn find_meeting_without_segments(
-        &self,
-        id: &MeetingId,
-    ) -> Result<(PathBuf, Meeting)> {
+    pub fn find_meeting_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_segments(d))
     }
 
@@ -2054,6 +2117,88 @@ impl WriteTx<'_> {
         self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, kept, &mut false)
     }
 
+    /// Lists `meetings` for repair in one write. Call it before the first
+    /// change that leaves their files out of date.
+    pub fn mark_meetings<'a>(
+        &self,
+        meetings: impl IntoIterator<Item = &'a MeetingId>,
+    ) -> Result<()> {
+        let items: Vec<_> = meetings
+            .into_iter()
+            .cloned()
+            .map(IndexItem::Meeting)
+            .collect();
+        self.index_changed_batch(&items).map(drop)
+    }
+
+    /// No rendered file and no index row shows a word timing.
+    fn find_to_render(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
+    }
+
+    /// Writes `meeting.md` and the template files again from the saved
+    /// record, which stays as it is. The meeting must be listed for repair
+    /// ([`Self::mark_meetings`]) until its index update.
+    pub(crate) fn rerender_meeting(
+        &self,
+        id: &MeetingId,
+        kept: &mut Vec<crate::cleanup::LeftItem>,
+    ) -> Result<Meeting> {
+        let (dir, meeting) = self.find_to_render(id)?;
+        self.write_meeting_at(
+            &meeting,
+            dir,
+            MeetingWrite::RenderedOnly,
+            Some(kept),
+            &mut false,
+        )?;
+        Ok(meeting)
+    }
+
+    /// Finishes the save of a meeting listed for repair: it may have stopped
+    /// with a new `meeting.json` or person beside an older `meeting.md` or
+    /// template file. Refused while the profile of someone it names cannot be
+    /// read: a fallback name would stay once the mark is gone.
+    pub(crate) fn finish_listed_save(&self, id: &MeetingId) -> Result<()> {
+        let (dir, meeting) = self.find_to_render(id)?;
+        for person in Library::referenced_person_ids(&meeting) {
+            match self.lib.load_person(&person) {
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(error @ Error::Schema(_)) => {
+                    // Say whose profile it is.
+                    let path = self.lib.person_dir(&person).join(paths::PERSON_MD);
+                    return Err(Error::io_at(&path, std::io::Error::other(error)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.write_meeting_at(&meeting, dir, MeetingWrite::RenderedOnly, None, &mut false)
+    }
+
+    /// [`Self::finish_listed_save`] of each `listed` meeting. Returns the
+    /// ones that must stay listed.
+    pub(crate) fn finish_listed_saves(
+        &self,
+        listed: &BTreeSet<MeetingId>,
+    ) -> BTreeMap<MeetingId, SkippedFile> {
+        let mut unfinished = BTreeMap::new();
+        for id in listed {
+            match self.finish_listed_save(id) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "couldn't finish a meeting's files");
+                    let path = self.meeting_dir(id).map_or_else(
+                        |_| self.root().join(id.as_str()),
+                        |dir| dir.join(paths::MEETING_MD),
+                    );
+                    let error = error.to_string();
+                    unfinished.insert(id.clone(), SkippedFile { path, error });
+                }
+            }
+        }
+        unfinished
+    }
+
     /// An explicit template run refuses a conflict at that template's path.
     pub fn save_meeting_for_template(
         &mut self,
@@ -2097,8 +2242,10 @@ impl WriteTx<'_> {
         Ok(meeting)
     }
 
-    fn save_dir(&self, meeting: &Meeting) -> Result<PathBuf> {
-        self.meeting_dir(&meeting.id).or_else(|e| match e {
+    /// The folder `meeting` is saved in. An edit with an Undo first keeps the
+    /// meeting as it is there.
+    fn save_dir(&mut self, meeting: &Meeting) -> Result<PathBuf> {
+        let dir = self.meeting_dir(&meeting.id).or_else(|e| match e {
             // A folder created but not yet holding meeting.json.
             Error::NotFound(_) => {
                 let rel = paths::meeting_rel_dir(
@@ -2110,7 +2257,11 @@ impl WriteTx<'_> {
                 if dir.is_dir() { Ok(dir) } else { Err(e) }
             }
             e => Err(e),
-        })
+        })?;
+        if let Some(edit) = &mut self.review_edit {
+            edit.meeting(self.lib, &meeting.id, &dir)?;
+        }
+        Ok(dir)
     }
 
     /// Publishes an interrupted save in its original folder, even after a title edit.
@@ -2140,14 +2291,15 @@ impl WriteTx<'_> {
     }
 
     fn write_meeting_at(
-        &mut self,
+        &self,
         meeting: &Meeting,
         dir: PathBuf,
         policy: MeetingWrite,
         out_kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
         published: &mut bool,
     ) -> Result<()> {
-        if meeting.words_stripped {
+        let rendered_only = policy == MeetingWrite::RenderedOnly;
+        if meeting.words_stripped && !rendered_only {
             return Err(Error::Internal(format!(
                 "{}: cannot save a meeting loaded without words",
                 meeting.id
@@ -2157,9 +2309,6 @@ impl WriteTx<'_> {
         crate::ops::check_overlay(meeting, None).map_err(|e| {
             Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
         })?;
-        if let Some(edit) = &mut self.review_edit {
-            edit.meeting(self.lib, &meeting.id, &dir)?;
-        }
         let fixed;
         let meeting = if meeting.schema_version == SCHEMA_VERSION {
             meeting
@@ -2235,7 +2384,7 @@ impl WriteTx<'_> {
             Err(_) => true,
         };
         let index_item = IndexItem::Meeting(meeting.id.clone());
-        let marked_index = self.index_changed(index_item.clone())?;
+        let marked_index = !rendered_only && self.index_changed(index_item.clone())?;
         let mut wrote_record = false;
         let write_result = (|| -> Result<()> {
             if vouches_falsely {
@@ -2248,12 +2397,14 @@ impl WriteTx<'_> {
                     .or_else(|_| render_pending_meeting_md(meeting, &people))?;
                 fsutil::write_atomic_tracked(&md_path, pending.as_bytes(), &mut wrote_record)?;
             }
-            let record = dir.join(paths::MEETING_JSON);
-            if !crate::cleanup::present(&record)? {
-                crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
-                wrote_record = true;
+            if !rendered_only {
+                let record = dir.join(paths::MEETING_JSON);
+                if !crate::cleanup::present(&record)? {
+                    crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
+                    wrote_record = true;
+                }
+                fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             }
-            fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             #[cfg(test)]
             if FAIL_AFTER_MEETING_JSON.replace(false) {
                 return Err(Error::Internal("failpoint after meeting.json".into()));
@@ -2767,7 +2918,11 @@ pub(crate) fn canonical_file_present(path: &Path) -> Result<bool> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MeetingWrite<'a> {
-    QueueOnly { synced: bool },
+    QueueOnly {
+        synced: bool,
+    },
+    /// Everything but `meeting.json`, for a meeting already listed for repair.
+    RenderedOnly,
     KeepAll,
     Refuse(&'a str),
 }
@@ -2868,6 +3023,21 @@ mod tests {
         Assignment, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource, encode_vector,
         voiceprint_id,
     };
+
+    #[test]
+    fn parallel_reads_keep_the_order_and_count_every_read() {
+        let dirs: Vec<PathBuf> = (0..41).map(|n| PathBuf::from(n.to_string())).collect();
+        let before = meeting_reads();
+        let read = read_each(&dirs, |dir| {
+            add_meeting_reads(1);
+            (dir.to_owned(), std::thread::current().id())
+        });
+        assert_eq!(meeting_reads() - before, 41);
+        assert!(read.iter().map(|(dir, _)| dir).eq(&dirs));
+        let threads: std::collections::HashSet<_> = read.iter().map(|(_, id)| *id).collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(threads.len() > 1, cores > 1);
+    }
 
     #[test]
     fn r65_template_save_preserves_unlisted_and_changed_markdown() {

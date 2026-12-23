@@ -360,6 +360,11 @@ fn settings_preferences_and_window_state_have_json_parity() {
     let (_, consent, _) = command(&deps, &["settings", "consent-reminder", "on"]);
     assert_eq!(import["import_handling"], "reference");
     assert_eq!(consent["consent_reminder"], true);
+    let browser_calls = &["settings", "browser-calls"];
+    assert_eq!(command(&deps, browser_calls).1["browser_calls"], true);
+    let off = &["settings", "browser-calls", "off"];
+    assert_eq!(command(&deps, off).1["browser_calls"], false);
+    assert_eq!(command(&deps, browser_calls).1["browser_calls"], false);
     let (_, defaults, _) = command(&deps, &["settings", "window"]);
     assert_eq!(defaults, json!({"pane": "general", "window": null}));
     let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)

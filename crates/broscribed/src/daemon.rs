@@ -479,6 +479,11 @@ pub(crate) struct StoppedStore {
     pub(crate) session_retry_gen: HashMap<String, u64>,
 }
 
+/// A session's counter in one of [`StoppedStore`]'s maps.
+fn generation(counters: &HashMap<String, u64>, session_id: &str) -> u64 {
+    counters.get(session_id).copied().unwrap_or(0)
+}
+
 impl StoppedStore {
     fn prune_session_maps(&mut self, session_id: &str) {
         self.session_discard_gen.remove(session_id);
@@ -542,13 +547,7 @@ pub(crate) fn update_queued_stopped_ranks(
         let StoppedRecordingState::Queued { ahead } = &mut entry.state else {
             continue;
         };
-        if store
-            .session_retry_gen
-            .get(&entry.session_id)
-            .copied()
-            .unwrap_or(0)
-            > scan_retry_gen
-        {
+        if generation(&store.session_retry_gen, &entry.session_id) > scan_retry_gen {
             continue;
         }
         if let Some(&new_ahead) = ranks.get(&entry.session_id)
@@ -912,6 +911,13 @@ impl Shared {
     }
 
     pub(crate) fn reconcile_integration_prompts(&self) {
+        // Usually none waits: then the accounts are not read either.
+        if !lock(&self.pending)
+            .values()
+            .any(|p| matches!(p, Pending::OpenIntegration(..)))
+        {
+            return;
+        }
         let accounts = lock(&self.integrations)
             .clone()
             .and_then(|service| service.list_accounts().ok());
@@ -1985,14 +1991,14 @@ impl Daemon {
                     // sweep holding `journal_ops` never delays an explicit kick.
                     kick_queue(&s);
                     let outcome = refresh_stopped_inner(&s);
-                    let (reranked, _) = scheduler::rerank_queued_stopped(&s);
-                    if outcome.changed || reranked {
+                    let ranked = scheduler::rerank_and_pending(&s);
+                    if outcome.changed || matches!(ranked, Ok((true, _))) {
                         s.publish_state();
                     }
                     if outcome.retry {
                         retry_journal_recovery(&s);
                     }
-                    let ids = scheduler::pending(&s).map_err(IpcError::from)?;
+                    let (_, ids) = ranked.map_err(IpcError::from)?;
                     kick_queue(&s);
                     Ok(json!({ "job_ids": ids }))
                 })
@@ -2045,12 +2051,7 @@ impl Daemon {
             }
             Call::IntegrationsSync { integration } => {
                 blocking(move || {
-                    let service = lock(&s.integrations).clone().ok_or_else(|| {
-                        IpcError::new(
-                            "not_configured",
-                            "integration maintenance is not configured",
-                        )
-                    })?;
+                    let service = integration_service(&s)?;
                     let results = service.sync(integration.as_deref(), true)?;
                     s.reconcile_integration_prompts();
                     Ok(json!({"synced": results}))
@@ -2059,12 +2060,7 @@ impl Daemon {
             }
             Call::IntegrationsReload => {
                 blocking(move || {
-                    let service = lock(&s.integrations).clone().ok_or_else(|| {
-                        IpcError::new(
-                            "not_configured",
-                            "integration maintenance is not configured",
-                        )
-                    })?;
+                    let service = integration_service(&s)?;
                     service.reload()?;
                     s.reconcile_integration_prompts();
                     s.integration_kick.notify_one();
@@ -3595,16 +3591,8 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
             .map(|r| {
                 #[cfg(test)]
                 REFRESH_STOPPED_VISITS.set(REFRESH_STOPPED_VISITS.get() + 1);
-                let retry_gen = store
-                    .session_retry_gen
-                    .get(&r.session_id)
-                    .copied()
-                    .unwrap_or(0);
-                let discard_gen = store
-                    .session_discard_gen
-                    .get(&r.session_id)
-                    .copied()
-                    .unwrap_or(0);
+                let retry_gen = generation(&store.session_retry_gen, &r.session_id);
+                let discard_gen = generation(&store.session_discard_gen, &r.session_id);
                 (
                     r.session_id.clone(),
                     r.state.is_pending_save(),
@@ -3751,14 +3739,8 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
         store.entries.retain_mut(|entry| {
             #[cfg(test)]
             REFRESH_STOPPED_VISITS.set(REFRESH_STOPPED_VISITS.get() + 1);
-            let cur_retry_gen = session_retry_gen
-                .get(&entry.session_id)
-                .copied()
-                .unwrap_or(0);
-            let cur_discard_gen = session_discard_gen
-                .get(&entry.session_id)
-                .copied()
-                .unwrap_or(0);
+            let cur_retry_gen = generation(session_retry_gen, &entry.session_id);
+            let cur_discard_gen = generation(session_discard_gen, &entry.session_id);
             if let Some((row, snap_placeholder, snap_retry, snap_discard)) =
                 replacements.get(&entry.session_id)
             {
@@ -4022,7 +4004,7 @@ pub(crate) fn restore_final_verifications(
             .iter()
             .filter_map(|(id, state)| {
                 if existing.contains(id.as_str())
-                    || store.session_retry_gen.get(id).copied().unwrap_or(0) > scan_retry_gen
+                    || generation(&store.session_retry_gen, id) > scan_retry_gen
                 {
                     return None;
                 }
@@ -4065,12 +4047,7 @@ pub(crate) fn restore_final_verifications(
             let mut inserted_ids: HashSet<String> = HashSet::new();
             for row in to_insert {
                 if existing.contains(&row.session_id)
-                    || store
-                        .session_retry_gen
-                        .get(&row.session_id)
-                        .copied()
-                        .unwrap_or(0)
-                        > scan_retry_gen
+                    || generation(&store.session_retry_gen, &row.session_id) > scan_retry_gen
                 {
                     continue;
                 }
@@ -4114,12 +4091,7 @@ pub(crate) fn set_stopped_states(
         {
             #[cfg(test)]
             SET_STOPPED_VISITS.set(SET_STOPPED_VISITS.get() + 1);
-            if session_retry_gen
-                .get(&entry.session_id)
-                .copied()
-                .unwrap_or(0)
-                > scan_retry_gen
-            {
+            if generation(session_retry_gen, &entry.session_id) > scan_retry_gen {
                 continue;
             }
             let Some(state) = states.get(&entry.session_id) else {
@@ -5607,6 +5579,15 @@ fn sweep_orphans_locked(
     }))
 }
 
+/// What the user is told of a journal that failed with `error`.
+fn journal_issue(session_id: String, error: &Error) -> JournalIssue {
+    JournalIssue {
+        session_id,
+        code: error.code().to_owned(),
+        corrupt: matches!(error, Error::Schema(_)),
+    }
+}
+
 /// Discard intents that cannot be read (IDs and codes only): their
 /// recordings stay listed as discarding, and their cleanup cannot go on
 /// until they read again, so each needs attention. A damaged one
@@ -5625,11 +5606,7 @@ fn intent_issues_in(discards: &DiscardStatusBatch, root: &std::path::Path) -> Ve
         .filter_map(
             |session_id| match lifecycle::is_legacy_discard(root, &session_id) {
                 Ok(_) | Err(Error::NotFound(_)) => None,
-                Err(error) => Some(JournalIssue {
-                    session_id,
-                    code: error.code().to_owned(),
-                    corrupt: matches!(error, Error::Schema(_)),
-                }),
+                Err(error) => Some(journal_issue(session_id, &error)),
             },
         )
         .collect()
@@ -5824,11 +5801,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
                     code = error.code(),
                     "could not check publication fence for recovered recording"
                 );
-                out.issues.push(JournalIssue {
-                    session_id: o.session_id,
-                    code: error.code().to_owned(),
-                    corrupt: matches!(error, Error::Schema(_)),
-                });
+                out.issues.push(journal_issue(o.session_id, &error));
                 continue;
             }
             PublicationCheck::Allowed => {}
@@ -5876,11 +5849,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
                         code = error.code(),
                         "could not check publication fence for recovered recording"
                     );
-                    batch_issues.push(JournalIssue {
-                        session_id: o.session_id,
-                        code: error.code().to_owned(),
-                        corrupt: matches!(error, Error::Schema(_)),
-                    });
+                    batch_issues.push(journal_issue(o.session_id, &error));
                     continue;
                 }
                 PublicationCheck::Allowed => {}
@@ -5888,30 +5857,18 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
             let manifest = match journal::load_manifest(&o.journal_dir) {
                 Ok(m) => m,
                 Err(error) => {
-                    batch_issues.push(JournalIssue {
-                        session_id: o.session_id,
-                        code: error.code().to_owned(),
-                        corrupt: matches!(error, Error::Schema(_)),
-                    });
+                    batch_issues.push(journal_issue(o.session_id, &error));
                     continue;
                 }
             };
             if let Err(error) = journal::check_library(&manifest, tx.root()) {
-                batch_issues.push(JournalIssue {
-                    session_id: o.session_id,
-                    code: error.code().to_owned(),
-                    corrupt: matches!(error, Error::Schema(_)),
-                });
+                batch_issues.push(journal_issue(o.session_id, &error));
                 continue;
             }
             let retained_finished = match lifecycle::retained_journal_is_finished(&o.journal_dir) {
                 Ok(v) => v,
                 Err(error) => {
-                    batch_issues.push(JournalIssue {
-                        session_id: o.session_id,
-                        code: error.code().to_owned(),
-                        corrupt: matches!(error, Error::Schema(_)),
-                    });
+                    batch_issues.push(journal_issue(o.session_id, &error));
                     continue;
                 }
             };
@@ -5933,11 +5890,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
                     }
                     Ok(_) | Err(Error::NotFound(_)) => {}
                     Err(error) => {
-                        batch_issues.push(JournalIssue {
-                            session_id: o.session_id,
-                            code: error.code().to_owned(),
-                            corrupt: matches!(error, Error::Schema(_)),
-                        });
+                        batch_issues.push(journal_issue(o.session_id, &error));
                     }
                 }
                 continue;
@@ -5980,11 +5933,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
                         code = error.code(),
                         "could not queue a recovered recording"
                     );
-                    batch_issues.push(JournalIssue {
-                        session_id: o.session_id,
-                        code: error.code().to_owned(),
-                        corrupt: matches!(error, Error::Schema(_)),
-                    });
+                    batch_issues.push(journal_issue(o.session_id, &error));
                 }
             }
         }
@@ -5998,19 +5947,13 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
             out.mutated_queue = mutated;
         }
         Err(error) => {
-            let code = error.code().to_owned();
-            let corrupt = matches!(error, Error::Schema(_));
             for session_id in candidate_ids {
                 tracing::warn!(
                     session = %session_id,
-                    code = %code,
+                    code = error.code(),
                     "could not queue a recovered recording"
                 );
-                out.issues.push(JournalIssue {
-                    session_id,
-                    code: code.clone(),
-                    corrupt,
-                });
+                out.issues.push(journal_issue(session_id, &error));
             }
         }
     }
@@ -6058,8 +6001,7 @@ fn reconcile_recovered_stopped(s: &Shared, ready: &[RecoveredSession]) -> Reconc
                 None => return Ok((Vec::new(), false)),
             };
             let discards = DiscardStatusBatch::load(s.lib.root(), &root);
-            let mut snap = queue.snapshot()?;
-            snap.jobs.retain(|job| s.lib.can_run_job(job));
+            let snap = scheduler::own_jobs(s, &queue)?;
             let classifier = scheduler::StoppedJobClassifier::new_readonly(s, &queue, &snap);
 
             let mut prepared: Vec<(StoppedRecording, bool, bool)> = Vec::new();
@@ -10814,6 +10756,7 @@ pub(crate) mod tests {
         match app {
             "zoom" => (7, "us.zoom.xos", "Zoom"),
             "standup" => (11, "test.standup", "Stand-up"),
+            "chrome" => (13, "com.google.Chrome", "Google Chrome"),
             _ => (9, "com.microsoft.teams2", "Microsoft Teams"),
         }
     }
@@ -10979,6 +10922,86 @@ pub(crate) mod tests {
             calls.tick(&d).await;
         }
         assert_eq!(final_jobs(tmp.path()), 1);
+        d.finish().await;
+    }
+
+    /// The agent tells the user about a call in a browser: a notice without
+    /// buttons, which detection, prompts and automatic stop know nothing about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_in_a_browser_is_a_notice_unless_switched_off_or_recorded() {
+        for (switch, by_hand, broken, told) in [
+            (None, false, false, true),
+            (Some(true), false, false, true),
+            (Some(false), false, false, false),
+            // Started by hand, the recording is of this call, also after Stop.
+            (None, true, false, false),
+            // The switch cannot be read.
+            (None, false, true, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = daemon(tmp.path(), Arc::new(Engine::default()));
+            Config::update(&d.shared.cfg.data_dir, |config| {
+                config.detect.browser_calls = switch;
+                Ok(())
+            })
+            .unwrap();
+            if by_hand {
+                start(&d).await;
+            }
+            if broken {
+                std::fs::write(Config::path(&d.shared.cfg.data_dir), "[detect").unwrap();
+            }
+            let sub = d.subscribe();
+            let calls = Calls::install(&d);
+            calls.on_mic(&["chrome"]);
+            calls.on_screen(&["chrome"]);
+            lock(&calls.windows)[0].title = Some("Sync | Microsoft Teams".into());
+            calls.tick(&d).await;
+            if by_hand {
+                d.handle(stop_active(&d)).await.outcome.unwrap();
+            }
+            calls.tick(&d).await;
+            let shown = notices(&sub);
+            let shown: Vec<_> = (shown.iter())
+                .filter(|n| n.id.starts_with("browser-call-"))
+                .collect();
+            assert_eq!(
+                shown.len(),
+                usize::from(told),
+                "{switch:?} {by_hand}: {shown:?}"
+            );
+            if let [notice] = shown[..] {
+                assert!(notice.title.eq_ignore_ascii_case("possible browser call"));
+                assert_eq!(
+                    notice.body,
+                    "Microsoft Teams seems to be open in Google Chrome. Start the recording \
+                     yourself if you want it."
+                );
+                assert!(notice.actions.is_empty());
+            }
+            assert!(d.state().pending_notifications.is_empty());
+            assert!(!d.shared.is_recording());
+            d.finish().await;
+        }
+    }
+
+    /// While a recorder is still stopping, the notice waits: it reads nothing
+    /// that Stop would wait for, and the call is told about afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_in_a_browser_waits_for_a_stopping_recorder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        calls.on_mic(&["chrome"]);
+        calls.on_screen(&["chrome"]);
+        lock(&calls.windows)[0].title = Some("Sync | Microsoft Teams".into());
+        for (stopping, told) in [(true, 0), (false, 1)] {
+            let marker = &d.shared.checking_audio;
+            marker.store(stopping, Ordering::Release);
+            calls.tick(&d).await;
+            assert_eq!(notices(&sub).len(), told, "{stopping}");
+        }
         d.finish().await;
     }
 

@@ -582,12 +582,22 @@ pub fn check_speaker_fence_at(
 /// The meeting, if grouping may change it now: processing done and no job
 /// working on it ([`crate::queue::Queue::check_meeting_idle`]).
 pub(super) fn writable_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId) -> Result<Meeting> {
-    super::editable_meeting(
-        tx,
-        meeting_id,
-        "changing its speakers",
-        super::EditBusy::ExceptVectors,
-    )
+    super::editable_meeting(tx, meeting_id, WRITING, super::EditBusy::ExceptVectors)
+}
+
+const WRITING: &str = "changing its speakers";
+
+/// [`writable_meeting`] checked against `jobs`, read under a cleanup fence
+/// the caller holds until the meeting is saved.
+pub(super) fn writable_meeting_in(
+    tx: &WriteTx<'_>,
+    meeting_id: &MeetingId,
+    jobs: &crate::queue::ActiveJobSnapshot,
+) -> Result<Meeting> {
+    debug_assert!(crate::cleanup::fence_held());
+    let meeting = super::processed_meeting(tx, meeting_id, WRITING)?;
+    jobs.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?;
+    Ok(meeting)
 }
 
 /// Grouping changes what every line and reference shows: generated content

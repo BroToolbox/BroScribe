@@ -580,6 +580,15 @@ mod tests {
         meeting.update_in(visual, |view, w, cx| {
             assert_eq!(view.translation.text(0, "original"), "original");
             assert!(view.translation.text(1, "").starts_with("Traduction"));
+            // Replace all only counts what it finds in a translation.
+            view.open_find(w, cx);
+            for (input, text) in [(&view.find_input, "traduction"), (&view.replace_input, "x")] {
+                input.update(cx, |input, cx| input.set_value(text, w, cx));
+            }
+            view.replace_all(w, cx);
+            assert!(view.busy.is_none() && !view.find_hits.is_empty());
+            assert_eq!(view.replacement.replaced, 0);
+            assert_eq!(view.replacement.skipped, view.find_hits.len());
             view.select_translation("", w, cx);
             assert!(!view.translation.active());
         });

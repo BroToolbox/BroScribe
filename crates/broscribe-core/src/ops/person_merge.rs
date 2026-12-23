@@ -228,6 +228,7 @@ pub fn person_duplicates(
         lib,
         model,
         thresholds,
+        None,
         |lib, id| lib.load_voiceprints(id).map(Arc::new),
         |person, sample| super::clip_of_sample(lib, person, sample),
     )
@@ -243,6 +244,7 @@ pub fn review_person_duplicates(
         lib,
         model,
         thresholds,
+        None,
         super::review_voice_files::read,
         |person, sample| files.sample_clip(person, sample),
     )
@@ -258,6 +260,7 @@ pub(super) fn review_person_duplicate_count(
         lib,
         model,
         thresholds,
+        None,
         super::review_voice_files::read,
         |_, _, _, _, _| {
             count += 1;
@@ -271,6 +274,7 @@ fn duplicates_using(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,
+    only: Option<&PersonPair>,
     read_prints: impl Fn(&Library, &PersonId) -> Result<Arc<Voiceprints>>,
     mut clip_of_sample: impl FnMut(&PersonId, &VoiceprintSource) -> Option<Clip>,
 ) -> Result<Vec<PersonDuplicate>> {
@@ -281,6 +285,7 @@ fn duplicates_using(
         lib,
         model,
         thresholds,
+        only,
         read_prints,
         |index, pair, a, b, score| {
             let (a_voice, a_person, _) = a;
@@ -343,10 +348,12 @@ fn duplicates_using(
 
 type DuplicateSide<'a> = (&'a DuplicateVoice, &'a Person, &'a str);
 
+/// Compares every two profiles, or just the two of `only`.
 fn visit_duplicates(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,
+    only: Option<&PersonPair>,
     read_prints: impl Fn(&Library, &PersonId) -> Result<Arc<Voiceprints>>,
     mut visit: impl FnMut(&Index, PersonPair, DuplicateSide<'_>, DuplicateSide<'_>, f32) -> Result<()>,
 ) -> Result<()> {
@@ -359,9 +366,10 @@ fn visit_duplicates(
     let pending = pending_person_merge(lib)?;
     let mut voices = Vec::new();
     for id in index.duplicate_person_ids()? {
-        if pending
-            .as_ref()
-            .is_some_and(|p| p.keep == id || p.source == id)
+        if only.is_some_and(|pair| pair.0 != id && pair.1 != id)
+            || pending
+                .as_ref()
+                .is_some_and(|p| p.keep == id || p.source == id)
         {
             continue;
         }
@@ -630,6 +638,7 @@ pub fn merge_people(
                 &lib,
                 model,
                 thresholds,
+                Some(&pair),
                 super::review_voice_files::read,
                 |_, _| None,
             )?
@@ -687,22 +696,24 @@ pub fn merge_people(
         // unreadable meeting may hold a reference to the source profile.
         let mut meetings = Vec::new();
         let mut refresh = Vec::new();
-        for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-            let (_, probe) = home?;
+        for home in lib.pick_meeting_homes(|probe| {
             let touches_source = super::meeting_references_person(&probe, &source.id)
                 || probe
                     .live_attributions
                     .iter()
                     .any(|r| r.person_id.as_ref() == Some(&source.id))
                 || pending.affected.contains(&probe.id);
+            (touches_source
+                || pending.first_email && super::meeting_references_person(&probe, &keep.id))
+            .then_some((probe.id, touches_source))
+        })? {
+            let (id, touches_source) = home?;
             if !touches_source {
-                if pending.first_email && super::meeting_references_person(&probe, &keep.id) {
-                    tx.find_meeting_without_segments(&probe.id)?;
-                    refresh.push(probe.id);
-                }
+                tx.find_meeting_without_segments(&id)?;
+                refresh.push(id);
                 continue;
             }
-            let mut meeting = tx.load_meeting(&probe.id)?;
+            let mut meeting = tx.load_meeting(&id)?;
             let changed =
                 remap_meeting(&mut meeting, &source.id, &keep, &source_fence, &keep_fence);
             if changed {
@@ -761,21 +772,17 @@ pub fn merge_people(
             pending.verified_enrollment.push((sample.name, mark));
         }
         learning::request_all(tx, models)?;
+        // Record every affected meeting's repair mark in a single durable batch
+        // before the profile, whose first e-mail they show, is published. So
+        // saving M meetings does 1 journal write instead of M.
+        tx.mark_meetings(meetings.iter().map(|m| &m.id).chain(&refresh))?;
         tx.save_person_with_notes(&keep, &notes)?;
         tx.save_voiceprints(&prints)?;
         index.upsert_person(tx, &keep)?;
 
         let names = person_names(&lib)?;
         let mut kept_templates = Vec::new();
-        // Record every affected meeting's repair mark in a single durable batch
-        // before publishing so saving M meetings does 1 journal write instead
-        // of M quadratic rewrites, then commit all index updates in one SQLite
-        // transaction.
-        let index_items: Vec<_> = meetings
-            .iter()
-            .map(|m| crate::index::IndexItem::Meeting(m.id.clone()))
-            .collect();
-        tx.index_changed_batch(&index_items)?;
+        // Commit all index updates in one SQLite transaction.
         let mut saved_meetings = Vec::with_capacity(meetings.len());
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);

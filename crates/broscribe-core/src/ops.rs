@@ -148,11 +148,12 @@ pub use short_review::{
 pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
     MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
-    SplitSegmentSpec, SplitSpeakerTarget, apply_transcript_text_edits, edit_transcript_text,
-    line_restore_fingerprints, line_word_slots, merge_transcript_lines, plan_line_merge,
-    plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
-    restore_transcript_text, speaker_voice_is_forgotten, split_transcript_line,
-    validate_transcript_text,
+    SplitSegmentSpec, SplitSpeakerTarget, TextReplacement, apply_transcript_text_edits,
+    edit_transcript_text, line_restore_fingerprints, line_word_slots, merge_transcript_lines,
+    plan_line_merge, plan_line_split, plan_line_text_edits, plan_meeting_replacement,
+    plan_text_replacement, realign_words, reconfirm_job_key, replace_transcript_text,
+    replacement_matches, restore_transcript_text, speaker_voice_is_forgotten,
+    split_transcript_line, validate_replacement, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
@@ -548,20 +549,7 @@ pub(crate) fn editable_meeting(
     what: &str,
     busy: EditBusy,
 ) -> Result<Meeting> {
-    let meeting = tx.library().load_meeting(meeting_id)?;
-    match meeting.processing.status {
-        ProcessingStatus::Done => {}
-        ProcessingStatus::Failed => {
-            return Err(Error::InvalidInput(format!(
-                "{meeting_id} failed processing; reprocess it before {what}"
-            )));
-        }
-        _ => {
-            return Err(Error::LibraryBusy(format!(
-                "{meeting_id} (it is still being processed; try again when it is done)"
-            )));
-        }
-    }
+    let meeting = processed_meeting(tx, meeting_id, what)?;
     let queue = crate::queue::Queue::open(tx.root())?;
     match busy {
         EditBusy::AnyMeetingJob => queue.check_meeting_idle(&meeting)?,
@@ -581,6 +569,20 @@ pub(crate) fn editable_meeting(
         }
     }
     Ok(meeting)
+}
+
+/// The meeting, if its processing is done.
+fn processed_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId, what: &str) -> Result<Meeting> {
+    let meeting = tx.library().load_meeting(meeting_id)?;
+    match meeting.processing.status {
+        ProcessingStatus::Done => Ok(meeting),
+        ProcessingStatus::Failed => Err(Error::InvalidInput(format!(
+            "{meeting_id} failed processing; reprocess it before {what}"
+        ))),
+        _ => Err(Error::LibraryBusy(format!(
+            "{meeting_id} (it is still being processed; try again when it is done)"
+        ))),
+    }
 }
 
 /// Longest meeting title accepted, in characters.
@@ -4408,7 +4410,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
         }
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return Ok(review_work(lib, config)?.decision_count());
@@ -4465,7 +4467,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
         Err(error) => return Err(error),
     };
-    index.read_snapshot(|| {
+    index.read_snapshot_without_vectors(|| {
         let pending_state = Index::pending_review_state(lib.root())?;
         if pending_state.rebuild || !index.review_evidence_ready()? {
             return unindexed();
@@ -4623,7 +4625,7 @@ fn indexed_voice_reviews(
         Err(error) => return Err(error),
     };
     index
-        .read_snapshot(|| {
+        .read_snapshot_without_vectors(|| {
             let pending_state = Index::pending_review_state(lib.root())?;
             if !pending_state.rebuild && index.review_evidence_ready()? {
                 indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
@@ -5141,6 +5143,8 @@ pub fn preview_forget(
 struct ForgetPlan {
     removal: crate::cleanup::Removal,
     meetings: Vec<Meeting>,
+    /// Meetings an earlier attempt was changing, for this one to finish.
+    earlier: BTreeSet<MeetingId>,
     copies: Vec<crate::cleanup::LeftItem>,
     models: BTreeSet<String>,
     voiceprints: bool,
@@ -5158,16 +5162,35 @@ fn plan_forget(
     use crate::cleanup::{Doubt, Removal, Target};
     person_merge::check_forget(lib, id)?;
     let dir = lib.person_dir(id);
-    let target = if anonymise {
-        Target::Person(id.clone())
+    let (target, other) = (Target::Person(id.clone()), Target::Voice(id.clone()));
+    let (target, other) = if anonymise {
+        (target, other)
     } else {
-        Target::Voice(id.clone())
+        (other, target)
     };
     let previous = crate::cleanup::pending_entry(lib.root(), &target)?;
     if let Some(entry) = &previous {
         entry.check_profile(lib)?;
     }
+    let other = crate::cleanup::pending_entry(lib.root(), &other)?;
+    if anonymise && let Some(voice) = &other {
+        // Closed together with this one, so it has to be ours too.
+        voice.check_profile(lib)?;
+    }
     let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
+    // What a started attempt was changing, also one to forget only the voice,
+    // or the whole person, instead. An entry that does not say is from an older
+    // version, and any meeting listed for repair may be one of them.
+    let mut earlier = BTreeSet::new();
+    for entry in previous.iter().chain(&other).filter(|e| !e.untouched) {
+        match &entry.identity.forget_meetings {
+            Some(ids) => earlier.extend(ids.iter().cloned()),
+            None => earlier.extend(Index::pending_review_meetings(lib.root())?),
+        }
+    }
+    for id in &earlier {
+        removal.prepare_meeting_index(id.clone());
+    }
     if anonymise {
         let saved = previous.as_ref().map(|p| &p.identity.forget_action_ids);
         for action in crate::manual_actions::load(lib)? {
@@ -5208,7 +5231,19 @@ fn plan_forget(
                         .as_ref()
                         .is_some_and(|c| c.unlinked_caption.is_some())
                 }));
-        if meeting_references_person(&m, id) || has_anonymise_reference {
+        // A voice is only with a speaker, never with a guest or a line.
+        let has_voice = |s: &Speaker| {
+            let named = s.person_id.as_ref();
+            let suggested = s.suggestion.as_ref().map(|x| &x.person_id);
+            let promoted = s.live_promotion.as_ref().map(|p| &p.person_id);
+            [named, suggested, promoted].contains(&Some(id))
+        };
+        let changes = if anonymise {
+            meeting_references_person(&m, id) || has_anonymise_reference
+        } else {
+            m.speakers.iter().any(has_voice)
+        };
+        if changes {
             if load_full {
                 Ok(Some(lib.load_meeting_at(meeting_dir)?))
             } else {
@@ -5218,42 +5253,7 @@ fn plan_forget(
             Ok(None)
         }
     };
-    let workers = if meeting_dirs.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 8)
-    } else {
-        1
-    };
-    type ScanOutcome = std::result::Result<Option<Meeting>, Error>;
-    let scanned: Vec<ScanOutcome> = if workers <= 1 {
-        meeting_dirs.iter().map(|d| scan_one(d)).collect()
-    } else {
-        let chunk_size = meeting_dirs.len().div_ceil(workers);
-        let chunks: Vec<&[PathBuf]> = meeting_dirs.chunks(chunk_size).collect();
-        let mut results: Vec<(Vec<ScanOutcome>, usize)> =
-            (0..chunks.len()).map(|_| (Vec::new(), 0)).collect();
-        std::thread::scope(|s| {
-            for (chunk, slot) in chunks.into_iter().zip(&mut results) {
-                s.spawn(move || {
-                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-                    let reads_before = crate::library::meeting_reads();
-                    slot.0 = chunk.iter().map(|d| scan_one(d)).collect();
-                    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-                    {
-                        slot.1 = crate::library::meeting_reads() - reads_before;
-                    }
-                });
-            }
-        });
-        let mut flat = Vec::with_capacity(meeting_dirs.len());
-        for (chunk_res, _reads) in results {
-            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-            crate::library::add_meeting_reads(_reads);
-            flat.extend(chunk_res);
-        }
-        flat
-    };
+    let scanned = crate::library::read_each(&meeting_dirs, scan_one);
     let mut preflight: Option<crate::library::MeetingUpdatePreflight> = None;
     let mut meetings = Vec::new();
     let mut copies = Vec::new();
@@ -5275,7 +5275,7 @@ fn plan_forget(
             Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
     }
-    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id))? {
+    for dir in lib.conflicting_homes(meetings.iter().map(|m| &m.id).chain(&earlier))? {
         removal.doubt(dir, Doubt::DuplicateMeeting);
     }
     // Every model the forgotten evidence could have taught: automatic
@@ -5323,6 +5323,7 @@ fn plan_forget(
     Ok(ForgetPlan {
         removal,
         meetings,
+        earlier,
         copies,
         models,
         voiceprints: had_voiceprints,
@@ -5347,6 +5348,7 @@ fn forget(
             let ForgetPlan {
                 removal,
                 meetings,
+                earlier,
                 copies,
                 models,
                 voiceprints,
@@ -5355,10 +5357,18 @@ fn forget(
             let actions = removal.forget_action_ids.clone();
             (
                 removal,
-                (meetings, copies, models, voiceprints, folder, actions),
+                (
+                    meetings,
+                    earlier,
+                    copies,
+                    models,
+                    voiceprints,
+                    folder,
+                    actions,
+                ),
             )
         });
-        let (meetings, copies, models, voiceprints, folder, actions) = rest.into_plan();
+        let (meetings, earlier, copies, models, voiceprints, folder, actions) = rest.into_plan();
         // Fence the identity while its profile can still supply names and
         // aliases. Keep the same keys until every record rewrite finishes.
         let mut keys = HintKeys::new(id, person);
@@ -5395,6 +5405,22 @@ fn forget(
                 crate::manual_actions::after_owner_change(tx, index);
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
+            // An earlier attempt can have stopped between a meeting's record
+            // and its Markdown or index rows. This removal listed it for
+            // repair again; one that cannot be repaired keeps it pending.
+            for id in &earlier {
+                if outcome.meetings_changed.contains(id) {
+                    continue;
+                }
+                match tx.meeting_dir(id) {
+                    Ok(dir) => {
+                        let meeting = lib.load_meeting_without_words_at(&dir)?;
+                        Index::repair_meeting(tx, &meeting, &dir)?;
+                    }
+                    Err(Error::NotFound(_)) => drop(index.remove_meeting(tx, id)?),
+                    Err(error) => return Err(error),
+                }
+            }
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
             outcome.left_in_place = copies;
             outcome.voiceprints_deleted = voiceprints;
@@ -5435,6 +5461,9 @@ fn forget(
     })
 }
 
+/// Meetings a forget indexes in one commit.
+const INDEX_GROUP: usize = 20;
+
 /// The record change of a forget, after its files are gone: the identity
 /// recheck and hint scrub, every meeting rewritten without the
 /// person, and (`anonymise`) the person's sidecars and exclusions.
@@ -5473,6 +5502,9 @@ fn forget_records(
         left_in_place: Vec::new(),
     };
     let mut kept_templates = Vec::new();
+    // Saved but not indexed yet. The removal listed every meeting for repair,
+    // and each stays listed until the commit that indexes it.
+    let mut saved: Vec<Meeting> = Vec::new();
     for mut meeting in meetings {
         let before = meeting.clone();
         // A refresh or Undo can predate the name itself. Invalidate those
@@ -5562,10 +5594,15 @@ fn forget_records(
         if meeting != before {
             meeting.updated_at = schema::now();
             tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
-            index.upsert_meeting(tx, &meeting)?;
-            out.meetings_changed.push(meeting.id);
+            out.meetings_changed.push(meeting.id.clone());
+            saved.push(meeting);
+            if saved.len() == INDEX_GROUP {
+                index.upsert_meetings_batch(tx, &saved)?;
+                saved.clear();
+            }
         }
     }
+    index.upsert_meetings_batch(tx, &saved)?;
     crate::library::publish_kept_templates(&lib, &kept_templates);
 
     if anonymise {
@@ -6987,13 +7024,10 @@ fn drop_majority(v: &mut Value, dropped: &BTreeSet<String>) -> usize {
 #[cfg(test)]
 mod tests;
 
-/// The kept enrollment passages of the Me person
+/// The kept enrollment passages of the Me person, `me`
 /// (`<lib>/people/<me>/enrollment/*.wav`): count and bytes.
-pub fn enrollment_files(library: &Library) -> Result<Vec<(PathBuf, u64)>> {
-    let Some(me) = library.self_person()? else {
-        return Ok(Vec::new());
-    };
-    let dir = library.person_dir(&me.id).join("enrollment");
+pub fn enrollment_files(library: &Library, me: &PersonId) -> Result<Vec<(PathBuf, u64)>> {
+    let dir = library.person_dir(me).join("enrollment");
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

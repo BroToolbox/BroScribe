@@ -1785,6 +1785,7 @@ mod tests {
             accepts_hotwords: Some(true),
             download_hosts: vec!["huggingface.co".into()],
             languages: vec!["*".into()],
+            language_choices: Some(vec!["en".into(), "pt".into()]),
             has_model_files: true,
             platforms: vec!["macos".into(), "linux".into(), "windows".into()],
             platform_supported: true,
@@ -3034,7 +3035,7 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(!tree.all("settings-your-languages").is_empty());
             let (pane_focus, page) = view.read(cx).page_focus_for_test();
-            assert_eq!(page, Some(SettingsPage::General));
+            assert_eq!(page, SettingsPage::General);
             assert!(
                 pane_focus.contains_focused(window, cx),
                 "navigating via Change must land keyboard focus in General settings"

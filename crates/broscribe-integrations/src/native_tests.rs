@@ -631,3 +631,37 @@ fn stale_granted_observation_cannot_restart_a_query_after_another_denied_poll() 
     assert!(!h.cache_file_exists());
     h.assert_no_oauth_side_effects();
 }
+
+#[test]
+fn an_unchanged_system_calendar_read_writes_nothing() {
+    let calendar = granted_with_two_calendars();
+    let h = Harness::with(calendar.clone());
+    h.connect().unwrap();
+    h.service
+        .configure_native_calendars(CalendarProvider::EventKit, &["work".into()])
+        .unwrap();
+    let path = h.account().join(STATE_FILE);
+    let saved = || std::fs::read(&path).unwrap();
+    let age = |minutes| {
+        let mut state = h.state();
+        state.last_sync = Some(Utc::now() - Delta::minutes(minutes));
+        write_json_private(&path, &state).unwrap();
+        saved()
+    };
+    h.sync().unwrap();
+    let recent = age(14);
+    assert_eq!(h.sync().unwrap().events.len(), 1);
+    assert_eq!(saved(), recent, "read again, nothing to save");
+    assert_eq!(calendar.fake.event_queries.lock().unwrap().len(), 2);
+
+    let old = age(15);
+    h.sync().unwrap();
+    assert_ne!(saved(), old, "the saved time never gets older than this");
+
+    // A changed calendar is saved, with its time, by the read that sees it.
+    let before = age(1);
+    calendar.fake.events.lock().unwrap().clear();
+    assert!(h.sync().unwrap().events.is_empty());
+    assert_ne!(saved(), before);
+    assert!(h.served().unwrap().events.is_empty());
+}

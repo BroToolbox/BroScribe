@@ -1436,7 +1436,7 @@ impl SettingsView {
                     }
                 };
                 if !this.active
-                    || this.window_page != Some(request.owning_pane())
+                    || this.window_page != request.owning_pane()
                     || window.has_active_dialog(cx)
                 {
                     if approved.is_some() {
@@ -1712,9 +1712,7 @@ impl SettingsView {
                                     .retention_details
                                     .insert(operation, details);
                             }
-                            if operation == Retention
-                                && this.window_page == Some(SettingsPage::Storage)
-                            {
+                            if operation == Retention && this.window_page == SettingsPage::Storage {
                                 this.retention_result_scroll.set_offset(gpui::point(
                                     gpui::Pixels::ZERO,
                                     gpui::Pixels::ZERO,
