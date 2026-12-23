@@ -2334,6 +2334,24 @@ pub fn remove_voice_sample(
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let mut removed = vps.embeddings.remove(pos);
+    let mut sample_ids = BTreeSet::from([removed.id.clone()]);
+    // These kinds leave no removal record, so a copy kept for another voice
+    // model would bring the sample back the next time that model is converted.
+    if removed.strength == Strength::Confirmed
+        && matches!(
+            removed.source.kind,
+            VoiceprintKind::Hint | VoiceprintKind::Auto
+        )
+    {
+        for copy in vps.embeddings.extract_if(.., |e| {
+            let mut source = e.source.clone();
+            source.sha256.clone_from(&removed.source.sha256);
+            source == removed.source
+        }) {
+            learning::request(tx, &copy.model, copy.source.meeting_id.as_ref())?;
+            sample_ids.insert(copy.id);
+        }
+    }
     // Older confirmations lack track provenance. Use the original speaker
     // only in its own namespace, or a recording's sole track. Otherwise
     // leave the removal unscoped so no automatic refresh can bypass it.
@@ -2353,7 +2371,6 @@ pub fn remove_voice_sample(
         };
     }
     vps.mark_removed(&removed);
-    let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {
         let mut next = kept.clone();
         next.retain(|k, _| !sample_key_matches(k, &sample_ids));
