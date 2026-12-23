@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::{attribution::person_label, save_and_index};
 use crate::config::Config;
 use crate::index::Index;
-use crate::retention::delete_after;
+use crate::retention::{delete_after, legacy_storage_status};
 use crate::schema::{
     Action, ActionOwner, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
 };
@@ -68,7 +68,8 @@ impl From<&Meeting> for MeetingStart {
 ///
 /// `delete_after_days` counts from the start. A recording that this write
 /// alone makes due, under the policy of this moment, is kept, and stays kept
-/// until the user takes Keep back.
+/// until the user takes Keep back. Audio from before the update, which that
+/// rule never deletes, gets no deadline and no Keep.
 pub fn set_meeting_start(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -82,11 +83,14 @@ pub fn set_meeting_start(
             "only an imported meeting's date can be changed".into(),
         ));
     }
+    let folder = tx.meeting_dir(id)?;
+    let legacy = legacy_storage_status(tx.library(), &folder, &meeting).is_some();
     Config::with_current(data_dir, |config| {
         let now = crate::schema::now();
+        let deadline = |m: &Meeting| delete_after(m, config).filter(|_| !legacy);
         let due = |m: &Meeting| {
             let choice = m.recording.as_ref().and_then(|r| r.retention_override);
-            choice.is_none() && delete_after(m, config).is_some_and(|at| at <= now)
+            choice.is_none() && deadline(m).is_some_and(|at| at <= now)
         };
         let was_due = due(&meeting);
         let before = meeting.known_start_and_offset();
@@ -103,7 +107,7 @@ pub fn set_meeting_start(
         if recording_kept && let Some(recording) = &mut meeting.recording {
             recording.retention_override = Some(RetentionOverride::Keep);
         }
-        let delete_after = delete_after(&meeting, config);
+        let delete_after = deadline(&meeting);
         if let Some(recording) = &mut meeting.recording {
             recording.delete_after = delete_after;
         }
@@ -450,6 +454,37 @@ mod tests {
         assert_eq!(outcome.delete_after, Some(start + TimeDelta::days(30)));
         assert!(!outcome.recording_kept);
         assert_eq!(choice(&lib.load_meeting(&third).unwrap()), None);
+    }
+
+    #[test]
+    fn a_date_promises_nothing_about_audio_that_storage_never_deletes() {
+        use crate::ledger::{Kind, Owner, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        policy(&lib, Retention::DeleteAfterDays { days: 30 });
+        for legacy in [true, false] {
+            let id = imported(&lib, Source::Import).id;
+            let store = Store::library(lib.root());
+            let owner = Owner::Meeting(id.clone());
+            let audio = lib.meeting_dir(&id).unwrap().join("recording.wav");
+            store.record(&owner, &audio, Kind::Recording).unwrap();
+            let mut ledger = store.read(&owner).unwrap().unwrap();
+            for entry in &mut ledger.entries {
+                entry.legacy = Some(legacy);
+            }
+            store.write(&ledger).unwrap();
+            // Before and after the day the rule would delete it.
+            for (days, kept) in [(29, false), (31, true)] {
+                let start = now() - TimeDelta::days(days);
+                let outcome = set(&lib, &id, start).unwrap();
+                let deadline = (!legacy && !kept).then(|| start + TimeDelta::days(30));
+                assert_eq!(outcome.delete_after, deadline, "{legacy} {days}");
+                assert_eq!(outcome.recording_kept, !legacy && kept);
+                let saved = lib.load_meeting(&id).unwrap();
+                assert_eq!(choice(&saved).is_some(), !legacy && kept);
+                assert_eq!(saved.recording.unwrap().delete_after, deadline);
+            }
+        }
     }
 
     #[test]

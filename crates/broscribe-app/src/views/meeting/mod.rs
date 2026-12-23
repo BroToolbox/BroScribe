@@ -2407,6 +2407,10 @@ fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec
 #[derive(Clone, Debug, PartialEq)]
 enum SavedEdit {
     Message(Key),
+    Date {
+        saved: Key,
+        suffix: Option<Key>,
+    },
     Split {
         time: String,
         speaker: SpeakerId,
@@ -2645,6 +2649,9 @@ impl Notice {
                 };
                 let saved = match edit {
                     SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
+                    SavedEdit::Date { saved, suffix } => {
+                        with_suffix(i18n::t_in(locale, *saved).to_owned(), *suffix)
+                    }
                     SavedEdit::Replaced { count, suffix, .. } => with_suffix(
                         i18n::plural_in(locale, i18n::PluralKey::MeetingReplaceSaved, *count),
                         *suffix,
@@ -6925,7 +6932,7 @@ impl MeetingView {
                     if view.date_value(cx) == sent {
                         view.close_date(window, cx);
                     }
-                    Notice::Done(history::start_status(&outcome, Key::MeetingEditDateSaved))
+                    history::date_notice(&outcome, Key::MeetingEditDateSaved)
                 }
                 Err(e) => Notice::failed(Key::MeetingFailureDate, &e),
             },
@@ -11619,14 +11626,19 @@ mod tests {
         let before = start();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
         let chosen = day.and_hms_opt(9, 30, 0).unwrap();
+        let later = day.and_hms_opt(11, 0, 0).unwrap();
         window
             .update(cx, |view, window, cx| {
                 view.open_date(window, cx);
-                let (field, _) = view.date_edit.as_ref().unwrap();
-                field.clone().update(cx, |field, cx| {
+                let field = view.date_edit.as_ref().unwrap().0.clone();
+                field.update(cx, |field, cx| {
                     field.set_date_time(Some(chosen), window, cx);
                 });
                 view.submit_date(window, cx);
+                // Picked while the first date is being saved.
+                field.update(cx, |field, cx| {
+                    field.set_date_time(Some(later), window, cx);
+                });
             })
             .unwrap();
         cx.run_until_parked();
@@ -11636,12 +11648,24 @@ mod tests {
         assert_eq!(local(start().0), chosen);
         window
             .update(cx, |view, window, cx| {
-                assert!(view.date_edit.is_none());
-                assert!(view.data.as_ref().unwrap().meeting.started_at_known);
-                view.replay_edit(false, window, cx);
+                assert_eq!(view.date_value(cx), Some(later), "the form keeps it");
+                view.submit_date(window, cx);
             })
             .unwrap();
         cx.run_until_parked();
+        assert_eq!(local(start().0), later);
+        for earlier in [Some(chosen), None] {
+            window
+                .update(cx, |view, window, cx| {
+                    assert!(view.date_edit.is_none());
+                    view.replay_edit(false, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if let Some(earlier) = earlier {
+                assert_eq!(local(start().0), earlier);
+            }
+        }
         assert_eq!(start(), before);
     }
 

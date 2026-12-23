@@ -73,14 +73,20 @@ pub(super) struct FieldEdit {
     restore: Value,
 }
 
-/// What to say about a saved date: `saved`, unless more has to be known.
-pub(super) fn start_status(outcome: &ops::StartOutcome, saved: Key) -> Key {
-    let kept = outcome
-        .recording_kept
-        .then_some(Key::MeetingEditDateSavedKept);
-    saved_transcript::unfinished(&outcome.followup_warnings)
-        .or(kept)
-        .unwrap_or(saved)
+/// What to say about a saved date: `saved` or that the recording is kept, and
+/// then what the save left unfinished.
+pub(super) fn date_notice(outcome: &ops::StartOutcome, saved: Key) -> Notice {
+    Notice::Saved {
+        edit: SavedEdit::Date {
+            saved: if outcome.recording_kept {
+                Key::MeetingEditDateSavedKept
+            } else {
+                saved
+            },
+            suffix: saved_transcript::unfinished(&outcome.followup_warnings),
+        },
+        refresh_failed: false,
+    }
 }
 
 fn changed() -> Error {
@@ -201,7 +207,6 @@ impl FieldEdit {
             })
             .map(|title| (Value::Title(title), None));
         }
-        let mut date = None;
         ops::with_index_checked(
             lib,
             || self.check(lib, id),
@@ -216,7 +221,8 @@ impl FieldEdit {
                         index.upsert_meeting(tx, &meeting)?;
                     }
                     (Scope::Start, Value::Start(start)) => {
-                        date = Some(ops::set_meeting_start(tx, index, data_dir, id, start)?);
+                        let date = ops::set_meeting_start(tx, index, data_dir, id, start)?;
+                        return Ok((Value::Start(start.clone()), Some(date)));
                     }
                     (Scope::Action(action), Value::Action(previous)) => {
                         // Summary regeneration preserves user-edited statuses.
@@ -270,7 +276,7 @@ impl FieldEdit {
                     }
                     _ => return Err(changed()),
                 }
-                Ok((self.scope.load(lib, id)?, date))
+                Ok((self.scope.load(lib, id)?, None))
             },
         )
     }
@@ -445,13 +451,11 @@ impl MeetingView {
                 from.pop();
                 match result {
                     Ok((current, vector_err)) => {
-                        let mut base = replay_status(redo);
-                        if let (Operation::Fields(edit), Some((current, date))) =
+                        let mut date = None;
+                        if let (Operation::Fields(edit), Some((current, outcome))) =
                             (&mut step.operation, current)
                         {
-                            if let Some(date) = &date {
-                                base = start_status(date, base);
-                            }
+                            date = outcome;
                             // Replaying a field write can assign a new timestamp.
                             for other in from.iter_mut().chain(to.iter_mut()) {
                                 if let Operation::Fields(other) = &mut other.operation
@@ -475,8 +479,11 @@ impl MeetingView {
                         if recheck {
                             view.state.update(cx, |state, cx| state.refresh_recheck(cx));
                         }
+                        let base = replay_status(redo);
                         if vector_err.is_some() || recheck {
                             view.finish_vector_refresh(vector_err, SavedEdit::Message(base), cx)
+                        } else if let Some(date) = date {
+                            date_notice(&date, base)
                         } else {
                             Notice::Done(base)
                         }
@@ -606,6 +613,23 @@ mod tests {
     };
     use broscribe_core::queue::{Queue, RECORD_PROVISIONAL_KIND};
     use broscribe_core::schema::{ProcessingStatus, Source, TitleSource};
+
+    #[test]
+    fn an_unfinished_save_is_added_to_what_happened_to_the_date() {
+        let outcome = ops::StartOutcome {
+            meeting_id: MeetingId::random(),
+            started_at: broscribe_core::schema::now(),
+            delete_after: None,
+            recording_kept: true,
+            followup_warnings: vec!["meeting_save_incomplete"],
+        };
+        let notice = date_notice(&outcome, Key::MeetingEditDateSaved);
+        assert!(notice.succeeded(), "it has its Undo");
+        let text = notice.text_in(Locale::EnUs, None, None, None);
+        for key in [Key::MeetingEditDateSavedKept, Key::MeetingVoiceIncomplete] {
+            assert!(text.contains(i18n::t_in(Locale::EnUs, key)), "{text}");
+        }
+    }
 
     #[test]
     fn undo_of_a_date_goes_back_to_what_the_write_replaced() {
