@@ -11,7 +11,7 @@
 //!   textual filters go on stdin only). A meeting is listed once; one whose transcript
 //!   matched shows its best utterance snippet. Transcript pages hold
 //!   utterances, so one load reads at most [`TRANSCRIPT_PAGES_PER_LOAD`] of
-//!   them.
+//!   them; a refresh reads every page behind the list again.
 //! - Each read can be cancelled: a newer search, a refresh or quitting sets
 //!   its flag, which stops it between pages and kills its CLI child; its
 //!   result is never applied.
@@ -135,6 +135,9 @@ pub struct MeetingSearch {
     page_failed: bool,
     index_missing: bool,
     metadata_count: usize,
+    /// Transcript pages behind the list, which a refresh reads again. Kept
+    /// when a refresh fails to read them.
+    transcript_pages: usize,
     transcript_matches: BTreeMap<MeetingId, TranscriptMatch>,
     recording_sessions: BTreeMap<MeetingId, String>,
     /// Why the last read listed no transcript matches (or not all of
@@ -234,6 +237,7 @@ impl MeetingSearch {
         self.query = query;
         self.query_id += 1;
         self.transcript_error = None;
+        self.transcript_pages = 0;
         self.error = None;
         self.page_failed = false;
         self.index_missing = false;
@@ -253,10 +257,12 @@ impl MeetingSearch {
     /// listed meetings belong to an earlier query (a superseded first read
     /// of this one), it is a first read ([`Load::Search`]) itself.
     pub fn refresh(&mut self) -> PageJob {
-        let (load, want) = if self.lists_current_query() {
-            (Load::Refresh, self.results.len().max(self.sizes.meetings))
-        } else {
+        let (load, want) = if !self.lists_current_query() {
             (Load::Search, self.sizes.meetings)
+        } else if self.transcript_pages > 0 {
+            (Load::Refresh, self.results.len())
+        } else {
+            (Load::Refresh, self.results.len().max(self.sizes.meetings))
         };
         self.job(
             load,
@@ -306,6 +312,7 @@ impl MeetingSearch {
             matched,
             want,
             replace,
+            transcript_pages: self.transcript_pages,
             sizes: self.sizes,
             cancel,
         }
@@ -350,6 +357,11 @@ impl MeetingSearch {
                         self.index_missing,
                     )
                 });
+                if !batch.replace {
+                    self.transcript_pages += batch.transcript_pages;
+                } else if batch.transcript_error.is_none() {
+                    self.transcript_pages = batch.transcript_pages;
+                }
                 if batch.replace {
                     self.results = batch.hits;
                     self.metadata_count = batch.metadata;
@@ -503,6 +515,8 @@ pub struct PageBatch {
     /// Transcript snippets for meetings listed from their metadata.
     snippets: Vec<(MeetingId, TranscriptMatch)>,
     metadata: usize,
+    /// Transcript pages read.
+    transcript_pages: usize,
     index_missing: bool,
     recording_sessions: BTreeMap<MeetingId, String>,
     next: Option<Next>,
@@ -519,6 +533,7 @@ impl PageBatch {
             hits: Vec::new(),
             snippets: Vec::new(),
             metadata: 0,
+            transcript_pages: 0,
             index_missing: false,
             recording_sessions: BTreeMap::new(),
             next: None,
@@ -550,6 +565,9 @@ pub struct PageJob {
     /// New meetings to read before stopping (unless everything is read).
     want: usize,
     replace: bool,
+    /// Transcript pages behind the listed meetings, read again to replace
+    /// them.
+    transcript_pages: usize,
     sizes: PageSizes,
     cancel: Arc<AtomicBool>,
 }
@@ -600,6 +618,7 @@ impl PageJob {
             mut matched,
             mut want,
             mut replace,
+            transcript_pages,
             sizes,
             cancel,
             ..
@@ -619,7 +638,8 @@ impl PageJob {
             cancel: &cancel,
         };
         for _ in 0..=STALE_RESTARTS {
-            match reader.collect(from.clone(), &mut listed, &mut matched, want) {
+            let replay = if replace { transcript_pages } else { 0 };
+            match reader.collect(from.clone(), &mut listed, &mut matched, want, replay) {
                 Ok(mut collected) => {
                     let retry_more = load == Load::More;
                     if collected.transcript_error.is_some() && !retry_more {
@@ -631,6 +651,7 @@ impl PageJob {
                         hits: collected.hits,
                         snippets: collected.snippets,
                         metadata: collected.metadata,
+                        transcript_pages: collected.transcript_pages,
                         index_missing: false,
                         recording_sessions,
                         next: collected.next,
@@ -756,6 +777,8 @@ struct Collected {
     /// `hits[..metadata]` came from meeting (title, tags, participants)
     /// pages, which are read before any transcript page.
     metadata: usize,
+    /// Transcript pages read, not counting a failed one.
+    transcript_pages: usize,
 }
 
 impl Collected {
@@ -794,8 +817,10 @@ impl Reader<'_> {
         self.query.has_summary != Some(false) || hit.row.import_kind.is_meeting()
     }
 
-    /// Pages from `from` until `want` new meetings are read, everything is
-    /// read, or [`TRANSCRIPT_PAGES_PER_LOAD`] transcript pages were read.
+    /// Pages from `from`: first the `replay` transcript pages a replaced
+    /// list came from, then until `want` new meetings are read, everything
+    /// is read, or [`TRANSCRIPT_PAGES_PER_LOAD`] further transcript pages
+    /// were read.
     /// A transcript page the CLI fails to read (other than for a cursor or
     /// a cancel) ends the read there: what was read before it is returned
     /// with `transcript_error`, and the failed page as `next`.
@@ -805,19 +830,21 @@ impl Reader<'_> {
         listed: &mut BTreeSet<MeetingId>,
         matched: &mut BTreeSet<MeetingId>,
         want: usize,
+        replay: usize,
     ) -> Result<Collected, Step> {
         let mut hits = Vec::new();
         let mut snippets = Vec::new();
         // Transcript matches whose meeting the filters exclude.
         let mut excluded = BTreeSet::new();
-        let mut transcript_pages = 0;
+        let mut transcript_pages = 0usize;
         let mut metadata = 0;
         let mut next = Some(from);
         let mut read_meetings = self.index.meeting_page_reader(self.query);
         while let Some(step) = next.take() {
-            let transcript_spent = matches!(step, Next::Transcript(_))
-                && transcript_pages == TRANSCRIPT_PAGES_PER_LOAD;
-            if hits.len() >= want || transcript_spent {
+            let further = transcript_pages.checked_sub(replay);
+            if further
+                .is_some_and(|further| hits.len() >= want || further == TRANSCRIPT_PAGES_PER_LOAD)
+            {
                 next = Some(step);
                 break;
             }
@@ -845,7 +872,6 @@ impl Reader<'_> {
                     }
                 }
                 Next::Transcript(after) => {
-                    transcript_pages += 1;
                     match self.transcript_page(
                         after.as_deref(),
                         listed,
@@ -854,7 +880,10 @@ impl Reader<'_> {
                         &mut hits,
                         &mut snippets,
                     ) {
-                        Ok(next_step) => next_step,
+                        Ok(next_step) => {
+                            transcript_pages += 1;
+                            next_step
+                        }
                         Err(TranscriptStep::Stale) => return Err(Step::Stale),
                         Err(TranscriptStep::Cancelled) => return Err(Step::Cancelled),
                         Err(TranscriptStep::Fatal(message)) => return Err(Step::Failed(message)),
@@ -867,6 +896,7 @@ impl Reader<'_> {
                                 next: Some(Next::Transcript(after)),
                                 transcript_error: Some(cause),
                                 metadata,
+                                transcript_pages,
                             });
                         }
                     }
@@ -879,6 +909,7 @@ impl Reader<'_> {
             next,
             transcript_error: None,
             metadata,
+            transcript_pages,
         })
     }
 
@@ -1413,6 +1444,68 @@ mod tests {
             assert!(argv.iter().all(|a| !a.contains("--limit")), "{argv:?}");
             assert!(!argv[0].contains("--cursor"));
             assert!(argv[1].contains("--cursor c2"));
+        }
+
+        /// A fake CLI that answers each transcript page with one of
+        /// `meetings`, logging its argv; while `stale` is set, the next
+        /// continuation takes it and fails as stale.
+        fn one_meeting_per_page(
+            dir: &Path,
+            lib: &Library,
+            meetings: Vec<MeetingId>,
+            stale: Arc<AtomicBool>,
+        ) -> CliRunner {
+            let args_path = dir.join("search-args");
+            crate::test_support::fake_runner(lib.root().into(), move |req, _| {
+                let joined = req.full_joined();
+                crate::test_support::append_log_line(&args_path, &joined);
+                let cursor = joined.split("--cursor c").nth(1);
+                if cursor.is_some() && stale.swap(false, Ordering::SeqCst) {
+                    return Err(CliError::answered(CURSOR_STALE, "changed"));
+                }
+                let page = cursor.map_or(0, |c| c.trim().parse::<usize>().unwrap());
+                let mut reply = serde_json::json!({"results":[
+                    {"meeting_id":meetings[page],"snippet":format!("**orbit** {page}")}
+                ]});
+                if page + 1 < meetings.len() {
+                    reply["next_cursor"] = format!("c{}", page + 1).into();
+                }
+                Ok(reply)
+            })
+        }
+
+        #[test]
+        fn a_refresh_keeps_every_transcript_page() {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = library(dir.path());
+            let meetings: Vec<_> = (0..9)
+                .map(|i| index_meeting(&lib, &format!("Weekly {i}"), i, Source::Import))
+                .collect();
+            let stale = Arc::new(AtomicBool::new(false));
+            let cli = one_meeting_per_page(dir.path(), &lib, meetings.clone(), stale.clone());
+            let mut search = MeetingSearch::with_page_sizes(sizes(1, 1));
+            let job = search.start(text_query("orbit"));
+            run(&mut search, job, &lib, &cli);
+            for _ in 1..7 {
+                let job = search.more().unwrap();
+                run(&mut search, job, &lib, &cli);
+            }
+            assert_eq!(ids(&search), meetings[..7]);
+            let revision = search.revision();
+            for _ in 0..2 {
+                let job = search.refresh();
+                run(&mut search, job, &lib, &cli);
+                assert_eq!(ids(&search), meetings[..7]);
+                assert_eq!(search.revision(), revision, "nothing to redraw");
+            }
+            assert_eq!(argv(dir.path()).len(), 7 + 2 * 7);
+
+            // A continuation that starts over reads as far, plus its page.
+            stale.store(true, Ordering::SeqCst);
+            let job = search.more().unwrap();
+            run(&mut search, job, &lib, &cli);
+            assert_eq!(ids(&search), meetings[..8]);
+            assert!(search.has_more());
         }
 
         #[test]
