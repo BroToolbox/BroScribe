@@ -968,7 +968,7 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
     let rows = summaries
         .into_iter()
         .map(|summary| {
-            let (voice_samples, enrolled) = match lib.voiceprint_summary(&summary.id) {
+            let (voice_samples, enrolled) = match ops::voiceprint_summary(lib, &summary.id) {
                 Ok((owner, count, has_enrollment)) if owner == summary.id => {
                     (count, summary.is_self && has_enrollment)
                 }

@@ -141,6 +141,7 @@ pub use review::{
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};
+pub use review_voice_files::voiceprint_summary;
 pub use short_review::{
     BulkDismiss, ShortReviewOutcome, ShortReviewPreview, ShortReviewTarget, dismiss_short_reviews,
     preview_short_reviews,

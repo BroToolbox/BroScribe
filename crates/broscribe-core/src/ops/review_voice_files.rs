@@ -133,6 +133,8 @@ impl<K: Eq + Hash, V> LruMap<K, V> {
 }
 
 static CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<Voiceprints>)>> = Mutex::new(LruMap::new());
+type Summary = (PersonId, usize, bool);
+static SUMMARY_CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<Summary>)>> = Mutex::new(LruMap::new());
 static KEPT_CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<Kept>)>> = Mutex::new(LruMap::new());
 static PERSON_NAME_CACHE: Mutex<LruMap<PathBuf, (Stamp, Arc<str>)>> = Mutex::new(LruMap::new());
 static IDENTITY_PROFILE_CACHE: Mutex<LruMap<(PathBuf, String), IdentityProfileEntry>> =
@@ -178,6 +180,17 @@ pub(super) fn read(lib: &Library, person: &PersonId) -> Result<Arc<Voiceprints>>
         Some(|| Arc::new(Voiceprints::empty(person.clone()))),
         |_| Ok(Arc::new(lib.load_voiceprints(person)?)),
     )
+}
+
+/// [`Library::voiceprint_summary`], read again only once the file changed.
+pub fn voiceprint_summary(lib: &Library, person: &PersonId) -> Result<Summary> {
+    let summary = read_cached(
+        &SUMMARY_CACHE,
+        lib.person_dir(person).join(paths::VOICEPRINTS_JSON),
+        Some(|| Arc::new((person.clone(), 0, false))),
+        |_| Ok(Arc::new(lib.voiceprint_summary(person)?)),
+    )?;
+    Ok((*summary).clone())
 }
 
 pub(super) fn read_person_name(lib: &Library, person: &PersonId) -> Result<Arc<str>> {
@@ -314,6 +327,53 @@ mod tests {
         assert_eq!(*read(&lib, &person).unwrap(), prints);
         fs::remove_file(path).unwrap();
         assert!(read(&lib, &person).unwrap().embeddings.is_empty());
+    }
+
+    #[test]
+    fn a_summary_follows_every_change_of_the_voice_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let person = PersonId::parse("p-001236").unwrap();
+        let summary = || voiceprint_summary(&lib, &person);
+        assert_eq!(summary().unwrap(), (person.clone(), 0, false));
+        let path = lib.person_dir(&person).join(paths::VOICEPRINTS_JSON);
+        let mut prints = Voiceprints::empty(person.clone());
+        for count in 1..=2 {
+            prints.embeddings.push(Voiceprint {
+                id: format!("synthetic-{count}"),
+                model: "synthetic-model".into(),
+                dim: 2,
+                vector_b64: encode_vector(&[1.0, 0.0]),
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Enrollment,
+                    meeting_id: None,
+                    sha256: Some("ab".repeat(32)),
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_track: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: now(),
+            });
+            lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+            assert_eq!(summary().unwrap(), (person.clone(), count, true));
+        }
+        // An unchanged file is not opened again.
+        #[cfg(unix)]
+        if Stamp::of(&path).is_some() {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(summary().unwrap(), (person.clone(), 2, true));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Forgotten.
+        fs::remove_file(path).unwrap();
+        assert_eq!(summary().unwrap(), (person.clone(), 0, false));
     }
 
     #[test]
