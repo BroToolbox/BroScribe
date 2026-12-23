@@ -94,7 +94,8 @@ fn run_with(
         let saved = choice.is_some();
         // Only the data directory's config changes: no library is opened
         // or created.
-        Config::update(ctx.data_dir(), move |config| {
+        Config::update(ctx.data_dir(), |config| {
+            ctx.check_request_cancelled()?;
             if let Some(choice) = choice {
                 config.set_audio_check(choice);
             }
@@ -363,7 +364,7 @@ mod tests {
             save,
             handling,
             get_pair,
-            move |_| measurement,
+            move |_, _| measurement,
         )
     }
 
@@ -373,7 +374,7 @@ mod tests {
         save: bool,
         handling: Option<EchoHandlingArg>,
         get_pair: impl FnMut(Option<&str>) -> Result<(DeviceDetails, DeviceDetails)>,
-        measure: impl FnOnce(Option<&str>) -> Result<Value>,
+        measure: impl FnOnce(&mut Ctx<'_>, Option<&str>) -> Result<Value>,
     ) -> (Result<()>, String) {
         use broscribe_platform::fakes::{
             FakeAutostart, FakeBrowserLauncher, FakePaths, FakeProcessProbe,
@@ -423,7 +424,7 @@ mod tests {
             None,
             &mut out,
             &mut err,
-            |ctx| run_with(ctx, save, handling, get_pair, |_, mic| measure(mic)),
+            |ctx| run_with(ctx, save, handling, get_pair, measure),
         );
         (result, String::from_utf8(out).unwrap())
     }
@@ -641,7 +642,7 @@ mod tests {
             true,
             None,
             |mic| device_pair(&system, mic),
-            |mic| {
+            |_, mic| {
                 assert_eq!(mic, Some("usb-mic"));
                 let mut value = report(12.5.into(), (-30.0).into());
                 value["device_id"] = "usb-mic".into();
@@ -680,11 +681,32 @@ mod tests {
             true,
             None,
             |mic| device_pair(&system, mic),
-            |_| Ok(report(12.5.into(), (-30.0).into())),
+            |_, _| Ok(report(12.5.into(), (-30.0).into())),
         );
         assert_eq!(result.unwrap_err().code(), "invalid_input");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!dir.path().join("library").exists());
+    }
+
+    #[test]
+    fn a_check_cancelled_while_it_measures_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = seed(dir.path());
+        let (result, _) = invoke_with(
+            dir.path(),
+            broscribe_platform::fakes::FakeMicCapture::new(16_000),
+            true,
+            None,
+            |_| Ok(pair()),
+            |ctx, _| {
+                ctx.request_cancel = Some(Arc::new(true.into()));
+                Ok(report(12.5.into(), (-30.0).into()))
+            },
+        );
+        assert_eq!(result.unwrap_err().code(), "cancelled");
+        let config = broscribe_core::config::Config::load(&dir.path().join("data")).unwrap();
+        assert_eq!(config.audio_checks, previous.audio_checks);
+        assert!(config.setup.completed_steps.is_empty());
     }
 
     #[test]
@@ -699,7 +721,7 @@ mod tests {
             true,
             Some(EchoHandlingArg::ResidueGating),
             |mic| device_pair(&system, mic),
-            |mic| {
+            |_, mic| {
                 assert_eq!(mic, None);
                 Ok(report(12.5.into(), (-30.0).into()))
             },
