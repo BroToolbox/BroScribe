@@ -58,6 +58,18 @@ fn unmerge(lib: &Library, group: &str) -> Result<UngroupOutcome> {
     })
 }
 
+/// One `speakers merge --auto` turn over meeting `MA`.
+pub(super) fn auto_group(lib: &Library, thresholds: Option<&Thresholds>) -> AutoGroupOutcome {
+    let entries = [(None, mid(MA))];
+    let mut turn = lib
+        .write(|tx| auto_group_meetings_batch(tx, &entries, MODEL, thresholds, false))
+        .unwrap();
+    match turn.items.pop() {
+        Some(AutoGroupBatchItem::Ok(outcome, _)) => outcome,
+        _ => panic!("not grouped: {:?}", turn.fatal),
+    }
+}
+
 #[test]
 fn identity_conflict_group_hides_member_note_and_restores_its_state() {
     let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
@@ -160,10 +172,7 @@ fn identity_conflict_grouping_checks_the_members_lines() {
         m.utterance_people = vec![entry(&m.segments[1], BIA)];
         let (_tmp, lib) = setup(people(), vec![m]);
         if automatic {
-            let out = with_index(&lib, |tx, idx| {
-                auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto_thresholds()))
-            })
-            .unwrap();
+            let out = auto_group(&lib, Some(&auto_thresholds()));
             assert_eq!(out.groups_added, 1);
         } else {
             assert_eq!(merge(&lib, 1, &[2]).unwrap().group.kept, sid(1));
@@ -578,10 +587,7 @@ fn merges_refuse_what_the_invariants_forbid() {
     })
     .unwrap();
     assert_eq!(unmerge(&lib, "G5").unwrap_err().code(), "library_busy");
-    let skipped = with_index(&lib, |tx, idx| {
-        auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto_thresholds()))
-    })
-    .unwrap();
+    let skipped = auto_group(&lib, Some(&auto_thresholds()));
     assert!(skipped.skipped.is_some() && skipped.groups_added == 0);
 }
 
@@ -600,10 +606,7 @@ fn the_paired_microphone_track_is_never_grouped() {
     ];
     let (_tmp, lib) = setup(people(), vec![m]);
     assert_eq!(merge(&lib, 1, &[2]).unwrap_err().code(), "invalid_input");
-    let out = with_index(&lib, |tx, idx| {
-        auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto_thresholds()))
-    })
-    .unwrap();
+    let out = auto_group(&lib, Some(&auto_thresholds()));
     assert_eq!(out.groups_added, 0);
 }
 
@@ -890,12 +893,7 @@ fn automatic_grouping_suggestions_and_separations() {
         ],
     );
     let (_tmp, lib) = setup(people(), vec![m]);
-    let run = |t: &Thresholds| {
-        with_index(&lib, |tx, idx| {
-            auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(t))
-        })
-        .unwrap()
-    };
+    let run = |t: &Thresholds| auto_group(&lib, Some(t));
     // No auto_merge: nothing is grouped; suggestions need merge.
     let only_merge = Thresholds {
         merge: Some(0.5),
@@ -1022,10 +1020,7 @@ fn a_kept_speaker_is_never_named_as_someone_a_member_rejected() {
         };
         assert_eq!(weak(&lib), 1);
         if automatic {
-            let out = with_index(&lib, |tx, idx| {
-                auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto_thresholds()))
-            })
-            .unwrap();
+            let out = auto_group(&lib, Some(&auto_thresholds()));
             assert_eq!(out.groups_added, 1);
         } else {
             assert_eq!(merge(&lib, 2, &[9]).unwrap().group.kept, sid(2));

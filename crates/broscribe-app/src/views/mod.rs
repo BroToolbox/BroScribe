@@ -259,7 +259,8 @@ mod error_copy_tests {
             "Couldn't rename the meeting. The title is empty. Your title is still in the field."
         );
         // "Generation failed: {e}" (3.4: "generate", not "write")
-        let summary = super::generate::generation_failure(
+        let summary = super::generate::generation_failure_in(
+            crate::i18n::Locale::EnUs,
             &GenerationTarget::Summary,
             "synthetic provider refused the request",
         );
@@ -267,7 +268,8 @@ mod error_copy_tests {
             summary,
             "Couldn't generate the summary. Synthetic provider refused the request."
         );
-        let template = super::generate::generation_failure(
+        let template = super::generate::generation_failure_in(
+            crate::i18n::Locale::EnUs,
             &GenerationTarget::Template {
                 id: "notes".into(),
                 name: "Meeting notes".into(),

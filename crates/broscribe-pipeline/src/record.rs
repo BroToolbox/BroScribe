@@ -130,9 +130,10 @@ pub(crate) fn echo_report_json(echo: &EchoReport) -> Result<serde_json::Value> {
     serde_json::to_value(echo).map_err(|e| Error::Internal(format!("serialize echo report: {e}")))
 }
 
-/// [`analyze_tracks`] with Me evidence the caller snapshot before the
-/// analysis, so its publication can check it ([`MeEvidence::still_current`]).
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
+/// Analyzes already aligned common-rate tracks. No disk mutation or library lock.
+/// `me` is the evidence the caller snapshot before the analysis, so its
+/// publication can check it ([`MeEvidence::still_current`]).
+#[allow(clippy::too_many_arguments)] // Explicit track inputs keep the analysis boundary allocation-free.
 pub(crate) fn analyze_tracks_with(
     env: &Env<'_>,
     mic: &[f32],

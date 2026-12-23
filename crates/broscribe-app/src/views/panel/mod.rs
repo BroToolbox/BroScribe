@@ -12040,16 +12040,33 @@ mod tests {
             cx.run_until_parked();
         };
 
-        // Baseline: Ok disk, 0 dropped frames.
-        h.event(cx, with_health(0, 10_000_000_000, DiskLevel::Ok));
-        draw(&h, cx);
-        announcer.clear();
+        for compact in [true, false] {
+            h.act(cx, |panel, _, cx| {
+                panel.compact = compact;
+                cx.notify();
+            });
+            // Baseline: Ok disk, 0 dropped frames.
+            h.event(cx, with_health(0, 10_000_000_000, DiskLevel::Ok));
+            draw(&h, cx);
+            announcer.clear();
 
-        // Dropped frames increment and disk free space ticks down while still Ok:
-        // neither is live, so zero announcements.
-        h.event(cx, with_health(120, 9_500_000_000, DiskLevel::Ok));
-        draw(&h, cx);
-        assert!(announcer.take().is_empty());
+            // Dropped frames increment and disk free space ticks down while still Ok:
+            // neither is live, so zero announcements.
+            h.event(cx, with_health(120, 9_500_000_000, DiskLevel::Ok));
+            draw(&h, cx);
+            assert!(announcer.take().is_empty());
+            if compact {
+                let tree = cx
+                    .update_window(h.window.into(), |_, window, cx| {
+                        crate::ui::a11y_tree::draw_and_read(window, cx)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    tree.read(tree.find("track-dropped-0")),
+                    ("Label", "120 audio frames lost before saving")
+                );
+            }
+        }
 
         // Disk transitions to Warning: Alert announces once.
         h.event(cx, with_health(240, 2_500_000_000, DiskLevel::Warning));

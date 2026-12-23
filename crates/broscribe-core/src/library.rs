@@ -3449,12 +3449,14 @@ mod tests {
         assert!(receipt.is_file());
         assert!(dir.is_dir());
         assert!(lib.write(|_| Ok(())).is_err());
-        let deleted = crate::lifecycle::confirm_delete_meeting(
+        let deleted = crate::lifecycle::delete_meeting_with_actions(
             &lib,
             &Probe(1),
             &opts,
             &meeting.id,
-            plan.preview_confirmation.as_deref().unwrap(),
+            Some(plan.preview_confirmation.as_deref().unwrap()),
+            crate::lifecycle::DeleteActionChoice::default(),
+            || Ok(()),
         )
         .unwrap();
         assert_eq!(deleted.state, crate::lifecycle::DeleteState::Deleted);

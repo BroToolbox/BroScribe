@@ -448,9 +448,7 @@ pub enum GenerationFailure {
 impl GenerationFailure {
     fn text_in(&self, locale: Locale, target: &GenerationTarget) -> String {
         match self {
-            Self::Refused { error, provider } => {
-                refusal_text_in(locale, error, target, Some(provider))
-            }
+            Self::Refused { error, provider } => refusal_text_in(locale, error, target, provider),
             Self::Stored(stored) => generation_failure_in(
                 locale,
                 target,
@@ -477,11 +475,6 @@ impl Phase {
     }
 }
 
-/// What a refusal of the queueing command means to the user.
-pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
-    refusal_text_in(Locale::EnUs, e, target, None)
-}
-
 // Enrich uses the shared preview token. Template runs report a consent
 // refusal instead. Only interpret preview_changed in the submit context.
 fn approval_changed(error: &CliError, target: &GenerationTarget) -> bool {
@@ -490,11 +483,12 @@ fn approval_changed(error: &CliError, target: &GenerationTarget) -> bool {
             && error.code == broscribe_core::confirmation::CHANGED_CODE)
 }
 
+/// What a refusal of the queueing command means to the user.
 fn refusal_text_in(
     locale: Locale,
     e: &CliError,
     target: &GenerationTarget,
-    provider: Option<&str>,
+    provider: &str,
 ) -> String {
     match e.code.as_str() {
         "library_busy" => match target {
@@ -510,32 +504,24 @@ fn refusal_text_in(
         _ if approval_changed(e, target) => {
             i18n::t_in(locale, Key::FeedbackCauseProviderChanged).to_owned()
         }
-        "consent_required" => match provider {
-            Some(provider) => generation_failure_in(
+        "consent_required" => generation_failure_in(
+            locale,
+            target,
+            &i18n::fmt_in(
                 locale,
-                target,
-                &i18n::fmt_in(
-                    locale,
-                    Key::FeedbackGenerationProviderOff,
-                    &[("provider", provider)],
-                ),
+                Key::FeedbackGenerationProviderOff,
+                &[("provider", provider)],
             ),
-            None => i18n::t_in(locale, Key::FeedbackGenerationConsent).to_owned(),
-        },
+        ),
         _ => generation_failure_in(locale, target, &e.user_text_in(locale)),
     }
 }
 
-/// English compatibility helper for callers that already have a safe cause.
-pub fn generation_failure(target: &GenerationTarget, cause: &str) -> String {
-    generation_failure_in(
-        Locale::EnUs,
-        target,
-        crate::generation::generation_recovery(cause, target.kind()),
-    )
-}
-
-fn generation_failure_in(locale: Locale, target: &GenerationTarget, cause: &str) -> String {
+pub(super) fn generation_failure_in(
+    locale: Locale,
+    target: &GenerationTarget,
+    cause: &str,
+) -> String {
     let what = match target {
         GenerationTarget::Summary => {
             i18n::t_in(locale, Key::FeedbackGenerationSummaryFailed).to_owned()
@@ -3862,7 +3848,8 @@ mod tests {
 
         let busy = CliError::answered("library_busy", "x");
         assert!(
-            refusal_text(&busy, &GenerationTarget::Summary).contains("already being generated")
+            refusal_text_in(Locale::EnUs, &busy, &GenerationTarget::Summary, "Synthetic")
+                .contains("already being generated")
         );
     }
 
@@ -3878,7 +3865,7 @@ mod tests {
         );
         for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
             assert_eq!(
-                refusal_text_in(locale, &approved, &template, Some("Synthetic")),
+                refusal_text_in(locale, &approved, &template, "Synthetic"),
                 i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
             );
             let changed = broscribe_core::Error::ConsentRequired(
@@ -3886,7 +3873,7 @@ mod tests {
             );
             let changed = CliError::answered(changed.code(), changed.to_string());
             assert_eq!(
-                refusal_text_in(locale, &changed, &template, Some("Synthetic")),
+                refusal_text_in(locale, &changed, &template, "Synthetic"),
                 i18n::t_in(locale, Key::FeedbackCauseProviderChanged)
             );
             let stored = GenerationFailure::Stored(format!(

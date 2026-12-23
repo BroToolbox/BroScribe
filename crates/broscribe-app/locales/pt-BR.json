@@ -2643,7 +2643,6 @@
   "feedback.generation.choose_again": "A lista de modelos foi atualizada. Escolha um modelo novamente.",
   "feedback.generation.choose_model": "Nenhum modelo foi configurado para {provider}. Escolha um modelo.",
   "feedback.generation.choose_provider": "Escolha um provedor para gerar o resultado.",
-  "feedback.generation.consent": "Ative o provedor e aceite os termos antes de usá-lo.",
   "feedback.generation.default": "padrão do provedor",
   "feedback.generation.deleted": "A reunião foi excluída.",
   "feedback.generation.elapsed": "Tempo decorrido",

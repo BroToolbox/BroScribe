@@ -2700,7 +2700,6 @@
   "feedback.generation.choose_again": "The model list was refreshed. Choose a model again.",
   "feedback.generation.choose_model": "{provider} has no configured model. Choose one.",
   "feedback.generation.choose_provider": "Choose a provider to generate.",
-  "feedback.generation.consent": "Turn on this provider and agree to its terms before using it.",
   "feedback.generation.default": "provider default",
   "feedback.generation.deleted": "Its meeting was deleted.",
   "feedback.generation.elapsed": "Elapsed time",

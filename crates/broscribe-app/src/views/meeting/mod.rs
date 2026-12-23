@@ -10841,10 +10841,18 @@ mod tests {
         // Naming the group Bia keeps it whole: no refresh.
         let (_dir, lib) = library_with(&m);
         lib.write(|tx| tx.save_person(&bia)).unwrap();
+        crate::views::retention_fixtures::due_recording(&lib, &m.id);
         let fence = SpeakerFence::of(&m);
         let naming =
             name_speaker_and_queue(&lib, &m.id, sid(3), bia.id.as_str(), MODEL, &fence).unwrap();
         assert_eq!(naming.speaker_id, sid(1), "the member names its group");
+        let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].key.split_once("/explicit/").unwrap().0,
+            format!("{}/S1/{}/{MODEL}", m.id, bia.id)
+        );
+        assert_eq!(jobs[0].input["speaker_id"], "S1");
         assert!(naming.separated.is_empty());
         assert!(refresh_jobs(&lib).is_empty());
         assert!(ops::is_grouped_member(
@@ -11731,6 +11739,9 @@ mod tests {
             assert!(!calendar(&mut visual), "closed from {place:?}");
             assert_eq!(view.read_with(&visual, |v, cx| v.date_value(cx)), picked);
         }
+        let mut primary = visual.update(kit::painted_primary_actions);
+        primary.retain(|id| id.starts_with("date-"));
+        assert_eq!(primary, ["date-save"]);
         visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);

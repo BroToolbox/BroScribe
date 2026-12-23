@@ -421,11 +421,6 @@ impl StartupFailure {
         };
         i18n::t_in(locale, key)
     }
-
-    /// What the user can do about it. Nothing here was changed or replaced.
-    pub fn guidance(&self) -> &'static str {
-        self.guidance_in(Locale::EnUs)
-    }
 }
 
 impl std::fmt::Display for StartupFailure {
@@ -1001,7 +996,7 @@ mod tests {
             let failure = StartupFailure::new(stage, Some("/synthetic/private".into()));
             assert_eq!(failure.title(), heading, "{stage:?}");
             assert_eq!(failure.detail(), cause, "{stage:?}");
-            assert_eq!(failure.guidance(), recovery, "{stage:?}");
+            assert_eq!(failure.guidance_in(Locale::EnUs), recovery, "{stage:?}");
             assert_eq!(failure.to_string(), format!("{heading}. {cause}"));
             let report = failure.support_report();
             assert!(report.contains(recovery));

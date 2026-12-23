@@ -1103,7 +1103,7 @@ impl Shared {
     }
 
     /// Publishes a notification. Only actionable ones (meeting opens,
-    /// integration re-auth; asks are kept by `ask_to_record`) stay in
+    /// integration re-auth; asks are kept by `insert_ask_prompt`) stay in
     /// `pending_notifications`; action-less notices with no meeting
     /// ("Recording stopped", failures) are fire-and-forget, and the app
     /// keeps them until the user dismisses them.
@@ -1581,20 +1581,13 @@ impl Daemon {
 
     /// Asks the user whether to record (detection policy `ask`); the answer
     /// arrives as `notification.action` (`record` / `ignore`).
-    pub fn ask_to_record(&self, params: RecordStartParams) -> String {
-        let (id, notification, untitled) = self.build_ask_prompt(&params);
-        if self.insert_ask_prompt(&id, params, notification, untitled) {
-            self.shared.launch_accessory();
-        }
-        id
-    }
-
+    ///
     /// Revalidates that `params.app` is still in `DetectState::Asking` (and no
     /// recording started) under `s.detector → s.pending` before inserting the
     /// prompt. Serializes delayed `spawn_blocking` prompt publication with
     /// concurrent `reload` / `poll` / `ignore` transitions so an `AskExpired`
     /// can never be overtaken by a stale prompt.
-    pub(crate) fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
+    pub fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
         let (id, notification, untitled) = self.build_ask_prompt(&params);
         let inserted = {
             let detector = lock(&self.shared.detector);
@@ -6854,25 +6847,24 @@ pub(crate) mod tests {
     async fn pending_asks_replay_oldest_first_with_their_caption() {
         let tmp = tempfile::tempdir().unwrap();
         let daemon = daemon(tmp.path(), Arc::new(Engine::default()));
-        daemon.set_detector(zoom_in_meeting());
-        let first = daemon.ask_to_record(RecordStartParams {
+        let first = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("zoom".into()),
             title: Some("Synthetic orbit review".into()),
             ..Default::default()
         });
-        let duplicate = daemon.ask_to_record(RecordStartParams {
+        let duplicate = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("zoom".into()),
             title: Some("Synthetic duplicate".into()),
             ..Default::default()
         });
-        let second = daemon.ask_to_record(RecordStartParams {
+        let second = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("teams".into()),
             title: Some("Synthetic sprint review".into()),
             ..Default::default()
         });
-        assert_eq!(first, "ask-zoom");
+        assert_eq!(first.as_deref(), Some("ask-zoom"));
         assert_eq!(duplicate, first);
-        assert_eq!(second, "ask-teams");
+        assert_eq!(second.as_deref(), Some("ask-teams"));
         let events = daemon.subscription_snapshot();
         let Event::State(state) = &events[0] else {
             panic!("snapshot begins with state")
@@ -6886,7 +6878,7 @@ pub(crate) mod tests {
             asks.iter()
                 .map(|notice| notice.id.as_str())
                 .collect::<Vec<_>>(),
-            [first, second]
+            ["ask-zoom", "ask-teams"]
         );
         assert_eq!(
             asks[0].body,
@@ -7579,7 +7571,7 @@ pub(crate) mod tests {
         })
         .await;
         let mut events = d.subscribe();
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         let outcome = d
             .handle(Request::new(Call::NotificationAction {
                 notification_id: ask,
@@ -8306,7 +8298,7 @@ pub(crate) mod tests {
 
         d.shared
             .remind_calendar(notice("calendar-reminder-c"), None, reminder(valid));
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         assert_eq!(pending(), std::slice::from_ref(&ask));
         d.shared
             .remind_calendar(notice("calendar-reminder-d"), None, reminder(valid));
@@ -8488,7 +8480,7 @@ pub(crate) mod tests {
             d.shared.checking_audio.load(Ordering::Acquire)
         })
         .await;
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         let outcome = d
             .handle(Request::new(Call::NotificationAction {
                 notification_id: ask,
@@ -14669,7 +14661,7 @@ pub(crate) mod tests {
         d.expire_prompt("zoom");
         assert!(d.state().pending_notifications.is_empty());
 
-        // Before a delayed `ask_to_record` task runs, policy reloads to `off`.
+        // Before a delayed `ask_to_record_if_asking` task runs, policy reloads to `off`.
         write_config(tmp.path(), "[detect.policies]\nzoom = \"off\"\n");
         d.reload_detection().await.unwrap();
         assert_eq!(

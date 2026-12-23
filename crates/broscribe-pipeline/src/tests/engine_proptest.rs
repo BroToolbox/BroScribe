@@ -1733,10 +1733,24 @@ impl EngineHarness {
         let result = if preview_confirm {
             let Some(token) = preview_token.as_deref() else {
                 // Preview was blocked/pending — still verify remember_delete_refusal doesn't violate invariants.
-                let _ = lifecycle::remember_delete_refusal(&self.lib, &self.probe, &opts, &id);
+                let _ = lifecycle::remember_delete_refusal_checked(
+                    &self.lib,
+                    &self.probe,
+                    &opts,
+                    &id,
+                    || Ok(()),
+                );
                 return None;
             };
-            lifecycle::confirm_delete_meeting(&self.lib, &self.probe, &opts, &id, token)
+            lifecycle::delete_meeting_with_actions(
+                &self.lib,
+                &self.probe,
+                &opts,
+                &id,
+                Some(token),
+                lifecycle::DeleteActionChoice::default(),
+                || Ok(()),
+            )
         } else {
             lifecycle::delete_meeting(&self.lib, &self.probe, &opts, &id)
         };
@@ -2873,8 +2887,16 @@ fn delete_meeting_keeps_and_reports_replaced_roster_without_ledger() {
     let opts = h.delete_options();
     let preview = lifecycle::delete_plan(&h.lib, &h.probe, &opts, &meeting.id).unwrap();
     let token = preview.preview_confirmation.as_deref().unwrap();
-    let report =
-        lifecycle::confirm_delete_meeting(&h.lib, &h.probe, &opts, &meeting.id, token).unwrap();
+    let report = lifecycle::delete_meeting_with_actions(
+        &h.lib,
+        &h.probe,
+        &opts,
+        &meeting.id,
+        Some(token),
+        lifecycle::DeleteActionChoice::default(),
+        || Ok(()),
+    )
+    .unwrap();
 
     assert_eq!(fs::read(&roster).unwrap(), replacement);
     assert_eq!(report.state, DeleteState::Deleted);

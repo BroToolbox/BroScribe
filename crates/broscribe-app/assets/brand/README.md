@@ -6,8 +6,8 @@ generated.
 
 - `src/tile-hero.svg`, `src/tile-hero-dark.svg`: the Bro face `logo` tile
   (light fading `#ffffff` → `#ede8fb` with `#dcd4f2` rim and dark eyes/text;
-  dark `#24212e` with `#3a3548` rim and `#be8fff` mouth), converted to paths
-  by `render_brand`.
+  dark `#24212e` with `#3a3548` rim and `#be8fff` mouth), which `render_brand`
+  draws into the app icons.
 - `src/tile-glyph.svg`: the app-icon tile below 24 pixels, where the face
   no longer reads: the waveform in brand violet on the Lavender tile (D29).
 - `src/waveform.svg`, `src/status-*.svg`, `src/visor-smile.svg`,
@@ -37,7 +37,7 @@ It writes, from the same sources, each system's own format:
 App icons use the waveform tile below 24 pixels and the Bro face `logo` tile from 24
 up (D29). The square status icons centre each state's drawing at one scale for
 all three states; the macOS menu-bar images share a 24×18-point canvas across
-all three states (with `menubar-idle.svg` centred and recording/paused
+all three states (with `src/menubar-idle.svg` centred and recording/paused
 leaving room for the dot or bars), so neighbouring icons never shift.
 
 ## Theme colours

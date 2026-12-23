@@ -2,7 +2,7 @@
 //! for: cards and inset boxes, the selected sidebar pill, active accent fills,
 //! the soft fills and edges of each state, what an AI provider wrote, people's
 //! hues, the recording mark and meters, find highlights, the visor, the Bro
-//! face tile and the shadows of cards, pills and the primary button.
+//! face tile and the shadows of cards and the primary button.
 //!
 //! The values come from `palette_gen.rs`, which
 //! `scripts/palette.py --theme-json` writes from the design

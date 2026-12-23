@@ -289,10 +289,12 @@ async fn socket_subscription_replays_pending_prompts() {
     #[cfg(not(unix))]
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let prompt = d.ask_to_record(RecordStartParams {
-        app: Some("synthetic-app".into()),
-        ..Default::default()
-    });
+    let prompt = d
+        .ask_to_record_if_asking(RecordStartParams {
+            app: Some("synthetic-app".into()),
+            ..Default::default()
+        })
+        .unwrap();
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let listener = broscribe_platform_native::ipc::Listener::bind(&data).unwrap();
@@ -754,7 +756,7 @@ async fn record_helper_sample_is_private_scoped_and_refuses_active_tap() {
 async fn record_pending_prompts_clear_after_action_and_account_recovery() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let first = d.ask_to_record(Default::default());
+    let first = d.ask_to_record_if_asking(Default::default()).unwrap();
     assert_eq!(d.state().pending_notifications.len(), 1);
     d.handle(Request::new(Call::NotificationAction {
         notification_id: first,

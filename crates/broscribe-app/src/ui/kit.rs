@@ -1,6 +1,6 @@
 //! The BroScribe design system's components, built from GPUI elements and
 //! the theme: badges, status lines, tag chips, confirmation boxes, the level
-//! meter, the visor and the mascot. They only style; ids, roles and spoken
+//! meter, the visor and the Bro face. They only style; ids, roles and spoken
 //! names stay with the callers (UI26: a state is always words and a role,
 //! never colour alone). Pending lines update their elapsed time while visible.
 

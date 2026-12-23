@@ -1156,8 +1156,15 @@ impl FullHarness {
                 };
                 if let Ok(plan) = lifecycle::delete_plan(&self.lib, &self.probe, &opts, &id)
                     && let Some(token) = plan.preview_confirmation.as_deref()
-                    && let Ok(report) =
-                        lifecycle::confirm_delete_meeting(&self.lib, &self.probe, &opts, &id, token)
+                    && let Ok(report) = lifecycle::delete_meeting_with_actions(
+                        &self.lib,
+                        &self.probe,
+                        &opts,
+                        &id,
+                        Some(token),
+                        lifecycle::DeleteActionChoice::default(),
+                        || Ok(()),
+                    )
                 {
                     self.assert_left_in_place(&report.left_in_place, &ctx);
                     if report.state == DeleteState::Deleted {
