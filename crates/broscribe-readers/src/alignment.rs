@@ -3,8 +3,8 @@
 use crate::captions::{folded_name, normalize_name};
 use crate::{CaptionEvent, RosterMember};
 use broscribe_core::schema::{
-    Assignment, Participant, Person, Speaker, Strength, Voiceprint, VoiceprintKind,
-    VoiceprintOrigin, VoiceprintSource, now, voiceprint_id,
+    Assignment, Person, Speaker, Strength, Voiceprint, VoiceprintKind, VoiceprintOrigin,
+    VoiceprintSource, now, voiceprint_id,
 };
 use broscribe_core::{MeetingId, PersonId, SpeakerId};
 use std::collections::{BTreeMap, HashSet};
@@ -298,27 +298,6 @@ pub fn match_person<'a>(
             })
             .collect(),
     )
-}
-
-/// Unknown captions create a separate name-only person, explicitly for review.
-/// The caller allocates a collision-checked id and commits under its write lock.
-pub struct CaptionPerson {
-    pub person: Person,
-    pub participant: Participant,
-    pub needs_review: bool,
-}
-pub fn new_caption_person(id: PersonId, name: &str) -> CaptionPerson {
-    let name = normalize_name(name);
-    CaptionPerson {
-        person: Person::new(id.clone(), name.clone()),
-        participant: Participant {
-            name: Some(name),
-            person_id: Some(id),
-            evidence: vec!["captions".into()],
-            ..Participant::default()
-        },
-        needs_review: true,
-    }
 }
 
 /// Does not override confirmed assignments or remembered rejections.
