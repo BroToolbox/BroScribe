@@ -36,31 +36,36 @@ impl Moment {
 }
 
 /// The choice to search by keywords only, inside both search fields so that
-/// it can be made before typing. Only a search server would get the words, so
-/// it shows only while one is in use.
+/// it can be made before typing. It shows while the words could go to a
+/// search server, and while it is on, to turn it off.
 pub(crate) fn keywords_only_toggle(
     id: &'static str,
+    in_meetings: bool,
     state: &Entity<AppState>,
     cx: &App,
 ) -> Option<kit::Button> {
-    if !state.read(cx).searches_remotely() {
+    let on = state.read(cx).keywords_only(cx);
+    if !on && !state.read(cx).searches_remotely() {
         return None;
     }
-    let on = state.read(cx).keywords_only(cx);
-    let label = i18n::t(Key::SearchKeywordsOnly, cx);
+    let (icon, hint) = if on {
+        (IconName::Lock, Key::SearchKeywordsOnlyOn)
+    } else {
+        (IconName::LockOpen, Key::SearchKeywordsOnlyOff)
+    };
     let state = state.clone();
     Some(
         kit::Button::new(id)
             .debug_selector(move || id.into())
-            .icon(IconName::Lock)
+            .icon(icon)
             .ghost()
             .xsmall()
             .selected(on)
             .toggled(on)
-            .accessibility_label(label)
-            .tooltip(label)
+            .accessibility_label(i18n::t(Key::SearchKeywordsOnly, cx))
+            .tooltip(i18n::t(hint, cx))
             .on_click(move |_, _, cx| {
-                state.update(cx, |state, cx| state.set_keywords_only(!on, cx));
+                state.update(cx, |state, cx| state.toggle_keywords_only(in_meetings, cx));
             }),
     )
 }

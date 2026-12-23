@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::state::{AppEvent, AppState, Route};
 use crate::ui::MainWindow;
+use crate::views::library::LibraryPlace;
 use crate::views::search::{DEBOUNCE, SearchEvent, SearchView};
 
 pub struct Surface {
@@ -40,6 +41,9 @@ impl Surface {
                 }
             }),
             cx.subscribe_in(state, window, |shell, _, event: &AppEvent, window, cx| {
+                if let AppEvent::ForgetSearches { in_meetings } = event {
+                    Self::forget_searches(shell, *in_meetings, window, cx);
+                }
                 if let AppEvent::OpenMatchedMeetingLine {
                     id,
                     segment,
@@ -77,6 +81,31 @@ impl Surface {
             if !self.view.read(cx).toolbar_focused(window) {
                 self.view.read(cx).focus_handle().focus(window, cx);
             }
+        }
+    }
+
+    fn forget_searches(
+        shell: &mut MainWindow,
+        in_meetings: bool,
+        window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) {
+        for history in [&mut shell.back, &mut shell.forward] {
+            history.retain(|entry| !matches!(entry.route, Route::Search { .. }));
+            let places = history.iter_mut().filter_map(|entry| entry.list.as_mut());
+            places
+                .chain(&mut shell.last_meetings_place)
+                .for_each(LibraryPlace::forget_text);
+        }
+        if in_meetings {
+            shell.search.pending = None;
+            shell
+                .toolbar_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            shell
+                .library
+                .update(cx, |view, cx| view.clear_text(window, cx));
         }
     }
 

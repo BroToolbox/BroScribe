@@ -692,6 +692,8 @@ struct Shown {
     index_missing: bool,
     transcript_error: Option<TranscriptError>,
     more: bool,
+    /// What the keywords-only button shows.
+    search_privacy: (bool, bool),
 }
 
 #[derive(Default, PartialEq)]
@@ -910,7 +912,7 @@ pub(crate) struct LibraryPlace {
     position: ListPosition,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ListPosition {
     offset: Point<Pixels>,
     anchor: Option<ScrollAnchor>,
@@ -925,6 +927,13 @@ struct ScrollAnchor {
 }
 
 impl LibraryPlace {
+    /// The place without its text, from the top of that longer list.
+    pub(crate) fn forget_text(&mut self) {
+        if !std::mem::take(&mut self.filters.text).trim().is_empty() {
+            self.position = ListPosition::default();
+        }
+    }
+
     pub(crate) fn replace_deleted_selection(&mut self, deleted: &MeetingId, list: &LibraryView) {
         if self.selected.as_ref() == Some(deleted) {
             self.selected = list.selected_id.clone();
@@ -1521,6 +1530,13 @@ impl LibraryView {
             .update(cx, |state, cx| state.search_meetings(query, cx));
     }
 
+    pub(crate) fn clear_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_results = false;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.search_now(cx);
+    }
+
     fn retry_search(&mut self, cx: &mut Context<Self>) {
         if self.filters(cx).query() == *self.state.read(cx).search().query() {
             self.pending_search = None;
@@ -1661,6 +1677,7 @@ impl LibraryView {
             search.has_more(),
         );
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
+        let search_privacy = (state.searches_remotely(), state.keywords_only(cx));
         let locale = i18n::locale(cx);
         let locale_changed = self
             .shown
@@ -1679,6 +1696,7 @@ impl LibraryView {
                 && shown.index_missing == search.index_missing()
                 && shown.transcript_error.as_ref() == transcript_error
                 && shown.more == more
+                && shown.search_privacy == search_privacy
         });
         let rebuild = self.now != now
             || waiting_changed
@@ -1694,6 +1712,7 @@ impl LibraryView {
             index_missing: search.index_missing(),
             transcript_error: transcript_error.cloned(),
             more,
+            search_privacy,
         });
         let now_selected =
             self.selected.and_then(|row| self.rows.get(row)) == Some(&LibraryRow::Now);
@@ -2135,10 +2154,7 @@ impl LibraryView {
         }
         match event.keystroke.key.as_str() {
             "escape" if !self.search_input.read(cx).value().is_empty() => {
-                self.focus_results = false;
-                self.search_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.search_now(cx);
+                self.clear_text(window, cx);
             }
             "escape" | "down" | "enter" => {
                 if self.pending_search.is_some() {

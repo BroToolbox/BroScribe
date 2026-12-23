@@ -349,6 +349,11 @@ pub enum AppEvent {
         segment: u32,
         snippet: String,
     },
+    /// Drop the searches typed anywhere but in the Meetings field
+    /// (`in_meetings`) or the toolbar's.
+    ForgetSearches {
+        in_meetings: bool,
+    },
     PreviewPeopleMerge(broscribe_core::ops::PersonPair),
     ReviewCountChanged(usize),
     LibraryChanged(Changes),
@@ -1176,24 +1181,45 @@ impl AppState {
         &self.search
     }
 
-    /// Whether searching by meaning sends the words to a server.
+    /// Whether searching by meaning sends the words to another computer.
     pub fn searches_remotely(&self) -> bool {
+        use broscribe_core::provider_address::{loopback_host, parse_provider_address};
         self.config
-            .provider(&self.config.profile.text_embedding)
-            .is_some_and(|provider| provider.is_consented())
+            .provider(self.config.profile.text_embedding.trim())
+            .filter(|provider| provider.is_consented())
+            .and_then(|provider| parse_provider_address(provider.base_url.as_deref()?).ok())
+            .is_some_and(|address| !loopback_host(address.host))
     }
 
-    /// The user chose to search by keywords only. It has effect only while
-    /// the choice is offered, so a local model keeps searching by meaning.
+    /// The user chose to search by keywords only. While on, no search leaves
+    /// this computer, whatever the settings read here say about the model.
     pub fn keywords_only(&self, cx: &App) -> bool {
-        self.searches_remotely() && crate::ui_state::keywords_only(cx)
+        crate::ui_state::keywords_only(cx)
     }
 
+    /// Changed in the Meetings field (`in_meetings`) or the toolbar's.
     /// Searches read the choice as they start, so the listed ones run again.
-    pub fn set_keywords_only(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// Turned off, only the words in that field stay: all others may have
+    /// been typed to stay on this computer, so they are forgotten.
+    pub fn toggle_keywords_only(&mut self, in_meetings: bool, cx: &mut Context<Self>) {
+        let on = !self.keywords_only(cx);
         crate::ui_state::remember_keywords_only(on, cx);
         if self.search.query().text.is_some() {
-            self.rerun_search_if_visible(cx);
+            if on || in_meetings {
+                self.rerun_search_if_visible(cx);
+            } else {
+                let query = self.search.query().clone();
+                self.search_meetings(
+                    SearchQuery {
+                        text: None,
+                        ..query
+                    },
+                    cx,
+                );
+            }
+        }
+        if !on {
+            cx.emit(AppEvent::ForgetSearches { in_meetings });
         }
         cx.notify();
     }
