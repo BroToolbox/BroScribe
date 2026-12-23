@@ -485,6 +485,61 @@ fn only_the_same_audio_goes_with_a_removed_hint() {
     }
 }
 
+/// A sample can also sound like nobody Ana's other recordings hold. One Keep
+/// answers both checks, or neither.
+#[test]
+fn one_keep_answers_both_checks_of_a_sample_or_neither() {
+    let mut m = mixed_meeting();
+    let mut sources = vec![source(&m, VoiceprintKind::Confirmation, 60.0, 70.0)];
+    for id in [MB, MC, MD] {
+        let mut elsewhere = source(&m, VoiceprintKind::Confirmation, 0.0, 2.0);
+        elsewhere.meeting_id = Some(mid(id));
+        sources.push(elsewhere);
+    }
+    let (_tmp, lib) = library(&m, &sources);
+    let ana = pid(ANA);
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&ana)?;
+        prints.embeddings[0].vector_b64 = schema::encode_vector(&basis(1));
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let shown = || {
+        let sound = identity_checks(&lib, None, &config)
+            .unwrap()
+            .sample_outliers;
+        let saved = check_saved_voices(&lib, None, MODEL).unwrap().samples;
+        let saved = saved.into_iter().find(|s| s.sample_id == "vp-00").unwrap();
+        let saved = SampleOutlierDecision {
+            person_id: ana.clone(),
+            sample_id: saved.sample_id,
+            revision: saved.revision.unwrap(),
+        };
+        [sound[0].decision(), saved]
+    };
+    let keep = |decisions: &[SampleOutlierDecision]| {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, _| {
+                keep_sample(tx, decisions, &config)
+            })
+        })
+    };
+    let kept = || identity_checks::read_kept(&lib, &ana).unwrap().len();
+
+    let old = shown();
+    give_line(&mut m, 7, BIA);
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    assert_eq!(old[0], shown()[0]);
+    assert!(keep(&old).is_err());
+    assert_eq!(kept(), 0);
+    let mut undo = keep(&shown()).unwrap().1.unwrap();
+    assert_eq!(kept(), 2);
+    undo.replay(&lib, false).unwrap();
+    assert_eq!(kept(), 0);
+}
+
 #[test]
 fn reopening_a_kept_saved_voice_leaves_other_models_alone() {
     let m = mixed_meeting();

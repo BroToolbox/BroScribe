@@ -12,7 +12,7 @@ use super::{
     review_voice_files::read_person_name, sample_of_speaker, transcript_edits as ranges,
 };
 use crate::{
-    Library, MeetingId, PersonId, Result, SpeakerId, WriteTx,
+    Library, MeetingId, PersonId, Result, SpeakerId,
     schema::{
         Assignment, Meeting, Speaker, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
     },
@@ -118,6 +118,9 @@ pub fn check_saved_voices_while(
             Err(error) if person.is_some() => return Err(error),
             Err(_) => out.unreadable_profiles += 1,
         }
+    }
+    if by_meeting.is_empty() {
+        return Ok(out);
     }
     let lookup = lib.meeting_lookup_tolerant()?;
     for (id, prints) in by_meeting {
@@ -303,31 +306,21 @@ fn seconds(ranges: &[[f64; 2]]) -> f64 {
     ranges.iter().map(|[a, b]| b - a).sum()
 }
 
-/// Keeps a sample with the doubt `decision` was shown. Reads only that sample
-/// and its meeting.
-pub(super) fn keep(
-    tx: &mut WriteTx<'_>,
+/// How keeping the doubt of `decision` is saved. Reads only that sample and
+/// its meeting.
+pub(super) fn kept_entry(
+    lib: &Library,
     decision: &SampleOutlierDecision,
     model: &str,
-) -> Result<()> {
-    let lib = tx.library().clone();
-    let person = &decision.person_id;
-    let (mut profile, prints) = load(&lib, person, model)?;
+) -> Result<(String, checks::KeptValue)> {
+    let (profile, prints) = load(lib, &decision.person_id, model)?;
     let print = prints.iter().find(|p| p.id == decision.sample_id);
     let print = print.ok_or_else(checks::sample_changed)?;
     let id = print.source.meeting_id.as_ref();
     let meeting = id.and_then(|id| lib.load_meeting_without_words(id).ok());
-    let meeting = meeting.map(scene);
-    let found = examine(meeting.as_ref(), &profile, print)?;
-    let shown = |f: &SavedVoice| f.revision.as_ref() == Some(&decision.revision);
-    let found = found.filter(shown).ok_or_else(checks::sample_changed)?;
-    if found.kept {
-        return Ok(());
+    let found = examine(meeting.map(scene).as_ref(), &profile, print)?;
+    if found.and_then(|f| f.revision).as_ref() != Some(&decision.revision) {
+        return Err(checks::sample_changed());
     }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    let (key, value) = checks::saved_voice_entry(print, &decision.revision);
-    profile.2.insert(key, value);
-    checks::write_kept(tx, person, &profile.2)
+    Ok(checks::saved_voice_entry(print, &decision.revision))
 }
