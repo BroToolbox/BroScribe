@@ -3271,6 +3271,10 @@ impl MeetingView {
                 if let Some((input, _)) = &this.rename {
                     update(input, Key::MeetingHeaderTitle);
                 }
+                if let Some((field, _)) = &this.date_edit {
+                    let name = i18n::t(Key::ImportDate, cx);
+                    field.update(cx, |field, cx| field.relabel(name, name, cx));
+                }
                 if let Some(edit) = &this.transcript_text_edit {
                     edit.textarea.update(cx, |input, cx| {
                         input.set_placeholder(i18n::t(Key::MeetingLineText, cx), window, cx);
@@ -6762,8 +6766,15 @@ impl MeetingView {
             self.cancel_transcript_split_edit(window, cx);
         } else if self.rename.is_some() && self.rename_form_focus.contains_focused(window, cx) {
             self.cancel_rename(window, cx);
-        } else if self.date_edit.is_some() && self.date_form_focus.contains_focused(window, cx) {
-            self.close_date(window, cx);
+        } else if let Some(field) = self.date_edit.as_ref().map(|(field, _)| field.clone())
+            && self.date_form_focus.contains_focused(window, cx)
+        {
+            // An open calendar closes first, back to its button.
+            if field.update(cx, |field, cx| field.close(window, cx)) {
+                field.focus_handle(cx).focus(window, cx);
+            } else {
+                self.close_date(window, cx);
+            }
         } else if self.tag_open && self.tag_input.read(cx).focus_handle(cx).is_focused(window) {
             self.close_tag(window, cx);
         } else if find_focused && self.transcript_menu.is_none() {
@@ -6879,7 +6890,7 @@ impl MeetingView {
     /// be saved as it is while it is only the file's: that confirms it.
     fn date_draft(&self, cx: &App) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         use chrono::TimeZone as _;
-        let value = self.date_edit.as_ref()?.0.read(cx).date_time_value(cx)?;
+        let value = self.date_value(cx)?;
         if Some(value) == self.shown_start() {
             let meeting = &self.data.as_ref()?.meeting;
             return (!meeting.started_at_known).then_some(meeting.started_at);
@@ -6888,10 +6899,16 @@ impl MeetingView {
         Some(start.fixed_offset())
     }
 
+    /// The day and time in the open field, whether or not it can be saved.
+    fn date_value(&self, cx: &App) -> Option<chrono::NaiveDateTime> {
+        self.date_edit.as_ref()?.0.read(cx).date_time_value(cx)
+    }
+
     fn submit_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(start) = self.date_draft(cx) else {
             return;
         };
+        let sent = self.date_value(cx);
         let id = self.meeting_id.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         self.run_reversible_write(
@@ -6902,9 +6919,12 @@ impl MeetingView {
             window,
             cx,
             move |lib, _| edit_start(lib, &data_dir, &id, start),
-            |view, result, window, cx| match result {
+            move |view, result, window, cx| match result {
                 Ok(outcome) => {
-                    view.close_date(window, cx);
+                    // A date picked while this one was saved stays.
+                    if view.date_value(cx) == sent {
+                        view.close_date(window, cx);
+                    }
                     Notice::Done(history::start_status(&outcome, Key::MeetingEditDateSaved))
                 }
                 Err(e) => Notice::failed(Key::MeetingFailureDate, &e),
@@ -11623,6 +11643,61 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(start(), before);
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_calendar_then_the_date_form_and_returns_to_more(cx: &mut TestAppContext) {
+        let (_, app, _, _, _dir) = open_edited(cx, |meeting, _| {
+            meeting.source = broscribe_core::schema::Source::Import;
+        });
+        let (shell, window) = meeting_test_shell(cx, app, gpui::size(px(1400.), px(900.)));
+        let view = shell.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| {
+            let keys = crate::ui::keymap::key_bindings(cx);
+            cx.bind_keys(keys);
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+        });
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
+        let picked = day.and_hms_opt(9, 30, 0);
+        view.update_in(&mut visual, |view, window, cx| {
+            view.open_date(window, cx);
+            let field = view.date_edit.as_ref().unwrap().0.clone();
+            field.update(cx, |field, cx| field.set_date_time(picked, window, cx));
+        });
+        let press = |visual: &mut gpui::VisualTestContext, key| {
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+            press_key(visual, key);
+            visual.run_until_parked();
+            visual.update(crate::ui::a11y_tree::draw_and_read);
+        };
+        let calendar = |visual: &mut gpui::VisualTestContext| {
+            view.read_with(visual, |view, cx| {
+                let (field, _) = view.date_edit.as_ref().expect("the date form");
+                field.read(cx).is_open(cx)
+            })
+        };
+        // As it opens, inside the calendar, and back on the date button with
+        // the calendar still open, where the page gets the key first.
+        for place in ["", "Next month", "Date, "] {
+            press(&mut visual, "enter");
+            assert!(place.is_empty() || kit::tab_to(&mut visual, place));
+            assert!(calendar(&mut visual), "open, with focus on {place:?}");
+            press(&mut visual, "escape");
+            assert!(!calendar(&mut visual), "closed from {place:?}");
+            assert_eq!(view.read_with(&visual, |v, cx| v.date_value(cx)), picked);
+        }
+        visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let named = |name: &str| tree.nodes.iter().any(|node| node.name.starts_with(name));
+        assert!(named("Data, ") && !named("Date, "));
+        press(&mut visual, "escape");
+        visual.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.date_edit.is_none());
+            assert!(view.delete_focus.is_focused(window), "focus is on More");
+        });
     }
 
     #[gpui::test]
