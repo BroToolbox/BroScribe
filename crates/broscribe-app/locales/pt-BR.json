@@ -3699,7 +3699,7 @@
   "tray.status.update_held": "Gravação desativada até a atualização ser mantida",
   "tray.status.update_recover": "Gravação desativada até a recuperação da atualização terminar",
   "tray.journal.library_mismatch": "Abra a biblioteca original para recuperar gravações",
-  "tray.journal.library_unknown": "Gravações mais antigas precisam de uma escolha nos controles de gravação",
+  "tray.journal.library_unknown": "Gravações mais antigas precisam de atenção nos controles de gravação",
   "tray.prompt.record": "Gravar",
   "tray.prompt.ignore": "Ignorar",
   "tray.update.keep_version": "Manter BroScribe {version}",

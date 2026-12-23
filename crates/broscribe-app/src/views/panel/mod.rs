@@ -1745,13 +1745,13 @@ pub enum SaveFailure {
     /// Its journal is damaged: kept untouched for repair, never retried
     /// (the agent refuses `record.retry`).
     Repair,
-    /// The journal cannot be queued in this library until the user resolves
-    /// library ownership (`unknown == true` for a legacy journal; `false` for
-    /// another library's journal). Never retried automatically.
+    /// The journal cannot be queued in this library: it names no library and
+    /// can only be discarded (`unknown == true`), or it belongs to another
+    /// library (`false`). Never retried automatically.
     LibraryBlocked { unknown: bool },
 }
 
-/// Whether `state` is the daemon's brief pre-enqueue adoption/recovery
+/// Whether `state` is the daemon's brief pre-enqueue recovery
 /// placeholder (`Retrying { attempts: 0, error: None }`), which projects as
 /// queued/waiting rather than an automatic failure retry or countdown.
 pub fn is_recovery_placeholder(state: &StoppedRecordingState) -> bool {
@@ -13682,7 +13682,7 @@ mod tests {
 
         // 2. Recovery placeholder Retrying { attempts: 0, error: None } shows
         //    "Waiting to save" (never "Retrying") and never starts the 1 Hz ticker.
-        let mut placeholder = stopped_entry("s-ph", Some("Adopted meeting"));
+        let mut placeholder = stopped_entry("s-ph", Some("Recovered meeting"));
         placeholder["state"] = json!({
             "phase": "retrying",
             "attempts": 0,

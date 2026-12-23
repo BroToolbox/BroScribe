@@ -2152,8 +2152,6 @@ impl RecordingPanel {
                     "legacy-journal-session",
                     i18n::fmt(Key::PanelJournalSession, &[("session", &target)], cx),
                 ));
-                spec.primary_action = false;
-                spec.irreversible = true;
                 Some(spec)
             },
             |_, _| true,

@@ -4484,7 +4484,6 @@ impl RecordingPanel {
                 Control::Title,
                 Control::Retry,
                 Control::Discard,
-                Control::ResolveJournal,
             ] {
                 row = row.children(self.status_for(control, session, cx));
             }

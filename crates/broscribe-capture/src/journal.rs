@@ -794,22 +794,16 @@ pub fn library_blocked(code: &str) -> bool {
 /// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
 /// whole manifest is rewritten on every change.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
-    write_manifest_bytes(dir, manifest, &mut false).map(|_| ())
+    write_manifest_bytes(dir, manifest).map(|_| ())
 }
 
-/// [`write_manifest`], returning `(bytes_written, sha256_hex)` and setting
-/// `*published = true` once the new `session.json` rename has completed
-/// (before the parent directory sync runs).
-fn write_manifest_bytes(
-    dir: &Path,
-    manifest: &SessionManifest,
-    published: &mut bool,
-) -> Result<(u64, String)> {
+/// [`write_manifest`], returning `(bytes_written, sha256_hex)`.
+fn write_manifest_bytes(dir: &Path, manifest: &SessionManifest) -> Result<(u64, String)> {
     let path = dir.join(MANIFEST_FILE);
     let bytes = serde_json::to_vec(manifest)
         .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
     let sha256 = broscribe_core::schema::sha256_hex(&bytes);
-    broscribe_core::fsutil::write_atomic_tracked(&path, &bytes, published)?;
+    broscribe_core::fsutil::write_atomic(&path, &bytes)?;
     Ok((bytes.len() as u64, sha256))
 }
 
@@ -1428,7 +1422,7 @@ impl JournalWriter {
             notes: Vec::new(),
             participants: Vec::new(),
         };
-        let (manifest_bytes, manifest_sha256) = write_manifest_bytes(&dir, &manifest, &mut false)?;
+        let (manifest_bytes, manifest_sha256) = write_manifest_bytes(&dir, &manifest)?;
         Ok(Self {
             dir,
             manifest,

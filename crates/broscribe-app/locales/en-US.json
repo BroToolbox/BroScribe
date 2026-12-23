@@ -3864,7 +3864,7 @@
   "tray.status.update_held": "Recording off until the update is kept",
   "tray.status.update_recover": "Recording off until update recovery finishes",
   "tray.journal.library_mismatch": "Open the original library to recover recordings",
-  "tray.journal.library_unknown": "Older recordings need a choice in recording controls",
+  "tray.journal.library_unknown": "Older recordings need attention in recording controls",
   "tray.prompt.record": "Record",
   "tray.prompt.ignore": "Ignore",
   "tray.update.keep_version": "Keep BroScribe {version}",

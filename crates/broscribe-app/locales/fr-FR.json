@@ -3699,7 +3699,7 @@
   "tray.status.update_held": "Enregistrement désactivé jusqu’à la confirmation de la mise à jour",
   "tray.status.update_recover": "Enregistrement désactivé jusqu’à la fin de la récupération de mise à jour",
   "tray.journal.library_mismatch": "Ouvrez la bibliothèque d’origine pour récupérer les enregistrements",
-  "tray.journal.library_unknown": "Des enregistrements plus anciens nécessitent un choix dans les contrôles d’enregistrement",
+  "tray.journal.library_unknown": "Des enregistrements plus anciens nécessitent votre attention dans les contrôles d’enregistrement",
   "tray.prompt.record": "Enregistrer",
   "tray.prompt.ignore": "Ignorer",
   "tray.update.keep_version": "Conserver BroScribe {version}",
