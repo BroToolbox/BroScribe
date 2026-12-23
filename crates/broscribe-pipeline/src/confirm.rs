@@ -4,8 +4,6 @@
 //! checks, VAD chunks and the confirmation-phrase check (plan §8 items 11,
 //! 13, 18). Inference only: call these before taking the library lock.
 
-use std::path::Path;
-
 use broscribe_core::identity;
 use broscribe_core::ops::ConfirmationSample;
 use broscribe_core::schema::Meeting;
@@ -15,7 +13,7 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::{MIN_CLEAN_S, embed_ranges};
-use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
+use crate::audio::{TARGET_RATE, TrackSource, slice_s};
 use crate::ranges::Range;
 
 /// Shortest enrollment chunk embedded.
@@ -484,7 +482,9 @@ pub(crate) fn decode_confirmation_track(
     crate::audio::decode_meeting_track(lib, decoders, meeting, source, checked).map(Some)
 }
 
-pub(crate) fn embed_confirmation_turns(
+/// One embedding per range of `turns` (meeting time), read from the samples of
+/// a track that starts at `offset_s`.
+pub fn embed_confirmation_turns(
     audio: &[f32],
     embedder: &dyn SpeakerEmbedder,
     turns: &[Range],
@@ -495,27 +495,6 @@ pub(crate) fn embed_confirmation_turns(
         .map(|(a, b)| ((a - offset_s).max(0.0), b - offset_s))
         .collect();
     embed_sample_ranges_with_offset(audio, embedder, &local, offset_s)
-}
-
-/// One embedding per range of the file at `path` (seconds); ranges shorter
-/// than 1.5 s or too short for the model are skipped. Used to enroll the
-/// user's voice from a recording (`setup --enroll-me`).
-pub fn embed_file_ranges(
-    decoders: &DecoderChain,
-    embedder: &dyn SpeakerEmbedder,
-    path: &Path,
-    ranges: &[(f64, f64)],
-) -> Result<Vec<ConfirmationSample>> {
-    let ranges: Vec<(f64, f64)> = ranges
-        .iter()
-        .copied()
-        .filter(|(a, b)| *a >= 0.0 && b - a >= MIN_CLEAN_S)
-        .collect();
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let audio = decode_16k(decoders, path)?;
-    embed_sample_ranges(&audio.samples, embedder, &ranges)
 }
 
 fn to_samples(embedded: Vec<(Range, Vec<f32>)>, offset_s: f64) -> Vec<ConfirmationSample> {

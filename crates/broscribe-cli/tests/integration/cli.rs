@@ -1191,6 +1191,46 @@ fn naming_a_speaker_ignores_a_replaced_reference_file() {
 }
 
 #[test]
+fn enrolling_from_a_meeting_refuses_a_replaced_reference_file() {
+    let f = Fixture::new();
+    let file = f.wav("call.wav");
+    let imported = f.json(&["import", file.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let enroll = || {
+        f.run(&[
+            "setup",
+            "--name",
+            "Robin Example",
+            "--enroll-me",
+            id,
+            "--range",
+            "0.5-4.5",
+        ])
+    };
+    let samples = || {
+        let lib = f.library();
+        let people = lib.list_people().unwrap();
+        let prints = people.iter().map(|p| lib.load_voiceprints(&p.id).unwrap());
+        prints.map(|p| p.embeddings.len()).sum::<usize>()
+    };
+    let original = std::fs::read(&file).unwrap();
+    let mut other = original.clone();
+    other[44..].reverse();
+    std::fs::write(&file, other).unwrap();
+    let (code, _, err) = enroll();
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(broscribe_core::ops::RECORDING_CHANGED),
+        "{err}"
+    );
+    assert_eq!(samples(), 0);
+    std::fs::write(&file, original).unwrap();
+    let (code, _, err) = enroll();
+    assert_eq!(code, 0, "{err}");
+    assert!(samples() > 0);
+}
+
+#[test]
 fn queue_work_runs_jobs_with_json_progress_and_status() {
     let f = Fixture::new();
     let id = import_one(&f, "q.wav");
