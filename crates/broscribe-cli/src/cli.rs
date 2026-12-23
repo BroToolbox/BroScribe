@@ -2389,10 +2389,10 @@ pub(crate) enum TranscriptCmd {
         /// Read `{"find":"…","replace":"…","whole_words"?: true}` from stdin (never in argv).
         #[arg(long, required = true)]
         spec_stdin: bool,
-        /// Count the matches and show the transcript's revision; change nothing.
+        /// Count the matches and show their revision; change nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Refuse unless the transcript is still at this `--dry-run` revision.
+        /// Make exactly the edits this `--dry-run` revision counted, or none.
         #[arg(long, value_name = "REVISION", conflicts_with = "dry_run")]
         expect: Option<String>,
     },

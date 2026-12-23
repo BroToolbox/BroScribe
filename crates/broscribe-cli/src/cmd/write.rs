@@ -541,7 +541,7 @@ pub(crate) fn replacement_preview(
     let plan = ops::plan_meeting_replacement(&meeting, find, replace, whole_words)?;
     let mut value = replacement_value(id, &plan);
     value["preview"] = json!(true);
-    value["revision"] = json!(broscribe_core::publication::transcript_revision(&meeting)?);
+    value["revision"] = json!(plan.revision(&meeting)?);
     Ok(value)
 }
 

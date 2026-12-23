@@ -25,6 +25,7 @@ use super::{
     effective_speaker, group_of, identity_checks, live_speaker, mark_generated_stale,
     sample_of_speaker, save_and_index, unique_weak_sample_id, validate_voiceprints_owner,
 };
+use crate::confirmation;
 use crate::index::Index;
 use crate::live_identity;
 use crate::names::{fold_search_text, folded_match_ranges, is_whole_word};
@@ -479,6 +480,13 @@ pub struct TextReplacement {
     pub skipped: usize,
 }
 
+impl TextReplacement {
+    /// What a preview hands out to confirm exactly these edits of `meeting`.
+    pub fn revision(&self, meeting: &Meeting) -> Result<String> {
+        confirmation::digest(&(&meeting.id, transcript_revision(meeting)?, &self.edits))
+    }
+}
+
 /// Longest word or phrase to find, and longest correction, in characters.
 const MAX_REPLACE_CHARS: usize = 200;
 
@@ -617,8 +625,8 @@ pub fn plan_meeting_replacement(
 }
 
 /// Corrects `find` to `with` in the whole transcript in one write, refused
-/// when the transcript is no longer at `revision`
-/// ([`transcript_revision`]).
+/// unless it makes the edits previewed as `revision`
+/// ([`TextReplacement::revision`]).
 #[allow(clippy::too_many_arguments)]
 pub fn replace_transcript_text(
     tx: &mut WriteTx<'_>,
@@ -631,12 +639,12 @@ pub fn replace_transcript_text(
     model: Option<&str>,
 ) -> Result<TextReplacement> {
     let meeting = tx.load_meeting(meeting_id)?;
-    if let Some(revision) = revision
-        && revision != transcript_revision(&meeting)?
-    {
-        return Err(Error::InvalidInput("the transcript changed; reload".into()));
-    }
     let plan = plan_meeting_replacement(&meeting, find, with, whole_words)?;
+    if let Some(revision) = revision
+        && revision != plan.revision(&meeting)?
+    {
+        return Err(confirmation::changed());
+    }
     if !plan.edits.is_empty() {
         edit_transcript_text(tx, index, meeting_id, &plan.edits, None, model)?;
     }
@@ -3573,7 +3581,8 @@ mod tests {
         assert!(plan_meeting_replacement(&before, " ", "Zé", true).is_err());
         assert!(plan_meeting_replacement(&before, "jose", " ", true).is_err());
 
-        let revision = transcript_revision(&before).unwrap();
+        let counted = plan_meeting_replacement(&before, "Jose", "Zé", true).unwrap();
+        let revision = counted.revision(&before).unwrap();
         let replace = |revision: &str| {
             super::super::with_index(&lib, |tx, idx| {
                 super::super::record_review_edit(tx, idx, "test", |tx, idx| {
@@ -3628,7 +3637,7 @@ mod tests {
         }
         assert!(plan_meeting_replacement(&odd, "go", &"a".repeat(201), true).is_err());
 
-        // The transcript is no longer the one that was read.
+        // The transcript is no longer the one that was previewed.
         assert!(replace(&revision).is_err());
         // What already reads "Zé" is not corrected again.
         let again = plan_meeting_replacement(&after, "ze", "Zé", true).unwrap();

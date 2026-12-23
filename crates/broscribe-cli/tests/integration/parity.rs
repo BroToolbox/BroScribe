@@ -3719,24 +3719,40 @@ fn transcript_replace_previews_checks_the_revision_and_undoes_in_the_session() {
     let (code, stale) = with(&["--expect"], Some(revision), "memo", "note");
     assert_eq!(
         (code, &stale["error"]["code"]),
-        (1, &json!("invalid_input"))
+        (1, &json!("preview_changed"))
     );
 
-    let call = |confirm: bool, revision: Option<&Value>| {
+    let edit = |find: &str, to: &str, whole_words: bool, revision: Option<&Value>| {
         let edit = json!({
-            "action": "replace_text", "meeting": id, "find": "planning", "replace": "Acorn",
-            "revision": revision, "confirm": confirm,
+            "action": "replace_text", "meeting": id, "find": find, "replace": to,
+            "whole_words": whole_words, "revision": revision, "confirm": revision.is_some(),
         });
         ("edit_meeting_session", json!({ "edit": edit }))
     };
-    let preview = f.mcp(vec![call(false, None)]).remove(0);
+    let call = |revision: Option<&Value>| edit("planning", "Acorn", true, revision);
+    // A preview confirms the edits it counted, not other words.
+    let [none, inside] = [("plann", true), ("plan", false)]
+        .map(|(find, whole)| f.mcp(vec![edit(find, "Acorn", whole, None)]).remove(0));
+    assert_eq!(none["result"]["matches"], 0);
+    let (none, inside) = (&none["result"]["revision"], &inside["result"]["revision"]);
+    for (find, to, whole_words, seen) in [
+        ("ship", "Acorn", true, none),
+        ("plan", "Acorn", true, inside),
+        ("plan", "Maple", false, inside),
+        ("memo", "Acorn", false, inside),
+    ] {
+        let (tool, other) = edit(find, to, whole_words, Some(seen));
+        assert_eq!(f.mcp_error(tool, other), "preview_changed", "{find}");
+    }
+    let preview = f.mcp(vec![call(None)]).remove(0);
     assert_eq!(preview["result"]["preview"], true);
     assert_eq!(preview["can_undo"], false);
     assert_eq!(first(), "We should ship the planning memo number 0");
-    let (tool, unseen) = call(true, None);
+    let (tool, mut unseen) = call(None);
+    unseen["edit"]["confirm"] = true.into();
     assert_eq!(f.mcp_error(tool, unseen), "invalid_input");
     let session = f.mcp(vec![
-        call(true, Some(&preview["result"]["revision"])),
+        call(Some(&preview["result"]["revision"])),
         ("get_transcript", json!({ "meeting_id": id })),
         (
             "edit_meeting_session",
