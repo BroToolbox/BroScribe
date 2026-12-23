@@ -45,9 +45,11 @@ that change `crates/`, `third_party/`, the Cargo files, `rust-toolchain.toml`,
 `.cargo/`, `scripts/linux-desktop/`, `scripts/docker-linux-test.sh` or the
 workflow itself, and on `workflow_dispatch`; never on
 `pull_request_target`. Its top-level permissions are empty. The `capture` job
-(`ubuntu-24.04-arm`, `contents: read`) checks out the exact commit as CI does
-and runs `scripts/linux-desktop/screenshots.sh`: the pinned desktop image, the
-app built from that commit, and ten screens of invented data captured without
+(`ubuntu-24.04-arm`, `contents: read`) checks out the exact commit as CI does,
+restores the shared Cargo registry cache and the Linux arm64 `target` cache that
+`ci.yml` saves on `main` pushes (no job in this workflow saves a cache; `comment`
+and `publish` restore none) and runs `scripts/linux-desktop/screenshots.sh`:
+the pinned desktop image, the app built from that commit, and ten screens of invented data captured without
 network (Today, Meetings, Meeting light/dark, People, Review, Search, Actions,
 Settings Privacy and Recording controls). It uploads only those ten PNGs and
 `manifest.json`; on a pull request

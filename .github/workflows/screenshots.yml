@@ -12,9 +12,12 @@
 # Supply-chain rules (as ci.yml and release.yml):
 # - Checkout is a plain `git fetch` of the exact commit; the job token reaches
 #   git only through masked GIT_CONFIG_* environment variables, never argv or
-#   git config. No caches.
-# - The only actions are GitHub's upload-artifact and download-artifact, pinned
-#   by full commit SHA (the same pins as release.yml).
+#   git config.
+# - `capture` restores the Cargo caches that ci.yml saves on `main` pushes. No
+#   job here saves a cache, and `comment` and `publish` restore none.
+# - The only actions are GitHub's cache/restore, upload-artifact and
+#   download-artifact, pinned by full commit SHA (the artifact pins are those
+#   of release.yml).
 # - Only `publish` has `contents: write` (pushes and manual runs on main in
 #   this repository). Only `comment` has `pull-requests: write` (same-repo pull
 #   requests only, under the `pull_request` trigger) and optionally reads
@@ -109,11 +112,42 @@ jobs:
           [[ "$(uname -m)" == aarch64 ]] || { echo "expected aarch64, got $(uname -m)" >&2; exit 1; }
           docker version --format '{{.Server.Version}}'
 
+      # The same steps and keys as the arm64 `linux` job in ci.yml (scripts/tests).
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/linux-cargo-cache/target
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-arm64-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-arm64-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-
+
+      - name: Normalize vendored GPUI mtimes for cache hits
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
+        run: python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$RUNNER_TEMP/linux-cargo-cache/target"
+
       - name: Capture the screenshots from invented data
         env:
           # Pull the pinned public image without inheriting the runner's registry login.
           DOCKER_CONFIG: ${{ runner.temp }}/docker-public
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "4"
+          BROSCRIBE_LINUX_CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry
+          BROSCRIBE_LINUX_TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target
           BROSCRIBE_SHOT_COMMIT: ${{ github.sha }}
         run: scripts/linux-desktop/screenshots.sh "$RUNNER_TEMP/screenshots" "$RUNNER_TEMP/screenshots-diagnostics"
 
