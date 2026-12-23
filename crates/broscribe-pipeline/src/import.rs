@@ -37,9 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages};
 use crate::audio::{CheckedFiles, decode_16k, file_sha256, hash_audio};
-use crate::finish::{
-    ShaLookupCache, audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path,
-};
+use crate::finish::{KnownMeetings, audio_ext, file_mtime, finish_meeting, title_from_path};
 use crate::recognition::JobProgress;
 
 pub use broscribe_core::import_files::MEDIA_EXTENSIONS;
@@ -397,25 +395,25 @@ fn import(
     completed: &mut Vec<MoveRecovery>,
     recover_interrupted_moves: bool,
 ) -> Result<ImportOutcome> {
-    import_with_sha_cache(
+    import_among(
         env,
         analysis,
         path,
         request,
         completed,
         recover_interrupted_moves,
-        None,
+        &mut KnownMeetings::default(),
     )
 }
 
-fn import_with_sha_cache(
+fn import_among(
     env: &Env<'_>,
     analysis: ImportAnalysis<'_, '_>,
     path: &Path,
     request: Request<'_>,
     completed: &mut Vec<MoveRecovery>,
     recover_interrupted_moves: bool,
-    mut sha_cache: Option<&mut ShaLookupCache>,
+    known: &mut KnownMeetings,
 ) -> Result<ImportOutcome> {
     if let Request::Resume(job, _) = &request {
         validate_resumable(job)?;
@@ -540,11 +538,7 @@ fn import_with_sha_cache(
             }
         }
     }
-    let existing = match sha_cache.as_deref_mut() {
-        Some(cache) => cache.find_meeting_by_sha(env.lib, &sha, bytes)?,
-        None => find_meeting_by_sha(env.lib, &sha, bytes)?,
-    };
-    if let Some(m) = existing {
+    if let Some(m) = known.find_by_sha(env.lib, &sha, bytes)? {
         if is_unfinished(env, &m)? {
             if !recover_interrupted_moves
                 && m.recording
@@ -612,7 +606,7 @@ fn import_with_sha_cache(
         bytes,
         handling,
         &resolved,
-        sha_cache,
+        known,
         &mut checked,
     );
     let mut result = if recover_interrupted_moves {
@@ -1226,7 +1220,7 @@ fn run_import(
     bytes: u64,
     handling: Handling,
     opts: &ImportOptions,
-    sha_cache: Option<&mut ShaLookupCache>,
+    known: &mut KnownMeetings,
     checked: &mut CheckedFiles,
 ) -> Result<ImportOutcome> {
     let started = Instant::now();
@@ -1317,11 +1311,7 @@ fn run_import(
         {
             return Err(Error::InvalidInput("setup session superseded".into()));
         }
-        let existing = match sha_cache {
-            Some(cache) => cache.find_meeting_by_sha(tx.library(), sha, bytes)?,
-            None => find_meeting_by_sha(tx.library(), sha, bytes)?,
-        };
-        if let Some(m) = existing {
+        if let Some(m) = known.find_by_sha(tx.library(), sha, bytes)? {
             return Ok(Err(m));
         }
         tx.clear_missing_participant_links(&mut meeting.participants)?;
@@ -3095,7 +3085,8 @@ fn settle_held_move(
         Err(e) => return Err(move_inspection_failed(&path, e)),
     };
     check_job_move(job, job_dir, &j, &path)?;
-    let published = find_meeting_by_sha(env.lib, &j.sha256, j.bytes)
+    let published = KnownMeetings::default()
+        .find_by_sha(env.lib, &j.sha256, j.bytes)
         .map_err(|e| move_inspection_failed(env.lib.root(), e))?
         .filter(|m| {
             m.recording.as_ref().is_some_and(|r| {
@@ -3440,19 +3431,19 @@ fn import_folder_with_recovery<'m>(
         title: None,
         ..opts.clone()
     };
-    let mut sha_cache = ShaLookupCache::default();
+    let mut known = KnownMeetings::default();
     for f in files
         .into_iter()
         .filter(|path| recover_interrupted_moves || is_media_source(path))
     {
-        match import_with_sha_cache(
+        match import_among(
             env,
             ImportAnalysis::Compute(&mut models),
             &f,
             Request::Direct(&per_file, true, &|| Ok(())),
             &mut report.completed_moves,
             recover_interrupted_moves,
-            Some(&mut sha_cache),
+            &mut known,
         ) {
             Ok(o) => report.imported.push(o),
             Err(e) => {
@@ -3623,6 +3614,21 @@ mod tests {
         ] {
             assert_eq!(resumed.input[key], job.input[key], "{key}");
         }
+    }
+
+    #[test]
+    fn an_import_reads_each_other_meeting_once_to_find_its_duplicate() {
+        let reads = |others| {
+            let fx = Fixture::new();
+            crate::testutil::add_other_meetings(&fx.lib, others);
+            let file = fx.wav("a.wav", &[(Some(0), 3.0)]);
+            let before = broscribe_core::library::meeting_reads();
+            import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+            broscribe_core::library::meeting_reads() - before
+        };
+        // And once more to prove that no recording is in the finished job's
+        // folder, before it is deleted.
+        assert_eq!(reads(5) - reads(0), 5 + 5);
     }
 
     #[test]
@@ -5238,7 +5244,8 @@ mod tests {
         MOVE_FAIL_AT.set(None);
         FORCE_COPY.set(false);
         assert!(is_move_failpoint(&err));
-        let meeting = find_meeting_by_sha(&fx.lib, &sha, fs::metadata(&source).unwrap().len())
+        let meeting = KnownMeetings::default()
+            .find_by_sha(&fx.lib, &sha, fs::metadata(&source).unwrap().len())
             .unwrap()
             .unwrap();
         let copy = fx
