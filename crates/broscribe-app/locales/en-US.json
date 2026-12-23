@@ -4885,7 +4885,7 @@
   "settings.speech.your_voice_note": "Helps BroScribe recognize your voice in meetings.",
   "settings.speech.speakers_heading": "Speakers",
   "settings.speech.word_list_heading": "Word list",
-  "settings.speech.word_list_note": "Names, product terms, and acronyms used during transcription.",
+  "settings.speech.word_list_note": "Names, product terms, and acronyms used during transcription. Separate several with commas, semicolons or line breaks.",
   "settings.speech.word_placeholder": "Add a word or phrase",
   "settings.speech.word_add": "Add",
   "settings.speech.word_remove_aria": "Remove {word} from the word list",
@@ -4896,6 +4896,11 @@
   },
   "settings.speech.word_empty": "Enter at least one word.",
   "settings.speech.word_saved": "Word added.",
+  "settings.speech.word_known": "Already in the word list.",
+  "settings.speech.words_added": {
+    "one": "{n} word added.",
+    "other": "{n} words added."
+  },
   "settings.speech.word_save_failed": "Couldn’t save the word list.",
   "settings.speech.word_model_unsupported": "{model} doesn’t use your word list.",
   "settings.speech.word_model_one": "{model} doesn’t use your word list. {other} does.",

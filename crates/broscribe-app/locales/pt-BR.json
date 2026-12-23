@@ -4678,7 +4678,7 @@
   "settings.speech.your_voice_note": "Ajuda o BroScribe a reconhecer sua voz nas reuniões.",
   "settings.speech.speakers_heading": "Falantes",
   "settings.speech.word_list_heading": "Lista de palavras",
-  "settings.speech.word_list_note": "Nomes, termos de produto e siglas usados na transcrição.",
+  "settings.speech.word_list_note": "Nomes, termos de produto e siglas usados na transcrição. Separe vários com vírgulas, ponto e vírgula ou quebras de linha.",
   "settings.speech.word_placeholder": "Adicionar palavra ou termo",
   "settings.speech.word_add": "Adicionar",
   "settings.speech.word_remove_aria": "Remover {word} da lista de palavras",
@@ -4689,6 +4689,11 @@
   },
   "settings.speech.word_empty": "Digite pelo menos uma palavra.",
   "settings.speech.word_saved": "Palavra adicionada.",
+  "settings.speech.word_known": "Já está na lista de palavras.",
+  "settings.speech.words_added": {
+    "one": "{n} palavra adicionada.",
+    "other": "{n} palavras adicionadas."
+  },
   "settings.speech.word_save_failed": "Não foi possível salvar a lista de palavras.",
   "settings.speech.word_model_unsupported": "{model} não usa sua lista de palavras.",
   "settings.speech.word_model_one": "{model} não usa sua lista de palavras. {other} usa.",

@@ -1388,6 +1388,7 @@ enum SettingNotice {
     Failed(Key),
     Failure(Key, setup::SetupCause),
     ReadingsDeleted(u64),
+    WordsAdded(u64),
 }
 
 impl SettingNotice {
@@ -1411,6 +1412,10 @@ impl SettingNotice {
             Self::ReadingsDeleted(0) => i18n::t_in(locale, Key::SettingsModelsNoReading).into(),
             Self::ReadingsDeleted(n) => {
                 i18n::plural_in(locale, i18n::PluralKey::SettingsModelsReadingsDeleted, *n)
+            }
+            Self::WordsAdded(0) => i18n::t_in(locale, Key::SettingsSpeechWordKnown).into(),
+            Self::WordsAdded(n) => {
+                i18n::plural_in(locale, i18n::PluralKey::SettingsSpeechWordsAdded, *n)
             }
         }
     }
@@ -1668,7 +1673,7 @@ pub struct SettingsView {
     notifications_permission: Option<&'static str>,
     accessibility_trusted: Option<bool>,
     calendar_lead_last: u8,
-    words: Entity<InputState>,
+    words: Entity<TextareaState>,
     setup: Option<Entity<SetupAssistant>>,
     /// The assistant is cancelling its work before it closes.
     integrations: Entity<crate::views::integrations::IntegrationsView>,
@@ -1730,10 +1735,13 @@ impl SettingsView {
         let calendar_lead_last = config.notifications.calendar_lead_minutes.unwrap_or(1);
         let initial_locale = crate::i18n::locale(cx);
         let words = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::t_in(
-                initial_locale,
-                crate::i18n::Key::SettingsSpeechWordPlaceholder,
-            ))
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder(crate::i18n::t_in(
+                    initial_locale,
+                    crate::i18n::Key::SettingsSpeechWordPlaceholder,
+                ))
         });
         let settings = cx.weak_entity();
         let assistant_closed = crate::ui::setup_window::on_closed(cx, move |cx| {
@@ -1819,7 +1827,8 @@ impl SettingsView {
                 }
             }),
             cx.subscribe_in(&words, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                // Shift+Enter adds a line.
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     this.save_words(window, cx);
                 }
             }),
@@ -3138,7 +3147,9 @@ impl SettingsView {
             return;
         }
         let text = self.words.read(cx).value().to_string();
-        let Some(task) = setup::save_word_list(&self.state, &text, cx) else {
+        // A pasted list separates its words in any of these ways.
+        let lines = text.replace([',', ';'], "\n");
+        let Some(task) = setup::save_word_list(&self.state, &lines, cx) else {
             self.saving.remove("word-list");
             self.setting_notices.insert(
                 "word-list",
@@ -3153,7 +3164,7 @@ impl SettingsView {
                 this.saving.remove("word-list");
                 this.setting_notices.remove("word-list");
                 match result {
-                    Ok(_) => {
+                    Ok(saved) => {
                         if this.words.read(cx).value().as_ref() == text {
                             this.words
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -3161,7 +3172,7 @@ impl SettingsView {
                         reload_config(&this.state, cx).detach();
                         this.setting_notices.insert(
                             "word-list",
-                            SettingNotice::Done(Key::SettingsSpeechWordSaved),
+                            SettingNotice::WordsAdded(saved["words_added"].as_u64().unwrap_or(0)),
                         );
                     }
                     Err(cause) => {
@@ -13959,16 +13970,17 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 && let Some(path) = req.args.get(pos + 1)
             {
                 let text = std::fs::read_to_string(path).unwrap();
-                Config::update(&data_for_cli, |c| {
-                    for w in text.lines().map(str::trim).filter(|w| !w.is_empty()) {
+                let (_, added) = Config::update(&data_for_cli, |c| {
+                    let saved = c.hotwords.len();
+                    for w in text.lines() {
                         if !c.hotwords.iter().any(|existing| existing == w) {
                             c.hotwords.push(w.to_owned());
                         }
                     }
-                    Ok(())
+                    Ok(c.hotwords.len() - saved)
                 })
                 .unwrap();
-                return Ok(serde_json::json!({"ok": true}));
+                return Ok(serde_json::json!({ "words_added": added }));
             }
             Ok(serde_json::json!({}))
         });
@@ -14008,9 +14020,34 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 tree.read(tree.find("settings-word-count")).1,
                 "1 word saved"
             );
-            assert_eq!(tree.read(tree.find("status-word-list")).1, "Word added.");
+            assert_eq!(tree.read(tree.find("status-word-list")).1, "1 word added.");
             assert_eq!(view.read(cx).words.read(cx).value(), "");
+        });
 
+        // A pasted list keeps its lines and is one word per item.
+        for (pasted, saved) in [
+            ("Acorn Labs\nKite, Quill;Juniper", "3 words added."),
+            ("Kite", "Already in the word list."),
+        ] {
+            visual.update(|window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.into()));
+                let words = view.read(cx).words.clone();
+                words.focus_handle(cx).focus(window, cx);
+            });
+            visual.simulate_keystrokes("secondary-v enter");
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let data_dir = &state.read(cx).paths().data_dir;
+                assert_eq!(
+                    Config::load(data_dir).unwrap().hotwords,
+                    ["Juniper", "Acorn Labs", "Kite", "Quill"]
+                );
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("status-word-list")).1, saved);
+            });
+        }
+
+        visual.update(|window, cx| {
             crate::i18n::apply_locale(crate::i18n::Locale::PtBr, cx);
             window.refresh();
         });
