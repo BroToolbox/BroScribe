@@ -152,7 +152,14 @@ impl FfmpegDecoder {
             None,
             true,
             Stdio::null(),
-        )?;
+        )
+        .map_err(|e| match e {
+            Error::Io { context, source } => {
+                Error::io(format!("{}: ffprobe: {context}", path.display()), source)
+            }
+            Error::Decode(why) => Error::Decode(format!("{}: ffprobe: {why}", path.display())),
+            e => e,
+        })?;
         if !output.status.success() {
             return Err(Error::Decode(format!(
                 "{}: ffprobe failed ({}): {}",
@@ -584,7 +591,8 @@ mod tests {
         );
         crate::fakes::write_script(&ffprobe, script);
         let ff = FfmpegDecoder::with_binaries(Some("ffmpeg".into()), Some(ffprobe));
-        assert!(ff.probe(Path::new("call.mp4")).is_err());
+        let error = ff.probe(Path::new("call.mp4")).unwrap_err();
+        assert!(error.to_string().contains("call.mp4"), "{error}");
     }
 
     /// The fields asked for are the ones a report is read for.
