@@ -290,24 +290,27 @@ pub fn import_file_with_recoveries<'m>(
         env,
         ImportAnalysis::Compute(&mut models.into()),
         path,
-        Request::Direct(opts, false),
+        Request::Direct(opts, false, &|| Ok(())),
         completed,
         true,
     )
 }
 
 /// Imports supported media without recovering other import jobs or moving originals.
+/// `check` can refuse it under the library lock, before anything is queued
+/// or copied; from there the import finishes.
 pub fn import_media_without_moves<'m>(
     env: &Env<'_>,
     models: impl Into<ImportModels<'m>>,
     path: &Path,
     opts: &ImportOptions,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<ImportOutcome> {
     import(
         env,
         ImportAnalysis::Compute(&mut models.into()),
         path,
-        Request::Direct(opts, false),
+        Request::Direct(opts, false, check),
         &mut Vec::new(),
         false,
     )
@@ -360,8 +363,8 @@ pub(crate) fn resume_import_job<'m>(
 /// Where an import's options come from.
 enum Request<'a> {
     /// A caller's direct import: these options win. `true`: one file of a
-    /// folder import.
-    Direct(&'a ImportOptions, bool),
+    /// folder import. The check admits it under the library lock.
+    Direct(&'a ImportOptions, bool, &'a dyn Fn() -> Result<()>),
     /// The worker resuming a queued job: its stored input wins.
     Resume(&'a Job),
 }
@@ -369,7 +372,7 @@ enum Request<'a> {
 impl Request<'_> {
     fn is_copy(&self, default: Handling) -> bool {
         match self {
-            Self::Direct(opts, _) => opts.handling.unwrap_or(default) == Handling::Copy,
+            Self::Direct(opts, ..) => opts.handling.unwrap_or(default) == Handling::Copy,
             Self::Resume(job) => job.input["handling"]
                 .as_str()
                 .map_or(default == Handling::Copy, |handling| handling == "copy"),
@@ -378,7 +381,7 @@ impl Request<'_> {
 
     fn folder(&self) -> bool {
         match self {
-            Request::Direct(_, folder) => *folder,
+            Request::Direct(_, folder, _) => *folder,
             Request::Resume(job) => is_folder_import(&job.input),
         }
     }
@@ -416,7 +419,7 @@ fn import_with_sha_cache(
         validate_resumable(job)?;
     }
     if !recover_interrupted_moves {
-        if let Request::Direct(opts, _) = request {
+        if let Request::Direct(opts, ..) = request {
             check_handling(opts.handling.unwrap_or(env.config.import_handling))?;
         }
         if !is_media_source(path) {
@@ -558,14 +561,22 @@ fn import_with_sha_cache(
     }
     let queue = Queue::open(env.lib.root())?;
     let (lease, stored) = match request {
-        Request::Direct(opts, folder) => {
+        Request::Direct(opts, folder, check) => {
             // Probe the media before taking the library lock.
             let mut input = import_input(env, &path, &sha, opts, folder)?;
             if matches!(analysis, ImportAnalysis::Prepared(..)) {
                 input["interactive"] = true.into();
                 input["prepared"] = true.into();
             }
-            let lease = claim_direct(env, &queue, &path, &sha, &input, recover_interrupted_moves)?;
+            let lease = claim_direct(
+                env,
+                &queue,
+                &path,
+                &sha,
+                &input,
+                check,
+                recover_interrupted_moves,
+            )?;
             (lease, input)
         }
         Request::Resume(job) => {
@@ -976,11 +987,12 @@ fn claim_direct(
     path: &Path,
     sha: &str,
     input: &serde_json::Value,
+    check: &dyn Fn() -> Result<()>,
     recover_interrupted_moves: bool,
 ) -> Result<LeaseHandle> {
     let kind = job_kind(input_kind(input)?);
-    let enqueue = || {
-        env.lib.write(|tx| {
+    let enqueue = |check: &dyn Fn() -> Result<()>| {
+        env.lib.write_checked(check, |tx| {
             // The two job IDs deliberately differ so older workers cannot
             // diarize other audio. They still share one content claim.
             for candidate in IMPORT_KINDS {
@@ -1005,10 +1017,10 @@ fn claim_direct(
             queue.enqueue(tx, kind, sha, input.clone())
         })
     };
-    let job = enqueue()?;
+    let job = enqueue(check)?;
     let mut lease = queue.claim(env.lib, &job, env.probe)?;
     if lease.is_none() && queue.get(&job)?.state == JobState::Failed {
-        enqueue()?;
+        enqueue(&|| Ok(()))?;
         lease = queue.claim(env.lib, &job, env.probe)?;
     }
     let lease = lease.ok_or_else(|| {
@@ -1089,9 +1101,15 @@ fn finish_unfinished(
             }
             lease
         }
-        Request::Direct(..) => {
-            claim_direct(env, &queue, path, sha, &input, recover_interrupted_moves)?
-        }
+        Request::Direct(_, _, check) => claim_direct(
+            env,
+            &queue,
+            path,
+            sha,
+            &input,
+            check,
+            recover_interrupted_moves,
+        )?,
     };
     let mut result = resume_import(env, &lease, path, id, false);
     match &mut result {
@@ -3413,7 +3431,7 @@ fn import_folder_with_recovery<'m>(
             env,
             ImportAnalysis::Compute(&mut models),
             &f,
-            Request::Direct(&per_file, true),
+            Request::Direct(&per_file, true, &|| Ok(())),
             &mut report.completed_moves,
             recover_interrupted_moves,
             Some(&mut sha_cache),
@@ -5366,9 +5384,14 @@ mod tests {
             decoders: &decoder,
             ..fx.env()
         };
-        let error =
-            import_media_without_moves(&env, &mut models(), &input, &ImportOptions::default())
-                .unwrap_err();
+        let error = import_media_without_moves(
+            &env,
+            &mut models(),
+            &input,
+            &ImportOptions::default(),
+            &|| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(error.code(), "decode");
         assert!(!error.to_string().contains(withheld));
 
@@ -5412,14 +5435,21 @@ mod tests {
             &mut models(),
             &duplicate,
             &ImportOptions::default(),
+            &|| Ok(()),
         )
         .unwrap_err();
         assert!(refused.to_string().contains("incomplete Move import"));
         assert!(duplicate.is_file());
 
         let input = fx.wav("copy.wav", &[(Some(1), 3.0)]);
-        import_media_without_moves(&fx.env(), &mut models(), &input, &ImportOptions::default())
-            .unwrap();
+        import_media_without_moves(
+            &fx.env(),
+            &mut models(),
+            &input,
+            &ImportOptions::default(),
+            &|| Ok(()),
+        )
+        .unwrap();
         assert!(input.is_file());
         assert!(
             !staged.exists(),

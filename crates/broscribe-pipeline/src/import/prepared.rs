@@ -316,7 +316,7 @@ pub fn save_transcript(
         env,
         ImportAnalysis::Prepared(provider, Box::new(prepared)),
         path,
-        Request::Direct(&opts, false),
+        Request::Direct(&opts, false, &|| Ok(())),
         completed,
         true,
     )

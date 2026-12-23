@@ -2820,6 +2820,105 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
     assert!(!audio.exists());
 }
 
+/// A copied profile has its own cache folder. MCP must prepare, find and
+/// delete playback copies there, as the CLI does, and leave the original
+/// profile's copies alone.
+#[test]
+fn mcp_on_a_copied_profile_uses_only_that_profiles_playback_cache() {
+    use broscribe_core::config::Retention;
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    use broscribe_core::maintenance::{ModeLease, PROFILE_MARKER, profile_storage};
+    use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
+    let f = Fixture::new_small();
+    let original = f.root.join("original");
+    drop(
+        ModeLease::acquire_with_claims(
+            &original,
+            ModeLease::DEFAULT_WAIT,
+            Some(&f.deps.paths.profile_claims()),
+        )
+        .unwrap(),
+    );
+    std::fs::create_dir_all(f.data_dir()).unwrap();
+    std::fs::copy(
+        original.join(PROFILE_MARKER),
+        f.data_dir().join(PROFILE_MARKER),
+    )
+    .unwrap();
+    f.cli_ok(&["meetings"]);
+    let shared = f.root.join("cache");
+    let own = profile_storage(&f.data_dir(), &shared);
+    assert_ne!(own, shared, "the copy has its own cache folder");
+
+    let lib = Library::open(f.lib()).unwrap();
+    let person = lib.new_person_id();
+    let [prepared, decided] = [&f.ids[0], &f.ids[1]];
+    let copy = |cache: &Path| cache.join("playback/2026-10-05-1400-aaaaaaaa.wav");
+    lib.write(|tx| tx.save_person(&Person::new(person.clone(), "Robin Synthetic")))
+        .unwrap();
+    for id in [prepared, decided] {
+        let audio = lib.meeting_dir(id).unwrap().join("audio.wav");
+        std::fs::write(&audio, id.as_str()).unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(id)?;
+            meeting.recording = Some(Recording {
+                state: RecordingState::Available,
+                handling: Handling::Copy,
+                path: "audio.wav".into(),
+                original_path: None,
+                sha256: broscribe_core::schema::sha256_hex(id.as_str().as_bytes()),
+                source_sha256: None,
+                sources: Vec::new(),
+                bytes: 8,
+                retention_override: None,
+                delete_after: None,
+            });
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        Store::library(lib.root())
+            .record(&Owner::Meeting(id.clone()), &audio, Kind::Recording)
+            .unwrap();
+    }
+    for cache in [&own, &shared] {
+        let file = copy(cache);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"synthetic").unwrap();
+        Store::cache(cache, lib.root())
+            .record(&Owner::Meeting(decided.clone()), &file, Kind::PlaybackCache)
+            .unwrap();
+    }
+
+    let mcp = f.mcp(vec![(
+        "prepare_meeting_audio",
+        json!({ "meeting_id": prepared }),
+    )]);
+    assert_eq!(
+        mcp[0],
+        f.cli_ok(&["meeting", "prepare-audio", prepared.as_str()]),
+        "the same folder, and one job for both"
+    );
+
+    Config::update(&f.data_dir(), |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let rejected = f.mcp(vec![(
+        "reject_speaker",
+        json!({ "meeting_id": decided, "speaker_id": "S1", "person": person }),
+    )]);
+    assert_eq!(
+        rejected[0]["retention"]["deleted"][0]["meeting_id"],
+        decided.as_str(),
+        "{rejected:?}"
+    );
+    assert!(!copy(&own).exists(), "this profile's copy went too");
+    assert!(copy(&shared).exists(), "the original profile's copy stays");
+}
+
 #[test]
 fn edit_session_naming_limits_retention_to_its_meeting() {
     use broscribe_core::config::Retention;
