@@ -418,7 +418,7 @@ fn filters_use_index_semantics_and_only_their_own_list() {
 }
 
 #[test]
-fn word_filters_share_options_until_the_catalog_is_refreshed() {
+fn word_filters_share_options_until_the_library_changes() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path()).unwrap();
     let (first, _, person) = seed(&lib, 0);
@@ -443,12 +443,47 @@ fn word_filters_share_options_until_the_catalog_is_refreshed() {
         Ok(())
     })
     .unwrap();
-    let refreshed = data::read(&lib, &filter, None).unwrap().catalog;
+    let refreshed = data::read(&lib, &filter, Some(original)).unwrap().catalog;
     assert!(refreshed.owners[0].matches("cartographer"));
     assert!(!refreshed.owners[0].matches("navigator"));
     assert!(refreshed.meetings.iter().any(|option| {
         option.value == first.as_str() && option.label.as_ref() == "Renamed trial"
     }));
+}
+
+#[gpui::test]
+fn coming_back_to_actions_reads_the_library_again_only_after_a_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, ..) = seed(&lib, 0);
+    let (view, visual) = mount(state(cx, dir.path(), lib.clone()), cx);
+    let catalog = |visual: &mut VisualTestContext| {
+        view.read_with(visual, |view, _| {
+            view.results.as_ref().unwrap().catalog.clone()
+        })
+    };
+    let come_back = |visual: &mut VisualTestContext| {
+        view.update_in(visual, |view, window, cx| {
+            view.show(false, false, window, cx);
+            view.show(true, false, window, cx);
+        });
+        visual.run_until_parked();
+        catalog(visual)
+    };
+    let shown = catalog(visual);
+    assert!(Arc::ptr_eq(&shown, &come_back(visual)));
+    // The file watcher did not report this change.
+    ops::with_index(&lib, |tx, index| {
+        ops::set_title(tx, index, &first, "Renamed trial")
+    })
+    .unwrap();
+    let changed = come_back(visual);
+    assert!(
+        changed
+            .meetings
+            .iter()
+            .any(|option| option.label.as_ref() == "Renamed trial")
+    );
 }
 
 #[test]

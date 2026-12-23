@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use broscribe_core::index::{
     self, ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
-    PersonSummary,
+    IndexRevision, PersonSummary,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
@@ -110,9 +110,12 @@ pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &s
 }
 
 /// Unfiltered data supplies stable filter options, even after a choice
-/// returns no rows. Refresh it when the library changes, not on every keystroke.
+/// returns no rows. Refresh it when the library changes, not on every keystroke
+/// or visit.
 #[derive(Default)]
 pub(super) struct Catalog {
+    /// The index state and language it was read in.
+    version: Option<(IndexRevision, Locale)>,
     actions: Vec<Arc<ActionItem>>,
     decisions: Vec<Arc<DecisionItem>>,
     pub manual_actions: usize,
@@ -130,7 +133,7 @@ impl Catalog {
         self.actions.is_empty() && self.decisions.is_empty()
     }
 
-    fn read(index: &Index, locale: Locale) -> Result<Self> {
+    fn read(index: &Index, revision: IndexRevision, locale: Locale) -> Result<Self> {
         let actions = index.list_actions(&ActionQuery::default())?;
         let decisions = index.list_decisions(&DecisionQuery::default())?;
         let mut people = index.list_people()?;
@@ -216,6 +219,7 @@ impl Catalog {
             .map(|topic| OptionItem::new(topic.clone(), topic))
             .collect();
         Ok(Self {
+            version: Some((revision, locale)),
             actions: actions.into_iter().map(Arc::new).collect(),
             decisions: decisions.into_iter().map(Arc::new).collect(),
             manual_actions,
@@ -275,9 +279,11 @@ pub(super) fn read_in(
         Err(error) => return Err(error),
     };
     index.read_snapshot_without_vectors(|| {
-        let catalog = match catalog {
+        let revision = index.read_revision()?;
+        let version = Some((revision.clone(), locale));
+        let catalog = match catalog.filter(|catalog| catalog.version == version) {
             Some(catalog) => catalog,
-            None => Arc::new(Catalog::read(&index, locale)?),
+            None => Arc::new(Catalog::read(&index, revision, locale)?),
         };
         let (since, until) = filter.dates.map_or((None, None), |(start, end)| {
             (day_start(start), end.succ_opt().and_then(day_start))

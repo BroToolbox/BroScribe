@@ -510,7 +510,7 @@ impl ActionsView {
                             "actions-retry",
                             i18n::t(Key::CommonTryAgain, cx),
                             cx,
-                            |this, _, cx| this.read(true, false, cx),
+                            |this, _, cx| this.read(false, cx),
                         )
                         .into_any_element(),
                     ),

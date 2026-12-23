@@ -111,7 +111,7 @@ impl Surface {
     pub(crate) fn follow_day(&self, cx: &mut Context<MainWindow>) {
         self.view.update(cx, |view, cx| {
             if view.active {
-                view.read(true, false, cx);
+                view.read(false, cx);
             }
         });
     }
@@ -294,7 +294,7 @@ impl ActionsView {
                 }
                 this.results_revision = None;
                 if this.active {
-                    this.read(true, false, cx);
+                    this.read(false, cx);
                 }
             }),
             cx.observe(&state, |this, state, cx| {
@@ -302,7 +302,7 @@ impl ActionsView {
                 if revisions != this.revisions {
                     this.revisions = revisions;
                     if this.active {
-                        this.read(true, false, cx);
+                        this.read(false, cx);
                     }
                 }
                 // The empty page names who receives summaries, which can
@@ -315,7 +315,7 @@ impl ActionsView {
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
                 InputEvent::Change => this.words_changed(true, cx),
-                InputEvent::PressEnter { .. } if this.read.is_some() => this.read(false, false, cx),
+                InputEvent::PressEnter { .. } if this.read.is_some() => this.read(false, cx),
                 _ => {}
             }),
             cx.subscribe(&dates, |this, dates, _: &DateFieldEvent, cx| {
@@ -414,7 +414,7 @@ impl ActionsView {
         }
         self.active = active;
         if active {
-            self.read(true, false, cx);
+            self.read(false, cx);
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
                     self.pane = pane;
@@ -447,7 +447,7 @@ impl ActionsView {
             pane.list.scroll_to(gpui::ListOffset::default());
         }
         if self.active {
-            self.read(false, debounce, cx);
+            self.read(debounce, cx);
         }
         cx.notify();
     }
@@ -487,18 +487,14 @@ impl ActionsView {
         self.set_filters(filters, window, cx);
     }
 
-    fn read(&mut self, refresh: bool, debounce: bool, cx: &mut Context<Self>) {
+    fn read(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.read_error = None;
         let library = self.state.read(cx).library().clone();
         let filters = self.filters.clone();
         let revision = self.revisions;
         let pending = Some((kit::StatusKind::Attention, CopyKey::ActionsSavedPending));
         let check_repair = *self.last_write_notice() == pending;
-        let catalog = if refresh || check_repair || self.results_revision != Some(revision) {
-            None
-        } else {
-            self.results.as_ref().map(|results| results.catalog.clone())
-        };
+        let catalog = self.results.as_ref().map(|results| results.catalog.clone());
         let executor = cx.background_executor().clone();
         let locale = self.locale;
         self.read = Some(cx.spawn(async move |weak, cx| {
@@ -844,7 +840,7 @@ impl ActionsView {
             (kit::StatusKind::Attention, key)
         } else {
             if self.active {
-                self.read(true, false, cx);
+                self.read(false, cx);
             }
             (kit::StatusKind::Failed, data::failure_key(error))
         });
