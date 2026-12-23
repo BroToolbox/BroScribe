@@ -1739,16 +1739,22 @@ impl LibraryView {
                 }
             }
             self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today, locale);
-            // Rows added or removed above must not move what is being read.
             if self.pending_scroll.is_none()
+                && search.lists_current_query()
                 && let Some((query, mut position)) = self.drawn.take()
-                && query == *search.query()
-                && position.offset.y < px(0.)
-                && let Some(anchor) = &mut position.anchor
-                && meeting_row(&self.rows, hits, &anchor.meeting).is_some()
             {
-                anchor.inset += self.scroll.base_handle().offset().y - position.offset.y;
-                self.pending_scroll = Some((query, position));
+                let offset = self.scroll.base_handle().offset();
+                if query != *search.query() {
+                    // Another list is read from its first row.
+                    self.scroll.base_handle().set_offset(Point::default());
+                } else if offset.y < px(0.)
+                    && let Some(anchor) = &mut position.anchor
+                    && meeting_row(&self.rows, hits, &anchor.meeting).is_some()
+                {
+                    // Rows added or removed above must not move what is read.
+                    anchor.inset += offset.y - position.offset.y;
+                    self.pending_scroll = Some((query, position));
+                }
             }
             self.measured = None;
             self.set_size = 0;
@@ -5045,6 +5051,49 @@ mod tests {
             .unwrap();
         state.update(&mut vcx, |state, cx| state.rerun_search(cx));
         assert_eq!(place(&mut vcx), before);
+
+        // Back at the top while it is read: the newest meeting shows.
+        let offset =
+            |vcx: &gpui::VisualTestContext| view.read_with(vcx, |v, _| v.test_scroll().offset());
+        broscribe_core::ops::with_index(&lib, |tx, index| index.upsert_meeting(tx, &newest))
+            .unwrap();
+        state.update(&mut vcx, |state, cx| state.rerun_search(cx));
+        view.read_with(&vcx, |view, _| {
+            view.test_scroll().set_offset(Point::default())
+        });
+        assert_eq!(place(&mut vcx).0, newest.id);
+        assert_eq!(offset(&vcx), Point::default());
+    }
+
+    #[gpui::test]
+    fn a_new_search_starts_at_its_first_row(cx: &mut gpui::TestAppContext) {
+        let titles: Vec<_> = (0..40).map(|n| format!("Synthetic {n}")).collect();
+        let titles: Vec<_> = titles.iter().map(String::as_str).collect();
+        let (_dir, _lib, state, window, view, _ids) = setup_library_test(cx, &titles);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.refresh().unwrap();
+        view.update(&mut vcx, |view, cx| {
+            let offset = point(px(0.), px(-1234.));
+            view.test_scroll().set_offset(offset);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // The new list holds the same meetings, the one on screen included,
+        // and a frame is drawn while it loads.
+        view.update(&mut vcx, |view, cx| {
+            view.set_source_filter(Some(Source::Import), cx);
+            assert_eq!(view.state.read(cx).search().loading(), Some(Load::Search));
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert_eq!(state.read_with(&vcx, |s, _| s.search().results().len()), 40);
+        let offset = view.read_with(&vcx, |view, _| view.test_scroll().offset());
+        assert_eq!(offset, Point::default());
     }
 
     /// A transcript page that fails during Load more: the meetings stay,

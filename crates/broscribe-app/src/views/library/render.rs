@@ -2057,10 +2057,11 @@ impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
-        self.drawn = Some((
-            self.state.read(cx).search().query().clone(),
-            self.list_position(cx),
-        ));
+        // While a new search loads, the rows are still the last one's.
+        let search = self.state.read(cx).search();
+        if search.lists_current_query() {
+            self.drawn = Some((search.query().clone(), self.list_position(cx)));
+        }
         let locale = i18n::locale(cx);
         let (
             error,
