@@ -404,6 +404,7 @@ pub(crate) fn action_query(
         meeting: meeting(f.meeting)?,
         text: text(f.query),
         limit: f.limit,
+        ..Default::default()
     })
 }
 
@@ -442,6 +443,7 @@ pub(crate) fn decision_query(f: &DecisionFilters<'_>, at: DateTime<Utc>) -> Resu
         meeting: meeting(f.meeting)?,
         text: text(f.query),
         limit: f.limit,
+        ..Default::default()
     })
 }
 

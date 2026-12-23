@@ -1029,6 +1029,9 @@ pub(crate) fn transcript_command(
         "--page-size".into(),
         page_size.to_string().into(),
     ];
+    if query.prefix {
+        args.push("--prefix".into());
+    }
     if let Some(cursor) = after {
         args.extend(["--cursor".into(), cursor.into()]);
     }

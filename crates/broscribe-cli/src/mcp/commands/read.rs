@@ -1159,6 +1159,7 @@ impl Server {
                 include_transcripts: p.include_transcripts,
                 order: p.order,
                 query: p.query,
+                typing: Default::default(),
                 person: p.person,
                 query_stdin: false,
                 tag: p.tag,

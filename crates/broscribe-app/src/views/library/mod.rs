@@ -422,6 +422,7 @@ impl LibraryFilters {
             .unwrap_or_default();
         SearchQuery {
             text: non_blank(&self.text),
+            prefix: true,
             person: non_blank(&self.person),
             tag: non_blank(&self.tag),
             app: self.app.as_deref().and_then(non_blank),

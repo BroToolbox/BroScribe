@@ -2540,7 +2540,7 @@ fn library_protocol_literal(path: &str, value: &str) -> bool {
         "views/library/mod.rs" => matches!(value, "start_failed" | "index_repair" | "%Y"
             | "today" | "week" | "month" | "year"),
         "views/library/pages.rs" => matches!(value, "index_repair" | "library_changed" | "recording:"
-            | "search" | "--query-stdin" | "--mode" | "auto" | "keyword" | "--page-size" | "--cursor" | "--app"
+            | "search" | "--query-stdin" | "--mode" | "auto" | "keyword" | "--prefix" | "--page-size" | "--cursor" | "--app"
             | "--source" | "recorded" | "imported" | "--since" | "--until" | "--needs-names" | "--has-summary"),
         _ => false,
     }

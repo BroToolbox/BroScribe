@@ -72,6 +72,7 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
+    q.prefix = a.typing.prefix;
     if q.text.is_none()
         && a.person.is_none()
         && a.tag.is_none()
@@ -208,6 +209,7 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
         || a.until.is_some()
         || a.meeting.is_some()
         || a.page.page_size.is_some()
+        || a.typing.prefix
     {
         return Err(Error::InvalidInput(
             "search --in template takes words and --limit only (no paging)".into(),
@@ -272,6 +274,7 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
+    q.prefix = a.typing.prefix;
     ctx.try_review_index_upgrade(&lib)?;
     let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
     q.meeting_order = a.order.map(Into::into).unwrap_or_default();

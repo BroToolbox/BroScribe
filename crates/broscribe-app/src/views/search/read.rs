@@ -250,6 +250,7 @@ impl Read {
     fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
         let query = SearchQuery {
             text: Some(self.query.clone()),
+            prefix: true,
             ..SearchQuery::default()
         };
         let mut batch = Batch::new(self.cursors.clone(), self.replace);

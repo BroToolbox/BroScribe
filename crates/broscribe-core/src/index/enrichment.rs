@@ -25,7 +25,7 @@ use serde::Serialize;
 use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
-use super::search::{bad_row, fts_terms, open_word, parse_enum, timestamp};
+use super::search::{bad_row, fts_terms, open_word, parse_enum, timestamp, typed_fts_query};
 use super::{
     Index, action_status_str, db, enum_str, fold, fts_query, projection_json, status_source_str,
 };
@@ -78,6 +78,8 @@ pub struct ActionQuery {
     pub meeting: Option<MeetingId>,
     /// Words the action text must contain (names substituted).
     pub text: Option<String>,
+    /// As [`super::SearchQuery::prefix`].
+    pub prefix: bool,
     pub limit: Option<usize>,
 }
 
@@ -91,6 +93,8 @@ pub struct DecisionQuery {
     pub meeting: Option<MeetingId>,
     /// Words the decision text must contain (names substituted).
     pub text: Option<String>,
+    /// As [`super::SearchQuery::prefix`].
+    pub prefix: bool,
     pub limit: Option<usize>,
 }
 
@@ -625,7 +629,7 @@ struct LabelQuery {
 /// Generated prose can spell an unnamed speaker `Voice N` or `Speaker N`.
 /// Use word boundaries to recognise either in copied prose while leaving
 /// SQLite to handle punctuation in the rest of the query.
-fn label_fts_query(text: &str) -> Option<LabelQuery> {
+fn label_fts_query(text: &str, prefix: bool) -> Option<LabelQuery> {
     let words: Vec<_> = super::search::search_word_spans(text).collect();
     let mut clauses = Vec::new();
     let mut microphones = Vec::new();
@@ -657,7 +661,7 @@ fn label_fts_query(text: &str) -> Option<LabelQuery> {
             tail = end;
         }
     }
-    clauses.extend(fts_terms(&text[tail..], open_word(text).is_some()));
+    clauses.extend(fts_terms(&text[tail..], prefix && open_word(text)));
     (!clauses.is_empty()).then(|| LabelQuery {
         fts: clauses.join(" AND "),
         microphones,
@@ -705,6 +709,7 @@ impl Sql {
     fn text_filter(
         &mut self,
         text: Option<&str>,
+        prefix: bool,
         table: &str,
         kind: &str,
         id_column: &str,
@@ -713,7 +718,7 @@ impl Sql {
         let Some(text) = text else {
             return true;
         };
-        let Some(q) = label_fts_query(text) else {
+        let Some(q) = label_fts_query(text, prefix) else {
             return false;
         };
         let n = self.bind(q.fts);
@@ -840,6 +845,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
     }
     if !sql.text_filter(
         q.text.as_deref(),
+        q.prefix,
         "actions",
         "action",
         "action_id",
@@ -869,7 +875,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
             sql.push(&format!(" AND x.meeting_id = ?{n}"));
         }
         if let Some(text) = &q.text {
-            let Some(words) = fts_query(text) else {
+            let Some(words) = typed_fts_query(text, q.prefix) else {
                 return Ok(None);
             };
             let n = sql.bind(words);
@@ -947,7 +953,7 @@ impl Index {
         if self.version < 6 {
             return Ok(Vec::new());
         }
-        let Some(q) = label_fts_query(text) else {
+        let Some(q) = label_fts_query(text, false) else {
             return Ok(Vec::new());
         };
         use super::search::{ELLIPSIS, MARK_END, MARK_START, SNIPPET_TOKENS};
@@ -1087,7 +1093,7 @@ impl Index {
                 let text = q
                     .text
                     .as_deref()
-                    .map(|t| label_fts_query(t).map_or_else(String::new, |q| q.fts));
+                    .map(|t| label_fts_query(t, q.prefix).map_or_else(String::new, |q| q.fts));
                 fp.text("text", text.as_deref());
                 Ok(())
             },
@@ -1267,6 +1273,7 @@ impl Index {
         sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
         if !sql.text_filter(
             q.text.as_deref(),
+            q.prefix,
             "decisions",
             "decision",
             "decision_id",

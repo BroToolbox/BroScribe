@@ -1075,6 +1075,16 @@ pub(crate) struct PageArgs {
     pub cursor: Option<String>,
 }
 
+/// How a command that takes words reads the last one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct TypingArgs {
+    /// The last word may be unfinished: with three or more letters or digits,
+    /// it also finds the longer words it starts (`budg` finds "budget").
+    /// Words in double quotes still match whole.
+    #[arg(long)]
+    pub prefix: bool,
+}
+
 fn page_size(s: &str) -> Result<usize, String> {
     match s.parse::<usize>() {
         Ok(n) if (1..=MAX_PAGE_SIZE).contains(&n) => Ok(n),
@@ -1133,6 +1143,8 @@ pub(crate) struct ActionsArgs {
     /// Words the action text must contain.
     #[arg(long)]
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Read the query and the owner from stdin instead, as one JSON object
     /// `{"query": "…", "owner": "…"}` (both optional), so they never appear
     /// in argv.
@@ -1236,6 +1248,8 @@ pub(crate) struct DecisionsArgs {
     /// Words the decision text must contain.
     #[arg(long)]
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Read the query from stdin instead, as one JSON object
     /// `{"query": "…"}`, so it never appears in argv.
     #[arg(long, conflicts_with = "query")]
@@ -2111,10 +2125,11 @@ impl TryFrom<ImportSpecFields> for ImportSpec {
 
 #[derive(Debug, Args)]
 pub(crate) struct SearchArgs {
-    /// Words to find (all must match in keyword mode). The last one also
-    /// matches the longer words it starts, unless it is in quotes. Optional:
-    /// the filters alone list matching utterances.
+    /// Words to find (all must match in keyword mode). Optional: the
+    /// filters alone list matching utterances.
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Search mode: auto, keyword, semantic or hybrid. Auto picks hybrid when
     /// text vectors are available and keyword otherwise (the default).
     #[arg(long, value_enum)]
@@ -2223,6 +2238,8 @@ pub(crate) struct MeetingsArgs {
     /// Words to find in titles, tags and participants. Optional: without
     /// words or filters, the most recent meetings.
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Only meetings with this person (ID, name, alias or e-mail).
     #[arg(long)]
     pub person: Option<String>,

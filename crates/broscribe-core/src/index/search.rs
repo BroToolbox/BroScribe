@@ -11,6 +11,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::char::is_combining_mark;
 
 use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
@@ -91,6 +92,9 @@ pub struct SearchQuery {
     /// syntax is not interpreted. Text without any searchable term matches
     /// nothing in keyword mode.
     pub text: Option<String>,
+    /// `text` may still be being typed: its last word, from three letters or
+    /// digits, also matches the longer words it starts.
+    pub prefix: bool,
     /// A person ID, name, alias or e-mail (case-insensitive).
     pub person: Option<String>,
     /// A tag (case-insensitive).
@@ -339,13 +343,17 @@ pub struct PersonMeetingCandidate {
 /// Turns user text into a safe FTS5 query: each whitespace-separated term is
 /// quoted (inner `"` doubled) and the terms are joined by `AND`, so operators,
 /// `*`, `-`, `^`, column filters and parentheses are plain text. Terms without
-/// a letter or digit are dropped; `None` when nothing is left. The
-/// [`open_word`] also matches the longer words it starts.
+/// a letter or digit are dropped; `None` when nothing is left.
 pub fn fts_query(text: &str) -> Option<String> {
-    fts_terms(text, open_word(text).is_some())
+    fts_terms(text, false)
 }
 
-/// [`fts_query`] of part of a text; `open`: it ends with the [`open_word`].
+/// [`fts_query`] of a text that, when `prefix`, may still be being typed.
+pub(super) fn typed_fts_query(text: &str, prefix: bool) -> Option<String> {
+    fts_terms(text, prefix && open_word(text))
+}
+
+/// [`fts_query`]; `open`: the last term also matches the words it starts.
 pub(super) fn fts_terms(text: &str, open: bool) -> Option<String> {
     let mut terms: Vec<String> = text
         .split_whitespace()
@@ -360,13 +368,17 @@ pub(super) fn fts_terms(text: &str, open: bool) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
-/// The last word of `text` when it may still be being typed: three or more
-/// letters or digits. A quote, `*` or other mark after it ends the word, and
-/// words in quotes always match whole.
-pub(super) fn open_word(text: &str) -> Option<&str> {
-    let mut words = text.trim_end().rsplit(|c: char| !c.is_alphanumeric());
-    let word = words.next()?;
-    (word.chars().count() >= 3 && text.matches('"').count().is_multiple_of(2)).then_some(word)
+/// Whether the last word of `text` may still be being typed: it has three or
+/// more letters or digits, combining marks not counted. A quote, `*` or other
+/// mark after it ends the word, and words in quotes always match whole.
+pub(super) fn open_word(text: &str) -> bool {
+    let letters = text
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || is_combining_mark(*c))
+        .filter(|c| c.is_alphanumeric());
+    letters.count() >= 3 && text.matches('"').count().is_multiple_of(2)
 }
 
 /// SQL display name of person alias `p` (NULL when unnamed), as
@@ -876,7 +888,7 @@ impl Sql {
 fn text_match(q: &SearchQuery) -> std::result::Result<Option<String>, ()> {
     match q.text.as_deref() {
         None => Ok(None),
-        Some(t) => fts_query(t).map(Some).ok_or(()),
+        Some(t) => typed_fts_query(t, q.prefix).map(Some).ok_or(()),
     }
 }
 
@@ -1524,13 +1536,13 @@ impl Index {
                     let Some(mid_str) = win_meeting_stmt
                         .query_row([&key.window], |r| r.get::<_, String>(0))
                         .optional()
+                let mut best = Vec::new();
                         .map_err(db)?
                     else {
                         continue;
                     };
                     if seen.insert(meeting_id(&mid_str)?) {
                         best.push((key, item));
-                let mut best = Vec::new();
                     }
                 }
             } else {
@@ -1540,6 +1552,8 @@ impl Index {
                 let meetings = self.dated_meetings();
                 let mut sql = Sql::new(format!(
                     "SELECT u.id, m.id
+                let best = self.fused_hits(q, fts_text.as_deref(), best)?;
+                hits.extend(best.into_iter().map(|(_, hit)| hit));
                      FROM utterances_fts
                      JOIN utterances u ON u.id = utterances_fts.rowid
                      JOIN {meetings} m ON m.id = u.meeting_id
@@ -1552,8 +1566,6 @@ impl Index {
                     " ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id",
                 );
                 let mut winning_uids: Vec<i64> = Vec::with_capacity(limit.min(64));
-                let best = self.fused_hits(q, fts_text.as_deref(), best)?;
-                hits.extend(best.into_iter().map(|(_, hit)| hit));
                 {
                     let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
                     let mut rows = stmt
@@ -1701,11 +1713,13 @@ impl Index {
             return Ok(HashMap::new());
         };
         let labels = self.version >= LABELS_VERSION;
-        self.conn
+        let mut stmt = self
+            .conn
             .prepare_cached(&format!(
-                "{}snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
-                 FROM utterances_fts JOIN utterances u ON u.id = utterances_fts.rowid{}
-                 WHERE utterances_fts MATCH ?1 AND utterances_fts.rowid = ?2",
+                "{}snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS}), u.id
+                 FROM utterances_fts CROSS JOIN utterances u ON u.id = utterances_fts.rowid{}
+                 WHERE utterances_fts MATCH ?1 AND utterances_fts.rowid BETWEEN ?2 AND ?3
+                   AND +utterances_fts.rowid IN (SELECT value FROM json_each(?4))",
                 hit_columns(labels),
                 hit_joins(labels, "meetings"),
             ))
@@ -2037,13 +2051,21 @@ impl Index {
             Some(text) => self.snippet_hits(text, &uids)?,
             None => HashMap::new(),
         };
-        Ok(hit.map(|mut hit| {
-            hit.score = Some(match q.mode {
-                SearchMode::Semantic => f64::from(fused.cosine.unwrap_or_default()),
-                _ => fused.score,
-            });
-            hit
-        }))
+        let mut out = Vec::with_capacity(ranked.len());
+        for (key, fused) in ranked {
+            let hit = match (fused.keyword_uid, fts_text) {
+                (Some(uid), Some(_)) => keyword.remove(&uid),
+                _ => self.longest_segment(&key.window)?,
+            };
+            if let Some(mut hit) = hit {
+                hit.score = Some(match q.mode {
+                    SearchMode::Semantic => f64::from(fused.cosine.unwrap_or_default()),
+                    _ => fused.score,
+                });
+                out.push((key, hit));
+            }
+        }
+        Ok(out)
     }
 
     /// The window's longest segment (its whole text as the snippet).
@@ -2368,11 +2390,12 @@ impl Index {
             )));
         }
         let folded = fold_search_text(text);
-        let mut terms: BTreeSet<_> = search_words(&folded).map(str::to_owned).collect();
-        if let Some(word) = open_word(&folded) {
+        let mut words: Vec<_> = search_words(&folded).map(str::to_owned).collect();
+        if open_word(text)
+            && let Some(last) = words.last_mut()
+        {
             // No word holds `*`, so it can mark the one that may go on.
-            terms.remove(word);
-            terms.insert(format!("{word}*"));
+            last.push('*');
         }
         let terms = serde_json::to_string(&terms)
             .map_err(|error| Error::Internal(format!("search terms: {error}")))?;
@@ -2381,6 +2404,7 @@ impl Index {
                 "search_has_word",
                 2,
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        let terms: BTreeSet<_> = words.into_iter().collect();
                 |args| {
                     let field = fold_search_text(args.get_raw(0).as_str()?);
                     let term = args.get_raw(1).as_str()?;
