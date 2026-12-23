@@ -12,10 +12,11 @@ use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, MeetingId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
+use broscribe_pipeline::worker::wav_16k_bytes;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-    FakeTrustStore,
+    FakeTrustStore, wait_for_queued_writer,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 use serde_json::Value;
@@ -31,33 +32,9 @@ fn resolve_paths(
 #[path = "cli/forget_cleanup.rs"]
 mod forget_cleanup;
 
-/// Encodes 16-bit PCM mono WAV bytes at 16 kHz.
-fn wav_bytes(samples: &[f32]) -> Vec<u8> {
-    let rate: u32 = 16_000;
-    let data_len = u32::try_from(samples.len() * 2).unwrap();
-    let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for &x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    b
-}
-
 /// Writes 16-bit PCM mono WAV at 16 kHz.
 fn write_wav(path: &Path, samples: &[f32]) {
-    std::fs::write(path, wav_bytes(samples)).unwrap();
+    std::fs::write(path, wav_16k_bytes(samples).unwrap()).unwrap();
 }
 
 fn silence(seconds: f64) -> Vec<f32> {
@@ -76,7 +53,7 @@ fn conversation() -> Vec<f32> {
 
 pub(super) fn conversation_wav_bytes() -> &'static [u8] {
     static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    WAV.get_or_init(|| wav_bytes(&conversation()))
+    WAV.get_or_init(|| wav_16k_bytes(&conversation()).unwrap())
 }
 
 type ToneWavCache =
@@ -92,7 +69,7 @@ fn cached_tone_wav(
     if let Some(bytes) = map.lock().unwrap().get(&key) {
         return std::sync::Arc::clone(bytes);
     }
-    let bytes = std::sync::Arc::new(wav_bytes(&build()));
+    let bytes = std::sync::Arc::new(wav_16k_bytes(&build()).unwrap());
     let mut guard = map.lock().unwrap();
     std::sync::Arc::clone(guard.entry(key).or_insert(bytes))
 }
@@ -166,12 +143,21 @@ impl Fixture {
 
     /// Runs `broscribe --library <lib> <args…>`.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        self.run_input(args, None)
+    }
+
+    /// [`Fixture::run`] with `stdin` injected; `binary_stdin_readers_smoke` pipes it for real.
+    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.run_input(args, Some(stdin.to_owned()))
+    }
+
+    fn run_input(&self, args: &[&str], input: Option<String>) -> (i32, String, String) {
         let lib = self.lib();
         let mut argv: Vec<OsString> = vec!["broscribe".into(), "--library".into(), lib.into()];
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(argv, &self.deps, &mut out, &mut err);
+        let code = broscribe_cli::run_with_input(argv, &self.deps, input, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -188,31 +174,7 @@ impl Fixture {
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
     }
 
-    /// Runs the `broscribe` binary with piped stdin, returning `(code, stdout, stderr)`.
-    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-            .arg("--library")
-            .arg(self.lib())
-            .args(args)
-            .env("BROSCRIBE_DATA_DIR", self.data_dir())
-            .env_remove("BROSCRIBE_LIBRARY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(1),
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        )
-    }
-
-    /// Runs the `broscribe` binary with `--json` and piped stdin; panics unless exit code is 0.
+    /// [`Fixture::json`] with `stdin` injected.
     fn json_stdin(&self, args: &[&str], stdin: &str) -> Value {
         let mut all = vec!["--json"];
         all.extend_from_slice(args);
@@ -600,12 +562,14 @@ fn library_busy_when_the_lock_is_held() {
         .to_owned();
     let guard = LibraryLock::acquire(&f.lib(), Duration::ZERO).unwrap();
     let (code, out, _) = f.run(&["--json", "tag", &id, "+x"]);
-    drop(guard);
     assert_eq!(code, 1);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["error"]["code"], "library_busy", "{out}");
     // Reads never take the lock.
-    let _ = f.json(&["show", &id]);
+    let shown = f.json(&["show", &id]);
+    drop(guard);
+    assert_eq!(shown["id"], id, "{shown}");
+    assert_eq!(shown["tags"], serde_json::json!([]), "{shown}");
 }
 
 #[test]
@@ -1065,6 +1029,352 @@ fn setup_flags_create_me_and_doctor_reports() {
 }
 
 #[test]
+fn setup_people_file_saves_every_contact_under_their_own_name() {
+    // The people in the library after importing `text`, as "Name <address>".
+    let import = |f: &Fixture, text: &str| -> Vec<String> {
+        let file = f.tmp.path().join("people.csv");
+        std::fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        f.json(&["setup", "--non-interactive", "--people-file", file]);
+        let people = f.library().list_people().unwrap();
+        let mut saved: Vec<String> = people
+            .iter()
+            .map(|p| match p.emails.join(" ") {
+                none if none.is_empty() => p.name.clone(),
+                emails => format!("{} <{emails}>", p.name),
+            })
+            .collect();
+        saved.sort();
+        saved
+    };
+    let cases: &[(&str, &[&str])] = &[
+        // No header, with and without names.
+        (
+            "Ana Example,ana@gmail.com\nBo Test,bo@example.com\n",
+            &["Ana Example <ana@gmail.com>", "Bo Test <bo@example.com>"],
+        ),
+        (
+            "ana@hotmail.com\nbo@company.test\n",
+            &[
+                "ana@hotmail.com <ana@hotmail.com>",
+                "bo@company.test <bo@company.test>",
+            ],
+        ),
+        (
+            "ana@x.test; bo@x.test; cy@x.test\n",
+            &["ana@x.test <ana@x.test>"],
+        ),
+        // Google: split names, a label column, two addresses in one cell.
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value\n\
+             Ana,,Example,* Work,ana.e@x.test ::: ana@y.test,\nAna,,Sample,,,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample"],
+        ),
+        (
+            "First Name,Middle Name,Last Name,E-mail 1 - Type,E-mail 1 - Value\n\
+             Ana,Luz,Silva,,luz@x.test\nAna,Sol,Silva,,sol@x.test\n",
+            &["Ana Silva <luz@x.test>", "Ana Silva <sol@x.test>"],
+        ),
+        // Outlook in Portuguese and French.
+        (
+            "Título;Nome;Sobrenome;Endereço de e-mail\n\
+             Sra.;Ana;Exemplo;ana.e@x.test\n;Ana;Amostra;ana.a@x.test\n",
+            &["Ana Amostra <ana.a@x.test>", "Ana Exemplo <ana.e@x.test>"],
+        ),
+        (
+            "Titre;Prénom;Nom;Adresse de messagerie\n\
+             Mme;Ana;Exemple;ana.e@x.test\n;;Modèle;modele@x.test\n",
+            &["Ana Exemple <ana.e@x.test>", "Modèle <modele@x.test>"],
+        ),
+        // Someone else's address, or a shared one, joins nobody.
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Business Email,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Nome;E-mail corporativo;E-mail do gestor\nAna Exemplo;ana@x.test;cy@x.test\n\
+             Bo Teste;bo@x.test;cy@x.test\nCy Amostra;cy@x.test;\n",
+            &[
+                "Ana Exemplo <ana@x.test>",
+                "Bo Teste <bo@x.test>",
+                "Cy Amostra <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example;ana@x.test;cy@x.test\nBo Test;bo@x.test;cy@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,E-mail Address,E-mail 2 Address\n\
+             Ana Example,ana@x.test,desk@x.test\nBo Test,bo@x.test,desk@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Business Email,Manager e-mail\nAna Example,,cy@x.test\n\
+             Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Ana Example,,cy@x.test\nBo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
+            &[
+                "Ana Example",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Name,E-mail,Manager e-mail\nAna Example,N/A,cy@x.test\nBo Test,,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Name,Primary Email,Email 2\nAna Example,ana@x.test,desk@x.test\n\
+             Bo Test,bo@x.test,desk@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Work Email,Email 2\nAna Example,ana@x.test,\nBo Test,bo@x.test,desk@x.test\n\
+             Cy Sample,cy@x.test,desk@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Name,Manager,Work Email\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\nCy Sample,,cy@x.test\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test <bo@x.test>",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Owner,Contact Name,Contact Email\nrep@y.test,Ana Example,ana@x.test\n\
+             rep@y.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Login,Full Name,Work Email\na1@sso.test,Ana Example,ana@x.test\n\
+             b2@sso.test,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Phone,Added By\nAna Example,555-0100,cy@x.test\nBo Test,555-0101,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
+            "Nom;Adresse électronique\nAna Exemple;ana@x.test\n",
+            &["Ana Exemple <ana@x.test>"],
+        ),
+        (
+            "Nome completo;Telefone;Gestor\nAna Exemplo;555-0100;cy@x.test\n\
+             Bo Teste;555-0101;cy@x.test\n",
+            &["Ana Exemplo", "Bo Teste"],
+        ),
+        (
+            "Ana Mendes,\nBo Test,bo@x.test\n",
+            &["Ana Mendes", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Nomura,\nBo Test,bo@x.test\n",
+            &["Bo Test <bo@x.test>", "Nomura"],
+        ),
+        // Notes and phones are never names.
+        (
+            "Email,Name,Notes\nana@x.test,Ana Example,Copy bo@x.test\n\
+             bo@x.test,Bo Test,Call after five\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example,ana@x.test,555-0100\n,bo@x.test,555-0101\n",
+            &["Ana Example <ana@x.test>", "bo@x.test <bo@x.test>"],
+        ),
+        // Labels as programs write them.
+        (
+            "Employee Name,Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Employee Name,Work Email\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nome do funcionário;E-mail corporativo\nAna Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
+        ),
+        (
+            "first_name,last_name,email\nAna,Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Nom et prénom;Courriel\nExemple Ana;ana@x.test\n",
+            &["Exemple Ana <ana@x.test>"],
+        ),
+        (
+            "DisplayName,Mail\nAna Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name (Original Name),User Email,Guest\nAna Example,ana@x.test,No\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "userPrincipalName,displayName,surname,mail,givenName\n\
+             a@y.test,Ana Silva,Silva,ana@x.test,Ana\nb@y.test,Bo Silva,Silva,bo@x.test,Bo\n",
+            &["Ana Silva <ana@x.test>", "Bo Silva <bo@x.test>"],
+        ),
+        (
+            "Name,Surname,Email\nAna,Example,ana.e@x.test\nAna,Sample,ana.s@x.test\n",
+            &["Ana Example <ana.e@x.test>", "Ana Sample <ana.s@x.test>"],
+        ),
+        (
+            "ID,EmployeeName,WorkEmail\n1,Ana Example,ana@x.test\n2,Bo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "employeeId,employeeName,workEmail\nstaff-101,Ana Example,ana@x.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Display Name,Email\nAna Example,,ana@x.test\nBo Test,,\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Email,Surname,Name\nana@x.test,Example,Ana Example\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Name,Email\nAna Example,Ana Example <ana@x.test>\nBo Test,c/o ana@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test"],
+        ),
+        (
+            "Name;Email\nAna Example;ana@x.test, Cy Sample <cy@x.test>\nCy Sample;cy@x.test\n\
+             Bo Test;Bo Test <pending>, Cy Sample <cy@x.test>\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test",
+                "Cy Sample <cy@x.test>",
+            ],
+        ),
+        (
+            "Primeiro nome;Último nome;E-mail\nAna;Exemplo;ana@x.test\n",
+            &["Ana Exemplo <ana@x.test>"],
+        ),
+        // Two people with one name, by file format.
+        (
+            "Ana;Example;ana.e@x.test\nAna;Sample;ana.s@x.test\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
+        ),
+        (
+            "BEGIN:VCARD\nFN:Ana\nEMAIL:ana.e@x.test\nEND:VCARD\n\
+             BEGIN:VCARD\nFN:Ana\nEMAIL:ana.s@x.test\nEND:VCARD\n",
+            &["Ana <ana.e@x.test>", "Ana <ana.s@x.test>"],
+        ),
+        // Excel "CSV UTF-8", without and with a header; a comma in a name.
+        (
+            "\u{feff}Ana Example;ana@x.test\r\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "\u{feff}Nome;E-mail\r\nExemplo, Ana;ana@x.test\r\n",
+            &["Exemplo, Ana <ana@x.test>"],
+        ),
+        (
+            "\u{feff}BEGIN:VCARD\r\nFN:Ana Example\r\nEND:VCARD\r\n",
+            &["Ana Example"],
+        ),
+        // The separator is the file's, not the first row's or a cell's.
+        (
+            "Ana Example,ana@x.test;ana@y.test\nBo Test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example;ana@x.test,ana@y.test\nBo Test;bo@x.test,bo@y.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Ana Example,ana@x.test;ana@y.test;ana@z.test\n",
+            &["Ana Example <ana@x.test>"],
+        ),
+        (
+            "Email;Name (Last, First)\nana@x.test;Exemplo, Ana\nbo@x.test;Bo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
+        (
+            "Email\tName (Last, First)\nana@x.test\tExemplo, Ana\nbo@x.test\tBo Teste\n",
+            &["Bo Teste <bo@x.test>", "Exemplo, Ana <ana@x.test>"],
+        ),
+        ("Ari\nBo;bo@x.test\n", &["Ari", "Bo <bo@x.test>"]),
+        // A header alone, or with rows that name nobody.
+        ("E-mail\n", &[]),
+        ("Email,Notes\n,Call after five\n", &[]),
+        // Known limits, as before: the first e-mail column is the one read, a
+        // label with more words is no first or last name, and a first row with
+        // "mail" or "name" in it and no address is a header.
+        (
+            "Name,Manager e-mail,E-mail 1 - Value\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\n",
+            &["Ana Example <cy@x.test>"],
+        ),
+        (
+            "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
+            &["Bo Test", "ana@x.test <ana@x.test>"],
+        ),
+        (
+            "First Name [Required],Last Name [Required],Email Address [Required],Manager Email\n\
+             Ana,Example,ana@x.test,cy@x.test\nBo,Test,bo@x.test,cy@x.test\n",
+            &["Ana <ana@x.test>", "Bo <bo@x.test>"],
+        ),
+        ("Maillard\nana@x.test\n", &["ana@x.test <ana@x.test>"]),
+        ("McNamee,\nBo Test,bo@x.test\n", &["Bo Test"]),
+    ];
+    for (text, expected) in cases {
+        let f = Fixture::new();
+        assert_eq!(import(&f, text), *expected, "{text}");
+        assert_eq!(import(&f, text), *expected, "again: {text}");
+    }
+
+    // A name alone finds someone from before, unless their address is in the
+    // file too: then the two rows are two people, in either order.
+    let f = Fixture::new();
+    import(&f, "Ana Example,ana@x.test\nBo Test,\n");
+    assert_eq!(
+        import(
+            &f,
+            "Ana Example,ana@y.test\nAna Example,ana@x.test\nBo Test,bo@x.test\n"
+        ),
+        [
+            "Ana Example <ana@x.test>",
+            "Ana Example <ana@y.test>",
+            "Bo Test <bo@x.test>"
+        ]
+    );
+}
+
+#[test]
 fn setup_profile_switches_the_asr_and_keeps_the_embedder() {
     let f = Fixture::new();
     let active = |v: &Value| -> Vec<String> {
@@ -1167,6 +1477,67 @@ fn import_succeeds_with_a_damaged_pending_removal_list() {
     let id = MeetingId::parse(&import_one(&f, "fresh.wav")).unwrap();
     assert!(lib.meeting_exists(&id).unwrap());
     assert_eq!(std::fs::read(&list).unwrap(), b"damaged list");
+}
+
+/// Another recording saved over a referenced file teaches no voice; the name
+/// is still saved, with the voice the first analysis found.
+#[test]
+fn naming_a_speaker_ignores_a_replaced_reference_file() {
+    let f = Fixture::new();
+    let file = f.wav("call.wav");
+    let imported = f.json(&["import", file.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[44..].fill(0);
+    std::fs::write(&file, bytes).unwrap();
+    let (code, _, err) = f.run(&["speakers", "name", id, "S1", "Ana Example"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(broscribe_core::ops::RECORDING_CHANGED),
+        "{err}"
+    );
+    let meeting = f.library().load_meeting(&MeetingId::parse(id).unwrap());
+    assert!(meeting.unwrap().speakers[0].named_person().is_some());
+}
+
+#[test]
+fn enrolling_from_a_meeting_refuses_a_replaced_reference_file() {
+    let f = Fixture::new();
+    let file = f.wav("call.wav");
+    let imported = f.json(&["import", file.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let enroll = || {
+        f.run(&[
+            "setup",
+            "--name",
+            "Robin Example",
+            "--enroll-me",
+            id,
+            "--range",
+            "0.5-4.5",
+        ])
+    };
+    let samples = || {
+        let lib = f.library();
+        let people = lib.list_people().unwrap();
+        let prints = people.iter().map(|p| lib.load_voiceprints(&p.id).unwrap());
+        prints.map(|p| p.embeddings.len()).sum::<usize>()
+    };
+    let original = std::fs::read(&file).unwrap();
+    let mut other = original.clone();
+    other[44..].reverse();
+    std::fs::write(&file, other).unwrap();
+    let (code, _, err) = enroll();
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(broscribe_core::ops::RECORDING_CHANGED),
+        "{err}"
+    );
+    assert_eq!(samples(), 0);
+    std::fs::write(&file, original).unwrap();
+    let (code, _, err) = enroll();
+    assert_eq!(code, 0, "{err}");
+    assert!(samples() > 0);
 }
 
 #[test]
@@ -2414,12 +2785,9 @@ struct RecordingVadProvider(VadInputs);
 impl broscribe_models::ModelProvider for RecordingVadProvider {
     fn load(
         &self,
-        profile: &broscribe_core::config::Profile,
+        _: &broscribe_core::config::Profile,
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
-        let mut set =
-            broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)?;
-        set.vad = Box::new(RecordingVad(self.0.clone(), Default::default()));
-        Ok(set)
+        panic!("an enrollment must not load speech recognition or diarization")
     }
     fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         Ok(Box::new(RecordingVad(self.0.clone(), Default::default())))
@@ -2462,6 +2830,157 @@ fn setup_voice_mic_analyses_the_first_recording_once() {
         *inputs.lock().unwrap(),
         [22 * 16_000, CONFIRM_MAX_CAPTURE_S as usize * 16_000]
     );
+}
+
+#[test]
+fn setup_voice_mic_needs_the_voice_model_before_the_reading() {
+    let mut f = Fixture::new();
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    let mic = std::sync::Arc::new(fake_mic());
+    f.deps.mic = Box::new(SharedMic(mic.clone()));
+    let (code, out, _) = f.run(&[
+        "--json",
+        "setup",
+        "voice",
+        "--mic",
+        "--name",
+        "Robin Example",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let e: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(e["error"]["code"], "model_missing", "{e}");
+    assert!(mic.started.lock().unwrap().is_empty());
+}
+
+/// Saves its meeting once, while the speaker model embeds the first turn: what
+/// another process can do to a meeting being sampled. The model then returns
+/// its vector.
+#[derive(Clone)]
+struct ChangeWhileEmbedding(
+    std::sync::Arc<std::sync::Mutex<Option<(Library, broscribe_core::schema::Meeting)>>>,
+    Option<Vec<f32>>,
+);
+impl broscribe_models::ModelProvider for ChangeWhileEmbedding {
+    fn load(
+        &self,
+        _: &broscribe_core::config::Profile,
+    ) -> broscribe_core::Result<broscribe_models::ModelSet> {
+        unreachable!()
+    }
+    fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
+        unreachable!()
+    }
+    fn load_asr(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        unreachable!()
+    }
+    fn load_embedder(
+        &self,
+        _: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+impl broscribe_models::SpeakerEmbedder for ChangeWhileEmbedding {
+    fn model_id(&self) -> &str {
+        "synthetic"
+    }
+    fn dim(&self) -> usize {
+        16
+    }
+    fn embed(&self, _: &[f32]) -> broscribe_core::Result<Option<Vec<f32>>> {
+        if let Some((lib, changed)) = self.0.lock().unwrap().take() {
+            lib.write(|tx| tx.save_meeting(&changed))?;
+        }
+        Ok(self.1.clone())
+    }
+}
+
+#[test]
+fn setup_voice_from_meeting_checks_the_speaker_before_changing_me() {
+    use broscribe_core::SpeakerId;
+    let mut f = Fixture::new();
+    f.json(&["setup", "--non-interactive", "--name", "Robin Example"]);
+    // Me on disk, in the index and in the config.
+    let state = |f: &Fixture| {
+        (
+            f.library().self_person().unwrap().unwrap(),
+            f.json(&["people"]),
+            Config::load(&f.data_dir()).unwrap(),
+        )
+    };
+    let me = state(&f);
+    let [s1, s2] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
+    let refused = |f: &Fixture, id: &str, speaker: &str| {
+        let (code, out, _) = f.run(&[
+            "--json",
+            "setup",
+            "voice",
+            "--from",
+            id,
+            "--speaker",
+            speaker,
+            "--name",
+            "New Example",
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(state(f), me);
+        let e: Value = serde_json::from_str(&out).unwrap();
+        e["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    // Without the voice model there are no samples, so only the meeting
+    // itself can refuse the speaker.
+    let id = import_one(&f, "sampled.wav");
+    f.deps.models = Box::new(InstalledOnlyProvider {
+        data_dir: f.data_dir(),
+    });
+    assert_eq!(refused(&f, &id, "S9"), "not_found");
+
+    // The speakers are grouped, or the speaker's turns move, while sampled.
+    let mid = MeetingId::parse(&id).unwrap();
+    let original = f.library().load_meeting(&mid).unwrap();
+    let mut grouped = original.clone();
+    grouped
+        .speaker_groups
+        .push(broscribe_core::schema::SpeakerGroup::new(
+            s1,
+            [s2],
+            broscribe_core::schema::GroupOrigin::User,
+        ));
+    let mut moved = original.clone();
+    for s in &mut moved.segments {
+        s.speaker = Some(s1);
+    }
+    // Merging a speaker's last line removes them; no turn left, no sample.
+    let mut removed = moved.clone();
+    removed.speakers.retain(|s| s.id != s2);
+    let vector = Some(vec![0.25; 16]);
+    for (expected, changed, vector) in [
+        ("speakers_regrouped", grouped, vector.clone()),
+        ("invalid_input", moved, vector),
+        ("not_found", removed, None),
+    ] {
+        let lib = f.library();
+        lib.write(|tx| tx.save_meeting(&original)).unwrap();
+        f.deps.models = Box::new(ChangeWhileEmbedding(
+            std::sync::Arc::new(std::sync::Mutex::new(Some((lib, changed)))),
+            vector,
+        ));
+        assert_eq!(refused(&f, &id, "S2"), expected);
+    }
+
+    // What only a reading has is refused, not ignored.
+    for reading in [
+        &["--keep-as-enrollment"][..],
+        &["--device", "desk"],
+        &["--seconds", "20"],
+    ] {
+        let from = ["setup", "voice", "--from", &id, "--speaker", "S2"];
+        let (code, _, _) = f.run(&[&from[..], reading].concat());
+        assert_eq!(code, 2, "{reading:?}");
+    }
 }
 
 /// The confirmation voice of the probe tests: quieter than the 0.5 reading,
@@ -5026,163 +5545,18 @@ fn integrations_sync_all_continues_after_failing_account() {
     }
     let result = f.json(&["integrations", "sync"]);
     let results = result["synced"].as_array().unwrap();
-    // Legacy Microsoft credentials are quarantined, never guessed into an account.
+    // A provider-wide Microsoft state is never guessed into an account.
     assert_eq!(results.len(), 1, "{result}");
     assert_eq!(results[0]["integration"], "google");
     assert!(results[0]["error"]["code"].is_string(), "{result}");
     let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
+    assert_eq!(status["state"]["status"], "signed_out");
     assert_eq!(
         f.json(&["integrations", "accounts", "microsoft-graph"]),
         serde_json::json!([])
     );
     let (code, _, _) = f.run(&["integrations", "sync", "google"]);
     assert_ne!(code, 0);
-}
-
-#[test]
-fn discard_legacy_requires_confirmation_and_preserves_verified_accounts() {
-    use broscribe_integrations::{AccountState, AccountStatus, IntegrationId, account_dir};
-    use std::sync::Arc;
-    let mut f = Fixture::new();
-    let browser = Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default());
-    f.deps.browser = browser.clone();
-    let provider = IntegrationId::MicrosoftGraph;
-    let dir = account_dir(&f.data_dir(), provider);
-    let handle = "11111111111111111111111111111111";
-    let account_key = format!(
-        "integration/microsoft-graph/accounts/{handle}/tokens/22222222222222222222222222222222"
-    );
-    let legacy_key = "integration/microsoft-graph/tokens";
-    let target = serde_json::json!({"kind":"own","calendar_id":"synthetic-calendar"});
-    let mut config = Config::load(&f.data_dir()).unwrap();
-    config.integration.insert(
-        "microsoft-graph".into(),
-        toml::Value::Table(toml::Table::from_iter([(
-            "client_id".into(),
-            toml::Value::String("synthetic-client".into()),
-        )])),
-    );
-    config.save(&f.data_dir()).unwrap();
-    std::fs::create_dir_all(dir.join("accounts").join(handle)).unwrap();
-    broscribe_core::fsutil::write_json_atomic(&dir.join("accounts.json"), &serde_json::json!({
-        "version":1,"accounts":[{"view":{
-            "account":{"integration":"microsoft-graph","account_id":handle},
-            "identity":{"authority_host":"login.microsoftonline.com","resource_tenant_id":"synthetic-tenant",
-                "object_id":"synthetic-object","client_id":"synthetic-client","verified_addresses":[]},
-            "generation":3,"selection_generation":2,"status":"active",
-            "granted_scopes":["User.Read","Calendars.Read"],"selected_calendars":[target],
-            "calendar":"available","directory":"not_requested","shared_calendars":"not_requested",
-            "microsoft365_groups":"not_requested","target_results":[]
-        },"secret_key":account_key,"readable_targets":[target],"authorized_scopes":["User.Read","Calendars.Read"]}],
-        "pending_secrets":[],"attempts":[],"legacy_quarantined":false,"legacy_checked":false
-    })).unwrap();
-    broscribe_core::fsutil::write_json_atomic(
-        &dir.join("state.json"),
-        &AccountState {
-            status: AccountStatus::Active,
-            generation: 9,
-            client_id: Some("synthetic-client".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.deps
-        .secrets
-        .set(legacy_key, "synthetic-legacy-secret")
-        .unwrap();
-    f.deps
-        .secrets
-        .set(&account_key, "synthetic-account-secret")
-        .unwrap();
-    std::fs::write(dir.join("calendar.json"), "{\"events\":[]}").unwrap();
-    std::fs::create_dir_all(dir.join("photos")).unwrap();
-    std::fs::write(dir.join("photos").join("synthetic.jpg"), b"synthetic").unwrap();
-    let accounts = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(accounts.as_array().unwrap().len(), 1);
-    let status = f.json(&["integrations", "status", "microsoft-graph"]);
-    assert_eq!(status["legacy_microsoft"], "quarantined");
-    let generation = status["state"]["generation"].as_u64().unwrap().to_string();
-    for (args, expected) in [
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                &generation,
-            ],
-            "invalid_input",
-        ),
-        (
-            vec![
-                "discard-legacy",
-                "microsoft-graph",
-                "--generation",
-                "8",
-                "--yes",
-            ],
-            "superseded",
-        ),
-        (
-            vec!["discard-legacy", "google", "--generation", "9", "--yes"],
-            "account_required",
-        ),
-    ] {
-        let mut command = vec!["--json", "integrations"];
-        command.extend(args);
-        let (code, out, _) = f.run(&command);
-        assert_ne!(code, 0);
-        assert_eq!(
-            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
-            expected
-        );
-        assert_eq!(
-            f.json(&["integrations", "status", "microsoft-graph"])["legacy_microsoft"],
-            "quarantined"
-        );
-        assert_eq!(
-            f.deps.secrets.get(legacy_key).unwrap().as_deref(),
-            Some("synthetic-legacy-secret")
-        );
-    }
-    let result = f.json(&[
-        "integrations",
-        "discard-legacy",
-        "microsoft-graph",
-        "--generation",
-        &generation,
-        "--yes",
-    ]);
-    assert_eq!(result["integration"], "microsoft-graph");
-    assert_eq!(result["legacy_microsoft"], "none");
-    assert!(result.get("deleted").is_none());
-    assert!(f.deps.secrets.get(legacy_key).unwrap().is_none());
-    assert_eq!(
-        f.deps.secrets.get(&account_key).unwrap().as_deref(),
-        Some("synthetic-account-secret")
-    );
-    let retained = f.json(&["integrations", "accounts", "microsoft-graph"]);
-    assert_eq!(retained.as_array().unwrap().len(), 1);
-    assert_eq!(retained[0]["account"]["account_id"], handle);
-    assert_eq!(retained[0]["generation"], 3);
-    assert_eq!(retained[0]["selection_generation"], 2);
-    assert_eq!(retained[0]["status"], "active");
-    assert_eq!(
-        retained[0]["selected_calendars"][0]["calendar_id"],
-        "synthetic-calendar"
-    );
-    assert_eq!(
-        f.json(&[
-            "integrations",
-            "discard-legacy",
-            "microsoft-graph",
-            "--generation",
-            &generation,
-            "--yes"
-        ])["legacy_microsoft"],
-        "none"
-    );
-    assert!(browser.opened.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -5644,14 +6018,6 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         "Name,Email\nBo Example,bo@example.invalid\nCy Example,cy@example.invalid\n",
     )
     .unwrap();
-    let setup_in_cwd = |spec: &str| {
-        binary_stdin_in_cwd(
-            tmp.path(),
-            &cwd,
-            &["setup", "--non-interactive", "--spec-stdin"],
-            spec,
-        )
-    };
     // Unknown fields and a missing contacts file are refused; nobody is added.
     for spec in [
         r#"{"people_file":"contacts.csv","words_file":"words.txt"}"#,
@@ -5664,7 +6030,10 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         );
         assert!(!ok, "{spec}: {value}");
     }
-    let (ok, value) = setup_in_cwd(
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        &cwd,
+        &["setup", "--non-interactive", "--spec-stdin"],
         r#"{"name":"Robin Example","emails":["robin@example.invalid"],"people_file":"contacts.csv"}"#,
     );
     assert!(ok, "{value}");
@@ -5686,7 +6055,11 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
     names.sort_unstable();
     assert_eq!(names, ["Bo Example", "Cy Example", "Robin Example"]);
     // Seeding again updates the same people instead of adding others.
-    let (ok, value) = setup_in_cwd(r#"{"people_file":"contacts.csv"}"#);
+    let (ok, value) = in_process_stdin(
+        tmp.path(),
+        &["setup", "--non-interactive", "--spec-stdin"],
+        &serde_json::json!({"people_file": cwd.join("contacts.csv")}).to_string(),
+    );
     assert!(ok, "{value}");
     assert_eq!(value["people"]["created"], 0, "{value}");
     assert!(value.get("me").is_none(), "{value}");
@@ -5951,7 +6324,7 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
         r#"{"manifest":"batch.json"}"#,
     );
     assert!(!ok, "{value}");
-    assert_ne!(value["error"]["code"], "invalid_manifest", "{value}");
+    assert_eq!(value["error"]["code"], "io", "{value}");
     // A manifest carries its own title, participants, language and date.
     for (extra, spec) in [
         (&["--lang", "en"][..], r#"{"manifest":"batch.json"}"#),
@@ -6312,7 +6685,7 @@ fn setup_voice_session_changed_during_inference_commits_nothing() {
     let child = std::thread::spawn(move || {
         let mut child = Fixture::new();
         child.deps.paths = Box::new(FakePaths::new(root));
-        child.deps.models = Box::new(PausedProvider {
+        child.deps.models = Box::new(PausedEmbedderProvider {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
         });
@@ -6931,7 +7304,7 @@ fn setup_keeps_config_written_by_another_process_meanwhile() {
         );
         (code, String::from_utf8(out).unwrap())
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_queued_writer(&f.lib());
     // Another process (the app) stores a setting meanwhile.
     let data = f.data_dir();
     let mut c = Config::load(&data).unwrap();
@@ -7661,7 +8034,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
 }
 
 /// Pauses in `load_embedder` until released, to interleave another
-/// process's config write while `models use` loads the new model.
+/// process's config write while a command loads the voice model.
 struct PausedEmbedderProvider {
     entered: std::sync::mpsc::SyncSender<()>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -8190,22 +8563,24 @@ fn cohere_ggufs_transcribe_with_automatic_language_and_word_times() {
     let f = Fixture::new();
     let clip = f.tmp.path().join("in/example.wav");
     write_wav(&clip, &broscribe_models::sample_clip_5s_pcm16k());
-    f.json_stdin(&["models", "use", "vad", "webrtc-vad"], "");
+    let run = |args: &[&str]| {
+        let (ok, value) = binary_stdin_in_cwd(f.tmp.path(), f.tmp.path(), args, "");
+        assert!(ok && value.is_object(), "{args:?}: {value}");
+        value
+    };
+    run(&["models", "use", "vad", "webrtc-vad"]);
     // A preference for Portuguese must not force Portuguese on an English clip.
-    f.json_stdin(&["settings", "preferred-languages", "pt-BR"], "");
+    run(&["settings", "preferred-languages", "pt-BR"]);
     for id in ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"] {
-        f.json_stdin(&["models", "pull", id], "");
-        f.json_stdin(&["models", "use", "asr", id, "--require-installed"], "");
-        let result = f.json_stdin(
-            &[
-                "import",
-                clip.to_str().unwrap(),
-                "--auto-language",
-                "--transcribe-only",
-                "--no-diarize",
-            ],
-            "",
-        );
+        run(&["models", "pull", id]);
+        run(&["models", "use", "asr", id, "--require-installed"]);
+        let result = run(&[
+            "import",
+            clip.to_str().unwrap(),
+            "--auto-language",
+            "--transcribe-only",
+            "--no-diarize",
+        ]);
         let meeting = &result["meeting"];
         assert_eq!(meeting["models"]["asr"], id);
         let segments = meeting["segments"].as_array().unwrap();
@@ -9233,8 +9608,6 @@ fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
 #[cfg(unix)]
 #[test]
 fn providers_models_lists_only_with_consent() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9244,8 +9617,7 @@ fn providers_models_lists_only_with_consent() {
         calls.display()
     );
     let grok = bin.join("grok");
-    std::fs::write(&grok, script).unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(&grok, script);
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
 
     let (code, v) = json_fail(&f, &["providers", "models", "grok-cli"]);
@@ -9325,14 +9697,14 @@ fn seed_enrichment(
 #[cfg(unix)]
 #[test]
 fn providers_models_shows_what_requests_last_resolved_to() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
     let grok = bin.join("grok");
-    std::fs::write(&grok, "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n").unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(
+        &grok,
+        "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n",
+    );
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
     f.json(&["providers", "enable", "grok-cli", "--accept"]);
 
@@ -9466,8 +9838,6 @@ fn providers_models_asks_an_http_server_with_the_stored_key() {
 #[cfg(unix)]
 #[test]
 fn providers_test_names_only_the_model_that_ran() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9487,8 +9857,7 @@ fn providers_test_names_only_the_model_that_ran() {
             argv = f.tmp.path().join(format!("{name}.argv")).display(),
         );
         let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        broscribe_platform::fakes::write_script(&path, script);
     }
     f.deps.agents.search =
         broscribe_models::llm::SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()]);
@@ -10601,22 +10970,18 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
     );
 
     let (code, answer) = std::thread::scope(|scope| {
-        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
         let mut command = None;
         lib.write(|tx| {
             let f = &f;
             let id = &id;
             let token = &preview.token;
             command = Some(scope.spawn(move || {
-                ready.send(()).unwrap();
                 json_fail(
                     f,
                     &["reprocess", id, "--queue", "--expect-retention", token],
                 )
             }));
-            waiting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!command.as_ref().unwrap().is_finished());
+            wait_for_queued_writer(tx.root());
             let mut saved = tx.load_meeting(&meeting)?;
             saved.recording.as_mut().unwrap().retention_override =
                 Some(RetentionOverride::DeleteNow);

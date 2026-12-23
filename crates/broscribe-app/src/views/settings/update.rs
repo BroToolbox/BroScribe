@@ -6805,15 +6805,12 @@ mod tests {
     /// Real OS child runner for the process-tree cancellation test.
     #[cfg(unix)]
     fn os_download_cancel_cli(dir: &Path) -> CliRunner {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let cli = dir.join("synthetic-cancel-cli");
         let script = r#"#!/bin/sh
 echo '{"progress":{"step":"download","bytes":1,"total":2}}' >&2
 exec sleep 60
 "#;
-        std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&cli, script);
         crate::test_support::runner(cli, dir.join("library"))
     }
 

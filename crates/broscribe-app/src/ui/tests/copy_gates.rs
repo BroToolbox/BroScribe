@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use super::{copy_shipping_literals, interface_sources, retired_words, shipping_text};
 use crate::i18n::{ALL_ENTRIES, Locale};
@@ -183,10 +184,51 @@ fn macos_permission_purpose_strings_match_in_app_and_agent() {
     }
 }
 
+/// The en-US texts of each catalogue key by its Rust variant name, without
+/// the title-case form of native macOS menus.
+static ENGLISH: LazyLock<BTreeMap<String, Vec<&str>>> = LazyLock::new(|| {
+    let mut texts = BTreeMap::<_, Vec<_>>::new();
+    for entry in ALL_ENTRIES {
+        if entry.locale == Locale::EnUs && entry.variant != "mac" {
+            let variant = entry
+                .key
+                .split(['.', '_'])
+                .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
+                .collect();
+            texts.entry(variant).or_default().push(entry.text);
+        }
+    }
+    texts
+});
+
 #[derive(Default)]
 struct ControlLabels(Vec<(usize, String)>);
 
+/// Collects the English text of every catalogue key in a label expression.
+struct CatalogueText<'a>(&'a mut ControlLabels);
+
+impl<'ast> Visit<'ast> for CatalogueText<'_> {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut names = path.segments.iter().rev().map(|segment| &segment.ident);
+        if let (Some(key), Some(kind)) = (names.next(), names.next())
+            && (kind == "Key" || kind == "PluralKey" || kind == "MenuKey")
+        {
+            let texts = &ENGLISH[&key.to_string()];
+            let line = key.span().start().line;
+            self.0
+                .0
+                .extend(texts.iter().map(|text| (line, (*text).to_owned())));
+        }
+        visit::visit_path(self, path);
+    }
+}
+
 impl ControlLabels {
+    fn label(&mut self, expr: &Expr) {
+        self.literal(expr);
+        CatalogueText(self).visit_expr(expr);
+    }
+
     fn literal(&mut self, expr: &Expr) {
         match expr {
             Expr::Lit(expr) => {
@@ -242,7 +284,7 @@ impl<'ast> Visit<'ast> for ControlLabels {
             "label" | "accessibility_label" | "title"
         ) && let Some(label) = call.args.first()
         {
-            self.literal(label);
+            self.label(label);
         }
         visit::visit_expr_method_call(self, call);
     }
@@ -252,7 +294,8 @@ impl<'ast> Visit<'ast> for ControlLabels {
             && let Some(segment) = func.path.segments.last()
         {
             let label = match segment.ident.to_string().as_str() {
-                "heading" | "button" | "disclosure" | "section" | "settings_link" => {
+                "heading" | "dialog_heading" | "button" | "design_button" | "text_action"
+                | "choice" | "radio_option" | "disclosure" | "section" | "settings_link" => {
                     call.args.iter().nth(1)
                 }
                 "new"
@@ -263,14 +306,14 @@ impl<'ast> Visit<'ast> for ControlLabels {
                         .any(|segment| segment.ident == "ConfirmSpec") =>
                 {
                     if let Some(label) = call.args.first() {
-                        self.literal(label);
+                        self.label(label);
                     }
                     call.args.last()
                 }
                 _ => None,
             };
             if let Some(label) = label {
-                self.literal(label);
+                self.label(label);
             }
         }
         visit::visit_expr_call(self, call);
@@ -287,6 +330,9 @@ fn control_words(label: &str) -> Vec<&str> {
                 "BroScribe"
                     | "Agent"
                     | "Settings"
+                    | "General"
+                    | "Speech"
+                    | "Meetings"
                     | "System"
                     | "Calendars"
                     | "People"
@@ -305,6 +351,7 @@ fn control_words(label: &str) -> Vec<&str> {
                     | "Zoom"
                     | "Review"
                     | "Finder"
+                    | "Reminders"
                     | "File"
                     | "Explorer"
                     | "Permission"
@@ -368,9 +415,14 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
                 .into_iter()
                 .skip(1)
                 .any(|word| word.starts_with(char::is_uppercase));
-            // The People brief specifies this label as the user's explicit action.
-            let requested_first_person =
-                path == "views/people/own_voice.rs" && label == "Use my voice from a meeting";
+            // Deliberately worded as the user's own action or choice.
+            let requested_first_person = matches!(
+                label.as_str(),
+                "Use my voice from a meeting"
+                    | "Use my voice from a meeting…"
+                    | "Remember my choice"
+                    | "Remind me when I reopen BroScribe"
+            );
             if (first_person && !requested_first_person) || glyph || title_case {
                 findings.push(format!("{path}:{line}: {label} (first person {first_person}, glyph {glyph}, capitalisation {title_case})"));
             }
@@ -381,6 +433,26 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
         "Use plain sentence case for in-window controls.\n{}",
         findings.join("\n")
     );
+}
+
+#[test]
+fn control_labels_include_the_english_text_of_translated_controls() {
+    let file = syn::parse_file(
+        r#"
+        fn view() {
+            kit::design_button("close", i18n::t(Key::CommonClose, cx), style, cx, close);
+            Button::new("save").label(i18n::t(
+                if saved { Key::CommonCancel } else { Key::PeopleSectionOwnTitle },
+                cx,
+            ));
+        }
+        "#,
+    )
+    .unwrap();
+    let mut labels = ControlLabels::default();
+    labels.visit_file(&file);
+    let labels: Vec<_> = labels.0.into_iter().map(|(_, label)| label).collect();
+    assert_eq!(labels, ["Close", "Cancel", "Use my voice from a meeting"]);
 }
 
 fn strip_placeholders(text: &str) -> String {
@@ -2696,14 +2768,14 @@ fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str
     }
     matches!(value,
         "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
-        | "discard-legacy" | "grant-account" | "reconnect-account"
+        | "grant-account" | "reconnect-account"
         | "--attempt" | "--generation" | "--selection-generation" | "--account" | "--permission"
         | "--yes" | "--spec-stdin" | "--revoke-at-google" | "--client-id" | "--client-secret-stdin"
         | "--clear-client-secret" | "sync" | "conditional_access_blocked" | "io" | "directory"
         | "people-read" | "shared_calendars" | "microsoft365_groups"
         | "https://myaccount.google.com/permissions" | "http://127.0.0.1" | "http://localhost"
         | "client_id" | "config.toml" | "workspace" | "broscribe integrations setup google --client-secret-stdin"
-        | "native-disconnect" | "integration-revoke-open-google" | "discard-legacy-open-microsoft-graph"
+        | "native-disconnect" | "integration-revoke-open-google"
         | "integration-login-google" | "integration-login-microsoft-graph" | "choose" | "more")
 }
 
@@ -4132,7 +4204,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     (last.as_deref(), idx),
                     (Some("node"), 0)
                         | (Some("node_id"), 1)
-                        | (Some("account_node_id" | "account_args"), 2)
+                        | (
+                            Some("account_node_id" | "account_args" | "route_command"),
+                            2
+                        )
                 )
             {
                 return true;

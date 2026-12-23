@@ -794,30 +794,16 @@ pub fn library_blocked(code: &str) -> bool {
 /// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
 /// whole manifest is rewritten on every change.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
-    write_manifest_tracked(dir, manifest, &mut false)
+    write_manifest_bytes(dir, manifest).map(|_| ())
 }
 
-/// [`write_manifest`], setting `*published = true` once the new `session.json`
-/// rename has completed (before the parent directory sync runs).
-pub fn write_manifest_tracked(
-    dir: &Path,
-    manifest: &SessionManifest,
-    published: &mut bool,
-) -> Result<()> {
-    write_manifest_bytes(dir, manifest, published).map(|_| ())
-}
-
-/// [`write_manifest_tracked`], returning `(bytes_written, sha256_hex)`.
-fn write_manifest_bytes(
-    dir: &Path,
-    manifest: &SessionManifest,
-    published: &mut bool,
-) -> Result<(u64, String)> {
+/// [`write_manifest`], returning `(bytes_written, sha256_hex)`.
+fn write_manifest_bytes(dir: &Path, manifest: &SessionManifest) -> Result<(u64, String)> {
     let path = dir.join(MANIFEST_FILE);
     let bytes = serde_json::to_vec(manifest)
         .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
     let sha256 = broscribe_core::schema::sha256_hex(&bytes);
-    broscribe_core::fsutil::write_atomic_tracked(&path, &bytes, published)?;
+    broscribe_core::fsutil::write_atomic(&path, &bytes)?;
     Ok((bytes.len() as u64, sha256))
 }
 
@@ -1436,7 +1422,7 @@ impl JournalWriter {
             notes: Vec::new(),
             participants: Vec::new(),
         };
-        let (manifest_bytes, manifest_sha256) = write_manifest_bytes(&dir, &manifest, &mut false)?;
+        let (manifest_bytes, manifest_sha256) = write_manifest_bytes(&dir, &manifest)?;
         Ok(Self {
             dir,
             manifest,
@@ -2303,12 +2289,19 @@ pub fn read_chunk_into(
             path.display()
         )));
     }
+    // A replaced file may have any size: read no more than the chunk lists
+    // (one byte past its mark, so a longer file still fails the mark).
+    let limit = match &chunk.mark {
+        Some(Mark::File { len, .. } | Mark::FullFile { len, .. }) => len.saturating_add(1),
+        _ => chunk.frames.map_or(u64::MAX, |n| n.saturating_mul(4)),
+    };
     bytes.clear();
-    let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+    let file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
     if let Ok(meta) = file.metadata() {
-        bytes.reserve(meta.len() as usize);
+        bytes.reserve(meta.len().min(limit) as usize);
     }
-    file.read_to_end(bytes)
+    file.take(limit)
+        .read_to_end(bytes)
         .map_err(|e| Error::io_at(&path, e))?;
     if let Some(mark) = &chunk.mark
         && !mark.matches_bytes(bytes)
@@ -2353,11 +2346,16 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&0.75f32.to_le_bytes());
         fs::write(&path, &bytes).unwrap();
         assert!(read_chunk(&dir, Track::Mic, &chunk).is_err());
+        // A far larger (sparse) replacement is refused, or cut to the listed
+        // frames in an older journal without marks, before it fills memory.
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1 << 28).unwrap();
+        let (mut read, mut samples) = (Vec::new(), Vec::new());
+        assert!(read_chunk_into(&dir, Track::Mic, &chunk, &mut read, &mut samples).is_err());
         chunk.mark = None;
-        assert_eq!(
-            read_chunk(&dir, Track::Mic, &chunk).unwrap()[offset / 4],
-            0.75
-        );
+        read_chunk_into(&dir, Track::Mic, &chunk, &mut read, &mut samples).unwrap();
+        assert_eq!((samples.len(), samples[offset / 4]), (600_000, 0.75));
+        assert!(read.capacity() <= 2 * bytes.len(), "{}", read.capacity());
     }
 
     fn writer(root: &Path) -> JournalWriter {

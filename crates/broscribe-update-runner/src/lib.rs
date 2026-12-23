@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use broscribe_core::{Error, Result, fsutil};
 use broscribe_platform::update::PayloadIdentity;
-use broscribe_updates::{Cancel, Transport};
+use broscribe_updates::{BodySink, Cancel, FetchOutcome, FetchRequest, Transport};
 use serde::{Deserialize, Serialize};
 
 mod runner;
@@ -68,13 +68,12 @@ pub fn runner_file_name() -> String {
 pub struct Offline;
 
 impl Transport for Offline {
-    fn fetch(
+    fn fetch_with(
         &self,
-        _url: &str,
-        _limit: u64,
-        _sink: &mut dyn std::io::Write,
+        _request: &FetchRequest<'_>,
+        _sink: &mut dyn BodySink,
         _cancel: &Cancel,
-    ) -> Result<u64> {
+    ) -> Result<FetchOutcome> {
         Err(Error::Internal(
             "this update step never uses the network".into(),
         ))
@@ -249,13 +248,17 @@ mod tests {
 
     #[test]
     fn the_offline_transport_never_fetches() {
+        let request = FetchRequest {
+            url: "https://example.org/feed",
+            limit: 10,
+            accept_gzip: false,
+            if_none_match: None,
+            if_modified_since: None,
+            expected_resource_id: None,
+            range: None,
+        };
         let error = Offline
-            .fetch(
-                "https://example.org/feed",
-                10,
-                &mut Vec::new(),
-                &Cancel::new(),
-            )
+            .fetch_with(&request, &mut Vec::new(), &Cancel::new())
             .unwrap_err();
         assert_eq!(error.code(), "internal");
     }

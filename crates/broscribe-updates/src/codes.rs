@@ -56,7 +56,7 @@ pub const RECOVERY_FAILED: &str = "update_recovery_failed";
 /// The install admission was refused or lost (the agent records, or revoked it).
 /// Producers refuse admission during capture with the existing `recording_active`.
 pub const ADMISSION_LOST: &str = "update_admission_lost";
-/// Code an [`crate::InstallAdmission`] uses to refuse while a recording is
+/// Code the agent uses to refuse an install admission while a recording is
 /// capturing or not saved yet.
 pub const RECORDING_ACTIVE: &str = "recording_active";
 /// Code the agent uses to refuse starting a capture while an install

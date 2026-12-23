@@ -363,6 +363,7 @@ pub(crate) fn embed_saved_captions_with_staged(
     }
     let sources = crate::audio::meeting_tracks(meeting);
     let mut out = RangeEmbeddings::new(embedder.model_id());
+    let mut checked = crate::audio::CheckedFiles::default();
     for (track, mut ranges) in wanted_ranges {
         ranges.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         ranges.dedup();
@@ -391,7 +392,13 @@ pub(crate) fn embed_saved_captions_with_staged(
         let Some(source) = source else {
             continue;
         };
-        let samples = crate::audio::decode_meeting_track(env.lib, env.decoders, meeting, source)?;
+        let samples = crate::audio::decode_meeting_track(
+            env.lib,
+            env.decoders,
+            meeting,
+            source,
+            &mut checked,
+        )?;
         let rate = f64::from(crate::audio::TARGET_RATE);
         let duration = samples.len() as f64 / rate;
         let offset = source.offset_s;
@@ -1365,9 +1372,14 @@ pub(crate) mod tests {
         // The vector is the embedding of exactly the recorded ranges.
         let meeting = fx.lib.load_meeting(&id).unwrap();
         let source = &crate::audio::meeting_tracks(&meeting)[0];
-        let audio =
-            crate::audio::decode_meeting_track(&fx.lib, fx.env().decoders, &meeting, source)
-                .unwrap();
+        let audio = crate::audio::decode_meeting_track(
+            &fx.lib,
+            fx.env().decoders,
+            &meeting,
+            source,
+            &mut Default::default(),
+        )
+        .unwrap();
         let turns: Vec<_> = ranges
             .iter()
             .map(|&[a, b]| (f64::from(a), f64::from(b)))

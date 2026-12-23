@@ -1379,43 +1379,57 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
 /// reached only their controls: from the last drawn row it left the list,
 /// so the actions below the fold could not be marked done from the
 /// keyboard. Tab and Shift+Tab now walk every row.
-#[gpui::test]
-fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
+#[cfg(test)]
+fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext, reading: ReadingSize) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
-    seed(&lib, 40);
+    // Enough rows that the list draws only some of them at both sizes.
+    const ROWS: usize = 24;
+    seed(&lib, ROWS);
     let app = state(cx, dir.path(), lib);
     let (view, visual) = mount_in_shell(app.clone(), cx);
     crate::ui::kit::dialog_gate::click(visual, "actions-more-filters", gpui::Role::Button);
     visual.run_until_parked();
     visual.simulate_resize(size(px(1440.), px(900.)));
-    for (reading, name) in [
-        (ReadingSize::Standard, "Standard"),
-        (ReadingSize::Largest, "Largest"),
-    ] {
-        shell_text_size(&app, visual, reading);
-        crate::ui::kit::assert_tab_region(
-            visual,
-            &format!("Actions at {name}"),
-            "actions-rows",
-            &[
-                "Due date",
-                "Meeting date range",
-                "Done: Synthetic action 0",
-                "Done: Synthetic action 39",
-            ],
-        );
+    shell_text_size(&app, visual, reading);
+    let last = format!("Done: Synthetic action {}", ROWS - 1);
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert!(
+        tree.nodes.iter().all(|node| node.name != last),
+        "{reading:?}: the last action starts undrawn"
+    );
+    crate::ui::kit::assert_tab_region(
+        visual,
+        &format!("Actions at {reading:?}"),
+        "actions-rows",
+        &[
+            "Due date",
+            "Meeting date range",
+            "Done: Synthetic action 0",
+            &last,
+        ],
+    );
 
-        view.update(visual, |view, cx| {
-            view.pane = Pane::Decisions;
-            cx.notify();
-        });
-        crate::ui::kit::assert_tab_region(visual, name, "actions-rows", &["Decided at"]);
-        view.update(visual, |view, cx| {
-            view.pane = Pane::Actions;
-            cx.notify();
-        });
-    }
+    view.update(visual, |view, cx| {
+        view.pane = Pane::Decisions;
+        cx.notify();
+    });
+    crate::ui::kit::assert_tab_region(
+        visual,
+        &format!("Decisions at {reading:?}"),
+        "actions-rows",
+        &["Decided at"],
+    );
+}
+
+#[gpui::test]
+fn actions_tab_reveals_virtual_row_controls_at_standard(cx: &mut TestAppContext) {
+    actions_tab_reveals_virtual_row_controls(cx, ReadingSize::Standard);
+}
+
+#[gpui::test]
+fn actions_tab_reveals_virtual_row_controls_at_largest(cx: &mut TestAppContext) {
+    actions_tab_reveals_virtual_row_controls(cx, ReadingSize::Largest);
 }
 
 #[gpui::test]

@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -1116,32 +1116,6 @@ fn launch_reader_thread(
         .map(drop)
 }
 
-/// Spawns a CLI child command.
-///
-/// In test builds, parallel tests create executable scripts while other threads
-/// `fork()`, which can transiently return `ExecutableFileBusy` (`ETXTBSY`) on
-/// Linux until the concurrent forked child completes `execve` and drops its
-/// inherited `O_CLOEXEC` writable descriptor. Retry that transient error only
-/// in tests; production builds call `command.spawn()` directly.
-fn spawn_command(command: &mut Command) -> std::io::Result<Child> {
-    #[cfg(not(test))]
-    {
-        command.spawn()
-    }
-    #[cfg(test)]
-    {
-        for attempt in 0..10 {
-            match command.spawn() {
-                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                other => return other,
-            }
-        }
-        unreachable!("loop returns on the final attempt")
-    }
-}
-
 /// Runs the worker child to its end. Its progress lines are forwarded
 /// through `tx` as they come (bounded per line, never logged raw); its
 /// stderr is discarded, so nothing it writes there is kept or logged and a
@@ -1155,8 +1129,7 @@ fn run_worker_child(runner: &CliRunner, args: &[OsString], tx: &WorkerSender) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let spawned = spawn_command(&mut command);
-    let mut child = match spawned {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             tx.send(WorkerMsg::SpawnFailed(WorkerSpawnFailure::new(
@@ -1538,6 +1511,12 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
             Key::MeetingFailureTranscriptChanged
         }
         LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
+        _ if message
+            .trim_end_matches('.')
+            .ends_with(broscribe_core::ops::RECORDING_CHANGED) =>
+        {
+            Key::FeedbackCauseRecordingChanged
+        }
         SETTINGS_FILE_UNREADABLE => Key::FeedbackCauseSettings,
         _ if leading_path(message)
             .is_some_and(|(file, _)| file == broscribe_core::config::CONFIG_FILE) =>
@@ -2436,7 +2415,8 @@ impl CliRunner {
         if contained {
             self.tree.prepare(&mut command).map_err(contain_error)?;
         }
-        let mut child = spawn_command(&mut command)
+        let mut child = command
+            .spawn()
             .map_err(|e| CliError::new("spawn", format!("{}: {e}", self.cli.display())))?;
         let mut tree = if contained {
             match self.tree.attach(&child) {
@@ -2631,7 +2611,8 @@ impl CliRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = spawn_command(&mut command)
+        let mut child = command
+            .spawn()
             .map_err(|e| CliError::new("spawn", format!("{}: {e}", self.cli.display())))?;
         let out_rx =
             spawn_output_reader(child.stdout.take(), self.max_output, self.admission.clone());
@@ -2774,7 +2755,6 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "add-account",
             "reconnect-account",
             "remove-account",
-            "discard-legacy",
             "calendars",
             "select-calendars",
             "remove-calendar",
@@ -3170,7 +3150,15 @@ mod tests {
                 );
             }
         }
+        let replaced = broscribe_core::ops::recording_changed(Path::new("/synthetic/call.wav"));
+        let replaced = stored_error(&replaced.to_string()).unwrap();
         for locale in [Locale::PtBr, Locale::FrFr] {
+            for text in [
+                core_user_text_in(locale, &replaced),
+                CliError::from_core(&replaced).user_text_in(locale),
+            ] {
+                assert_eq!(text, i18n::t_in(locale, Key::FeedbackCauseRecordingChanged));
+            }
             let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
             let file = CliError::answered("io", private);
             let tool = CliError::new("io", private);
@@ -4048,11 +4036,9 @@ mod tests {
 
     #[cfg(unix)]
     fn synthetic_cli(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("synthetic-cli");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&path, format!("#!/bin/sh\n{body}\n"));
         path
     }
 

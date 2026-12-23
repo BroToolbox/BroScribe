@@ -143,7 +143,7 @@ pub fn parse_participant(text: &str) -> Result<Option<ParticipantSpec>, String> 
         (text, None)
     };
     let email = match email {
-        Some(email) if !is_email(email) => {
+        Some(email) if !broscribe_core::names::is_email(email) => {
             return Err(format!("“{email}” is not an email address"));
         }
         Some(email) => Some(email.to_owned()),
@@ -154,18 +154,6 @@ pub fn parse_participant(text: &str) -> Result<Option<ParticipantSpec>, String> 
         return Err("give a name, an email or both".into());
     }
     Ok(Some(ParticipantSpec { name, email }))
-}
-
-pub(super) fn is_email(s: &str) -> bool {
-    let Some((local, domain)) = s.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !s.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
 }
 
 /// A BCP 47-shaped tag: a 2–3 letter language, then 1–8 character

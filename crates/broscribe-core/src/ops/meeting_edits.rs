@@ -156,6 +156,9 @@ pub fn edit_action(
 /// Largest Saved Notes body, in bytes.
 pub const NOTES_BODY_MAX_BYTES: usize = 256 * 1024;
 
+/// The error code of a request made for Saved Notes that changed since.
+pub const NOTES_CHANGED: &str = "notes_changed";
+
 /// A fence for Saved Notes that can travel in argv without carrying the text:
 /// the SHA-256 of the current body (of the empty string when unset).
 pub fn notes_body_revision(meeting: &Meeting) -> String {
@@ -204,7 +207,7 @@ pub fn set_meeting_notes(
     let mut meeting = tx.load_meeting(id)?;
     if expected.is_some_and(|expected| expected != notes_body_revision(&meeting)) {
         return Err(Error::Service {
-            code: "notes_changed",
+            code: NOTES_CHANGED,
             message: "The notes changed. Reload and try again.".into(),
         });
     }

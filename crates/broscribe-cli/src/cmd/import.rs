@@ -6,7 +6,7 @@ use std::path::Path;
 use broscribe_core::config::Config;
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{Handling, ImportKind, Participant};
-use broscribe_core::{Error, Library, MeetingId, Result, ops};
+use broscribe_core::{Error, Library, MeetingId, Result, names, ops};
 use broscribe_models::Registry;
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::import::{
@@ -36,14 +36,14 @@ struct ParticipantArg {
 
 fn parse_participant(s: &str) -> Result<ParticipantArg> {
     let invalid = || {
-        Error::InvalidInput(format!(
-            "not a participant (expected \"Name <email>\", a name or an e-mail): {s:?}"
-        ))
+        Error::InvalidInput(
+            "not a participant (expected \"Name <email>\", a name or an e-mail)".into(),
+        )
     };
     let s = s.trim();
     if let Some((name, rest)) = s.split_once('<') {
         let email = rest.trim().strip_suffix('>').ok_or_else(invalid)?.trim();
-        if !email.contains('@') || email.contains(char::is_whitespace) {
+        if !names::is_email(email) {
             return Err(invalid());
         }
         let name = name.trim();
@@ -56,6 +56,9 @@ fn parse_participant(s: &str) -> Result<ParticipantArg> {
         return Err(invalid());
     }
     if s.contains('@') && !s.contains(char::is_whitespace) {
+        if !names::is_email(s) {
+            return Err(invalid());
+        }
         return Ok(ParticipantArg {
             name: None,
             email: Some(s.to_owned()),
@@ -877,9 +880,21 @@ mod tests {
         assert_eq!(p.email.as_deref(), Some("bo@example.com"));
         let p = parse_participant("Bo Test").unwrap();
         assert_eq!((p.name.as_deref(), p.email), (Some("Bo Test"), None));
-        assert!(parse_participant("Ana <not-an-email>").is_err());
-        assert!(parse_participant("Ana <ana@example.com").is_err());
-        assert!(parse_participant("  ").is_err());
+        for bad in [
+            "Ana <not-an-email>",
+            "Ana <ana@example.com",
+            "  ",
+            "@",
+            "ana@",
+            "ana@@example.com",
+            "Ana <@example.com>",
+            "Ana <ana@@example.com>",
+            "Ana <<ana@example.com>>",
+        ] {
+            let error = parse_participant(bad).unwrap_err().to_string();
+            // It can reach a log: never the participant itself.
+            assert!(!error.contains("example.com"), "{error}");
+        }
     }
 
     #[test]

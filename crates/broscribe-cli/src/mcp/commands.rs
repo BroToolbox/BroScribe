@@ -176,7 +176,6 @@ fn check_command(command: &Command) -> Result<()> {
                     | IntegrationsCmd::ReconnectAccount { .. }
                     | IntegrationsCmd::GrantAccount { .. }
                     | IntegrationsCmd::RemoveAccount { .. }
-                    | IntegrationsCmd::DiscardLegacy { .. }
                     | IntegrationsCmd::Setup {
                         client_secret_stdin: true,
                         ..
@@ -354,14 +353,6 @@ mod tests {
                 "record",
                 "resolve-journal",
                 "discard",
-                "--session",
-                "s-1",
-                "--yes",
-            ],
-            &[
-                "record",
-                "resolve-journal",
-                "adopt",
                 "--session",
                 "s-1",
                 "--yes",

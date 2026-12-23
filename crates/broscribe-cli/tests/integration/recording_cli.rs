@@ -1418,7 +1418,8 @@ fn stopping_cannot_claim_a_profile_with_a_held_pid_file_and_no_endpoint() {
     assert_eq!(result["error"]["code"], "agent_unreachable", "{result}");
     assert!(result.get("running").is_none(), "{result}");
 
-    drop(lock);
+    // A child forked by another test may hold a copy of the open file.
+    lock.unlock().unwrap();
     let (code, result) = command(&deps, &["daemon", "stop"]);
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["running"], false);
@@ -4053,14 +4054,12 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
 
     let root = tmp.path().to_path_buf();
     let server = spawn_agent(&deps, move |mut listener| async move {
-        for (expected, resolution) in [
-            (Call::Status, None),
-            (Call::Status, None),
-            (Call::Status, None),
-            (Call::Status, None),
-            (Call::Status, Some(JournalResolution::Adopt)),
-            (Call::Status, Some(JournalResolution::Discard)),
-            (Call::Status, Some(JournalResolution::Discard)),
+        for (expected, resolves) in [
+            (Call::Status, false),
+            (Call::Status, false),
+            (Call::Status, false),
+            (Call::Status, true),
+            (Call::Status, true),
         ] {
             let (_, mut writer, request) = next_request(&mut listener).await;
             assert_eq!(request.call, expected);
@@ -4075,24 +4074,21 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
                 .write_line(Response::ok(request.id, status).to_line().unwrap())
                 .await
                 .unwrap();
-            if let Some(resolution) = resolution {
+            if resolves {
                 let (_, mut writer, request) = next_request(&mut listener).await;
                 assert!(matches!(
                     request.call,
                     Call::RecordResolveJournal {
                         session_id,
-                        resolution: requested,
+                        resolution: JournalResolution::Discard,
                         library_root,
                         confirmed: true,
                         ..
-                    } if session_id == legacy && requested == resolution && library_root == root
+                    } if session_id == legacy && library_root == root
                 ));
-                let value = match resolution {
-                    JournalResolution::Adopt => serde_json::json!({"status": "adopted"}),
-                    JournalResolution::Discard => serde_json::json!({
-                        "status": "left_in_place", "folder": root.join("journal/s-legacy")
-                    }),
-                };
+                let value = serde_json::json!({
+                    "status": "left_in_place", "folder": root.join("journal/s-legacy")
+                });
                 writer
                     .write_line(Response::ok(request.id, value).to_line().unwrap())
                     .await
@@ -4100,28 +4096,26 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
             }
         }
     });
-    for action in ["adopt", "discard"] {
-        let (code, value) = command(
-            &deps,
-            &[
-                "record",
-                "resolve-journal",
-                action,
-                "--session",
-                legacy,
-                "--dry-run",
-            ],
-        );
-        assert_eq!(code, 0, "{value}");
-        assert_eq!(value["dry_run"], true);
-        assert_eq!(value["resolution"], action);
-    }
     let (code, value) = command(
         &deps,
         &[
             "record",
             "resolve-journal",
-            "adopt",
+            "discard",
+            "--session",
+            legacy,
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["resolution"], "discard");
+    let (code, value) = command(
+        &deps,
+        &[
+            "record",
+            "resolve-journal",
+            "discard",
             "--session",
             "s-foreign",
             "--yes",
@@ -4137,7 +4131,7 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
             other.path().to_str().unwrap(),
             "record",
             "resolve-journal",
-            "adopt",
+            "discard",
             "--session",
             legacy,
             "--yes",
@@ -4145,21 +4139,19 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
     );
     assert_eq!(code, 1, "{value}");
     assert_eq!(value["error"]["code"], "library_changed");
-    for (action, status) in [("adopt", "adopted"), ("discard", "left_in_place")] {
-        let (code, value) = command(
-            &deps,
-            &[
-                "record",
-                "resolve-journal",
-                action,
-                "--session",
-                legacy,
-                "--yes",
-            ],
-        );
-        assert_eq!(code, 0, "{value}");
-        assert_eq!(value["status"], status);
-    }
+    let (code, value) = command(
+        &deps,
+        &[
+            "record",
+            "resolve-journal",
+            "discard",
+            "--session",
+            legacy,
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["status"], "left_in_place");
     let args = "broscribe record resolve-journal discard --session s-legacy --yes";
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(
@@ -5704,6 +5696,19 @@ fn following_writes_each_newer_turn_once_within_the_agents_window() {
         lines[total + 2],
         serde_json::json!({"type": "end", "session_id": FOLLOWED, "reason": "session_ended"})
     );
+}
+
+#[test]
+fn a_follow_limit_beyond_the_clock_is_no_limit() {
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let after = [live_turn(FOLLOWED, "mic-1", 2), nothing_recording()];
+    let server = follow_agent(&deps, live_snapshot(&[]), Vec::new(), after.into_iter());
+    let lines = follow(&deps, &["--max-seconds", "18446744073709551615"]);
+    server.join().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["turn"]["turn_id"], "mic-1");
+    assert_eq!(lines[2]["reason"], "session_ended");
 }
 
 fn live_identity(session: &str, status: Value, epoch: u64) -> broscribe_ipc::Event {

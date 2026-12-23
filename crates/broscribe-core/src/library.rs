@@ -48,6 +48,7 @@ thread_local! {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 thread_local! {
     static MEETING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static SCAN_MEETING_FOLDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MONTH_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -56,6 +57,13 @@ thread_local! {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn meeting_reads() -> usize {
     MEETING_READS.get()
+}
+
+/// How many segments and words this thread's meeting loads kept.
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn transcript_reads() -> (usize, usize) {
+    TRANSCRIPT_READS.get()
 }
 
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -79,6 +87,7 @@ pub fn month_listings_count() -> usize {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn reset_read_counters() {
     MEETING_READS.set(0);
+    TRANSCRIPT_READS.set((0, 0));
     SCAN_MEETING_FOLDERS.set(0);
     MONTH_LISTINGS.set(0);
 }
@@ -795,6 +804,19 @@ impl Library {
                 Error::Schema(why) => Error::Schema(format!("{}: {why}", path.display())),
                 error => error,
             })?;
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        {
+            let (segments, words) = TRANSCRIPT_READS.get();
+            TRANSCRIPT_READS.set((
+                segments + meeting.segments.len(),
+                words
+                    + meeting
+                        .segments
+                        .iter()
+                        .map(|s| s.words.len())
+                        .sum::<usize>(),
+            ));
+        }
         crate::ops::sanitize_overlay(&mut meeting);
         Ok(meeting)
     }
@@ -1463,6 +1485,12 @@ impl MeetingLookup<'_> {
         self.find_with(id, |dir| self.lib.load_meeting_without_words_at(dir))
     }
 
+    /// [`Self::find`] without retaining `segments`, for read-only consumers
+    /// that need only metadata.
+    pub fn find_without_segments(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_with(id, |dir| self.lib.load_meeting_without_segments_at(dir))
+    }
+
     fn find_with(
         &self,
         id: &MeetingId,
@@ -1550,6 +1578,26 @@ impl TolerantMeetingLookup<'_> {
         self.or_skipped(self.lookup.find_without_words(id))
     }
 
+    /// [`Library::meeting_exists`], from the single scan that built this lookup.
+    pub fn exists(&self, id: &MeetingId) -> Result<bool> {
+        let lib = self.lookup.lib;
+        let found = self
+            .lookup
+            .find_with(id, |dir| lib.load_meeting_without_segments_at(dir));
+        match self.or_skipped(found) {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Loads `id` without retaining `segments`, for read-only views that need
+    /// only metadata (Activity, job titles).
+    pub fn load_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.or_skipped(self.lookup.find_without_segments(id))
+            .map(|(_, meeting)| meeting)
+    }
+
     /// Candidate folders on disk whose name matches `id`, from the single scan
     /// that built this lookup (zero extra directory walks or JSON parses).
     pub(crate) fn candidate_dirs(&self, id: &MeetingId) -> impl Iterator<Item = &Path> {
@@ -1563,7 +1611,8 @@ impl TolerantMeetingLookup<'_> {
 
     /// Returns the verified folder path for `id`.
     pub fn dir(&self, id: &MeetingId) -> Result<PathBuf> {
-        Ok(self.find(id)?.0)
+        self.or_skipped(self.lookup.find_without_segments(id))
+            .map(|(dir, _)| dir)
     }
 
     /// Loads `id` through `cache`, reading each candidate folder's
@@ -1717,6 +1766,20 @@ impl WriteTx<'_> {
     /// [`Self::meeting_dir`] finds it.
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
         Ok(self.find_meeting(id)?.1)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments[*].words`, for
+    /// checks that compare transcript text.
+    pub fn load_meeting_without_words(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
+            .map(|(_, meeting)| meeting)
+    }
+
+    /// [`Self::load_meeting`] without retaining `segments`, for checks that
+    /// need only metadata.
+    pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
+        self.find_meeting_without_segments(id)
+            .map(|(_, meeting)| meeting)
     }
 
     /// Authoritative folder and metadata-only record for `id` (skipping
@@ -3767,25 +3830,27 @@ mod tests {
         assert_eq!(lib.load_meeting(&m.id).unwrap(), m);
     }
 
+    fn prop_config() -> proptest::test_runner::Config {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
+                    .is_ok_and(|v| !v.is_empty() && v != "0");
+                if long { 256 } else { 32 }
+            });
+        proptest::test_runner::Config {
+            cases,
+            source_file: Some(file!()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn prop_fail_after_meeting_json_leaves_pending_repair_and_recovers_to_fresh_rebuild() {
         use proptest::prelude::*;
 
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { 256 } else { 32 }
-            });
-        let config = ProptestConfig {
-            cases,
-            source_file: Some(file!()),
-            ..ProptestConfig::default()
-        };
-        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let mut runner = proptest::test_runner::TestRunner::new(prop_config());
         let strategy = proptest::collection::vec((0..2usize, any::<bool>(), 0..5usize), 1..=3);
         runner
             .run(&strategy, |steps| {
@@ -3871,25 +3936,6 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        fn config() -> ProptestConfig {
-            let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-                && let Ok(parsed) = raw.parse::<u32>()
-            {
-                parsed
-            } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            {
-                256
-            } else {
-                32
-            };
-            ProptestConfig {
-                cases,
-                ..ProptestConfig::default()
-            }
-        }
-
         #[derive(Clone, Copy, Debug)]
         enum SaveStep {
             BumpDuration { crash_after_json: bool },
@@ -3898,7 +3944,7 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(config())]
+            #![proptest_config(prop_config())]
 
             /// Property 1, 5 & 6 under `FAIL_AFTER_MEETING_JSON`: crashes between
             /// `meeting.json` and `meeting.md` never corrupt `meeting.json`, never leave
