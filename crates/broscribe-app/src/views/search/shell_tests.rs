@@ -529,8 +529,9 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Search is left or stays on screen, and the index can be read or not.
-        for (left, broken) in [(true, false), (true, true), (false, true)] {
+        // Search is left before the edit, or it is on screen; the index can be
+        // read or not. On screen with an index, it is left during the refresh.
+        for (left, broken) in [(true, false), (true, true), (false, true), (false, false)] {
             let dir = tempfile::tempdir().unwrap();
             let searches = Arc::new(AtomicUsize::new(0));
             let (counted, root) = (searches.clone(), dir.path().join("lib"));
@@ -628,10 +629,18 @@ mod tests {
                 people: true,
                 ..Default::default()
             };
+            searches.store(0, Ordering::SeqCst);
             state.update(visual, |state, cx| state.library_changed(&changes, cx));
+            let during = !left && !broken;
+            if during {
+                while searches.load(Ordering::SeqCst) == 0 {
+                    assert!(visual.executor().tick());
+                }
+                state.update(visual, |state, cx| state.open_meeting(id.clone(), cx));
+            }
             visual.run_until_parked();
             searches.store(0, Ordering::SeqCst);
-            if left {
+            if left || during {
                 visual.update(|window, cx| {
                     window.dispatch_action(Box::new(crate::menu::NavigateBack), cx);
                 });

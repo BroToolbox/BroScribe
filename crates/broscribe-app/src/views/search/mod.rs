@@ -260,14 +260,14 @@ impl SearchView {
             if !matches!(state.read(cx).route(), Route::Search { .. }) {
                 view.hide();
             }
-            if view.revisions != next {
-                view.revisions = next;
-                view.dirty = true;
-                if !view.visible {
-                    view.forget_results(cx);
-                } else if !view.query.is_empty() {
-                    view.read(Load::Refresh, window, cx);
-                }
+            let changed = view.revisions != next;
+            view.revisions = next;
+            view.dirty |= changed;
+            // Also when leaving cut the refresh after an edit short.
+            if !view.visible && view.dirty {
+                view.forget_results(cx);
+            } else if changed && !view.query.is_empty() {
+                view.read(Load::Refresh, window, cx);
             }
         });
         let focus = cx.focus_handle();
@@ -410,7 +410,7 @@ impl SearchView {
         self.dirty = false;
         self.error = None;
         let skip_moments = kind == Load::More && self.transcript_error.is_some();
-        if kind == Load::Retry {
+        if kind != Load::More {
             self.transcript_error = None;
         }
         self.generation += 1;
@@ -846,6 +846,8 @@ mod tests {
         };
         let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
             view.read(Load::Refresh, window, cx);
+            // Its Try again would go on after a page that is read again.
+            assert!(view.transcript_error.is_none());
         };
         fake.lock().unwrap().failures = 4;
         assert_eq!(read(&view, &fake, cx, more), (50, vec![(50, 50)]));
