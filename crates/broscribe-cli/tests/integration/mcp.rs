@@ -380,6 +380,16 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     assert_eq!(draft["invite"]["attendees"], json!([]));
     assert!(draft.get("notes_body").is_none());
     assert!(!draft.to_string().contains("Private agenda marker"));
+    let addressed = ok(
+        &client,
+        "preview_follow_up",
+        json!({"meeting_id":id, "to_participants":true}),
+    )
+    .await;
+    assert_eq!(
+        addressed["invite"]["attendees"],
+        json!(["ada@example.test"])
+    );
     let exported = ok(&client, "export_meeting", json!({ "meeting_id": id })).await;
     let text = exported["content"].as_str().unwrap();
     assert!(text.contains("Voice 1 owns the memo budget."), "{text}");
@@ -690,6 +700,15 @@ fn tools_and_resource_over_duplex() {
         .write(|tx| {
             tx.update_meeting(&id, |meeting| {
                 meeting.notes_body = Some("Private agenda marker".into());
+                meeting
+                    .participants
+                    .push(broscribe_core::schema::Participant {
+                        name: None,
+                        email: Some("ada@example.test".into()),
+                        is_self: false,
+                        person_id: None,
+                        evidence: Vec::new(),
+                    });
                 Ok(())
             })
         })
@@ -700,6 +719,12 @@ fn tools_and_resource_over_duplex() {
     assert_eq!(draft["mail"]["subject"], "Pricing sync");
     assert_eq!(draft["invite"]["duration_minutes"], 30);
     assert_eq!(draft["mail"]["to"], json!([]));
+    let (_, addressed) = cli(
+        &deps(&data_dir),
+        &lib_dir,
+        &["follow-up", id.as_str(), "--to-participants"],
+    );
+    assert_eq!(addressed["mail"]["to"], json!(["ada@example.test"]));
     opt_in(&data_dir);
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let client_data_dir = data_dir.clone();

@@ -10,17 +10,25 @@ use serde_json::json;
 use super::meeting_id;
 use crate::{Ctx, cli::FollowUpAction};
 
-pub(super) fn run(ctx: &mut Ctx<'_>, meeting: &str, action: FollowUpAction) -> Result<()> {
+pub(super) fn run(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    action: FollowUpAction,
+    to_participants: bool,
+) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let meeting = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
-    let draft = FollowUp::from_meeting(
-        &meeting,
-        &lib.people_lookup_for_meeting(&meeting)?,
-        ctx.deps.clock.now(),
-    )?;
+    let people = lib.people_lookup_for_meeting(&meeting)?;
+    let mut draft = FollowUp::from_meeting(&meeting, &people, ctx.deps.clock.now())?;
+    if to_participants {
+        draft.address_to(FollowUp::participant_addresses(&meeting, &people));
+    }
     let stale_warning = "Summary out of date. Generate it again to include the summary and tasks.";
     if action == FollowUpAction::Preview {
         return ctx.emit(json!(draft), |out| {
+            if !draft.mail.to.is_empty() {
+                writeln!(out, "To: {}", draft.mail.to.join(", "))?;
+            }
             writeln!(out, "{}", draft.mail.subject)?;
             if draft.summary_stale {
                 writeln!(out, "{stale_warning}")?;

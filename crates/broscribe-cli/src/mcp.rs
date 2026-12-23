@@ -620,6 +620,13 @@ struct MeetingParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct FollowUpParams {
+    meeting_id: String,
+    #[serde(default)]
+    to_participants: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct PersonParams {
     /// Person ID, name or email.
     person: String,
@@ -1331,19 +1338,19 @@ impl Server {
     async fn preview_follow_up(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingParams>,
+        Parameters(p): Parameters<FollowUpParams>,
     ) -> CallToolResult {
+        use broscribe_core::follow_up::FollowUp;
         let now = self.now();
         reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
-                Ok(serde_json::json!(
-                    broscribe_core::follow_up::FollowUp::from_meeting(
-                        &meeting,
-                        &lib.people_lookup_for_meeting(&meeting)?,
-                        now,
-                    )?
-                ))
+                let people = lib.people_lookup_for_meeting(&meeting)?;
+                let mut draft = FollowUp::from_meeting(&meeting, &people, now)?;
+                if p.to_participants {
+                    draft.address_to(FollowUp::participant_addresses(&meeting, &people));
+                }
+                Ok(serde_json::json!(draft))
             })
             .await,
         )

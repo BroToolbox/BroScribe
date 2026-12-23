@@ -490,6 +490,9 @@ pub(crate) enum Command {
         /// Only preview reads the meeting without handing anything to another app.
         #[arg(value_enum,default_value_t = FollowUpAction::Preview)]
         action: FollowUpAction,
+        /// Address the mail and invitation drafts to the other participants.
+        #[arg(long)]
+        to_participants: bool,
     },
     /// List or update action items, or create and delete manual ones.
     #[command(args_conflicts_with_subcommands = true)]

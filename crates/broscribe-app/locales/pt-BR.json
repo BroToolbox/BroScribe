@@ -15,6 +15,8 @@
   "meeting.translation.failed": "Não foi possível traduzir. Confira o provedor e tente de novo.",
   "meeting.follow.title": "Acompanhamento",
   "meeting.follow.preview": "Confira o texto abaixo. Escolha os destinatários no Mail ou Calendário. O BroScribe não envia nada.",
+  "meeting.follow.participants": "Adicionar participantes ({count})",
+  "meeting.follow.copy_mail": "Copiar texto do e-mail",
   "meeting.follow.mail": "Abrir rascunho de e-mail",
   "meeting.follow.invite": "Abrir convite de calendário",
   "meeting.follow.time": "Horário proposto · {time} · 30 min. Edite no Calendário.",

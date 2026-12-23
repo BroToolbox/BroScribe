@@ -3,11 +3,13 @@ use super::*;
 use crate::ui::format::local_date_time_in;
 use broscribe_core::follow_up::{FollowUp, TaskDraft, format_task_list_with};
 use broscribe_platform::FollowUpLauncher;
+use gpui::component::Disableable as _;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Handoff {
     Copy,
+    CopyMail,
     Mail,
     Invite,
     Reminders,
@@ -24,6 +26,8 @@ struct Preview {
     /// What is left to hand off: without the `created` reminders.
     draft: FollowUp,
     created: Vec<CreatedReminder>,
+    /// Offered, never filled in unasked.
+    participants: Vec<String>,
     busy: bool,
     feedback: Option<(StatusKind, Key)>,
 }
@@ -91,6 +95,7 @@ impl Preview {
                 created,
             ),
             created: created.to_vec(),
+            participants: FollowUp::participant_addresses(&data.meeting, &data.people),
             busy: false,
             feedback: None,
         };
@@ -142,13 +147,16 @@ impl Preview {
             let people = library
                 .people_lookup_for_meeting(&meeting)
                 .map_err(|_| Key::MeetingFollowChanged)?;
-            if !meeting.import_kind.is_meeting()
-                || Self::draft(&meeting, &people, locale, draft.invite.dtstamp, &created) != draft
-            {
+            let mut current =
+                Self::draft(&meeting, &people, locale, draft.invite.dtstamp, &created);
+            if !draft.mail.to.is_empty() {
+                current.address_to(FollowUp::participant_addresses(&meeting, &people));
+            }
+            if !meeting.import_kind.is_meeting() || current != draft {
                 return Err(Key::MeetingFollowChanged);
             }
             match kind {
-                Handoff::Copy => Ok(None),
+                Handoff::Copy | Handoff::CopyMail => Ok(None),
                 Handoff::Mail => launcher.open_mail_draft(&draft.mail).map(|_| None),
                 Handoff::Invite => launcher.open_calendar_invite(&draft.invite).map(|_| None),
                 Handoff::Reminders => launcher.create_reminders(&draft.tasks).map(Some),
@@ -169,9 +177,13 @@ impl Preview {
             let _ = preview.update(cx, |preview, cx| {
                 preview.busy = false;
                 match result {
-                    Ok(None) if matches!(kind, Handoff::Copy) => {
-                        let tasks = preview.task_list();
-                        cx.write_to_clipboard(ClipboardItem::new_string(tasks));
+                    Ok(None) if matches!(kind, Handoff::Copy | Handoff::CopyMail) => {
+                        let mail = &preview.draft.mail;
+                        let text = match kind {
+                            Handoff::CopyMail => format!("{}\n\n{}", mail.subject, mail.body),
+                            _ => preview.task_list(),
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                         preview.feedback = Some((StatusKind::Done, Key::ActivityCopied));
                     }
                     Ok(Some(count)) => preview.complete_tasks(count),
@@ -216,6 +228,41 @@ impl Render for Preview {
                         .whitespace_normal(),
                 )
             })
+            .when(!self.participants.is_empty(), |el| {
+                let count = self.participants.len().to_string();
+                let recipients = &self.draft.mail.to;
+                el.child(
+                    kit::Checkbox::new("follow-participants")
+                        .label(i18n::fmt(
+                            Key::MeetingFollowParticipants,
+                            &[("count", &count)],
+                            cx,
+                        ))
+                        .checked(!recipients.is_empty())
+                        .disabled(self.busy)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.draft.address_to(if *checked {
+                                this.participants.clone()
+                            } else {
+                                Vec::new()
+                            });
+                            cx.notify();
+                        })),
+                )
+                .when(!recipients.is_empty(), |el| {
+                    el.child(
+                        text_line("follow-recipients", Role::Label, recipients.join(", "))
+                            .whitespace_normal(),
+                    )
+                })
+            })
+            .child(button(
+                "follow-copy-mail",
+                i18n::t(Key::MeetingFollowCopyMail, cx),
+                !self.busy,
+                cx,
+                |this, _, cx| this.hand_off(Handoff::CopyMail, cx),
+            ))
             .child(button(
                 "follow-mail",
                 i18n::t(Key::MeetingFollowMail, cx),
@@ -346,6 +393,13 @@ mod tests {
             |m, _| {
                 m.title = Some("Synthetic\tmeeting".into());
                 m.notes_body = Some("Private synthetic note".into());
+                m.participants = vec![broscribe_core::schema::Participant {
+                    name: None,
+                    email: Some("ada@example.test".into()),
+                    is_self: false,
+                    person_id: None,
+                    evidence: Vec::new(),
+                }];
                 m.enrichment=Some(serde_json::from_value(json!({
                     "provider":"synthetic","created_at":"2026-11-14T00:00:00Z",
                     "summary":"Synthetic handoff","attribution_revision":ops::attribution_revision(m),
@@ -375,9 +429,22 @@ mod tests {
             assert!(drafts[0].render_eml().is_ok());
             assert!(drafts[0].to.is_empty() && !drafts[0].body.contains("Private synthetic note"));
         }
-        preview.update(visual, |p, cx| p.hand_off(Handoff::Invite, cx));
+        preview.update(visual, |p, cx| p.hand_off(Handoff::CopyMail, cx));
         visual.run_until_parked();
-        assert_eq!(launcher.invites.lock().unwrap().len(), 1);
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("Synthetic meeting\n\nSynthetic handoff")
+        );
+        preview.update(visual, |p, cx| {
+            p.draft.address_to(p.participants.clone());
+            p.hand_off(Handoff::Invite, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            launcher.invites.lock().unwrap()[0].attendees,
+            ["ada@example.test"]
+        );
         let created = preview.update(visual, |p, _| {
             p.complete_tasks(1);
             p.created.clone()
@@ -425,7 +492,12 @@ mod tests {
             visual,
             "Follow-up preview",
             "follow-up-body",
-            &["Open email draft", "Open calendar invitation"],
+            &[
+                "Add participants (1)",
+                "Copy email text",
+                "Open email draft",
+                "Open calendar invitation",
+            ],
         );
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
