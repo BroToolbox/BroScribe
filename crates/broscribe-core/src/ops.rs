@@ -68,14 +68,14 @@ pub use identity_checks::{
     reopen_identification, reopen_sample_outlier,
 };
 
-pub(crate) use attribution::generated_is_stale_with;
+pub(crate) use attribution::generated_is_stale;
 pub use attribution::{
     LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
-    SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
+    SegmentAttribution, SegmentFingerprint, Staleness, attribution_revision, carry_line_labels,
     continues_turn, dismiss_live_review, effective_attribution, enrichment_is_stale,
-    forget_line_people, generated_is_stale, line_sample_supported, mark_generated_stale,
-    meeting_references_person, reapply_utterance_people, relabel_actions, relabel_generated,
-    segment_fingerprint, set_utterance_people, template_is_stale, withdraw_line_samples,
+    forget_line_people, line_sample_supported, mark_generated_stale, meeting_references_person,
+    reapply_utterance_people, relabel_actions, relabel_generated, segment_fingerprint,
+    set_utterance_people, template_is_stale, withdraw_line_samples,
 };
 pub use grouping::{
     AutoGroupBatchItem, AutoGroupBatchTurn, AutoGroupOutcome, DuplicateSuggestion, GroupOutcome,
@@ -121,13 +121,14 @@ pub(crate) use person_merge::{
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
 pub use recording::{
-    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
-    RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver, StopKeepingEffect, clip_of,
-    clip_of_sample, clip_of_sample_in_meeting, confirmations_hold_recording,
-    enqueue_playback_cache, is_readable_playback_cache_name, legacy_playback_cache_sha,
-    listed_jobs, locate_clip, locate_meeting_clip_at, open_ready_playback_cache,
-    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
-    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
+    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RECORDING_CHANGED,
+    RecordingKeepCheck, RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver,
+    StopKeepingEffect, clip_of, clip_of_sample, clip_of_sample_in_meeting,
+    confirmations_hold_recording, enqueue_playback_cache, is_readable_playback_cache_name,
+    is_recording_changed, legacy_playback_cache_sha, listed_jobs, locate_clip,
+    locate_meeting_clip_at, open_ready_playback_cache, playback_cache_candidate,
+    playback_cache_job_id, playback_cache_key, playback_cache_path, ready_playback_cache,
+    recording_available_for_keep, recording_changed, recording_in_use, recording_job_in_use,
     recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
     set_recording_keep_checked,
 };

@@ -24,7 +24,7 @@ use super::metrics::{HypIdentity, LabelledTurn};
 use super::{CandidateModels, Excerpt, candidate_profile, load_set};
 use crate::Env;
 use crate::audio::{
-    TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, file_sha256, meeting_tracks,
+    CheckedFiles, TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, meeting_tracks,
     slice_s,
 };
 use crate::calibrate::{CalibrateOptions, CalibrationReport, calibrate};
@@ -328,14 +328,19 @@ impl AudioCache {
             self.tracks.clear();
             self.same_audio.clear();
             let t = Instant::now();
+            let mut checked = CheckedFiles::default();
             if let Some(record) = record {
                 for source in meeting_tracks(record) {
-                    let samples = decode_meeting_track(env.lib, env.decoders, record, &source)?;
+                    let samples =
+                        decode_meeting_track(env.lib, env.decoders, record, &source, &mut checked)?;
                     self.tracks.push((source, samples));
                 }
             } else if let Some(path) = &e.audio_path {
-                let (sha256, _) = file_sha256(path)?;
+                let (sha256, bytes) = checked.hash(path)?;
                 self.same_audio = meetings_with_audio(env.lib, &sha256)?;
+                let samples = decode_16k(env.decoders, path)?.samples;
+                // The meetings held out are those of the audio read.
+                checked.check(path, &sha256, bytes)?;
                 self.tracks.push((
                     TrackSource {
                         track: "t0".into(),
@@ -343,8 +348,9 @@ impl AudioCache {
                         track_index: 0,
                         offset_s: 0.0,
                         sha256,
+                        bytes,
                     },
-                    decode_16k(env.decoders, path)?.samples,
+                    samples,
                 ));
             }
             self.decode_s += t.elapsed().as_secs_f64();
@@ -363,7 +369,7 @@ impl AudioCache {
 fn meetings_with_audio(lib: &Library, sha256: &str) -> Result<Vec<MeetingId>> {
     let mut out = Vec::new();
     for dir in lib.list_meeting_dirs()? {
-        let m = lib.load_meeting_at(&dir)?;
+        let m = lib.load_meeting_without_segments_at(&dir)?;
         if m.recording.as_ref().is_some_and(|r| {
             r.sha256 == sha256
                 || r.source_sha256.as_deref() == Some(sha256)
