@@ -45,6 +45,24 @@ pub(super) struct Registry {
     pub legacy_checked: bool,
 }
 
+impl Registry {
+    pub(super) fn account_index(&self, account: &AccountRef) -> Result<usize> {
+        self.accounts
+            .iter()
+            .position(|a| &a.view.account == account)
+            .ok_or_else(|| service_error("account_not_found", "account does not exist"))
+    }
+
+    pub(super) fn account(&self, account: &AccountRef) -> Result<&StoredAccount> {
+        Ok(&self.accounts[self.account_index(account)?])
+    }
+
+    pub(super) fn account_mut(&mut self, account: &AccountRef) -> Result<&mut StoredAccount> {
+        let index = self.account_index(account)?;
+        Ok(&mut self.accounts[index])
+    }
+}
+
 pub(super) fn save(dir: &Path, registry: &Registry) -> Result<()> {
     write_json_private(&dir.join(REGISTRY_FILE), registry)
 }

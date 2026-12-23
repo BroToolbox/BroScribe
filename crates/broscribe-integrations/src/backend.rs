@@ -264,6 +264,31 @@ impl Backend<'_> {
         extra: &[(&str, &str)],
     ) -> Result<Vec<Value>> {
         let mut out = Vec::new();
+        self.walk_pages(
+            initial,
+            base,
+            collection,
+            |url| self.get_json_with_headers(url, token, extra).map(Some),
+            |items| {
+                out.extend(items);
+                true
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Reads `collection` page by page. Each URL, the first included, must be on `base`'s
+    /// origin before `fetch` may send it the token. `fetch` returns `None` to end the walk;
+    /// `each` takes a page's items and says whether to read the next page.
+    fn walk_pages(
+        &self,
+        initial: String,
+        base: &str,
+        collection: &str,
+        mut fetch: impl FnMut(&str) -> Result<Option<Value>>,
+        mut each: impl FnMut(Vec<Value>) -> bool,
+    ) -> Result<()> {
+        let mut count = 0;
         let mut url = initial.clone();
         let mut seen = std::collections::HashSet::new();
         loop {
@@ -273,41 +298,46 @@ impl Backend<'_> {
                     "invalid provider pagination URL",
                 ));
             }
-            if seen.len() > 100 || out.len() > 10_000 {
+            if seen.len() > 100 {
                 return Err(crate::service::service_error(
                     "pagination_limit",
                     "provider pagination exceeded its bound",
                 ));
             }
-            let mut page = self.get_json_with_headers(&url, token, extra)?;
-            if self.id.is_graph() && !page.get(collection).is_some_and(Value::is_array) {
-                return Err(crate::service::service_error(
-                    "invalid_provider_response",
-                    "provider collection is missing or invalid",
-                ));
-            }
-            if let Some(Value::Array(items)) = page.get_mut(collection).map(Value::take) {
-                out.extend(items);
-                if out.len() > 10_000 {
+            let Some(mut page) = fetch(&url)? else {
+                return Ok(());
+            };
+            let items = match page.get_mut(collection).map(Value::take) {
+                Some(Value::Array(items)) => items,
+                _ if self.id.is_graph() => {
                     return Err(crate::service::service_error(
-                        "pagination_limit",
-                        "provider collection exceeded its bound",
+                        "invalid_provider_response",
+                        "provider collection is missing or invalid",
                     ));
                 }
+                _ => Vec::new(),
+            };
+            count += items.len();
+            if count > 10_000 {
+                return Err(crate::service::service_error(
+                    "pagination_limit",
+                    "provider collection exceeded its bound",
+                ));
             }
-            if self.id.is_graph() {
-                let Some(next) = text(&page, "@odata.nextLink") else {
-                    break;
-                };
-                url = next;
+            if !each(items) {
+                return Ok(());
+            }
+            let next = if self.id.is_graph() {
+                text(&page, "@odata.nextLink")
             } else {
-                let Some(next) = text(&page, "nextPageToken") else {
-                    break;
-                };
-                url = format!("{initial}&{}", build_query(&[("pageToken", &next)]));
-            }
+                text(&page, "nextPageToken")
+                    .map(|next| format!("{initial}&{}", build_query(&[("pageToken", &next)])))
+            };
+            let Some(next) = next else {
+                return Ok(());
+            };
+            url = next;
         }
-        Ok(out)
     }
 
     /// Google `events.list` pagination with optional page-1 `If-None-Match` conditional read.
@@ -319,59 +349,37 @@ impl Backend<'_> {
         token: &str,
         if_none_match: Option<&str>,
     ) -> Result<GoogleEventPages> {
-        let mut out = Vec::new();
-        let mut url = initial.clone();
-        let mut seen = std::collections::HashSet::new();
+        let valid = |tag: &String| crate::service::is_valid_http_etag(tag);
+        let mut items = Vec::new();
+        let mut etag = None;
         let mut first_page = true;
-        let mut first_etag = None;
-        loop {
-            if !same_origin(&url, base) || !seen.insert(url.clone()) {
-                return Err(crate::service::service_error(
-                    "invalid_pagination",
-                    "invalid provider pagination URL",
-                ));
-            }
-            if seen.len() > 100 || out.len() > 10_000 {
-                return Err(crate::service::service_error(
-                    "pagination_limit",
-                    "provider pagination exceeded its bound",
-                ));
-            }
-            let cond = if first_page { if_none_match } else { None };
-            let (page, etag) = self.get_json_conditional(&url, token, cond)?;
-            let Some(mut page) = page else {
-                return Ok(GoogleEventPages::NotModified {
-                    etag: etag
-                        .filter(|tag| crate::service::is_valid_http_etag(tag))
-                        .or_else(|| if_none_match.map(str::to_owned)),
-                });
-            };
-            if first_page {
-                first_etag = etag
-                    .filter(|tag| crate::service::is_valid_http_etag(tag))
-                    .or_else(|| {
-                        text(&page, "etag").filter(|tag| crate::service::is_valid_http_etag(tag))
-                    });
+        let mut not_modified = false;
+        self.walk_pages(
+            initial,
+            base,
+            "items",
+            |url| {
+                let condition = if_none_match.filter(|_| first_page);
+                let (page, tag) = self.get_json_conditional(url, token, condition)?;
+                etag = tag
+                    .filter(valid)
+                    .or_else(|| page.as_ref().and_then(|p| text(p, "etag")).filter(valid))
+                    .filter(|_| first_page);
                 first_page = false;
+                not_modified = page.is_none();
+                Ok(page)
+            },
+            |page| {
+                items.extend(page);
+                true
+            },
+        )?;
+        Ok(if not_modified {
+            GoogleEventPages::NotModified {
+                etag: etag.or_else(|| if_none_match.map(str::to_owned)),
             }
-            if let Some(Value::Array(items)) = page.get_mut("items").map(Value::take) {
-                out.extend(items);
-                if out.len() > 10_000 {
-                    return Err(crate::service::service_error(
-                        "pagination_limit",
-                        "provider collection exceeded its bound",
-                    ));
-                }
-            }
-            let Some(next) = text(&page, "nextPageToken") else {
-                break;
-            };
-            first_etag = None;
-            url = format!("{initial}&{}", build_query(&[("pageToken", &next)]));
-        }
-        Ok(GoogleEventPages::Modified {
-            items: out,
-            etag: first_etag,
+        } else {
+            GoogleEventPages::Modified { items, etag }
         })
     }
 
@@ -766,67 +774,30 @@ impl Backend<'_> {
             "people"
         };
         let mut people = Vec::new();
-        let mut raw_count = 0usize;
-        let mut url = initial.clone();
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            if !same_origin(&url, base) || !seen.insert(url.clone()) {
-                return Err(crate::service::service_error(
-                    "invalid_pagination",
-                    "invalid provider pagination URL",
-                ));
-            }
-            if seen.len() > 100 || raw_count > 10_000 {
-                return Err(crate::service::service_error(
-                    "pagination_limit",
-                    "provider pagination exceeded its bound",
-                ));
-            }
-            let page = self.get_json(&url, token)?;
-            if self.id.is_graph() && !page.get(collection).is_some_and(Value::is_array) {
-                return Err(crate::service::service_error(
-                    "invalid_provider_response",
-                    "provider collection is missing or invalid",
-                ));
-            }
-            let mut matched = false;
-            if let Some(items) = page.get(collection).and_then(Value::as_array) {
-                raw_count += items.len();
-                if raw_count > 10_000 {
-                    return Err(crate::service::service_error(
-                        "pagination_limit",
-                        "provider collection exceeded its bound",
-                    ));
+        let mut pages = 0;
+        self.walk_pages(
+            initial,
+            base,
+            collection,
+            |url| self.get_json(url, token).map(Some),
+            |items| {
+                pages += 1;
+                let mut matched = false;
+                for person in items
+                    .into_iter()
+                    .filter_map(|v| self.parse_directory_person(base, v))
+                {
+                    matched |= stop_on_email.is_some_and(|want| {
+                        person
+                            .email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(want))
+                    });
+                    people.push(person);
                 }
-                for v in items {
-                    if let Some(person) = self.parse_directory_person(base, v.clone()) {
-                        if stop_on_email.is_some_and(|want| {
-                            person
-                                .email
-                                .as_deref()
-                                .is_some_and(|e| e.eq_ignore_ascii_case(want))
-                        }) {
-                            matched = true;
-                        }
-                        people.push(person);
-                    }
-                }
-            }
-            if matched || max_pages.is_some_and(|cap| seen.len() >= cap) {
-                break;
-            }
-            if self.id.is_graph() {
-                let Some(next) = text(&page, "@odata.nextLink") else {
-                    break;
-                };
-                url = next;
-            } else {
-                let Some(next) = text(&page, "nextPageToken") else {
-                    break;
-                };
-                url = format!("{initial}&{}", build_query(&[("pageToken", &next)]));
-            }
-        }
+                !matched && max_pages.is_none_or(|cap| pages < cap)
+            },
+        )?;
         Ok(people)
     }
 

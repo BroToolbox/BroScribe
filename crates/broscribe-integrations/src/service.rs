@@ -222,6 +222,10 @@ enum RefreshMode {
     Forced,
 }
 
+fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
+}
+
 /// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus
 /// generation-, selection-, fence- and window-scoped per-calendar ETags for conditional
 /// `If-None-Match` reads. Callers that deserialize `CalendarCache` directly ignore
@@ -1547,11 +1551,7 @@ impl Integrations {
             RefreshMode::IfStale if original.tokens.is_fresh(now.timestamp()) => {
                 return Ok(original);
             }
-            RefreshMode::Daily
-                if original
-                    .last_refresh_at
-                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY) =>
-            {
+            RefreshMode::Daily if !daily_refresh_due(original.last_refresh_at, now) => {
                 return Ok(original);
             }
             _ => {}
@@ -1578,10 +1578,7 @@ impl Integrations {
         let now = Utc::now();
         if current.tokens != original.tokens
             || (mode == RefreshMode::IfStale && current.tokens.is_fresh(now.timestamp()))
-            || (mode == RefreshMode::Daily
-                && current
-                    .last_refresh_at
-                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY))
+            || (mode == RefreshMode::Daily && !daily_refresh_due(current.last_refresh_at, now))
         {
             return Ok(current);
         }
@@ -1703,10 +1700,7 @@ impl Integrations {
                 Ok(())
             };
         }
-        let daily = state
-            .last_refresh_at
-            .is_none_or(|t| Utc::now().signed_duration_since(t).num_seconds() >= DAY);
-        if !daily {
+        if !daily_refresh_due(state.last_refresh_at, Utc::now()) {
             return Ok(());
         }
         self.access(id, RefreshMode::Daily).map(|_| ())

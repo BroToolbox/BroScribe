@@ -474,11 +474,7 @@ impl Integrations {
 
     fn stored_account(&self, account: &AccountRef) -> Result<StoredAccount> {
         self.registry_read(integration_id(account.integration), |_, r| {
-            r.accounts
-                .iter()
-                .find(|a| &a.view.account == account)
-                .cloned()
-                .ok_or_else(|| service_error("account_not_found", "account does not exist"))
+            r.account(account).cloned()
         })
     }
 
@@ -781,12 +777,7 @@ impl Integrations {
                 });
             }
             let mut stored = if let Some((account, generation)) = target {
-                let mut old = r
-                    .accounts
-                    .iter()
-                    .find(|a| &a.view.account == account)
-                    .cloned()
-                    .ok_or_else(|| service_error("account_not_found", "account does not exist"))?;
+                let mut old = r.account(account)?.clone();
                 if old.view.status == AccountStatus::SignedOut {
                     return Err(service_error("account_not_found", "account was removed"));
                 }
