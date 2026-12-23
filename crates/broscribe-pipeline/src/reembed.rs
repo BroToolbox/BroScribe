@@ -364,6 +364,9 @@ fn reembed_in(
                     continue;
                 }
                 let mut vps = lib.load_voiceprints(person)?;
+                if !ops::voiceprints_match(person, &vps) {
+                    continue;
+                }
                 let known: BTreeSet<String> = vps.embeddings.iter().map(|e| e.id.clone()).collect();
                 // A print corrected away (or changed) during inference must
                 // not come back under the new model.
@@ -455,6 +458,9 @@ fn reembed_in(
         }
         report.voiceprints_added += lib.write(|tx| {
             let mut prints = tx.library().load_voiceprints(&person)?;
+            if !ops::voiceprints_match(&person, &prints) {
+                return Ok(0);
+            }
             let mut to_upsert = Vec::new();
             for (vp, fresh) in produced {
                 // Redo/forget during inference must not resurrect the old passage.
@@ -620,6 +626,17 @@ mod tests {
     /// as its new-model counterpart.
     #[test]
     fn reembed_skips_a_print_removed_during_inference() {
+        reembed_with_a_change_during_inference(false);
+    }
+
+    /// Nor does a file restored into the wrong profile meanwhile replace the
+    /// samples of the person it names.
+    #[test]
+    fn reembed_skips_a_voice_file_misplaced_during_inference() {
+        reembed_with_a_change_during_inference(true);
+    }
+
+    fn reembed_with_a_change_during_inference(misplaced: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path().join("lib")).unwrap();
         let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
@@ -644,6 +661,7 @@ mod tests {
         let m = lib.load_meeting(&out.meeting_id).unwrap();
         let sha = m.recording.as_ref().unwrap().sha256.clone();
         let ana = Person::new(lib.new_person_id(), "Ana Example");
+        let other = lib.new_person_id();
         let old = Voiceprint {
             id: schema::voiceprint_id(
                 &ana.id,
@@ -683,6 +701,13 @@ mod tests {
         let embedder = Hooked {
             inner: ToneEmbedder::new("wespeaker-resnet34-lm", 8),
             hook: std::cell::Cell::new(Some(Box::new(|| {
+                if misplaced {
+                    let mut vps = lib.load_voiceprints(&ana.id).unwrap();
+                    vps.person_id = other.clone();
+                    let file = lib.person_dir(&ana.id).join(paths::VOICEPRINTS_JSON);
+                    std::fs::write(file, serde_json::to_vec(&vps).unwrap()).unwrap();
+                    return;
+                }
                 // The user corrects the print away after the snapshot.
                 lib.write(|tx| {
                     let mut vps = tx.library().load_voiceprints(&ana.id)?;
@@ -694,7 +719,11 @@ mod tests {
         };
         let r = reembed(&lib, &chain, &embedder).unwrap();
         assert_eq!(r.voiceprints_added, 0);
-        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+        assert!(!lib.person_dir(&other).exists());
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
+            usize::from(misplaced)
+        );
     }
 
     /// A reanalysis that renumbers the speakers while the new model runs

@@ -834,7 +834,7 @@ pub fn voiceprints_match(person: &PersonId, prints: &Voiceprints) -> bool {
     owned
 }
 
-/// Checks every profile that can lose line or live samples when `meeting`
+/// Checks every profile that can lose line, live or automatic samples when `meeting`
 /// changes ([`Library::load_own_voiceprints`]). An edit calls it before its
 /// first write, so a refusal never leaves only some profiles changed.
 pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
@@ -847,7 +847,8 @@ pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
         .speakers
         .iter()
         .filter_map(|s| s.live_promotion.as_ref().map(|p| &p.person_id));
-    check_voiceprint_owners(lib, lines.chain(live))
+    let auto = meeting.speakers.iter().filter_map(auto_person);
+    check_voiceprint_owners(lib, lines.chain(live).chain(auto))
 }
 
 fn check_voiceprint_owners<'a>(
@@ -2379,6 +2380,7 @@ pub fn reject_suggestion(
     }
     let retention = if changed {
         lib.load_own_voiceprints(&rejected)?;
+        check_sample_owners(&lib, &meeting)?;
         if !separated.is_empty() {
             let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }

@@ -5995,3 +5995,27 @@ fn remember_delete_refusal_checked_rejects_under_writer_lock_without_mutating_pe
         "rejected admission must leave pending cleanup records unchanged"
     );
 }
+
+#[test]
+fn a_delete_blocked_by_a_misplaced_voice_file_names_that_file_only() {
+    let fx = Fx::new();
+    let (m, person) = populated(&fx, Handling::Copy);
+    let file = fx
+        .lib
+        .person_dir(&person)
+        .join(crate::paths::VOICEPRINTS_JSON);
+    let text = fs::read_to_string(&file).unwrap();
+    for damaged in [
+        text.replacen(person.as_str(), "p-b2b2b2", 1),
+        "{ not json".to_owned(),
+    ] {
+        fs::write(&file, &damaged).unwrap();
+        let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+        let items = plan.pending.unwrap().items;
+        assert!(items.iter().any(|item| item.path == file), "{items:?}");
+        assert!(
+            items.iter().all(|item| item.path != fx.lib.people_dir()),
+            "{items:?}"
+        );
+    }
+}

@@ -1395,3 +1395,39 @@ fn a_misplaced_voiceprints_file_suggests_no_duplicate() {
     let refused = preview_person_merge(&lib, &pair, MODEL).unwrap_err();
     assert_eq!(refused.code(), "invalid_input");
 }
+
+#[test]
+fn an_edit_checks_automatic_speakers_before_its_first_write() {
+    for action in ["reject", "line"] {
+        let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+        for (speaker, person) in m.speakers.iter_mut().zip([ANA, CAI]) {
+            speaker.assignment = Assignment::Auto;
+            speaker.person_id = Some(pid(person));
+        }
+        let people = [(ANA, ANA_NAME), (BIA, BIA_NAME), (CAI, "Cai Example")]
+            .map(|(id, name)| (Person::new(pid(id), name), vec![basis(3)]));
+        let (_tmp, lib) = setup(people.into(), vec![m.clone()]);
+        let auto = |n, person| weak_sample(&m, sid(n), &pid(person)).unwrap().unwrap();
+        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![auto(1, ANA)]))
+            .unwrap();
+        misplace_prints(&lib, CAI, auto(2, CAI));
+        let files = || {
+            let voice = |id| lib.person_dir(&pid(id)).join(paths::VOICEPRINTS_JSON);
+            let record = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
+            [voice(ANA), voice(BIA), voice(CAI), record].map(|file| fs::read(file).unwrap())
+        };
+        let before = files();
+        let refused = with_index(&lib, |tx, index| match action {
+            "reject" => reject_suggestion(tx, index, &m.id, sid(1), None, MODEL, None).map(drop),
+            _ => {
+                let line = segment_fingerprint(&m.segments[1]);
+                set_utterance_people(tx, index, &m.id, &[line], Some("Dan Example"), MODEL)
+                    .map(drop)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(refused.code(), "invalid_input", "{action}");
+        assert!(files() == before, "{action} changed a file");
+        assert_eq!(lib.list_people().unwrap().len(), 3, "{action}");
+    }
+}

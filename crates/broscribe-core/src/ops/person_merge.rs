@@ -663,13 +663,8 @@ pub fn merge_people(
                 "Keep your own profile when merging these people.".into(),
             ));
         }
-        let source_prints = lib.load_voiceprints(&request.source)?;
-        let mut prints = lib.load_voiceprints(&request.keep)?;
-        if source_prints.person_id != source.id || prints.person_id != keep.id {
-            return Err(Error::InvalidInput(
-                "Voice samples belong to a different profile.".into(),
-            ));
-        }
+        let source_prints = lib.load_own_voiceprints(&request.source)?;
+        let mut prints = lib.load_own_voiceprints(&request.keep)?;
         let enrollment = verified_enrollment_files(&lib, &source_prints)?;
         let mut enrollment_copies = Vec::new();
         pending.verified_enrollment.clear();

@@ -267,7 +267,7 @@ pub fn drop_member_auto_samples(
     super::check_voiceprint_owners(tx.library(), named.iter().map(|&(_, person)| person))?;
     for (m, person) in named {
         let auto_id = super::weak_sample(meeting, m, person)?.map(|v| v.id);
-        let mut prints = tx.library().load_voiceprints(person)?;
+        let mut prints = tx.library().load_own_voiceprints(person)?;
         let before = prints.embeddings.len();
         prints.embeddings.retain(|e| {
             !(e.strength == Strength::Weak

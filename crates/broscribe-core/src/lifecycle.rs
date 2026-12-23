@@ -2554,7 +2554,7 @@ pub(crate) fn record_meeting_gone(
     index: &mut Index,
     id: &MeetingId,
 ) -> Result<()> {
-    let (samples, models) = meeting_samples(tx.library(), id)?;
+    let (samples, models) = meeting_samples(tx.library(), id).map_err(|(_, e)| e)?;
     if !models.is_empty() {
         learning::request_all(tx, models)?;
     }
@@ -2777,7 +2777,7 @@ fn plan_deletion(
             report.voice_samples = samples.iter().map(|(_, ids)| ids.len()).sum();
             report.people_affected = samples.len();
         }
-        Err(e) => removal.failed(&e, &lib.people_dir()),
+        Err((path, e)) => removal.failed(&e, &path),
     }
     let staged = staged_path(lib.root(), id);
     if !acknowledged && cleanup::present(&staged)? {
@@ -3333,12 +3333,19 @@ pub fn confirm_delete_meeting_checked(
 type LearnedSamples = Vec<(PersonId, BTreeSet<String>)>;
 
 /// Voice samples learned from meeting `id` (enrollments excluded), per
-/// person, and the embedding models they use.
-fn meeting_samples(lib: &Library, id: &MeetingId) -> Result<(LearnedSamples, BTreeSet<String>)> {
+/// person, and the embedding models they use; a failure names its file.
+fn meeting_samples(
+    lib: &Library,
+    id: &MeetingId,
+) -> std::result::Result<(LearnedSamples, BTreeSet<String>), (PathBuf, Error)> {
     let mut samples = Vec::new();
     let mut models = BTreeSet::new();
-    for person in person_ids(lib)? {
-        let prints = lib.load_voiceprints(&person)?;
+    for person in person_ids(lib).map_err(|e| (lib.people_dir(), e))? {
+        let file = lib.person_dir(&person).join(crate::paths::VOICEPRINTS_JSON);
+        let prints = match lib.load_voiceprints(&person) {
+            Ok(prints) => prints,
+            Err(e) => return Err((file, e)),
+        };
         let ids: BTreeSet<String> = prints
             .embeddings
             .iter()
@@ -3352,7 +3359,7 @@ fn meeting_samples(lib: &Library, id: &MeetingId) -> Result<(LearnedSamples, BTr
             })
             .collect();
         if !ids.is_empty() {
-            crate::ops::validate_voiceprints_owner(&person, &prints)?;
+            crate::ops::validate_voiceprints_owner(&person, &prints).map_err(|e| (file, e))?;
             samples.push((person, ids));
         }
     }
@@ -3361,7 +3368,7 @@ fn meeting_samples(lib: &Library, id: &MeetingId) -> Result<(LearnedSamples, BTr
 
 fn remove_samples(tx: &mut WriteTx<'_>, samples: &[(PersonId, BTreeSet<String>)]) -> Result<()> {
     for (person, ids) in samples {
-        let mut prints = tx.library().load_voiceprints(person)?;
+        let mut prints = tx.library().load_own_voiceprints(person)?;
         let before = prints.embeddings.len();
         prints.embeddings.retain(|e| !ids.contains(&e.id));
         if prints.embeddings.len() != before {
