@@ -1,14 +1,19 @@
-use broscribe_core::{Error, Library, PersonId, Result, config::Config, ops};
-use serde::Deserialize;
+use broscribe_core::{
+    Error, Library, PersonId, Result, config::Config, ops, render, schema::VoiceprintKind,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{Ctx, to_value};
 
-pub(crate) fn snapshot(
-    lib: &Library,
-    config: &Config,
-    person: Option<&str>,
-) -> Result<ops::IdentityChecks> {
+#[derive(Serialize)]
+pub(crate) struct Recheck {
+    #[serde(flatten)]
+    checks: ops::IdentityChecks,
+    saved_voices: ops::SavedVoices,
+}
+
+pub(crate) fn snapshot(lib: &Library, config: &Config, person: Option<&str>) -> Result<Recheck> {
     snapshot_with_clips(lib, config, person, true)
 }
 
@@ -17,7 +22,7 @@ fn snapshot_with_clips(
     config: &Config,
     person: Option<&str>,
     include_clips: bool,
-) -> Result<ops::IdentityChecks> {
+) -> Result<Recheck> {
     let id = person
         .map(|name| {
             ops::find_person(lib, name)?
@@ -25,7 +30,11 @@ fn snapshot_with_clips(
                 .ok_or_else(|| Error::NotFound(format!("person {name}")))
         })
         .transpose()?;
-    ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)
+    let model = &config.profile.speaker_embedding;
+    Ok(Recheck {
+        checks: ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)?,
+        saved_voices: ops::check_saved_voices(lib, id.as_ref(), model)?,
+    })
 }
 
 fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
@@ -37,10 +46,11 @@ fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let checks = snapshot_with_clips(&lib, &config, person, ctx.json)?;
+    let found = snapshot_with_clips(&lib, &config, person, ctx.json)?;
     ctx.emit_lazy(
-        || json!(checks),
+        || json!(found),
         |out| {
+        let checks = &found.checks;
         let people = checks.groups.len();
         writeln!(
             out,
@@ -148,6 +158,30 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                     sample.score
                 )?;
             }
+        }
+        writeln!(
+            out,
+            "Checked {} saved voice samples against their meetings.",
+            found.saved_voices.checked
+        )?;
+        for sample in &found.saved_voices.samples {
+            let why = match (sample.doubt, sample.stretch.map(|s| s.map(render::format_hms))) {
+                (ops::SavedVoiceDoubt::OtherVoice, Some([from, to])) => {
+                    format!("someone else speaks from {from} to {to}")
+                }
+                (ops::SavedVoiceDoubt::Pause, Some([from, to])) => {
+                    format!("no clear speech of theirs from {from} to {to}")
+                }
+                _ => "could not be checked, its meeting, recording or speaker is unknown".into(),
+            };
+            writeln!(
+                out,
+                "  {} · sample {} · {} · {why}{}",
+                sample.person_name,
+                sample.decision.sample_id,
+                sample.meeting_id.as_ref().map_or("no meeting", |id| id.as_str()),
+                if sample.kept { " · kept" } else { "" }
+            )?;
         }
         if checks.unreadable_meetings > 0 {
             writeln!(
@@ -327,6 +361,13 @@ pub(super) fn remove_sample(
             out,
             "Removed voice sample {} from {}.",
             outcome.sample_id, outcome.person_id
-        )
+        )?;
+        if outcome.kind != VoiceprintKind::Enrollment {
+            writeln!(
+                out,
+                "To learn from that recording again, name the speaker again in the meeting."
+            )?;
+        }
+        Ok(())
     })
 }

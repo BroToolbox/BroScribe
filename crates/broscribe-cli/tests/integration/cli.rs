@@ -2391,6 +2391,86 @@ fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence(
     );
 }
 
+/// A saved sample that holds a line given to someone else is listed with the
+/// reason, and what the list returns keeps it.
+#[test]
+fn people_recheck_lists_saved_voices_to_keep_or_remove() {
+    use broscribe_core::schema::{self, Assignment, Meeting, Person, Speaker, VoiceprintKind};
+    use broscribe_core::{PersonId, SpeakerId, ops};
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let model = Config::default().profile.speaker_embedding;
+    let [ana, bia] = [("p-000001", "Ana Example"), ("p-000002", "Bia Example")]
+        .map(|(id, name)| Person::new(PersonId::parse(id).unwrap(), name));
+    let speaker_id = SpeakerId::new(1).unwrap();
+    let mut meeting = Meeting::new(
+        MeetingId::parse("m-000001").unwrap(),
+        schema::Source::Import,
+        chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+    );
+    meeting.processing.status = schema::ProcessingStatus::Done;
+    let mut speaker = Speaker::new(speaker_id, "t0");
+    speaker.person_id = Some(ana.id.clone());
+    speaker.assignment = Assignment::Confirmed;
+    meeting.speakers.push(speaker);
+    meeting.segments = [(0.0, 64.0), (64.0, 66.0)]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (start, end))| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "track": "t0", "speaker": "S1", "start": start, "end": end,
+                "text": format!("Line {id}"),
+            }))
+            .unwrap()
+        })
+        .collect();
+    let mut print: schema::Voiceprint = serde_json::from_value(serde_json::json!({
+        "id": "vp-old", "model": model, "dim": 2, "strength": "confirmed",
+        "vector_b64": schema::encode_vector(&[1.0, 0.0]),
+        "source": {"kind": "confirmation", "meeting_id": meeting.id, "start": 0.0, "end": 66.0},
+        "created_at": schema::now(),
+    }))
+    .unwrap();
+    print.source.set_speaker(&meeting, speaker_id);
+    assert_eq!(print.source.kind, VoiceprintKind::Confirmation);
+    ops::with_index(&lib, |tx, index| {
+        tx.save_person(&ana)?;
+        tx.save_person(&bia)?;
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        tx.upsert_voiceprints(&ana.id, vec![print])?;
+        let line = [ops::segment_fingerprint(&meeting.segments[1])];
+        ops::set_utterance_people(tx, index, &meeting.id, &line, Some("Bia Example"), &model)
+    })
+    .unwrap();
+
+    let found = f.json(&["people", "recheck"])["saved_voices"].clone();
+    assert_eq!(found["checked"], 1);
+    let sample = &found["samples"][0];
+    assert_eq!(sample["doubt"], "other_voice");
+    assert_eq!(sample["stretch"], serde_json::json!([64.0, 66.0]));
+    let text = f.run(&["people", "recheck", "Ana Example"]).1;
+    let row =
+        "Ana Example · sample vp-old · m-000001 · someone else speaks from 00:01:04 to 00:01:06";
+    assert!(text.contains(row), "{text}");
+    f.json_stdin(
+        &["people", "keep-sample", "--spec-stdin"],
+        &sample["decision"].to_string(),
+    );
+    let kept = f.json(&["people", "recheck"]);
+    assert_eq!(kept["saved_voices"]["samples"][0]["kept"], true);
+    let text = f
+        .run(&["people", "remove-sample", "Ana Example", "vp-old", "--yes"])
+        .1;
+    assert!(
+        text.contains("name the speaker again in the meeting"),
+        "{text}"
+    );
+    let empty = f.json(&["people", "recheck"]);
+    assert_eq!(empty["saved_voices"]["samples"], serde_json::json!([]));
+}
+
 #[test]
 fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
     use broscribe_core::identity::MAX_CONFIRMED;
