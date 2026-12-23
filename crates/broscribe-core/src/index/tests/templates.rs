@@ -276,6 +276,38 @@ fn a_summary_is_found_by_its_own_words_with_current_names_and_its_stale_mark() {
 }
 
 #[test]
+fn a_snippet_is_plain_text_with_only_the_words_found_marked() {
+    let (_tmp, lib) = setup();
+    let mut m = with_template(&lib);
+    m.template_results.clear();
+    for (id, markdown) in [
+        ("bold-italic", "They flagged ***renewal*** as urgent"),
+        ("italic", "* They flagged *renewal risk* for Q4"),
+        (
+            "table",
+            "|Item|Owner|\n|:---|---:|\n| --- | --- |\n|Renewal|Ana - ops|",
+        ),
+    ] {
+        m.set_template_result(result(id, "Recap", markdown, &[]));
+    }
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let hits = reader(&lib)
+        .search_generated(TEMPLATES, "renewal", false, None)
+        .unwrap();
+    let mut found: Vec<_> = hits.iter().map(|hit| hit.snippet.as_str()).collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "Item Owner **Renewal** Ana - ops",
+            "They flagged **renewal** as urgent",
+            "They flagged **renewal** risk for Q4",
+        ]
+    );
+}
+
+#[test]
 fn generated_pages_hold_every_match_once_when_ranks_tie() {
     let (_tmp, lib) = setup();
     let mut m = with_template(&lib);

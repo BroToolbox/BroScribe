@@ -684,14 +684,18 @@ fn label_fts_query(text: &str, prefix: bool) -> Option<LabelQuery> {
     })
 }
 
-/// A snippet of Markdown marked with U+0002 and U+0003, as one plain line
-/// marked `**…**`: the text's own `**` would read as marks, and a heading's
-/// `#` or a table's `|` as words.
+/// A snippet of Markdown marked with U+0002 and U+0003, as one line of plain
+/// text marked `**…**`. The source's own `*` would read as marks; a table's
+/// `|` and rules and a heading's `#` are not words.
 fn marked_snippet(snippet: &str) -> String {
+    let rule = |word: &str| {
+        word.len() >= 2 && word.contains('-') && word.chars().all(|c| matches!(c, '-' | ':'))
+    };
     let line = snippet
-        .replace("**", "")
+        .replace('*', "")
+        .replace('|', " ")
         .split_whitespace()
-        .filter(|word| !word.chars().all(|c| matches!(c, '#' | '|')))
+        .filter(|word| !word.chars().all(|c| c == '#') && !rule(word))
         .collect::<Vec<_>>()
         .join(" ")
         .replace(['\u{2}', '\u{3}'], super::search::MARK_START);
@@ -1005,8 +1009,8 @@ impl Index {
         after: Option<&CatalogCursor>,
     ) -> Result<CatalogPage<GeneratedHit>> {
         let kinds = [GeneratedKind::Summary, GeneratedKind::Template];
-        self.catalog_page(text, page_size, after, |_, after, _| {
-            self.generated_rows(&kinds, text, true, after, Some(page_size + 1))
+        self.catalog_page(text, page_size, after, |_, after, take| {
+            self.generated_rows(&kinds, text, true, after, Some(take as usize))
         })
     }
 
