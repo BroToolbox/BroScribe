@@ -1269,7 +1269,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Automatic summaries: `enabled` for imports, `recorded` for recorded meetings (sends every transcript unasked).",
+        description = "Automatic summaries: `enabled` for imports, `recorded: false` stops those of recorded meetings.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

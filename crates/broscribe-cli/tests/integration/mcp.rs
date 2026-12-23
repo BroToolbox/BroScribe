@@ -2733,8 +2733,8 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             ),
             (
                 "set_automatic_summaries",
-                json!({"recorded":true}),
-                vec!["settings", "automatic-summaries", "--recorded", "on"],
+                json!({"recorded":false}),
+                vec!["settings", "automatic-summaries", "--recorded", "off"],
             ),
             (
                 "set_notification_settings",
@@ -2967,6 +2967,24 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         );
         let kept = ok(&client, "get_summary_instructions", empty()).await;
         assert_eq!(kept["default_template"], "meeting-notes");
+        // Sending every recording starts with a person, who is told where.
+        let on = call(
+            &client,
+            "set_automatic_summaries",
+            json!({"recorded": true}),
+        )
+        .await;
+        assert_eq!(on.is_error, Some(true));
+        let error = &on.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "unsupported");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Settings > Summaries and AI")
+        );
+        let state = ok(&client, "get_automatic_summaries", empty()).await;
+        assert_eq!(state["recorded_meetings"], false);
         // Empty string and unknown template ID fail cleanly with matching codes.
         for (bad, expected_code) in [("", "invalid_input"), ("nonexistent", "not_found")] {
             let reply = call(
