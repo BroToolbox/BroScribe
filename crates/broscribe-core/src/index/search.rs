@@ -1171,11 +1171,8 @@ impl Index {
         if let Some(limit) = q.limit {
             ranked.truncate(limit);
         }
-        let mut out = Vec::with_capacity(ranked.len());
-        for (key, fused) in ranked {
-            out.extend(self.fused_hit(q, fts_text.as_deref(), &key.window, fused)?);
-        }
-        Ok(out)
+        let hits = self.fused_hits(q, fts_text.as_deref(), ranked)?;
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
     }
 
     /// One page of [`Index::search`]: the same rows in the same order (ties
@@ -1449,10 +1446,11 @@ impl Index {
             .collect::<rusqlite::Result<_>>()
             .map_err(db)?
         };
-        let mut stmt = self.prepare_snippet_stmt()?;
+        let uids: Vec<i64> = keys.iter().map(|key| key.0).collect();
+        let mut hits = self.snippet_hits(&text, &uids)?;
         let mut out = Vec::with_capacity(keys.len());
         for (uid, score, started, mid, start, segment) in keys {
-            let hit = Self::query_snippet_hit(&mut stmt, &text, uid)?.ok_or_else(|| {
+            let hit = hits.remove(&uid).ok_or_else(|| {
                 Error::Internal("index: a ranked utterance left its snapshot".into())
             })?;
             let key = PageKey::RankedUtterance {
@@ -1520,7 +1518,7 @@ impl Index {
                     .prepare_cached("SELECT meeting_id FROM windows WHERE id = ?1")
                     .map_err(db)?;
                 for (key, item) in self.fused_ranking(q, fts_text.as_deref(), &voices)? {
-                    if hits.len() == limit {
+                    if best.len() == limit {
                         break;
                     }
                     let Some(mid_str) = win_meeting_stmt
@@ -1530,14 +1528,9 @@ impl Index {
                     else {
                         continue;
                     };
-                    let mid = meeting_id(&mid_str)?;
-                    if seen.contains(&mid) {
-                        continue;
-                    }
-                    if let Some(hit) = self.fused_hit(q, fts_text.as_deref(), &key.window, item)?
-                        && seen.insert(hit.meeting_id.clone())
-                    {
-                        hits.push(hit);
+                    if seen.insert(meeting_id(&mid_str)?) {
+                        best.push((key, item));
+                let mut best = Vec::new();
                     }
                 }
             } else {
@@ -1559,6 +1552,8 @@ impl Index {
                     " ORDER BY bm25(utterances_fts), m.started_unix DESC, m.id, u.start_s, u.segment_id, u.id",
                 );
                 let mut winning_uids: Vec<i64> = Vec::with_capacity(limit.min(64));
+                let best = self.fused_hits(q, fts_text.as_deref(), best)?;
+                hits.extend(best.into_iter().map(|(_, hit)| hit));
                 {
                     let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
                     let mut rows = stmt
@@ -1579,14 +1574,8 @@ impl Index {
                         }
                     }
                 }
-                if !winning_uids.is_empty() {
-                    let mut stmt = self.prepare_snippet_stmt()?;
-                    for uid in winning_uids {
-                        if let Some(hit) = Self::query_snippet_hit(&mut stmt, &text, uid)? {
-                            hits.push(hit);
-                        }
-                    }
-                }
+                let mut found = self.snippet_hits(&text, &winning_uids)?;
+                hits.extend(winning_uids.iter().filter_map(|uid| found.remove(uid)));
             }
 
             if hits.is_empty() {
@@ -1636,22 +1625,16 @@ impl Index {
             Some(_) => return Err(invalid_key()),
         };
         let fts_text = text_match(q).ok().flatten();
-        let mut out = Vec::new();
-        for (key, fused) in self.fused_ranking(q, fts_text.as_deref(), voices)? {
-            if out.len() == take {
-                break;
-            }
-            if after
-                .as_ref()
-                .is_some_and(|a| key.cmp_rank(a) != Ordering::Greater)
-            {
-                continue;
-            }
-            if let Some(hit) = self.fused_hit(q, fts_text.as_deref(), &key.window, fused)? {
-                out.push((hit, key.page_key()));
-            }
+        let mut ranked = self.fused_ranking(q, fts_text.as_deref(), voices)?;
+        if let Some(after) = &after {
+            ranked.retain(|(key, _)| key.cmp_rank(after) == Ordering::Greater);
         }
-        Ok(out)
+        ranked.truncate(take);
+        let hits = self.fused_hits(q, fts_text.as_deref(), ranked)?;
+        Ok(hits
+            .into_iter()
+            .map(|(key, hit)| (hit, key.page_key()))
+            .collect())
     }
 
     /// Every window of the semantic or hybrid ranking, best first.
@@ -1711,8 +1694,12 @@ impl Index {
         .map_err(db)
     }
 
-    /// Prepares the cached statement that hydrates one utterance row with its FTS snippet.
-    fn prepare_snippet_stmt(&self) -> Result<rusqlite::CachedStatement<'_>> {
+    /// The utterance rows `uids` with their FTS snippets, by row. One scan of
+    /// the match: a lookup per row would repeat a prefix match for each.
+    fn snippet_hits(&self, text: &str, uids: &[i64]) -> Result<HashMap<i64, SearchHit>> {
+        let (Some(first), Some(last)) = (uids.iter().min(), uids.iter().max()) else {
+            return Ok(HashMap::new());
+        };
         let labels = self.version >= LABELS_VERSION;
         self.conn
             .prepare_cached(&format!(
@@ -1722,25 +1709,17 @@ impl Index {
                 hit_columns(labels),
                 hit_joins(labels, "meetings"),
             ))
-            .map_err(db)
-    }
-
-    fn query_snippet_hit(
-        stmt: &mut rusqlite::CachedStatement<'_>,
-        text: &str,
-        uid: i64,
-    ) -> Result<Option<SearchHit>> {
-        let raw = stmt
-            .query_row(params![text, uid], raw_hit)
-            .optional()
             .map_err(db)?;
-        raw.map(|r| to_hit(r).map(|(h, _)| h)).transpose()
-    }
-
-    /// Hydrates a single utterance row with its FTS snippet.
-    fn snippet_hit(&self, text: &str, uid: i64) -> Result<Option<SearchHit>> {
-        let mut stmt = self.prepare_snippet_stmt()?;
-        Self::query_snippet_hit(&mut stmt, text, uid)
+        let ids = serde_json::to_string(uids).map_err(|e| Error::Internal(e.to_string()))?;
+        stmt.query_map(params![text, first, last, ids], |r| {
+            Ok((r.get(11)?, raw_hit(r)?))
+        })
+        .map_err(db)?
+        .map(|row| {
+            let (uid, raw) = row.map_err(db)?;
+            Ok((uid, to_hit(raw)?.0))
+        })
+        .collect()
     }
 
     /// Keyword (or, without text, listing) hits.
@@ -1780,17 +1759,8 @@ impl Index {
                     .collect::<rusqlite::Result<_>>()
                     .map_err(db)?
             };
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut stmt = self.prepare_snippet_stmt()?;
-            let mut out = Vec::with_capacity(ids.len());
-            for uid in ids {
-                if let Some(hit) = Self::query_snippet_hit(&mut stmt, text, uid)? {
-                    out.push(hit);
-                }
-            }
-            return Ok(out);
+            let mut hits = self.snippet_hits(text, &ids)?;
+            return Ok(ids.iter().filter_map(|uid| hits.remove(uid)).collect());
         }
 
         let mut sql = Sql::new(hit_columns(labels));
@@ -2056,16 +2026,16 @@ impl Index {
 
     /// The hit a fused window is shown as: its best keyword segment, else
     /// its longest segment; scored by cosine (semantic) or fused RRF score.
-    fn fused_hit(
+    fn fused_hits(
         &self,
         q: &SearchQuery,
         fts_text: Option<&str>,
-        window: &str,
-        fused: Fused,
-    ) -> Result<Option<SearchHit>> {
-        let hit = match (fused.keyword_uid, fts_text) {
-            (Some(uid), Some(text)) => self.snippet_hit(text, uid)?,
-            _ => self.longest_segment(window)?,
+        ranked: Vec<(FusedKey, Fused)>,
+    ) -> Result<Vec<(FusedKey, SearchHit)>> {
+        let uids: Vec<i64> = ranked.iter().filter_map(|(_, f)| f.keyword_uid).collect();
+        let mut keyword = match fts_text {
+            Some(text) => self.snippet_hits(text, &uids)?,
+            None => HashMap::new(),
         };
         Ok(hit.map(|mut hit| {
             hit.score = Some(match q.mode {
