@@ -50,8 +50,8 @@ pub(crate) use date_field::{DateField, DateFieldEvent, DateSelection};
 #[cfg(test)]
 pub(crate) use focus_harness::{
     assert_named_choices, assert_owned_region, assert_tab_region, assert_tab_region_after,
-    assert_tab_region_at_both_sizes, assert_tab_stops, assert_text_region, focused_node, resize,
-    root_window, tab_to, use_text_size, wheel_to_edge,
+    assert_tab_region_at_both_sizes, assert_tab_regions, assert_tab_stops, assert_text_region,
+    focused_node, resize, root_window, tab_to, use_text_size, wheel_to_edge,
 };
 pub(crate) use focus_ring::{control_focus_ring, focus_ring};
 pub(crate) use focus_scroll::{

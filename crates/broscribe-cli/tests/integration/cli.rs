@@ -12,10 +12,11 @@ use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, MeetingId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
+use broscribe_pipeline::worker::wav_16k_bytes;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-    FakeTrustStore,
+    FakeTrustStore, wait_for_queued_writer,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 use serde_json::Value;
@@ -31,33 +32,9 @@ fn resolve_paths(
 #[path = "cli/forget_cleanup.rs"]
 mod forget_cleanup;
 
-/// Encodes 16-bit PCM mono WAV bytes at 16 kHz.
-fn wav_bytes(samples: &[f32]) -> Vec<u8> {
-    let rate: u32 = 16_000;
-    let data_len = u32::try_from(samples.len() * 2).unwrap();
-    let mut b = Vec::with_capacity(44 + data_len as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data_len).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data_len.to_le_bytes());
-    for &x in samples {
-        let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    b
-}
-
 /// Writes 16-bit PCM mono WAV at 16 kHz.
 fn write_wav(path: &Path, samples: &[f32]) {
-    std::fs::write(path, wav_bytes(samples)).unwrap();
+    std::fs::write(path, wav_16k_bytes(samples).unwrap()).unwrap();
 }
 
 fn silence(seconds: f64) -> Vec<f32> {
@@ -76,7 +53,7 @@ fn conversation() -> Vec<f32> {
 
 pub(super) fn conversation_wav_bytes() -> &'static [u8] {
     static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    WAV.get_or_init(|| wav_bytes(&conversation()))
+    WAV.get_or_init(|| wav_16k_bytes(&conversation()).unwrap())
 }
 
 type ToneWavCache =
@@ -92,7 +69,7 @@ fn cached_tone_wav(
     if let Some(bytes) = map.lock().unwrap().get(&key) {
         return std::sync::Arc::clone(bytes);
     }
-    let bytes = std::sync::Arc::new(wav_bytes(&build()));
+    let bytes = std::sync::Arc::new(wav_16k_bytes(&build()).unwrap());
     let mut guard = map.lock().unwrap();
     std::sync::Arc::clone(guard.entry(key).or_insert(bytes))
 }
@@ -166,12 +143,21 @@ impl Fixture {
 
     /// Runs `broscribe --library <lib> <args…>`.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        self.run_input(args, None)
+    }
+
+    /// [`Fixture::run`] with `stdin` injected; `binary_stdin_readers_smoke` pipes it for real.
+    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.run_input(args, Some(stdin.to_owned()))
+    }
+
+    fn run_input(&self, args: &[&str], input: Option<String>) -> (i32, String, String) {
         let lib = self.lib();
         let mut argv: Vec<OsString> = vec!["broscribe".into(), "--library".into(), lib.into()];
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(argv, &self.deps, &mut out, &mut err);
+        let code = broscribe_cli::run_with_input(argv, &self.deps, input, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -188,31 +174,7 @@ impl Fixture {
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
     }
 
-    /// Runs the `broscribe` binary with piped stdin, returning `(code, stdout, stderr)`.
-    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-            .arg("--library")
-            .arg(self.lib())
-            .args(args)
-            .env("BROSCRIBE_DATA_DIR", self.data_dir())
-            .env_remove("BROSCRIBE_LIBRARY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(1),
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        )
-    }
-
-    /// Runs the `broscribe` binary with `--json` and piped stdin; panics unless exit code is 0.
+    /// [`Fixture::json`] with `stdin` injected.
     fn json_stdin(&self, args: &[&str], stdin: &str) -> Value {
         let mut all = vec!["--json"];
         all.extend_from_slice(args);
@@ -600,12 +562,14 @@ fn library_busy_when_the_lock_is_held() {
         .to_owned();
     let guard = LibraryLock::acquire(&f.lib(), Duration::ZERO).unwrap();
     let (code, out, _) = f.run(&["--json", "tag", &id, "+x"]);
-    drop(guard);
     assert_eq!(code, 1);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["error"]["code"], "library_busy", "{out}");
     // Reads never take the lock.
-    let _ = f.json(&["show", &id]);
+    let shown = f.json(&["show", &id]);
+    drop(guard);
+    assert_eq!(shown["id"], id, "{shown}");
+    assert_eq!(shown["tags"], serde_json::json!([]), "{shown}");
 }
 
 #[test]
@@ -6054,14 +6018,6 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         "Name,Email\nBo Example,bo@example.invalid\nCy Example,cy@example.invalid\n",
     )
     .unwrap();
-    let setup_in_cwd = |spec: &str| {
-        binary_stdin_in_cwd(
-            tmp.path(),
-            &cwd,
-            &["setup", "--non-interactive", "--spec-stdin"],
-            spec,
-        )
-    };
     // Unknown fields and a missing contacts file are refused; nobody is added.
     for spec in [
         r#"{"people_file":"contacts.csv","words_file":"words.txt"}"#,
@@ -6074,7 +6030,10 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         );
         assert!(!ok, "{spec}: {value}");
     }
-    let (ok, value) = setup_in_cwd(
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        &cwd,
+        &["setup", "--non-interactive", "--spec-stdin"],
         r#"{"name":"Robin Example","emails":["robin@example.invalid"],"people_file":"contacts.csv"}"#,
     );
     assert!(ok, "{value}");
@@ -6096,7 +6055,11 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
     names.sort_unstable();
     assert_eq!(names, ["Bo Example", "Cy Example", "Robin Example"]);
     // Seeding again updates the same people instead of adding others.
-    let (ok, value) = setup_in_cwd(r#"{"people_file":"contacts.csv"}"#);
+    let (ok, value) = in_process_stdin(
+        tmp.path(),
+        &["setup", "--non-interactive", "--spec-stdin"],
+        &serde_json::json!({"people_file": cwd.join("contacts.csv")}).to_string(),
+    );
     assert!(ok, "{value}");
     assert_eq!(value["people"]["created"], 0, "{value}");
     assert!(value.get("me").is_none(), "{value}");
@@ -6361,7 +6324,7 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
         r#"{"manifest":"batch.json"}"#,
     );
     assert!(!ok, "{value}");
-    assert_ne!(value["error"]["code"], "invalid_manifest", "{value}");
+    assert_eq!(value["error"]["code"], "io", "{value}");
     // A manifest carries its own title, participants, language and date.
     for (extra, spec) in [
         (&["--lang", "en"][..], r#"{"manifest":"batch.json"}"#),
@@ -7341,7 +7304,7 @@ fn setup_keeps_config_written_by_another_process_meanwhile() {
         );
         (code, String::from_utf8(out).unwrap())
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_queued_writer(&f.lib());
     // Another process (the app) stores a setting meanwhile.
     let data = f.data_dir();
     let mut c = Config::load(&data).unwrap();
@@ -8600,22 +8563,24 @@ fn cohere_ggufs_transcribe_with_automatic_language_and_word_times() {
     let f = Fixture::new();
     let clip = f.tmp.path().join("in/example.wav");
     write_wav(&clip, &broscribe_models::sample_clip_5s_pcm16k());
-    f.json_stdin(&["models", "use", "vad", "webrtc-vad"], "");
+    let run = |args: &[&str]| {
+        let (ok, value) = binary_stdin_in_cwd(f.tmp.path(), f.tmp.path(), args, "");
+        assert!(ok && value.is_object(), "{args:?}: {value}");
+        value
+    };
+    run(&["models", "use", "vad", "webrtc-vad"]);
     // A preference for Portuguese must not force Portuguese on an English clip.
-    f.json_stdin(&["settings", "preferred-languages", "pt-BR"], "");
+    run(&["settings", "preferred-languages", "pt-BR"]);
     for id in ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"] {
-        f.json_stdin(&["models", "pull", id], "");
-        f.json_stdin(&["models", "use", "asr", id, "--require-installed"], "");
-        let result = f.json_stdin(
-            &[
-                "import",
-                clip.to_str().unwrap(),
-                "--auto-language",
-                "--transcribe-only",
-                "--no-diarize",
-            ],
-            "",
-        );
+        run(&["models", "pull", id]);
+        run(&["models", "use", "asr", id, "--require-installed"]);
+        let result = run(&[
+            "import",
+            clip.to_str().unwrap(),
+            "--auto-language",
+            "--transcribe-only",
+            "--no-diarize",
+        ]);
         let meeting = &result["meeting"];
         assert_eq!(meeting["models"]["asr"], id);
         let segments = meeting["segments"].as_array().unwrap();
@@ -9487,8 +9452,6 @@ fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
 #[cfg(unix)]
 #[test]
 fn providers_models_lists_only_with_consent() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9498,8 +9461,7 @@ fn providers_models_lists_only_with_consent() {
         calls.display()
     );
     let grok = bin.join("grok");
-    std::fs::write(&grok, script).unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(&grok, script);
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
 
     let (code, v) = json_fail(&f, &["providers", "models", "grok-cli"]);
@@ -9579,14 +9541,14 @@ fn seed_enrichment(
 #[cfg(unix)]
 #[test]
 fn providers_models_shows_what_requests_last_resolved_to() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
     let grok = bin.join("grok");
-    std::fs::write(&grok, "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n").unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(
+        &grok,
+        "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n",
+    );
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
     f.json(&["providers", "enable", "grok-cli", "--accept"]);
 
@@ -9720,8 +9682,6 @@ fn providers_models_asks_an_http_server_with_the_stored_key() {
 #[cfg(unix)]
 #[test]
 fn providers_test_names_only_the_model_that_ran() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9741,8 +9701,7 @@ fn providers_test_names_only_the_model_that_ran() {
             argv = f.tmp.path().join(format!("{name}.argv")).display(),
         );
         let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        broscribe_platform::fakes::write_script(&path, script);
     }
     f.deps.agents.search =
         broscribe_models::llm::SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()]);
@@ -10855,22 +10814,18 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
     );
 
     let (code, answer) = std::thread::scope(|scope| {
-        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
         let mut command = None;
         lib.write(|tx| {
             let f = &f;
             let id = &id;
             let token = &preview.token;
             command = Some(scope.spawn(move || {
-                ready.send(()).unwrap();
                 json_fail(
                     f,
                     &["reprocess", id, "--queue", "--expect-retention", token],
                 )
             }));
-            waiting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!command.as_ref().unwrap().is_finished());
+            wait_for_queued_writer(tx.root());
             let mut saved = tx.load_meeting(&meeting)?;
             saved.recording.as_mut().unwrap().retention_override =
                 Some(RetentionOverride::DeleteNow);

@@ -401,8 +401,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn cpu_worker_reaps_on_failure_and_respawns_on_next_region() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("calls");
         let script = dir.path().join("fake-transcribe.py");
@@ -433,8 +431,7 @@ mod tests {
             ),
             marker = marker.to_string_lossy().as_ref()
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        broscribe_platform::fakes::write_script(&script, body);
         let registry = Registry::builtin().unwrap();
         let entry = registry.require("cohere-transcribe-2.0").unwrap();
         let launch = Launch {

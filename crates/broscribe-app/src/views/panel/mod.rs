@@ -4955,114 +4955,130 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn r11_tab_in_both_directions_reveals_each_roster_card(cx: &mut TestAppContext) {
+    fn r11_tab_in_both_directions_reveals_each_roster_card(
+        cx: &mut TestAppContext,
+        reading_size: broscribe_core::config::ReadingSize,
+    ) {
         use crate::ui::kit::dialog_gate::draw;
-        use broscribe_core::config::ReadingSize;
 
-        for reading_size in [ReadingSize::Standard, ReadingSize::Largest] {
-            let h = Harness::new(cx);
-            live_agent(&h, |_| Ok(json!({})));
-            h.event(
-                cx,
-                recording_with("s1", |recording| {
-                    recording.observed_roster = (1..=24)
-                        .map(|n| member(&format!("Attendee {n:02}"), None))
-                        .collect();
-                }),
-            );
-            h.event(
-                cx,
-                live_event(live_turn("system-16000", 3, "voice", json!({"voice": 2}))),
-            );
-            let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
-            visual.update(|window, _| {
-                window.set_rem_size(Pixels::from(16.) * reading_size.scale());
-            });
-            let (width, height) = panel_size(reading_size, Some(1440.));
-            visual.simulate_resize(size(Pixels::from(width), Pixels::from(height)));
-            draw(&mut visual);
-            for backwards in [false, true] {
-                let mut visited = Vec::new();
-                // Room for the whole cycle: the cards and every other stop
-                // (since round 14 overflowing notices are one too).
-                for _ in 0..80 {
-                    visual.update(|window, cx| {
-                        if backwards {
-                            window.focus_prev(cx);
-                        } else {
-                            window.focus_next(cx);
-                        }
-                    });
-                    draw(&mut visual);
-                    let snapshot = visual.update(|window, _| {
-                        gpui::base::test_support::snapshots(window)
-                            .into_iter()
-                            .find(|node| {
-                                node.focused() == Some(true)
-                                    && node.path().last().is_some_and(|id| {
-                                        id.to_string().starts_with("dock-person-")
-                                    })
-                            })
-                    });
-                    if let Some(node) = snapshot {
-                        let viewport = visual.debug_bounds("live-page-scroll").unwrap();
-                        let (ix, (_, card)) = [
-                            ("dock-person-0", "dock-person-card-0"),
-                            ("dock-person-1", "dock-person-card-1"),
-                            ("dock-person-2", "dock-person-card-2"),
-                            ("dock-person-3", "dock-person-card-3"),
-                            ("dock-person-4", "dock-person-card-4"),
-                            ("dock-person-5", "dock-person-card-5"),
-                            ("dock-person-6", "dock-person-card-6"),
-                            ("dock-person-7", "dock-person-card-7"),
-                            ("dock-person-8", "dock-person-card-8"),
-                            ("dock-person-9", "dock-person-card-9"),
-                            ("dock-person-10", "dock-person-card-10"),
-                            ("dock-person-11", "dock-person-card-11"),
-                            ("dock-person-12", "dock-person-card-12"),
-                            ("dock-person-13", "dock-person-card-13"),
-                            ("dock-person-14", "dock-person-card-14"),
-                            ("dock-person-15", "dock-person-card-15"),
-                            ("dock-person-16", "dock-person-card-16"),
-                            ("dock-person-17", "dock-person-card-17"),
-                            ("dock-person-18", "dock-person-card-18"),
-                            ("dock-person-19", "dock-person-card-19"),
-                            ("dock-person-20", "dock-person-card-20"),
-                            ("dock-person-21", "dock-person-card-21"),
-                            ("dock-person-22", "dock-person-card-22"),
-                            ("dock-person-23", "dock-person-card-23"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .find(|(_, (button, _))| visual.debug_bounds(button) == Some(node.bounds()))
-                        .unwrap();
-                        let card = visual.debug_bounds(card).unwrap();
-                        assert!(
-                            card.top() >= viewport.top() && card.bottom() <= viewport.bottom(),
-                            "{reading_size:?}, reverse {backwards}, card {ix}: {card:?}, viewport {viewport:?}"
-                        );
-                        if visited.contains(&ix) {
-                            break;
-                        }
-                        visited.push(ix);
-                    }
-                }
-                assert_eq!(
-                    visited.len(),
-                    24,
-                    "{reading_size:?}, reverse {backwards}: {visited:?}"
-                );
-                assert!(
-                    visited.windows(2).all(|pair| if backwards {
-                        pair[0] == 0 || pair[1] + 1 == pair[0]
+        let h = Harness::new(cx);
+        live_agent(&h, |_| Ok(json!({})));
+        h.event(
+            cx,
+            recording_with("s1", |recording| {
+                recording.observed_roster = (1..=24)
+                    .map(|n| member(&format!("Attendee {n:02}"), None))
+                    .collect();
+            }),
+        );
+        h.event(
+            cx,
+            live_event(live_turn("system-16000", 3, "voice", json!({"voice": 2}))),
+        );
+        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+        visual.update(|window, _| {
+            window.set_rem_size(Pixels::from(16.) * reading_size.scale());
+        });
+        let (width, height) = panel_size(reading_size, Some(1440.));
+        visual.simulate_resize(size(Pixels::from(width), Pixels::from(height)));
+        draw(&mut visual);
+        for backwards in [false, true] {
+            let mut visited = Vec::new();
+            // Room for the whole cycle: the cards and every other stop
+            // (since round 14 overflowing notices are one too).
+            for _ in 0..80 {
+                visual.update(|window, cx| {
+                    if backwards {
+                        window.focus_prev(cx);
                     } else {
-                        pair[0] == 23 || pair[1] == pair[0] + 1
-                    }),
-                    "{reading_size:?}, reverse {backwards}: {visited:?}"
-                );
+                        window.focus_next(cx);
+                    }
+                });
+                draw(&mut visual);
+                let snapshot = visual.update(|window, _| {
+                    gpui::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| {
+                            node.focused() == Some(true)
+                                && node
+                                    .path()
+                                    .last()
+                                    .is_some_and(|id| id.to_string().starts_with("dock-person-"))
+                        })
+                });
+                if let Some(node) = snapshot {
+                    let viewport = visual.debug_bounds("live-page-scroll").unwrap();
+                    let (ix, (_, card)) = [
+                        ("dock-person-0", "dock-person-card-0"),
+                        ("dock-person-1", "dock-person-card-1"),
+                        ("dock-person-2", "dock-person-card-2"),
+                        ("dock-person-3", "dock-person-card-3"),
+                        ("dock-person-4", "dock-person-card-4"),
+                        ("dock-person-5", "dock-person-card-5"),
+                        ("dock-person-6", "dock-person-card-6"),
+                        ("dock-person-7", "dock-person-card-7"),
+                        ("dock-person-8", "dock-person-card-8"),
+                        ("dock-person-9", "dock-person-card-9"),
+                        ("dock-person-10", "dock-person-card-10"),
+                        ("dock-person-11", "dock-person-card-11"),
+                        ("dock-person-12", "dock-person-card-12"),
+                        ("dock-person-13", "dock-person-card-13"),
+                        ("dock-person-14", "dock-person-card-14"),
+                        ("dock-person-15", "dock-person-card-15"),
+                        ("dock-person-16", "dock-person-card-16"),
+                        ("dock-person-17", "dock-person-card-17"),
+                        ("dock-person-18", "dock-person-card-18"),
+                        ("dock-person-19", "dock-person-card-19"),
+                        ("dock-person-20", "dock-person-card-20"),
+                        ("dock-person-21", "dock-person-card-21"),
+                        ("dock-person-22", "dock-person-card-22"),
+                        ("dock-person-23", "dock-person-card-23"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, (button, _))| visual.debug_bounds(button) == Some(node.bounds()))
+                    .unwrap();
+                    let card = visual.debug_bounds(card).unwrap();
+                    assert!(
+                        card.top() >= viewport.top() && card.bottom() <= viewport.bottom(),
+                        "{reading_size:?}, reverse {backwards}, card {ix}: {card:?}, viewport {viewport:?}"
+                    );
+                    if visited.contains(&ix) {
+                        break;
+                    }
+                    visited.push(ix);
+                }
             }
+            assert_eq!(
+                visited.len(),
+                24,
+                "{reading_size:?}, reverse {backwards}: {visited:?}"
+            );
+            assert!(
+                visited.windows(2).all(|pair| if backwards {
+                    pair[0] == 0 || pair[1] + 1 == pair[0]
+                } else {
+                    pair[0] == 23 || pair[1] == pair[0] + 1
+                }),
+                "{reading_size:?}, reverse {backwards}: {visited:?}"
+            );
         }
+    }
+
+    #[gpui::test]
+    fn r11_tab_in_both_directions_reveals_each_roster_card_at_standard(cx: &mut TestAppContext) {
+        r11_tab_in_both_directions_reveals_each_roster_card(
+            cx,
+            broscribe_core::config::ReadingSize::Standard,
+        );
+    }
+
+    #[gpui::test]
+    fn r11_tab_in_both_directions_reveals_each_roster_card_at_largest(cx: &mut TestAppContext) {
+        r11_tab_in_both_directions_reveals_each_roster_card(
+            cx,
+            broscribe_core::config::ReadingSize::Largest,
+        );
     }
 
     #[gpui::test]
@@ -5080,21 +5096,17 @@ mod tests {
                 panel.exclusion_applied = Some(false);
                 cx.notify();
             });
-            kit::assert_tab_region(
+            kit::assert_tab_regions(
                 visual,
                 &format!("Recording Details at {reading:?}"),
-                "recording-panel-page",
+                &["recording-panel-page", "panel-header-scroll"],
                 &[
                     "Back to transcript",
                     "Add participant…",
                     "Hide this window from screen sharing",
+                    "Pause",
+                    "Stop and save",
                 ],
-            );
-            kit::assert_tab_region(
-                visual,
-                &format!("Recording header at {reading:?}"),
-                "panel-header-scroll",
-                &["Pause", "Stop and save"],
             );
         }
     }
@@ -5104,101 +5116,123 @@ mod tests {
     /// the naming dock, the transcript notices (text only), the empty live
     /// transcript (text only), the idle list of stopped recordings with its
     /// attention box, and the compact panel, which scrolls as a whole.
-    #[gpui::test]
-    fn r13_recording_panel_scroll_areas_tab_reveal_their_controls(cx: &mut TestAppContext) {
+    fn r13_recording_panel_scroll_areas_tab_reveal_their_controls(
+        cx: &mut TestAppContext,
+        reading: broscribe_core::config::ReadingSize,
+    ) {
         use crate::ui::kit;
-        use broscribe_core::config::ReadingSize;
 
-        for reading in [ReadingSize::Standard, ReadingSize::Largest] {
-            let h = Harness::new(cx);
-            live_agent(&h, |_| Ok(json!({})));
-            // Enough attendees to overflow the page; the r11 roster test
-            // walks all 24.
-            h.event(
-                cx,
-                recording_with("s1", |recording| {
-                    recording.observed_roster = (1..=8)
-                        .map(|n| member(&format!("Attendee {n:02}"), None))
-                        .collect();
-                }),
-            );
-            h.event(
-                cx,
-                live_event(live_turn("system-16000", 3, "voice", json!({"voice": 2}))),
-            );
-            let (panel, visual) = h.rooted(cx, reading);
-            let context = format!("Live page at {reading:?}");
-            kit::assert_tab_region(visual, &context, "live-page-scroll", &[]);
-            // The transcript card is one Tab stop; its rows move with arrows.
-            kit::assert_owned_region(
-                visual,
-                &context,
-                "live-transcript-rows",
-                "Live transcript",
-                &["end"],
-                &["home"],
-            );
-            kit::assert_text_region(
-                visual,
-                &context,
-                "panel-transcript-notices",
-                "Transcript notices",
-            );
-            panel.update_in(visual, |view, window, cx| {
-                act_on_live_turn(view, "system-16000", LiveAction::Name, window, cx)
-            });
-            // The dock anchors the naming popover, whose panel holds the
-            // controls; the dock itself holds none and does not scroll.
-            kit::assert_tab_region(visual, &context, "live-naming", &["Cancel naming"]);
+        let h = Harness::new(cx);
+        live_agent(&h, |_| Ok(json!({})));
+        // Enough attendees to overflow the page; the r11 roster test
+        // walks all 24.
+        h.event(
+            cx,
+            recording_with("s1", |recording| {
+                recording.observed_roster = (1..=8)
+                    .map(|n| member(&format!("Attendee {n:02}"), None))
+                    .collect();
+            }),
+        );
+        h.event(
+            cx,
+            live_event(live_turn("system-16000", 3, "voice", json!({"voice": 2}))),
+        );
+        let (panel, visual) = h.rooted(cx, reading);
+        let context = format!("Live page at {reading:?}");
+        kit::assert_tab_region(visual, &context, "live-page-scroll", &[]);
+        // The transcript card is one Tab stop; its rows move with arrows.
+        kit::assert_owned_region(
+            visual,
+            &context,
+            "live-transcript-rows",
+            "Live transcript",
+            &["end"],
+            &["home"],
+        );
+        kit::assert_text_region(
+            visual,
+            &context,
+            "panel-transcript-notices",
+            "Transcript notices",
+        );
+        panel.update_in(visual, |view, window, cx| {
+            act_on_live_turn(view, "system-16000", LiveAction::Name, window, cx)
+        });
+        // The dock anchors the naming popover, whose panel holds the
+        // controls; the dock itself holds none and does not scroll.
+        kit::assert_tab_region(visual, &context, "live-naming", &["Cancel naming"]);
 
-            let h = Harness::new(cx);
-            h.agent.answer(|call| match call {
-                Call::RecordLive { session_id } => Ok(json!({
-                    "session_id": session_id,
-                    "identity": { "status": { "state": "ready" }, "epoch": 1 },
-                    "evidence": "ev1",
-                    "turns": []
-                })),
-                _ => Ok(json!({})),
-            });
-            h.event(cx, recording_with("s1", |_| {}));
-            let (_, visual) = h.rooted(cx, reading);
-            let context = format!("Empty live transcript at {reading:?}");
-            kit::assert_text_region(
-                visual,
-                &context,
-                "live-transcript-empty-scroll",
-                "Live transcript status",
-            );
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::RecordLive { session_id } => Ok(json!({
+                "session_id": session_id,
+                "identity": { "status": { "state": "ready" }, "epoch": 1 },
+                "evidence": "ev1",
+                "turns": []
+            })),
+            _ => Ok(json!({})),
+        });
+        h.event(cx, recording_with("s1", |_| {}));
+        let (_, visual) = h.rooted(cx, reading);
+        let context = format!("Empty live transcript at {reading:?}");
+        kit::assert_text_region(
+            visual,
+            &context,
+            "live-transcript-empty-scroll",
+            "Live transcript status",
+        );
 
-            let h = Harness::new(cx);
-            live_agent(&h, |_| Ok(json!({})));
-            let stopped = (1..=8)
-                .map(|n| {
-                    let mut entry =
-                        stopped_entry(&format!("s{n}"), Some(&format!("Synthetic {n}")));
-                    entry["stop_reason"] = json!("disk_low");
-                    entry
-                })
-                .collect::<Vec<_>>();
-            h.event(cx, daemon_state(None, json!(stopped), json!([])));
-            let (_, visual) = h.rooted(cx, reading);
-            let context = format!("Idle panel at {reading:?}");
-            kit::assert_tab_region(visual, &context, "panel-idle-body", &[]);
-            kit::assert_tab_region(visual, &context, "panel-attention", &[]);
+        let h = Harness::new(cx);
+        live_agent(&h, |_| Ok(json!({})));
+        let stopped = (1..=8)
+            .map(|n| {
+                let mut entry = stopped_entry(&format!("s{n}"), Some(&format!("Synthetic {n}")));
+                entry["stop_reason"] = json!("disk_low");
+                entry
+            })
+            .collect::<Vec<_>>();
+        h.event(cx, daemon_state(None, json!(stopped), json!([])));
+        let (_, visual) = h.rooted(cx, reading);
+        let context = format!("Idle panel at {reading:?}");
+        kit::assert_tab_regions(
+            visual,
+            &context,
+            &["panel-idle-body", "panel-attention"],
+            &[],
+        );
 
-            let h = Harness::new(cx);
-            live_agent(&h, |_| Ok(json!({})));
-            h.event(cx, recording_with("s1", |_| {}));
-            let (panel, visual) = h.rooted(cx, reading);
-            panel.update(visual, |view, cx| {
-                view.compact = true;
-                cx.notify();
-            });
-            visual.simulate_resize(size(Pixels::from(360.), Pixels::from(240.)));
-            let context = format!("Compact panel at {reading:?}");
-            kit::assert_tab_region(visual, &context, "recording-panel", &["Pause"]);
-        }
+        let h = Harness::new(cx);
+        live_agent(&h, |_| Ok(json!({})));
+        h.event(cx, recording_with("s1", |_| {}));
+        let (panel, visual) = h.rooted(cx, reading);
+        panel.update(visual, |view, cx| {
+            view.compact = true;
+            cx.notify();
+        });
+        visual.simulate_resize(size(Pixels::from(360.), Pixels::from(240.)));
+        let context = format!("Compact panel at {reading:?}");
+        kit::assert_tab_region(visual, &context, "recording-panel", &["Pause"]);
+    }
+
+    #[gpui::test]
+    fn r13_recording_panel_scroll_areas_tab_reveal_their_controls_at_standard(
+        cx: &mut TestAppContext,
+    ) {
+        r13_recording_panel_scroll_areas_tab_reveal_their_controls(
+            cx,
+            broscribe_core::config::ReadingSize::Standard,
+        );
+    }
+
+    #[gpui::test]
+    fn r13_recording_panel_scroll_areas_tab_reveal_their_controls_at_largest(
+        cx: &mut TestAppContext,
+    ) {
+        r13_recording_panel_scroll_areas_tab_reveal_their_controls(
+            cx,
+            broscribe_core::config::ReadingSize::Largest,
+        );
     }
 
     #[gpui::test]

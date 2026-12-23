@@ -1477,8 +1477,9 @@ mod tests {
     }
 
     mod agent_start {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{cli_result_json, cli_result_raw};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use broscribe_ipc::Event;
         use broscribe_platform::fakes::FakePaths;
@@ -1506,66 +1507,51 @@ mod tests {
             }
         }
 
-        /// A CLI whose `daemon start` logs its arguments and answers with
-        /// `reply` (or fails when `reply` is empty).
+        /// A CLI whose `daemon start` is counted and answers with `reply`
+        /// (or fails without one).
         fn make_starter(
             cx: &mut TestAppContext,
             dir: &Path,
-            reply: &str,
-        ) -> (Entity<AgentStarter>, Entity<DaemonClient>) {
-            let log = dir.join("args.log");
-            let (answer, answer_ps) = if reply.is_empty() {
-                (
-                    "echo 'synthetic start failure' >&2; exit 3".to_owned(),
-                    "fx_eecho 'synthetic start failure';exit 3".to_owned(),
-                )
-            } else {
-                (
-                    format!("echo '{reply}'"),
-                    format!("fx_echo {}", ps_str(reply)),
-                )
-            };
-            let cli = write_cli(
-                &dir.join("synthetic-cli"),
-                &format!("printf '%s\\n' \"$*\" >> '{}'\n{answer}\n", log.display()),
-                &format!("fx_log_args {};{answer_ps}", ps_path(&log)),
-            );
+            reply: Option<Value>,
+        ) -> (Entity<AgentStarter>, Entity<DaemonClient>, Arc<AtomicUsize>) {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let counted = starts.clone();
             let state = cx.new(|cx| {
                 AppState::new(
-                    crate::test_support::app_init(
+                    crate::test_support::app_init_fake(
                         resolve_paths(&FakePaths::new(dir)).unwrap(),
                         Config::default(),
                         Library::open(dir.join("lib")).unwrap(),
-                        cli,
+                        move |request, _| {
+                            if request.joined() == "daemon start" {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                            }
+                            match &reply {
+                                Some(reply) => cli_result_json(reply.clone()),
+                                None => cli_result_raw(3, b""),
+                            }
+                        },
                     ),
                     cx,
                 )
             });
             let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoAgent), cx));
             let starter = cx.new(|cx| AgentStarter::new(state, daemon.clone(), cx));
-            (starter, daemon)
-        }
-
-        fn starts(dir: &Path) -> usize {
-            std::fs::read_to_string(dir.join("args.log"))
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.ends_with("daemon start"))
-                .count()
+            (starter, daemon, starts)
         }
 
         #[gpui::test]
         fn a_second_click_while_starting_runs_nothing(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
-            let (starter, daemon) =
-                make_starter(cx, dir.path(), r#"{"installed":true,"running":false}"#);
+            let reply = serde_json::json!({"installed": true, "running": false});
+            let (starter, daemon, starts) = make_starter(cx, dir.path(), Some(reply));
             starter.update(cx, |starter, cx| {
                 assert!(starter.start(cx));
                 assert_eq!(starter.status(), &AgentStartStatus::Starting);
                 assert!(!starter.start(cx), "single-flight");
             });
             cx.run_until_parked();
-            assert_eq!(starts(dir.path()), 1);
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
             starter.read_with(cx, |starter, _| {
                 assert_eq!(starter.status(), &AgentStartStatus::WaitingForAgent);
                 assert!(!starter.status().is_failure());
@@ -1587,8 +1573,8 @@ mod tests {
         #[gpui::test]
         fn an_agent_that_never_connects_is_reported(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
-            let (starter, _daemon) =
-                make_starter(cx, dir.path(), r#"{"installed":true,"running":false}"#);
+            let reply = serde_json::json!({"installed": true, "running": false});
+            let (starter, _daemon, starts) = make_starter(cx, dir.path(), Some(reply));
             starter.update(cx, |starter, cx| starter.start(cx));
             cx.run_until_parked();
             cx.executor().advance_clock(AGENT_CONNECT_WAIT);
@@ -1604,13 +1590,13 @@ mod tests {
             // The failure stays until the user tries again.
             starter.update(cx, |starter, cx| assert!(starter.start(cx)));
             cx.run_until_parked();
-            assert_eq!(starts(dir.path()), 2);
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
         }
 
         #[gpui::test]
         fn failures_and_a_missing_agent_have_distinct_messages(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
-            let (starter, _daemon) = make_starter(cx, dir.path(), "");
+            let (starter, _daemon, _) = make_starter(cx, dir.path(), None);
             starter.update(cx, |starter, cx| starter.start(cx));
             cx.run_until_parked();
             starter.read_with(cx, |starter, _| {
@@ -1625,8 +1611,8 @@ mod tests {
             });
 
             let dir = tempfile::tempdir().unwrap();
-            let (starter, _daemon) =
-                make_starter(cx, dir.path(), r#"{"installed":false,"running":false}"#);
+            let reply = serde_json::json!({"installed": false, "running": false});
+            let (starter, _daemon, _) = make_starter(cx, dir.path(), Some(reply));
             starter.update(cx, |starter, cx| starter.start(cx));
             cx.run_until_parked();
             starter.read_with(cx, |starter, _| {

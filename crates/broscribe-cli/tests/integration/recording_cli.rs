@@ -1418,7 +1418,8 @@ fn stopping_cannot_claim_a_profile_with_a_held_pid_file_and_no_endpoint() {
     assert_eq!(result["error"]["code"], "agent_unreachable", "{result}");
     assert!(result.get("running").is_none(), "{result}");
 
-    drop(lock);
+    // A child forked by another test may hold a copy of the open file.
+    lock.unlock().unwrap();
     let (code, result) = command(&deps, &["daemon", "stop"]);
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["running"], false);

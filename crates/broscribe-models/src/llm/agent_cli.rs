@@ -713,7 +713,7 @@ mod tests {
 
     #[cfg(unix)]
     mod unix {
-        use std::os::unix::fs::PermissionsExt;
+        use broscribe_platform::fakes::write_script;
 
         use super::*;
 
@@ -747,8 +747,7 @@ mod tests {
                 log = log.display()
             );
             let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_script(&path, script);
             SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()])
         }
 

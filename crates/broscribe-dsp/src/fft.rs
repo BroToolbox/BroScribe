@@ -1374,48 +1374,6 @@ mod tests {
         );
     }
 
-    /// Non-default timing harness:
-    /// `cargo test -p broscribe-dsp --release -- --ignored --nocapture bench_`.
-    #[test]
-    #[ignore = "benchmark; run explicitly with --ignored"]
-    fn bench_alignment_windows_planner_reuse() {
-        let rate = 16_000usize;
-        let (window, count) = (30 * rate, 8);
-        let system = crate::synth::noise(window * count, -20.0, 53);
-        let mut mic = crate::synth::noise(window * count, -70.0, 54);
-        for (m, s) in mic[600..].iter_mut().zip(&system) {
-            *m += 0.3 * s;
-        }
-        let started = std::time::Instant::now();
-        let per_call: Vec<_> = (0..count)
-            .map(|i| {
-                let span = i * window..(i + 1) * window;
-                planned_per_call(&system[span.clone()], &mic[span], rate / 2)
-            })
-            .collect();
-        let per_call_time = started.elapsed();
-        let started = std::time::Instant::now();
-        let mut correlator = Correlator::new();
-        let reused: Vec<_> = (0..count)
-            .map(|i| {
-                let span = i * window..(i + 1) * window;
-                correlator.correlate(&system[span.clone()], &mic[span], rate / 2)
-            })
-            .collect();
-        let reused_time = started.elapsed();
-        for (a, b) in reused.iter().zip(&per_call) {
-            match (a, b) {
-                (Some(a), Some(b)) => {
-                    assert!((a.lag - b.lag).abs() < 1e-5, "{a:?} vs {b:?}");
-                    assert!((a.peak - b.peak).abs() < 1e-5, "{a:?} vs {b:?}");
-                }
-                (None, None) => {}
-                other => panic!("{other:?}"),
-            }
-        }
-        eprintln!("{count} windows of 30 s: per call {per_call_time:?}, reused {reused_time:?}");
-    }
-
     #[test]
     fn overlap_save_convolve_matches_direct_for_long_and_odd_sizes() {
         let mut rng = crate::synth::Rng::new(91);
