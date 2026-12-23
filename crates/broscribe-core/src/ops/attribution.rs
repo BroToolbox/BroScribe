@@ -276,6 +276,7 @@ pub fn set_utterance_people(
         return Err(Error::InvalidInput("the transcript changed; reload".into()));
     }
 
+    super::check_sample_owners(&lib, &meeting)?;
     let person = match person_ref {
         None => None,
         Some(reference) => {
@@ -287,6 +288,12 @@ pub fn set_utterance_people(
             Some(p.id)
         }
     };
+    // Refuses a misplaced voice file before any sample is withdrawn.
+    if let Some(person) = &person
+        && let Some(capture) = &mut tx.review_edit
+    {
+        capture.person(&lib, person)?;
+    }
 
     let targets: BTreeSet<(String, u64, u64, String)> = fingerprints
         .iter()
@@ -389,9 +396,6 @@ pub fn set_utterance_people(
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
-        if let Some(capture) = &mut tx.review_edit {
-            capture.person(&lib, person)?;
-        }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person
                 && targets.contains(&(
@@ -754,8 +758,9 @@ pub fn withdraw_line_samples(
         .map(|line| &line.person_id)
         .collect();
     let mut withdrawn = 0usize;
+    let mut updates = Vec::new();
     for person in people {
-        let mut prints = tx.library().load_voiceprints(person)?;
+        let mut prints = tx.library().load_own_voiceprints(person)?;
         let before_len = prints.embeddings.len();
         let mut affected_models = BTreeSet::new();
         prints.embeddings.retain(|print| {
@@ -769,17 +774,20 @@ pub fn withdraw_line_samples(
         });
         withdrawn += before_len - prints.embeddings.len();
         if !affected_models.is_empty() {
-            for model in affected_models {
-                if let Some(revision) = publication {
-                    learning::request_for_publication(tx, &model, revision)?;
-                } else {
-                    // Reprocessing can still change this transcript before
-                    // publication. The withdrawn evidence warrants a sweep.
-                    learning::request(tx, &model, None)?;
-                }
-            }
-            tx.save_voiceprints(&prints)?;
+            updates.push((affected_models, prints));
         }
+    }
+    for (affected_models, prints) in updates {
+        for model in affected_models {
+            if let Some(revision) = publication {
+                learning::request_for_publication(tx, &model, revision)?;
+            } else {
+                // Reprocessing can still change this transcript before
+                // publication. The withdrawn evidence warrants a sweep.
+                learning::request(tx, &model, None)?;
+            }
+        }
+        tx.save_voiceprints(&prints)?;
     }
     Ok(withdrawn)
 }

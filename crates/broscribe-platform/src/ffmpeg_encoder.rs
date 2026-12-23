@@ -500,6 +500,15 @@ mod tests {
         decoder.decode_track(&out, 0, &mut sink).unwrap();
         let peak = sink.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.3, "mic track peak {peak}");
+        // Every final recording on Linux is read back this way: an intact
+        // file must report nothing lost, or none could be saved.
+        for index in 0..2 {
+            let mut sink = CollectSink::default();
+            crate::symphonia_decoder::SymphoniaDecoder
+                .decode_track(&out, index, &mut sink)
+                .unwrap();
+            assert_eq!(sink.lost, 0);
+        }
 
         // Never overwrites.
         let mut again = SliceSource::new(vec![0.0; 10]);
