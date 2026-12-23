@@ -7,7 +7,7 @@
 //!
 //! - the main window's bounds (windowed, maximized or full screen, with the
 //!   windowed frame to return to), the display they were on, whether the
-//!   sidebar shows and the last section;
+//!   sidebar shows, the last section and the "Keywords only" search choice;
 //! - the About and Settings windows' positions and the last Settings pane;
 //! - the recording controls' last frame per display
 //!   (`recording_controls.frames`, keyed by [`display_key`]) and the display
@@ -237,6 +237,9 @@ pub struct MainWindowState {
     /// The user's sidebar preference. A narrow window may collapse it.
     #[serde(default = "shown")]
     pub sidebar_visible: bool,
+    /// Searches match keywords only, so their words go to no search server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keywords_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +256,7 @@ impl Default for MainWindowState {
         Self {
             window: None,
             sidebar_visible: true,
+            keywords_only: false,
             sidebar_width: None,
             library_width: None,
             section: None,
@@ -907,6 +911,23 @@ pub fn remember_sidebar(visible: bool, cx: &mut App) {
     });
 }
 
+pub fn keywords_only(cx: &App) -> bool {
+    current(cx)
+        .and_then(|state| state.main_window.as_ref())
+        .is_some_and(|main| main.keywords_only)
+}
+
+/// Saved at once: a crash must not bring back searches the user made local.
+pub fn remember_keywords_only(on: bool, cx: &mut App) {
+    update(cx, |state| {
+        state
+            .main_window
+            .get_or_insert_with(Default::default)
+            .keywords_only = on
+    });
+    save(cx).detach();
+}
+
 pub fn settings_page(cx: &App) -> Option<SettingsPage> {
     let page = current(cx)?.settings_page.as_ref()?;
     serde_json::from_value(Value::String(page.clone())).ok()
@@ -1187,6 +1208,7 @@ mod tests {
                     display: Some("uuid:synthetic-1".into()),
                 }),
                 sidebar_visible: false,
+                keywords_only: true,
                 sidebar_width: Some(235.),
                 library_width: Some(340.),
                 section: Some(Section::People.key().into()),

@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
+use broscribe_core::confirmation;
 use broscribe_core::names::fold_search_text;
 use futures::channel::oneshot;
 use gpui::assets::IconName;
@@ -137,6 +138,19 @@ pub(super) fn unchanged_line(
 const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
 const SPLIT_PREVIEW_FIRST_KEY: &str = "split-preview-first";
 const SPLIT_PREVIEW_SECOND_KEY: &str = "split-preview-second";
+
+/// What a saved edit left unfinished.
+fn unfinished(followup_warnings: &[&str]) -> Option<Key> {
+    if followup_warnings.contains(&"meeting_save_incomplete") {
+        Some(Key::MeetingVoiceIncomplete)
+    } else if followup_warnings.contains(&"index_refresh_failed") {
+        Some(Key::MeetingVoiceIndexFailed)
+    } else if followup_warnings.contains(&"voice_refresh_pending") {
+        Some(Key::MeetingVoiceRetry)
+    } else {
+        None
+    }
+}
 
 fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
     if slots.len() < 2 {
@@ -729,7 +743,10 @@ impl MeetingView {
             &textarea,
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.update_replacement(cx);
+                    cx.notify();
+                }
                 InputEvent::PressEnter {
                     secondary: true, ..
                 } => {
@@ -877,6 +894,7 @@ impl MeetingView {
                                     })
                                 });
                                 this.detail_focus().clone().focus(window, cx);
+                                this.update_replacement(cx);
                                 cx.notify();
                             },
                         )
@@ -915,6 +933,7 @@ impl MeetingView {
         self.stop_transcript_edit_previews(cx);
         self.remeasure_transcript_line(&edit.segment_ids);
         self.resume_translation(cx);
+        self.update_replacement(cx);
         if restore_focus {
             edit.opener.focus(window, cx);
         }
@@ -976,6 +995,7 @@ impl MeetingView {
                                     meeting_id: id.clone(),
                                     segments: Vec::new(),
                                     changed: false,
+                                    followup_warnings: Vec::new(),
                                 });
                             }
                             ops::edit_transcript_text(
@@ -1016,7 +1036,10 @@ impl MeetingView {
                     if outcome.changed {
                         view.finish_vector_refresh(
                             vector_err,
-                            SavedEdit::Message(Key::MeetingEditTextSaved),
+                            SavedEdit::Message(
+                                unfinished(&outcome.followup_warnings)
+                                    .unwrap_or(Key::MeetingEditTextSaved),
+                            ),
                             cx,
                         )
                     } else {
@@ -1089,6 +1112,7 @@ impl MeetingView {
                                     meeting_id: id.clone(),
                                     segments: Vec::new(),
                                     changed: false,
+                                    followup_warnings: Vec::new(),
                                 });
                             }
                             ops::restore_transcript_text(
@@ -1127,7 +1151,10 @@ impl MeetingView {
                     if outcome.changed {
                         view.finish_vector_refresh(
                             vector_err,
-                            SavedEdit::Message(Key::MeetingEditTextRestored),
+                            SavedEdit::Message(
+                                unfinished(&outcome.followup_warnings)
+                                    .unwrap_or(Key::MeetingEditTextRestored),
+                            ),
                             cx,
                         )
                     } else {
@@ -1324,18 +1351,8 @@ impl MeetingView {
                     view.pending_focus_segment = ids.first().copied().map(|id| (id, true));
                     view.remember_identity(EditTarget::Merge, MeetingEditKind::MergeLines, receipt);
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
-                    let status = if outcome
-                        .followup_warnings
-                        .contains(&"meeting_save_incomplete")
-                    {
-                        Key::MeetingVoiceIncomplete
-                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
-                        Key::MeetingVoiceIndexFailed
-                    } else if !outcome.followup_warnings.is_empty() {
-                        Key::MeetingVoiceRetry
-                    } else {
-                        Key::MeetingMergeSaved
-                    };
+                    let status =
+                        unfinished(&outcome.followup_warnings).unwrap_or(Key::MeetingMergeSaved);
                     view.finish_vector_refresh(refresh, SavedEdit::Message(status), cx)
                 }
                 Err(err) => Notice::failed(Key::MeetingMergeFailed, &err),
@@ -1639,20 +1656,8 @@ impl MeetingView {
                         edit_receipt,
                     );
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
-                    let suffix = if outcome
-                        .followup_warnings
-                        .contains(&"meeting_save_incomplete")
-                    {
-                        Some(Key::MeetingVoiceIncomplete)
-                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
-                        Some(Key::MeetingVoiceIndexFailed)
-                    } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
-                        Some(Key::MeetingVoiceRetry)
-                    } else if outcome.reembed_queued {
-                        Some(Key::MeetingVoiceUpdating)
-                    } else {
-                        None
-                    };
+                    let suffix = unfinished(&outcome.followup_warnings)
+                        .or(outcome.reembed_queued.then_some(Key::MeetingVoiceUpdating));
                     view.finish_vector_refresh(
                         vector_err,
                         SavedEdit::Split {
@@ -2374,7 +2379,212 @@ impl MeetingView {
         if self.find_index.is_none() {
             self.step_find(true, cx);
         }
+        self.update_replacement(cx);
         cx.notify();
+    }
+
+    /// Whether one of the Find bar's fields has the focus.
+    pub(super) fn find_focused(&self, window: &Window, cx: &App) -> bool {
+        self.find_open
+            && [&self.find_input, &self.replace_input]
+                .into_iter()
+                .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Plans Replace all in the lines Find found. A translation is read-only,
+    /// and typed text that isn't saved must keep the line it was typed over:
+    /// matches there are only counted.
+    pub(super) fn update_replacement(&mut self, cx: &App) {
+        self.replacement = Default::default();
+        let (find, whole_words) = (&self.find_query, self.replace_whole_words);
+        let with = self.replace_input.read(cx).value();
+        let Ok(with) = ops::validate_replacement(find, &with) else {
+            return;
+        };
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|data| data.meeting.processing.status == ProcessingStatus::Done)
+        else {
+            return;
+        };
+        let count = |text: &str| ops::replacement_matches(text, find, &with, whole_words).len();
+        let hits = self.find_hits.iter().map(|&ix| (ix, &data.lines[ix]));
+        if self.translation.active() {
+            self.replacement.skipped = hits
+                .map(|(ix, line)| count(self.translation.text(ix, &line.text)))
+                .sum();
+            return;
+        }
+        let editor = self.transcript_text_edit.as_ref();
+        let open = editor.and_then(|edit| edit.draft(cx));
+        let kept = self.state.read(cx).line_drafts(&self.meeting_id);
+        let typed: Vec<u32> = kept
+            .chain(&open)
+            .flat_map(|draft| draft.segment_ids.clone())
+            .collect();
+        let (unsaved, free): (Vec<_>, Vec<_>) = hits
+            .map(|(_, line)| line)
+            .partition(|line| line.segment_ids.iter().any(|id| typed.contains(id)));
+        self.replacement =
+            ops::plan_text_replacement(&data.meeting, free, find, &with, whole_words)
+                .unwrap_or_default();
+        self.replacement.skipped += unsaved.iter().map(|line| count(&line.text)).sum::<usize>();
+    }
+
+    /// Why Replace all has nothing to write.
+    pub(super) fn replace_reason(&self, cx: &App) -> Key {
+        let with = self.replace_input.read(cx).value();
+        let done = |data: &MeetingData| data.meeting.processing.status == ProcessingStatus::Done;
+        if !self.data.as_ref().is_some_and(done) {
+            Key::MenuReasonMeetingProcessing
+        } else if ops::validate_replacement(&self.find_query, &with).is_err() {
+            Key::MeetingReplaceRule
+        } else {
+            Key::MeetingReplaceNone
+        }
+    }
+
+    /// Writes the counted edits at once, as one Undo step.
+    pub(super) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Find waits a moment after typing. If the count shown is not for the
+        // words now typed, show the new one and write nothing.
+        let shown = self.replacement.clone();
+        self.update_find(cx);
+        let Some(meeting) = self.data.as_ref().map(|data| data.meeting.clone()) else {
+            return;
+        };
+        if shown.edits.is_empty() || shown != self.replacement {
+            return;
+        }
+        let count = shown.replaced as u64;
+        let typed = self.replace_input.read(cx).value();
+        let Ok(word) = ops::validate_replacement(&self.find_query, &typed) else {
+            return;
+        };
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        self.run_write_then(
+            EditTarget::Replace,
+            Key::MeetingLineWaitEdit,
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    // The edits were counted on this transcript, not a later one.
+                    if shown.revision(&meeting)? != shown.revision(&tx.load_meeting(&id)?)? {
+                        return Err(confirmation::changed());
+                    }
+                    let fence = SpeakerFence::of(&meeting);
+                    let (outcome, receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            ops::edit_transcript_text(
+                                tx,
+                                index,
+                                &id,
+                                &shown.edits,
+                                Some(&fence),
+                                Some(&model),
+                            )
+                        })?;
+                    let refresh = broscribe_core::queue::request_vectors(tx, &id, None).err();
+                    Ok((outcome, receipt, refresh))
+                })
+            },
+            move |view, result, _, cx| match result {
+                Ok((outcome, receipt, refresh)) => {
+                    view.remember_identity(
+                        EditTarget::Replace,
+                        MeetingEditKind::EditTranscript,
+                        receipt,
+                    );
+                    let edit = SavedEdit::Replaced {
+                        count,
+                        word,
+                        suffix: unfinished(&outcome.followup_warnings),
+                    };
+                    view.finish_vector_refresh(refresh, edit, cx)
+                }
+                Err(e) if e.code() == confirmation::CHANGED_CODE => {
+                    Notice::Failure(Key::MeetingReplaceChanged)
+                }
+                Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
+            },
+        );
+    }
+
+    /// The result of Replace all, with an offer to help the next transcription.
+    pub(super) fn replace_status(&self, cx: &Context<Self>) -> Option<Div> {
+        let status = self.edit_line(&EditTarget::Replace, "meeting-replace-status", cx)?;
+        // Setup reads a line that starts with "#" as a comment.
+        let word = self.replaced_word().filter(|word| {
+            let folded = word.to_lowercase();
+            let saved = &self.state.read(cx).config().hotwords;
+            !word.starts_with('#') && !saved.iter().any(|w| w.trim().to_lowercase() == folded)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .px(kit::SPACE_3)
+                .py(kit::SPACE_1)
+                .child(status)
+                .when_some(word, |row, word| {
+                    row.child(
+                        button(
+                            "replace-add-word",
+                            i18n::fmt(Key::MeetingReplaceAddWord, &[("word", &word)], cx),
+                            true,
+                            cx,
+                            move |this, window, cx| {
+                                this.add_replaced_word(word.clone(), window, cx)
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                }),
+        )
+    }
+
+    /// The correction whose result is shown.
+    fn replaced_word(&self) -> Option<String> {
+        match self.edit_status.get(&EditTarget::Replace)? {
+            Notice::Saved {
+                edit: SavedEdit::Replaced { word, .. },
+                ..
+            } => Some(word.clone()),
+            _ => None,
+        }
+    }
+
+    fn add_replaced_word(&mut self, word: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(save) = crate::views::setup::save_word_list(&self.state, &word, cx) else {
+            return;
+        };
+        self.detail_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            let result = save.await;
+            let _ = this.update(cx, |this, cx| {
+                crate::ui::reload_config(&this.state, cx);
+                let notice = match result {
+                    Ok(saved) if saved["words_added"] == 1 => {
+                        Notice::Done(Key::SettingsSpeechWordSaved)
+                    }
+                    // It was already there, and the offer goes.
+                    Ok(_) => return,
+                    Err(_) => Notice::Failure(Key::SettingsSpeechWordSaveFailed),
+                };
+                // Another replacement may have its own result by now.
+                if this.replaced_word() == Some(word) {
+                    this.edit_status.insert(EditTarget::Replace, notice);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn step_find(&mut self, next: bool, cx: &mut Context<Self>) {
@@ -2407,7 +2617,7 @@ impl MeetingView {
         if self.find_open && !self.find_hits.is_empty() {
             self.set_tab(MeetingTab::Transcript, cx);
             self.step_find(next, cx);
-            if !self.find_input.read(cx).focus_handle(cx).is_focused(window)
+            if !self.find_focused(window, cx)
                 && let Some(ix) = self.active_transcript_row()
             {
                 self.select_entry(ix, window, cx);
@@ -2421,8 +2631,11 @@ impl MeetingView {
         self.find_query.clear();
         self.find_hits.clear();
         self.find_index = None;
-        self.find_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        for input in [&self.find_input, &self.replace_input] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.replacement = Default::default();
+        self.edit_status.remove(&EditTarget::Replace);
         if let Some(ix) = self.active_transcript_row() {
             self.select_entry(ix, window, cx);
         }
@@ -2727,6 +2940,53 @@ impl MeetingView {
                 .children(status.map(|text| {
                     kit::status_line("find-transcript-status", StatusKind::Info, text, cx)
                 }))
+                .child(
+                    div().w(rems(15.)).max_w_full().child(
+                        Input::new(&self.replace_input)
+                            .cleanable(true)
+                            .aria_label(i18n::t_in(locale, Key::MeetingReplaceWith)),
+                    ),
+                )
+                .child(
+                    kit::Checkbox::new("replace-whole-words")
+                        .label(i18n::t_in(locale, Key::MeetingReplaceWholeWords))
+                        .checked(self.replace_whole_words)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.replace_whole_words = *checked;
+                            this.update_replacement(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(kit::disable_with_reason(
+                    button(
+                        "replace-all",
+                        i18n::fmt_in(
+                            locale,
+                            Key::MeetingReplaceAll,
+                            &[("count", &integer_in(locale, self.replacement.replaced))],
+                        ),
+                        true,
+                        cx,
+                        Self::replace_all,
+                    )
+                    .small(),
+                    self.replacement.replaced == 0,
+                    i18n::t_in(locale, self.replace_reason(cx)),
+                    cx,
+                ))
+                .when(self.replacement.skipped > 0, |el| {
+                    let skipped = i18n::plural_in(
+                        locale,
+                        i18n::PluralKey::MeetingReplaceSkipped,
+                        self.replacement.skipped as u64,
+                    );
+                    el.child(kit::status_line(
+                        "replace-skipped",
+                        StatusKind::Info,
+                        skipped,
+                        cx,
+                    ))
+                })
             })
             .when(
                 !self.find_open && selected_label.is_none() && !lines.is_empty(),

@@ -11,11 +11,11 @@ workspace = true
 
 [dependencies]
 broscribe-platform.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 broscribe-platform-unix.workspace = true
 libc.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 futures = { workspace = true, features = ["executor", "async-await"] }
 cpal = { version = "=0.18.2", features = ["pipewire"] }

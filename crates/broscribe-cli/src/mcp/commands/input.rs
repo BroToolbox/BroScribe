@@ -28,10 +28,16 @@ pub(super) enum AppSetting {
     LiveIdentity,
     UncalibratedMeSuggestions,
     VisualFallback,
+    BrowserCalls,
 }
 
 impl AppSetting {
     pub(super) fn command(self, state: SwitchArg) -> Command {
+        let value = match state {
+            SwitchArg::On => Some(crate::cli::OnOff::On),
+            SwitchArg::Off => Some(crate::cli::OnOff::Off),
+            SwitchArg::Status => None,
+        };
         match self {
             Self::OpenAtLogin => Command::App {
                 action: AppCmd::OpenAtLogin { state },
@@ -52,13 +58,10 @@ impl AppSetting {
                 action: AppCmd::UncalibratedMeSuggestions { state },
             },
             Self::VisualFallback => Command::Settings {
-                action: SettingsCmd::VisualFallback {
-                    value: match state {
-                        SwitchArg::On => Some(crate::cli::OnOff::On),
-                        SwitchArg::Off => Some(crate::cli::OnOff::Off),
-                        SwitchArg::Status => None,
-                    },
-                },
+                action: SettingsCmd::VisualFallback { value },
+            },
+            Self::BrowserCalls => Command::Settings {
+                action: SettingsCmd::BrowserCalls { value },
             },
         }
     }
@@ -396,9 +399,9 @@ pub(super) struct FindTranscriptInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReaderDumpInput {
-    /// App ID (supply exactly one of `app` or `pid`).
+    /// App ID (exactly one of `app` or `pid`).
     pub(super) app: Option<String>,
-    /// Process ID (supply exactly one of `app` or `pid`).
+    /// Process ID, instead of `app`.
     pub(super) pid: Option<u32>,
 }
 
@@ -615,6 +618,8 @@ pub(super) struct ReprocessInput {
     /// Re-run ASR only, keeping diarization.
     #[serde(default)]
     pub(super) asr_only: bool,
+    /// BCP 47 tag or auto; omit to keep.
+    pub(super) language: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -769,7 +774,7 @@ pub(super) struct ThemeInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppLanguageInput {
-    /// App UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).
+    /// App UI language.
     pub(super) language: AppLanguageArg,
 }
 
@@ -860,7 +865,7 @@ pub(super) struct AutomaticSummariesInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PinInput {
-    /// Device ID (supply exactly one of `device` or `clear`).
+    /// Device ID (exactly one of `device` or `clear`).
     pub(super) device: Option<String>,
     /// Restore system default.
     #[serde(default)]
@@ -1156,13 +1161,14 @@ pub(super) struct ExportFileInput {
     /// Sections; omit for all except Saved Notes.
     #[serde(default)]
     pub(super) include: Vec<String>,
-    /// Opt into Saved Notes with the notes section.
+    /// Off by default. Needs notes.
     pub(super) include_saved_notes: Option<bool>,
-    /// Include timed notes and bookmarks (default true).
+    /// Timed notes and bookmarks (default true).
     pub(super) include_timed_notes: Option<bool>,
     #[serde(default)]
     pub(super) no_timestamps: bool,
-    /// New path outside library/data dir.
+    /// Transcript translation tag (md, srt).
+    pub(super) translation: Option<String>,
     pub(super) out: PathBuf,
 }
 

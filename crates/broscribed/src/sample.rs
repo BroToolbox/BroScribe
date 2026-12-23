@@ -259,7 +259,7 @@ fn reclaim_after(dir: PathBuf, grace: Duration) {
         Ok(handle) => {
             handle.spawn(async move {
                 tokio::time::sleep(grace).await;
-                remove_sample_dir(&dir);
+                let _ = tokio::task::spawn_blocking(move || remove_sample_dir(&dir)).await;
             });
         }
         // The abandoned-sample sweep reclaims it instead.

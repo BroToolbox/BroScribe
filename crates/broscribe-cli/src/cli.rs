@@ -1028,6 +1028,10 @@ pub(crate) struct ExportArgs {
     /// Leave timestamps out of the transcript and items (not for srt).
     #[arg(long)]
     pub no_timestamps: bool,
+    /// Write the transcript in this saved translation (BCP 47 tag; md and srt)
+    /// instead of the original. Refused while changed lines need translating.
+    #[arg(long, value_name = "TAG")]
+    pub translation: Option<String>,
     /// Write to a file outside the library (mode 0600). Use `-` for stdout.
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
@@ -1080,6 +1084,16 @@ pub(crate) struct PageArgs {
     /// Continue after the page that returned this cursor.
     #[arg(long, value_name = "CURSOR", requires = "page_size")]
     pub cursor: Option<String>,
+}
+
+/// How a command that takes words reads the last one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct TypingArgs {
+    /// The last word may be unfinished: with three or more letters or digits,
+    /// it also finds the longer words it starts (`budg` finds "budget").
+    /// Words in double quotes still match whole.
+    #[arg(long)]
+    pub prefix: bool,
 }
 
 fn page_size(s: &str) -> Result<usize, String> {
@@ -1140,6 +1154,8 @@ pub(crate) struct ActionsArgs {
     /// Words the action text must contain.
     #[arg(long)]
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Read the query and the owner from stdin instead, as one JSON object
     /// `{"query": "…", "owner": "…"}` (both optional), so they never appear
     /// in argv.
@@ -1243,6 +1259,8 @@ pub(crate) struct DecisionsArgs {
     /// Words the decision text must contain.
     #[arg(long)]
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Read the query from stdin instead, as one JSON object
     /// `{"query": "…"}`, so it never appears in argv.
     #[arg(long, conflicts_with = "query")]
@@ -1482,6 +1500,10 @@ pub(crate) struct ReprocessArgs {
     /// Recognise the text again; keep speakers and diarization.
     #[arg(long)]
     pub asr_only: bool,
+    /// Spoken language of the whole recording: a BCP 47 tag the speech model
+    /// supports, or `auto` to detect it (default: keep the saved languages).
+    #[arg(long, value_name = "TAG")]
+    pub lang: Option<String>,
     /// Queue the reprocessing for the background worker and return its job
     /// ID instead of running it here; a queued or running reprocessing of
     /// the meeting is `library_busy` either way.
@@ -1704,6 +1726,9 @@ pub(crate) enum SettingsCmd {
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
     VisualFallback { value: Option<OnOff> },
+    /// Report or set the notice about possible calls in a browser. It changes only
+    /// this notice: recording rules, also the one for Google Meet, stay as they are.
+    BrowserCalls { value: Option<OnOff> },
     /// Report or change which system notifications BroScribe posts. The
     /// low-disk warning while recording is always on.
     Notifications {
@@ -1747,7 +1772,7 @@ pub(crate) struct NotificationsSetArgs {
     /// Daily digest of voices waiting for a name.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) voices_waiting: Option<bool>,
-    /// Daily digest, from 09:00, of your open actions due today.
+    /// Daily digest, from 09:00, of your open actions, due or overdue.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) actions_due_today: Option<bool>,
     /// Play the notification sound.
@@ -2133,6 +2158,8 @@ pub(crate) struct SearchArgs {
     /// Words to find (all must match in keyword mode). Optional: the
     /// filters alone list matching utterances.
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Search mode: auto, keyword, semantic or hybrid. Auto picks hybrid when
     /// text vectors are available and keyword otherwise (the default).
     #[arg(long, value_enum)]
@@ -2241,6 +2268,8 @@ pub(crate) struct MeetingsArgs {
     /// Words to find in titles, tags and participants. Optional: without
     /// words or filters, the most recent meetings.
     pub query: Option<String>,
+    #[command(flatten)]
+    pub typing: TypingArgs,
     /// Only meetings with this person (ID, name, alias or e-mail).
     #[arg(long)]
     pub person: Option<String>,
@@ -2325,6 +2354,12 @@ pub(crate) struct TranscriptArgs {
     /// Up to this time.
     #[arg(long)]
     pub to: Option<String>,
+    /// Skip this many segments. Pages count segments; text output merges them into lines.
+    #[arg(long, value_name = "N", conflicts_with = "find_stdin")]
+    pub offset: Option<usize>,
+    /// At most this many segments, 1 to 500.
+    #[arg(long, value_name = "N", value_parser = page_size, conflicts_with = "find_stdin")]
+    pub limit: Option<usize>,
     /// Find literal text or speaker labels in saved lines. Read the query from stdin.
     #[arg(long)]
     pub find_stdin: bool,
@@ -2389,6 +2424,25 @@ pub(crate) enum TranscriptCmd {
         /// or `{"restore":[{…}], "fence"?: {…}}`.
         #[arg(long)]
         spec_stdin: bool,
+    },
+    /// Correct a word everywhere in the saved transcript, in one write.
+    /// The word or phrase to find starts and ends with a letter or digit.
+    /// Matches ignore case and accents and are whole words by default. One
+    /// that no edit of one segment corrects alone is skipped and counted. To
+    /// help the next transcription, add the word to the Word list
+    /// (`setup --words-file`).
+    Replace {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Read `{"find":"…","replace":"…","whole_words"?: true}` from stdin (never in argv).
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+        /// Count the matches and show their revision; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Make exactly the edits this `--dry-run` revision counted, or none.
+        #[arg(long, value_name = "REVISION", conflicts_with = "dry_run")]
+        expect: Option<String>,
     },
     /// Translate the saved transcript into another language with the default
     /// AI provider. The provider receives segment text, including any names
@@ -4874,6 +4928,7 @@ mod recording_args_tests {
             ],
             vec!["meetings", "--page-size", "50"],
             vec!["meetings", "--page-size", "50", "--cursor", "opaque"],
+            vec!["transcript", "m-0000a1", "--offset", "0", "--limit", "500"],
             vec!["search", "--query-stdin", "--page-size", "5"],
             vec!["actions", "--page-size", "500"],
             vec!["people", "edit", "p-synthetic", "--spec-stdin"],
@@ -5042,6 +5097,9 @@ mod recording_args_tests {
             vec!["meetings", "--cursor", "opaque"],
             vec!["meetings", "--page-size", "0"],
             vec!["meetings", "--page-size", "501"],
+            vec!["transcript", "m-0000a1", "--limit", "0"],
+            vec!["transcript", "m-0000a1", "--limit", "501"],
+            vec!["transcript", "m-0000a1", "--find-stdin", "--offset", "1"],
             vec!["meetings", "--page-size", "5", "--limit", "5"],
             vec![
                 "people",

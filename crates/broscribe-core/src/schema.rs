@@ -238,6 +238,13 @@ pub struct Meeting {
 }
 
 impl Meeting {
+    /// Frees the transcript of a record read whole. What is left is like one
+    /// loaded without segments: it can be neither saved nor compared.
+    pub fn strip_segments(&mut self) {
+        self.segments = Vec::new();
+        self.words_stripped = true;
+    }
+
     /// An empty record with schema defaults; `created_at`/`updated_at` are now.
     pub fn new(id: MeetingId, source: Source, started_at: DateTime<FixedOffset>) -> Self {
         let now = now();

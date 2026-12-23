@@ -4,6 +4,7 @@
 use broscribe_core::config::Config;
 use broscribe_dsp::{DeviceDescriptor, EchoHandling, Setup, SetupInput, SetupRules, Transport};
 use broscribe_ipc::IpcError;
+use broscribe_platform::devices::{is_known_pair, recording_pair};
 use broscribe_platform::{DeviceDetails, DeviceInfo, MicCapture};
 use std::path::Path;
 
@@ -47,29 +48,23 @@ pub(crate) fn resolve(
                 .map_err(|e| IpcError::new("invalid_input", e.to_string()))
         })
         .transpose()?;
-    let input = match mic_device {
-        // The pinned microphone capture opens, not the default input.
-        Some(id) => devices.devices().map(|all| {
-            let input = all.into_iter().find(|d| d.id == id && d.input_channels > 0);
-            if input.is_none() {
+    let (input, output) = match devices.devices() {
+        Ok(all) => {
+            let pair = recording_pair(&all, mic_device);
+            if mic_device.is_some() && pair.0.is_none() {
                 tracing::warn!(
                     "setup detection: the pinned microphone is not described; using unknown input metadata"
                 );
             }
-            input
-        }),
-        None => devices.default_input(),
-    };
-    let pair = match (input, devices.default_output()) {
-        (Ok(input), Ok(output)) => Some((input, output)),
-        (Err(error), _) | (_, Err(error)) => {
+            pair
+        }
+        Err(error) => {
             tracing::warn!(%error, "setup detection: listing devices failed; using the rules' fallback");
-            None
+            (None, None)
         }
     };
-    let (input, output) = pair.unwrap_or((None, None));
     let echo_handling = match (&input, &output) {
-        (Some(input), Some(output)) => config
+        (Some(input), Some(output)) if is_known_pair(&input.id, &output.id) => config
             .audio_check_for(&input.id, &output.id, output.output_data_source.as_deref())
             .and_then(
                 |handling| match serde_json::from_value::<EchoHandling>(handling.into()) {
@@ -133,7 +128,8 @@ fn detect(
     // in-person recording on the same pair is still in person.
     if remote_meeting
         && let Some(pair) = config.audio_setup_overrides.iter().find(|pair| {
-            input.as_ref().is_some_and(|d| d.id == pair.input_uid)
+            is_known_pair(&pair.input_uid, &pair.output_uid)
+                && input.as_ref().is_some_and(|d| d.id == pair.input_uid)
                 && output.as_ref().is_some_and(|d| d.id == pair.output_uid)
         })
     {
@@ -403,6 +399,76 @@ mod tests {
         );
         config.set_audio_check(choice("Speakers", "garbage"));
         assert_eq!(resolved(&config).echo_handling, None);
+    }
+
+    /// PipeWire's stand-ins keep their names when the user moves from
+    /// headphones to speakers, so nothing saved under them is reused.
+    #[test]
+    fn choices_saved_under_a_default_stand_in_are_not_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let choices = |input: &str, output: &str| {
+            let devices = FakeDeviceInfo::new(vec![
+                FakeDeviceInfo::device(input, DeviceTransport::Unknown, true, false),
+                FakeDeviceInfo::device(output, DeviceTransport::Unknown, false, true),
+            ]);
+            let mut config = Config::default();
+            config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+                input_uid: input.into(),
+                output_uid: output.into(),
+                output_data_source: None,
+                echo_handling: "none".into(),
+            });
+            config
+                .audio_setup_overrides
+                .push(broscribe_core::config::AudioSetupOverride {
+                    input_uid: input.into(),
+                    output_uid: output.into(),
+                    setup: "headphones".into(),
+                });
+            let resolved = resolve(&devices, tmp.path(), &config, None, true, None).unwrap();
+            (resolved.setup, resolved.echo_handling)
+        };
+        let (mic, out) = ("pipewire:usb-mic", "pipewire:speakers");
+        let unknown = ("speakers_mic".to_owned(), None);
+        assert_eq!(
+            choices(mic, out),
+            ("headphones".into(), Some("none".into()))
+        );
+        assert_eq!(choices("pipewire:input_default", out), unknown);
+        assert_eq!(choices(mic, "pipewire:output_default"), unknown);
+        assert_eq!(choices("alsa:default", "alsa:default"), unknown);
+    }
+
+    /// Connecting a headset while a recording starts changes both defaults. A
+    /// microphone of one listing is never paired with an output of the next.
+    #[test]
+    fn both_ends_of_the_pair_come_from_one_listing() {
+        struct Changing(std::sync::atomic::AtomicBool);
+        impl DeviceInfo for Changing {
+            fn devices(&self) -> broscribe_platform::Result<Vec<DeviceDetails>> {
+                let later = self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+                let (mic, out) = if later {
+                    ("headset-mic", "headset")
+                } else {
+                    ("mic", "speakers")
+                };
+                Ok(vec![
+                    FakeDeviceInfo::device(mic, DeviceTransport::Unknown, true, false),
+                    FakeDeviceInfo::device(out, DeviceTransport::Unknown, false, true),
+                ])
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+            input_uid: "mic".into(),
+            output_uid: "headset".into(),
+            output_data_source: None,
+            echo_handling: "none".into(),
+        });
+        let devices = Changing(false.into());
+        let resolved = resolve(&devices, tmp.path(), &config, None, true, None).unwrap();
+        assert_eq!(resolved.echo_handling, None);
     }
 
     /// Classification describes the microphone capture opens: a connected

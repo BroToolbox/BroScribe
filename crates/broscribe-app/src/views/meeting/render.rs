@@ -927,6 +927,7 @@ impl MeetingView {
             .children(self.translation_status(cx))
             .children(self.line_draft_rows(cx))
             .children(self.edit_line(&EditTarget::Merge, "meeting-merge-status", cx))
+            .children(self.replace_status(cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
                 let detail = error.message_in(i18n::locale(cx), None);
                 tools.child(

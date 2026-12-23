@@ -698,7 +698,7 @@ pub struct NotificationsSettings {
     pub summary_ready: bool,
     /// Daily digest of voices waiting for a name.
     pub voices_waiting: bool,
-    /// Daily digest, from 09:00 local time, of open actions owned by Me due today.
+    /// Daily digest, from 09:00 local time, of open actions owned by Me, due or overdue.
     pub actions_due_today: bool,
     /// Play the system notification sound.
     pub sound: bool,
@@ -1050,6 +1050,15 @@ impl Config {
 pub struct DetectConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub policies: BTreeMap<String, String>,
+    /// Tell the user about calls in a browser; unset is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_calls: Option<bool>,
+}
+
+impl DetectConfig {
+    pub fn browser_calls_enabled(&self) -> bool {
+        self.browser_calls.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

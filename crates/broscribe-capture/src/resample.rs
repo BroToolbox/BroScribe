@@ -798,8 +798,10 @@ pub struct Resample16k {
     received: u64,
     /// Duration of prior segments before a mid-stream sample-rate change.
     prior_emitted_s: f64,
-    /// `self.out.len()` at the start of the current rate segment.
+    /// Samples converted before the current rate segment.
     segment_out_base: usize,
+    /// Converted samples [`Self::discard_output`] forgot.
+    discarded: usize,
     max_out_samples: Option<usize>,
     out: Vec<f32>,
 }
@@ -819,6 +821,7 @@ impl Resample16k {
             received: 0,
             prior_emitted_s: 0.0,
             segment_out_base: 0,
+            discarded: 0,
             max_out_samples: None,
             out: Vec::new(),
         }
@@ -837,6 +840,14 @@ impl Resample16k {
     /// Currently available 16 kHz mono samples.
     pub fn output(&self) -> &[f32] {
         &self.out
+    }
+
+    /// Forgets the samples converted so far: a sink that needs only parts of
+    /// a long stream copies them from [`Self::output`] first. Not together
+    /// with [`Self::set_max_out_samples`], which counts only what is held.
+    pub fn discard_output(&mut self) {
+        self.discarded += self.out.len();
+        self.out.clear();
     }
 
     /// Takes the accumulated 16 kHz mono buffer without copying.
@@ -896,7 +907,8 @@ impl Resample16k {
             resampler.finish();
             let mut target = self
                 .segment_out_base
-                .saturating_add(resampler.output_len(self.received) as usize);
+                .saturating_add(resampler.output_len(self.received) as usize)
+                .saturating_sub(self.discarded);
             if let Some(max) = self.max_out_samples {
                 target = target.min(max);
             }
@@ -938,7 +950,7 @@ impl broscribe_platform::PcmSink for Resample16k {
             self.flush();
             self.prior_emitted_s += self.received as f64 / f64::from(prev_rate);
             self.received = 0;
-            self.segment_out_base = self.out.len();
+            self.segment_out_base = self.discarded + self.out.len();
         }
         self.rate = Some(sample_rate);
         self.resampler = if sample_rate == TARGET_RATE {

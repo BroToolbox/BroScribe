@@ -271,7 +271,7 @@ const CONFIRM_DELETE_VERB: &str = "delete";
 
 impl TemplatesSettings {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
+        Self {
             state,
             templates: None,
             load_generation: 0,
@@ -289,9 +289,7 @@ impl TemplatesSettings {
             providers_changed: None,
             busy: false,
             notice: None,
-        };
-        this.load(cx);
-        this
+        }
     }
 
     pub(crate) fn use_summary_providers(
@@ -301,6 +299,11 @@ impl TemplatesSettings {
     ) {
         self.providers_changed = Some(cx.observe(&providers, |_, _, cx| cx.notify()));
         self.providers = Some(providers);
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_generation(&self) -> u64 {
+        self.load_generation
     }
 
     #[cfg(test)]
@@ -1819,13 +1822,22 @@ mod tests {
         assert!(duplicate_id(&"x".repeat(40), &[]).len() <= 40);
     }
 
+    impl TemplatesSettings {
+        /// A view whose page is open: Settings lists the templates when it shows them.
+        fn loaded(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+            let mut view = Self::new(state, cx);
+            view.load(cx);
+            view
+        }
+    }
+
     #[gpui::test]
     fn builtin_labels_never_replace_literal_definitions_or_draft_values(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let original = templates::get(&data_dir, "meeting-notes").unwrap();
-        let window = cx.add_window(move |_, cx| TemplatesSettings::new(state, cx));
+        let window = cx.add_window(move |_, cx| TemplatesSettings::loaded(state, cx));
         cx.run_until_parked();
         cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
         window
@@ -1889,7 +1901,7 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let mut entity = None;
         let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::new(state, cx));
+            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
             entity = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -1952,7 +1964,7 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let mut entity = None;
         let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::new(state, cx));
+            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
             entity = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -2024,7 +2036,7 @@ mod tests {
         templates::save_user(&data_dir, "bant", "BANT, mine", "", "My own BANT.").unwrap();
         let window = cx.add_window({
             let app = app.clone();
-            move |_, cx| TemplatesSettings::new(app, cx)
+            move |_, cx| TemplatesSettings::loaded(app, cx)
         });
         cx.run_until_parked();
         window
@@ -2167,7 +2179,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = crate::ui::kit::root_window(cx, 960., 640., |_, cx| {
-            cx.new(|cx| TemplatesSettings::new(state, cx))
+            cx.new(|cx| TemplatesSettings::loaded(state, cx))
         });
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
@@ -2204,7 +2216,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = crate::ui::kit::root_window(cx, 960., 640., |_, cx| {
-            cx.new(|cx| TemplatesSettings::new(state, cx))
+            cx.new(|cx| TemplatesSettings::loaded(state, cx))
         });
         view.update_in(visual, |this, window, cx| {
             this.edit("meeting-notes", window, cx);
@@ -2236,7 +2248,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = kit::root_window(cx, 1440., 900., |_, cx| {
-            cx.new(|cx| TemplatesSettings::new(state, cx))
+            cx.new(|cx| TemplatesSettings::loaded(state, cx))
         });
         kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         view.update_in(visual, |this, window, cx| {
@@ -2283,7 +2295,7 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let mut view = None;
         let window = cx.add_window(|window, cx| {
-            let settings = cx.new(|cx| TemplatesSettings::new(state, cx));
+            let settings = cx.new(|cx| TemplatesSettings::loaded(state, cx));
             view = Some(settings.clone());
             gpui::component::Root::new(settings, window, cx)
         });
@@ -2360,7 +2372,7 @@ mod tests {
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let window = cx.add_window({
             let state = state.clone();
-            move |_, cx| TemplatesSettings::new(state, cx)
+            move |_, cx| TemplatesSettings::loaded(state, cx)
         });
         state.update(cx, |state, cx| {
             let mut config = state.config().clone();
@@ -2398,7 +2410,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (app, _, _) = fixtures::state(cx, dir.path());
         let (view, visual) = kit::root_window(cx, 420., 1800., |_, cx| {
-            cx.new(|cx| TemplatesSettings::new(app, cx))
+            cx.new(|cx| TemplatesSettings::loaded(app, cx))
         });
         let rows = view.update(visual, |view, cx| {
             // Mount just these rows in the isolated card. The surrounding
@@ -2481,7 +2493,7 @@ mod tests {
         .unwrap();
         let window = cx.add_window({
             let app = app.clone();
-            move |_, cx| TemplatesSettings::new(app, cx)
+            move |_, cx| TemplatesSettings::loaded(app, cx)
         });
         cx.run_until_parked();
         let named = |cx: &mut TestAppContext, change: &dyn Fn(&mut TemplatesSettings)| {
@@ -2682,7 +2694,7 @@ mod tests {
         .unwrap();
         let window = cx.add_window({
             let app = app.clone();
-            move |_, cx| TemplatesSettings::new(app, cx)
+            move |_, cx| TemplatesSettings::loaded(app, cx)
         });
         cx.run_until_parked();
         window
@@ -2755,7 +2767,7 @@ mod tests {
         .unwrap();
         let window = cx.add_window({
             let app = app.clone();
-            move |_, cx| TemplatesSettings::new(app, cx)
+            move |_, cx| TemplatesSettings::loaded(app, cx)
         });
         cx.run_until_parked();
         window
@@ -2805,7 +2817,7 @@ mod tests {
         std::fs::write(dir.path().join("edit-reply.json"), written.to_string()).unwrap();
         let window = cx.add_window({
             let app = app.clone();
-            move |_, cx| TemplatesSettings::new(app, cx)
+            move |_, cx| TemplatesSettings::loaded(app, cx)
         });
         cx.run_until_parked();
         window
@@ -2869,7 +2881,7 @@ mod tests {
             let providers = providers.clone();
             move |window, cx| {
                 let view = cx.new(|cx| {
-                    let mut view = TemplatesSettings::new(state, cx);
+                    let mut view = TemplatesSettings::loaded(state, cx);
                     view.use_summary_providers(providers, cx);
                     view
                 });
@@ -2912,7 +2924,7 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let mut entity = None;
         let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::new(state, cx));
+            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
             entity = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });

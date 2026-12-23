@@ -124,8 +124,17 @@ impl SetupAssistant {
         }
     }
 
-    /// The in-app capture's microphones as one radio group (the system
-    /// default is chosen when the list loads).
+    /// The microphone the picker shows: the chosen one, else the default of
+    /// the moment.
+    pub(in crate::views::setup) fn shown_mic(&self, devices: &[AudioDevice]) -> String {
+        self.device
+            .as_ref()
+            .or_else(|| devices.iter().find(|d| d.is_default).map(|d| &d.id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The in-app capture's microphones as one radio group.
     fn mic_choices(&self, devices: &[AudioDevice], cx: &Context<Self>) -> impl IntoElement {
         let options = devices
             .iter()
@@ -142,7 +151,7 @@ impl SetupAssistant {
                     "setup-mic",
                     label,
                     options,
-                    self.device.clone().unwrap_or_default(),
+                    self.shown_mic(devices),
                     cx,
                     |this, id, _, cx| {
                         this.device = Some(id.to_owned());

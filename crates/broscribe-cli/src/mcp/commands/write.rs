@@ -608,6 +608,7 @@ impl Server {
                 meeting: p.meeting_id,
                 profile: p.profile,
                 asr_only: p.asr_only,
+                lang: p.language,
                 queue: true,
                 expect_speech_profile: None,
                 expect_retention: None,
@@ -768,7 +769,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Restore one person edit using its undo receipt. Refuses if another edit superseded it.",
+        description = "Undo one person edit by its undo receipt. Refuses if another edit superseded it.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -918,7 +919,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set window theme (`system`, `light` or `dark`).",
+        description = "Set window theme.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -943,7 +944,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set app UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).",
+        description = "Set app UI language.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1102,7 +1103,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Replace saved word list matching baseline (requires confirm: true).",
+        description = "Replace the saved word list if it still matches `baseline`.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1138,7 +1139,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Remove a saved recognition word (requires confirm: true).",
+        description = "Remove a saved recognition word.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1360,7 +1361,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Select a model for a role (pass `off` for `text_embedding` to turn off semantic search; changing `speaker_embedding` may re-embed).",
+        description = "Select a model for a role. Changing `speaker_embedding` may re-embed.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1674,7 +1675,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Mark the languages, meeting-app, summary or assistant step complete.",
+        description = "Mark a setup step complete.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1726,7 +1727,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Edit a template (optionally fenced by displayed baseline).",
+        description = "Edit a template.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1771,7 +1772,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Save instructions for future summaries. Pass an empty string to clear them.",
+        description = "Save instructions for future summaries.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1797,7 +1798,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Clear the default instructions used for future summaries.",
+        description = "Clear the instructions for future summaries.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1819,7 +1820,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Choose the template future summaries follow; null restores the standard summary.",
+        description = "Choose the template future summaries follow.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1848,7 +1849,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set an HTTP provider’s server URL and model. Credentials remain managed by the user.",
+        description = "Set an HTTP provider's server URL and model. The user manages credentials.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2029,7 +2030,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Replace the native calendar selection. An empty list clears the selection.",
+        description = "Replace the native calendar selection; an empty list clears it.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2115,7 +2116,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Refresh selected calendars for one integration or all connected integrations.",
+        description = "Refresh selected calendars for one or all connected integrations.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2166,7 +2167,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Cancel an exact pending calendar sign-in attempt. A finished attempt keeps its result.",
+        description = "Cancel a pending calendar sign-in attempt. A finished one keeps its result.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2311,6 +2312,7 @@ impl Server {
                 format: p.format,
                 include: p.include,
                 no_timestamps: p.no_timestamps,
+                translation: p.translation,
                 out: Some(p.out),
                 spec_stdin: false,
                 include_saved_notes: p.include_saved_notes.unwrap_or(false),

@@ -753,7 +753,7 @@ struct KeepIdentificationParams {
     meeting_id: String,
     speaker_id: String,
     person_id: String,
-    /// Evidence revision from `recheck_identifications`.
+    /// Evidence revision.
     revision: String,
 }
 
@@ -763,7 +763,7 @@ struct KeepSampleOutlierParams {
     person: String,
     /// Sample ID from `recheck_identifications`.
     sample_id: String,
-    /// Evidence revision from `recheck_identifications`.
+    /// Evidence revision.
     revision: String,
 }
 
@@ -771,13 +771,13 @@ struct KeepSampleOutlierParams {
 struct ReopenIdentificationParams {
     /// Person ID/name/alias/email.
     person: String,
-    /// With `speaker_id` (mutually exclusive with `sample_id` / `all`).
+    /// With `speaker_id`.
     #[serde(default)]
     meeting_id: Option<String>,
     /// With `meeting_id` (`S1`, `S2`, …).
     #[serde(default)]
     speaker_id: Option<String>,
-    /// Kept sample ID (exclusive with `meeting_id`/`speaker_id` and `all`).
+    /// Kept sample ID.
     #[serde(default)]
     sample_id: Option<String>,
     /// Reopen all kept checks for this person on active model.
@@ -925,6 +925,14 @@ struct RestoreGenerationParams {
     expected: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum TranscriptFormatParam {
+    #[default]
+    Json,
+    Text,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TranscriptParams {
     meeting_id: String,
@@ -947,9 +955,12 @@ struct TranscriptParams {
     /// Include word timings, track, text_sha256 and original_text.
     #[serde(default)]
     include_words: bool,
-    /// Add the stored translation (BCP-47, e.g. `pt-BR`) as `translation`.
+    /// Stored translation to add (BCP-47, e.g. `pt-BR`).
     #[serde(default)]
     translation: Option<String>,
+    /// `text`: compact `[hh:mm:ss] Name: text` lines.
+    #[serde(default)]
+    format: TranscriptFormatParam,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1034,10 +1045,10 @@ struct UndoLiveNameParams {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ListTemplatesParams {
-    /// Also list this meeting's stored results (`m-xxxxxx`).
+    /// Also list this meeting's stored results.
     #[serde(default)]
     meeting_id: Option<String>,
-    /// Include instruction bodies (default true; false omits `body`).
+    /// Include instruction bodies (default true).
     #[serde(default)]
     include_body: Option<bool>,
 }
@@ -1085,16 +1096,17 @@ struct ExportParams {
     /// transcript, summary, decisions, actions, notes, template:<id>.
     #[serde(default)]
     include: Vec<String>,
-    /// Opt into Saved Notes with the notes section.
+    /// Off by default. Needs notes.
     include_saved_notes: Option<bool>,
-    /// Include timed notes and bookmarks (default true).
+    /// Timed notes and bookmarks (default true).
     include_timed_notes: Option<bool>,
-    /// Output format (default `md`).
     #[serde(default)]
     format: ExportFormatParam,
-    /// Include timestamps (default true).
+    /// Default true.
     #[serde(default)]
     timestamps: Option<bool>,
+    /// Transcript translation tag (md, srt).
+    translation: Option<String>,
 }
 
 // ---- results ----
@@ -1384,7 +1396,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword, semantic or hybrid utterance search. Auto falls back to keywords without vectors.",
+        description = "Keyword, semantic or hybrid utterance search.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -1456,7 +1468,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Ordered turns with speaker/person provenance and times. Filter by speaker, time or offset/limit.",
+        description = "Ordered turns with speaker/person provenance and times.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_transcript(
@@ -1490,7 +1502,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List manual and summary actions.",
+        description = "Manual and summary actions.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_action_items(
@@ -1525,7 +1537,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List decisions filtered by topic, meeting, date or text.",
+        description = "Decisions filtered by topic, meeting, date or text.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_decisions(
@@ -1555,7 +1567,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List pending, dismissed or short-voice speaker reviews across meetings.",
+        description = "Pending, dismissed or short-voice speaker reviews across meetings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_speaker_reviews(
@@ -1628,7 +1640,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Rank closest stored voices for one meeting speaker (raw similarity score, best first).",
+        description = "Closest stored voices for one meeting speaker (raw similarity, best first).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn speaker_voice_matches(
@@ -1668,7 +1680,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Find speaker pairs in a meeting that may be the same voice (merges stay in CLI/app).",
+        description = "Speaker pairs in a meeting that may be the same voice (merges stay in CLI/app).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn speaker_duplicates(
@@ -1690,7 +1702,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List templates and optional saved meeting results. Run via CLI/app.",
+        description = "Templates and optional saved meeting results. Run via CLI/app.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_templates(
@@ -1740,7 +1752,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search across stored template results. Read full text via get_template_result.",
+        description = "Keyword search of stored template results; get_template_result has the full text.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_templates(
@@ -1758,7 +1770,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export a meeting as md, txt, json or srt (transcript cues) with current names and stale markers.",
+        description = "Export a meeting with current names and stale markers (srt: transcript cues).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn export_meeting(
@@ -1776,6 +1788,7 @@ impl Server {
                     p.timestamps.unwrap_or(true),
                     p.include_saved_notes.unwrap_or(false),
                     p.include_timed_notes,
+                    p.translation.as_deref(),
                     None,
                 )?;
                 Ok(json!({
@@ -1819,7 +1832,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Versions, library/queue/journal counts, agent health and platform capabilities. Excludes private text, names and paths.",
+        description = "Versions, library/queue/journal counts, agent health and platform capabilities; no private text, names or paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -1870,7 +1883,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a name after mismatch review using decision fields from recheck_identifications.",
+        description = "Keep a mismatched name, using the fields from recheck_identifications.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1902,7 +1915,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a sample outlier using person, sample_id and revision from recheck_identifications.",
+        description = "Keep a sample outlier from recheck_identifications.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1937,7 +1950,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reopen one kept identification (meeting_id+speaker_id), one kept sample outlier (sample_id), or all kept checks (all: true).",
+        description = "Reopen only one of: a kept identification (meeting_id+speaker_id), a kept outlier (sample_id) or all kept checks (all: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1995,7 +2008,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently remove a person's stored voice sample (requires confirm: true to delete).",
+        description = "Preview or permanently remove a person's stored voice sample.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2176,7 +2189,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Cancel a queued or running generation job by job_id and run token.",
+        description = "Cancel a queued or running generation job.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2237,7 +2250,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently forget a person, their voiceprints, names and cached photos (requires confirm: true to delete).",
+        description = "Preview or permanently forget a person, their voiceprints, names and cached photos.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2254,7 +2267,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts (requires confirm: true).",
+        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2271,7 +2284,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reject a voice suggestion or auto-assignment for a speaker so that person is not suggested again.",
+        description = "Reject a speaker's suggested or auto-assigned person, who is not suggested again.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2288,7 +2301,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or remove a confirmed speaker assignment and its learned samples (requires confirm: true; optionally fenced by revision/fence).",
+        description = "Preview or remove a confirmed speaker assignment and its learned samples.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2339,7 +2352,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm a speaker's identity, teach their voice (creating the person if new), and queue background recheck for other unconfirmed speakers.",
+        description = "Confirm who a speaker is, teach the voice (a new name creates the person) and queue a recheck of unconfirmed speakers.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -3081,7 +3094,8 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
                 "open_at_login"
                     | "live_identity"
                     | "uncalibrated_me_suggestions"
-                    | "visual_fallback",
+                    | "visual_fallback"
+                    | "browser_calls",
             )
         ),
         _ => false,
@@ -3933,8 +3947,15 @@ fn load_transcript_inputs(
 /// speaker, label, attribution and filters, as the CLI `transcript` reads
 /// it), in MCP field names. When `offset` or `limit` is given, returns that
 /// slice along with `total` (and `next_offset` when more utterances follow).
+/// `format: "text"` returns the slice as the CLI prints it.
 fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     let max_count = p.limit.map(|n| limit(Some(n))).transpose()?;
+    let as_text = p.format == TranscriptFormatParam::Text;
+    if as_text && p.include_words {
+        return Err(Error::InvalidInput(
+            "text format has no word detail: omit include_words or use json".into(),
+        ));
+    }
     let id = meeting_id(&p.meeting_id)?;
     let from_s = p
         .from
@@ -3953,20 +3974,35 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         from_s,
         to_s,
     };
-    let all = transcript::transcript(&meeting, &people, &filter);
+    let mut all = transcript::transcript(&meeting, &people, &filter);
     let view = p
         .translation
         .as_deref()
         .map(|lang| translation::View::new(&meeting, lang))
         .transpose()?;
-    let total = all.len();
-    let sliced = p.offset.is_some() || max_count.is_some();
-    let start = p.offset.unwrap_or(0).min(total);
-    let end = match max_count {
-        Some(n) => start.saturating_add(n).min(total),
-        None => total,
-    };
-    let utterances: Vec<Value> = all[start..end]
+    let page = query::TranscriptPage::new(all.len(), p.offset, max_count);
+    let shown = &mut all[page.rows.clone()];
+    let mut out = json!({
+        "meeting_id": meeting.id,
+        "title": meeting.title,
+        "started_at": meeting.started_at,
+    });
+    if let Some(view) = &view {
+        out["translation"] = view.header(shown.iter().map(|s| s.segment_id));
+    }
+    page.describe(&mut out);
+    if as_text {
+        if let Some(view) = &view {
+            crate::cmd::read::apply_translation(view, shown, None);
+        }
+        let lines: Vec<String> = transcript::merge_lines(shown)
+            .iter()
+            .map(|line| line.display(render::NameStyle::Plain))
+            .collect();
+        out["text"] = lines.join("\n").into();
+        return Ok(out);
+    }
+    let utterances: Vec<Value> = shown
         .iter()
         .map(|s| {
             let mut u = json!({
@@ -4000,21 +4036,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
             u
         })
         .collect();
-    let mut out = json!({
-        "meeting_id": meeting.id,
-        "title": meeting.title,
-        "started_at": meeting.started_at,
-        "utterances": utterances,
-    });
-    if let Some(view) = &view {
-        out["translation"] = view.header(all[start..end].iter().map(|s| s.segment_id));
-    }
-    if sliced {
-        out["total"] = json!(total);
-        if end < total {
-            out["next_offset"] = json!(end);
-        }
-    }
+    out["utterances"] = utterances.into();
     Ok(out)
 }
 
@@ -4450,7 +4472,7 @@ mod tests {
                     let variants = schema["$defs"]["SessionEdit"]["oneOf"]
                         .as_array()
                         .expect("edit_meeting_session SessionEdit oneOf variants");
-                    for action in ["unconfirm", "remove_sample"] {
+                    for action in ["unconfirm", "remove_sample", "replace_text"] {
                         let variant = variants
                             .iter()
                             .find(|v| v["properties"]["action"]["const"] == action)
@@ -5489,7 +5511,8 @@ mod tests {
             // 90,379 B tools/list (91,007 B handshake) after adding get_app_language and set_app_language;
             // 92,552 B after adding try_setup's asr_only;
             // 93,412 B tools/list (94,040 B handshake) after adding get_preferred_languages, set_preferred_languages and complete_setup_step(languages);
-            // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model.
+            // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model;
+            // 92,686 B tools/list (93,473 B handshake) after get_transcript's format and shorter descriptions.
             assert!(
                 tools_bytes <= 94_500,
                 "tools/list grew to {tools_bytes} B (budget <= 94,500 B; baseline 120,665 B)"

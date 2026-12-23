@@ -2015,7 +2015,7 @@ pub(crate) struct MainMenuState {
     pub(crate) sidebar: bool,
     pub(crate) fullscreen: bool,
     pub(crate) meeting: Option<crate::views::meeting::MeetingMenuState>,
-    pub(crate) people_undo: bool,
+    pub(crate) people_undo: Option<MenuKey>,
     pub(crate) review_undo: bool,
     pub(crate) actions_undo: Option<u64>,
     pub(crate) find: bool,
@@ -2222,7 +2222,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     let meeting_typing = active_meeting.is_some_and(|meeting| meeting.typing);
     let editing_text = main.edit_text || meeting_typing;
     let view_edit = main_active && !main.dialog && !editing_text;
-    let people_undo = view_edit && main.people_undo;
+    let people_undo = main.people_undo.filter(|_| view_edit);
     let review_undo = view_edit && main.review_undo;
     let actions_undo = main.actions_undo.filter(|_| view_edit);
     let edit_step = |redo| active_meeting.and_then(|m| if redo { m.redo } else { m.undo });
@@ -2243,7 +2243,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         }
         let scope = if let Some(step) = edit_step(redo) {
             Some(ContextScope::History { redo, id: step.id })
-        } else if !redo && people_undo {
+        } else if !redo && people_undo.is_some() {
             view_target
                 .and_then(|target| target.person.clone())
                 .map(ContextScope::Person)
@@ -2484,13 +2484,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     }
 
     let undo_label = meeting_edit_label(false)
-        .or_else(|| {
-            people_undo.then_some(i18n::t_menu_in(
-                locale,
-                MenuKey::MenuEditUndoEditPerson,
-                mac,
-            ))
-        })
+        .or_else(|| people_undo.map(|key| i18n::t_menu_in(locale, key, mac)))
         .or_else(|| {
             review_undo.then_some(i18n::t_menu_in(locale, MenuKey::MenuEditUndoCantTell, mac))
         })
@@ -2515,7 +2509,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                     variant
                         || (!mac
                             && !editing_text
-                            && !people_undo
+                            && people_undo.is_none()
                             && !review_undo
                             && actions_undo.is_none()
                             && edit_step(false).is_none()),

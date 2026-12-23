@@ -722,6 +722,42 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_action_page_continues_only_the_words_it_was_read_with() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        for text in ["Voice 123", "Voice 1234", "Voice 123"] {
+            ops::with_index(&lib, |tx, index| {
+                let text = text.into();
+                create(
+                    tx,
+                    index,
+                    Create {
+                        text,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        }
+        let ro = Index::open_for_actions(&lib).unwrap();
+        let read = |prefix, request: &crate::index::CursorRequest| {
+            let query = ActionQuery {
+                text: Some("Voice 123".into()),
+                prefix,
+                ..Default::default()
+            };
+            ro.list_actions_page(&query, request)
+        };
+        for prefix in [false, true] {
+            let first = read(prefix, &crate::index::CursorRequest::first(1)).unwrap();
+            let after = crate::index::CursorRequest::after(first.next_cursor.unwrap(), 1);
+            assert_eq!(read(prefix, &after).unwrap().items.len(), 1);
+            let error = read(!prefix, &after).unwrap_err();
+            assert_eq!(error.code(), crate::index::CURSOR_MISMATCH);
+        }
+    }
+
+    #[test]
     fn incremental_manual_action_delta_handles_status_edit_delete_and_stale_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();

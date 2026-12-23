@@ -77,17 +77,7 @@ impl WorkerCommand {
     }
 
     pub fn tokio_command(&self, library: &Path, args: &[&OsStr]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(self.args(library, args));
-        match &self.data_dir_override {
-            Some(data_dir) => {
-                cmd.env(broscribe_platform::paths::ENV_DATA_DIR, data_dir);
-            }
-            None => {
-                cmd.env_remove(broscribe_platform::paths::ENV_DATA_DIR);
-            }
-        }
-        cmd
+        self.std_command(library, args).into()
     }
 
     pub fn std_command(&self, library: &Path, args: &[&OsStr]) -> std::process::Command {

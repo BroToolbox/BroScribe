@@ -64,81 +64,10 @@ impl SettingsView {
         )
     }
 
-    #[cfg(test)]
-    fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let warning_desc = self.speech_language_warning(cx);
-        let heading = i18n::t(Key::SettingsSpeechLanguageHeading, cx);
-        let picker = self.render_language_picker_control(heading.into(), cx);
-        kit::field(
-            "settings-language-title",
-            heading,
-            Some((
-                "settings-language-note".into(),
-                i18n::t(Key::SettingsSpeechLanguageNote, cx).into(),
-            )),
-            move |_| row().child(div().min_w_0().w(gpui::rems(18.)).child(picker)),
-            cx,
-        )
-        .children(warning_desc.map(|(model, lang)| {
-            kit::status_line(
-                "settings-language-support",
-                StatusKind::Attention,
-                i18n::fmt(
-                    Key::SettingsSpeechLanguageSupport,
-                    &[("model", &model), ("language", &lang)],
-                    cx,
-                ),
-                cx,
-            )
-        }))
-        .children(self.setting_notice("language", cx))
-    }
-
     pub(super) fn use_vertical_fields(&self, cx: &App) -> bool {
         matches!(
             self.state.read(cx).config().appearance.reading_size,
             ReadingSize::Larger | ReadingSize::Largest
-        )
-    }
-
-    #[cfg(test)]
-    fn render_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        kit::section(
-            "settings-general",
-            i18n::t(Key::SettingsPageGeneralTitle, cx),
-            true,
-            div()
-                .flex()
-                .flex_col()
-                .gap(kit::GROUP_GAP)
-                .child(self.render_library_setting(cx))
-                .child(self.render_default_language(cx))
-                .child(self.render_mic(cx))
-                .child(self.render_login(cx))
-                .when(
-                    broscribe_platform_native::NativePlatform::host_platform()
-                        == broscribe_platform::HostPlatform::MacOs,
-                    |el| el.child(self.render_status_item(cx)),
-                )
-                .child(self.render_consent_reminder(cx))
-                .child(self.render_theme_choice(cx))
-                .child(self.render_reading_size(None, cx))
-                .child(self.render_live_identity(cx))
-                .child(self.render_speaker_activity(cx))
-                .child(self.render_visual_fallback(cx))
-                .child(
-                    Button::new("open-updates")
-                        .self_start()
-                        .label("Software updates")
-                        .accessibility_label("Open software updates")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.state.update(cx, |_, cx| {
-                                cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                                    SettingsPage::Updates,
-                                )))
-                            });
-                        })),
-                ),
         )
     }
 
@@ -168,7 +97,7 @@ impl SettingsView {
             })
             .map(|(_, kind, text)| (*kind, text.text_in(locale)));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
-        let on_models_page = self.window_page == Some(SettingsPage::SpeechModels);
+        let on_models_page = self.window_page == SettingsPage::SpeechModels;
         let visible_asr_cards = if on_models_page {
             self.visible_speech_card_ids(cx)
         } else {
@@ -1140,14 +1069,6 @@ impl SettingsView {
         )
     }
 
-    #[cfg(test)]
-    fn render_your_voice(&self, cx: &mut Context<Self>) -> Div {
-        kit::stack()
-            .w_full()
-            .child(self.render_speaker_model_row(cx))
-            .child(self.render_your_voice_reading(cx))
-    }
-
     pub(super) fn render_your_voice_reading(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let e = &self.enrollment;
@@ -1264,11 +1185,6 @@ impl SettingsView {
         }
         el.children(self.setting_notice("enrollment", cx))
             .children(self.setting_notice("setup", cx))
-    }
-
-    #[cfg(test)]
-    fn render_privacy(&self, cx: &mut Context<Self>) -> Div {
-        self.render_privacy_sections(cx)
     }
 
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1718,11 +1634,6 @@ pub(super) fn settings_landmark_in(locale: crate::i18n::Locale) -> Stateful<Div>
         ))
 }
 
-#[cfg(test)]
-pub(super) fn settings_landmark() -> Stateful<Div> {
-    settings_landmark_in(crate::i18n::Locale::EnUs)
-}
-
 impl SettingsView {
     fn render_page_header(&self, page: SettingsPage, cx: &App) -> Div {
         let locale = crate::i18n::locale(cx);
@@ -1894,7 +1805,7 @@ impl Render for SettingsView {
                 let still_your_voice = view
                     .read_with(cx, |this, _| {
                         this.active
-                            && this.window_page == Some(SettingsPage::SpeechAndVoices)
+                            && this.window_page == SettingsPage::SpeechAndVoices
                             && this.your_voice_visit == visit
                     })
                     .unwrap_or(false);
@@ -1924,91 +1835,13 @@ impl Render for SettingsView {
                 }
             });
         }
-        if let Some(page) = self.window_page {
-            if page == SettingsPage::Storage
-                && std::mem::take(&mut self.maintenance.reveal_retention_receipt)
-            {
-                self.retention_receipt_anchor.scroll_to(window, cx);
-                window.on_next_frame(|window, _| window.refresh());
-            }
-            return self.render_window_page(page, window, cx);
+        let page = self.window_page;
+        if page == SettingsPage::Storage
+            && std::mem::take(&mut self.maintenance.reveal_retention_receipt)
+        {
+            self.retention_receipt_anchor.scroll_to(window, cx);
+            window.on_next_frame(|window, _| window.refresh());
         }
-        #[cfg(not(test))]
-        return self.render_window_page(SettingsPage::General, window, cx);
-
-        #[cfg(test)]
-        self.render_all_controls_for_tests(cx)
-    }
-}
-
-#[cfg(test)]
-impl SettingsView {
-    // The existing control fixtures render several independent sections together.
-    fn render_all_controls_for_tests(&self, cx: &mut Context<Self>) -> AnyElement {
-        let config = self.state.read(cx).config().clone();
-        let handling_status = self.setting_notice("import-handling", cx);
-        let storage = storage_section(
-            &config,
-            &self.retention_days,
-            &self.retention,
-            cx,
-            |this: &mut Self, h, cx| this.set_handling(h, cx),
-            |this: &mut Self, r, trigger, window, cx| this.set_retention(r, trigger, window, cx),
-            handling_status,
-        );
-        kit::ScrollArea::from_div(settings_landmark())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .flex_1()
-            .p_4()
-            .child(
-                row()
-                    .child(title(
-                        "settings-title",
-                        crate::i18n::t_in(
-                            crate::i18n::Locale::EnUs,
-                            crate::i18n::Key::SettingsTitle,
-                        ),
-                    ))
-                    .child(
-                        Button::new("open-setup")
-                            .label(i18n::t(Key::SettingsGeneralSetupLabel, cx))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_setup(window, cx)
-                            })),
-                    ),
-            )
-            .children(self.setting_notice("retention", cx))
-            .children(self.library_switch_status(cx))
-            .child(self.render_general(cx))
-            .child(heading("settings-storage", "Storage & retention").mt_3())
-            .child(storage)
-            .child(self.render_models(cx))
-            .child(heading(
-                "settings-privacy",
-                i18n::t(Key::SettingsPagePrivacyTitle, cx),
-            ))
-            .child(self.render_privacy(cx))
-            .child(self.render_your_voice(cx))
-            .child(self.providers.clone())
-            .child(self.render_summaries_section(cx))
-            .child(
-                heading(
-                    "settings-templates-heading",
-                    crate::i18n::t_in(
-                        crate::i18n::Locale::EnUs,
-                        crate::i18n::Key::SettingsTemplatesHeading,
-                    ),
-                )
-                .mt_3(),
-            )
-            .child(self.templates.clone())
-            .child(muted(
-                "settings-integrations-hint",
-                crate::views::integrations::calendar_settings_hint(),
-                cx,
-            ))
-            .into_any_element()
+        self.render_window_page(page, window, cx)
     }
 }

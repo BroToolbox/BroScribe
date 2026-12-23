@@ -614,6 +614,7 @@ fn retry<'a>(
     // One argument per value (`--to=<lang>`, etc.), so values starting with `-`
     // or matching global flags never read as options.
     let to_arg;
+    let lang_arg;
     let provider_arg;
     let expect_arg;
     let mut args: Vec<String> = match job.kind.as_str() {
@@ -636,6 +637,10 @@ fn retry<'a>(
             }
             if job.input["asr_only"] == true {
                 args.push("--asr-only");
+            }
+            if let Some(language) = input("language") {
+                lang_arg = format!("--lang={language}");
+                args.push(&lang_arg);
             }
             args
         }
@@ -2951,6 +2956,34 @@ mod tests {
                 assert_title(&id, state, title);
                 lease.release(&lib).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn failed_reprocess_retry_keeps_the_chosen_language() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let id = MeetingId::parse("m-123abc").unwrap();
+        let meeting = Meeting::new(id, Source::Recording, now());
+        for (language, flag) in [
+            (json!("pt-BR"), Some("--lang=pt-BR")),
+            (json!("auto"), Some("--lang=auto")),
+            (json!(null), None),
+        ] {
+            let input = json!({"meeting_id": meeting.id, "asr_only": true, "language": language});
+            let job = lib
+                .write(|tx| {
+                    let id = queue.enqueue(tx, REPROCESS_KIND, meeting.id.as_str(), input)?;
+                    queue.set_state(tx, &id, JobState::Failed, Some("synthetic".into()))?;
+                    queue.get(&id)
+                })
+                .unwrap();
+            let failed = ActivityState::Failed;
+            let action = retry(&lib, &job, Some(&meeting), &mut None, failed, None).unwrap();
+            let mut expected = vec!["reprocess", "m-123abc", "--queue", "--asr-only"];
+            expected.extend(flag);
+            assert_eq!(action.command.unwrap(), expected);
         }
     }
 
