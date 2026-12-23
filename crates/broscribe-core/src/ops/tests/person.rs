@@ -103,12 +103,18 @@ fn an_undo_that_could_not_be_saved_can_be_tried_again() {
     undo(&lib, &undo_id).unwrap();
     assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
 
-    // Once the profile is saved, a later failure never applies it twice.
-    let undo_id = edit(&lib, &spec).unwrap().undo_id.unwrap();
-    stop_after("person.md");
-    undo(&lib, &undo_id).unwrap_err();
-    assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
-    assert_eq!(code(undo(&lib, &undo_id)), "stale_person");
+    // Once the profile is back the Undo is used up, also when a later step
+    // fails: it never takes back the same edit made again.
+    for step in ["person.md", "meeting.md"] {
+        let undo_id = edit(&lib, &spec).unwrap().undo_id.unwrap();
+        stop_after(step);
+        undo(&lib, &undo_id).unwrap();
+        assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, "Ana Example");
+        assert_eq!(listed(&lib), BTreeSet::from([mid(MA)]), "{step}");
+        let again = edit(&lib, &spec).unwrap().undo_id.unwrap();
+        assert_eq!(code(undo(&lib, &undo_id)), "undo_unavailable");
+        undo(&lib, &again).unwrap();
+    }
 }
 
 #[test]
@@ -1204,10 +1210,11 @@ fn rename_stopped_then(finish: &str, list: &str) {
             let undo_id = undoing.then(|| edit(&lib, &spec).unwrap().undo_id.unwrap());
 
             stop_after(step);
+            // An Undo counts as done once the profile is back.
             match &undo_id {
-                Some(id) => undo(&lib, id).unwrap_err(),
-                None => edit(&lib, &spec).unwrap_err(),
-            };
+                Some(id) => drop(undo(&lib, id).unwrap()),
+                None => drop(edit(&lib, &spec).unwrap_err()),
+            }
             assert_eq!(lib.load_person(&pid(ANA)).unwrap().name, new, "{case}");
             let left = showing(&lib, old);
             assert!(left.len() >= 2, "{case}: {left:?}");
