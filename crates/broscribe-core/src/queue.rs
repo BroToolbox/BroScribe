@@ -652,7 +652,8 @@ impl ActiveJobSnapshot {
             .find(|job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting))
         {
             Some(job) => Err(Error::LibraryBusy(format!(
-                "{} (a {} job is working on this meeting; try again when it ends)",
+                "{} (a {} job is working on this meeting; try again when it ends, or run \
+                 `broscribe queue work` if no agent is running)",
                 meeting.id, job.kind
             ))),
             None => Ok(()),

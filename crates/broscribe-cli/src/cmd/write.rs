@@ -1553,11 +1553,17 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     )?;
                 }
                 write_separations(out, &outcome.separated)?;
-                if outcome.samples_pending {
+                if let Some(job) = &outcome.confirm_job_id {
                     writeln!(
                         out,
                         "Voice samples from the recording are pending: the agent or \
-                         `{cli} queue work` adds them."
+                         `{cli} queue work` adds them (`{cli} queue status` shows job {job})."
+                    )?;
+                } else if outcome.samples_pending {
+                    writeln!(
+                        out,
+                        "Voice samples from the recording are pending: recording maintenance \
+                         queues them."
                     )?;
                 } else if !outcome.voiceprint_added {
                     writeln!(out, "No voiceprint added: no usable speech.")?;

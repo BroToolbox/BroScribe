@@ -2243,7 +2243,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm who a speaker is (a new name creates the person). Queues learning the voice (`samples_pending`) and a recheck of unconfirmed speakers.",
+        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

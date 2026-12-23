@@ -52,6 +52,12 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
             "Linked {} in {} meetings.",
             outcome.person_name, outcome.meeting_count
         )?;
+        let warnings: std::collections::BTreeSet<_> = outcome
+            .named
+            .iter()
+            .flat_map(|named| named.followup_warnings.iter().copied())
+            .collect();
+        super::write::write_followups(out, &Vec::from_iter(warnings))?;
         if let Some(error) = outcome.error {
             writeln!(
                 out,
