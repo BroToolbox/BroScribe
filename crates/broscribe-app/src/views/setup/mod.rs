@@ -6412,22 +6412,25 @@ mod tests {
         let (setup, visual) = crate::ui::kit::root_window(cx, 640., 480., |window, cx| {
             cx.new(|cx| SetupAssistant::new(state, fake_deps(), window, cx))
         });
-        setup.update(visual, |setup, cx| {
-            setup.step = Step::Models;
-            cx.notify();
-        });
-        for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            crate::ui::kit::use_text_size(visual, size);
-            for (area, required) in [
-                ("setup-step-body", &["Remove English"][..]),
-                ("setup-footer", &[][..]),
-            ] {
-                crate::ui::kit::assert_tab_region(
-                    visual,
-                    &format!("Setup at {size:?}"),
-                    area,
-                    required,
-                );
+        for (step, control) in [
+            (Step::Models, "Remove English"),
+            (Step::Overview, "Set up Your voice"),
+        ] {
+            setup.update(visual, |setup, cx| {
+                setup.step = step;
+                cx.notify();
+            });
+            for size in [ReadingSize::Standard, ReadingSize::Largest] {
+                crate::ui::kit::use_text_size(visual, size);
+                for (area, required) in [("setup-step-body", &[control][..]), ("setup-footer", &[])]
+                {
+                    crate::ui::kit::assert_tab_region(
+                        visual,
+                        &format!("Setup {} at {size:?}", step.id()),
+                        area,
+                        required,
+                    );
+                }
             }
         }
     }
