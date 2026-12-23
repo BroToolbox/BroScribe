@@ -570,6 +570,8 @@ fn enroll_me(
     emails: &[String],
 ) -> Result<Value> {
     let deps = ctx.deps;
+    let model = config.profile.speaker_embedding.clone();
+    let embedder = deps.models.load_embedder(&model)?;
     let mut checked = CheckedFiles::default();
     let (samples, offset_s, publication, sha) = match MeetingId::parse(source.trim()) {
         Ok(id) => {
@@ -603,8 +605,6 @@ fn enroll_me(
     let meeting_id = publication
         .as_ref()
         .map(|revision| revision.meeting().clone());
-    let model = config.profile.speaker_embedding.clone();
-    let embedder = deps.models.load_embedder(&model)?;
     ctx.note(format!(
         "Embedding {:.1}-{:.1} s of {source}…",
         range.0, range.1,

@@ -588,6 +588,31 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
     }
 }
 
+/// The meetings held out are found by the file's hash, so a file replaced
+/// while it is read is not scored.
+#[test]
+fn a_benchmark_file_replaced_while_it_is_read_fails_its_excerpt() {
+    let mut fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let other = fx.wav("replacement.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+    let replaced = Box::new(crate::testutil::ReplacedOnRead(other));
+    fx.chain = broscribe_platform::DecoderChain::new(vec![replaced]);
+    let options = WorkerOptions {
+        set: "s".into(),
+        candidate: "active".into(),
+        ..Default::default()
+    };
+    let report = run_worker(&fx.env(), &provider(), &data, &options, &USAGE).unwrap();
+    let error = report.excerpts[0].error.as_ref().unwrap();
+    assert!(
+        error
+            .message
+            .ends_with(broscribe_core::ops::RECORDING_CHANGED),
+        "{error:?}"
+    );
+}
+
 /// A headphones meeting recorded as a mic + system pair (the system track
 /// starting 2 s in, one remote voice), set as the only excerpt (0–8 s).
 fn paired_meeting(
