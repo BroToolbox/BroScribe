@@ -247,8 +247,37 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
         .map(|ids| format!("uia-doc-{}", ids.join(".")))
 }
 
+/// What [`Walk::node`] reads of every element, fetched with the element in one
+/// call instead of one call each. Of that element alone, never of what is
+/// inside it; document text and runtime ids stay separate calls after the
+/// scope check.
+fn element_fields(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let cache = automation.CreateCacheRequest()?;
+        cache.SetTreeScope(TreeScope_Element)?;
+        // The walker alone chooses the elements: the request filters none.
+        cache.SetTreeFilter(&automation.RawViewCondition()?)?;
+        for property in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AriaRolePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ValueValuePropertyId,
+        ] {
+            cache.AddProperty(property)?;
+        }
+        cache.AddPattern(UIA_ValuePatternId)?;
+        cache.AddPattern(UIA_ScrollPatternId)?;
+        Ok(cache)
+    }
+}
+
 struct Walk<'a> {
     walker: &'a IUIAutomationTreeWalker,
+    /// [`element_fields`]: every element read here was fetched with it.
+    cache: &'a IUIAutomationCacheRequest,
     scope: &'a AxScope,
     limits: AxLimits,
     deadline: Instant,
@@ -258,14 +287,18 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// The next element of a traversal: a null result ends it, any other
-    /// failure ends it as a read failure.
+    /// failure ends it as a read failure. An element that cannot be fetched
+    /// with its fields is fetched bare by `alone`: [`Self::node`] then fails
+    /// for it only, and its siblings are still read.
     fn next(
         &mut self,
-        result: windows::core::Result<IUIAutomationElement>,
+        fetched: windows::core::Result<IUIAutomationElement>,
+        alone: impl FnOnce() -> windows::core::Result<IUIAutomationElement>,
     ) -> Option<IUIAutomationElement> {
-        match result {
+        let none = windows::core::Error::empty().code();
+        match fetched.or_else(|e| if e.code() == none { Err(e) } else { alone() }) {
             Ok(element) => Some(element),
-            Err(e) if e.code() == windows::core::Error::empty().code() => None,
+            Err(e) if e.code() == none => None,
             Err(_) => {
                 self.incomplete.read_failed = true;
                 None
@@ -273,9 +306,9 @@ impl Walk<'_> {
         }
     }
 
-    /// Reads `element` and, within the limits, its subtree. `hidden`: the
-    /// top-level window's minimized state; `window`: its token, for the
-    /// top-level window itself.
+    /// Reads `element`, which was fetched with [`Self::cache`], and, within
+    /// the limits, its subtree. `hidden`: the top-level window's minimized
+    /// state; `window`: its token, for the top-level window itself.
     fn node(
         &mut self,
         element: &IUIAutomationElement,
@@ -284,25 +317,25 @@ impl Walk<'_> {
         window: Option<String>,
     ) -> windows::core::Result<AxNode> {
         self.count += 1;
-        let control_type = unsafe { element.CurrentControlType() }?;
+        let control_type = unsafe { element.CachedControlType() }?;
         let incomplete = &mut self.incomplete;
         let fields = Fields {
-            name: text(unsafe { element.CurrentName() }, incomplete),
-            aria_role: text(unsafe { element.CurrentAriaRole() }, incomplete),
-            automation_id: text(unsafe { element.CurrentAutomationId() }, incomplete),
-            class_name: text(unsafe { element.CurrentClassName() }, incomplete),
+            name: text(unsafe { element.CachedName() }, incomplete),
+            aria_role: text(unsafe { element.CachedAriaRole() }, incomplete),
+            automation_id: text(unsafe { element.CachedAutomationId() }, incomplete),
+            class_name: text(unsafe { element.CachedClassName() }, incomplete),
             value: unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                element.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             }
             .ok()
-            .and_then(|pattern| text(unsafe { pattern.CurrentValue() }, incomplete)),
+            .and_then(|pattern| text(unsafe { pattern.CachedValue() }, incomplete)),
             scrollable: window.is_none()
                 && control_type == UIA_PaneControlTypeId
                 && unsafe {
-                    element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                    element.GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
                 }
                 .is_ok(),
-            frame: unsafe { element.CurrentBoundingRectangle() }
+            frame: unsafe { element.CachedBoundingRectangle() }
                 .ok()
                 .and_then(|r| {
                     let rect = AxRect {
@@ -351,8 +384,11 @@ impl Walk<'_> {
                 node.value = text(document, &mut self.incomplete);
             }
         }
-        let walker = self.walker;
-        let mut child = self.next(unsafe { walker.GetFirstChildElement(element) });
+        let (walker, cache) = (self.walker, self.cache);
+        let mut child = self.next(
+            unsafe { walker.GetFirstChildElementBuildCache(element, cache) },
+            || unsafe { walker.GetFirstChildElement(element) },
+        );
         if depth >= self.limits.max_depth {
             if child.is_some() {
                 self.incomplete.depth_cap = true;
@@ -373,7 +409,10 @@ impl Walk<'_> {
                 // The element vanished or did not answer: partial.
                 Err(_) => self.incomplete.read_failed = true,
             }
-            child = self.next(unsafe { walker.GetNextSiblingElement(&current) });
+            child = self.next(
+                unsafe { walker.GetNextSiblingElementBuildCache(&current, cache) },
+                || unsafe { walker.GetNextSiblingElement(&current) },
+            );
         }
         Ok(node)
     }
@@ -386,8 +425,11 @@ impl WinAppUiReader {
         let automation = automation(limits.element_timeout)?;
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| crate::error("UI Automation tree walker", e))?;
+        let cache =
+            element_fields(&automation).map_err(|e| crate::error("UI Automation fields", e))?;
         let mut walk = Walk {
             walker: &walker,
+            cache: &cache,
             scope,
             limits,
             deadline: Instant::now() + limits.budget,
@@ -408,7 +450,7 @@ impl WinAppUiReader {
                 walk.incomplete.time_budget = true;
                 break;
             }
-            let element = match unsafe { automation.ElementFromHandle(hwnd) } {
+            let element = match unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache) } {
                 Ok(element) => element,
                 // Closed between enumeration and reading, or unanswered.
                 Err(_) => {
@@ -993,6 +1035,69 @@ mod tests {
     #[test]
     fn every_shipped_rule_reads_through_the_uia_mapping() {
         conformance::check(&Uia::default());
+    }
+
+    /// Through the real UI Automation, on a window of this process with the
+    /// system's own controls: the fields fetched with each element arrive.
+    #[test]
+    fn a_real_window_reads_through_the_fetched_fields() {
+        const TITLE: &str = "BroScribe synthetic call window";
+        let (ready, created) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let create = |class: &str, text: &str, style, parent: Option<HWND>, y| {
+                let (class, text) = (crate::wide(class), crate::wide(text));
+                // SAFETY: both strings outlive the call; the system's classes
+                // need no instance or parameter.
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(class.as_ptr()),
+                        PCWSTR(text.as_ptr()),
+                        style | WS_VISIBLE,
+                        10,
+                        y,
+                        300,
+                        if parent.is_none() { 200 } else { 30 },
+                        parent,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .unwrap()
+            };
+            let top = create("STATIC", TITLE, WS_OVERLAPPEDWINDOW, None, 10);
+            create("BUTTON", "Leave call", WS_CHILD, Some(top), 10);
+            create("EDIT", "synthetic message", WS_CHILD, Some(top), 50);
+            // SAFETY: reads this thread's id.
+            ready
+                .send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
+                .unwrap();
+            let mut message = MSG::default();
+            // SAFETY: this thread's own windows and message.
+            unsafe {
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                DestroyWindow(top).unwrap();
+            }
+        });
+        let thread = created.recv().unwrap();
+        let tree = WinAppUiReader.snapshot(std::process::id(), AxLimits::default());
+        // SAFETY: ends the loop above, which owns no other work.
+        unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        ui.join().unwrap();
+
+        let tree = tree.unwrap();
+        let titled = |node: &&AxNode| node.title.as_deref() == Some(TITLE);
+        let window = tree.root.children.iter().find(titled).unwrap();
+        assert_eq!(window.role, "AXWindow");
+        assert!(window.frame.is_some());
+        let child = |role: &str| window.children.iter().find(|n| n.role == role).unwrap();
+        assert_eq!(child("AXButton").title.as_deref(), Some("Leave call"));
+        assert!(child("AXButton").classes.contains(&"Button".to_owned()));
+        let typed = child("AXTextField").value.as_deref();
+        assert_eq!(typed, Some("synthetic message"));
     }
 
     #[test]
