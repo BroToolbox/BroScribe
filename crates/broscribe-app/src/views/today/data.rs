@@ -296,7 +296,7 @@ impl LibraryRows {
             .collect();
         let action_error = actions.is_err();
         let (review, speakers_to_check) = if include_review {
-            ops::review_overview(lib, config)
+            ops::review_work(lib, config)
                 .map(|work| {
                     let count = work
                         .queue

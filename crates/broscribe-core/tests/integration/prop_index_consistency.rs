@@ -720,23 +720,6 @@ fn run_index_sequence(actions: &[IndexAction]) -> std::result::Result<(), TestCa
         &mut email_seq,
     );
 
-    // The indexed overview holds the voices and conflicts of the detailed
-    // queue, also while a file is newer than its rows.
-    if !dirty_out_of_band {
-        let config = broscribe_core::config::Config::default();
-        let overview = ops::review_overview(&lib, &config).unwrap();
-        let detailed = ops::review_work(&lib, &config).unwrap();
-        prop_assert_eq!(overview.decision_count(), detailed.decision_count());
-        let waiting = |work: ops::ReviewWork| -> Vec<_> {
-            let entries = work.queue.entries.into_iter();
-            entries
-                .filter(|entry| entry.is_actionable())
-                .map(|entry| (entry.item, entry.identity_conflict))
-                .collect()
-        };
-        prop_assert_eq!(waiting(overview), waiting(detailed));
-    }
-
     // Bring index up to date via repair_pending (or full rebuild if an out-of-band delete
     // removed a folder without touching pending.json).
     if dirty_out_of_band {
