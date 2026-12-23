@@ -106,7 +106,7 @@ use crate::views::people::PeopleView;
 use crate::views::review::{ReviewTab, ReviewView};
 use crate::views::setup::{self, SetupDeps};
 
-/// How often an open window checks whether the local date moved on.
+/// How often an open window checks whether the local day changed.
 const DAY_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
 const PANE_WIDE_BREAKPOINT: f32 = 62.5;
 #[cfg(test)]
@@ -387,8 +387,8 @@ pub struct MainWindow {
     tray_place: StatusIconPlace,
     /// What was last rendered from the state.
     shown: ShellSnapshot,
-    /// The local date the open pages follow.
-    day: chrono::NaiveDate,
+    /// The local day the open pages follow.
+    day: format::LocalDay,
     _day_watch: gpui::Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -862,7 +862,7 @@ impl MainWindow {
             tray_notice,
             tray_place,
             shown,
-            day: chrono::Local::now().date_naive(),
+            day: format::local_day(),
             _day_watch: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(DAY_CHECK).await;
@@ -1454,10 +1454,11 @@ impl MainWindow {
             .update(cx, |live, cx| live.should_close(window, cx))
     }
 
-    /// The one check for a window left open past midnight: "Today" and
-    /// "Yesterday", the date filters and the toolbar's date move on together.
+    /// The one check for a window left open past midnight or taken to another
+    /// time zone: "Today" and "Yesterday", the date filters and the toolbar's
+    /// date move on together.
     fn follow_day(&mut self, cx: &mut Context<Self>) {
-        let today = chrono::Local::now().date_naive();
+        let today = format::local_day();
         if std::mem::replace(&mut self.day, today) == today {
             return;
         }
@@ -6102,16 +6103,18 @@ mod tests {
         // The same day changes nothing.
         wait(visual);
         assert_eq!(repaints.get(), 0);
-        // What midnight leaves behind.
-        state.update(visual, |state, cx| {
-            state.search_meetings(broscribe_core::index::SearchQuery::default(), cx)
-        });
-        visual.run_until_parked();
-        let yesterday = |main: &mut MainWindow| main.day = main.day.pred_opt().unwrap();
-        main.update(visual, |main, _| yesterday(main));
-        wait(visual);
-        assert_eq!(bounds(visual), today);
-        assert!(repaints.get() > 0);
+        // What midnight leaves behind, and another time zone on the same date.
+        let (date, offset) = format::local_day();
+        for stale in [(date.pred_opt().unwrap(), offset), (date, None)] {
+            state.update(visual, |state, cx| {
+                state.search_meetings(broscribe_core::index::SearchQuery::default(), cx)
+            });
+            visual.run_until_parked();
+            main.update(visual, |main, _| main.day = stale);
+            wait(visual);
+            assert_eq!(bounds(visual), today, "{stale:?}");
+            assert!(repaints.get() > 0, "{stale:?}");
+        }
     }
 
     fn bounds_of(window: WindowHandle<Root>, cx: &mut TestAppContext) -> WindowBounds {

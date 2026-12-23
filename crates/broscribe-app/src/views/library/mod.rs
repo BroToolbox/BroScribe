@@ -28,14 +28,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
-use crate::ui::format::{date_heading_in, full_month, integer_in, month_day_year};
+use crate::ui::format::{
+    LocalDay, date_heading_in, full_month, integer_in, local_day, month_day_year, start_of_day,
+};
 use crate::ui::kit::{DateField, DateFieldEvent};
 use crate::ui::select::OptionItem;
 use crate::views::activity::{PendingPhase, PendingRecordingRow, pending_recordings};
 use broscribe_core::index::{Index, MeetingHit, MeetingOrder, SearchQuery};
 use broscribe_core::schema::Source;
 use broscribe_core::{Error, MeetingId, Result};
-use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate, TimeZone as _};
+use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate};
 use gpui::component::VirtualListScrollHandle;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::{
@@ -396,18 +398,6 @@ impl DateFilter {
         self,
         today: NaiveDate,
     ) -> (Option<DateTime<FixedOffset>>, Option<DateTime<FixedOffset>>) {
-        // Local midnight can be skipped by a time-zone transition. Use the
-        // first representable minute on that date (or the following one).
-        fn start_of_day(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
-            let midnight = day.and_hms_opt(0, 0, 0)?;
-            (0..=1440).find_map(|minute| {
-                let at = midnight.checked_add_signed(chrono::TimeDelta::minutes(minute))?;
-                Local
-                    .from_local_datetime(&at)
-                    .earliest()
-                    .map(|at| at.fixed_offset())
-            })
-        }
         let (start, end) = self.dates(today);
         (start_of_day(start), end.succ_opt().and_then(start_of_day))
     }
@@ -685,8 +675,8 @@ fn summary_in(count: usize, loading: Option<Load>, more: bool, locale: Locale) -
 #[derive(Debug)]
 struct Shown {
     locale: Locale,
-    /// The local date the headings count from.
-    day: NaiveDate,
+    /// The local day the headings count from.
+    day: LocalDay,
     revision: u64,
     filtering: bool,
     loading: Option<Load>,
@@ -1201,8 +1191,8 @@ impl LibraryView {
         self.follow_day(cx);
     }
 
-    /// Moves the headings and the relative date filters to today's date. A
-    /// range of chosen dates stays as it is.
+    /// Moves the headings and the date filters to the local day. A range of
+    /// chosen dates keeps its dates.
     pub(crate) fn follow_day(&mut self, cx: &mut Context<Self>) {
         if !self.is_visible(cx) {
             return;
@@ -1212,8 +1202,11 @@ impl LibraryView {
         if (filters.since, filters.until) != (search.since, search.until) {
             self.search_now(cx);
         }
-        let today = Local::now().date_naive();
-        if self.shown.as_ref().is_some_and(|shown| shown.day != today) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.day != local_day())
+        {
             self.sync_with_window(None, None, cx);
         }
     }
@@ -1718,7 +1711,7 @@ impl LibraryView {
             .shown
             .as_ref()
             .is_some_and(|shown| shown.locale != locale);
-        let today = Local::now().date_naive();
+        let today = local_day();
         let day_changed = self.shown.as_ref().is_some_and(|shown| shown.day != today);
         // A refresh presents the same settled UI until any result changes.
         let visible_loading = loading.filter(|load| *load != Load::Refresh);
@@ -1776,7 +1769,7 @@ impl LibraryView {
                     hidden_sessions.insert(row.session_id.as_str());
                 }
             }
-            self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today, locale);
+            self.rows = project_rows(search, self.now.as_ref(), &hidden_sessions, today.0, locale);
             if self.pending_scroll.is_none()
                 && search.lists_current_query()
                 && let Some((query, mut position)) = self.drawn.take()
@@ -2379,7 +2372,7 @@ impl LibraryView {
 mod tests {
     use broscribe_core::index::MetadataMatch;
     use broscribe_core::schema::ProcessingStatus;
-    use chrono::{DateTime, FixedOffset};
+    use chrono::{DateTime, FixedOffset, TimeZone as _};
     use gpui::{Render, Role, px, size};
 
     use super::*;
@@ -3976,57 +3969,75 @@ mod tests {
         (dir, lib, state, window, view, ids)
     }
 
-    /// A window left open past midnight still has yesterday's bounds and
-    /// headings.
+    /// A window left open past midnight, or taken to another time zone, still
+    /// has the bounds and headings of the day before.
     #[gpui::test]
-    fn headings_and_relative_date_filters_follow_the_local_date(cx: &mut gpui::TestAppContext) {
-        let (_dir, _lib, state, window, _, ids) = setup_library_test(cx, &["Synthetic call"]);
-        let today = Local::now().date_naive();
+    fn headings_and_date_filters_follow_the_local_day(cx: &mut gpui::TestAppContext) {
+        let (_dir, lib, state, window, _, ids) = setup_library_test(cx, &["Synthetic call"]);
+        let (today, offset) = local_day();
+        let mut meeting = lib.load_meeting(&ids[0]).unwrap();
+        meeting.started_at = start_of_day(today).unwrap();
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
         let yesterday = today.pred_opt().unwrap();
         for date in [
-            DateFilter::Today,
-            DateFilter::Week,
-            DateFilter::Year,
-            DateFilter::Custom(yesterday, today),
+            None,
+            Some(DateFilter::Today),
+            Some(DateFilter::Week),
+            Some(DateFilter::Year),
+            Some(DateFilter::Custom(yesterday, today)),
         ] {
-            window
-                .update(cx, |view, _, cx| {
-                    view.filters.date = Some(date);
-                    view.selected_id = Some(ids[0].clone());
-                    let (since, until) = date.bounds(yesterday);
-                    let query = SearchQuery {
-                        since,
-                        until,
-                        ..SearchQuery::default()
-                    };
-                    state.update(cx, |state, cx| state.search_meetings(query, cx));
-                })
-                .unwrap();
-            cx.run_until_parked();
-            let searches = state.read_with(cx, |state, _| state.search().generation());
-            window
-                .update(cx, |view, _, cx| {
-                    view.shown.as_mut().unwrap().day = yesterday;
-                    view.rows = vec![LibraryRow::Day("Yesterday's heading".into())];
-                    view.follow_day(cx);
-                })
-                .unwrap();
-            cx.run_until_parked();
-            window
-                .update(cx, |view, _, cx| {
-                    let search = state.read(cx).search();
-                    let query = search.query();
-                    assert_eq!((query.since, query.until), date.bounds(today), "{date:?}");
-                    let chosen = matches!(date, DateFilter::Custom(..));
-                    assert_eq!(search.generation() == searches, chosen, "{date:?}");
-                    assert_eq!(
-                        view.rows,
-                        [LibraryRow::Day("Today".into()), LibraryRow::Meeting(0)],
-                        "{date:?}"
-                    );
-                    assert_eq!(view.selected, Some(1), "{date:?}");
-                })
-                .unwrap();
+            let bounds = |today| date.map_or((None, None), |date| date.bounds(today));
+            let current = bounds(today);
+            let later =
+                |at: Option<DateTime<FixedOffset>>| at.map(|at| at + chrono::TimeDelta::hours(1));
+            for (day, (since, until)) in [
+                ((yesterday, offset), bounds(yesterday)),
+                ((today, None), (later(current.0), later(current.1))),
+            ] {
+                window
+                    .update(cx, |view, _, cx| {
+                        view.filters.date = date;
+                        view.selected_id = Some(ids[0].clone());
+                        let query = SearchQuery {
+                            since,
+                            until,
+                            ..SearchQuery::default()
+                        };
+                        state.update(cx, |state, cx| state.search_meetings(query, cx));
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let searches = state.read_with(cx, |state, _| state.search().generation());
+                window
+                    .update(cx, |view, _, cx| {
+                        view.shown.as_mut().unwrap().day = day;
+                        view.rows = vec![LibraryRow::Day("The day before".into())];
+                        view.follow_day(cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                window
+                    .update(cx, |view, _, cx| {
+                        let search = state.read(cx).search();
+                        let query = search.query();
+                        let case = format!("{date:?} from {day:?}");
+                        assert_eq!((query.since, query.until), current, "{case}");
+                        // Chosen dates only need another read in another zone.
+                        let read = search.generation() != searches;
+                        assert_eq!(read, (since, until) != current, "{case}");
+                        assert_eq!(
+                            view.rows,
+                            [LibraryRow::Day("Today".into()), LibraryRow::Meeting(0)],
+                            "{case}"
+                        );
+                        assert_eq!(view.selected, Some(1), "{case}");
+                    })
+                    .unwrap();
+            }
         }
     }
 
