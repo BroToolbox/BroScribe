@@ -2,7 +2,6 @@
 
 pub(super) mod data;
 mod editor;
-mod filter_picker;
 mod render;
 #[cfg(test)]
 pub(crate) mod tests;

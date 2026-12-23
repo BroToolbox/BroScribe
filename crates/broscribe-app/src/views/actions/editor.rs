@@ -15,7 +15,6 @@ use gpui::{
 };
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
-use super::filter_picker::FilterPicker;
 use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
 use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
@@ -469,24 +468,26 @@ impl ActionsView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_2)
-                    .child(FilterPicker {
-                        id: "action-edit-owner",
-                        label: owner,
-                        placeholder: t(Key::ActionsNoOwner),
-                        options: owners,
-                        selected: chosen.into(),
-                        clearable: true,
-                        disabled: busy || catalog.is_none(),
-                        view: cx.weak_entity(),
-                        choose: |this, value, cx| {
-                            if let Some(editor) = &mut this.editor {
-                                editor.owner = PersonId::parse(value).ok();
-                                editor.default_owner = false;
-                                editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
-                                cx.notify();
-                            }
-                        },
-                    })
+                    .child(
+                        Picker::shared(
+                            "action-edit-owner",
+                            owner,
+                            owners,
+                            chosen,
+                            cx,
+                            |this, value, _, cx| {
+                                if let Some(editor) = &mut this.editor {
+                                    editor.owner = PersonId::parse(value).ok();
+                                    editor.default_owner = false;
+                                    editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
+                                    cx.notify();
+                                }
+                            },
+                        )
+                        .clearable(t(Key::ActionsNoOwner))
+                        .fit_content()
+                        .disabled(busy || catalog.is_none()),
+                    )
                     .child(
                         div().w(rems(12.)).max_w_full().child(
                             Picker::new(
@@ -544,22 +545,24 @@ impl ActionsView {
                         }
                     })
                     .when(editor.manual(), |row| {
-                        row.child(FilterPicker {
-                            id: "action-edit-meeting",
-                            label: t(Key::NavMeeting),
-                            placeholder: t(Key::ActionsNoMeeting),
-                            options: catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
-                            selected: editor.meeting.as_ref().map_or("", MeetingId::as_str).into(),
-                            clearable: true,
-                            disabled: busy || catalog.is_none(),
-                            view: cx.weak_entity(),
-                            choose: |this, value, cx| {
-                                if let Some(editor) = &mut this.editor {
-                                    editor.meeting = MeetingId::parse(value).ok();
-                                    cx.notify();
-                                }
-                            },
-                        })
+                        row.child(
+                            Picker::shared(
+                                "action-edit-meeting",
+                                t(Key::NavMeeting),
+                                catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
+                                editor.meeting.as_ref().map_or("", MeetingId::as_str),
+                                cx,
+                                |this, value, _, cx| {
+                                    if let Some(editor) = &mut this.editor {
+                                        editor.meeting = MeetingId::parse(value).ok();
+                                        cx.notify();
+                                    }
+                                },
+                            )
+                            .clearable(t(Key::ActionsNoMeeting))
+                            .fit_content()
+                            .disabled(busy || catalog.is_none()),
+                        )
                     })
                     .child(div().flex_1())
                     .child(

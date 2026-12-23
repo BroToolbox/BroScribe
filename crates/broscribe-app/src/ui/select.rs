@@ -10,7 +10,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, Subscription, Task,
-    Window, div,
+    Window, div, rems,
 };
 
 use super::format::{LANGUAGE_NAMES, language_display_name_in, language_label_in};
@@ -422,6 +422,7 @@ pub(crate) struct Picker {
     excluded: Vec<String>,
     clearable: bool,
     compact: bool,
+    fit_content: bool,
     placeholder: Option<SharedString>,
     focus_on_mount: bool,
     focus_target: Option<Rc<RefCell<Option<gpui::FocusHandle>>>>,
@@ -495,6 +496,7 @@ impl Picker {
             excluded: Vec::new(),
             clearable: false,
             compact: false,
+            fit_content: false,
             placeholder: None,
             focus_on_mount: false,
             focus_target: None,
@@ -527,6 +529,12 @@ impl Picker {
     pub(crate) fn compact(mut self) -> Self {
         self.compact = true;
         self
+    }
+
+    /// A compact trigger as wide as its chosen text, for a row that wraps.
+    pub(crate) fn fit_content(mut self) -> Self {
+        self.fit_content = true;
+        self.compact()
     }
 
     pub(crate) fn focus_on_mount(mut self, focus: bool) -> Self {
@@ -597,6 +605,10 @@ impl RenderOnce for Picker {
             .iter()
             .position(|item| item.value == self.selected)
             .map(|row| IndexPath::default().row(row));
+        let fitted = self.fit_content.then(|| match initial {
+            Some(chosen) => self.options[chosen.row].label.clone(),
+            None => self.placeholder.clone().unwrap_or_default(),
+        });
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             let items = Options::new(
                 self.options.clone(),
@@ -721,7 +733,35 @@ impl RenderOnce for Picker {
         } else {
             select
         };
-        super::kit::focus_target(select)
+        let Some(title) = fitted else {
+            return super::kit::focus_target(select).into_any_element();
+        };
+        // Select fills its parent on both axes. Size the flex item from the
+        // trigger's text and give it a definite height before laying out Select.
+        // This keeps a wrapping row's measured height equal to its paint.
+        div()
+            .relative()
+            .flex_none()
+            .max_w_full()
+            .h(super::kit::CONTROL_SM)
+            .child(
+                div()
+                    .invisible()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .max_w(rems(18.))
+                    .pl(super::kit::SPACE_3)
+                    .pr(super::kit::SPACE_8)
+                    .text_role(TextRole::Label)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(super::kit::focus_target(select.menu_width(rems(16.)))),
+            )
+            .into_any_element()
     }
 }
 
