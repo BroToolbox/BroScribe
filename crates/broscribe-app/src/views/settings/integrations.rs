@@ -108,8 +108,6 @@ pub struct IntegrationStatus {
     pub helper_error: Option<HelperError>,
     #[serde(default)]
     pub microsoft_accounts: Vec<MicrosoftAccount>,
-    #[serde(default)]
-    pub legacy_microsoft: Option<broscribe_integrations::LegacyMicrosoftStatus>,
     /// This integration's own settings did not parse: it reads as not configured,
     /// while the other integrations keep working.
     #[serde(default)]
@@ -376,7 +374,6 @@ pub enum Action {
     Disconnect,
     Sync,
     Catalog,
-    DiscardLegacy,
 }
 impl Action {
     fn native(self) -> bool {
@@ -410,7 +407,6 @@ impl Action {
             Self::Disconnect => Key::CalendarNoticeDisconnect,
             Self::Sync => Key::CalendarNoticeSync,
             Self::Catalog => Key::CalendarNoticeCatalog,
-            Self::DiscardLegacy => Key::CalendarNoticeDiscardLegacy,
         }
     }
 
@@ -427,7 +423,6 @@ impl Action {
             Self::Disconnect => Key::CalendarWaitDisconnect,
             Self::Sync => Key::CalendarWaitSync,
             Self::Catalog => Key::CalendarWaitCatalog,
-            Self::DiscardLegacy => Key::CalendarWaitDiscardLegacy,
         }
     }
 }
@@ -744,48 +739,12 @@ pub struct IntegrationsModel {
     /// The Google catalog, valid for the account generation it names; a newer
     /// selection keeps it.
     pub google_catalog: Option<GoogleCalendarCatalog>,
-    /// The exact unidentified provider slot and epoch the user is confirming.
-    pub legacy_discard: Option<(IntegrationId, u64)>,
     /// The user is confirming a Google sign-out that also revokes at Google.
     pub google_revoke: bool,
     generation: u64,
     ticket: u64,
 }
 impl IntegrationsModel {
-    pub fn prepare_legacy_discard(&mut self, id: IntegrationId) -> Result<(), Key> {
-        let status = self.statuses.get(&id).ok_or(Key::CalendarRequestRefresh)?;
-        if id != IntegrationId::MicrosoftGraph
-            || status.legacy_microsoft
-                != Some(broscribe_integrations::LegacyMicrosoftStatus::Quarantined)
-        {
-            return Err(Key::CalendarRequestLegacyGone);
-        }
-        self.legacy_discard = Some((id, status.state.generation));
-        Ok(())
-    }
-
-    pub fn cancel_legacy_discard(&mut self) {
-        self.legacy_discard = None;
-    }
-
-    pub fn confirm_legacy_discard_args(&mut self, id: IntegrationId) -> Result<Vec<OsString>, Key> {
-        let Some((provider, generation)) = self.legacy_discard else {
-            return Err(Key::CalendarRequestConfirmLegacy);
-        };
-        if provider != id {
-            return Err(Key::CalendarRequestDifferentProvider);
-        }
-        self.legacy_discard = None;
-        Ok(vec![
-            "integrations".into(),
-            "discard-legacy".into(),
-            id.as_str().into(),
-            "--generation".into(),
-            generation.to_string().into(),
-            "--yes".into(),
-        ])
-    }
-
     /// Opens the confirmation of a revoking Google sign-out (only while signed in).
     pub fn prepare_google_revoke(&mut self) -> Result<(), Key> {
         let signed_in = self
@@ -1614,7 +1573,6 @@ impl IntegrationsView {
         self.instructions_open.clear();
         self.details.clear();
         self.google_secret = None;
-        self.model.cancel_legacy_discard();
         self.model.cancel_google_revoke();
     }
     /// Direct-provider inputs, created only while their forms are shown.
@@ -1638,7 +1596,6 @@ impl IntegrationsView {
         }
         for key in [
             "integration-revoke-open-google",
-            "discard-legacy-open-microsoft-graph",
             "integration-login-google",
             "integration-login-microsoft-graph",
         ] {
@@ -1897,7 +1854,6 @@ impl IntegrationsView {
             move |cx| Some(spec(i18n::locale(cx))),
             move |_, cx| {
                 let _ = cancel.update(cx, |this, cx| {
-                    this.model.cancel_legacy_discard();
                     this.model.cancel_google_revoke();
                     cx.notify();
                 });
@@ -3352,96 +3308,6 @@ impl IntegrationsView {
             }))
     }
 
-    fn render_legacy_discard(&self, id: IntegrationId, cx: &Context<Self>) -> gpui::Div {
-        let key = "discard-legacy-open-microsoft-graph";
-        let opener = self.action_focus[key].clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(text_line(
-                node_id(id, "legacy-note"),
-                Role::Label,
-                i18n::t(Key::CalProvidersLegacy, cx),
-            ))
-            .child(
-                Button::new(key)
-                    .debug_selector(move || key.into())
-                    .map(|button| {
-                        kit::wrapping_action(
-                            button,
-                            i18n::t(Key::CalProvidersRemoveLegacy, cx),
-                            kit::CONTROL_MD,
-                        )
-                    })
-                    .track_focus(&opener)
-                    .disabled(self.model.busy(id))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        if let Err(error) = this.model.prepare_legacy_discard(id) {
-                            this.model.tell(Card::provider(id), error, true);
-                            cx.notify();
-                            return;
-                        }
-                        this.open_confirmation(
-                            |locale| {
-                                let mut spec = ConfirmSpec::new(
-                                    confirm_line(
-                                        "legacy-discard-title",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyTitle),
-                                    ),
-                                    "legacy-discard-dialog",
-                                    "legacy-discard-actions",
-                                    "discard-legacy-cancel-microsoft-graph",
-                                    confirm_line(
-                                        "discard-legacy-confirm-microsoft-graph",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyConfirm),
-                                    ),
-                                );
-                                spec.goes = vec![
-                                    confirm_line(
-                                        "legacy-sign-in",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyCredentials),
-                                    ),
-                                    confirm_line(
-                                        "legacy-cache",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyCache),
-                                    ),
-                                ];
-                                spec.stays = vec![
-                                    confirm_line(
-                                        "legacy-accounts",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyAccounts),
-                                    ),
-                                    confirm_line(
-                                        "legacy-meetings",
-                                        i18n::t_in(locale, Key::CalProvidersLegacyMeetings),
-                                    ),
-                                ];
-                                spec
-                            },
-                            opener.clone(),
-                            window,
-                            cx,
-                            move |this, cx| match this.model.confirm_legacy_discard_args(id) {
-                                Ok(args) => this.run(
-                                    Operation::new(Card::provider(id), Action::DiscardLegacy),
-                                    args,
-                                    None,
-                                    cx,
-                                ),
-                                Err(error) => {
-                                    this.model.tell(Card::provider(id), error, true);
-                                    cx.notify();
-                                }
-                            },
-                        );
-                    })),
-            )
-    }
-
     fn render_direct(&self, cx: &Context<Self>) -> gpui::Div {
         let any_busy = direct_ids().any(|id| self.model.busy(id));
         let mut section = div()
@@ -3648,11 +3514,6 @@ impl IntegrationsView {
                     i18n::t(Key::CalProvidersSignInNote, cx),
                 ));
                 if let Some(status) = status {
-                    if status.legacy_microsoft
-                        == Some(broscribe_integrations::LegacyMicrosoftStatus::Quarantined)
-                    {
-                        row = row.child(self.render_legacy_discard(id, cx));
-                    }
                     for account in &status.microsoft_accounts {
                         row = row.child(self.render_account(id, account, cx));
                     }
@@ -3932,142 +3793,6 @@ impl Render for IntegrationsView {
 
 #[cfg(test)]
 mod tests {
-    #[gpui::test]
-    fn quarantined_slot_confirmation_cancels_without_child_and_keeps_its_original_fence(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::test_support::{app_init_fake, cli_result_raw};
-        use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
-
-        let dir = tempfile::tempdir().unwrap();
-        let handle = "11111111111111111111111111111111";
-        let account = serde_json::json!({
-            "account":{"integration":"microsoft-graph","account_id":handle},
-            "identity":{"authority_host":"login.microsoftonline.com","resource_tenant_id":"synthetic-tenant",
-                "object_id":handle,"client_id":"synthetic-client","verified_addresses":[]},
-            "generation":3,"selection_generation":2,"status":"active","granted_scopes":["User.Read"],
-            "selected_calendars":[{"kind":"own","calendar_id":"synthetic-calendar"}],
-            "calendar":"available","directory":"not_requested","shared_calendars":"not_requested",
-            "microsoft365_groups":"not_requested","target_results":[]
-        });
-        let status = serde_json::json!({"integrations":[{
-            "integration":"microsoft-graph","configured":true,"state":{"status":"signed_out","generation":9},
-            "legacy_microsoft":"quarantined","microsoft_accounts":[account]
-        }]});
-        let marker = dir.path().join("mutations");
-        let superseded = r#"{"error":{"code":"superseded","message":"Old sign-in generation changed. Refresh status before deciding again."}}"#;
-        let unexpected = r#"{"error":{"code":"unexpected_action","message":"Wrong command, generation or provider"}}"#;
-        let state = cx.new(|cx| {
-            let marker = marker.clone();
-            let status = status.clone();
-            AppState::new(
-                app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    move |req, _| {
-                        let full = req.full_joined();
-                        if full.contains("discard-legacy microsoft-graph --generation 9 --yes") {
-                            crate::test_support::append_log_line(&marker, "discard");
-                            cli_result_raw(1, superseded.as_bytes())
-                        } else if full.contains("integrations status") {
-                            Ok(status.clone())
-                        } else {
-                            crate::test_support::append_log_line(&marker, "unexpected");
-                            cli_result_raw(1, unexpected.as_bytes())
-                        }
-                    },
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let mut view = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let integration = cx.new(|cx| IntegrationsView::with_native_support(state, true, cx));
-            view = Some(integration.clone());
-            gpui::component::Root::new(integration, window, cx)
-        });
-        let view = view.unwrap();
-        cx.run_until_parked();
-        view.update(cx, |this, cx| {
-            this.advanced = true;
-            cx.notify();
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let open = cx
-            .debug_bounds("discard-legacy-open-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let cancel = cx
-            .debug_bounds("discard-legacy-cancel-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(cancel.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(
-            !marker.exists(),
-            "Cancel must not send a mutation or start authentication"
-        );
-        view.read_with(cx, |this, _| assert!(this.model.legacy_discard.is_none()));
-
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let open = cx
-            .debug_bounds("discard-legacy-open-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        view.update(cx, |this, cx| {
-            let mut newer = status.clone();
-            newer["integrations"][0]["state"]["generation"] = serde_json::json!(10);
-            this.model.apply_statuses(newer).unwrap();
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let confirm = cx
-            .debug_bounds("discard-legacy-confirm-microsoft-graph")
-            .unwrap();
-        cx.simulate_click(confirm.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            "discard\n",
-            "exactly one fenced mutation, without retry"
-        );
-        view.read_with(cx, |this, _| {
-            assert!(this.model.legacy_discard.is_none());
-            let card = Card::provider(IntegrationId::MicrosoftGraph);
-            let message = this.model.message(&card).unwrap();
-            // The refusal's words, without its code (WRT-04).
-            assert!(
-                message.error
-                    && message
-                        .text_in(Locale::EnUs)
-                        .contains("Refresh status before deciding again."),
-                "{}",
-                message.text_in(Locale::EnUs)
-            );
-            assert!(
-                !message.text_in(Locale::EnUs).contains("(superseded)"),
-                "{}",
-                message.text_in(Locale::EnUs)
-            );
-            let accounts = &this.model.statuses[&IntegrationId::MicrosoftGraph].microsoft_accounts;
-            assert_eq!(accounts.len(), 1);
-            assert_eq!(accounts[0].account.account_id.as_str(), handle);
-            assert_eq!(accounts[0].generation, 3);
-            assert_eq!(
-                accounts[0].selected_calendars,
-                vec![CalendarTarget::Own {
-                    calendar_id: "synthetic-calendar".into()
-                }]
-            );
-        });
-    }
-
     use super::*;
 
     #[test]

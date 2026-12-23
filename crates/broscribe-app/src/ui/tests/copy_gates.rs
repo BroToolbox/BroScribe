@@ -2696,14 +2696,14 @@ fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str
     }
     matches!(value,
         "integrations" | "status" | "setup" | "calendars" | "select-calendars" | "add-account" | "login" | "cancel-login" | "logout"
-        | "discard-legacy" | "grant-account" | "reconnect-account"
+        | "grant-account" | "reconnect-account"
         | "--attempt" | "--generation" | "--selection-generation" | "--account" | "--permission"
         | "--yes" | "--spec-stdin" | "--revoke-at-google" | "--client-id" | "--client-secret-stdin"
         | "--clear-client-secret" | "sync" | "conditional_access_blocked" | "io" | "directory"
         | "people-read" | "shared_calendars" | "microsoft365_groups"
         | "https://myaccount.google.com/permissions" | "http://127.0.0.1" | "http://localhost"
         | "client_id" | "config.toml" | "workspace" | "broscribe integrations setup google --client-secret-stdin"
-        | "native-disconnect" | "integration-revoke-open-google" | "discard-legacy-open-microsoft-graph"
+        | "native-disconnect" | "integration-revoke-open-google"
         | "integration-login-google" | "integration-login-microsoft-graph" | "choose" | "more")
 }
 

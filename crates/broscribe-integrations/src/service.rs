@@ -36,8 +36,8 @@ pub(crate) use accounts::microsoft_photo_roots;
 pub use accounts::{
     AccountCalendarSync, AccountDirectoryResult, AccountDirectorySource, AccountPermission,
     AccountSyncOutcome, CalendarDescriptor, CalendarRouteRead, CalendarTargetOutcome,
-    CalendarTargetRemoval, CalendarTargetResult, LegacyMicrosoftStatus, MicrosoftAccount,
-    MicrosoftCalendarCatalog, RouteCopy, VerifiedMicrosoftIdentity, integration_id,
+    CalendarTargetRemoval, CalendarTargetResult, MicrosoftAccount, MicrosoftCalendarCatalog,
+    RouteCopy, VerifiedMicrosoftIdentity, integration_id,
 };
 #[path = "login.rs"]
 mod login;
@@ -358,8 +358,6 @@ pub struct IntegrationStatus {
     pub system_calendar: Option<SystemCalendarStatus>,
     #[serde(default)]
     pub microsoft_accounts: Vec<MicrosoftAccount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_microsoft: Option<LegacyMicrosoftStatus>,
     /// Google only: whether its OAuth client secret is stored (`None` elsewhere, or when
     /// the secret store could not be read). Sign-out keeps it; see
     /// [`Integrations::clear_client_secret`].
@@ -877,8 +875,9 @@ impl Integrations {
 
     /// The durable account state alone: no OS permission query (cheap for schedulers).
     pub fn account_state(&self, id: IntegrationId) -> Result<AccountState> {
+        // Microsoft signs in per registered account; nothing provider-wide is one.
         if id.is_graph() {
-            self.legacy_microsoft_status(id)?;
+            return Ok(AccountState::default());
         }
         self.state(id, |_, s| Ok(s.clone()))
     }
@@ -921,11 +920,6 @@ impl Integrations {
                 self.list_accounts(Some(id))?
             } else {
                 Vec::new()
-            },
-            legacy_microsoft: if id.is_graph() {
-                Some(self.legacy_microsoft_status(id)?)
-            } else {
-                None
             },
             client_secret_stored: self.client_secret_stored(id),
         })

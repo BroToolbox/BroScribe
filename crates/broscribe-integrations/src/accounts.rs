@@ -147,13 +147,6 @@ pub struct AccountDirectoryResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyMicrosoftStatus {
-    None,
-    Quarantined,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountDirectorySource {
     pub account: AccountRef,
     pub generation: u64,
@@ -408,7 +401,7 @@ impl Integrations {
         id: IntegrationId,
         f: impl FnOnce(&Path, &mut Registry) -> Result<T>,
     ) -> Result<T> {
-        self.registry_access(id, true, false, f)
+        self.registry_access(id, true, f)
     }
 
     fn registry_read<T>(
@@ -416,21 +409,20 @@ impl Integrations {
         id: IntegrationId,
         f: impl FnOnce(&Path, &Registry) -> Result<T>,
     ) -> Result<T> {
-        self.registry_access(id, false, false, |dir, registry| f(dir, registry))
+        self.registry_access(id, false, |dir, registry| f(dir, registry))
     }
 
     fn registry_access<T>(
         &self,
         id: IntegrationId,
         write: bool,
-        require_legacy_recovery: bool,
         f: impl FnOnce(&Path, &mut Registry) -> Result<T>,
     ) -> Result<T> {
         remote_integration(id)?;
         let dir = account_dir(&self.data_dir, id);
         check_profile_directories(&self.data_dir, &dir)?;
-        // Legacy recovery can fence state.json. All paths, including photo forget,
-        // acquire provider state before the account registry, never in reverse.
+        // The sign-in journal is under the provider lock. All paths, including photo
+        // forget, take it before the account registry, never in reverse.
         let provider = &self.coordinators[&id];
         let _provider_mutex = provider.state.lock().unwrap_or_else(|e| e.into_inner());
         let _provider_lock = FileLock::acquire(&dir.join(STATE_LOCK), LOCK_WAIT)?;
@@ -446,29 +438,7 @@ impl Integrations {
             ));
         }
         registry.version = 1;
-        if let Err(error) =
-            persistence::recover_legacy_discard(&dir, &mut registry, self.secrets.as_ref())
-        {
-            if require_legacy_recovery {
-                return Err(error);
-            }
-            // A failure to delete the unrelated legacy slot must not disable registered
-            // accounts. Its durable intent/quarantine remains for an explicit retry.
-            tracing::warn!(integration = %id, code = error.code(), "legacy discard cleanup remains pending");
-        }
         persistence::recover(&dir, &mut registry, self.secrets.as_ref())?;
-        if !registry.legacy_checked && registry.legacy_discard.is_none() {
-            let mut legacy: AccountState =
-                read_json_opt(&dir.join(STATE_FILE))?.unwrap_or_default();
-            if legacy.status != AccountStatus::SignedOut {
-                legacy.generation = persistence::bump(legacy.generation)?;
-                legacy.status = AccountStatus::ReauthRequired;
-                write_json_private(&dir.join(STATE_FILE), &legacy)?;
-                registry.legacy_quarantined = true;
-            }
-            registry.legacy_checked = true;
-            persistence::save(&dir, &registry)?;
-        }
         if !write {
             return f(&dir, &mut registry);
         }
@@ -566,43 +536,6 @@ impl Integrations {
             })?;
         }
         Ok(accounts)
-    }
-
-    pub fn legacy_microsoft_status(&self, id: IntegrationId) -> Result<LegacyMicrosoftStatus> {
-        self.registry_read(id, |_, r| {
-            Ok(if r.legacy_quarantined || r.legacy_discard.is_some() {
-                LegacyMicrosoftStatus::Quarantined
-            } else {
-                LegacyMicrosoftStatus::None
-            })
-        })
-    }
-
-    /// Explicitly discards only the quarantined, unverified provider-wide Microsoft
-    /// sign-in and its legacy caches. Registered accounts are never selected implicitly.
-    pub fn discard_legacy_microsoft(
-        &self,
-        id: IntegrationId,
-        expected_generation: u64,
-    ) -> Result<LegacyMicrosoftStatus> {
-        // registry_access recovers an existing intent before testing the no-slot case:
-        // an interrupted discard may already have fenced legacy state SignedOut.
-        self.registry_access(id, false, true, |dir, registry| {
-            if !registry.legacy_quarantined {
-                return Ok(LegacyMicrosoftStatus::None);
-            }
-            let legacy: AccountState = read_json_opt(&dir.join(STATE_FILE))?.unwrap_or_default();
-            if legacy.generation != expected_generation {
-                return Err(IntegrationError::Superseded(id.to_string()));
-            }
-            registry.legacy_discard = Some(persistence::LegacyDiscardIntent {
-                from_generation: legacy.generation,
-                fenced_generation: persistence::bump(legacy.generation)?,
-            });
-            persistence::save(dir, registry)?;
-            persistence::recover_legacy_discard(dir, registry, self.secrets.as_ref())?;
-            Ok(LegacyMicrosoftStatus::None)
-        })
     }
 
     /// Signs in a new account under the caller-named `attempt` (see

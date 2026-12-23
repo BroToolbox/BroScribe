@@ -176,7 +176,6 @@ fn check_command(command: &Command) -> Result<()> {
                     | IntegrationsCmd::ReconnectAccount { .. }
                     | IntegrationsCmd::GrantAccount { .. }
                     | IntegrationsCmd::RemoveAccount { .. }
-                    | IntegrationsCmd::DiscardLegacy { .. }
                     | IntegrationsCmd::Setup {
                         client_secret_stdin: true,
                         ..

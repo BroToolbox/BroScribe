@@ -809,7 +809,7 @@ impl Integrations {
         let cache_path = persistence::account_path(&self.data_dir, account).join(CALENDAR_FILE);
         // Saved explicitly below: the removal before the copy, and a best-effort route
         // status afterwards that never turns the committed removal into a failure.
-        self.registry_access(id, false, false, |dir, r| {
+        self.registry_access(id, false, |dir, r| {
             let index = r
                 .accounts
                 .iter()
