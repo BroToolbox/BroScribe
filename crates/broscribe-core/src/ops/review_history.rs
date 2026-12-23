@@ -3040,7 +3040,8 @@ impl ReviewEdit {
             }
         }
 
-        // Held to the end: no job starts between this check and the last write.
+        // Held until this replay returns: no job starts between this check and
+        // its last write. Undoing a failed line merge comes after that.
         let _fence = crate::cleanup::claim_fence(tx.root())?;
         let active_jobs = queue.active_jobs()?;
         for meeting in originals.values() {

@@ -1043,11 +1043,13 @@ impl Index {
         // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
         // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
         let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
-        // What the scan above could not read either is reported already.
-        let written = |file: &SkippedFile| file.path.ends_with(paths::MEETING_MD);
-        report
-            .skipped
-            .extend(unfinished.into_values().filter(written));
+        for file in unfinished.into_values() {
+            // The scan above names a record or calendar branch it cannot read.
+            let known = report.skipped.iter().any(|s| s.error == file.error);
+            if !known || file.path.ends_with(paths::MEETING_MD) {
+                report.skipped.push(file);
+            }
+        }
         report.vectors_pruned = prune_vectors_for(&conn, tx)?;
         Ok(report)
     }
@@ -2234,7 +2236,8 @@ fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
         Ok(p) => Ok(p),
         Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
         Err(Error::Schema(_)) => {
-            let folders = Library::open_existing(lib_root)?.scan_meeting_folders(&mut Vec::new())?;
+            // Refused while a folder cannot be listed: the damaged list stays.
+            let folders = Library::open_existing(lib_root)?.list_meeting_folders()?;
             Ok(PendingRepair {
                 rebuild: true,
                 meetings: folders

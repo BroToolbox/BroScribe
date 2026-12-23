@@ -1539,6 +1539,56 @@ fn a_forget_removes_nothing_before_a_repair_list_it_cannot_read() {
 }
 
 #[test]
+fn a_rebuild_reports_every_listed_meeting_it_could_not_finish_once() {
+    let (_tmp, lib) = three_meetings();
+    lib.write(|tx| tx.mark_meetings(&[mid(MA), mid(MB)]))
+        .unwrap();
+    // Two folders for one ID, one of them without a record, and a damaged one.
+    copy_with_its_id(&lib, MA, false);
+    let record = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_JSON);
+    fs::write(&record, "{ not json").unwrap();
+    let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+    let mut skipped: Vec<_> = report.skipped.iter().map(|file| &file.path).collect();
+    skipped.sort();
+    let mut expected = [lib.root().join(MA), record];
+    expected.sort();
+    assert_eq!(skipped, expected.iter().collect::<Vec<_>>());
+    assert_eq!(listed(&lib), [MA, MB].map(mid).into());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_damaged_repair_list_stays_while_a_month_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, lib) = three_meetings();
+    let spec = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    stop_after("person.md");
+    edit(&lib, &spec).unwrap_err();
+    let list = lib
+        .root()
+        .join(paths::INDEX_DIR)
+        .join(crate::index::PENDING_REPAIR);
+    fs::write(&list, "{").unwrap();
+    let month = lib.meeting_dir(&mid(MA)).unwrap();
+    let month = month.parent().unwrap();
+    let allow = |mode| fs::set_permissions(month, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    let unreadable = fs::read_dir(month).is_err();
+    let repaired = lib.write(|tx| Index::repair_pending(tx).map(drop));
+    allow(0o755);
+    if !unreadable {
+        return; // A privileged user reads it anyway.
+    }
+    repaired.unwrap_err();
+    assert_eq!(fs::read(&list).unwrap(), b"{");
+    lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+    assert_eq!(showing(&lib, "Ana Silva").len(), 3);
+}
+
+#[test]
 fn a_repair_waits_for_a_profile_it_cannot_read() {
     for finish in ["repair", "rebuild", "one meeting"] {
         let mut bia = meeting(MC, 3, vec![spk(1, None)]);
