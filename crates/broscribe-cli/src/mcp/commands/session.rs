@@ -73,6 +73,17 @@ enum SessionEdit {
         edits: Vec<TranscriptTextEditEntry>,
         fence: Option<TranscriptFence>,
     },
+    ReplaceText {
+        meeting: String,
+        find: String,
+        replace: String,
+        #[serde(default = "whole_words")]
+        whole_words: bool,
+        /// From the preview.
+        revision: Option<String>,
+        #[serde(default)]
+        confirm: bool,
+    },
     SplitTranscriptLine {
         meeting: String,
         fingerprints: Vec<Fingerprint>,
@@ -151,6 +162,10 @@ enum SessionEdit {
     Redo,
 }
 
+fn whole_words() -> bool {
+    true
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionEditInput {
@@ -160,7 +175,7 @@ struct SessionEditInput {
 #[tool_router(router = session_writes, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
-        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm` and `remove_sample` preview unless `confirm: true`.",
+        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm`, `remove_sample` and `replace_text` preview first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -210,6 +225,45 @@ impl Server {
                 };
                 return self.session_preview(&ctx, preview).await;
             }
+            SessionEdit::ReplaceText {
+                meeting,
+                find,
+                replace,
+                whole_words,
+                confirm: false,
+                ..
+            } => {
+                let preview = move |lib: &Library| {
+                    crate::cmd::replacement_preview(
+                        lib,
+                        &meeting_id(&meeting)?,
+                        &find,
+                        &replace,
+                        whole_words,
+                    )
+                };
+                return self.session_preview(&ctx, preview).await;
+            }
+            SessionEdit::ReplaceText { revision: None, .. } => {
+                return reply::<Value>(Err(Error::InvalidInput(
+                    "Preview first, then confirm with its `revision`.".into(),
+                )));
+            }
+            SessionEdit::ReplaceText {
+                meeting,
+                find,
+                replace,
+                whole_words,
+                revision,
+                confirm: true,
+            } => json!({
+                "action": "replace_text",
+                "meeting": meeting,
+                "find": find,
+                "replace": replace,
+                "whole_words": whole_words,
+                "revision": revision,
+            }),
             SessionEdit::Unconfirm {
                 meeting,
                 speaker,

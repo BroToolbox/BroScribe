@@ -95,6 +95,31 @@ impl ModelEntry {
         broscribe_core::model_languages::supports_language(&self.languages, lang)
     }
 
+    /// Whether this speech model decodes in the language it is given. The
+    /// others detect it themselves and ignore the choice.
+    pub fn takes_language(&self) -> bool {
+        self.runtime == crate::whisper::RUNTIME || self.params.contains_key("language")
+    }
+
+    /// The languages this speech model knows. A Whisper entry is also held to
+    /// its decoder's table, and has Cantonese only when it names it: the table
+    /// lists it for every model, but only the large-v3 ones have it.
+    pub fn recognised_languages(&self) -> Vec<String> {
+        if self.runtime != crate::whisper::RUNTIME {
+            return self.languages.clone();
+        }
+        crate::whisper::languages()
+            .filter(|code| self.supports_language(code))
+            .filter(|code| *code != "yue" || self.languages.iter().any(|named| named == code))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether this speech model knows `lang` (region-stripped, with aliases).
+    pub fn recognises_language(&self, lang: &str) -> bool {
+        broscribe_core::model_languages::supports_language(&self.recognised_languages(), lang)
+    }
+
     /// Gate for `models pull` and `models use`: a model whose licence is not
     /// verified is refused unless the user passed `--allow-unverified-license`.
     pub fn check_license(&self, allow_unverified_license: bool) -> Result<()> {
@@ -740,7 +765,7 @@ mod tests {
         let whisper = r.get("whisper-large-v3-turbo").unwrap();
         assert_eq!(whisper.runtime, "whisper");
         assert_eq!(whisper.roles, [Role::Asr]);
-        assert_eq!(whisper.languages, ["*"]);
+        assert_eq!(whisper.languages, ["*", "yue"]);
         assert!(whisper.accepts_hotwords && whisper.license_verified);
         // The ggml model, then the pinned example WAV for setup's model test.
         assert_eq!(whisper.files.len(), 2);
@@ -1125,6 +1150,31 @@ live_model = "parakeet-tdt-0.6b-v3"
             Registry::load(dir.path()).unwrap_err().code(),
             "invalid_input"
         );
+    }
+
+    #[test]
+    fn whisper_knows_what_its_decoder_and_its_entry_both_have() {
+        let r = Registry::builtin().unwrap();
+        let mut whisper = r.get("whisper-small").unwrap().clone();
+        for (lang, known) in [
+            ("pt-BR", true),
+            ("he", true),
+            ("iw", true),
+            ("in", true),
+            ("nb-NO", true),
+            ("ga", false),
+            ("yue", false),
+        ] {
+            assert_eq!(whisper.recognises_language(lang), known, "{lang}");
+        }
+        assert!(
+            r.get("whisper-large-v3")
+                .unwrap()
+                .recognises_language("yue")
+        );
+        whisper.languages = vec!["en".into()];
+        assert_eq!(whisper.recognised_languages(), ["en"]);
+        assert!(!whisper.recognises_language("ja"));
     }
 
     #[test]

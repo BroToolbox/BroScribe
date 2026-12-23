@@ -33,6 +33,8 @@
 //!   identity never depends on them.
 //! - Whisper-style runtimes decode each language span in its language and get
 //!   hotwords (configured terms, attendees, known people).
+//! - A requested language ([`ReprocessOptions::language`]) replaces the saved
+//!   spans for recognition; the commit that publishes the transcript saves it.
 //!
 //! Decoding and inference run outside the lock; the commit is one write,
 //! always inside a queue lease's checked commit: a queued run through the
@@ -137,6 +139,9 @@ pub struct ReprocessJobInput {
     pub search_confirmation: Option<String>,
     #[serde(default)]
     pub asr_only: bool,
+    /// See [`ReprocessOptions::language`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interactive: bool,
 }
@@ -198,7 +203,7 @@ pub fn run_reprocess_interactive(
     env: &Env<'_>,
     meeting_id: &MeetingId,
     profile: Option<&str>,
-    asr_only: bool,
+    opts: ReprocessOptions<'_>,
     models: &dyn ModelProvider,
     cancelled: &AtomicBool,
     search_confirmation: Option<&str>,
@@ -211,7 +216,8 @@ pub fn run_reprocess_interactive(
             profile,
         )?)),
         search_confirmation: search_confirmation.map(str::to_owned),
-        asr_only,
+        asr_only: opts.asr_only,
+        language: opts.language.map(str::to_owned),
         interactive: true,
     };
     let job = reserve(env, &input)?;
@@ -269,7 +275,7 @@ pub fn enqueue_reprocess_request(
     meeting_id: &MeetingId,
     profile: Option<&str>,
     speech_profile: &SpeechProfile,
-    asr_only: bool,
+    opts: ReprocessOptions<'_>,
     search_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let lib = tx.library();
@@ -293,7 +299,7 @@ pub fn enqueue_reprocess_request(
              audio track"
         )));
     }
-    if asr_only && meeting.has_mic_system_pair() {
+    if opts.asr_only && meeting.has_mic_system_pair() {
         return Err(Error::InvalidInput(format!(
             "{meeting_id} has microphone and system-audio tracks, which need echo cancellation; \
              ASR-only reprocessing cannot apply it (queue it without --asr-only)"
@@ -306,7 +312,8 @@ pub fn enqueue_reprocess_request(
             profile: profile.map(|name| name.trim().to_owned()),
             speech_profile: Some(speech_profile.clone()),
             search_confirmation: search_confirmation.map(str::to_owned),
-            asr_only,
+            asr_only: opts.asr_only,
+            language: opts.language.map(str::to_owned),
             interactive: false,
         },
     )
@@ -358,6 +365,7 @@ fn run_input(
             &input.meeting_id,
             ReprocessOptions {
                 asr_only: input.asr_only,
+                language: input.language.as_deref(),
             },
             lease,
             input.search_confirmation.as_deref().unwrap_or_default(),
@@ -386,10 +394,34 @@ const MIN_OVERLAP_S: f64 = 1.0;
 /// Share of either speaker's talk time the overlap must reach.
 const MIN_OVERLAP_SHARE: f64 = 0.5;
 
+/// [`ReprocessOptions::language`] that leaves the language to the model.
+pub const AUTO_LANGUAGE: &str = "auto";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReprocessOptions {
+pub struct ReprocessOptions<'a> {
     /// Replace the text only; keep stored speakers and diarization.
     pub asr_only: bool,
+    /// The language of the whole recording: a BCP 47 tag or
+    /// [`AUTO_LANGUAGE`]. `None` keeps the meeting's saved spans.
+    pub language: Option<&'a str>,
+}
+
+impl ReprocessOptions<'_> {
+    /// Replaces `meeting`'s language spans with the requested language up to
+    /// `to_s`.
+    fn apply_language(&self, to_s: f64, meeting: &mut Meeting) {
+        let Some(language) = self.language else {
+            return;
+        };
+        meeting.languages.clear();
+        if language != AUTO_LANGUAGE {
+            meeting.languages.push(LanguageSpan {
+                lang: language.to_owned(),
+                from_s: 0.0,
+                to_s,
+            });
+        }
+    }
 }
 
 /// One old → new speaker link.
@@ -600,7 +632,7 @@ pub(crate) fn reprocess(
     env: &Env<'_>,
     models: &mut ModelSet,
     meeting_id: &MeetingId,
-    opts: ReprocessOptions,
+    opts: ReprocessOptions<'_>,
 ) -> Result<ReprocessOutcome> {
     let input = ReprocessJobInput {
         meeting_id: meeting_id.clone(),
@@ -608,6 +640,7 @@ pub(crate) fn reprocess(
         speech_profile: Some(SpeechProfile::from(&env.config.profile)),
         search_confirmation: None,
         asr_only: opts.asr_only,
+        language: opts.language.map(str::to_owned),
         interactive: true,
     };
     let job = reserve(env, &input)?;
@@ -643,7 +676,7 @@ fn reprocess_published(
     env: &Env<'_>,
     mut models: ImportModels<'_>,
     meeting_id: &MeetingId,
-    opts: ReprocessOptions,
+    opts: ReprocessOptions<'_>,
     lease: &LeaseHandle,
     search_confirmation: &str,
     cancelled: Option<&AtomicBool>,
@@ -654,7 +687,10 @@ fn reprocess_published(
             .is_some_and(|c| c.load(Ordering::SeqCst))
             .then(|| crate::enrich::interrupted(&format!("reprocessing of {meeting_id}")))
     };
-    let meeting = env.lib.load_meeting(meeting_id)?;
+    let mut meeting = env.lib.load_meeting(meeting_id)?;
+    // Recognition only, whatever length was saved: the commits below publish
+    // the span with the transcript.
+    opts.apply_language(f64::MAX, &mut meeting);
     let mut out = ReprocessOutcome {
         meeting_id: Some(meeting_id.clone()),
         asr_only: opts.asr_only,
@@ -776,9 +812,10 @@ fn reprocess_published(
                 cur.processing.error = None;
                 Vec::new()
             };
+            opts.apply_language(cur.duration_s, &mut cur);
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &before, &after);
+            let (changed, stale) = mark_stale(&mut cur, &published, &before, &after);
             cur.updated_at = broscribe_core::schema::now();
             let segments = cur.segments.len();
             let revision = TranscriptRevision::capture(&cur)?;
@@ -1007,9 +1044,10 @@ fn reprocess_published(
             let sample_speaker = |s: SpeakerId| successor(&plan.raw_links, &plan.eff_map, &old, s);
             let published: Vec<_> = old.speakers.iter().map(|s| s.id).collect();
             ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
+            opts.apply_language(cur.duration_s, &mut cur);
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &before, &after);
+            let (changed, stale) = mark_stale(&mut cur, &old, &before, &after);
             // Identity resolution below; groups come last.
             cur.processing.status = ProcessingStatus::Done;
             cur.updated_at = broscribe_core::schema::now();
@@ -1164,13 +1202,17 @@ fn committed_publication(
 
 /// Marks generated content (enrichment, template results) stale when the
 /// window revision changed, or it was produced for another window or
-/// attribution revision (line corrections moved or dropped). Returns
+/// attribution revision (line corrections moved or dropped), or the first
+/// language, which it is written in, is no longer `old`'s. Returns
 /// (changed, whether the enrichment is stale).
-fn mark_stale(m: &mut Meeting, before: &str, after: &str) -> (bool, bool) {
+fn mark_stale(m: &mut Meeting, old: &Meeting, before: &str, after: &str) -> (bool, bool) {
     let changed = before != after;
+    let first = |m: &Meeting| m.languages.first().map(|l| l.lang.clone());
+    let relabelled = first(m) != first(old);
     let attribution = attribution_revision(m);
     for g in m.generated_mut() {
         if changed
+            || relabelled
             || (!g.revision().is_empty() && g.revision() != after)
             || g.attribution_revision() != attribution
         {
@@ -1634,7 +1676,10 @@ mod tests {
             .meeting_id;
         for asr_only in [false, true] {
             let run = |fx: &Fixture| {
-                let options = ReprocessOptions { asr_only };
+                let options = ReprocessOptions {
+                    asr_only,
+                    language: None,
+                };
                 reprocess(&fx.env(), &mut models(), &id, options)
             };
             let before = fx.lib.load_meeting(&id).unwrap();
@@ -1713,7 +1758,10 @@ mod tests {
             })
             .unwrap();
         set.asr = Box::new(UntimedAsr);
-        let options = ReprocessOptions { asr_only: true };
+        let options = ReprocessOptions {
+            asr_only: true,
+            language: None,
+        };
         reprocess(&fx.env(), &mut set, &id, options).unwrap();
         let meeting = fx.lib.load_meeting(&id).unwrap();
         let text: Vec<_> = meeting.segments.iter().map(|s| s.text.as_str()).collect();
@@ -2267,7 +2315,10 @@ mod tests {
             &fx.env(),
             &mut models(),
             &id,
-            ReprocessOptions { asr_only: true },
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let after = fx.lib.load_meeting(&id).unwrap();
@@ -2281,6 +2332,107 @@ mod tests {
         assert!(out.revision_changed && out.enrichment_stale);
     }
 
+    /// Recognises every region as the language it was asked for.
+    struct EchoLanguage;
+
+    impl Asr for EchoLanguage {
+        fn transcribe(&self, samples: &[f32]) -> Result<broscribe_models::AsrOutput> {
+            self.transcribe_with(samples, None)
+        }
+        fn transcribe_with(
+            &self,
+            _: &[f32],
+            language: Option<&str>,
+        ) -> Result<broscribe_models::AsrOutput> {
+            Ok(broscribe_models::AsrOutput {
+                text: language.unwrap_or("detected").into(),
+                tokens: Vec::new(),
+            })
+        }
+        fn accepts_hotwords(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_requested_language_replaces_the_saved_one_for_recognition_and_the_meeting() {
+        let fx = Fixture::new();
+        let wav = fx.wav("language.wav", &[(Some(0), 4.0)]);
+        let opts = ImportOptions {
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &wav, &opts)
+            .unwrap()
+            .meeting_id;
+        let mut set = models();
+        set.asr = Box::new(EchoLanguage);
+        for asr_only in [false, true] {
+            for (language, text, saved) in [
+                (Some("pt-BR"), "pt-BR", Some("pt-BR")),
+                (None, "pt-BR", Some("pt-BR")),
+                (Some(AUTO_LANGUAGE), "detected", None),
+            ] {
+                let opts = ReprocessOptions { asr_only, language };
+                reprocess(&fx.env(), &mut set, &id, opts).unwrap();
+                let m = fx.lib.load_meeting(&id).unwrap();
+                assert!(!m.segments.is_empty(), "{opts:?}");
+                assert!(m.segments.iter().all(|s| s.text == text), "{opts:?}");
+                let spans: Vec<_> = saved
+                    .into_iter()
+                    .map(|lang| LanguageSpan {
+                        lang: lang.into(),
+                        from_s: 0.0,
+                        to_s: m.duration_s,
+                    })
+                    .collect();
+                assert_eq!(m.languages, spans, "{opts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_language_dates_generated_text_even_when_the_words_stay() {
+        for asr_only in [false, true] {
+            let fx = Fixture::new();
+            let wav = fx.wav("same-words.wav", &[(Some(0), 4.0)]);
+            let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+                .unwrap()
+                .meeting_id;
+            let run = |language| {
+                let opts = ReprocessOptions { asr_only, language };
+                reprocess(&fx.env(), &mut models(), &id, opts).unwrap()
+            };
+            run(Some("en"));
+            fx.lib
+                .write(|tx| {
+                    let mut m = tx.library().load_meeting(&id)?;
+                    let mut generated = serde_json::json!({
+                        "provider": "fake", "created_at": now(), "instructions_sha256": "",
+                        "template_id": "notes", "template_name": "Notes",
+                        "revision": meeting_window_revision(&m),
+                    });
+                    m.set_template_result(serde_json::from_value(generated.clone()).unwrap());
+                    generated["summary"] = "Synthetic summary".into();
+                    m.enrichment = Some(serde_json::from_value(generated).unwrap());
+                    tx.save_meeting(&m)
+                })
+                .unwrap();
+            let stale = |out: ReprocessOutcome| {
+                assert!(!out.revision_changed, "the words stayed");
+                let m = fx.lib.load_meeting(&id).unwrap();
+                (out.enrichment_stale, m.template_results[0].stale)
+            };
+            assert_eq!(stale(run(None)), (false, false), "asr_only={asr_only}");
+            assert_eq!(
+                stale(run(Some("en"))),
+                (false, false),
+                "asr_only={asr_only}"
+            );
+            assert_eq!(stale(run(Some("pt"))), (true, true), "asr_only={asr_only}");
+        }
+    }
+
     #[test]
     fn unchanged_reprocess_preserves_search_work_without_admitting_retention() {
         let fx = Fixture::new();
@@ -2289,7 +2441,10 @@ mod tests {
             .unwrap()
             .meeting_id;
         for asr_only in [false, true] {
-            let opts = ReprocessOptions { asr_only };
+            let opts = ReprocessOptions {
+                asr_only,
+                ..Default::default()
+            };
             // First bring the import into the representation this pass produces.
             reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
             let before = fx.lib.load_meeting(&id).unwrap();
@@ -2328,7 +2483,10 @@ mod tests {
                 .unwrap();
         };
         for asr_only in [false, true] {
-            let opts = ReprocessOptions { asr_only };
+            let opts = ReprocessOptions {
+                asr_only,
+                ..Default::default()
+            };
             reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
             // Done → done, identical: Search work only.
             let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
@@ -2340,7 +2498,10 @@ mod tests {
         // Failed → done (full pass), identical content: a new finalisation.
         fail();
         let before = fx.lib.load_meeting(&id).unwrap();
-        let opts = ReprocessOptions { asr_only: false };
+        let opts = ReprocessOptions {
+            asr_only: false,
+            ..Default::default()
+        };
         let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
         let after = fx.lib.load_meeting(&id).unwrap();
         assert_eq!(after.processing.status, ProcessingStatus::Done);
@@ -2360,7 +2521,10 @@ mod tests {
             &fx.env(),
             &mut models(),
             &id,
-            ReprocessOptions { asr_only: true },
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let after = fx.lib.load_meeting(&id).unwrap();
@@ -2515,7 +2679,10 @@ mod tests {
             &fx.env(),
             &mut models(),
             &id,
-            ReprocessOptions { asr_only: true },
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
@@ -2584,7 +2751,10 @@ mod tests {
                 &fx.env(),
                 &id,
                 None,
-                asr_only,
+                ReprocessOptions {
+                    asr_only,
+                    ..Default::default()
+                },
                 &SpeechOnly,
                 &AtomicBool::new(false),
                 None,
@@ -2654,7 +2824,10 @@ mod tests {
             &fx.env(),
             &id,
             None,
-            true,
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
             &MissingModels,
             &AtomicBool::new(false),
             None,
@@ -2684,8 +2857,9 @@ mod tests {
             .meeting_id;
         fx.wav("call.wav", &[(Some(2), 3.0)]);
         let idle = AtomicBool::new(false);
+        let opts = ReprocessOptions::default();
         let error =
-            run_reprocess_interactive(&fx.env(), &id, None, false, &MissingModels, &idle, None)
+            run_reprocess_interactive(&fx.env(), &id, None, opts, &MissingModels, &idle, None)
                 .unwrap_err();
         assert!(ops::is_recording_changed(&error), "{error}");
     }
@@ -2728,8 +2902,16 @@ mod tests {
                 Ok(m)
             })
             .unwrap();
-            let out =
-                reprocess(&fx.env(), &mut models(), &id, ReprocessOptions { asr_only }).unwrap();
+            let out = reprocess(
+                &fx.env(),
+                &mut models(),
+                &id,
+                ReprocessOptions {
+                    asr_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let m = fx.lib.load_meeting(&id).unwrap();
             assert!(m.segments.iter().all(|s| s.id < 100), "renumbered");
             let lines: Vec<u32> = ops::effective_attribution(&m)
@@ -2775,7 +2957,16 @@ mod tests {
             })
             .unwrap();
             let before = fx.lib.load_meeting(&id).unwrap();
-            reprocess(&fx.env(), &mut models(), &id, ReprocessOptions { asr_only }).unwrap();
+            reprocess(
+                &fx.env(),
+                &mut models(),
+                &id,
+                ReprocessOptions {
+                    asr_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let after = fx.lib.load_meeting(&id).unwrap();
             assert_eq!(
                 after.notes_body.as_deref(),
@@ -3041,7 +3232,10 @@ mod tests {
             &fx.env(),
             &mut models(),
             &id,
-            ReprocessOptions { asr_only: true },
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let m = fx.lib.load_meeting(&id).unwrap();
@@ -3381,7 +3575,10 @@ mod tests {
                 &fx.env(),
                 (&mut models()).into(),
                 &id,
-                ReprocessOptions { asr_only },
+                ReprocessOptions {
+                    asr_only,
+                    ..Default::default()
+                },
                 &holder,
                 "",
                 None,
@@ -3418,9 +3615,19 @@ mod tests {
             .unwrap();
         let provider = FakeModelProvider::default();
         let not_cancelled = AtomicBool::new(false);
-        let err =
-            run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled, None)
-                .unwrap_err();
+        let err = run_reprocess_interactive(
+            &fx.env(),
+            &id,
+            None,
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
+            &provider,
+            &not_cancelled,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "library_busy");
         fx.lib
             .write(|tx| {
@@ -3430,9 +3637,19 @@ mod tests {
                     .map(|_| ())
             })
             .unwrap();
-        let ran =
-            run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled, None)
-                .unwrap();
+        let ran = run_reprocess_interactive(
+            &fx.env(),
+            &id,
+            None,
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
+            &provider,
+            &not_cancelled,
+            None,
+        )
+        .unwrap();
         assert!(matches!(&ran, InteractiveReprocess::Ran(out) if out.skipped.is_none()));
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
     }
@@ -3470,7 +3687,10 @@ mod tests {
             &fx.env(),
             &id,
             None,
-            false,
+            ReprocessOptions {
+                asr_only: false,
+                language: Some("pt-BR"),
+            },
             &FakeModelProvider::default(),
             &cancelled,
             None,
@@ -3819,8 +4039,13 @@ mod tests {
         let id = imported(&fx, "queued.wav");
         let request = |profile: Option<&str>, asr_only: bool| {
             let pinned = SpeechProfile::from(&profile_named(&fx.config.profile, profile)?);
-            fx.lib
-                .write(|tx| enqueue_reprocess_request(tx, &id, profile, &pinned, asr_only, None))
+            fx.lib.write(|tx| {
+                let opts = ReprocessOptions {
+                    asr_only,
+                    ..Default::default()
+                };
+                enqueue_reprocess_request(tx, &id, profile, &pinned, opts, None)
+            })
         };
         let job = request(None, true).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
@@ -3838,9 +4063,16 @@ mod tests {
         assert_eq!(request(None, false).unwrap_err().code(), "library_busy");
         let not_cancelled = AtomicBool::new(false);
         let provider = FakeModelProvider::default();
-        let err =
-            run_reprocess_interactive(&fx.env(), &id, None, false, &provider, &not_cancelled, None)
-                .unwrap_err();
+        let err = run_reprocess_interactive(
+            &fx.env(),
+            &id,
+            None,
+            ReprocessOptions::default(),
+            &provider,
+            &not_cancelled,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "library_busy");
         assert_eq!(
             queue.get(&job).unwrap().input,
@@ -3856,7 +4088,7 @@ mod tests {
             &fx.env(),
             &id,
             None,
-            false,
+            ReprocessOptions::default(),
             &provider,
             &AtomicBool::new(true),
             None,
@@ -3883,7 +4115,16 @@ mod tests {
             let handles: Vec<_> = (0..4)
                 .map(|_| {
                     s.spawn(move || {
-                        lib.write(|tx| enqueue_reprocess_request(tx, id, None, pinned, false, None))
+                        lib.write(|tx| {
+                            enqueue_reprocess_request(
+                                tx,
+                                id,
+                                None,
+                                pinned,
+                                ReprocessOptions::default(),
+                                None,
+                            )
+                        })
                     })
                 })
                 .collect();
@@ -3920,7 +4161,7 @@ mod tests {
                     &id,
                     None,
                     &SpeechProfile::from(&fx.config.profile),
-                    false,
+                    ReprocessOptions::default(),
                     None,
                 )
             })
@@ -3966,8 +4207,9 @@ mod tests {
         let id = imported(&fx, "checked.wav");
         let pinned = SpeechProfile::from(&fx.config.profile);
         let request = |id: &MeetingId| {
-            fx.lib
-                .write(|tx| enqueue_reprocess_request(tx, id, None, &pinned, false, None))
+            fx.lib.write(|tx| {
+                enqueue_reprocess_request(tx, id, None, &pinned, ReprocessOptions::default(), None)
+            })
         };
         let queue = Queue::open(fx.lib.root()).unwrap();
         let none_queued = || queue.list(REPROCESS_KIND).unwrap().is_empty();

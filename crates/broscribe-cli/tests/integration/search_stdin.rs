@@ -157,6 +157,30 @@ fn search_reads_query_and_person_from_stdin() {
 }
 
 #[test]
+fn an_unfinished_last_word_matches_only_with_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed(&tmp.path().join("lib"));
+    for (name, key, input) in [
+        ("search", "results", r#"{"query": "ship the pric"}"#),
+        ("meetings", "meetings", r#"{"query": "pric"}"#),
+        ("actions", "actions", r#"{"query": "the mem"}"#),
+        ("decisions", "decisions", r#"{"query": "the mem"}"#),
+    ] {
+        for (args, found) in [
+            (&["--query-stdin"][..], 0),
+            (&["--query-stdin", "--prefix"], 1),
+        ] {
+            let (ok, v) = command(tmp.path(), name, args, input);
+            assert!(ok, "{v}");
+            assert_eq!(v[key].as_array().unwrap().len(), found, "{name} {args:?}");
+        }
+    }
+    let (ok, v) = search(tmp.path(), &["memo", "--in", "template", "--prefix"], "");
+    assert!(!ok);
+    assert_eq!(v["error"]["code"], "invalid_input", "{v}");
+}
+
+#[test]
 fn meetings_actions_and_decisions_read_stdin() {
     let tmp = tempfile::tempdir().unwrap();
     seed(&tmp.path().join("lib"));

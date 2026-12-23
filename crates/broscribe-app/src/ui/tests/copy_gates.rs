@@ -1968,6 +1968,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "--queue"
                     | "--asr-only"
                     | "--profile"
+                    | "--lang"
                     | "--expect-speech-profile"
                     | "--expect-retention"
                     | "--expect-search"
@@ -2612,7 +2613,7 @@ fn library_protocol_literal(path: &str, value: &str) -> bool {
         "views/library/mod.rs" => matches!(value, "start_failed" | "index_repair" | "%Y"
             | "today" | "week" | "month" | "year"),
         "views/library/pages.rs" => matches!(value, "index_repair" | "library_changed" | "recording:"
-            | "search" | "--query-stdin" | "--mode" | "auto" | "--page-size" | "--cursor" | "--app"
+            | "search" | "--query-stdin" | "--mode" | "auto" | "keyword" | "--prefix" | "--page-size" | "--cursor" | "--app"
             | "--source" | "recorded" | "imported" | "--since" | "--until" | "--needs-names" | "--has-summary"),
         _ => false,
     }
@@ -2757,7 +2758,6 @@ fn settings_protocol_literal(path: &str, function: &str, value: &str, kind: &str
                 | "current" | "outdated" | "missing" | "copy" | "more_than_40_tools"
                 | "more_than_128_tools" | "not_found" | "agent_command_failed" | "mcp_tools_changed"
                 | "enable" | "disable" | "register" | "unregister")
-            | ("parse_agent_registry", "[[agent]]" | "mcp_add")
             | ("parse_tools_summary_value" | "parse_tools_report",
                 "preset" | "enabled_count" | "total_count" | "tokens" | "defaulted_from_upgrade")
             | ("parse_tools_report", "groups" | "enabled_tools" | "warnings" | "unknown_tools" | "mcp_enabled")
@@ -2937,6 +2937,7 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("views/settings/mod.rs", "SPEAKER_GROUPING_CONTROL", Some("speaker-grouping"))
         | ("views/settings/mod.rs", "PREFERRED_LANGUAGES_CONTROL", Some("preferred-languages"))
         | ("views/setup/mod.rs", "ASSISTANT_DONE", Some("assistant"))
+        | ("views/setup/mod.rs", "LANGUAGES_STEP", Some("languages"))
         | ("views/setup/mod.rs", "CAPTURE_DIR", Some("setup-capture"))
         | ("views/setup/mod.rs", "LINUX_OCR_NAME", Some("Ocrs Tile OCR (Linux)"))
         | ("notify.rs", "RECORD", Some("record"))
@@ -2947,6 +2948,7 @@ fn protocol_constant(path: &str, item: &syn::ItemConst) -> bool {
         | ("notify.rs", "MENU_REFUSAL_PREFIX", Some("menu-command-unavailable-"))
         | ("notify.rs", "GENERATION_PREFIX", Some("generation-"))
         | ("notify.rs", "REAUTH_PREFIX", Some("integration-reauth-"))
+        | ("notify.rs", "BROWSER_CALL_PREFIX", Some("browser-call-"))
         | ("notify.rs", "MAIN_WINDOW_CLOSED", Some("window-closed"))
         | ("notify.rs", "PANEL_CLOSED_WHILE_RECORDING", Some("still-recording"))
         | ("notify.rs", "UPDATE_AVAILABLE_PREFIX", Some("update-available-"))
@@ -3738,7 +3740,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver).as_deref() == Some("marker"))
             || (transcript
                 && method == "contains"
-                && matches!(call.receiver.as_ref(), Expr::Field(f) if matches!(&f.member, syn::Member::Named(n) if n == "followup_warnings"))
+                && path_last(&call.receiver).as_deref() == Some("followup_warnings")
                 && matches!(
                     call.args.first().and_then(string_value).as_deref(),
                     Some(
@@ -4307,6 +4309,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     "views/actions/mod.rs" | "views/library/mod.rs" => {
                         tail.as_deref() == Some("DateField::range")
                     }
+                    "views/actions/editor.rs" => tail.as_deref() == Some("DateField::single"),
                     "views/search/render.rs" => matches!(
                         tail.as_deref(),
                         Some(
@@ -4427,6 +4430,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     Some(
                         "button"
                             | "text_action"
+                            | "keywords_only_toggle"
                             | "progress"
                             | "heading"
                             | "subheading"

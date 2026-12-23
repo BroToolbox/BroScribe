@@ -384,7 +384,7 @@ impl MeetingView {
     }
 
     fn retry_transcription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.queue_transcription(None, None, false, window, cx);
+        self.queue_transcription(None, None, false, None, window, cx);
     }
 
     pub(super) fn queue_transcription(
@@ -392,6 +392,7 @@ impl MeetingView {
         profile: Option<&str>,
         approval: Option<(&str, &str, &str)>,
         asr_only: bool,
+        language: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -406,6 +407,9 @@ impl MeetingView {
         }
         if let Some(profile) = profile {
             args.extend([OsString::from("--profile"), profile.into()]);
+        }
+        if let Some(language) = language {
+            args.extend([OsString::from("--lang"), language.into()]);
         }
         if let Some((profile, _, retention)) = approval {
             args.extend([OsString::from("--expect-speech-profile"), profile.into()]);

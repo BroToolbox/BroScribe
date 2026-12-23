@@ -319,9 +319,10 @@ pub(super) fn attribute(
             .find(|a| a.segment_id == *first && a.line)?
             .person_id
     });
-    let name = person_id
-        .as_ref()
-        .and_then(|p| lib.people_lookup().ok()?.display_name(p).map(str::to_owned));
+    let name = person_id.as_ref().and_then(|p| {
+        let people = lib.people_lookup_for_ids([p]).ok()?;
+        people.display_name(p).map(str::to_owned)
+    });
     let list = ids
         .iter()
         .map(u32::to_string)
@@ -432,7 +433,7 @@ pub(super) fn edit_transcript(
         Request::Spec { edits, restore, .. } => edits.is_empty() && !restore.is_empty(),
         Request::SegmentText(_, _) => false,
     };
-    let (outcome, publication) = ops::with_index_checked(
+    let (mut outcome, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -489,7 +490,8 @@ pub(super) fn edit_transcript(
     )?;
 
     if outcome.changed {
-        super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+        let warnings = &mut outcome.followup_warnings;
+        transcript_followups(ctx, &lib, &config, &publication, "edit", warnings);
     }
 
     let list = outcome
@@ -498,23 +500,101 @@ pub(super) fn edit_transcript(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    ctx.emit(
-        json!({
-            "meeting_id": outcome.meeting_id,
-            "segments": outcome.segments,
-            "changed": outcome.changed,
-            "restored": is_restore,
-        }),
-        |out| {
-            if !outcome.changed {
-                writeln!(out, "{id}: no transcript text changed")
-            } else if is_restore {
-                writeln!(out, "{id}: restored original text for segment(s) {list}")
-            } else {
-                writeln!(out, "{id}: updated transcript text for segment(s) {list}")
-            }
-        },
-    )
+    let mut value = to_value(&outcome)?;
+    value["restored"] = json!(is_restore);
+    ctx.emit(value, |out| {
+        if !outcome.changed {
+            writeln!(out, "{id}: no transcript text changed")
+        } else if is_restore {
+            writeln!(out, "{id}: restored original text for segment(s) {list}")
+        } else {
+            writeln!(out, "{id}: updated transcript text for segment(s) {list}")
+        }
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceSpec {
+    find: String,
+    replace: String,
+    whole_words: Option<bool>,
+}
+
+pub(super) fn replacement_value(id: &MeetingId, plan: &ops::TextReplacement) -> Value {
+    let mut value = json!({ "meeting_id": id, "matches": plan.replaced, "skipped": plan.skipped });
+    if !plan.followup_warnings.is_empty() {
+        value["followup_warnings"] = json!(plan.followup_warnings);
+    }
+    value
+}
+
+/// What a replacement would correct, and the revision to apply it at.
+pub(crate) fn replacement_preview(
+    lib: &Library,
+    id: &MeetingId,
+    find: &str,
+    replace: &str,
+    whole_words: bool,
+) -> Result<Value> {
+    let meeting = lib.load_meeting(id)?;
+    let plan = ops::plan_meeting_replacement(&meeting, find, replace, whole_words)?;
+    let mut value = replacement_value(id, &plan);
+    value["preview"] = json!(true);
+    value["revision"] = json!(plan.revision(&meeting)?);
+    Ok(value)
+}
+
+/// `transcript replace <meeting> --spec-stdin [--dry-run | --expect <revision>]`:
+/// correct a word in the whole transcript. Neither text passes in argv.
+pub(super) fn replace_transcript(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    dry_run: bool,
+    expect: Option<&str>,
+) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let id = meeting_id(meeting)?;
+    let spec: ReplaceSpec = ctx.input_json("transcript replace")?;
+    let whole_words = spec.whole_words.unwrap_or(true);
+    let value = if dry_run {
+        replacement_preview(&lib, &id, &spec.find, &spec.replace, whole_words)?
+    } else {
+        let (mut plan, publication) = ops::with_index_checked(
+            &lib,
+            || ctx.check_request_cancelled(),
+            |tx, index| {
+                let plan = ops::replace_transcript_text(
+                    tx,
+                    index,
+                    &id,
+                    &spec.find,
+                    &spec.replace,
+                    whole_words,
+                    expect,
+                    Some(&config.profile.speaker_embedding),
+                )?;
+                let publication = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                Ok((plan, publication))
+            },
+        )?;
+        if plan.replaced > 0 {
+            let warnings = &mut plan.followup_warnings;
+            transcript_followups(ctx, &lib, &config, &publication, "replacement", warnings);
+        }
+        replacement_value(&id, &plan)
+    };
+    let (matches, skipped) = (value["matches"].clone(), value["skipped"].clone());
+    let revision = value["revision"].as_str().map(str::to_owned);
+    ctx.emit(value, |out| {
+        if let Some(revision) = revision {
+            writeln!(out, "{id}: {matches} matches to correct, {skipped} skipped")?;
+            writeln!(out, "Revision: {revision}")
+        } else {
+            writeln!(out, "{id}: corrected {matches} matches, {skipped} skipped")
+        }
+    })
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -1463,7 +1543,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let agent_notified = super::kick_recheck(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids([&outcome.person_id])?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             value["person_name"] = json!(people.display_name(&outcome.person_id));
@@ -1523,7 +1603,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let _ = super::kick_agent(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids(
+                std::iter::once(&outcome.rejected).chain(&outcome.after.person_id),
+            )?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             ctx.emit(value, |out| {
@@ -1569,7 +1651,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
             }
             let agent_notified = super::kick_recheck(ctx);
-            let people = lib.people_lookup()?;
+            let people = lib.people_lookup_for_ids(
+                std::iter::once(&outcome.previous_person_id).chain(&outcome.after.person_id),
+            )?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
             value["previous_person_name"] = json!(people.display_name(&outcome.previous_person_id));

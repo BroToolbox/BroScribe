@@ -1,6 +1,6 @@
-//! Settings and setup share this opt-in integrations surface. Merely opening
-//! it reads status; only explicit buttons connect, select calendars, sign in
-//! or sign out. On a Mac the recommended source is the calendars macOS already
+//! The opt-in integrations surface in Settings. Merely opening it reads
+//! status; only explicit buttons connect, select calendars, sign in or sign
+//! out. On a Mac the recommended source is the calendars macOS already
 //! syncs, read by BroScribe Agent. Signing in to a provider directly with
 //! your own OAuth app is an advanced, collapsed alternative.
 //!
@@ -1354,23 +1354,6 @@ fn secret_input(window: &mut Window, cx: &mut Context<IntegrationsView>) -> Enti
     })
 }
 
-#[cfg(test)]
-pub(crate) fn calendar_settings_hint() -> &'static str {
-    calendar_settings_hint_for(NativePlatform::host_platform())
-}
-
-#[cfg(test)]
-fn calendar_settings_hint_for(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => {
-            "Use the calendars macOS already syncs. Direct provider sign-in with your own OAuth app is under Advanced."
-        }
-        HostPlatform::Windows | HostPlatform::Linux => {
-            "Connect a Microsoft 365 or Google calendar under Advanced."
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum AccountAction {
     Choose,
@@ -1408,7 +1391,6 @@ pub struct IntegrationsView {
     clients: BTreeMap<IntegrationId, Entity<InputState>>,
     google_secret: Option<Entity<InputState>>,
     target: Option<String>,
-    in_setup: bool,
     /// Cancels running sign-ins when the view goes away.
     cli: CliRunner,
     executor: BackgroundExecutor,
@@ -1427,12 +1409,7 @@ impl IntegrationsView {
             cx.notify();
         })
         .detach();
-        Self::with_native_support(state, NativePlatform::system_calendar().is_supported(), cx)
-    }
-
-    pub(crate) fn in_setup(mut self) -> Self {
-        self.in_setup = true;
-        self
+        Self::unread(state, NativePlatform::system_calendar().is_supported(), cx)
     }
 
     pub(crate) fn privacy_summary(&self) -> CalendarsPrivacyState {
@@ -1480,13 +1457,10 @@ impl IntegrationsView {
         }
     }
 
-    fn with_native_support(
-        state: Entity<AppState>,
-        native_supported: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Reads nothing yet: the page that shows it calls [`Self::reload`].
+    fn unread(state: Entity<AppState>, native_supported: bool, cx: &mut Context<Self>) -> Self {
         let cli = state.read(cx).cli().clone();
-        let mut this = Self {
+        Self {
             native_supported,
             state,
             model: IntegrationsModel::default(),
@@ -1500,12 +1474,9 @@ impl IntegrationsView {
             clients: BTreeMap::new(),
             google_secret: None,
             target: None,
-            in_setup: false,
             cli,
             executor: cx.background_executor().clone(),
-        };
-        this.reload(cx);
-        this
+        }
     }
     fn close_advanced(&mut self) {
         self.advanced = false;
@@ -1697,8 +1668,8 @@ impl IntegrationsView {
             self.send_cancel(id, args, ticket, cx);
         }
     }
-    /// The page stops being shown while its owner keeps it (the setup assistant leaving
-    /// its Calendars step or being hidden): every running browser sign-in is cancelled in
+    /// The page stops being shown while its owner keeps it (Settings opening
+    /// another page or closing): every running browser sign-in is cancelled in
     /// the CLI's attempt journal, once, so none completes unseen; the sign-in's own
     /// terminal result still reports on its card, which stays expanded. Typed credential
     /// drafts are dropped. Nothing is needed to show the page again.
@@ -1943,12 +1914,6 @@ impl IntegrationsView {
             .flex()
             .flex_col()
             .gap_2()
-            .when(self.in_setup, |card| {
-                card.p(kit::SPACE_3)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(kit::RADIUS_CARD)
-            })
             .anchor_scroll(self.anchor(source.as_str()))
             .child(heading(
                 node_id(source, "heading"),
@@ -2134,7 +2099,6 @@ impl IntegrationsView {
             self.advanced = is_direct(provider.as_deref());
             self.target = provider;
         }
-        self.reload(cx);
         cx.notify();
     }
 
@@ -3554,8 +3518,6 @@ impl Drop for IntegrationsView {
 impl Render for IntegrationsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_direct_inputs(window, cx);
-        // The page is one named group in Settings and in the setup assistant, whose
-        // own page landmark holds it.
         let mut view = div()
             .id("settings-integrations")
             .role(Role::Group)
@@ -3567,15 +3529,13 @@ impl Render for IntegrationsView {
                 kit::stack()
                     .items_stretch()
                     .gap(kit::SPACE_1)
-                    .when(!self.in_setup, |header| {
-                        header.child(
-                            title(
-                                "calendars-heading",
-                                i18n::t(Key::SettingsPageCalendarsTitle, cx),
-                            )
-                            .aria_level(2),
+                    .child(
+                        title(
+                            "calendars-heading",
+                            i18n::t(Key::SettingsPageCalendarsTitle, cx),
                         )
-                    })
+                        .aria_level(2),
+                    )
                     .child(
                         text_line(
                             "calendars-intro",
@@ -3657,19 +3617,11 @@ impl Render for IntegrationsView {
         if self.native_supported {
             for source in NATIVE_IDS {
                 let native = self.render_native(source, cx);
-                view = if self.in_setup {
-                    view.child(native)
-                } else {
-                    view.child(super::render::settings_group(cx).child(native))
-                };
+                view = view.child(super::render::settings_group(cx).child(native));
             }
         }
         let online = self.render_direct(cx);
-        view = if self.in_setup {
-            view.child(online)
-        } else {
-            view.child(super::render::settings_group(cx).child(online))
-        };
+        view = view.child(super::render::settings_group(cx).child(online));
         view.when(self.model.status_loading, |el| {
             el.child(kit::status_line(
                 "calendars-status-loading",
@@ -3692,6 +3644,19 @@ impl Render for IntegrationsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl IntegrationsView {
+        /// A view whose page is open.
+        fn with_native_support(
+            state: Entity<AppState>,
+            native_supported: bool,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            let mut view = Self::unread(state, native_supported, cx);
+            view.reload(cx);
+            view
+        }
+    }
 
     #[test]
     fn advanced_calendar_permissions_are_explained_in_plain_words() {
@@ -3952,20 +3917,6 @@ mod tests {
             "calendar-delegated-body",
             &["Mailbox", "Add calendar"],
         );
-    }
-
-    #[test]
-    fn calendar_instructions_follow_the_host() {
-        assert!(
-            calendar_settings_hint_for(HostPlatform::MacOs)
-                .contains("calendars macOS already syncs")
-        );
-        for host in [HostPlatform::Windows, HostPlatform::Linux] {
-            assert_eq!(
-                calendar_settings_hint_for(host),
-                "Connect a Microsoft 365 or Google calendar under Advanced."
-            );
-        }
     }
 
     #[test]
@@ -4416,9 +4367,9 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
-    /// CL02: "Use selected calendars" (the same view in Settings and the setup
-    /// assistant) starts exactly one child whose argv names no calendar; the
-    /// checked IDs, address-like ones included, reach it only as its stdin spec.
+    /// CL02: "Use selected calendars" starts exactly one child whose argv names
+    /// no calendar; the checked IDs, address-like ones included, reach it only
+    /// as its stdin spec.
     #[gpui::test]
     fn native_selection_child_carries_calendar_ids_only_on_stdin(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};
@@ -5103,8 +5054,8 @@ mod tests {
         );
     }
 
-    /// IN25: a page its owner keeps but stops showing (the setup assistant leaving its
-    /// Calendars step) cancels the running sign-in durably, once, under its own attempt,
+    /// IN25: a page its owner keeps but stops showing (Settings opening another
+    /// page) cancels the running sign-in durably, once, under its own attempt,
     /// and the sign-in's terminal result still reports on its card.
     #[gpui::test]
     fn deactivating_the_page_cancels_its_sign_in_once_through_the_attempt_journal(
@@ -5771,6 +5722,7 @@ mod tests {
             let (view, visual) = cx.add_window_view(move |window, cx| {
                 let mut view = IntegrationsView::new(state, window, cx);
                 view.native_supported = supported;
+                view.reload(cx);
                 view
             });
             visual.run_until_parked();

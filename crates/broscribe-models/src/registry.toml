@@ -198,7 +198,7 @@ roles = ["asr"]
 runtime = "whisper"
 runtime_label = "whisper.cpp · GGML q5_0"
 platforms = ["macos", "windows", "linux"]
-languages = ["*"]
+languages = ["*", "yue"]
 license = "MIT"
 license_verified = true
 accepts_hotwords = true
@@ -231,8 +231,9 @@ roles = ["asr"]
 runtime = "whisper"
 runtime_label = "whisper.cpp · GGML q5_0"
 platforms = ["macos", "windows", "linux"]
-# Whisper's 99 languages; the pipeline passes the language of each span.
-languages = ["*"]
+# Whisper's 99 languages and Cantonese, which smaller models lack; the pipeline
+# passes the language of each span.
+languages = ["*", "yue"]
 # whisper.cpp ggml conversion of OpenAI's MIT-licensed weights.
 license = "MIT"
 license_verified = true

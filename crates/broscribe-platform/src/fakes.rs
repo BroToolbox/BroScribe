@@ -425,6 +425,8 @@ pub struct FakeAudioPlayer {
     /// Files the fake opens but cannot play whole: their preparation fails
     /// with [`PLAYBACK_NEEDS_CACHE`](crate::player::PLAYBACK_NEEDS_CACHE).
     pub needs_cache: Vec<PathBuf>,
+    /// What [`AudioPlayer::ends_clips`] answers (ffplay: true).
+    pub ends_clips: bool,
     requests: PlaybackRequests,
     loaded: bool,
     playing: bool,
@@ -446,6 +448,7 @@ impl FakeAudioPlayer {
             probe_delay: Duration::ZERO,
             loading_s: 0.0,
             needs_cache: Vec::new(),
+            ends_clips: false,
             requests: PlaybackRequests::new(),
             loaded: false,
             playing: false,
@@ -569,6 +572,10 @@ impl AudioPlayer for FakeAudioPlayer {
 
     fn position_s(&self) -> Option<f64> {
         self.loaded.then(|| self.position_s.min(self.limit()))
+    }
+
+    fn ends_clips(&self) -> bool {
+        self.ends_clips
     }
 
     fn is_playing(&self) -> bool {

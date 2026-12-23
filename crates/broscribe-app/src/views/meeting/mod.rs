@@ -1229,6 +1229,8 @@ pub struct MeetingData {
     retention_pending: Option<broscribe_core::cleanup::PendingEntry>,
     retention_pending_saved: bool,
     neighbours: [Option<MeetingId>; 2],
+    /// Actions added by hand and linked here; `None` when they can't be read.
+    linked_actions: Option<usize>,
     pub audio: AudioSource,
     pub people: PeopleLookup,
     /// The enrichment no longer matches the transcript or its attribution.
@@ -1539,6 +1541,7 @@ fn load_meeting_data_inner(
         retention_pending: None,
         retention_pending_saved: false,
         neighbours,
+        linked_actions: linked_actions(lib, id),
         lines,
         folded_line_texts,
         transcript_speaker_keys,
@@ -1582,11 +1585,27 @@ enum ReloadOutcome {
     Full(Box<Result<MeetingData>>),
     /// The open meeting's canonical record, audio, retention and jobs are all
     /// unchanged; only library-wide index metadata (`neighbours`, `library_tags`)
-    /// needed refreshing.
+    /// and the linked manual actions needed refreshing.
     IndexMetadataOnly {
         neighbours: [Option<MeetingId>; 2],
         library_tags: Vec<String>,
+        linked_actions: Option<usize>,
     },
+}
+
+fn linked_actions(lib: &Library, id: &MeetingId) -> Option<usize> {
+    match broscribe_core::manual_actions::load(lib) {
+        Ok(items) => Some(
+            items
+                .iter()
+                .filter(|item| item.meeting_id.as_ref() == Some(id))
+                .count(),
+        ),
+        Err(error) => {
+            tracing::warn!(code = error.code(), "reading the meeting's manual actions");
+            None
+        }
+    }
 }
 
 fn probe_unchanged_meeting(
@@ -1991,7 +2010,8 @@ fn name_with_history_checked(
             work(tx, index).map(|outcome| (outcome, None))
         }
     })?;
-    let people = lib.people_lookup()?;
+    let separated = outcome.separated.iter().map(|s| &s.person_id);
+    let people = lib.people_lookup_for_ids(std::iter::once(&outcome.person_id).chain(separated))?;
     Ok((
         Naming {
             speaker_id: outcome.speaker_id,
@@ -2107,7 +2127,7 @@ pub(crate) fn unconfirm_with_history(
         super::apply_retention_after_edit(cli, [target.revision()]);
     }
     let after_name = outcome.after.person_id.as_ref().and_then(|id| {
-        lib.people_lookup()
+        lib.people_lookup_for_ids([id])
             .ok()
             .map(|lookup| PersonLabel::receipt(&lookup, id))
     });
@@ -2376,6 +2396,11 @@ enum SavedEdit {
         speaker: SpeakerId,
         suffix: Option<Key>,
     },
+    Replaced {
+        count: u64,
+        word: String,
+        suffix: Option<Key>,
+    },
 }
 
 // Keep file and meeting read errors as specific as meeting_user_text_in,
@@ -2595,24 +2620,31 @@ impl Notice {
                 edit,
                 refresh_failed,
             } => {
+                let with_suffix = |mut text: String, suffix: Option<Key>| {
+                    if let Some(key) = suffix {
+                        text.push(' ');
+                        text.push_str(i18n::t_in(locale, key));
+                    }
+                    text
+                };
                 let saved = match edit {
                     SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
+                    SavedEdit::Replaced { count, suffix, .. } => with_suffix(
+                        i18n::plural_in(locale, i18n::PluralKey::MeetingReplaceSaved, *count),
+                        *suffix,
+                    ),
                     SavedEdit::Split {
                         time,
                         speaker,
                         suffix,
-                    } => {
-                        let mut text = i18n::fmt_in(
+                    } => with_suffix(
+                        i18n::fmt_in(
                             locale,
                             Key::MeetingVoiceSplit,
                             &[("time", time), ("voice", &label(*speaker))],
-                        );
-                        if let Some(key) = suffix {
-                            text.push(' ');
-                            text.push_str(i18n::t_in(locale, *key));
-                        }
-                        text
-                    }
+                        ),
+                        *suffix,
+                    ),
                 };
                 if *refresh_failed && let Some(error) = refresh {
                     i18n::fmt_in(
@@ -2735,6 +2767,7 @@ enum EditTarget {
     Title,
     Notes,
     Merge,
+    Replace,
     Tags,
     Line(Vec<u32>),
     Action(String),
@@ -3070,6 +3103,9 @@ pub struct MeetingView {
     find_index: Option<usize>,
     find_query: String,
     find_debounce: Option<Task<()>>,
+    replace_input: Entity<InputState>,
+    replace_whole_words: bool,
+    replacement: ops::TextReplacement,
     restore_place: Option<crate::state::MeetingPlace>,
     choose_initial_tab: bool,
     new_review_notes: usize,
@@ -3194,6 +3230,9 @@ impl MeetingView {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::MeetingTranscriptFindInTranscript, cx))
         });
+        let replace_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(Key::MeetingReplaceWith, cx))
+        });
         let shown_token = state.update(cx, |s, _| {
             s.meeting_view_shown(meeting_id.clone(), window.window_handle())
         });
@@ -3207,6 +3246,7 @@ impl MeetingView {
                     });
                 };
                 update(&this.find_input, Key::MeetingTranscriptFindInTranscript);
+                update(&this.replace_input, Key::MeetingReplaceWith);
                 update(&this.tag_input, Key::MeetingHeaderAddTag);
                 if let Some((input, _)) = &this.rename {
                     update(input, Key::MeetingHeaderTitle);
@@ -3238,6 +3278,12 @@ impl MeetingView {
                 InputEvent::Change => this.schedule_find(cx),
                 InputEvent::PressEnter { shift, .. } => this.step_find(!shift, cx),
                 _ => {}
+            }),
+            cx.subscribe(&replace_input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.update_replacement(cx);
+                    cx.notify();
+                }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.state_changed(window, cx)
@@ -3426,6 +3472,9 @@ impl MeetingView {
             find_hits: Vec::new(),
             find_index: None,
             find_query: String::new(),
+            replace_input,
+            replace_whole_words: true,
+            replacement: Default::default(),
             find_debounce: None,
             choose_initial_tab: restore_place.is_none(),
             restore_place,
@@ -3552,7 +3601,7 @@ impl MeetingView {
                 .focus_handle(cx)
                 .is_focused(window)
             || (self.tag_open && focused(&self.tag_input))
-            || (self.find_open && focused(&self.find_input))
+            || self.find_focused(window, cx)
             || self
                 .transcript_text_edit
                 .as_ref()
@@ -3979,6 +4028,7 @@ impl MeetingView {
                 return ReloadOutcome::IndexMetadataOnly {
                     neighbours,
                     library_tags,
+                    linked_actions: linked_actions(&lib, &id),
                 };
             }
             let full = (|| -> Result<MeetingData> {
@@ -4008,15 +4058,19 @@ impl MeetingView {
                 ReloadOutcome::IndexMetadataOnly {
                     neighbours,
                     library_tags,
+                    linked_actions,
                 } => {
                     if generation != view.load_generation {
                         return;
                     }
                     if let Some(data) = view.data.as_mut()
-                        && (data.neighbours != neighbours || data.library_tags != library_tags)
+                        && (data.neighbours != neighbours
+                            || data.library_tags != library_tags
+                            || data.linked_actions != linked_actions)
                     {
                         data.neighbours = neighbours;
                         data.library_tags = library_tags;
+                        data.linked_actions = linked_actions;
                         cx.notify();
                     }
                 }
@@ -5346,7 +5400,7 @@ impl MeetingView {
             if follow
                 && self.following_transcript
                 && self.naming.is_none()
-                && !self.find_input.read(cx).focus_handle(cx).is_focused(window)
+                && !self.find_focused(window, cx)
                 && let Some(ix) = line
             {
                 self.reveal_transcript_line(ix);
@@ -6680,9 +6734,7 @@ impl MeetingView {
 
     fn cancel_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let transcript_visible = self.transcript_visible();
-        let find_focused = self.find_open
-            && transcript_visible
-            && self.find_input.read(cx).focus_handle(cx).is_focused(window);
+        let find_focused = transcript_visible && self.find_focused(window, cx);
         if self
             .transcript_text_edit
             .as_ref()
@@ -10717,6 +10769,48 @@ mod tests {
         .unwrap();
         assert!(!queued);
         assert!(refresh_jobs(&lib).is_empty());
+    }
+
+    /// The receipt names everyone it mentions, also the other person whom the captions
+    /// identified in a separated voice.
+    #[test]
+    fn a_naming_receipt_names_the_person_of_a_separated_voice() {
+        use broscribe_core::schema::VoiceprintKind;
+        let ana = Person::new(PersonId::random(), "Synthetic Ana");
+        let bia = Person::new(PersonId::random(), "Synthetic Bia");
+        // S3, merged into S1, was named Ana by the captions.
+        let mut m = grouped(GroupOrigin::User);
+        let s3 = m.speaker_mut(sid(3)).unwrap();
+        s3.assignment = Assignment::Auto;
+        s3.person_id = Some(ana.id.clone());
+        let (_dir, lib) = library_with(&m);
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_person(&bia)
+        })
+        .unwrap();
+        fixtures::confirmed_in(&lib, &ana.id, &m.id);
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&ana.id)?;
+            let source = &mut prints.embeddings[0].source;
+            source.kind = VoiceprintKind::Captions;
+            source.set_speaker(&m, sid(3));
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+
+        let fence = SpeakerFence::of(&m);
+        let naming =
+            name_speaker_and_queue(&lib, &m.id, sid(1), bia.id.as_str(), MODEL, &fence).unwrap();
+        assert_eq!(naming.person_name, PersonLabel::Name(bia.name));
+        assert_eq!(
+            naming.separated,
+            [(
+                sid(3),
+                ops::SeparationReason::Captions,
+                PersonLabel::Name(ana.name)
+            )]
+        );
     }
 
     #[test]
@@ -17864,6 +17958,128 @@ mod lane_tests {
             view.cancel_transcript_text_edit(window, cx)
         });
         assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
+    }
+
+    #[gpui::test]
+    fn replace_all_writes_what_it_counted_and_leaves_unsaved_line_text(cx: &mut TestAppContext) {
+        let said = [
+            "Acron ships. An acron!",
+            "Call ACRON.",
+            "Acrons wait for Acron.",
+        ];
+        let (meeting, visual, _app, lib, s, dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+            for (segment, text) in meeting.segments.iter_mut().zip(said) {
+                segment.text = text.into();
+            }
+        });
+        let saved = || {
+            let segments = lib.load_meeting(&s.meeting).unwrap().segments;
+            segments.into_iter().take(3).map(|segment| segment.text)
+        };
+        let counted = |visual: &mut VisualTestContext| {
+            meeting.read_with(visual, |view, _| {
+                (view.replacement.replaced, view.replacement.skipped)
+            })
+        };
+        fixture::type_in_line(&meeting, visual, 1, "Call Acorn now.");
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_find(window, cx);
+            for (input, text) in [(&view.find_input, "acron"), (&view.replace_input, "Acorn")] {
+                input.update(cx, |input, cx| input.replace_all(text, window, cx));
+            }
+        });
+        visual.executor().advance_clock(Duration::from_millis(150));
+        visual.run_until_parked();
+        assert_eq!(counted(visual), (3, 1));
+
+        // A click before Find catches up with its field writes nothing.
+        for find in ["call", "acron"] {
+            meeting.update_in(visual, |view, window, cx| {
+                let input = view.find_input.clone();
+                input.update(cx, |input, cx| input.set_value(find, window, cx));
+                view.replace_all(window, cx);
+                assert!(view.busy.is_none());
+            });
+        }
+        assert_eq!(counted(visual), (3, 1));
+
+        fixture::click_meeting_control(visual, "replace-all");
+        visual.run_until_parked();
+        assert!(saved().eq(["Acorn ships. An Acorn!", said[1], "Acrons wait for Acorn."]));
+        meeting.update_in(visual, |view, _, cx| {
+            let edit = view.transcript_text_edit.as_ref().unwrap();
+            assert_eq!(edit.textarea.read(cx).value().as_str(), "Call Acorn now.");
+            assert_eq!(view.undo_edits.len(), 1);
+            let notice = &view.edit_status[&EditTarget::Replace];
+            assert_eq!(view.notice_text(notice, cx), "Replaced 3 matches.");
+            // Closing the editor without Save or Cancel keeps its text and its line.
+            view.set_tab(MeetingTab::Overview, cx);
+            view.set_tab(MeetingTab::Transcript, cx);
+            view.update_find(cx);
+            assert!(view.transcript_text_edit.is_none() && view.line_text_unsaved(cx));
+        });
+        assert_eq!(counted(visual), (0, 1));
+
+        // The new word reaches the Word list, and never a command line. Only
+        // an addition is announced.
+        for (added, said) in [(0, "Replaced 3 matches."), (1, "Word added.")] {
+            fixture::reply(dir.path(), json!({ "words_added": added }));
+            fixture::click_meeting_control(visual, "replace-add-word");
+            visual.run_until_parked();
+            meeting.read_with(visual, |view, cx| {
+                let notice = &view.edit_status[&EditTarget::Replace];
+                assert_eq!(view.notice_text(notice, cx), said);
+            });
+        }
+        let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+        assert!(
+            args.contains("setup --non-interactive --words-file"),
+            "{args}"
+        );
+        assert!(!args.contains("Acorn"), "{args}");
+
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx)
+        });
+        visual.run_until_parked();
+        assert!(saved().eq(said));
+        assert!(meeting.read_with(visual, |view, cx| view.line_text_unsaved(cx)));
+        fixture::click_meeting_control(visual, "line-draft-discard-0");
+        assert_eq!(counted(visual), (4, 0));
+
+        meeting.update_in(visual, |view, window, cx| {
+            view.replace_input.focus_handle(cx).focus(window, cx)
+        });
+        // The CLI corrects another line after the count: nothing is written.
+        meeting.update_in(visual, |view, window, cx| {
+            let input = view.find_input.clone();
+            input.update(cx, |input, cx| input.set_value("acrons", window, cx));
+            view.update_find(cx);
+        });
+        assert_eq!(counted(visual), (1, 0));
+        let first = &lib.load_meeting(&s.meeting).unwrap().segments[0];
+        let edit = ops::SegmentTextEdit {
+            fingerprint: ops::segment_fingerprint(first),
+            text: "Acron sails.".into(),
+        };
+        ops::with_index(&lib, |tx, index| {
+            ops::edit_transcript_text(tx, index, &s.meeting, &[edit], None, None)
+        })
+        .unwrap();
+        fixture::click_meeting_control(visual, "replace-all");
+        visual.run_until_parked();
+        assert!(saved().eq(["Acron sails.", said[1], said[2]]));
+        assert_eq!(counted(visual), (1, 0));
+
+        meeting.update(visual, |view, cx| {
+            let changed = Notice::Failure(Key::MeetingReplaceChanged);
+            assert_eq!(view.edit_status[&EditTarget::Replace], changed);
+            assert_eq!(view.replace_reason(cx), Key::MeetingReplaceNone);
+            view.find_query = "acron,".into();
+            assert_eq!(view.replace_reason(cx), Key::MeetingReplaceRule);
+        });
+        visual.simulate_keystrokes("escape");
+        assert!(!meeting.read_with(visual, |view, _| view.find_open));
     }
 
     #[gpui::test]

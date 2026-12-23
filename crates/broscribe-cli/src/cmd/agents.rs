@@ -3,7 +3,7 @@
 //! `mcp enable|disable|status` (the `[mcp] enabled` gate plus registration
 //! with detected agent CLIs through their own `mcp add` / `mcp remove`).
 //!
-//! Agents come from `assets/agents.toml`. The skill's canonical copy is
+//! Agents come from [`broscribe_core::agents`]. The skill's canonical copy is
 //! `~/.agents/skills/broscribe`; every other agent's skill folder is a
 //! directory link to it ([`DirLink`]: a symlink, or an NTFS junction on
 //! Windows), or a marked copy where no link can be made.
@@ -21,9 +21,9 @@
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
+use broscribe_core::agents::{AgentSpec, registry};
 use broscribe_core::config::{Config, McpToolsConfig, McpToolsPreset};
 use broscribe_core::lock::AgentsLock;
 use broscribe_core::{Error, Result};
@@ -43,47 +43,12 @@ use crate::{AgentEnv, Ctx};
 /// The line that marks a `SKILL.md` as written by BroScribe.
 pub(crate) const MARKER: &str = "<!-- broscribe-skill: managed -->";
 const SKILL_TEMPLATE: &str = include_str!("../../assets/skill/SKILL.md");
-const AGENTS_TOML: &str = include_str!("../../assets/agents.toml");
 /// The canonical skill folder, relative to the home folder.
 const CANONICAL_SKILL: &str = ".agents/skills/broscribe";
 /// Time allowed for one vendor `mcp add` / `mcp remove`.
 const VENDOR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest vendor message kept in a result.
 const MESSAGE_MAX: usize = 300;
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Registry {
-    agent: Vec<AgentSpec>,
-}
-
-/// One `[[agent]]` of `assets/agents.toml`.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AgentSpec {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub binaries: Vec<String>,
-    #[serde(default)]
-    pub dirs: Vec<String>,
-    /// Global skill folder, relative to the home folder.
-    pub skill: String,
-    /// `mcp add` argv after the binary; `{cli}` is this CLI's path.
-    pub mcp_add: Option<Vec<String>>,
-    pub mcp_remove: Option<Vec<String>>,
-}
-
-/// The agents BroScribe knows, in report order.
-pub(crate) fn registry() -> &'static [AgentSpec] {
-    static REGISTRY: OnceLock<Vec<AgentSpec>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        // Embedded and checked by `the_agent_registry_is_valid`.
-        toml::from_str::<Registry>(AGENTS_TOML)
-            .map(|r| r.agent)
-            .unwrap_or_default()
-    })
-}
 
 /// A relative path from `agents.toml` (`/`-separated) under `home`.
 fn under(home: &Path, rel: &str) -> PathBuf {
@@ -1658,8 +1623,6 @@ mod tests {
 
     #[test]
     fn the_agent_registry_is_valid() {
-        let parsed: Registry = toml::from_str(AGENTS_TOML).unwrap();
-        assert_eq!(parsed.agent.len(), registry().len());
         let ids: Vec<&str> = registry().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,

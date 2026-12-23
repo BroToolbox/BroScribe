@@ -37,10 +37,31 @@ note = "Bluetooth speaker"
 output_transport = ["bluetooth", "bluetooth_le"]
 output_name_contains = ["speaker", "soundbar", "soundlink", "homepod"]
 
+# Linux names a sound card's shared output after every port it can use, joined
+# with " + " ("Speaker + Headphones + Headset"). It does not say which one is
+# in use, so assume speakers.
+[[rule]]
+setup = "speakers_mic"
+note = "one Linux output shared by speakers and other ports"
+output_name_contains = ["speaker + ", "speakers + ", " + speaker"]
+
+# Asked before "speaker": Windows names most outputs "Speakers (<product>)".
+[[rule]]
+setup = "headphones"
+note = "headset by product name"
+output_name_contains = ["headset", "airpods", "earpods", "buds", "earphone"]
+
+# Some Windows drivers name a shared output "Speakers / Headphones": any other
+# mention of speakers counts as well.
+[[rule]]
+setup = "speakers_mic"
+note = "speakers, also when they share the output with headphones"
+output_name_contains = ["speaker"]
+
 [[rule]]
 setup = "headphones"
 note = "headphones by name"
-output_name_contains = ["headphone", "headset", "airpods", "earpods", "buds", "earphone"]
+output_name_contains = ["headphone"]
 
 [[rule]]
 setup = "headphones"

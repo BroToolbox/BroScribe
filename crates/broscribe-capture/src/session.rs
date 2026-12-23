@@ -1870,6 +1870,42 @@ mod tests {
         assert!(pinned_input(&mic, None).is_none());
     }
 
+    /// v0.6.0 offered cpal's PipeWire stand-ins as microphones. A pin on the
+    /// output monitor still opens it, and one on the default input still means
+    /// the default, whether or not PipeWire says which device that is.
+    #[test]
+    fn a_pin_on_a_pipewire_stand_in_keeps_its_source() {
+        use broscribe_platform::devices::{default_device_id, lists_device};
+        let ids = [
+            "pipewire:sink_default",
+            "pipewire:input_default",
+            "pipewire:usb-mic",
+        ]
+        .map(String::from);
+        for (node, default_pin) in [
+            (Some("usb-mic"), None),
+            (None, Some("pipewire:input_default")),
+        ] {
+            let default = default_device_id(&ids, node, Some(ids[1].clone()));
+            let mut mic = FakeMicCapture::new(16_000);
+            mic.devices = ids
+                .iter()
+                .map(|id| (id, default.as_ref() == Some(id)))
+                .filter(|(id, is_default)| lists_device(id, *is_default))
+                .map(|(id, is_default)| AudioDevice {
+                    id: id.clone(),
+                    name: id.clone(),
+                    is_default,
+                    sample_rates: vec![48_000],
+                })
+                .collect();
+            let monitor = pinned_input(&mic, Some("pipewire:sink_default")).unwrap();
+            assert!(!monitor.is_default);
+            let opened = pinned_input(&mic, Some("pipewire:input_default")).map(|d| d.id);
+            assert_eq!(opened.as_deref(), default_pin);
+        }
+    }
+
     struct PartlyListedMic {
         inner: Arc<FakeMicCapture>,
         all_bad: bool,

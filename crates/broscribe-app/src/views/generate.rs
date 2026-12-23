@@ -350,11 +350,6 @@ pub fn model_cache_key(provider: &str, config: &Config) -> ModelCacheKey {
     (provider.to_owned(), entry)
 }
 
-/// Fingerprint of every provider's config (a change re-lists providers).
-pub(crate) fn providers_fingerprint(config: &Config) -> String {
-    serde_json::to_string(&config.providers).unwrap_or_default()
-}
-
 /// The provider's configured model, if any.
 fn configured_model<'a>(config: &'a Config, provider: &str) -> Option<&'a str> {
     config
@@ -743,7 +738,7 @@ pub struct GeneratePanel {
     providers: Option<std::result::Result<Vec<ProviderRow>, CliError>>,
     providers_loading: bool,
     providers_generation: u64,
-    seen_providers: String,
+    seen_providers: u64,
     provider: Option<String>,
     choice: Option<ModelChoice>,
     pending_choice: Option<ModelChoice>,
@@ -854,7 +849,7 @@ impl GeneratePanel {
                 }
             }),
         ];
-        let seen_providers = providers_fingerprint(state.read(cx).config());
+        let seen_providers = state.read(cx).providers_revision();
         Self {
             state,
             meeting_id,
@@ -1755,9 +1750,9 @@ impl GeneratePanel {
     }
 
     fn state_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let fingerprint = providers_fingerprint(self.state.read(cx).config());
-        if fingerprint != self.seen_providers {
-            self.seen_providers = fingerprint;
+        let providers = self.state.read(cx).providers_revision();
+        if providers != self.seen_providers {
+            self.seen_providers = providers;
             self.seen_model_revision = self.provider.as_ref().map(|p| self.model_revisions(p, cx));
             self.models.invalidate();
             if self.providers.is_some() || self.providers_loading {

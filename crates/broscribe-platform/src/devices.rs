@@ -91,11 +91,6 @@ pub trait DeviceInfo: Send + Sync {
     /// Every input and output device.
     fn devices(&self) -> Result<Vec<DeviceDetails>>;
 
-    /// The system's default input device.
-    fn default_input(&self) -> Result<Option<DeviceDetails>> {
-        Ok(self.devices()?.into_iter().find(|d| d.is_default_input))
-    }
-
     /// The system's default output device.
     fn default_output(&self) -> Result<Option<DeviceDetails>> {
         Ok(self.devices()?.into_iter().find(|d| d.is_default_output))
@@ -114,6 +109,61 @@ pub trait DeviceInfo: Send + Sync {
             "capture permission request".into(),
         ))
     }
+}
+
+/// Whether both identifiers name real hardware. cpal answers with constant
+/// names for "whatever the default is now" on PipeWire and ALSA, and calls
+/// every PipeWire node without a name `unknown`, so nothing measured on one
+/// device may be saved or reused under them.
+pub fn is_known_pair(input: &str, output: &str) -> bool {
+    ![input, output].into_iter().any(|id| {
+        matches!(
+            id,
+            "pipewire:input_default"
+                | "pipewire:output_default"
+                | "pipewire:sink_default"
+                | "pipewire:unknown"
+                | "alsa:default"
+        )
+    })
+}
+
+/// Whether a device list shows `id`. PipeWire's stand-ins for the default
+/// devices are left out once the real ones are known, since a pin on one means
+/// the default anyway. `sink_default` stays: it is another source (what the
+/// speakers play), and a pin on it must never open a microphone instead.
+pub fn lists_device(id: &str, is_default: bool) -> bool {
+    is_default || !matches!(id, "pipewire:input_default" | "pipewire:output_default")
+}
+
+/// The microphone `mic` (`None`: the default input) and the default output,
+/// out of one listing, so a change between two reads never mixes two pairs.
+pub fn recording_pair(
+    devices: &[DeviceDetails],
+    mic: Option<&str>,
+) -> (Option<DeviceDetails>, Option<DeviceDetails>) {
+    let input = devices.iter().find(|d| match mic {
+        Some(id) => d.id == id && d.input_channels > 0,
+        None => d.is_default_input,
+    });
+    let output = devices.iter().find(|d| d.is_default_output);
+    (input.cloned(), output.cloned())
+}
+
+/// The identifier of the default device: the `listed` one PipeWire names
+/// (`node`), or cpal's `stand_in` when it names none of them.
+pub fn default_device_id(
+    listed: &[String],
+    node: Option<&str>,
+    stand_in: Option<String>,
+) -> Option<String> {
+    node.and_then(|node| {
+        listed
+            .iter()
+            .find(|id| id.strip_prefix("pipewire:") == Some(node))
+    })
+    .cloned()
+    .or(stand_in)
 }
 
 /// Reads each device a backend listed, keeping the readable ones (NA28).
@@ -252,6 +302,26 @@ mod tests {
     }
 
     #[test]
+    fn the_default_is_the_node_pipewire_names_while_it_is_listed() {
+        let listed = [
+            "pipewire:input_default",
+            "pipewire:usb-mic",
+            "pipewire:speakers",
+        ]
+        .map(String::from);
+        let default = |node| default_device_id(&listed, node, Some(listed[0].clone())).unwrap();
+        let known = |node| is_known_pair(&default(node), "pipewire:speakers");
+        assert_eq!(default(Some("usb-mic")), "pipewire:usb-mic");
+        assert!(known(Some("usb-mic")));
+        // Unplugged since, or no metadata: cpal's answer, which names nothing.
+        assert!(!known(Some("gone")) && !known(None));
+        for id in ["alsa:default", "pipewire:sink_default", "pipewire:unknown"] {
+            assert!(!is_known_pair(id, "pipewire:speakers"), "{id}");
+        }
+        assert_eq!(default_device_id(&listed, None, None), None);
+    }
+
+    #[test]
     fn an_unreadable_microphone_never_hides_the_pin_or_the_default() {
         let listed = mics(&[
             Slot::Mic("built-in", true),
@@ -310,8 +380,9 @@ mod tests {
             )
             .unwrap(),
         );
-        assert_eq!(info.default_input().unwrap().unwrap().id, "mic");
-        assert_eq!(info.default_output().unwrap().unwrap().id, "headset");
+        let (mic, headset) = recording_pair(&info.devices().unwrap(), None);
+        assert_eq!(mic.unwrap().id, "mic");
+        assert_eq!(headset.unwrap().id, "headset");
         assert!(collect_devices("audio devices", [("bad", true)], read).is_err());
     }
 
@@ -321,7 +392,7 @@ mod tests {
         headset.nominal_rate = 16_000;
         let mic = FakeDeviceInfo::device("mic", DeviceTransport::BuiltIn, true, false);
         let info = FakeDeviceInfo::new(vec![mic.clone(), headset.clone()]);
-        assert_eq!(info.default_input().unwrap(), Some(mic));
+        assert_eq!(recording_pair(&info.devices().unwrap(), None).0, Some(mic));
         assert_eq!(info.default_output().unwrap(), Some(headset.clone()));
         assert!(headset.is_bluetooth_call_profile());
         headset.nominal_rate = 48_000;

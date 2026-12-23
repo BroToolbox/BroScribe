@@ -15,6 +15,7 @@
 
 use std::fmt::Write as _;
 
+use crate::ops::SegmentAttribution;
 use crate::render::{NameStyle, PeopleLookup, turn_for};
 use crate::schema::{Meeting, Segment};
 
@@ -211,12 +212,15 @@ fn cues_of(label: &str, words: Vec<Token>) -> Vec<Cue> {
 }
 
 /// The SubRip document of `meeting`'s transcript; empty without lines.
-pub(super) fn render(meeting: &Meeting, people: &PeopleLookup) -> String {
-    let attribution = crate::ops::effective_attribution(meeting);
+pub(super) fn render(
+    meeting: &Meeting,
+    attribution: &[SegmentAttribution],
+    people: &PeopleLookup,
+) -> String {
     let mut segments: Vec<_> = meeting
         .segments
         .iter()
-        .zip(&attribution)
+        .zip(attribution)
         .filter(|(s, _)| !s.text.trim().is_empty())
         .collect();
     segments.sort_by(|a, b| {

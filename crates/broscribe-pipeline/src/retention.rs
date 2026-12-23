@@ -751,22 +751,14 @@ fn apply_with(
         .collect();
     let strict = !matches!(config.retention, Retention::KeepForever);
     let mut first_error = None;
-    let with_segments = matches!(
-        source,
-        PolicySource::Published(..)
-            | PolicySource::Confirmed {
-                publications: Some(_),
-                ..
-            }
-    );
     let mut candidates = candidates(
         lib,
         opts.meetings.as_deref(),
-        with_segments,
+        source,
         &mut report.unreadable,
     )?
     .into_iter();
-    while let Some(candidate) = candidates.next() {
+    while let Some((candidate, accepted)) = candidates.next() {
         let target = candidate.target();
         // Each meeting is planned, committed and reported on its own: one
         // whose removal is pending keeps everything of it; the others go on.
@@ -775,7 +767,7 @@ fn apply_with(
         let outcome = (|| -> Result<()> {
             let decision = match candidate {
                 Candidate::Meeting(dir, mut meeting) => {
-                    if !source.accepts(&meeting)? {
+                    if !accepted? {
                         return Ok(());
                     }
                     report.checked += 1;
@@ -878,7 +870,7 @@ fn apply_with(
                 if (!scheduled || planned) && (!progress.attempted || no_removal_attempt(&e)) {
                     targets.insert(target.key());
                 }
-                targets.extend(candidates.by_ref().filter_map(|candidate| {
+                targets.extend(candidates.by_ref().filter_map(|(candidate, _)| {
                     let target = candidate.target();
                     if scheduled {
                         let Candidate::Meeting(dir, meeting) = candidate else {
@@ -1384,7 +1376,7 @@ pub fn explain(
 ) -> Result<RetentionExplanation> {
     let now = now.unwrap_or_else(schema::now);
     let mut out = RetentionExplanation::default();
-    let candidates = candidates(lib, meetings, false, &mut out.unreadable)?;
+    let candidates = candidates(lib, meetings, PolicySource::Snapshot, &mut out.unreadable)?;
     let queue = Queue::open_existing(lib.root())?;
     if let Some(queue) = &queue {
         out.unreadable_jobs = queue.snapshot()?.invalid.len();
@@ -1397,7 +1389,7 @@ pub fn explain(
         at,
         PlanPurpose::StorageRule,
     );
-    for candidate in candidates {
+    for (candidate, _) in candidates {
         out.meetings.push(match candidate {
             Candidate::Meeting(dir, meeting) => planner
                 .plan_meeting(config, dir, *meeting, true)
@@ -1551,19 +1543,28 @@ impl Candidate {
 /// folder whose `meeting.json` cannot be read is a candidate too when its
 /// name gives its meeting ID (its removal is pending: R20A-3); the others
 /// are counted in `unreadable`. Only a failure to list the library itself
-/// stops the run.
+/// stops the run. Each comes with whether `source` accepts the transcript
+/// read here, never with the transcript: only one is in memory at a time.
 fn candidates(
     lib: &Library,
     only: Option<&[MeetingId]>,
-    with_segments: bool,
+    source: PolicySource<'_>,
     unreadable: &mut usize,
-) -> Result<Vec<Candidate>> {
+) -> Result<Vec<(Candidate, Result<bool>)>> {
+    let published = matches!(
+        source,
+        PolicySource::Published(..)
+            | PolicySource::Confirmed {
+                publications: Some(_),
+                ..
+            }
+    );
     let mut skipped = Vec::new();
     let dirs = lib.scan_meeting_folders(&mut skipped)?;
     *unreadable += skipped.len();
     let scope = only.map(|ids| ids.iter().collect::<BTreeSet<_>>());
     let mut positions = BTreeMap::new();
-    let mut groups = Vec::<(_, Vec<_>)>::with_capacity(dirs.len());
+    let mut groups = Vec::<(_, Vec<_>, _)>::with_capacity(dirs.len());
     for dir in dirs {
         let id = lifecycle::meeting_id_of_folder(&dir);
         if let Some(scope) = &scope
@@ -1571,8 +1572,15 @@ fn candidates(
         {
             continue;
         }
-        let loaded = if with_segments {
-            lib.load_meeting_candidate(&dir)
+        let mut accepted = Ok(true);
+        let loaded = if published {
+            lib.load_meeting_candidate(&dir).map(|found| {
+                found.map(|mut meeting| {
+                    accepted = source.accepts(&meeting);
+                    meeting.strip_segments();
+                    meeting
+                })
+            })
         } else {
             lib.load_meeting_candidate_without_segments(&dir)
         };
@@ -1588,14 +1596,18 @@ fn candidates(
             },
         };
         let index = *positions.entry(id.clone()).or_insert_with(|| {
-            groups.push((id, Vec::new()));
+            groups.push((id, Vec::new(), Ok(true)));
             groups.len() - 1
         });
         groups[index].1.push((dir, meeting));
+        // Asked only of a meeting with one folder: more are blocked.
+        groups[index].2 = accepted;
     }
     Ok(groups
         .into_iter()
-        .filter_map(|(id, folders)| Candidate::from_folders(id, folders))
+        .filter_map(|(id, folders, accepted)| {
+            Some((Candidate::from_folders(id, folders)?, accepted))
+        })
         .collect())
 }
 
@@ -3392,6 +3404,155 @@ mod tests {
         assert_eq!(report.deleted[0].meeting_id, current);
         assert!(audio(&fx, &changed).is_file());
         assert!(!audio(&fx, &current).exists());
+    }
+
+    /// Three published meetings, all due at once: the fixture, its data folder, the
+    /// meetings and the transcripts they were published with.
+    fn three_published() -> (Fixture, PathBuf, [MeetingId; 3], Vec<TranscriptRevision>) {
+        let mut fx = Fixture::new();
+        let ids = [0, 1, 2].map(|i| import(&fx, &format!("p{i}.wav"), i, Handling::Copy, None));
+        let revisions = ids
+            .iter()
+            .map(|id| TranscriptRevision::capture(&fx.lib.load_meeting(id).unwrap()).unwrap())
+            .collect();
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let data = fx.input.join("data");
+        fx.config.save(&data).unwrap();
+        (fx, data, ids, revisions)
+    }
+
+    /// A large import never has all its transcripts in memory: the listing keeps only
+    /// whether each still is the published one.
+    #[test]
+    fn published_meetings_are_listed_without_their_transcripts() {
+        let (fx, data, ids, revisions) = three_published();
+        edit(&fx, &ids[1], |meeting| {
+            meeting.segments[0].text = "A revised synthetic transcript.".into();
+        });
+        let targets: Vec<_> = revisions
+            .iter()
+            .filter_map(TranscriptRevision::retention_target)
+            .collect();
+        let listed: Vec<_> = candidates(
+            &fx.lib,
+            Some(&ids),
+            PolicySource::Published(&data, &targets),
+            &mut 0,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(candidate, accepted)| match candidate {
+            Candidate::Meeting(_, meeting) => (meeting.segments.len(), accepted.unwrap()),
+            Candidate::Blocked(_) => panic!("readable"),
+        })
+        .collect();
+        assert_eq!(listed, [(0, true), (0, false), (0, true)]);
+    }
+
+    /// An approved recording whose transcript changed, or whose meeting vanished, after
+    /// the run began stops the run: what comes after it is not deleted.
+    #[test]
+    fn a_target_changed_during_a_confirmed_run_stops_it() {
+        for vanish in [false, true] {
+            let (fx, data, ids, revisions) = three_published();
+            let [first, second, third] = &ids;
+            let preview = confirmation(
+                &fx.lib,
+                &fx.config,
+                &fx.probe,
+                &RetentionOptions {
+                    meetings: Some(ids.to_vec()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(preview.label.deleted.len(), 3);
+            let (lib, changed) = (fx.lib.clone(), second.clone());
+            AFTER_MEETING_COMMIT.set(Some(Box::new(move || {
+                if vanish {
+                    fs::remove_dir_all(lib.meeting_dir(&changed).unwrap()).unwrap();
+                    return;
+                }
+                lib.write(|tx| {
+                    tx.update_meeting(&changed, |meeting| {
+                        meeting.segments[0].text = "A revised synthetic transcript.".into();
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            })));
+            let report = apply_confirmed_publications(
+                &fx.lib,
+                &data,
+                &fx.probe,
+                &revisions,
+                &fx.input.join("cache"),
+                &PublicationConfirmation {
+                    scope: ids.to_vec(),
+                    token: preview.token,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.deleted.len(), 1, "{report:?}");
+            assert_eq!(&report.deleted[0].meeting_id, first);
+            assert_eq!(
+                report.interruption,
+                Some(Interruption {
+                    reason: StopReason::TargetChanged,
+                    changed_target: Some(Target::Recording(second.clone()).key()),
+                    untouched_targets: vec![Target::Recording(third.clone()).key()],
+                }),
+                "vanish={vanish}"
+            );
+            assert!(audio(&fx, third).is_file());
+            assert!(vanish || audio(&fx, second).is_file());
+        }
+    }
+
+    /// A record that becomes unreadable during an unconfirmed run waits in Activity and
+    /// holds nobody else up; repaired, the next run finishes it.
+    #[test]
+    fn a_record_damaged_during_a_published_run_is_requested_again() {
+        let (fx, data, ids, revisions) = three_published();
+        let [first, second, third] = &ids;
+        let record = fx
+            .lib
+            .meeting_dir(second)
+            .unwrap()
+            .join(paths::MEETING_JSON);
+        let good = fs::read(&record).unwrap();
+        let damaged = record.clone();
+        AFTER_MEETING_COMMIT.set(Some(Box::new(move || {
+            fs::write(&damaged, b"{ not json").unwrap();
+        })));
+        let apply = || {
+            apply_publications(
+                &fx.lib,
+                &data,
+                &fx.probe,
+                &revisions,
+                &fx.input.join("cache"),
+            )
+            .unwrap()
+        };
+        let report = apply();
+        assert_eq!(report.interruption, None, "{report:?}");
+        let deleted: Vec<_> = report.deleted.iter().map(|d| &d.meeting_id).collect();
+        assert_eq!(deleted, [first, third]);
+        let pending: Vec<_> = cleanup::pending_entries(fx.lib.root())
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.target)
+            .collect();
+        assert_eq!(pending, [Target::Recording(second.clone())]);
+
+        fs::write(&record, &good).unwrap();
+        assert!(audio(&fx, second).is_file());
+        assert_eq!(&apply().deleted[0].meeting_id, second);
+        assert!(cleanup::pending_entries(fx.lib.root()).unwrap().is_empty());
+        assert!(!audio(&fx, second).exists());
     }
 
     #[test]
