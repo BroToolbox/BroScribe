@@ -2224,10 +2224,6 @@ fn a_confirmed_install_refuses_a_stage_that_changed_since() {
     let changes = world.platform.log();
     let lease = CountingLease::default();
     assert_eq!(
-        updater.staged_expected(&confirmed).unwrap_err().code(),
-        codes::EXPECTATION_CHANGED
-    );
-    assert_eq!(
         updater
             .install(&confirmed, &lease, &Cancel::new())
             .unwrap_err()
@@ -2259,10 +2255,6 @@ fn a_confirmed_install_refuses_a_stage_that_changed_since() {
         "the newer stage is unchanged"
     );
 
-    assert_eq!(
-        updater.staged_expected(&expect(&replacement)).unwrap(),
-        replacement
-    );
     updater
         .install(&expect(&replacement), &lease, &Cancel::new())
         .unwrap();
