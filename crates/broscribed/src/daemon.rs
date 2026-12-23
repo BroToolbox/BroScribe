@@ -616,12 +616,8 @@ impl Shared {
                 elapsed_s: st.elapsed_s,
                 language: st.language,
                 app: a.app.clone(),
-                title: a
-                    .calendar_title
-                    .as_ref()
-                    .filter(|_| !a.title_typed)
-                    .or(a.title.as_ref())
-                    .cloned(),
+                title: a.title.clone(),
+                calendar_title: a.calendar_title.clone().filter(|_| !a.title_typed),
                 setup: st.setup,
                 participants: st.participants,
                 observed_roster: a.observed_roster.clone(),
@@ -2703,9 +2699,8 @@ fn refresh_session_title(s: &Shared, session_id: &str) -> Result<Value, IpcError
             .filter(|a| a.handle.session_id() == session_id)
         {
             active.title.clone_from(&latest);
-            active.title_typed |= lifecycle::recording_title(&s.lib, &dir, session_id)
-                .0
-                .is_some();
+            // Only an edit of the title is ever followed by a refresh.
+            active.title_typed = true;
             known = true;
         }
         if let Some(stopped) = lock(&s.stopped)
@@ -8222,11 +8217,13 @@ pub(crate) mod tests {
             .unwrap();
         let shown = || {
             crate::integrations::snapshot_calendar(&d.shared).unwrap();
-            d.state().recording.unwrap().title.unwrap()
+            let recording = d.state().recording.unwrap();
+            recording.shown_title().unwrap().to_owned()
         };
         assert_eq!(shown(), "Synthetic sync");
         let recording = d.state().recording.unwrap();
         assert!(recording.expected_roster.is_empty());
+        assert_eq!(recording.title.as_deref(), Some("Synthetic call window"));
 
         let events = std::mem::take(&mut *lock(&calendar.0));
         assert_eq!(shown(), "Synthetic call window");

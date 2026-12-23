@@ -754,7 +754,7 @@ impl StatusSources {
         let recording = daemon.panel.recording.as_ref();
         let recording_name = recording.and_then(|r| {
             let app_name = r.auto_stop.app.as_ref().map(|app| app.app_name.as_str());
-            [r.title.as_deref(), app_name.or(r.app.as_deref())]
+            [r.shown_title(), app_name.or(r.app.as_deref())]
                 .into_iter()
                 .flatten()
                 .find(|name| !name.trim().is_empty())

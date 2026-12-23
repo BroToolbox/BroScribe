@@ -942,9 +942,13 @@ pub struct RecordingState {
     pub elapsed_s: f64,
     pub language: Option<String>,
     pub app: Option<String>,
-    /// The title to show now: the user's own, else the matching calendar
-    /// event's, else the call window's.
+    /// The recording's own title: the user's, the one it was started with,
+    /// or the call window's.
     pub title: Option<String>,
+    /// The title of the calendar event this recording matches now, unless
+    /// the user typed one: shown in place of `title`, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_title: Option<String>,
     /// Detected or chosen audio setup (design §5).
     pub setup: Option<String>,
     /// User-confirmed library person IDs, restored on subscription/reconnect.
@@ -979,6 +983,13 @@ pub struct RecordingState {
     /// whenever a new incarnation is issued. Never call evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader_health: Option<broscribe_readers::ReaderHealth>,
+}
+
+impl RecordingState {
+    /// The title to show while it records.
+    pub fn shown_title(&self) -> Option<&str> {
+        self.calendar_title.as_deref().or(self.title.as_deref())
+    }
 }
 
 /// A note or bookmark accepted by the active capture journal.

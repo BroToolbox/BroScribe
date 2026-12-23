@@ -981,16 +981,17 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
     write_result.map(|_| ())
 }
 
-/// The one calendar event a recording running from `start` to `now` matches.
+/// The one calendar event a recording running from `start` to `now` matches,
+/// ranked over at least its first 15 minutes: until then the overlap so far
+/// favours a meeting that is just ending over the one about to start.
 fn matching_event<'a>(
     cache: &'a broscribe_integrations::CalendarCache,
     start: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     app: Option<&str>,
 ) -> Option<&'a broscribe_integrations::CalendarEvent> {
-    let events = cache
-        .match_recording(start, now.max(start), None, app)
-        .ok()??;
+    let end = now.max(start + chrono::TimeDelta::minutes(15));
+    let events = cache.match_recording(start, end, None, app).ok()??;
     events.first().copied()
 }
 
@@ -4854,6 +4855,20 @@ mod tests {
             ))
             .is_empty()
         );
+        // Joined a minute early, the next meeting is matched, not the one ending.
+        let ending = cache.events[0].clone();
+        let next = broscribe_integrations::CalendarEvent {
+            id: "next".into(),
+            start: ending.end,
+            end: ending.end + chrono::Duration::hours(1),
+            ..ending.clone()
+        };
+        let early = next.start - chrono::Duration::minutes(1);
+        let both = broscribe_integrations::CalendarCache {
+            events: vec![ending, next],
+        };
+        let matched = matching_event(&both, early, early + chrono::Duration::seconds(30), None);
+        assert_eq!(matched.unwrap().id, "next");
     }
 
     #[test]

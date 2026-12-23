@@ -722,7 +722,7 @@ impl PanelModel {
     pub fn title_targets(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.recording
             .iter()
-            .map(|r| (r.session_id.as_str(), r.title.as_deref()))
+            .map(|r| (r.session_id.as_str(), r.shown_title()))
             .chain(
                 self.stopped
                     .iter()

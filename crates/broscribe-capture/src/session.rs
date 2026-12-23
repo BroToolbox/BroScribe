@@ -2548,6 +2548,7 @@ mod tests {
                 language: None,
                 app: None,
                 title: None,
+                calendar_title: None,
                 setup: None,
                 participants: Vec::new(),
                 observed_roster: Vec::new(),

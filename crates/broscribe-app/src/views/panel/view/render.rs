@@ -455,7 +455,7 @@ impl RecordingPanel {
         let editor = self.titles.get(session);
         let title = editor
             .and_then(|editor| editor.seen.as_deref())
-            .or(recording.title.as_deref())
+            .or(recording.shown_title())
             .filter(|title| !title.trim().is_empty());
         let edit = title.is_none()
             || editor.is_some_and(|editor| editor.revealed)
