@@ -77,7 +77,6 @@
   "generate.needs_provider": "Summaries need an AI provider",
   "generate.providers_off": "AI providers are off by default. Turn one on for summaries, decisions and action items. Nothing is sent until generation starts.",
   "generate.questions": "List open questions",
-  "generate.ready": "{provider} can write a summary, the decisions and the action items from this transcript.",
   "generate.refresh_hint": "Get the provider’s current model list",
   "generate.regenerate": "Regenerate",
   "generate.regenerate_title": "Regenerate summary, decisions and action items",
@@ -2296,10 +2295,6 @@
   "meeting.identity.conflict": "Some speaker names conflict.",
   "meeting.identity.conflict_help": "Check the affected voices under Who spoke.",
   "meeting.identity.landmark": "Meeting: {title}",
-  "meeting.identity.needs_names": {
-    "one": "{n} voice needs a name.",
-    "other": "{n} voices need names."
-  },
   "meeting.line.already_original": "Original text was already shown.",
   "meeting.line.bookmark": "Bookmark",
   "meeting.line.control_click": "Control-click",
@@ -2447,7 +2442,6 @@
   "meeting.voice.name_at": "Name the line at {time}",
   "meeting.voice.name_for": "Name… {voice}",
   "meeting.voice.name_for_line": "Name for the line at {time}",
-  "meeting.voice.name_line": "Name this line",
   "meeting.voice.new": "New voice ({voice})",
   "meeting.voice.no_audio": "No recording to play.",
   "meeting.voice.no_recording": "Voice samples can't be played: this meeting has no recording.",
@@ -3483,26 +3477,6 @@
   "nav.actions": "Actions",
   "nav.activity": "Activity",
   "nav.activity_with_status": "Activity, {status}",
-  "nav.activity.running": {
-    "one": "{n} running",
-    "other": "{n} running"
-  },
-  "nav.activity.waiting": {
-    "one": "{n} waiting",
-    "other": "{n} waiting"
-  },
-  "nav.activity.confirmation": {
-    "one": "{n} needs your confirmation",
-    "other": "{n} need your confirmation"
-  },
-  "nav.activity.failed": {
-    "one": "{n} failed",
-    "other": "{n} failed"
-  },
-  "nav.activity.attention": {
-    "one": "{n} needs attention",
-    "other": "{n} need attention"
-  },
   "nav.live": "Live",
   "nav.import": "Transcribe a file",
   "nav.dictation": "Dictation",
@@ -5486,7 +5460,6 @@
     "other": "Voice similarity was low against {below} of {n} reference recordings."
   },
   "people.section.closer": "Sounds closer to {name} · voice {score}.",
-  "people.section.voice_number": "Voice {number}",
   "people.section.source_title": "{kind} · “{title}”",
   "people.section.find_directory": "Find in directory…",
   "people.section.directory_title": "Find in directory",
@@ -5717,7 +5690,6 @@
   "review.choose": "Choose who {voice} is",
   "review.dismiss_group": "Dismiss the selected voices without naming them. You can restore them from Dismissed.",
   "review.dismiss_help": "Dismiss {voice} without naming it. You can restore it from Dismissed.",
-  "review.more": "More",
   "review.more_for": "More for {speaker}",
   "review.more_actions": "More actions",
   "review.restore_help": "Restore {label} to the review queue",
@@ -5954,7 +5926,6 @@
   "review.redo_dismiss_error": "Couldn't redo the dismissal.",
   "review.undo_dismiss_error": "Couldn't undo the dismissal.",
   "review.undid_live": "Undid the name given while recording.",
-  "review.short_failed": "Couldn't dismiss short voices.",
   "review.occurrences": {
     "one": "{n} occurrence",
     "other": "{n} occurrences"

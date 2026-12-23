@@ -140,8 +140,22 @@ pub fn window_revision(windows: &[Window]) -> String {
     hex(&h.finalize())
 }
 
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+thread_local! {
+    static WINDOW_REVISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread hashed a whole transcript.
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn window_revisions() -> usize {
+    WINDOW_REVISIONS.get()
+}
+
 /// [`window_revision`] of [`meeting_windows`].
 pub fn meeting_window_revision(meeting: &Meeting) -> String {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    WINDOW_REVISIONS.set(WINDOW_REVISIONS.get() + 1);
     window_revision(&meeting_windows(meeting))
 }
 
