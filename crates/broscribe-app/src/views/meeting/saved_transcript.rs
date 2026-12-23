@@ -138,6 +138,22 @@ const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
 const SPLIT_PREVIEW_FIRST_KEY: &str = "split-preview-first";
 const SPLIT_PREVIEW_SECOND_KEY: &str = "split-preview-second";
 
+/// What a saved text edit left unfinished.
+fn unfinished_edit(outcome: &ops::EditTextOutcome) -> Option<Key> {
+    if outcome
+        .followup_warnings
+        .contains(&"meeting_save_incomplete")
+    {
+        Some(Key::MeetingVoiceIncomplete)
+    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
+        Some(Key::MeetingVoiceIndexFailed)
+    } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
+        Some(Key::MeetingVoiceRetry)
+    } else {
+        None
+    }
+}
+
 fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
     if slots.len() < 2 {
         return 1;
@@ -981,6 +997,7 @@ impl MeetingView {
                                     meeting_id: id.clone(),
                                     segments: Vec::new(),
                                     changed: false,
+                                    followup_warnings: Vec::new(),
                                 });
                             }
                             ops::edit_transcript_text(
@@ -1021,7 +1038,9 @@ impl MeetingView {
                     if outcome.changed {
                         view.finish_vector_refresh(
                             vector_err,
-                            SavedEdit::Message(Key::MeetingEditTextSaved),
+                            SavedEdit::Message(
+                                unfinished_edit(&outcome).unwrap_or(Key::MeetingEditTextSaved),
+                            ),
                             cx,
                         )
                     } else {
@@ -1094,6 +1113,7 @@ impl MeetingView {
                                     meeting_id: id.clone(),
                                     segments: Vec::new(),
                                     changed: false,
+                                    followup_warnings: Vec::new(),
                                 });
                             }
                             ops::restore_transcript_text(
@@ -1132,7 +1152,9 @@ impl MeetingView {
                     if outcome.changed {
                         view.finish_vector_refresh(
                             vector_err,
-                            SavedEdit::Message(Key::MeetingEditTextRestored),
+                            SavedEdit::Message(
+                                unfinished_edit(&outcome).unwrap_or(Key::MeetingEditTextRestored),
+                            ),
                             cx,
                         )
                     } else {
@@ -2459,29 +2481,34 @@ impl MeetingView {
                 ops::with_index(lib, |tx, index| {
                     // Each edit names the words it was counted on, so a line
                     // changed since refuses them all.
-                    let (_, receipt) = ops::record_review_edit(tx, index, &model, |tx, index| {
-                        ops::edit_transcript_text(
-                            tx,
-                            index,
-                            &id,
-                            &edits,
-                            Some(&fence),
-                            Some(&model),
-                        )
-                    })?;
+                    let (outcome, receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            ops::edit_transcript_text(
+                                tx,
+                                index,
+                                &id,
+                                &edits,
+                                Some(&fence),
+                                Some(&model),
+                            )
+                        })?;
                     let refresh = broscribe_core::queue::request_vectors(tx, &id, None).err();
-                    Ok((receipt, refresh))
+                    Ok((outcome, receipt, refresh))
                 })
             },
             move |view, result, _, cx| match result {
-                Ok((receipt, refresh)) => {
+                Ok((outcome, receipt, refresh)) => {
                     view.remember_identity(
                         EditTarget::Replace,
                         MeetingEditKind::EditTranscript,
                         receipt,
                     );
-                    let count = replaced as u64;
-                    view.finish_vector_refresh(refresh, SavedEdit::Replaced { count, word }, cx)
+                    let edit = SavedEdit::Replaced {
+                        count: replaced as u64,
+                        word,
+                        suffix: unfinished_edit(&outcome),
+                    };
+                    view.finish_vector_refresh(refresh, edit, cx)
                 }
                 Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
             },

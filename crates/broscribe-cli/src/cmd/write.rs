@@ -432,7 +432,7 @@ pub(super) fn edit_transcript(
         Request::Spec { edits, restore, .. } => edits.is_empty() && !restore.is_empty(),
         Request::SegmentText(_, _) => false,
     };
-    let (outcome, publication) = ops::with_index_checked(
+    let (mut outcome, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -489,7 +489,8 @@ pub(super) fn edit_transcript(
     )?;
 
     if outcome.changed {
-        super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+        let warnings = &mut outcome.followup_warnings;
+        transcript_followups(ctx, &lib, &config, &publication, "edit", warnings);
     }
 
     let list = outcome
@@ -498,23 +499,17 @@ pub(super) fn edit_transcript(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    ctx.emit(
-        json!({
-            "meeting_id": outcome.meeting_id,
-            "segments": outcome.segments,
-            "changed": outcome.changed,
-            "restored": is_restore,
-        }),
-        |out| {
-            if !outcome.changed {
-                writeln!(out, "{id}: no transcript text changed")
-            } else if is_restore {
-                writeln!(out, "{id}: restored original text for segment(s) {list}")
-            } else {
-                writeln!(out, "{id}: updated transcript text for segment(s) {list}")
-            }
-        },
-    )
+    let mut value = to_value(&outcome)?;
+    value["restored"] = json!(is_restore);
+    ctx.emit(value, |out| {
+        if !outcome.changed {
+            writeln!(out, "{id}: no transcript text changed")
+        } else if is_restore {
+            writeln!(out, "{id}: restored original text for segment(s) {list}")
+        } else {
+            writeln!(out, "{id}: updated transcript text for segment(s) {list}")
+        }
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -526,7 +521,11 @@ struct ReplaceSpec {
 }
 
 pub(super) fn replacement_value(id: &MeetingId, plan: &ops::TextReplacement) -> Value {
-    json!({ "meeting_id": id, "matches": plan.replaced, "skipped": plan.skipped })
+    let mut value = json!({ "meeting_id": id, "matches": plan.replaced, "skipped": plan.skipped });
+    if !plan.followup_warnings.is_empty() {
+        value["followup_warnings"] = json!(plan.followup_warnings);
+    }
+    value
 }
 
 /// What a replacement would correct, and the revision to apply it at.
@@ -561,7 +560,7 @@ pub(super) fn replace_transcript(
     let value = if dry_run {
         replacement_preview(&lib, &id, &spec.find, &spec.replace, whole_words)?
     } else {
-        let (plan, publication) = ops::with_index_checked(
+        let (mut plan, publication) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
             |tx, index| {
@@ -580,7 +579,8 @@ pub(super) fn replace_transcript(
             },
         )?;
         if plan.replaced > 0 {
-            super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+            let warnings = &mut plan.followup_warnings;
+            transcript_followups(ctx, &lib, &config, &publication, "replacement", warnings);
         }
         replacement_value(&id, &plan)
     };

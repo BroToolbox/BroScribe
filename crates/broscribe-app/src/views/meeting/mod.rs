@@ -2379,6 +2379,7 @@ enum SavedEdit {
     Replaced {
         count: u64,
         word: String,
+        suffix: Option<Key>,
     },
 }
 
@@ -2599,27 +2600,31 @@ impl Notice {
                 edit,
                 refresh_failed,
             } => {
+                let with_suffix = |mut text: String, suffix: Option<Key>| {
+                    if let Some(key) = suffix {
+                        text.push(' ');
+                        text.push_str(i18n::t_in(locale, key));
+                    }
+                    text
+                };
                 let saved = match edit {
                     SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
-                    SavedEdit::Replaced { count, .. } => {
-                        i18n::plural_in(locale, i18n::PluralKey::MeetingReplaceSaved, *count)
-                    }
+                    SavedEdit::Replaced { count, suffix, .. } => with_suffix(
+                        i18n::plural_in(locale, i18n::PluralKey::MeetingReplaceSaved, *count),
+                        *suffix,
+                    ),
                     SavedEdit::Split {
                         time,
                         speaker,
                         suffix,
-                    } => {
-                        let mut text = i18n::fmt_in(
+                    } => with_suffix(
+                        i18n::fmt_in(
                             locale,
                             Key::MeetingVoiceSplit,
                             &[("time", time), ("voice", &label(*speaker))],
-                        );
-                        if let Some(key) = suffix {
-                            text.push(' ');
-                            text.push_str(i18n::t_in(locale, *key));
-                        }
-                        text
-                    }
+                        ),
+                        *suffix,
+                    ),
                 };
                 if *refresh_failed && let Some(error) = refresh {
                     i18n::fmt_in(

@@ -19,11 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::attribution::{queue_line_confirmations, segment_fingerprint, withdraw_line_samples};
+use super::attribution::{line_confirmation_requests, segment_fingerprint, withdraw_line_samples};
 use super::{
     EditBusy, SegmentFingerprint, SpeakerFence, check_speaker_fence, editable_meeting,
     effective_speaker, group_of, identity_checks, live_speaker, mark_generated_stale,
-    sample_of_speaker, save_and_index, unique_weak_sample_id, validate_voiceprints_owner,
+    sample_of_speaker, unique_weak_sample_id, validate_voiceprints_owner,
 };
 use crate::confirmation;
 use crate::index::Index;
@@ -61,6 +61,9 @@ pub struct EditTextOutcome {
     pub meeting_id: MeetingId,
     pub segments: Vec<u32>,
     pub changed: bool,
+    /// Problems with follow-up work after the edit was published.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Normalizes edited transcript text to a single clean line.
@@ -478,6 +481,8 @@ pub struct TextReplacement {
     pub replaced: usize,
     /// Matches left alone, because no edit of one segment corrects just them.
     pub skipped: usize,
+    /// Problems with follow-up work after the edits were published.
+    pub followup_warnings: Vec<&'static str>,
 }
 
 impl TextReplacement {
@@ -639,14 +644,15 @@ pub fn replace_transcript_text(
     model: Option<&str>,
 ) -> Result<TextReplacement> {
     let meeting = tx.load_meeting(meeting_id)?;
-    let plan = plan_meeting_replacement(&meeting, find, with, whole_words)?;
+    let mut plan = plan_meeting_replacement(&meeting, find, with, whole_words)?;
     if let Some(revision) = revision
         && revision != plan.revision(&meeting)?
     {
         return Err(confirmation::changed());
     }
     if !plan.edits.is_empty() {
-        edit_transcript_text(tx, index, meeting_id, &plan.edits, None, model)?;
+        let saved = edit_transcript_text(tx, index, meeting_id, &plan.edits, None, model)?;
+        plan.followup_warnings = saved.followup_warnings;
     }
     Ok(plan)
 }
@@ -767,6 +773,7 @@ fn apply_transcript_text_edits_inner(
             meeting_id: meeting.id,
             segments: all_segment_ids,
             changed: false,
+            followup_warnings: Vec::new(),
         });
     }
 
@@ -906,6 +913,7 @@ fn apply_transcript_text_edits_inner(
             meeting_id: meeting.id,
             segments: all_segment_ids,
             changed: false,
+            followup_warnings: Vec::new(),
         });
     }
 
@@ -916,28 +924,33 @@ fn apply_transcript_text_edits_inner(
             .retain(|up| !empty_line_fps.iter().any(|fp| utterance_matches_fp(up, fp)));
     }
 
-    rekey_line_samples(tx, &meeting, line_fp_updates)?;
-
-    if !empty_line_fps.is_empty() {
-        let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
-        let revision = TranscriptRevision::capture(&meeting)?;
-        let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
-    }
-
-    mark_generated_stale(&mut meeting);
-    save_and_index(tx, index, &mut meeting)?;
-
-    // A replacement job must not bypass the sample cap on pending merge work.
-    if let Some(model) = model
-        && !rekeyed_utterances.is_empty()
-    {
-        let _ = queue_line_confirmations(tx, &meeting, model, rekeyed_utterances.iter(), true)?;
-    }
+    // Voice samples follow the new words before the meeting is saved. If it
+    // isn't, they go back.
+    tx.begin_transcript_merge(meeting_id)?;
+    let published = (|| {
+        rekey_line_samples(tx, &meeting, line_fp_updates)?;
+        if !empty_line_fps.is_empty() {
+            let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
+            let revision = TranscriptRevision::capture(&meeting)?;
+            let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+        }
+        mark_generated_stale(&mut meeting);
+        // A replacement job must not bypass the sample cap on pending merge work.
+        let requests = match model {
+            Some(model) => {
+                line_confirmation_requests(tx, &meeting, model, rekeyed_utterances.iter(), true)?
+            }
+            None => Vec::new(),
+        };
+        publish_with_confirmations(tx, index, &mut meeting, requests)
+    })();
+    let (_, followup_warnings) = tx.finish_transcript_merge(published)?;
 
     Ok(EditTextOutcome {
         meeting_id: meeting.id,
         segments: all_segment_ids,
         changed: true,
+        followup_warnings,
     })
 }
 
@@ -1782,7 +1795,7 @@ pub fn split_transcript_line(
             speakers_to_reembed,
             reconfirm_speakers,
         )?;
-        requests.extend(super::attribution::line_confirmation_requests(
+        requests.extend(line_confirmation_requests(
             tx,
             &meeting,
             model,
@@ -2956,7 +2969,7 @@ fn merge_lines_locked(
             reconfirm_speakers,
         )?;
         if kept_line_consented {
-            requests.extend(super::attribution::line_confirmation_requests(
+            requests.extend(line_confirmation_requests(
                 tx,
                 &meeting,
                 model,
@@ -3532,6 +3545,37 @@ mod tests {
         );
         assert_eq!(loaded.segments[0].original_text, None);
         assert_eq!(loaded.utterance_people[0].text_sha256, fp.text_sha256);
+
+        let prints = lib.load_voiceprints(&ana.id).unwrap();
+        let replace = || {
+            super::super::with_index(&lib, |tx, idx| {
+                super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                    let model = Some("nemo-titanet-large");
+                    replace_transcript_text(tx, idx, &m.id, "hoje", "já", true, None, model)
+                })
+            })
+        };
+        // A failure before the meeting is saved puts the sample back.
+        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+        assert!(replace().is_err());
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints);
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), loaded);
+        // A failure after it is saved keeps the one Undo step.
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (plan, edit) = replace().unwrap();
+        assert_eq!(plan.replaced, 1);
+        assert_eq!(plan.followup_warnings, ["meeting_save_incomplete"]);
+        let saved = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            saved.segments[0].text,
+            "Sim, concordo. Beleza, vou enviar já."
+        );
+        edit.unwrap().replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, loaded.segments);
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            prints.embeddings
+        );
     }
 
     #[test]
