@@ -240,7 +240,8 @@ impl PreviewBoard {
             return Vec::new();
         }
         self.epoch = w.epoch;
-        if w.evidence != self.evidence {
+        let evidence_changed = w.evidence != self.evidence;
+        if evidence_changed {
             self.evidence.clone_from(&w.evidence);
             self.drop_suggestions();
         }
@@ -295,7 +296,8 @@ impl PreviewBoard {
         self.voices[i].retain(|(e, v)| spans.iter().any(|s| s.epoch == *e && s.voice == v.voice));
         let mut changed = Vec::new();
         for idx in 0..self.turns.len() {
-            if self.turns[idx].track == w.track
+            // New evidence withdraws suggestions on the other track too.
+            if (evidence_changed || self.turns[idx].track == w.track)
                 && let Some(turn) = self.refresh(idx, names)
             {
                 changed.push(turn);
