@@ -860,8 +860,9 @@ fn is_json(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// What a drag looks like it holds, by name only: this runs on the window's
-/// thread. [`inspect_paths`] reads the files after the drop.
+/// What a drag looks like it holds. This runs on the window's thread: it goes
+/// by the names, and asks the disk only whether another path is a folder.
+/// [`inspect_paths`] reads the files after the drop.
 pub(crate) fn accepts_drop(paths: &[PathBuf]) -> bool {
     paths
         .iter()
