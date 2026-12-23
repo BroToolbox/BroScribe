@@ -15182,9 +15182,8 @@ mod tests {
     struct Source {
         /// Its path under the app's `src`, or `<crate>/<path>`.
         name: String,
-        /// Whether it is the app's.
-        app: bool,
-        raw: String,
+        /// The source as it is, when it is the app's.
+        raw: Option<&'static str>,
         /// Without comments, offsets and lines as in the original.
         text: String,
         /// Without comments and strings.
@@ -15196,12 +15195,11 @@ mod tests {
     }
 
     impl Source {
-        fn new(name: String, app: bool, raw: &str) -> Self {
-            let (text, code) = shipping_text(raw);
+        fn new(name: String, source: &str) -> Self {
+            let (text, code) = shipping_text(source);
             Self {
                 name,
-                app,
-                raw: raw.to_owned(),
+                raw: None,
                 compact: code.chars().filter(|ch| !ch.is_whitespace()).collect(),
                 literals: shipping_literals(&text),
                 text,
@@ -15216,7 +15214,10 @@ mod tests {
         static SOURCES: std::sync::OnceLock<Vec<Source>> = std::sync::OnceLock::new();
         SOURCES.get_or_init(|| {
             let mut sources: Vec<_> = scroll_regions::shipping()
-                .map(|(name, source)| Source::new(name.clone(), true, source))
+                .map(|(name, source)| Source {
+                    raw: Some(source),
+                    ..Source::new(name.clone(), source)
+                })
                 .collect();
             let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             for entry in std::fs::read_dir(crates).unwrap() {
@@ -15227,9 +15228,7 @@ mod tests {
                         scroll_regions::rust_sources(&entry.path().join("src"))
                             .iter()
                             .filter(|(path, _)| scroll_regions::ships(path))
-                            .map(|(path, source)| {
-                                Source::new(format!("{name}/{path}"), false, source)
-                            }),
+                            .map(|(path, source)| Source::new(format!("{name}/{path}"), source)),
                     );
                 }
             }
@@ -15238,7 +15237,7 @@ mod tests {
     }
 
     fn app_sources() -> impl Iterator<Item = &'static Source> {
-        sources().iter().filter(|source| source.app)
+        sources().iter().filter(|source| source.raw.is_some())
     }
 
     #[test]
@@ -16005,7 +16004,7 @@ mod tests {
             let email = "email";
             let wrong_case = "BroScribe agent";
         "#;
-        let findings: Vec<_> = Source::new("probe.rs".into(), true, source)
+        let findings: Vec<_> = Source::new("probe.rs".into(), source)
             .literals
             .into_iter()
             .filter_map(|(line, words)| retired_words(&words).map(|word| (line, word)))
@@ -16297,7 +16296,7 @@ mod tests {
         let found: Vec<String> = app_sources()
             .filter(|Source { name, .. }| name.starts_with("views/") || name == "state.rs")
             .flat_map(|source| {
-                raw_errors(&source.raw, &source.text)
+                raw_errors(source.raw.unwrap(), &source.text)
                     .into_iter()
                     .map(|(line, what)| format!("{}:{line} shows {what}", source.name))
             })

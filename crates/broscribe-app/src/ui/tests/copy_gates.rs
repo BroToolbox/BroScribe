@@ -210,7 +210,7 @@ fn troubleshooting_syntax(text: &str) -> bool {
 #[test]
 fn agent_and_platform_texts_follow_the_copy_rules() {
     let mut findings = Vec::new();
-    for source in sources().iter().filter(|source| !source.app) {
+    for source in sources().iter().filter(|source| source.raw.is_none()) {
         let path = &source.name;
         for (line, words) in &source.literals {
             // A session purpose and two flags on disk and on the command line.
@@ -956,11 +956,13 @@ impl AppCopy<'_> {
                 if expr.mac.path.is_ident("format") || expr.mac.path.is_ident("vec") =>
             {
                 if let Ok(args) = macro_args(&expr.mac) {
-                    args.iter().for_each(|arg| self.shown(arg));
+                    args.iter().for_each(|arg| match arg {
+                        Expr::Assign(named) => self.shown(&named.right),
+                        arg => self.shown(arg),
+                    });
                 }
             }
             Expr::Array(expr) => expr.elems.iter().for_each(|text| self.shown(text)),
-            Expr::Assign(expr) => self.shown(&expr.right),
             Expr::Reference(expr) => self.shown(&expr.expr),
             Expr::Paren(expr) => self.shown(&expr.expr),
             Expr::Closure(expr) => self.shown(&expr.body),
@@ -972,7 +974,7 @@ impl AppCopy<'_> {
                 }
             }
             Expr::Match(expr) => expr.arms.iter().for_each(|arm| self.shown(&arm.body)),
-            Expr::Binary(expr) => {
+            Expr::Binary(expr) if matches!(expr.op, BinOp::Add(_)) => {
                 self.shown(&expr.left);
                 self.shown(&expr.right);
             }
@@ -984,13 +986,16 @@ impl AppCopy<'_> {
                 }
             }
             Expr::MethodCall(call) => {
-                if let "and_then" | "clone" | "into" | "map" | "map_or" | "map_or_else" | "or"
-                | "or_else" | "then" | "then_some" | "to_owned" | "to_string" | "unwrap_or"
-                | "unwrap_or_else" = call.method.to_string().as_str()
-                {
-                    self.shown(&call.receiver);
-                    call.args.iter().for_each(|arg| self.shown(arg));
+                match call.method.to_string().as_str() {
+                    // A condition.
+                    "then" | "then_some" => {}
+                    "and_then" | "clone" | "into" | "map" | "map_or" | "map_or_else" | "or"
+                    | "or_else" | "to_owned" | "to_string" | "unwrap_or" | "unwrap_or_else" => {
+                        self.shown(&call.receiver);
+                    }
+                    _ => return,
                 }
+                call.args.iter().for_each(|arg| self.shown(arg));
             }
             Expr::Path(path) => {
                 if let Some(at) = bound(&self.values, &path.path) {
@@ -1057,12 +1062,12 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
 
     /// The constants come first: one can stand below its use.
     fn visit_file(&mut self, file: &'ast syn::File) {
-        for item in &file.items {
-            if let syn::Item::Const(item) = item {
-                self.visit_item_const(item);
-            }
-        }
-        visit::visit_file(self, file);
+        let constant = |item: &&syn::Item| matches!(item, syn::Item::Const(_));
+        let (constants, rest): (Vec<_>, Vec<_>) = file.items.iter().partition(constant);
+        constants
+            .into_iter()
+            .chain(rest)
+            .for_each(|item| self.visit_item(item));
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
@@ -1320,7 +1325,7 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             text += " Was removed from this computer";
             let text = name + "Something went wrong";
             kit::tabs("pages", ["Overview".into(), "Notes".into()]);
-            div().child(format!("{}: {}", "Speaker", name));
+            div().child(format!("{}: {a}", "Speaker", a = "Named"));
             div().child({ let label = "Block"; label });
             div().child(BELOW);
         }
@@ -1350,6 +1355,7 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             "The file changed.",
             "Notes",
             "Overview",
+            "Named",
             "Speaker",
             "Block",
             "Below",
@@ -1379,6 +1385,9 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             let label = label.clone();
             Switch::new("save").accessibility_label(label);
             kit::wrapping_action("discard", i18n::t(Key::CommonDiscard, cx));
+            div().child((mode == "live").then_some(name.clone()));
+            button.label((mode != "busy").then(|| i18n::t(Key::CommonStop, cx)).unwrap_or(close));
+            div().child({ match kind { Kind::A => tag = "alpha", _ => {} } name.clone() });
             self.settings_link("settings", i18n::t(Key::CommonSettings, cx));
             tracing::warn!("Couldn't read the file");
             let failure = CliError::new("io", "Couldn't read the file");
@@ -1396,6 +1405,7 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             "Key::CommonClose",
             "Key::CommonSave",
             "Key::CommonDiscard",
+            "Key::CommonStop",
             "Key::CommonSettings",
         ]
     );
