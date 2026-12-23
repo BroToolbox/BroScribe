@@ -395,9 +395,9 @@ pub(super) struct FindTranscriptInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReaderDumpInput {
-    /// App ID (supply exactly one of `app` or `pid`).
+    /// App ID (exactly one of `app` or `pid`).
     pub(super) app: Option<String>,
-    /// Process ID (supply exactly one of `app` or `pid`).
+    /// Process ID, instead of `app`.
     pub(super) pid: Option<u32>,
 }
 
@@ -768,7 +768,7 @@ pub(super) struct ThemeInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppLanguageInput {
-    /// App UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).
+    /// App UI language.
     pub(super) language: AppLanguageArg,
 }
 
@@ -852,7 +852,7 @@ pub(super) struct ToggleInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PinInput {
-    /// Device ID (supply exactly one of `device` or `clear`).
+    /// Device ID (exactly one of `device` or `clear`).
     pub(super) device: Option<String>,
     /// Restore system default.
     #[serde(default)]

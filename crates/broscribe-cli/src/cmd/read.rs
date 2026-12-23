@@ -774,7 +774,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         .map(|lang| translation::View::new(&m, lang))
         .transpose()?;
     let page = TranscriptPage::new(segments.len(), a.offset, a.limit);
-    let mut shown: Vec<_> = segments.drain(page.rows.clone()).collect();
+    let shown = &mut segments[page.rows.clone()];
     if ctx.json {
         let segments_by_id: Option<
             std::collections::HashMap<u32, &broscribe_core::schema::Segment>,
@@ -798,7 +798,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         });
         page.describe(&mut value);
         if let Some(view) = &view {
-            let stale = apply_translation(view, &mut shown, value["segments"].as_array_mut());
+            let stale = apply_translation(view, shown, value["segments"].as_array_mut());
             value["translation"] = view.header(shown.iter().map(|s| s.segment_id));
             if stale > 0 {
                 ctx.note(format!(
@@ -809,14 +809,14 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         return ctx.emit_json(value);
     }
     if let Some(view) = &view {
-        let stale = apply_translation(view, &mut shown, None);
+        let stale = apply_translation(view, shown, None);
         if stale > 0 {
             ctx.note(format!(
                 "note: {stale} line(s) changed since the translation and are shown in the original language"
             ));
         }
     }
-    for line in transcript::merge_lines(&shown) {
+    for line in transcript::merge_lines(shown) {
         writeln!(ctx.out, "{}", line.display(NameStyle::Plain))
             .map_err(|e| Error::io("writing output", e))?;
     }
