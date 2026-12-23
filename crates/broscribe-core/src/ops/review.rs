@@ -21,6 +21,7 @@ use super::{
     speaker_not_found,
 };
 use crate::index::Index;
+use crate::intervals::IntervalIndex;
 use crate::schema::{self, Assignment, Meeting, Segment};
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 
@@ -104,8 +105,7 @@ pub struct MeetingSampleClips<'a> {
     effective_by_raw: HashMap<SpeakerId, SpeakerId>,
     first_segments: HashMap<SpeakerId, &'a Segment>,
     own_segments: HashMap<SpeakerId, Vec<&'a Segment>>,
-    all_intervals: Vec<(f64, f64, Option<SpeakerId>)>,
-    prefix_max_end: Vec<f64>,
+    all_intervals: IntervalIndex<Option<SpeakerId>>,
 }
 
 impl<'a> MeetingSampleClips<'a> {
@@ -159,21 +159,12 @@ impl<'a> MeetingSampleClips<'a> {
             }
         }
 
-        all_intervals.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let mut prefix_max_end = Vec::with_capacity(all_intervals.len());
-        let mut running_max = f64::NEG_INFINITY;
-        for &(_, end, _) in &all_intervals {
-            running_max = running_max.max(end);
-            prefix_max_end.push(running_max);
-        }
-
         Self {
             meeting,
             effective_by_raw,
             first_segments,
             own_segments,
-            all_intervals,
-            prefix_max_end,
+            all_intervals: IntervalIndex::new(all_intervals),
         }
     }
 
@@ -252,14 +243,11 @@ impl<'a> MeetingSampleClips<'a> {
     }
 
     /// Exact union coverage of `[a, b]` by intervals belonging to any speaker
-    /// other than `Some(shown)`, avoiding per-speaker allocation and resorting
-    /// by narrowing the scan with the prefix-max-end interval index.
+    /// other than `Some(shown)`.
     fn covered_others(&self, shown: SpeakerId, a: f64, b: f64) -> f64 {
-        let hi = self.all_intervals.partition_point(|&(c, _, _)| c < b);
-        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= a);
         let mut total = 0.0_f64;
         let mut current: Option<(f64, f64)> = None;
-        for &(c, d, owner) in &self.all_intervals[lo..hi] {
+        for &(c, d, owner) in self.all_intervals.touching(a, b) {
             if owner == Some(shown) || d <= a {
                 continue;
             }

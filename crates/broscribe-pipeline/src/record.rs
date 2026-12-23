@@ -11,6 +11,7 @@ use broscribe_capture::{
     journal::{self, Cutoff, SessionState, Track as CaptureTrack},
     timeline::{Timeline, TimelineOptions},
 };
+use broscribe_core::intervals::IntervalIndex;
 use broscribe_core::queue::{JobState, LeaseHandle, Queue};
 use broscribe_core::schema::{
     self, Assignment, Bookmark, Handling, LanguageSpan, Meeting, Note, ProcessingStatus, Source,
@@ -334,7 +335,7 @@ pub(crate) fn analyze_tracks_with(
         });
         let remote_score = embedding.map(|v| {
             let near: std::collections::BTreeSet<SpeakerId> = remote_spans
-                .overlapping(segment.start - 0.5, segment.end + 0.5)
+                .touching(segment.start - 0.5, segment.end + 0.5)
                 .map(|&(_, _, id)| id)
                 .collect();
             near.iter()
@@ -492,38 +493,6 @@ fn mic_centroid(
             .collect();
         centroid
     })
-}
-
-/// Intervals `(start, end, value)` sorted by start, with the running
-/// maximum end, so the ones overlapping a range are found by binary search
-/// instead of a scan per query.
-struct IntervalIndex<T> {
-    items: Vec<(f64, f64, T)>,
-    max_end: Vec<f64>,
-}
-
-impl<T> IntervalIndex<T> {
-    fn new(mut items: Vec<(f64, f64, T)>) -> Self {
-        items.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut running = f64::NEG_INFINITY;
-        let max_end = items
-            .iter()
-            .map(|(_, end, _)| {
-                running = running.max(*end);
-                running
-            })
-            .collect();
-        Self { items, max_end }
-    }
-
-    /// Items with `start <= to` and `end >= from`.
-    fn overlapping(&self, from: f64, to: f64) -> impl Iterator<Item = &(f64, f64, T)> {
-        let lo = self.max_end.partition_point(|&end| end < from);
-        let hi = self.items.partition_point(|(start, _, _)| *start <= to);
-        self.items[lo..hi.max(lo)]
-            .iter()
-            .filter(move |(_, end, _)| *end >= from)
-    }
 }
 
 /// Execute a claimed recording job, including publication and final cleanup.
@@ -1953,7 +1922,7 @@ pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerI
         let Some(id) = span.speaker else {
             continue;
         };
-        for &(start, end, prior) in earlier.overlapping(span.start, span.end) {
+        for &(start, end, prior) in earlier.touching(span.start, span.end) {
             *overlaps.entry((id, prior)).or_default() +=
                 (end.min(span.end) - start.max(span.start)).max(0.0);
         }
