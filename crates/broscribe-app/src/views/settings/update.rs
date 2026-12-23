@@ -1408,6 +1408,27 @@ enum StepMessage {
     RecoveryAgentStopped,
 }
 
+/// The settings on disk, read through the app's state; without one (tests),
+/// from the file.
+async fn reload_config(
+    state: Option<WeakEntity<AppState>>,
+    cli: &CliRunner,
+    cx: &mut gpui::AsyncApp,
+) -> std::result::Result<Config, crate::state::ConfigReloadError> {
+    if let Some(Ok(task)) =
+        state.map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
+    {
+        return task.await;
+    }
+    let data_dir = cli.admission().data_dir().to_path_buf();
+    cli.spawn(cx.background_executor(), async move {
+        Config::load_effective(&data_dir)
+            .map(|(config, _)| config)
+            .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
+    })
+    .await
+}
+
 pub struct UpdateView {
     cli: CliRunner,
     state: Option<WeakEntity<AppState>>,
@@ -1733,6 +1754,12 @@ impl UpdateView {
                 }
             });
         }
+        if std::mem::take(&mut self.check_when_ready)
+            && self.message.is_none()
+            && self.status_message.is_none()
+        {
+            self.check_from_menu(cx);
+        }
         cx.notify();
     }
 
@@ -1793,7 +1820,7 @@ impl UpdateView {
         let sequence = notices.check_sequence;
         let source = notices.feed_scope.clone();
         let cli = self.cli.clone();
-        let data_dir = cli.admission().data_dir().to_path_buf();
+        let reader = cli.clone();
         let state = self.state.clone();
         let generation = self.generation;
         let started = Instant::now();
@@ -1803,20 +1830,7 @@ impl UpdateView {
         });
         cx.spawn(async move |this, cx| {
             let status = status_task.await;
-            let config = if let Some(Ok(task)) = state
-                .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
-            {
-                task.await
-            } else {
-                cx.background_executor()
-                    .spawn(async move {
-                        Config::load_effective(&data_dir)
-                            .map(|(config, _)| config)
-                            .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
-                    })
-                    .await
-            };
+            let config = reload_config(state, &reader, cx).await;
             this.update(cx, |this, cx| {
                 if this.operation_running() {
                     return;
@@ -1844,12 +1858,6 @@ impl UpdateView {
                     }
                 }
                 this.apply_local_status(started, config, status, check, cx);
-                if std::mem::take(&mut this.check_when_ready)
-                    && this.message.is_none()
-                    && this.status_message.is_none()
-                {
-                    this.check_from_menu(cx);
-                }
             })
             .ok();
         })
@@ -1884,7 +1892,7 @@ impl UpdateView {
         self.reading = Arc::default();
         let reading = Arc::clone(&self.reading);
         let cli = self.cli.clone();
-        let data_dir = cli.admission().data_dir().to_path_buf();
+        let reader = cli.clone();
         let state = self.state.clone();
         let status_task = cx.background_executor().spawn(async move {
             cli.run_blocking_cancellable(&Step::Status.args(), ChildKind::Command, reading)
@@ -1892,20 +1900,7 @@ impl UpdateView {
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             let status = status_task.await;
-            let config = if let Some(Ok(task)) = state
-                .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
-            {
-                task.await
-            } else {
-                cx.background_executor()
-                    .spawn(async move {
-                        Config::load_effective(&data_dir)
-                            .map(|(config, _)| config)
-                            .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
-                    })
-                    .await
-            };
+            let config = reload_config(state, &reader, cx).await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -1919,13 +1914,6 @@ impl UpdateView {
                     this.status_message = Some(error.clone());
                 }
                 this.apply_local_status(started, config, status, check, cx);
-                if std::mem::take(&mut this.check_when_ready)
-                    && this.message.is_none()
-                    && this.status_message.is_none()
-                {
-                    this.check_from_menu(cx);
-                }
-                cx.notify();
             })
             .ok();
         }));
@@ -2188,21 +2176,8 @@ impl UpdateView {
         let cancel = Arc::clone(&self.cancel);
         let cli = self.cli.clone();
         let state = self.state.clone();
-        let data_dir = cli.admission().data_dir().to_path_buf();
         self._task = Some(cx.spawn(async move |this, cx| {
-            let config = if let Some(Ok(task)) = state
-                .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
-            {
-                task.await
-            } else {
-                cli.spawn(cx.background_executor(), async move {
-                    Config::load_effective(&data_dir)
-                        .map(|(config, _)| config)
-                        .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
-                })
-                .await
-            };
+            let config = reload_config(state, &cli, cx).await;
             let Ok(Some((at, sequence, scope))) = this.update(cx, |this, cx| {
                 let scope = (|| {
                     if cancel.load(Ordering::SeqCst) {
