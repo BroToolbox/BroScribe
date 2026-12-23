@@ -441,7 +441,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("    timeout-minutes: 10\n", self.jobs["publish"])
         self.assertIn("    runs-on: ubuntu-24.04-arm\n", self.jobs["capture"])
         self.assertRegex(self.jobs["capture"], r"timeout-minutes: \d+")
-        self.assertIn('CARGO_BUILD_JOBS: "2"', self.jobs["capture"])
+        self.assertIn('CARGO_BUILD_JOBS: "4"', self.jobs["capture"])
 
     def test_actions_are_the_release_pins_and_nothing_else(self):
         release = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -449,9 +449,56 @@ class Workflow(unittest.TestCase):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
         upload = f"actions/upload-artifact@{pins['actions/upload-artifact']}"
         download = f"actions/download-artifact@{pins['actions/download-artifact']}"
-        self.assertEqual([upload, upload, download, download], actions)
-        for forbidden in ("actions/checkout", "actions/cache", "cache:"):
-            self.assertNotIn(forbidden, self.workflow)
+        restore = actions[0]
+        self.assertRegex(restore, r"^actions/cache/restore@[0-9a-f]{40}$")
+        self.assertEqual([restore, restore, upload, upload, download, download], actions)
+
+    def test_capture_restores_the_caches_of_the_ci_arm64_job_and_saves_none(self):
+        def cache_steps(job: str) -> str:
+            steps = job[job.index("      - name: Restore shared Cargo registry cache\n"):]
+            steps = steps[:steps.index("        run: python3 scripts/ci-cache.py normalize-vendor-mtimes")]
+            return re.sub(r"(actions/cache/restore)@\S+(?: # v\S+)?", r"\1", steps)
+
+        ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        linux = ci.split("\n  linux:\n", 1)[1].split("\n  windows:\n", 1)[0]
+        self.assertEqual(cache_steps(linux).replace("${{ matrix.arch }}", "arm64"), cache_steps(self.jobs["capture"]))
+        for name in ("CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry",
+                     "TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target"):
+            self.assertIn(f"BROSCRIBE_LINUX_{name}\n", linux)
+            self.assertIn(f"BROSCRIBE_LINUX_{name}\n", self.jobs["capture"])
+        for job in ("comment", "publish"):
+            self.assertNotIn("actions/cache", self.jobs[job])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash is required")
+    def test_build_uses_the_given_folders_and_skips_the_speech_helper_when_seeded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            docker.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BROSCRIBE_LINUX_")}
+            env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
+
+            def build(*args: str, **folders: str) -> list[str]:
+                return subprocess.run(["bash", str(HARNESS / "build.sh"), *args], env={**env, **folders},
+                                      check=True, capture_output=True, text=True).stdout.splitlines()
+
+            default = build()
+            self.assertIn("broscribe-linux-cargo:/usr/local/cargo/registry", default)
+            self.assertIn("broscribe-linux-target:/target", default)
+            self.assertIn("SPEECH=-p broscribe-transcribe", default)
+            seeded = build("--seeded", BROSCRIBE_LINUX_CARGO_REGISTRY_DIR="/cache/registry",
+                           BROSCRIBE_LINUX_TARGET_DIR="/cache/target")
+            self.assertIn("/cache/registry:/usr/local/cargo/registry", seeded)
+            self.assertIn("/cache/target:/target", seeded)
+            self.assertIn("SPEECH=", seeded)
+            with self.assertRaises(subprocess.CalledProcessError):
+                build(BROSCRIBE_LINUX_TARGET_DIR="target")
+        # The desktops read the folders that build.sh wrote.
+        for name in ("screenshots.sh", "run.sh"):
+            script = (HARNESS / name).read_text(encoding="utf-8")
+            self.assertIn('"${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR:-broscribe-linux-cargo}:/usr/local/cargo/registry:ro"', script)
+            self.assertIn('"${BROSCRIBE_LINUX_TARGET_DIR:-broscribe-linux-target}:/target:ro"', script)
+        self.assertIn('"$harness/build.sh" --seeded\n', (HARNESS / "screenshots.sh").read_text(encoding="utf-8"))
 
     def test_checkout_matches_ci_and_token_stays_out_of_argv(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
