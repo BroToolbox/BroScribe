@@ -8789,6 +8789,42 @@ pub(crate) mod tests {
             }
         }
 
+        // "Record automatically" saved before the other source appeared leaves the app
+        // rule in force, and Today says so, until it is saved for the whole meeting.
+        for (rule, now) in [(Policy::Off, Choice::Never), (Policy::Ask, Choice::Ask)] {
+            for saved in [&mac, &google] {
+                let tmp = tempfile::tempdir().unwrap();
+                let d = setup(tmp.path(), rule, &[&mac, &google]);
+                let data = &d.shared.cfg.data_dir;
+                set_event_policy(data, &id(saved), Choice::Auto, true).unwrap();
+                assert_eq!(detected(&d), PolicyChoice::Cap(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(now));
+                choose(&d, &id(saved), Choice::Auto).await;
+                assert_eq!(detected(&d), PolicyChoice::Override(Policy::Auto));
+                let label = agenda(&d).await[0].effective_policy;
+                assert_eq!(label, Some(Choice::Auto));
+            }
+        }
+
+        // A Zoom event cached before its link was recognised is not the Teams meeting
+        // beside it: a choice for that one leaves its own alone.
+        let mut stale = event("google", Some("uid"), Some("https://US02WEB.ZOOM.US/j/111"));
+        stale.app = None;
+        let mut teams = event(
+            "system-calendar",
+            None,
+            Some("https://teams.microsoft.com/meet/1"),
+        );
+        teams.app = Some("teams".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let d = setup(tmp.path(), Policy::Auto, &[&teams, &stale]);
+        let data = &d.shared.cfg.data_dir;
+        set_event_policy(data, &id(&stale), Choice::Never, true).unwrap();
+        assert_eq!(agenda(&d).await.len(), 2);
+        choose(&d, &id(&teams), Choice::Auto).await;
+        assert_eq!(detected(&d), PolicyChoice::Override(Policy::Off));
+
         // A choice saved under either ID holds for the reminder already posted and
         // when one source goes away.
         for saved in [&mac, &google] {

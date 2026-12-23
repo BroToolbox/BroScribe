@@ -453,7 +453,8 @@ fn detection_choice(chosen: EventPolicyChoice) -> PolicyChoice {
 }
 
 /// The most careful choice saved under any of a meeting's event IDs. One
-/// unreadable file fails it.
+/// unreadable file fails it. "Record automatically" replaces the app rule only
+/// when it was saved under every ID: events joined by mistake must not lift it.
 pub(crate) fn read_policy(
     shared: &Shared,
     ids: &[String],
@@ -468,8 +469,17 @@ pub(crate) fn read_policy(
                 "could not read a calendar recording policy"
             );
         })?;
+    let everywhere = choices
+        .iter()
+        .all(|choice| choice.is_some_and(|c| c.explicit_override));
     let chosen = choices.into_iter().flatten();
-    Ok(chosen.min_by_key(|c| (to_detection(c.policy), !c.explicit_override)))
+    let mut chosen = chosen.min_by_key(|c| (to_detection(c.policy), !c.explicit_override));
+    if let Some(choice) = &mut chosen
+        && choice.policy == EventPolicy::Auto
+    {
+        choice.explicit_override = everywhere;
+    }
+    Ok(chosen)
 }
 
 pub(crate) fn set_policy(

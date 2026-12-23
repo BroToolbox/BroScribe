@@ -133,13 +133,6 @@ impl CalendarEvent {
         Some(sha256_hex(&key))
     }
 
-    /// Whether these are copies of one occurrence, without hashing unrelated events.
-    fn is_same_occurrence(&self, other: &Self) -> bool {
-        self.identity_key().is_some()
-            && self.identity_key() == other.identity_key()
-            && self.recording_policy_id() == other.recording_policy_id()
-    }
-
     /// Whether two events with one title and time are different meetings: they name different
     /// apps, or different rooms in the first link of one form.
     fn contradicts(&self, other: &Self) -> bool {
@@ -159,7 +152,11 @@ impl CalendarEvent {
             let path = path.split_once('/')?.1.to_ascii_lowercase();
             let query = path.find('?').filter(|_| app != "webex");
             let path = path[..query.unwrap_or(path.len())].trim_matches('/');
-            let (form, room) = path.split_once('/').unwrap_or(("", path));
+            let (form, room) = match path.contains("/j.php?") {
+                // Webex starts this one with the site, which belongs to the room.
+                true => ("j.php", path),
+                false => path.split_once('/').unwrap_or(("", path)),
+            };
             Some((format!("{app}/{form}"), room.to_owned()))
         };
         // The last one collected stays, so go backwards.
@@ -187,6 +184,10 @@ impl CalendarCache {
     /// macOS publishes no UID to match by, so this is only for display, choices and
     /// detection: stored calendars and recording priors are never joined.
     pub fn join_sources(&mut self) -> Vec<Vec<String>> {
+        // A copy cached by an older version can lack an app that its link names.
+        for event in self.events.iter_mut().filter(|event| event.app.is_none()) {
+            event.app = super::meeting_app(&event.join_links);
+        }
         let native = |event: &CalendarEvent| event.integration.is_native_calendar();
         if self.events.iter().all(native) || !self.events.iter().any(native) {
             return Vec::new();
@@ -211,8 +212,17 @@ impl CalendarCache {
             let (Some(listed), Some(&first)) = (listed, copies.first()) else {
                 continue;
             };
-            let occurrence = (0..events.len())
-                .filter(|&ix| ix == first || events[ix].is_same_occurrence(&events[first]));
+            // Without an ID nothing shows that another event is a copy of this one.
+            let (key, id) = (
+                events[first].identity_key(),
+                events[first].recording_policy_id(),
+            );
+            let occurrence = (0..events.len()).filter(|&ix| {
+                ix == first
+                    || (id.is_some()
+                        && events[ix].identity_key() == key
+                        && events[ix].recording_policy_id() == id)
+            });
             let clear = |a: &usize| group.iter().all(|b| !events[*a].contradicts(&events[*b]));
             if !occurrence.eq(copies) || !group.iter().all(clear) {
                 continue;
@@ -723,6 +733,8 @@ mod tests {
                 "https://synthetic.webex.com/synthetic/j.php?MTID=2",
                 false,
             ),
+            // The same number at another Webex site.
+            (webex, "https://other.webex.com/other/j.php?MTID=1", false),
             (zoom, "https://meet.google.com/abc-defg-hij", false),
             (zoom, "https://example.invalid/agenda", true),
         ] {
@@ -809,6 +821,12 @@ mod tests {
         let (block, call) = (mac(&[]), microsoft("other", teams));
         separate(&[&block, &google(&[zoom]), &second, &call]);
         separate(&[&call, &second, &google(&[zoom]), &block]);
+        // Two provider events without an original start may be two meetings.
+        let [mut one, mut two] = [google(&[zoom]), microsoft("uid", zoom)];
+        one.occurrence_id = None;
+        two.occurrence_id = None;
+        separate(&[&mac(&[zoom]), &one, &two]);
+        assert_eq!(join(&[&mac(&[zoom]), &one]).1, [[id(&mac(&[]))]]);
         // The Mac's event has no invitees: the provider's are kept.
         let mut invited = google(&[zoom]);
         invited.attendees.push(Attendee {
