@@ -75,7 +75,7 @@
   "generate.local": "Local",
   "generate.location_unknown": "Emplacement inconnu",
   "generate.needs_provider": "Les résumés nécessitent un fournisseur d’IA",
-  "generate.providers_off": "Les fournisseurs d’IA sont désactivés par défaut. Activez-en un pour obtenir un résumé, les décisions et les actions. Aucun envoi avant la génération.",
+  "generate.providers_off": "Les fournisseurs d’IA sont désactivés par défaut. Activez-en un pour obtenir des résumés, des décisions et des actions. Si les résumés automatiques sont activés pour les fichiers importés un par un ou les réunions enregistrées, BroScribe envoie les transcriptions correspondantes à votre fournisseur sans vous redemander votre accord.",
   "generate.questions": "Lister les questions en suspens",
   "generate.ready": "{provider} peut générer un résumé, les décisions et les actions à partir de cette transcription.",
   "generate.refresh_hint": "Obtenir la liste actuelle des modèles du fournisseur",

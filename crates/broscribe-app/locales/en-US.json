@@ -75,7 +75,7 @@
   "generate.local": "Local",
   "generate.location_unknown": "Location unknown",
   "generate.needs_provider": "Summaries need an AI provider",
-  "generate.providers_off": "AI providers are off by default. Turn one on for summaries, decisions and action items. Nothing is sent until generation starts.",
+  "generate.providers_off": "AI providers are off by default. Turn one on for summaries, decisions and action items. If automatic summaries are on for single imports or recorded meetings, BroScribe sends those transcripts to your provider without asking again.",
   "generate.questions": "List open questions",
   "generate.ready": "{provider} can write a summary, the decisions and the action items from this transcript.",
   "generate.refresh_hint": "Get the provider’s current model list",
