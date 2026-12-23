@@ -3598,6 +3598,75 @@ fn queued_jobs(lib: &Library) -> usize {
     }
 }
 
+/// A line correction leaves the speaker's earlier sample in place. An edit
+/// that then withdraws it gives it back on Undo, unless the line was given to
+/// someone else again or the voice was forgotten in between.
+#[test]
+fn undo_returns_a_contradicted_sample_while_nothing_else_changed() {
+    for (rename, between) in [
+        (true, "nothing"),
+        (true, "line"),
+        (true, "forget"),
+        (false, "nothing"),
+        (false, "line"),
+        (false, "forget"),
+    ] {
+        let case = format!("rename: {rename}, in between: {between}");
+        let mut speaker = Speaker::new(sid(1), "t0");
+        speaker.centroid = Some(Centroid::new(MODEL, &basis(0), 2));
+        let (_tmp, lib) = setup(Vec::new(), vec![meeting(MA, 1, vec![speaker])]);
+        let name = |person: &str| {
+            with_index(&lib, |tx, index| {
+                record_review_edit(tx, index, MODEL, |tx, index| {
+                    name_speaker(tx, index, &mid(MA), sid(1), person, Vec::new(), MODEL)
+                })
+            })
+            .unwrap()
+        };
+        let blair = name("Blair Example").0.person_id;
+        attribute(&lib, &[0], Some("Alex Example")).unwrap();
+        let prints = || lib.load_voiceprints(&blair).unwrap().embeddings;
+        let before = prints();
+        assert_eq!(before.len(), 1, "{case}");
+        let edit = if rename {
+            name("Casey Example").1
+        } else {
+            lib.write(|tx| {
+                let mut index = Index::open(tx.root())?;
+                record_review_edit(tx, &mut index, MODEL, |tx, _| {
+                    remove_voice_sample(tx, &blair, &before[0].id)
+                })
+            })
+            .unwrap()
+            .1
+        };
+        let mut edit = edit.unwrap();
+        assert!(prints().is_empty(), "{case}");
+        match between {
+            "line" => {
+                attribute(&lib, &[0], Some("Devon Example")).unwrap();
+            }
+            "forget" => {
+                with_index(&lib, |tx, index| forget_voice(tx, index, blair.as_str())).unwrap();
+            }
+            _ => {}
+        }
+        let undone = edit.replay(&lib, false);
+        if between == "nothing" {
+            undone.unwrap();
+            assert_eq!(prints(), before, "{case}");
+            edit.replay(&lib, true).unwrap();
+        } else {
+            assert_eq!(
+                undone.unwrap_err().code(),
+                "identity_edit_changed",
+                "{case}"
+            );
+        }
+        assert!(prints().is_empty(), "{case}");
+    }
+}
+
 #[test]
 fn line_correction_names_one_line_without_touching_identity() {
     let (_tmp, lib) = corrected_setup();
