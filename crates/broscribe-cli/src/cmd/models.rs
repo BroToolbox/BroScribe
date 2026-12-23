@@ -413,6 +413,7 @@ fn use_text_embedding(
         let direct = search_confirmation(&selected, data_dir)?;
         let expected = options.expect_search.unwrap_or(&direct);
         let (_, previous) = Config::update(data_dir, |c| {
+            ctx.check_request_cancelled()?;
             let previous = std::mem::take(&mut c.profile.text_embedding);
             admit_search(c, data_dir, Some(expected))?;
             Ok(previous)
@@ -482,6 +483,7 @@ fn use_text_embedding(
     let direct = search_confirmation(&selected, data_dir)?;
     let expected = options.expect_search.unwrap_or(&direct);
     let (selected, previous) = Config::update(data_dir, |c| {
+        ctx.check_request_cancelled()?;
         if let Some(entry) = local {
             options.check_install(store, entry)?;
         }
@@ -510,7 +512,11 @@ fn use_text_embedding(
         (Some(true), _) | (_, Some(true)) => match ctx.library_existing(config) {
             Ok(library) => library.write_admitted(
                 || {
-                    ctx.check_request_cancelled()?;
+                    // A new choice is saved: a cancelled request still queues
+                    // the refresh Search needs. The same one saved nothing.
+                    if !changed {
+                        ctx.check_request_cancelled()?;
+                    }
                     let current = ctx.config()?;
                     if current.profile.text_embedding != id {
                         return Err(broscribe_core::confirmation::changed());
@@ -755,7 +761,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     cancel
                 }
             };
-            opts.cancel = Some(Arc::clone(&cancel));
+            let stopped = ctx.stop_check(&cancel);
+            opts.cancel = Some(Arc::clone(&stopped));
             let progress_updates = ctx.request_progress.clone();
             let err = &mut *ctx.err;
             let mut last_pct = u64::MAX;
@@ -771,7 +778,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             };
             let outcome = match pull(entry, &data_dir, &opts, &mut progress, &ctx.deps.execution) {
                 Ok(outcome) => outcome,
-                Err(_) if cancel.load(Ordering::SeqCst) => {
+                Err(_) if stopped() => {
                     let kept = if store.is_entry_installed(entry) {
                         "; the earlier install is kept"
                     } else {
@@ -897,6 +904,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 // settings another process saved meanwhile survive. Config
                 // only: re-embedding below takes the library's own locks.
                 let (saved, applied) = Config::update(&data_dir, |c| {
+                    ctx.check_request_cancelled()?;
                     if let Some(expected) = &preselect_asr_from {
                         if !c.setup.allows_asr_preselection()
                             || c.effective_profile(&data_dir).asr != *expected
@@ -1200,6 +1208,7 @@ fn write_live(out: &mut dyn std::io::Write, live: &Value) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use broscribe_models::fakes::FakeModelProvider;
     use broscribe_platform::DecoderChain;
@@ -1396,10 +1405,10 @@ endpoint = "embeddings"
         // Let B run the full selection command and acquire the writer first.
         let nested_root = root.to_path_buf();
         AFTER_SEARCH_SELECTION_SAVE.set(Some(Box::new(move || {
-            let chosen = select_search_model(&nested_root, b).unwrap();
+            let chosen = select_search_model(&nested_root, b, Arc::default()).unwrap();
             assert_eq!(chosen["refresh_queued"], 1, "{chosen}");
         })));
-        let refused = select_search_model(root, a).unwrap_err();
+        let refused = select_search_model(root, a, Arc::default()).unwrap_err();
         assert_eq!(refused.code(), "preview_changed");
         let selected = Config::load(&data).unwrap();
         assert_eq!(selected.profile.text_embedding, b);
@@ -1413,13 +1422,31 @@ endpoint = "embeddings"
             jobs[0].input["search_confirmation"],
             broscribe_pipeline::vectors::search_confirmation(&selected, &data).unwrap(),
         );
+
+        // Cancelled before the save: nothing changes. After it: the saved
+        // choice still gets its Search refresh, unless it was the same one.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let refused = select_search_model(root, a, Arc::clone(&cancel)).unwrap_err();
+        assert_eq!(refused.code(), "cancelled");
+        assert_eq!(Config::load(&data).unwrap(), selected);
+        let select_cancelled_late = || {
+            cancel.store(false, Ordering::SeqCst);
+            let late = Arc::clone(&cancel);
+            AFTER_SEARCH_SELECTION_SAVE
+                .set(Some(Box::new(move || late.store(true, Ordering::SeqCst))));
+            select_search_model(root, a, Arc::clone(&cancel))
+        };
+        let chosen = select_cancelled_late().unwrap();
+        assert_eq!(chosen["refresh_queued"], 1, "{chosen}");
+        assert_eq!(select_cancelled_late().unwrap_err().code(), "cancelled");
     }
 
-    fn select_search_model(root: &Path, id: &str) -> Result<Value> {
+    fn select_search_model(root: &Path, id: &str, cancel: Arc<AtomicBool>) -> Result<Value> {
         let deps = deps(root);
         let paths = resolve_paths(deps.paths.as_ref()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            ctx.request_cancel = Some(cancel);
             let mut selected = ctx.config()?;
             selected.profile.text_embedding = id.to_owned();
             let shown = broscribe_pipeline::vectors::search_preview(&selected, ctx.data_dir())?;
