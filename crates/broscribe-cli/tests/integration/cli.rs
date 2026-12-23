@@ -8974,8 +8974,6 @@ fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
 #[cfg(unix)]
 #[test]
 fn providers_models_lists_only_with_consent() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -8985,8 +8983,7 @@ fn providers_models_lists_only_with_consent() {
         calls.display()
     );
     let grok = bin.join("grok");
-    std::fs::write(&grok, script).unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(&grok, script);
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
 
     let (code, v) = json_fail(&f, &["providers", "models", "grok-cli"]);
@@ -9066,14 +9063,14 @@ fn seed_enrichment(
 #[cfg(unix)]
 #[test]
 fn providers_models_shows_what_requests_last_resolved_to() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
     let grok = bin.join("grok");
-    std::fs::write(&grok, "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n").unwrap();
-    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    broscribe_platform::fakes::write_script(
+        &grok,
+        "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n",
+    );
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
     f.json(&["providers", "enable", "grok-cli", "--accept"]);
 
@@ -9207,8 +9204,6 @@ fn providers_models_asks_an_http_server_with_the_stored_key() {
 #[cfg(unix)]
 #[test]
 fn providers_test_names_only_the_model_that_ran() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut f = Fixture::new();
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -9228,8 +9223,7 @@ fn providers_test_names_only_the_model_that_ran() {
             argv = f.tmp.path().join(format!("{name}.argv")).display(),
         );
         let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        broscribe_platform::fakes::write_script(&path, script);
     }
     f.deps.agents.search =
         broscribe_models::llm::SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()]);
