@@ -449,7 +449,8 @@ class Workflow(unittest.TestCase):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
         upload = f"actions/upload-artifact@{pins['actions/upload-artifact']}"
         download = f"actions/download-artifact@{pins['actions/download-artifact']}"
-        restore = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        restore = actions[0]
+        self.assertRegex(restore, r"^actions/cache/restore@[0-9a-f]{40}$")
         self.assertEqual([restore, restore, upload, upload, download, download], actions)
 
     def test_capture_restores_the_caches_of_the_ci_arm64_job_and_saves_none(self):
@@ -490,6 +491,8 @@ class Workflow(unittest.TestCase):
             self.assertIn("/cache/registry:/usr/local/cargo/registry", seeded)
             self.assertIn("/cache/target:/target", seeded)
             self.assertIn("SPEECH=", seeded)
+            with self.assertRaises(subprocess.CalledProcessError):
+                build(BROSCRIBE_LINUX_TARGET_DIR="target")
         # The desktops read the folders that build.sh wrote.
         for name in ("screenshots.sh", "run.sh"):
             script = (HARNESS / name).read_text(encoding="utf-8")

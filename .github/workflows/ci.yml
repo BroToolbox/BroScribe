@@ -304,8 +304,8 @@ jobs:
 
       # The tests link broscribe-app (its integration test needs the binary) with
       # test features. Type-check the shipping packages with the features they
-      # ship with; linking those needs a second code generation, so only pushes
-      # to main and manual runs do it.
+      # ship with. Linking those needs a second code generation: on pull requests
+      # only the Linux arm64 job does it, here only pushes to main and manual runs.
       - name: Check the shipping packages with their own features
         run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
@@ -425,9 +425,10 @@ jobs:
           # manual dispatches; pull requests use the fast default budgets.
           BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
-          # Pushes to main and manual runs also link the shipping packages. The
-          # saved cache then holds what screenshots.yml builds.
-          BROSCRIBE_LINK_SHIPPING: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+          # arm64 links the shipping packages on every run, pull requests too; its
+          # saved cache holds what screenshots.yml builds. x64 only checks them on
+          # pull requests; main also checks, for the cache those restore.
+          BROSCRIBE_SHIPPING_STEPS: ${{ matrix.arch == 'arm64' && 'build' || github.event_name != 'pull_request' && 'check build' || 'check' }}
           LINUX_BASELINE: ${{ matrix.args }}
           BROSCRIBE_LINUX_CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry
           BROSCRIBE_LINUX_TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target
@@ -626,8 +627,8 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
 
-      # As on macOS; the windows-release job links the shipping executables on
-      # pushes to main and manual runs.
+      # As on macOS: on pull requests only the Linux arm64 job links with these
+      # features. windows-release does on pushes to main and manual runs.
       - name: Check the shipping packages with their own features
         run: |
           set -euo pipefail

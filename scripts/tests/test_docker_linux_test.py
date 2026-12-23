@@ -112,13 +112,12 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
         self.assertIn("--platform", calls[0])
         self.assertIn("linux/arm64", calls[0])
         self.assertIn("cargo test --locked --no-fail-fast --workspace\nif true; then\n", inner)
-        self.assertIn("-e BROSCRIBE_LINK_SHIPPING", " ".join(calls[0]))
+        self.assertIn("-e BROSCRIBE_SHIPPING_STEPS", " ".join(calls[0]))
         shipping = (
             "-p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner"
         )
-        self.assertIn(f"  cargo check --locked {shipping}\n", inner)
         self.assertIn(
-            f'  if [[ "${{BROSCRIBE_LINK_SHIPPING:-0}}" == 1 ]]; then cargo build --locked {shipping}; fi\n', inner
+            f'  for step in ${{BROSCRIBE_SHIPPING_STEPS:-check}}; do cargo "$step" --locked {shipping}; done\n', inner
         )
         self.assertIn('if true; then scripts/check-shipping-features.sh "aarch64-unknown-linux-gnu"; fi\n', inner)
 

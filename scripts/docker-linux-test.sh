@@ -13,9 +13,10 @@
 # "metal" feature, below), then warning-free Clippy, the dev-only feature check
 # of the shipping packages (full workspace), `cargo test` (which builds and
 # links workspace tests, examples and `broscribe-app` with lld), then for the
-# full workspace a `cargo check` of the shipping packages with their own
-# features and the third-party licence inventory. BROSCRIBE_LINK_SHIPPING=1
-# also links the shipping packages. Linux builds the portable CPU baseline.
+# full workspace the shipping packages with their own features and the
+# third-party licence inventory. BROSCRIBE_SHIPPING_STEPS names the Cargo
+# commands for the shipping packages: `check` (default), `build` (links them) or
+# both. Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes by default, never in the host's target/. CI can override them with
@@ -151,8 +152,7 @@ cargo test --locked --no-fail-fast ${packages}
 if $full_workspace; then
   # cargo test links broscribe-app with test features; these use the features
   # that ship.
-  cargo check --locked $shipping
-  if [[ "\${BROSCRIBE_LINK_SHIPPING:-0}" == 1 ]]; then cargo build --locked $shipping; fi
+  for step in \${BROSCRIBE_SHIPPING_STEPS:-check}; do cargo "\$step" --locked $shipping; done
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
 echo "linux build, clippy, tests and feature check passed"
@@ -199,6 +199,6 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_TERM_COLOR \
   -e BROSCRIBE_PROPTEST_LONG \
   -e BROSCRIBE_SCALE_MEETINGS \
-  -e BROSCRIBE_LINK_SHIPPING \
+  -e BROSCRIBE_SHIPPING_STEPS \
   "${volume_args[@]}" \
   "$IMAGE" bash -c "$inner"

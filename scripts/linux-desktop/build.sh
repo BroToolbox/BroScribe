@@ -9,6 +9,7 @@
 # host needs only Docker. CARGO_BUILD_JOBS defaults to 2, which fits a
 # hosted arm64 runner and Docker Desktop's default memory.
 set -euo pipefail
+[[ "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR:-/}" == /* && "${BROSCRIBE_LINUX_TARGET_DIR:-/}" == /* ]] || { echo "the BROSCRIBE_LINUX_*_DIR folders must be absolute paths" >&2; exit 1; }
 harness="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$harness/../.." && pwd)"
 script="$root/scripts/docker-linux-test.sh"

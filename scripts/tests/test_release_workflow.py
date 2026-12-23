@@ -322,9 +322,11 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("    if: success() && github.event_name != 'pull_request'\n", ci)
         for target, lanes in (("aarch64-apple-darwin", 1), ("x86_64-pc-windows-msvc", 2)):
             self.assertEqual(lanes, ci.count(f"run: scripts/check-shipping-features.sh {target}\n"))
-        # Every lane checks the shipping packages with the features they ship with.
-        # Pull requests link broscribe-app only through `cargo test`, which builds
-        # a package's binaries for its integration tests.
+        self.assertIn('scripts/check-shipping-features.sh "$RELEASE_TARGET"\n', self.jobs["verify"])
+        # Every lane compiles the shipping packages with the features they ship with.
+        # On pull requests Linux arm64 also links them; the other lanes link
+        # broscribe-app only through `cargo test`, which builds a package's binaries
+        # for its integration tests.
         docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
         shipping = re.search(r'(?m)^shipping="(.+)"$', docker_script).group(1)
         for target in ("aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
@@ -335,7 +337,11 @@ class ReleaseWorkflow(unittest.TestCase):
             "        run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app\n",
             ci,
         )
-        self.assertIn("BROSCRIBE_LINK_SHIPPING: ${{ github.event_name != 'pull_request' && '1' || '0' }}\n", ci)
+        self.assertIn(
+            "BROSCRIBE_SHIPPING_STEPS: ${{ matrix.arch == 'arm64' && 'build' || "
+            "github.event_name != 'pull_request' && 'check build' || 'check' }}\n",
+            ci,
+        )
         self.assertIn("APT::Update::Error-Mode=any", docker_script)
 
         # Exercise the merge-gate Python snippet directly across PR, push, and failure states.
@@ -360,6 +366,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotEqual(0, run_gate("push", {**base_ok, "windows-release": "skipped"}))
         self.assertEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "success"}))
         self.assertNotEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "skipped"}))
+
+    def test_parallel_script_tests_run_every_file_that_discovery_would(self):
+        tests = REPO / "scripts/tests"
+        for name in ("ci.yml", "release.yml"):
+            workflow = (REPO / ".github/workflows" / name).read_text(encoding="utf-8")
+            pattern = re.search(r"run: cd scripts/tests && ls -S (\S+) \| xargs ", workflow).group(1)
+            self.assertEqual(sorted(tests.rglob("test*.py")), sorted(tests.glob(pattern)))
 
     def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
         refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
