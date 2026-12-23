@@ -1587,6 +1587,15 @@ fn complete_pending_page(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Whether `page` shows models; on Linux, Recording offers the OCR model.
+fn shows_models(page: SettingsPage) -> bool {
+    matches!(
+        page,
+        SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels | SettingsPage::Dictation
+    ) || (page == SettingsPage::Recording
+        && NativePlatform::host_platform() == broscribe_platform::HostPlatform::Linux)
+}
+
 pub struct SettingsView {
     active: bool,
     state: Entity<AppState>,
@@ -1733,7 +1742,9 @@ impl SettingsView {
                 if !view.active {
                     return;
                 }
-                view.load_models(cx);
+                if shows_models(view.window_page) {
+                    view.load_models(cx);
+                }
                 match view.window_page {
                     SettingsPage::Recording => view.load_permissions(cx),
                     SettingsPage::Notifications => view.load_notifications_permission(cx),
@@ -1770,13 +1781,7 @@ impl SettingsView {
                     if this.window_page == SettingsPage::Notifications {
                         this.load_notifications_permission(cx);
                     }
-                    let page_uses_models = matches!(
-                        this.window_page,
-                        SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels
-                    ) || (this.window_page == SettingsPage::Recording
-                        && broscribe_platform_native::NativePlatform::host_platform()
-                            == broscribe_platform::HostPlatform::Linux);
-                    if page_uses_models && !this.model_actions_busy(cx) {
+                    if shows_models(this.window_page) && !this.model_actions_busy(cx) {
                         let catalog = this.state.read(cx).model_catalog().clone();
                         let should_refresh = {
                             let c = catalog.read(cx);
@@ -2040,13 +2045,7 @@ impl SettingsView {
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
             .push(cx.observe(&downloads, |this, _, cx| {
-                let page_uses_models = matches!(
-                    this.window_page,
-                    SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels
-                ) || (this.window_page == SettingsPage::Recording
-                    && broscribe_platform_native::NativePlatform::host_platform()
-                        == broscribe_platform::HostPlatform::Linux);
-                if page_uses_models {
+                if shows_models(this.window_page) {
                     cx.notify();
                 }
             }));
@@ -2226,11 +2225,6 @@ impl SettingsView {
                     cx.notify();
                 }),
             );
-        state
-            .read(cx)
-            .model_catalog()
-            .clone()
-            .update(cx, |c, cx| c.ensure_loaded(cx));
         this
     }
 
@@ -2549,6 +2543,12 @@ impl SettingsView {
 
     /// Reads what `page` shows. Opening Settings reads nothing else but the config.
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if shows_models(page) {
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            if catalog.list().rows.is_empty() && !catalog.loading() {
+                self.load_models(cx);
+            }
+        }
         match page {
             SettingsPage::General => {
                 self.reload_agent_status(cx);
@@ -2567,19 +2567,6 @@ impl SettingsView {
                 self.load_mics(cx);
                 self.load_meeting_apps(cx);
                 self.load_permissions(cx);
-                if broscribe_platform_native::NativePlatform::host_platform()
-                    == broscribe_platform::HostPlatform::Linux
-                    && self
-                        .state
-                        .read(cx)
-                        .model_catalog()
-                        .read(cx)
-                        .list()
-                        .rows
-                        .is_empty()
-                {
-                    self.load_models(cx);
-                }
             }
             SettingsPage::SpeechAndVoices => self.load_enrollment(cx),
             SettingsPage::SpeechModels => {
@@ -5633,42 +5620,57 @@ mod tests {
     fn opening_settings_reads_only_the_shown_page_and_once(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let have_models = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cli = TestCli::fake({
             let calls = Arc::clone(&calls);
+            let have_models = Arc::clone(&have_models);
             move |req, _| {
                 let words = req.words();
                 let words: Vec<_> = words.iter().map(|word| word.as_ref()).collect();
-                calls.lock().unwrap().push(words.join(" "));
-                Ok(serde_json::json!({}))
+                let command = words.join(" ");
+                let answer = if command == "models list" && have_models.load(Ordering::SeqCst) {
+                    serde_json::json!({"models": [{"id": "synthetic-asr", "roles": ["asr"]}]})
+                } else {
+                    serde_json::json!({})
+                };
+                calls.lock().unwrap().push(command);
+                Ok(answer)
             }
         });
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let counts = |visual: &mut gpui::VisualTestContext| {
+            let mut commands = std::mem::take(&mut *calls.lock().unwrap());
+            commands.sort();
+            view.read_with(visual, |view, cx| {
+                let templates = view.templates.read(cx).load_generation();
+                (commands, templates, view.enrollment.generation)
+            })
+        };
+        let owned = |commands: &[&str]| -> Vec<String> {
+            commands.iter().map(|command| command.to_string()).collect()
+        };
+        assert_eq!(
+            counts(visual),
+            (owned(&["app open-at-login status", "daemon status"]), 0, 0),
+            "the first opening, on General"
+        );
         let mut open = |page, follow_up| {
             visual.update(|window, cx| {
                 view.update(cx, |view, cx| view.on_leave_embedded(window, cx))
             });
             visual.run_until_parked();
-            calls.lock().unwrap().clear();
-            let reads = |visual: &mut gpui::VisualTestContext| {
-                view.read_with(visual, |view, cx| {
-                    let templates = view.templates.read(cx).load_generation();
-                    (templates, view.enrollment.generation)
-                })
-            };
-            let before = reads(visual);
+            let (_, templates, voices) = counts(visual);
             visual.update(|window, cx| {
                 view.update(cx, |view, cx| {
                     view.on_enter_embedded(Some(page), follow_up, false, window, cx)
                 })
             });
             visual.run_until_parked();
-            let after = reads(visual);
-            let mut commands = std::mem::take(&mut *calls.lock().unwrap());
-            commands.sort();
-            (commands, after.0 - before.0, after.1 - before.1)
+            let after = counts(visual);
+            (after.0, after.1 - templates, after.2 - voices)
         };
         use SettingsPage::*;
-        for (page, commands, templates, voices) in [
+        let table = [
             (
                 General,
                 &["app open-at-login status", "daemon status"][..],
@@ -5698,16 +5700,32 @@ mod tests {
             ),
             (Updates, &["update status"], 0, 0),
             (About, &[], 0, 0),
-        ] {
-            assert_eq!(
-                open(page, SettingsPageFollowUp::None),
-                (
-                    commands.iter().map(|c| c.to_string()).collect(),
-                    templates,
-                    voices
-                ),
-                "{page:?}"
-            );
+        ];
+        let linux = NativePlatform::host_platform() == broscribe_platform::HostPlatform::Linux;
+        for models in [false, true] {
+            have_models.store(models, Ordering::SeqCst);
+            if models {
+                assert_eq!(
+                    open(SpeechModels, SettingsPageFollowUp::None).0,
+                    ["models list", "providers list"]
+                );
+            }
+            for (page, commands, templates, voices) in table {
+                let mut commands = owned(commands);
+                // Until a list has models, the pages that show them read it too.
+                if !models
+                    && (matches!(page, SpeechAndVoices | SpeechModels | Dictation)
+                        || (linux && page == Recording))
+                {
+                    commands.push("models list".into());
+                    commands.sort();
+                }
+                assert_eq!(
+                    open(page, SettingsPageFollowUp::None),
+                    (commands, templates, voices),
+                    "{page:?}, models: {models}"
+                );
+            }
         }
         assert_eq!(
             open(
@@ -7337,6 +7355,7 @@ mod tests {
                 this.set_page(SettingsPage::SpeechModels, window, cx)
             })
         });
+        vcx.run_until_parked();
         crate::ui::kit::dialog_gate::click(vcx, "transcription-download-all", Role::Button);
         let calls = std::fs::read_to_string(log).unwrap();
         assert!(
@@ -8781,6 +8800,24 @@ mod tests {
             (before.0 + 1, before.1, before.2, before.3),
             "opened again on Summaries and AI"
         );
+
+        // General shows no models, so it doesn't list them after the assistant.
+        window
+            .update(cx, |this, window, cx| {
+                this.set_page(SettingsPage::General, window, cx);
+                this.open_setup(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let before = reads(cx);
+        window
+            .update(cx, |this, _, cx| {
+                let setup = this.setup.clone().unwrap();
+                setup.update(cx, |setup, cx| setup.close(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads(cx), before, "the assistant closed over General");
     }
 
     #[gpui::test]
@@ -12584,7 +12621,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.appearance.reading_size = ReadingSize::Largest;
-        let cli = dir.path().join("synthetic-cli");
+        let cli = TestCli::fake(|_, _| {
+            Ok(serde_json::json!({"models": [{"id": "synthetic-asr", "roles": ["asr"]}]}))
+        });
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), config, cli);
         kit::resize(visual, 760., 600.);
         kit::use_text_size(visual, ReadingSize::Largest);
@@ -12607,6 +12646,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             });
             visual.run_until_parked();
         };
+
+        // The models are known, as they are once the main window has read them.
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::SpeechAndVoices, window, cx)
+        });
+        visual.run_until_parked();
 
         // 1. Privacy at Largest keeps its first control focused in the arrival
         // frame and after one more frame.
@@ -12764,12 +12809,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             Ok(serde_json::json!({"installed": "acorn"}))
         });
         let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        view.update_in(vcx, |this, window, cx| {
+            this.set_page(SettingsPage::SpeechModels, window, cx)
+        });
         vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                this.start_batch_download(window, cx);
-            });
+        view.update_in(vcx, |this, window, cx| {
+            this.start_batch_download(window, cx)
         });
         vcx.run_until_parked();
 
@@ -12846,12 +12891,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
 
         let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial_cfg, cli);
+        view.update_in(vcx, |this, window, cx| {
+            this.set_page(SettingsPage::SpeechModels, window, cx)
+        });
         vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                this.start_batch_download(window, cx);
-            });
+        view.update_in(vcx, |this, window, cx| {
+            this.start_batch_download(window, cx)
         });
         vcx.run_until_parked();
 
@@ -12875,13 +12920,15 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let dir = tempfile::tempdir().unwrap();
         let (state, view, vcx) =
             settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        view.update_in(vcx, |this, window, cx| {
+            this.set_page(SettingsPage::SpeechModels, window, cx)
+        });
         vcx.run_until_parked();
         let fp = state.read_with(vcx, |s, _| s.config().profile.speech_profile_fingerprint());
 
         // Start in confirmed Done state.
-        vcx.update(|window, cx| {
+        vcx.update(|_, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&serde_json::json!({
                     "active_speech_profile": { "speech_profile_fingerprint": fp },
                     "profile_models": ["acorn"],
@@ -12964,12 +13011,14 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             }))
         });
         let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        view.update_in(vcx, |this, window, cx| {
+            this.set_page(SettingsPage::SpeechModels, window, cx)
+        });
         vcx.run_until_parked();
 
         // Start "Download and use" on ASR: render_model_switch("asr") shows progress, NOT speech_model_status.
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.request_model(
                     "acorn-asr".into(),
                     Some("asr".into()),

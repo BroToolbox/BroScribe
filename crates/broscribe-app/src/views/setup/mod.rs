@@ -13164,7 +13164,7 @@ mod tests {
             crate::views::settings::SettingsView::open_for_test(
                 state.clone(),
                 fake_deps(),
-                crate::state::SettingsPage::General,
+                crate::state::SettingsPage::SpeechModels,
                 window,
                 cx,
             )
