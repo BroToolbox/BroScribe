@@ -379,6 +379,7 @@ pub(super) fn shipping() -> &'static [(String, String)] {
             .filter(|(name, _)| {
                 !name.ends_with("_tests.rs")
                     && !name.ends_with("/tests.rs")
+                    && !name.contains("/tests/")
                     && name != "test_support.rs"
                     && name != "ui/scroll_regions.rs"
                     && name != "ui/tab_stop_rules.rs"

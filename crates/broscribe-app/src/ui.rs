@@ -15923,57 +15923,6 @@ mod tests {
         ranges
     }
 
-    fn unnamed_text_children(source: &str, kit: bool) -> Vec<usize> {
-        let text = shipping_text(source);
-        let code = strip_comments_and_strings(&text);
-        code.match_indices(".child")
-            .filter_map(|(offset, prefix)| {
-                let args = text[offset + prefix.len()..]
-                    .trim_start()
-                    .strip_prefix('(')?
-                    .trim_start();
-                let literal = if let Some(format_args) = args.strip_prefix("format!") {
-                    format_args.trim_start().strip_prefix('(')?.trim_start()
-                } else {
-                    args
-                }
-                .strip_prefix('"')?;
-                let starts_with_capital = literal.starts_with(char::is_uppercase);
-                let mascot = kit && literal.starts_with("Bro_\"");
-                (starts_with_capital && !mascot)
-                    .then(|| text[..offset].bytes().filter(|&byte| byte == b'\n').count() + 1)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn visible_sentence_children_use_named_text_nodes() {
-        let errors: Vec<_> = interface_sources()
-            .iter()
-            .filter(|(name, _)| {
-                name == "ui.rs" || name == "ui/kit.rs" || name.starts_with("views/")
-            })
-            .flat_map(|(name, source)| {
-                unnamed_text_children(source, name == "ui/kit.rs")
-                    .into_iter()
-                    .map(move |line| format!("{name}:{line}"))
-            })
-            .collect();
-        assert!(errors.is_empty(), "use named text nodes at: {errors:?}");
-    }
-
-    #[test]
-    fn the_named_text_check_reads_multiline_children_and_format_calls() {
-        let source = r#"div().child("A label")
-            .child(
-                format!("From {}", supplier),
-            )
-            .child(" · ")
-            .child("Bro_");"#;
-        assert_eq!(unnamed_text_children(source, false), [1, 2, 6]);
-        assert_eq!(unnamed_text_children(source, true), [1, 2]);
-    }
-
     /// Byte ranges of `source` taken by `tracing::…!(…)` calls: the log may
     /// carry an error's code (WRT-04), visible text may not.
     fn log_call_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
@@ -16120,68 +16069,6 @@ mod tests {
                     && &words[start..end] != super::terms::AGENT_NAME
             })
         })
-    }
-
-    fn glossary_protocol_literal(path: &str, words: &str) -> bool {
-        // Match the CLI's earlier terminology on input only. Display text
-        // comes from the current glossary in the locale catalogues.
-        if (path == "views/settings/providers.rs" && words == "vendor")
-            || (path == "views/activity/model.rs"
-                && matches!(
-                    words,
-                    "embedding the speaker's turns"
-                        | "embedding the named transcript lines"
-                        | "embedding split speakers"
-                ))
-            || (path == "views/activity/receipts.rs" && words == "Finished processing a recording.")
-            || (path == "views/activity/cleanup.rs"
-                && matches!(
-                    words,
-                    "needs readable voiceprints to plan a speaker recheck"
-                        | "need readable voiceprints to plan a speaker recheck"
-                ))
-            || (path == "views/settings/uninstall.rs"
-                && words
-                    == "The helper folder {path} is missing. Applying this plan clears the obsolete reference.")
-        {
-            return true;
-        }
-        // Existing disk names, session purposes, setting IDs and CLI flags.
-        (matches!(
-            path,
-            "views/settings/mod.rs"
-                | "views/settings/render.rs"
-                | "views/setup/mod.rs"
-                | "views/people/mod.rs"
-                | "broscribed/sample.rs"
-        ) && matches!(
-            words,
-            "enrollment" | "--delete-enrollment" | "--keep-as-enrollment"
-        )) || (matches!(path, "views/settings/mod.rs" | "views/settings/render.rs")
-            && (words.starts_with("enrollment-") || words.starts_with("settings-enrollment-"))
-            && words
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'-'))
-    }
-
-    #[test]
-    fn copy_uses_glossary() {
-        let findings: Vec<_> = copy_shipping_literals()
-            .iter()
-            .flat_map(|(path, literals)| {
-                literals.iter().filter_map(move |(line, words)| {
-                    if glossary_protocol_literal(path, words) {
-                        return None;
-                    }
-                    retired_words(words).map(|retired| format!("{path}:{line}: {retired}: {words}"))
-                })
-            })
-            .collect();
-        assert!(
-            findings.is_empty(),
-            "Use the words in docs/design.md §4.4:\n{}",
-            findings.join("\n")
-        );
     }
 
     #[test]

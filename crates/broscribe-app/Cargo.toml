@@ -76,7 +76,7 @@ broscribe-cli = { path = "../broscribe-cli", features = ["test-support"] }
 # tree; the versions GPUI's proc macros already lock (no new crate). Span
 # locations give each finding its line.
 proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
-syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "visit", "clone-impls"] }
 
 [lints]
 workspace = true
