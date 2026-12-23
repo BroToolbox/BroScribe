@@ -2,7 +2,7 @@
 //! and how identity writes and automatic producers treat grouped speakers.
 
 use super::*;
-use crate::index::{ActionQuery, DecisionQuery};
+use crate::index::{ActionQuery, DecisionQuery, GeneratedKind};
 use crate::schema::{GroupOrigin, SpeakerGroup};
 
 const CAI: &str = "p-c3c3c3";
@@ -447,7 +447,9 @@ fn every_consumer_shows_members_as_their_group_and_unmerge_is_exact() {
         crate::render::template_result_md(&after, r, &people),
         "Ana Example presented the numbers."
     );
-    let hits = index(&lib).search_templates("presented", None).unwrap();
+    let hits = index(&lib)
+        .search_generated(&[GeneratedKind::Template], "presented", false, None)
+        .unwrap();
     assert!(hits[0].snippet.contains("Ana Example"), "{:?}", hits);
     // Index: utterances, windows and speakers rows per shown speaker.
     let hits = person_hits(&lib, ANA);

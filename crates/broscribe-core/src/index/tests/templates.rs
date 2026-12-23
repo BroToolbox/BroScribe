@@ -26,6 +26,8 @@ fn result(id: &str, name: &str, markdown: &str, line_people: &[(&str, &str)]) ->
     }
 }
 
+const TEMPLATES: &[GeneratedKind] = &[GeneratedKind::Template];
+
 /// Meeting 1 with one template result naming speaker 1 and, through its own
 /// line label, Caio (whom the meeting names nowhere else).
 fn with_template(lib: &Library) -> Meeting {
@@ -40,9 +42,9 @@ fn with_template(lib: &Library) -> Meeting {
     m
 }
 
-fn template_ids(hits: &[TemplateHit]) -> Vec<(String, String)> {
+fn template_ids(hits: &[GeneratedHit]) -> Vec<(String, String)> {
     hits.iter()
-        .map(|h| (h.meeting_id.to_string(), h.template_id.clone()))
+        .map(|h| (h.meeting_id.to_string(), h.template_id.clone().unwrap()))
         .collect()
 }
 
@@ -52,23 +54,37 @@ fn template_results_are_searchable_with_current_names() {
     with_template(&lib);
     rebuild(&lib);
     let idx = reader(&lib);
-    let hits = idx.search_templates("cafe", None).unwrap();
+    let hits = idx
+        .search_generated(TEMPLATES, "cafe", false, None)
+        .unwrap();
     assert_eq!(template_ids(&hits), [(M1.to_owned(), "bant".to_owned())]);
     let hit = &hits[0];
     assert_eq!(
-        (hit.kind, hit.template_name.as_str()),
-        ("template", "BANT insights")
+        (hit.kind, hit.template_name.as_deref()),
+        (GeneratedKind::Template, Some("BANT insights"))
     );
     assert!(hit.snippet.contains("**café**"), "{}", hit.snippet);
     assert!(hit.snippet.contains("Ana Example"), "{}", hit.snippet);
     // The line label resolves through the result's own map.
     assert_eq!(
-        template_ids(&idx.search_templates("Caio purse", None).unwrap()).len(),
+        template_ids(
+            &idx.search_generated(TEMPLATES, "Caio purse", false, None)
+                .unwrap()
+        )
+        .len(),
         1
     );
     // Utterance search is unchanged; nothing to find for blank text.
-    assert!(idx.search_templates("  ", None).unwrap().is_empty());
-    assert!(idx.search_templates("budget", None).unwrap().is_empty());
+    assert!(
+        idx.search_generated(TEMPLATES, "  ", false, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        idx.search_generated(TEMPLATES, "budget", false, None)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
 }
 
@@ -81,7 +97,7 @@ fn renaming_a_person_named_only_by_a_template_result_refreshes_it() {
     lib.write(|tx| idx.upsert_meeting(tx, &m)).unwrap();
     assert!(
         reader(&lib)
-            .search_templates("Renamed", None)
+            .search_generated(TEMPLATES, "Renamed", false, None)
             .unwrap()
             .is_empty()
     );
@@ -92,12 +108,18 @@ fn renaming_a_person_named_only_by_a_template_result_refreshes_it() {
         idx.upsert_person(tx, &caio)
     })
     .unwrap();
-    let hits = reader(&lib).search_templates("Renamed", None).unwrap();
+    let hits = reader(&lib)
+        .search_generated(TEMPLATES, "Renamed", false, None)
+        .unwrap();
     assert_eq!(template_ids(&hits), [(M1.to_owned(), "bant".to_owned())]);
     // A rebuild from the files gives the same rows.
     rebuild(&lib);
     assert_eq!(
-        template_ids(&reader(&lib).search_templates("Renamed", None).unwrap()),
+        template_ids(
+            &reader(&lib)
+                .search_generated(TEMPLATES, "Renamed", false, None)
+                .unwrap()
+        ),
         template_ids(&hits)
     );
 
@@ -111,7 +133,7 @@ fn renaming_a_person_named_only_by_a_template_result_refreshes_it() {
     .unwrap();
     assert!(
         reader(&lib)
-            .search_templates("Renamed", None)
+            .search_generated(TEMPLATES, "Renamed", false, None)
             .unwrap()
             .is_empty()
     );
@@ -127,7 +149,11 @@ fn version_4_and_5_indexes_migrate_to_current_in_place() {
         let idx = reader(&lib);
         assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
         assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
-        assert!(idx.search_templates("cafe", None).unwrap().is_empty());
+        assert!(
+            idx.search_generated(TEMPLATES, "cafe", false, None)
+                .unwrap()
+                .is_empty()
+        );
         drop(idx);
         assert_eq!(
             meta_value(&lib, "schema_version"),
@@ -138,7 +164,10 @@ fn version_4_and_5_indexes_migrate_to_current_in_place() {
         let mut writer = Index::open(lib.root()).unwrap();
         lib.write(|tx| writer.upsert_meeting(tx, &m)).unwrap();
         assert_eq!(
-            reader(&lib).search_templates("cafe", None).unwrap().len(),
+            reader(&lib)
+                .search_generated(TEMPLATES, "cafe", false, None)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -164,7 +193,11 @@ fn read_only_version_5_index_answers_template_search_with_nothing() {
     }
     let idx = reader(&lib);
     assert_eq!(idx.version, 5);
-    assert!(idx.search_templates("cafe", None).unwrap().is_empty());
+    assert!(
+        idx.search_generated(TEMPLATES, "cafe", false, None)
+            .unwrap()
+            .is_empty()
+    );
     // Existing reads still work.
     assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
     assert!(idx.resolved_models("fake").unwrap().is_empty());
@@ -178,4 +211,92 @@ fn read_only_version_5_index_answers_template_search_with_nothing() {
         }
     }
     assert_eq!(meta_value(&lib, "schema_version"), "5");
+}
+
+#[test]
+fn a_summary_is_found_by_its_own_words_with_current_names_and_its_stale_mark() {
+    let (_tmp, lib) = setup();
+    let mut m = with_template(&lib);
+    // Three words nobody said; the notes are private.
+    m.notes_body = Some("A zebra in the private notes".into());
+    m = with_enrichment(m, "fake", None, None, false, "2026-11-10T12:00:00Z");
+    let enrichment = m.enrichment.as_mut().unwrap();
+    enrichment.summary = "## Risks\n**Renewal** risk: {{S1}} agreed to delay the launch".into();
+    enrichment.stale = true;
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+
+    let idx = reader(&lib);
+    let find = |kind, words, prefix| idx.search_generated(&[kind], words, prefix, None).unwrap();
+    let hits = find(GeneratedKind::Summary, "renewal ana", false);
+    assert_eq!(hits.len(), 1);
+    // The summary's own marks are not taken for the words found.
+    assert_eq!(
+        hits[0].snippet,
+        "Risks **Renewal** risk: **Ana** Example agreed to delay the launch"
+    );
+    assert!(hits[0].stale);
+    assert_eq!(hits[0].meeting_title.as_deref(), Some("Roadmap review"));
+    assert_eq!(
+        (&hits[0].template_id, &hits[0].template_name),
+        (&None, &None)
+    );
+    assert!(find(GeneratedKind::Template, "renewal", false).is_empty());
+    assert!(find(GeneratedKind::Summary, "purse", false).is_empty());
+    // Only a person who is typing finds an unfinished word.
+    assert!(find(GeneratedKind::Summary, "renew", false).is_empty());
+    assert_eq!(find(GeneratedKind::Summary, "renew", true).len(), 1);
+    // Both speak of the launch; the page holds one of each kind.
+    let page = idx.search_generated_page("laun", 9, None).unwrap();
+    let templates = page
+        .items
+        .iter()
+        .filter(|hit| hit.kind == GeneratedKind::Template);
+    assert_eq!((page.items.len(), templates.count()), (2, 1));
+    for words in ["zebra", "private notes"] {
+        assert!(
+            idx.search_generated_page(words, 9, None)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+    drop(idx);
+
+    let mut ana = people().remove(0);
+    ana.name = "Ana Renamed".into();
+    let mut writer = Index::open(lib.root()).unwrap();
+    lib.write(|tx| {
+        tx.save_person(&ana)?;
+        writer.upsert_person(tx, &ana)
+    })
+    .unwrap();
+    let hits = writer.search_generated(&[GeneratedKind::Summary], "renamed", false, None);
+    assert_eq!(hits.unwrap().len(), 1);
+}
+
+#[test]
+fn generated_pages_hold_every_match_once_when_ranks_tie() {
+    let (_tmp, lib) = setup();
+    let mut m = with_template(&lib);
+    m.template_results.clear();
+    for n in 0..5 {
+        m.set_template_result(result(&format!("t{n}"), "Recap", "Orbit budget", &[]));
+    }
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+        let page = idx
+            .search_generated_page("orbit", 2, after.as_ref())
+            .unwrap();
+        found.extend(template_ids(&page.items).into_iter().map(|(_, id)| id));
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(found, ["t0", "t1", "t2", "t3", "t4"]);
 }

@@ -165,6 +165,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("get_template_result", Summaries, Reads),
     ("list_templates", Summaries, Reads),
     ("restore_generation", Summaries, Changes),
+    ("search_summaries", Summaries, Reads),
     ("search_templates", Summaries, Reads),
     ("set_automatic_summaries", Summaries, Changes),
     ("set_default_summary_template", Summaries, Changes),

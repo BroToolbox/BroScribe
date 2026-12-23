@@ -231,7 +231,7 @@ pub struct PersonSearchHit {
     pub hue: u8,
 }
 
-/// A page of global Search's People or Tags matches.
+/// A page of global Search's People, Tags or generated-text matches.
 pub struct CatalogPage<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<CatalogCursor>,
@@ -247,9 +247,11 @@ pub struct CatalogCursor {
 }
 
 #[derive(Clone)]
-enum CatalogKey {
+pub(super) enum CatalogKey {
     Person(String, PersonId),
     Tag(String),
+    /// Rank, meeting and template (empty for the summary).
+    Generated(f64, String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2389,7 +2391,7 @@ impl Index {
         })
     }
 
-    fn catalog_page<T>(
+    pub(super) fn catalog_page<T>(
         &self,
         text: &str,
         page_size: usize,

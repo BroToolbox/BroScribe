@@ -1,4 +1,5 @@
 use broscribe_core::config::{AutoEnrich, ProviderConfig};
+use broscribe_core::index::GeneratedKind;
 use broscribe_core::ops;
 use broscribe_core::queue::{Job, JobState};
 use broscribe_core::render::template_result_md;
@@ -210,10 +211,10 @@ fn a_template_runs_without_an_enrichment_and_is_stored_and_rendered() {
     // Indexed for keyword search.
     let hits = Index::open_readonly(fx.lib.root())
         .unwrap()
-        .search_templates("release notes", None)
+        .search_generated(&[GeneratedKind::Template], "release notes", false, None)
         .unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].template_id, "meeting-notes");
+    assert_eq!(hits[0].template_id.as_deref(), Some("meeting-notes"));
 }
 
 #[test]

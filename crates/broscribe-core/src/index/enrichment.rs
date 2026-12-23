@@ -25,11 +25,14 @@ use serde::Serialize;
 use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
-use super::search::{bad_row, fts_terms, open_word, parse_enum, timestamp, typed_fts_query};
+use super::search::{
+    CatalogCursor, CatalogKey, CatalogPage, bad_row, fts_terms, open_word, parse_enum, timestamp,
+    typed_fts_query,
+};
 use super::{Index, action_status_str, db, enum_str, fold, projection_json, status_source_str};
 use crate::render::{self, PeopleLookup};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
-use crate::{MeetingId, PersonId, Result, SpeakerId};
+use crate::{Error, MeetingId, PersonId, Result, SpeakerId};
 
 /// Tables holding one meeting's generated-content rows (FTS excluded).
 pub(super) const TABLES: &[&str] = &[
@@ -41,15 +44,30 @@ pub(super) const TABLES: &[&str] = &[
     "template_results",
 ];
 
-/// One template result found by [`Index::search_templates`].
+/// Which generated texts [`Index::search_generated`] looks through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedKind {
+    Summary,
+    Template,
+}
+
+/// One summary or template result found by [`Index::search_generated`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct TemplateHit {
+pub struct GeneratedHit {
     pub meeting_id: MeetingId,
-    /// Always `template`.
-    pub kind: &'static str,
-    pub template_id: String,
-    pub template_name: String,
-    /// The matching passage, names substituted, terms marked `**…**`.
+    pub meeting_title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+    pub kind: GeneratedKind,
+    /// The template's ID and name; `None` for a summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_name: Option<String>,
+    /// The transcript, its names or the date changed after it was written.
+    pub stale: bool,
+    /// The matching passage on one line, names substituted, terms marked
+    /// `**…**`.
     pub snippet: String,
 }
 
@@ -666,6 +684,20 @@ fn label_fts_query(text: &str, prefix: bool) -> Option<LabelQuery> {
     })
 }
 
+/// A snippet of Markdown marked with U+0002 and U+0003, as one plain line
+/// marked `**…**`: the text's own `**` would read as marks, and a heading's
+/// `#` or a table's `|` as words.
+fn marked_snippet(snippet: &str) -> String {
+    let line = snippet
+        .replace("**", "")
+        .split_whitespace()
+        .filter(|word| !word.chars().all(|c| matches!(c, '#' | '|')))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['\u{2}', '\u{3}'], super::search::MARK_START);
+    render::NameStyle::Plain.apply(&line)
+}
+
 /// Query text with its positional parameters.
 struct Sql {
     text: String,
@@ -948,50 +980,122 @@ impl Index {
         Ok(out.into_iter().map(|(k, (_, m))| (k, m)).collect())
     }
 
-    /// Template results matching `text` (keyword search over their
-    /// Markdown with current names), best match first; at most `limit`.
+    /// Summaries or template results (`kinds`) matching `text` (keyword
+    /// search over their Markdown with current names), best match first; at
+    /// most `limit`. `prefix`: the last word may still be being typed.
     /// Empty below index layout 6 (a read-only open that could not migrate)
     /// and for text without a searchable term.
-    pub fn search_templates(&self, text: &str, limit: Option<usize>) -> Result<Vec<TemplateHit>> {
+    pub fn search_generated(
+        &self,
+        kinds: &[GeneratedKind],
+        text: &str,
+        prefix: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratedHit>> {
+        let rows = self.generated_rows(kinds, text, prefix, None, limit)?;
+        Ok(rows.into_iter().map(|(hit, _)| hit).collect())
+    }
+
+    /// Global Search's page of [`Index::search_generated`] over both kinds,
+    /// the last word still being typed.
+    pub fn search_generated_page(
+        &self,
+        text: &str,
+        page_size: usize,
+        after: Option<&CatalogCursor>,
+    ) -> Result<CatalogPage<GeneratedHit>> {
+        let kinds = [GeneratedKind::Summary, GeneratedKind::Template];
+        self.catalog_page(text, page_size, after, |_, after, _| {
+            self.generated_rows(&kinds, text, true, after, Some(page_size + 1))
+        })
+    }
+
+    fn generated_rows(
+        &self,
+        kinds: &[GeneratedKind],
+        text: &str,
+        prefix: bool,
+        after: Option<&CatalogKey>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
         if self.version < 6 {
             return Ok(Vec::new());
         }
-        let Some(q) = label_fts_query(text, false) else {
+        let Some(q) = label_fts_query(text, prefix) else {
             return Ok(Vec::new());
         };
-        use super::search::{ELLIPSIS, MARK_END, MARK_START, SNIPPET_TOKENS};
+        use super::search::{ELLIPSIS, SNIPPET_TOKENS};
+        let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
         let mut sql = Sql {
-            text: format!(
-            "SELECT f.meeting_id, f.item_id, t.template_name,
-                    snippet(enrichment_fts, 3, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
-             FROM enrichment_fts f
-             JOIN template_results t ON t.meeting_id = f.meeting_id AND t.template_id = f.item_id
-             WHERE enrichment_fts MATCH ?1 AND f.kind = 'template'"
-            ),
-            params: vec![Value::Text(q.fts)],
+            text: "WITH hits AS MATERIALIZED (
+                     SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
+                            f.meeting_id AS mid, f.item_id AS item,
+                            t.template_name AS name, coalesce(t.stale, e.stale) AS stale
+                     FROM enrichment_fts f
+                     LEFT JOIN template_results t ON f.kind = 'template'
+                       AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
+                     LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
+                     WHERE enrichment_fts MATCH ?1
+                       AND f.kind IN (SELECT value FROM json_each(?2))
+                       AND coalesce(t.stale, e.stale) IS NOT NULL"
+                .into(),
+            params: vec![Value::Text(q.fts), Value::Text(kinds)],
         };
-        sql.microphone_filters(q.microphones, "t.markdown", self.version >= 7);
-        sql.push(" ORDER BY rank, f.meeting_id, f.item_id");
+        let source = "coalesce(t.markdown, e.summary)";
+        sql.microphone_filters(q.microphones, source, self.version >= 7);
+        sql.push("), page AS MATERIALIZED (SELECT * FROM hits");
+        match after {
+            None => {}
+            Some(CatalogKey::Generated(score, meeting, item)) => {
+                let condition = after_sql(
+                    vec![
+                        ("score", Dir::Asc, Value::Real(*score)),
+                        ("mid", Dir::Asc, Value::Text(meeting.clone())),
+                        ("item", Dir::Asc, Value::Text(item.clone())),
+                    ],
+                    |v| sql.bind(v),
+                );
+                sql.push(&format!(" WHERE {condition}"));
+            }
+            Some(_) => return Err(invalid_key()),
+        }
+        sql.push(" ORDER BY score, mid, item");
         sql.limit(limit);
+        // One more scan of the match makes the snippets of these rows only.
+        sql.push(&format!(
+            ") SELECT p.score, p.mid, p.item, p.name, p.stale, m.title, m.started_at,
+                      snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
+               FROM enrichment_fts f CROSS JOIN page p ON p.fts_row = f.rowid
+               JOIN meetings m ON m.id = p.mid
+               WHERE enrichment_fts MATCH ?1 ORDER BY p.score, p.mid, p.item"
+        ));
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-        let rows: Vec<(String, String, String, String)> = stmt
-            .query_map(params_from_iter(sql.params.iter()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
+        let mut rows = stmt
+            .query(params_from_iter(sql.params.iter()))
             .map_err(db)?;
-        rows.into_iter()
-            .map(|(meeting, template_id, template_name, snippet)| {
-                Ok(TemplateHit {
-                    meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
-                    kind: "template",
-                    template_id,
-                    template_name,
-                    snippet,
-                })
-            })
-            .collect()
+        let mut hits = Vec::new();
+        while let Some(r) = rows.next().map_err(db)? {
+            let (meeting, item): (String, String) = (r.get(1).map_err(db)?, r.get(2).map_err(db)?);
+            let template_name: Option<String> = r.get(3).map_err(db)?;
+            let started_at: String = r.get(6).map_err(db)?;
+            let snippet: String = r.get(7).map_err(db)?;
+            let hit = GeneratedHit {
+                meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
+                meeting_title: r.get(5).map_err(db)?,
+                started_at: timestamp(&started_at)?,
+                kind: match template_name {
+                    Some(_) => GeneratedKind::Template,
+                    None => GeneratedKind::Summary,
+                },
+                template_id: template_name.is_some().then(|| item.clone()),
+                template_name,
+                stale: r.get(4).map_err(db)?,
+                snippet: marked_snippet(&snippet),
+            };
+            let score = r.get(0).map_err(db)?;
+            hits.push((hit, CatalogKey::Generated(score, meeting, item)));
+        }
+        Ok(hits)
     }
 
     /// Action items, newest meeting first, in meeting order within one.

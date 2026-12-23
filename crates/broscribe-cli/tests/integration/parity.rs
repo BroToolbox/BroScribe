@@ -1849,6 +1849,12 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
             "export_meeting",
             json!({ "meeting_id": plain, "format": "json" }),
         ),
+        (
+            "search_summaries",
+            json!({ "query": "voice 1 met", "limit": 50 }),
+        ),
+        ("search_summaries", json!({ "query": "budget" })),
+        ("search_templates", json!({ "query": "budg" })),
     ]);
 
     // Definitions and a meeting's results, including one whose template
@@ -1899,8 +1905,32 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     ]);
     assert_eq!(template_hit_rows(&recap), template_hit_rows(&mcp[5]));
     assert_eq!(template_hit_rows(&recap).len(), 2);
+    // Summaries are their own scope, with the same rows on both sides.
+    let met = f.cli_ok(&["search", "voice 1 met", "--in", "summary", "--limit", "50"]);
+    assert_eq!(met["in"], "summary");
+    assert_eq!(met["results"], mcp[9]["results"]);
+    let hit = rows(&met, "results")
+        .iter()
+        .find(|r| r["meeting_id"] == first.as_str())
+        .unwrap();
+    assert_eq!(hit["snippet"], "**Voice 1** and Voice 2 **met**.");
+    assert_eq!(
+        (&hit["kind"], &hit["stale"]),
+        (&json!("summary"), &json!(false))
+    );
+    assert!(hit.get("template_id").is_none());
+    assert!(
+        rows(&mcp[10], "results").is_empty(),
+        "only template results say it"
+    );
+    // An unfinished word is for people, never for agents.
+    let typed = f.cli_ok(&["search", "budg", "--in", "template", "--prefix"]);
+    assert_eq!(template_hit_rows(&typed).len(), 6 + 3);
+    assert!(rows(&mcp[11], "results").is_empty());
     for bad in [
         vec!["search", "budget", "--in", "template", "--mode", "semantic"],
+        vec!["search", "met", "--in", "summary", "--mode", "semantic"],
+        vec!["search", "met", "--in", "summary", "--person", "ana"],
         vec!["search", "budget", "--in", "template", "--mode", "hybrid"],
         vec!["search", "budget", "--in", "template", "--meeting", &first],
         vec!["search", "budget", "--in", "template", "--tag", "weekly"],

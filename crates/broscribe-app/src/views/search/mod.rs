@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use broscribe_core::index::{MeetingHit, PersonSearchHit};
+use broscribe_core::index::{GeneratedHit, MeetingHit, PersonSearchHit};
 use broscribe_core::{MeetingId, PersonId};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
@@ -19,6 +19,7 @@ use crate::i18n::Key;
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
+use crate::views::meeting::MeetingTab;
 use read::{Batch, Cursors, IndexFailure, MatchMode, Moment, PAGE_SIZE, Read, ReadError};
 pub(crate) use render::keywords_only_toggle;
 
@@ -29,6 +30,8 @@ pub(crate) enum SearchEvent {
     FocusToolbar,
     Clear,
     OpenTag(String),
+    /// A summary (Overview) or a template result (Templates).
+    OpenGenerated(MeetingId, MeetingTab),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,7 @@ enum Section {
     Meetings,
     People,
     Tags,
+    Generated,
     Moments,
 }
 
@@ -44,6 +48,8 @@ enum ResultKey {
     Meeting(MeetingId),
     Person(PersonId),
     Tag(String),
+    /// The meeting's summary, or its result of this template.
+    Generated(MeetingId, Option<String>),
     Moment(MeetingId, u32),
 }
 
@@ -60,6 +66,7 @@ struct Results {
     meetings: Vec<MeetingHit>,
     people: Vec<PersonSearchHit>,
     tags: Vec<(String, u32)>,
+    generated: Vec<GeneratedHit>,
     groups: Vec<Vec<Moment>>,
     group_by_id: HashMap<MeetingId, usize>,
     line_by_id: HashMap<(MeetingId, u32), usize>,
@@ -73,6 +80,7 @@ impl Results {
         self.meetings.append(&mut batch.meetings);
         self.people.append(&mut batch.people);
         self.tags.append(&mut batch.tags);
+        self.generated.append(&mut batch.generated);
         for moment in batch.moments.drain(..) {
             let line = (moment.meeting_id.clone(), moment.segment_id);
             if self.line_by_id.contains_key(&line) {
@@ -137,6 +145,15 @@ impl Results {
                     .map(|(tag, _)| Row::Result(ResultKey::Tag(tag.clone()))),
             );
         }
+        if !self.generated.is_empty() {
+            rows.push(Row::Heading(Section::Generated, self.generated.len()));
+            rows.extend(self.generated.iter().map(|hit| {
+                Row::Result(ResultKey::Generated(
+                    hit.meeting_id.clone(),
+                    hit.template_id.clone(),
+                ))
+            }));
+        }
         if !self.groups.is_empty() {
             rows.push(Row::Heading(Section::Moments, self.line_by_id.len()));
             for (index, group) in self.groups.iter().enumerate() {
@@ -197,7 +214,7 @@ pub(crate) struct SearchView {
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
     cursors: Cursors,
-    /// Pages of meetings, people and tags presented.
+    /// Pages of every list but Moments presented.
     depth: usize,
     /// Pages of Moments a refresh reads: the most presented for this query,
     /// so neither a failed page nor a failed refresh changes it.
@@ -605,6 +622,13 @@ impl SearchView {
             }
             ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
             ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
+            ResultKey::Generated(id, template) => {
+                let tab = match template {
+                    Some(_) => MeetingTab::Templates,
+                    None => MeetingTab::Overview,
+                };
+                cx.emit(SearchEvent::OpenGenerated(id, tab));
+            }
             ResultKey::Moment(id, segment) => {
                 self.open_moment(self.results.moment(&id, segment), cx)
             }

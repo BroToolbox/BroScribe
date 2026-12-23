@@ -1623,6 +1623,8 @@ pub(crate) enum SearchModeArg {
 pub(crate) enum SearchInArg {
     /// What was said.
     Transcript,
+    /// Summaries (keyword only).
+    Summary,
     /// Template results (keyword only).
     Template,
 }
@@ -2152,8 +2154,8 @@ pub(crate) struct SearchArgs {
     /// text vectors are available and keyword otherwise (the default).
     #[arg(long, value_enum)]
     pub mode: Option<SearchModeArg>,
-    /// transcript (default) or template: template results, keyword only,
-    /// by words alone (no other filter).
+    /// transcript (default), summary or template. Summaries and template
+    /// results are searched by keyword and by words alone (no other filter).
     #[arg(long = "in", value_enum, default_value = "transcript")]
     pub scope: SearchInArg,
     /// Only utterances by this person (ID, name, alias or e-mail).
@@ -4621,7 +4623,7 @@ mod recording_args_tests {
             vec!["enrich", "m-0000a1", "--template", "bant", "--no-template"],
             vec!["templates", "new", "my-recap"],
             vec!["templates", "run", "m-0000a1", "bant", "--model", "m"],
-            vec!["search", "x", "--in", "summary"],
+            vec!["search", "x", "--in", "notes"],
             vec!["export", "m-0000a1", "--format", "pdf"],
         ] {
             let argv = ["broscribe"].into_iter().chain(bad.iter().copied());

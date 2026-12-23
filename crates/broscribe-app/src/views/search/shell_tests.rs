@@ -433,6 +433,95 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn a_summary_and_a_template_result_are_found_and_open_their_own_section(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::meeting::MeetingTab;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let id = split_meeting(&state, "Synthetic planning", cx);
+        state.read_with(cx, |state, _| {
+            broscribe_core::ops::with_index(state.library(), |tx, index| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let created = "2026-11-15T00:00:00Z";
+                meeting.enrichment = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "provider": "agent-a", "created_at": created, "stale": true,
+                        "summary": "The launch moves: renewal risk"
+                    }))
+                    .unwrap(),
+                );
+                meeting.template_results = vec![
+                    serde_json::from_value(serde_json::json!({
+                        "template_id": "risks", "template_name": "Risk list",
+                        "instructions_sha256": "00", "provider": "agent-a",
+                        "created_at": created, "markdown": "## Risks\n**Renewal** of the lease"
+                    }))
+                    .unwrap(),
+                ];
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+        });
+        let (main, visual) = split_shell(&state, cx);
+        for (template, keys, tab, words) in [
+            (
+                "",
+                "home enter",
+                MeetingTab::Overview,
+                "The launch moves: renewal risk",
+            ),
+            (
+                "risks",
+                "end enter",
+                MeetingTab::Templates,
+                "Risks Renewal of the lease",
+            ),
+        ] {
+            state.update(visual, |state, cx| {
+                let query = "renewa".into();
+                state.navigate(Route::Search { query }, cx);
+            });
+            visual.run_until_parked();
+            let row = format!("search-generated-{id}-{template}");
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("search-generated")),
+                    ("Heading", "In summaries and templates (2)")
+                );
+                let (role, name) = tree.read(tree.find(&row));
+                assert_eq!(role, "ListBoxOption");
+                assert!(name.contains("Synthetic planning"), "{name}");
+                assert!(name.ends_with(words), "{name}");
+                assert_eq!(name.contains("Out of date"), template.is_empty(), "{name}");
+            });
+            visual.simulate_keystrokes(keys);
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                assert_eq!(state.read(cx).route(), &Route::meeting(id.clone()));
+                let meeting = main.read(cx).meeting_view().unwrap().read(cx);
+                assert_eq!(meeting.tab(), tab);
+            });
+            // Its section is open and holds the focus: Enter closes it.
+            let last = words.split_whitespace().last().unwrap();
+            for shown in [true, false] {
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let found = tree.nodes.iter().any(|node| node.name.ends_with(last));
+                    assert_eq!(found, shown, "{template:?}");
+                });
+                visual.simulate_keystrokes("enter");
+                let keystroke = gpui::Keystroke::parse("enter").unwrap();
+                visual.simulate_event(gpui::KeyUpEvent { keystroke });
+                visual.run_until_parked();
+            }
+        }
+    }
+
     /// A consented search server at `address`, named with stray spaces.
     fn search_server(address: &str) -> Config {
         let mut config = Config::default();

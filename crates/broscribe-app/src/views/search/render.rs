@@ -1,6 +1,6 @@
 //! The global result cards and the variable-height result list.
 
-use broscribe_core::index::{MeetingHit, MetadataMatch};
+use broscribe_core::index::{GeneratedHit, MeetingHit, MetadataMatch};
 use gpui::assets::IconName;
 use gpui::base::Selectable as _;
 use gpui::component::{
@@ -23,7 +23,7 @@ use crate::ui::format::{
 use crate::ui::kit::{self, AvatarIdentity, AvatarSize, MeetingRow, StatusKind};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::views::library::{
-    highlighted_snippet, search_speaker_in, snippet_position, spoken_snippet,
+    highlighted_snippet, plain_snippet, search_speaker_in, snippet_position, spoken_snippet,
 };
 
 impl Moment {
@@ -496,6 +496,15 @@ impl SearchView {
                                 .child(details),
                         )
                     }
+                    ResultKey::Generated(id, template) => {
+                        let hit = self
+                            .results
+                            .generated
+                            .iter()
+                            .find(|hit| hit.meeting_id == *id && hit.template_id == *template)
+                            .expect("projected summary or template result");
+                        self.generated(key, hit, selected, focused, cx)
+                    }
                     ResultKey::Moment(id, segment) => self.moment(
                         key,
                         self.results.moment(id, *segment),
@@ -667,6 +676,63 @@ impl SearchView {
             )
     }
 
+    fn generated(
+        &self,
+        key: &ResultKey,
+        hit: &GeneratedHit,
+        selected: bool,
+        focused: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let locale = i18n::locale(cx);
+        let kind = hit
+            .template_name
+            .as_deref()
+            .unwrap_or_else(|| i18n::t(Key::MeetingAboutSummary, cx));
+        let meeting = title(&hit.meeting_title, cx);
+        let stale = hit.stale.then(|| i18n::t(Key::TemplatesStale, cx));
+        let mut spoken = vec![kind.to_owned(), meeting.to_owned()];
+        spoken.push(spoken_local_date_in(locale, &hit.started_at));
+        spoken.extend(stale.map(str::to_owned));
+        spoken.push(plain_snippet(&hit.snippet));
+        let id = SharedString::from(format!(
+            "search-generated-{}-{}",
+            hit.meeting_id,
+            hit.template_id.as_deref().unwrap_or_default()
+        ));
+        self.action_row(id, key, spoken.join(", "), selected, focused, cx)
+            .flex_col()
+            .gap(kit::SPACE_1)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_role(TextRole::Label)
+                            .child(format!("{kind} · {meeting}")),
+                    )
+                    .child(
+                        div()
+                            .text_role(TextRole::Caption)
+                            .text_color(kit::row_metadata_colour(selected, cx))
+                            .child(local_date_in(locale, &hit.started_at)),
+                    )
+                    .children(stale.map(|text| kit::badge(kit::BadgeTone::Attention, text, cx))),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_role(TextRole::Reading)
+                    .child(highlighted_snippet("", &hit.snippet, cx)),
+            )
+    }
+
     fn action_row(
         &self,
         id: impl Into<ElementId>,
@@ -697,6 +763,7 @@ impl Section {
             Self::Meetings => "search-meetings",
             Self::People => "search-people",
             Self::Tags => "search-tags",
+            Self::Generated => "search-generated",
             Self::Moments => "search-moments",
         }
     }
@@ -706,6 +773,7 @@ impl Section {
             Self::Meetings => Key::NavMeetings,
             Self::People => Key::NavPeople,
             Self::Tags => Key::SearchTags,
+            Self::Generated => Key::SearchGenerated,
             Self::Moments => Key::SearchMoments,
         }
     }
