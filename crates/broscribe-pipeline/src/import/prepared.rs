@@ -2,6 +2,7 @@
 //! On save only the analysis crosses into the ordinary import transaction.
 
 use super::*;
+use crate::Recognition;
 use crate::analyze::{Turn, analyze_ephemeral_models, analyze_speech, build_speakers, clusters};
 use crate::audio::DecodedAudio;
 use crate::reprocess::speech_models_used;
@@ -80,7 +81,10 @@ pub(super) fn compute(
             analyze_with_languages(
                 &decoded.samples,
                 models,
-                AnalyzeOptions::default(),
+                AnalyzeOptions {
+                    recognition: Recognition::of(env),
+                    ..Default::default()
+                },
                 &m.languages,
             )?
         }
@@ -89,7 +93,7 @@ pub(super) fn compute(
                 models.asr.set_hotwords(&m.hotwords)?;
             }
             m.models = speech_models_used(&env.config.profile);
-            analyze_speech(&decoded.samples, models, &m.languages)?
+            analyze_speech(&decoded.samples, models, &m.languages, Recognition::of(env))?
         }
         _ => {
             return Err(Error::InvalidInput(
@@ -149,7 +153,12 @@ pub fn transcribe_file_ephemeral(
             if models.asr.accepts_hotwords() {
                 models.asr.set_hotwords(&config.hotwords)?;
             }
-            analyze_speech(&decoded.samples, &mut models, &m.languages)?
+            analyze_speech(
+                &decoded.samples,
+                &mut models,
+                &m.languages,
+                Default::default(),
+            )?
         }
     };
     m.speakers = analysis.speakers;

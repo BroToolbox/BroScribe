@@ -619,7 +619,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         let s = s.clone();
         let job = job.clone();
         move || {
-            let started = job_progress(&job, "started", Some(0.0), None);
+            let started = job_progress(&job, "started", None, None);
             if !s.reserve_job(started) {
                 return (false, None, None);
             }
@@ -633,7 +633,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                 &job,
                 local_session.as_deref(),
                 "started",
-                Some(0.0),
+                None,
                 None,
                 None,
             );
@@ -1219,12 +1219,12 @@ mod tests {
         let candidate = scan.job.unwrap();
         assert!(
             !d.shared
-                .reserve_job(job_progress(&candidate, "started", Some(0.0), None))
+                .reserve_job(job_progress(&candidate, "started", None, None))
         );
         connection.disconnect().await;
         assert!(
             d.shared
-                .reserve_job(job_progress(&candidate, "started", Some(0.0), None))
+                .reserve_job(job_progress(&candidate, "started", None, None))
         );
     }
 
@@ -2132,7 +2132,7 @@ mod tests {
         assert_eq!(
             progress_of(&events, &id),
             vec![
-                ("started".to_owned(), Some(0.0), None),
+                ("started".to_owned(), None, None),
                 ("started".to_owned(), None, None),
                 ("progress".to_owned(), Some(0.5), message.clone()),
                 // Exited without completing: left waiting, no attempt.

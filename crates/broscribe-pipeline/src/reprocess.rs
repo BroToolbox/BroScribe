@@ -65,6 +65,7 @@ use broscribe_models::{Asr, ModelProvider, Vad};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
+use crate::Recognition;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
 use crate::audio::{TrackSource, meeting_tracks};
 use crate::enrich::remap_speakers;
@@ -219,7 +220,15 @@ pub fn run_reprocess_interactive(
             // The input as claimed: the reservation's, unless another request
             // replaced it before the claim.
             let claimed = ReprocessJobInput::parse(&lease.claimed_job().input)?;
-            run_input(env, &claimed, models, None, lease, Some(cancelled))
+            let progress = crate::recognition::stored(env, lease);
+            run_input(
+                &progress.env(env),
+                &claimed,
+                models,
+                None,
+                lease,
+                Some(cancelled),
+            )
         })?;
     Ok(match ran {
         Some(out) => InteractiveReprocess::Ran(Box::new(out)),
@@ -554,7 +563,7 @@ fn transcribe_tracks(
     sources: &[TrackSource],
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
     let mut tracks = Vec::with_capacity(sources.len());
-    for source in sources {
+    for (i, source) in sources.iter().enumerate() {
         let samples = crate::audio::decode_meeting_track(env.lib, env.decoders, meeting, source)?;
         let languages: Vec<_> = meeting
             .languages
@@ -565,7 +574,13 @@ fn transcribe_tracks(
                 to_s: l.to_s - source.offset_s,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples, vad, asr, &languages)?;
+        let mut regions = transcribe_regions(
+            &samples,
+            vad,
+            asr,
+            &languages,
+            Recognition::of(env).part(i, sources.len()),
+        )?;
         for (range, words, _) in &mut regions {
             range.0 = (range.0 + source.offset_s).max(0.0);
             range.1 += source.offset_s;

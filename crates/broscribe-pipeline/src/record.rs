@@ -1,7 +1,7 @@
 //! Lossless two-track recording jobs. Inference and encoding run outside the
 //! library lock; only a verified, committed final recording releases its journal.
 use crate::{
-    Env,
+    Env, Recognition,
     analyze::{self, Analysis, AnalyzeOptions},
     audio::{TARGET_RATE, file_sha256},
     multitrack,
@@ -120,7 +120,16 @@ pub fn analyze_tracks(
 ) -> Result<(Analysis, EchoReport)> {
     let me = MeEvidence::load(env.lib, models.embedder.model_id(), held_out)?;
     analyze_tracks_with(
-        env, mic, system, rate, setup, handling, models, languages, &me,
+        env,
+        mic,
+        system,
+        rate,
+        setup,
+        handling,
+        models,
+        languages,
+        &me,
+        Recognition::of(env),
     )
 }
 
@@ -137,6 +146,7 @@ pub(crate) fn analyze_tracks_with(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
     me: &MeEvidence,
+    recognition: Recognition<'_>,
 ) -> Result<(Analysis, EchoReport)> {
     if me.model != models.embedder.model_id() {
         return Err(Error::Internal(format!(
@@ -146,6 +156,11 @@ pub(crate) fn analyze_tracks_with(
         )));
     }
     let effective_handling = handling.unwrap_or_else(|| EchoHandling::for_setup(setup));
+    let [mic_part, system_part] = [0, 1].map(|track| recognition.part(track, 2));
+    let track_options = |recognition| AnalyzeOptions {
+        recognition,
+        ..Default::default()
+    };
     let (echo_report, mic, mut mic_analysis, system_analysis) = if setup.is_room() || rate == 0 {
         let broscribe_dsp::EchoResult {
             mic: echo_mic,
@@ -164,9 +179,13 @@ pub(crate) fn analyze_tracks_with(
         let mic = resample_to_target(echo_mic, rate);
         let system = resample_borrowed_to_target(system, rate);
         let mic_analysis =
-            analyze::analyze_with_languages(&mic, models, AnalyzeOptions::default(), languages)?;
-        let system_analysis =
-            analyze::analyze_with_languages(&system, models, AnalyzeOptions::default(), languages)?;
+            analyze::analyze_with_languages(&mic, models, track_options(mic_part), languages)?;
+        let system_analysis = analyze::analyze_with_languages(
+            &system,
+            models,
+            track_options(system_part),
+            languages,
+        )?;
         (echo_report, mic, mic_analysis, system_analysis)
     } else {
         // Non-room recording: the mic holds one voice (no diarization), while
@@ -198,12 +217,14 @@ pub(crate) fn analyze_tracks_with(
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
+                    mic_part,
                 )?;
                 let system_regions = analyze::transcribe_regions(
                     system_ref,
                     models.vad.as_mut(),
                     models.asr.as_ref(),
                     languages,
+                    system_part,
                 )?;
                 Ok((echo_report, mic_16k, mic_analysis, system_regions))
             })();
@@ -1247,6 +1268,7 @@ fn publish_pass(
                 models,
                 languages,
                 &me,
+                Recognition::of(env),
             );
             let encode_res = match encode_handle.join() {
                 Ok(res) => Some(res),
@@ -1266,6 +1288,7 @@ fn publish_pass(
                 models,
                 languages,
                 &me,
+                Recognition::of(env),
             ),
             None,
         )

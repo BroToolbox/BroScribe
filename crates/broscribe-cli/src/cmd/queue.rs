@@ -78,7 +78,9 @@ fn human_line(e: &WorkerEvent) -> String {
     match e.event {
         WorkerEventKind::JobStarted => format!("{job}: started"),
         WorkerEventKind::Progress => match e.fraction {
-            Some(f) => format!("{job}: {:.0}% {message}", f * 100.0),
+            Some(f) => format!("{job}: {:.0}% {message}", f * 100.0)
+                .trim_end()
+                .to_owned(),
             None => format!("{job}: {message}"),
         },
         WorkerEventKind::JobDone => format!("{job}: done {message}"),

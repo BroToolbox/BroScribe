@@ -4715,6 +4715,11 @@ impl LeaseHandle {
         self.queue.job_dir(&self.job.id)
     }
 
+    /// [`Queue::report_progress`] for this job.
+    pub fn report_progress(&self, probe: &dyn ProcessProbe, fraction: f64) -> Result<()> {
+        self.queue.report_progress(&self.job.id, probe, fraction)
+    }
+
     /// [`Queue::read_metadata`] for this job.
     pub fn read_metadata(&self, name: &str) -> Result<Option<(Vec<u8>, crate::ledger::Mark)>> {
         self.queue.read_metadata(&self.job.id, name)

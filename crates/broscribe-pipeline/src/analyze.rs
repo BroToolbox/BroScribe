@@ -10,6 +10,7 @@ use broscribe_core::{Error, Result, SpeakerId};
 use broscribe_models::{Asr, AsrToken, DiarSegment, ModelSet, SpeakerEmbedder, SpeechModels, Vad};
 use serde::{Deserialize, Serialize};
 
+use crate::Recognition;
 use crate::audio::{TARGET_RATE, slice_s};
 use crate::ranges::{self, Range};
 
@@ -26,16 +27,20 @@ pub const DEFAULT_WORD_S: f64 = 0.08;
 /// ASR input limit; longer VAD regions are cut into equal pieces.
 const MAX_ASR_S: f64 = 30.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnalyzeOptions {
+#[derive(Clone, Copy)]
+pub struct AnalyzeOptions<'a> {
     /// `false` skips VAD and ASR: speakers come from diarization only and
     /// `segments` stays empty (calibration).
     pub run_asr: bool,
+    pub recognition: Recognition<'a>,
 }
 
-impl Default for AnalyzeOptions {
+impl Default for AnalyzeOptions<'_> {
     fn default() -> Self {
-        Self { run_asr: true }
+        Self {
+            run_asr: true,
+            recognition: Recognition::default(),
+        }
     }
 }
 
@@ -61,7 +66,11 @@ pub struct Analysis {
 pub type AsrRegion = (Range, Vec<Word>, String);
 
 /// Analyzes one track. Inference only: call it outside the library lock.
-pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> Result<Analysis> {
+pub fn analyze(
+    samples: &[f32],
+    models: &mut ModelSet,
+    opts: AnalyzeOptions<'_>,
+) -> Result<Analysis> {
     analyze_with_languages(samples, models, opts, &[])
 }
 
@@ -71,10 +80,11 @@ fn run_asr_and_diarization(
     asr: &dyn Asr,
     diarizer: &mut (dyn broscribe_models::Diarizer + Send),
     languages: &[LanguageSpan],
+    recognition: Recognition<'_>,
 ) -> (Result<Vec<AsrRegion>>, Result<Vec<DiarSegment>>) {
     std::thread::scope(|s| {
         let diar_handle = s.spawn(move || diarizer.diarize(samples));
-        let asr_res = transcribe_regions(samples, vad, asr, languages);
+        let asr_res = transcribe_regions(samples, vad, asr, languages, recognition);
         let diar_res = match diar_handle.join() {
             Ok(res) => res,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -90,7 +100,7 @@ fn run_asr_and_diarization(
 pub fn analyze_with_languages(
     samples: &[f32],
     models: &mut ModelSet,
-    opts: AnalyzeOptions,
+    opts: AnalyzeOptions<'_>,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
     let (asr_regions, diar) = if opts.run_asr {
@@ -100,6 +110,7 @@ pub fn analyze_with_languages(
             models.asr.as_ref(),
             models.diarizer.as_mut(),
             languages,
+            opts.recognition,
         )
     } else {
         (Ok(Vec::new()), models.diarizer.diarize(samples))
@@ -117,8 +128,15 @@ pub fn analyze_speech(
     samples: &[f32],
     models: &mut SpeechModels,
     languages: &[LanguageSpan],
+    recognition: Recognition<'_>,
 ) -> Result<Analysis> {
-    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
+    let regions = transcribe_regions(
+        samples,
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        languages,
+        recognition,
+    )?;
     assemble(samples, regions, Vec::new(), None)
 }
 
@@ -135,6 +153,7 @@ pub fn analyze_ephemeral(
         models.asr.as_ref(),
         models.diarizer.as_mut(),
         languages,
+        Recognition::default(),
     );
     assemble(samples, regions?, label_turns(&diar?), None)
 }
@@ -152,6 +171,7 @@ pub fn analyze_ephemeral_models(
         models.asr.as_ref(),
         models.diarizer.as_mut(),
         languages,
+        Recognition::default(),
     );
     assemble(samples, regions?, label_turns(&diar?), None)
 }
@@ -182,8 +202,15 @@ pub fn transcribe_speech(
     samples: &[f32],
     models: &mut ModelSet,
     languages: &[LanguageSpan],
+    recognition: Recognition<'_>,
 ) -> Result<Vec<AsrRegion>> {
-    transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)
+    transcribe_regions(
+        samples,
+        models.vad.as_mut(),
+        models.asr.as_ref(),
+        languages,
+        recognition,
+    )
 }
 
 pub(crate) fn transcribe_regions(
@@ -191,6 +218,7 @@ pub(crate) fn transcribe_regions(
     vad: &mut dyn Vad,
     asr: &dyn Asr,
     languages: &[LanguageSpan],
+    recognition: Recognition<'_>,
 ) -> Result<Vec<AsrRegion>> {
     let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
     for seg in vad.segments(samples)? {
@@ -201,13 +229,19 @@ pub(crate) fn transcribe_regions(
         }
     }
     if pieces.is_empty() {
+        recognition.report(1.0);
         return Ok(Vec::new());
     }
     let inputs: Vec<(&[f32], Option<&str>)> = pieces
         .iter()
         .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
         .collect();
-    let outputs = asr.transcribe_batch(&inputs)?;
+    let total: usize = inputs.iter().map(|(samples, _)| samples.len()).sum();
+    let mut recognized = 0;
+    let outputs = asr.transcribe_batch(&inputs, &mut |samples| {
+        recognized += samples;
+        recognition.report(recognized as f64 / total as f64);
+    })?;
     if outputs.len() != pieces.len() {
         return Err(Error::Inference(format!(
             "ASR batch returned {} result(s) for {} input piece(s)",
@@ -1164,7 +1198,15 @@ mod tests {
         assert_eq!(a.segments[0].text, "alpha beta");
         assert_eq!(a.segments[1].speaker, SpeakerId::new(2).ok());
 
-        let b = analyze(&audio, &mut models, AnalyzeOptions { run_asr: false }).unwrap();
+        let b = analyze(
+            &audio,
+            &mut models,
+            AnalyzeOptions {
+                run_asr: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(b.segments.is_empty());
         assert_eq!(b.speakers, a.speakers);
     }
@@ -1203,7 +1245,8 @@ mod tests {
         let mut speech = FakeModelProvider::default()
             .load_speech(&Profile::default())
             .unwrap();
-        let audio = analyze_speech(&samples, &mut speech, &languages).unwrap();
+        let audio =
+            analyze_speech(&samples, &mut speech, &languages, Recognition::default()).unwrap();
         assert!(audio.speakers.is_empty() && audio.diar_segments.is_empty());
         assert_eq!(audio.segments.len(), 2);
         assert_eq!(audio.segments[1].words[0].start, 3.0);
@@ -1355,6 +1398,7 @@ mod multitrack_turn_tests {
             fn transcribe_batch(
                 &self,
                 inputs: &[(&[f32], Option<&str>)],
+                _: &mut dyn FnMut(usize),
             ) -> Result<Vec<AsrOutput>> {
                 assert_eq!(inputs.len(), 2);
                 Ok(vec![AsrOutput {
@@ -1367,7 +1411,8 @@ mod multitrack_turn_tests {
         let pcm = vec![0.0f32; 4 * TARGET_RATE as usize];
         let mut vad = TwoSegmentVad;
         let asr = ShortBatchAsr;
-        let err = transcribe_regions(&pcm, &mut vad, &asr, &[]).unwrap_err();
+        let err =
+            transcribe_regions(&pcm, &mut vad, &asr, &[], Recognition::default()).unwrap_err();
         assert_eq!(err.code(), "inference");
         assert!(err.to_string().contains("1 result(s) for 2 input piece(s)"));
     }

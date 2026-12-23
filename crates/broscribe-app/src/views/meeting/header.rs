@@ -251,15 +251,7 @@ impl MeetingView {
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::MeetingIdentifying).into(),
             ),
-            (_, _, Some(Some(pct))) => (
-                StatusKind::Pending,
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingTranscribingPercent,
-                    &[("percent", &percent_in(locale, pct))],
-                ),
-            ),
-            (_, Some(HeaderJob::Running), _) | (_, _, Some(None)) => (
+            (_, Some(HeaderJob::Running), _) | (_, _, Some(_)) => (
                 StatusKind::Pending,
                 i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
             ),
@@ -294,6 +286,13 @@ impl MeetingView {
             (ProcessingStatus::Done, _, _) => return None,
         };
         let failed = kind == StatusKind::Failed;
+        // Beside the announced status, so a new percentage is not read out.
+        let percent = live.flatten().filter(|_| {
+            !matches!(
+                phase,
+                ProcessingStatus::Provisional | ProcessingStatus::Analyzed
+            )
+        });
         let can_retry = matches!(data.audio, AudioSource::Available { .. });
         Some(
             div()
@@ -302,16 +301,32 @@ impl MeetingView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(kit::status_line(
-                    if failed {
-                        "processing-failed"
-                    } else {
-                        "meeting-processing"
-                    },
-                    kind,
-                    text,
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_1()
+                        .child(kit::status_line(
+                            if failed {
+                                "processing-failed"
+                            } else {
+                                "meeting-processing"
+                            },
+                            kind,
+                            text,
+                            cx,
+                        ))
+                        .when_some(percent, |row, percent| {
+                            row.child(
+                                text_line(
+                                    "meeting-processing-percent",
+                                    Role::Label,
+                                    format!("· {}", percent_in(locale, percent)),
+                                )
+                                .text_role(TextRole::Caption),
+                            )
+                        }),
+                )
                 .children(self.edit_line(
                     &EditTarget::Processing,
                     "meeting-transcription-write",

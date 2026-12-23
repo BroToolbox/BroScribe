@@ -1907,7 +1907,16 @@ Transcript: `transcript` and MCP `get_transcript` use one core rule (`transcript
 Human-readable transcript output calls unnamed speakers “Voice N” and qualifies paired microphone voices as “Voice N (mic)”. Structured JSON export, CLI and MCP speaker fields retain “Speaker N” and “Unknown (mic)”. Assigned names keep their stored values.
 
 Activity reads the queue and current lease progress without claiming work.
-Rows include a state in words and a measured fraction when available. Terminal
+Rows include a state in words and a measured fraction when available. Recording
+transcription, imports and reprocessing measure their speech recognition: the
+samples recognised out of the speech found, track by track, in whole percents
+that never go back within a run. Recognition ends at 90 %, because naming
+speakers, encoding and publication follow without a number. Until something is
+measured, a job says “In progress” without one. Each new percent goes to
+`job.json` under the run's own lease, also for an import the app or a terminal
+runs directly. That write waits at most 10 ms for the queue, otherwise it skips
+the percent, and it never touches the recording journal. The agent passes the
+same value to the app. Percentages stay outside announced statuses. Terminal
 failures say so in their titles, for example “Summary failed” or “Draft
 transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start

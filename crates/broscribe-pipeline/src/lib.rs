@@ -29,6 +29,7 @@ pub mod live_identity;
 pub mod manifest;
 pub mod multitrack;
 pub mod ranges;
+mod recognition;
 pub mod record;
 pub mod reembed;
 pub mod reidentify;
@@ -48,12 +49,16 @@ pub use batch::{BatchOptions, BatchSummary, import_manifest};
 pub use calibrate::{CalibrateOptions, CalibrationReport, calibrate};
 pub use confirm::confirmation_samples;
 pub use import::{FolderReport, ImportOptions, ImportOutcome, import_file, import_folder};
+pub use recognition::Recognition;
 pub use reembed::{ReembedReport, reembed};
 
 /// Invocation-owned progress transport. The pipeline never chooses a process
 /// stream; callers may collect messages or forward them to their own UI.
-pub trait ProgressSink: Send + Sync {
+pub trait ProgressSink {
     fn say(&self, line: std::fmt::Arguments<'_>);
+
+    /// The share of the job's speech recognised so far, from 0 to 1.
+    fn recognized(&self, _share: f64) {}
 
     fn kept_audio(&self, path: &std::path::Path, reason: &str) {
         self.say(format_args!("{} stays in place. {reason}", path.display()));

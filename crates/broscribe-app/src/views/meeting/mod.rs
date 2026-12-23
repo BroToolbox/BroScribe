@@ -14934,8 +14934,9 @@ mod tests {
             )
         });
         assert_eq!(
-            report(&mut visual, "meeting-processing").1,
-            "Transcribing · 42%"
+            report(&mut visual, "meeting-processing"),
+            ("Status".to_owned(), "Transcribing…".to_owned()),
+            "the announced status must not change with the percentage"
         );
         let commands = calls(dir.path()).len();
         for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
@@ -14943,12 +14944,8 @@ mod tests {
             visual.run_until_parked();
             let percent = crate::ui::format::percent_in(locale, 42);
             assert_eq!(
-                report(&mut visual, "meeting-processing").1,
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingTranscribingPercent,
-                    &[("percent", &percent)]
-                )
+                report(&mut visual, "meeting-processing-percent"),
+                ("Label".to_owned(), format!("· {percent}"))
             );
         }
         assert_eq!(calls(dir.path()).len(), commands);
