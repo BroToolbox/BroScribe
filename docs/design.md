@@ -1771,6 +1771,13 @@ records a successful paste or copy on the original history entry if it still exi
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
 `list` reads the saved file directly, as the app does, so it works without the
 agent; `delete` and `clear` go through the agent.
+`broscribe settings dictation-retention [show|set [--history-max <n>]
+[--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
+Recent settings of Settings › Dictation. When `set` would remove saved
+dictations or audio, or cannot tell, it reports the counts and changes nothing
+without `--yes`. After saving it applies the setting at once; a cleanup that
+fails leaves the setting saved, sets `cleanup_error` and exits nonzero. MCP has
+no tool for it.
 All of these commands accept `--json`.
 
 The agent exposes `dictation.start`, `dictation.finish`, `dictation.cancel`,

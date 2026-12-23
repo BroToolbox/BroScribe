@@ -1241,3 +1241,62 @@ fn dictate_recents_list_reads_the_saved_file_without_the_agent() {
     assert_ne!(code, 0);
     assert_eq!(damaged["error"]["code"], "schema");
 }
+
+#[test]
+fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let data = dir.path().join("data");
+    let run = |args: &[&str]| {
+        let mut argv = vec!["settings", "dictation-retention"];
+        argv.extend(args);
+        command(&deps, &argv)
+    };
+    let defaults = json!({"history_max": 10, "keep_audio": "never"});
+    assert_eq!(run(&[]).1, defaults);
+    // Nothing is saved yet, so a change needs no confirmation.
+    let (code, set, _) = run(&["set", "--keep-audio", "months3"]);
+    assert_eq!((code, &set["changed"]), (0, &json!(true)), "{set}");
+    assert_ne!(run(&["set", "--history-max", "7", "--yes"]).0, 0);
+
+    let store = dictations(&data, 7);
+    let (code, asked, _) = run(&["set", "--history-max", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        asked,
+        json!({
+            "history_max": 10,
+            "keep_audio": "months3",
+            "changed": false,
+            "confirmation_required": true,
+            "removes": {"dictations": 2, "audio": 2},
+        })
+    );
+    assert_eq!(store.list().unwrap().len(), 7);
+    let (code, _, _) = run(&["set", "--history-max", "5", "--yes"]);
+    assert_eq!(code, 0);
+    let kept = store.list().unwrap();
+    assert_eq!(kept.len(), 5);
+
+    // Something other than a file under an audio name: it cannot be removed.
+    let audio = store.audio_path(&kept[0]).unwrap().unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+    let (_, asked, _) = run(&["set", "--keep-audio", "never"]);
+    assert_eq!(asked["confirmation_required"], true);
+    assert_eq!(asked["removes"], Value::Null);
+    let (code, failed, note) = run(&["set", "--keep-audio", "never", "--yes"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        failed,
+        json!({
+            "history_max": 5,
+            "keep_audio": "never",
+            "changed": true,
+            "confirmation_required": false,
+            "cleanup_error": "invalid_input",
+        })
+    );
+    assert!(note.contains("may still be on this computer"), "{note}");
+    assert!(!note.contains(kept[0].id.as_str()), "{note}");
+}

@@ -196,6 +196,9 @@ fn check_command(command: &Command) -> Result<()> {
                     }
                     | SettingsCmd::ConsentReminder {
                         value: Some(OnOff::Off)
+                    }
+                    | SettingsCmd::DictationRetention {
+                        action: Some(DictationRetentionCmd::Set { .. })
                     },
             }
             | Command::Models {
@@ -416,6 +419,13 @@ mod tests {
             &["import", "./synthetic.wav", "--enrich"],
             &["settings", "import-handling", "move"],
             &["settings", "consent-reminder", "off"],
+            &[
+                "settings",
+                "dictation-retention",
+                "set",
+                "--keep-audio",
+                "never",
+            ],
             &["models", "pull", "synthetic", "--allow-unverified-license"],
             &["models", "remove", "synthetic", "--yes"],
         ] {

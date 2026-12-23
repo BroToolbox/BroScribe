@@ -368,6 +368,23 @@ impl DictationStore {
         self.retain_locked(now, history_max, keep_audio)
     }
 
+    /// The dictations and kept audio recordings [`Self::prune_retained`] would
+    /// remove from Recents now.
+    pub fn retention_removals(
+        &self,
+        now: DateTime<FixedOffset>,
+        history_max: u16,
+        keep_audio: DictationAudioRetention,
+    ) -> Result<(usize, usize)> {
+        validate_history_max(history_max)?;
+        let mut entries = self.list()?;
+        let audio =
+            |entries: &[DictationEntry]| entries.iter().filter(|e| e.audio_file.is_some()).count();
+        let before = (entries.len(), audio(&entries));
+        self.apply_retention(&mut entries, now, history_max, keep_audio, false)?;
+        Ok((before.0 - entries.len(), before.1 - audio(&entries)))
+    }
+
     /// The retention pass shared by [`Self::sweep`] and
     /// [`Self::prune_retained`]; the caller holds the store lock.
     fn retain_locked(
@@ -1072,6 +1089,9 @@ mod tests {
         fs::write(&scratch, b"in-flight capture").unwrap();
         let later = now() + Duration::days(4);
         // Five entries kept; all kept audio has expired.
+        let preview = store.retention_removals(later, 5, DictationAudioRetention::Days3);
+        assert_eq!(preview.unwrap(), (2, 7));
+        assert_eq!(store.list().unwrap().len(), 7, "a preview removes nothing");
         let removed = store
             .prune_retained(later, 5, DictationAudioRetention::Days3)
             .unwrap();

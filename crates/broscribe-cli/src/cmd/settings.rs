@@ -1,6 +1,8 @@
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
+use broscribe_core::dictation::DictationStore;
+use broscribe_core::dictation_config::DictationConfig;
 use broscribe_core::schema::Handling;
 use broscribe_core::{Error, Result, learning};
 use serde::Deserialize;
@@ -8,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::cli::{
-    CalendarSettingsCmd, HandlingArg, NotificationsCmd, NotificationsSetArgs, OnOff, SettingsCmd,
-    SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
+    CalendarSettingsCmd, DictationRetentionCmd, HandlingArg, NotificationsCmd,
+    NotificationsSetArgs, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
@@ -349,7 +351,80 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
         }
         SettingsCmd::Notifications { action } => notifications(ctx, action),
         SettingsCmd::Calendar { action } => calendar(ctx, action),
+        SettingsCmd::DictationRetention { action } => dictation_retention(ctx, action),
     }
+}
+
+/// The desktop's two Recent settings, applied at once as the app does.
+fn dictation_retention(ctx: &mut Ctx<'_>, action: Option<DictationRetentionCmd>) -> Result<()> {
+    let saved = ctx.config()?.dictation;
+    let report = |config: &DictationConfig| {
+        let (max, audio) = (config.history_max, config.keep_audio);
+        json!({"history_max": max, "keep_audio": audio})
+    };
+    let Some(DictationRetentionCmd::Set {
+        history_max,
+        keep_audio,
+        yes,
+    }) = action
+    else {
+        let value = report(&saved);
+        return ctx.emit(value.clone(), |out| super::write_value(out, &value, 0));
+    };
+    let edit = |config: &mut DictationConfig| {
+        config.history_max = history_max.unwrap_or(config.history_max);
+        config.keep_audio = keep_audio.unwrap_or(config.keep_audio);
+        config.validate()
+    };
+    let store = DictationStore::new(ctx.data_dir());
+    let now = ctx.deps.clock.now().fixed_offset();
+    let mut wanted = saved.clone();
+    edit(&mut wanted)?;
+    let removes = store
+        .retention_removals(now, wanted.history_max, wanted.keep_audio)
+        .ok();
+    if !yes && removes != Some((0, 0)) {
+        let mut value = report(&saved);
+        value["changed"] = false.into();
+        value["confirmation_required"] = true.into();
+        value["removes"] = removes
+            .map(|(dictations, audio)| json!({"dictations": dictations, "audio": audio}))
+            .into();
+        return ctx.emit(value, |out| {
+            match removes {
+                Some((dictations, audio)) => writeln!(
+                    out,
+                    "This permanently removes saved dictations: {dictations}, audio recordings: {audio}."
+                )?,
+                None => writeln!(
+                    out,
+                    "The dictation history can't be checked, so what this removes is unknown."
+                )?,
+            }
+            writeln!(out, "Nothing changed. Use --yes to save this setting.")
+        });
+    }
+    let (config, changed) = Config::update(ctx.data_dir(), |config| {
+        ctx.check_request_cancelled()?;
+        let before = report(&config.dictation);
+        edit(&mut config.dictation)?;
+        Ok(before != report(&config.dictation))
+    })?;
+    let config = config.dictation;
+    let cleanup = store.prune_retained(now, config.history_max, config.keep_audio);
+    let failure = cleanup.err().map(|error| error.code());
+    if let Some(code) = failure {
+        ctx.note(format!(
+            "Setting saved, but older dictations or audio may still be on this computer ({code})."
+        ));
+        ctx.exit_code = Some(1);
+    }
+    let mut value = report(&config);
+    value["changed"] = changed.into();
+    value["confirmation_required"] = false.into();
+    value["cleanup_error"] = failure.into();
+    let text = report(&config);
+    ctx.emit(value, |out| super::write_value(out, &text, 0))
 }
 
 fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<()> {

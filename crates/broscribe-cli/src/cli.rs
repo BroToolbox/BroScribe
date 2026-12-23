@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use broscribe_core::calendar::CalendarTarget;
 use broscribe_core::config::{MeetingDeleteActions, ReadingSize};
+use broscribe_core::dictation_config::DictationAudioRetention;
 use broscribe_core::index::MAX_PAGE_SIZE;
 use broscribe_core::queue::PruneCriteria;
 use clap::error::ErrorKind;
@@ -1626,6 +1627,11 @@ fn parse_delete_preference(value: &str) -> Result<MeetingDeleteActions, String> 
     }
 }
 
+fn parse_dictation_audio(value: &str) -> Result<DictationAudioRetention, String> {
+    serde_json::from_value(value.into())
+        .map_err(|_| "expected never, days3, weeks2 or months3".into())
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum SettingsCmd {
     /// Report or set what happens to manual actions when deleting a meeting.
@@ -1695,6 +1701,31 @@ pub(crate) enum SettingsCmd {
     Calendar {
         #[command(subcommand)]
         action: Option<CalendarSettingsCmd>,
+    },
+    /// Report or change how many dictations stay in Recents and how long
+    /// their audio is kept.
+    DictationRetention {
+        #[command(subcommand)]
+        action: Option<DictationRetentionCmd>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DictationRetentionCmd {
+    /// Report the dictation retention settings.
+    Show,
+    /// Change the given settings and apply them to the saved dictations now.
+    #[command(group(ArgGroup::new("change").required(true).multiple(true).args(["history_max", "keep_audio"])))]
+    Set {
+        /// Dictations to keep: 5, 10, 25, 50 or 100.
+        #[arg(long, value_name = "N")]
+        history_max: Option<u16>,
+        /// How long to keep the audio of a dictation.
+        #[arg(long, value_parser = parse_dictation_audio, value_name = "never|days3|weeks2|months3")]
+        keep_audio: Option<DictationAudioRetention>,
+        /// Save even if this removes saved dictations or audio now.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
