@@ -600,12 +600,37 @@ fn library_busy_when_the_lock_is_held() {
         .to_owned();
     let guard = LibraryLock::acquire(&f.lib(), Duration::ZERO).unwrap();
     let (code, out, _) = f.run(&["--json", "tag", &id, "+x"]);
-    drop(guard);
     assert_eq!(code, 1);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["error"]["code"], "library_busy", "{out}");
     // Reads never take the lock.
-    let _ = f.json(&["show", &id]);
+    let shown = f.json(&["show", &id]);
+    drop(guard);
+    assert_eq!(shown["id"], id, "{shown}");
+    assert_eq!(shown["tags"], serde_json::json!([]), "{shown}");
+}
+
+/// Waits until a command is queued for the library lock at `root`: it holds
+/// `.lock-waiters` shared from then until it gets its turn.
+fn wait_for_queued_writer(root: &Path) {
+    let gate = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(".lock-waiters"))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match gate.try_lock() {
+            Ok(()) => gate.unlock().unwrap(),
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Err(e) => panic!("checking the queued writer: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no writer queued for the lock"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -6834,7 +6859,7 @@ fn setup_keeps_config_written_by_another_process_meanwhile() {
         );
         (code, String::from_utf8(out).unwrap())
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_queued_writer(&f.lib());
     // Another process (the app) stores a setting meanwhile.
     let data = f.data_dir();
     let mut c = Config::load(&data).unwrap();
@@ -10317,22 +10342,18 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
     );
 
     let (code, answer) = std::thread::scope(|scope| {
-        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
         let mut command = None;
         lib.write(|tx| {
             let f = &f;
             let id = &id;
             let token = &preview.token;
             command = Some(scope.spawn(move || {
-                ready.send(()).unwrap();
                 json_fail(
                     f,
                     &["reprocess", id, "--queue", "--expect-retention", token],
                 )
             }));
-            waiting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!command.as_ref().unwrap().is_finished());
+            wait_for_queued_writer(tx.root());
             let mut saved = tx.load_meeting(&meeting)?;
             saved.recording.as_mut().unwrap().retention_override =
                 Some(RetentionOverride::DeleteNow);
