@@ -397,6 +397,46 @@ fn a_kept_hint_opens_again_when_its_owner_is_confirmed() {
     assert!(keep(&lib, &first, MODEL).is_err());
 }
 
+/// Undo gives back exactly what a removal took: a sample its meeting
+/// contradicts, its copy on an earlier voice model and the Keep on it.
+#[test]
+fn undo_returns_a_removed_sample_its_meeting_contradicts() {
+    let m = mixed_meeting();
+    let ana = pid(ANA);
+    for (kind, left) in [(VoiceprintKind::Confirmation, 1), (VoiceprintKind::Auto, 0)] {
+        // Bia's line at 64-66 s is inside.
+        let sample = source(&m, kind, 60.0, 70.0);
+        let (_tmp, lib) = library(&m, &[sample.clone(), sample]);
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&ana)?;
+            prints.embeddings[0].model = "earlier".into();
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        keep(&lib, &only_sample(&lib, MODEL), MODEL).unwrap();
+        let saved = || {
+            let prints = lib.load_voiceprints(&ana).unwrap();
+            let kept = identity_checks::read_kept(&lib, &ana).unwrap();
+            (prints, kept)
+        };
+        let before = saved();
+        let (_, undo) = with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, _| {
+                remove_voice_sample(tx, &ana, "vp-01")
+            })
+        })
+        .unwrap();
+        assert_eq!(saved().0.embeddings.len(), left, "{kind:?}");
+        let mut undo = undo.unwrap();
+        undo.replay(&lib, false).unwrap();
+        assert_eq!(saved().0.embeddings, before.0.embeddings, "{kind:?}");
+        assert_eq!(saved().1, before.1, "{kind:?}");
+        assert!(only_sample(&lib, MODEL).kept);
+        undo.replay(&lib, true).unwrap();
+        assert_eq!(saved().0.embeddings.len(), left, "{kind:?}");
+    }
+}
+
 /// Removing a hint takes along its copy on another voice model, but never a
 /// sample that can be another voice at the same seconds.
 #[test]
