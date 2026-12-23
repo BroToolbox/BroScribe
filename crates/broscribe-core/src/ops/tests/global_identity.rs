@@ -1393,10 +1393,15 @@ fn forgetting_removes_a_voice_request_the_queue_never_got() {
 }
 
 /// "Can't tell" on another voice changes nothing the voice job is bound to,
-/// so it does not wait for it.
+/// so it does not wait for it, nor does setting short voices aside.
 #[test]
 fn a_voice_is_dismissed_while_the_samples_of_another_wait() {
-    let voices = vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))];
+    let mut voices = vec![
+        spk(1, Some(basis(0))),
+        spk(2, Some(basis(1))),
+        spk(3, Some(basis(2))),
+    ];
+    voices[2].talk_s = 1.0;
     let (_tmp, lib) = setup(Vec::new(), vec![recorded(MA, 1, voices)]);
     let named = with_index(&lib, |tx, index| {
         name_and_queue(tx, index, &mid(MA), sid(1), "Ana Example", MODEL)
@@ -1407,6 +1412,12 @@ fn a_voice_is_dismissed_while_the_samples_of_another_wait() {
         dismiss_review(tx, index, &mid(MA), sid(2), &fence)
     })
     .unwrap();
+    let config = Config::default();
+    let short = preview_short_reviews(&lib, &config).unwrap();
+    let (short, _) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &short))
+        .unwrap();
+    assert_eq!((short.changed.len(), short.skipped.len()), (1, 0));
     let queue = Queue::open(lib.root()).unwrap();
     let job = queue.get(&named.confirm_job_id.unwrap()).unwrap();
     assert_eq!(job.state, queue::JobState::Queued);
