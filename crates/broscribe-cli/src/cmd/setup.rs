@@ -408,8 +408,10 @@ fn parse_csv(text: &str) -> Vec<Contact> {
             } else {
                 format!("{given} {family}")
             };
-            // Alone or as in "Ana <ana@…>"; "c/o cy@…" is someone else's.
-            let address = cell(email).split('<').find_map(leading_address);
+            // Alone or as in "Ana <ana@…>"; "c/o cy@…" is someone else's, and so
+            // is what follows a second "<".
+            let mut parts = cell(email).split('<').take(2);
+            let address = parts.find_map(leading_address);
             Contact {
                 name: Some(name),
                 emails: address.map(str::to_owned).into_iter().collect(),

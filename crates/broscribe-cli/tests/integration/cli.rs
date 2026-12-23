@@ -1107,7 +1107,7 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana.e@x.test>", "Ana Sample"],
         ),
         (
-            "First Name,Middle Name,Last Name,E-mail 1 - Label,E-mail 1 - Value\n\
+            "First Name,Middle Name,Last Name,E-mail 1 - Type,E-mail 1 - Value\n\
              Ana,Luz,Silva,,luz@x.test\nAna,Sol,Silva,,sol@x.test\n",
             &["Ana Silva <luz@x.test>", "Ana Silva <sol@x.test>"],
         ),
@@ -1307,8 +1307,13 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
             &["Ana Example <ana@x.test>", "Bo Test"],
         ),
         (
-            "Name;Email\nAna Example;ana@x.test, Cy Sample <cy@x.test>\nCy Sample;cy@x.test\n",
-            &["Ana Example <ana@x.test>", "Cy Sample <cy@x.test>"],
+            "Name;Email\nAna Example;ana@x.test, Cy Sample <cy@x.test>\nCy Sample;cy@x.test\n\
+             Bo Test;Bo Test <pending>, Cy Sample <cy@x.test>\n",
+            &[
+                "Ana Example <ana@x.test>",
+                "Bo Test",
+                "Cy Sample <cy@x.test>",
+            ],
         ),
         (
             "Primeiro nome;Último nome;E-mail\nAna;Exemplo;ana@x.test\n",
