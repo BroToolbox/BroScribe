@@ -471,6 +471,44 @@ mod cases {
         assert!(!shown(visual, "live-unsent"));
     }
 
+    /// A recording that starts before the last one's note was sent takes the
+    /// note field, never the note: it stays in view, also through a second
+    /// start, until the person clears it.
+    #[gpui::test]
+    fn an_unsent_note_outlives_the_start_of_the_next_recording(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let field = |visual: &mut VisualTestContext| {
+            visual.update(|_, cx| panel.read(cx).drafts.note.read(cx).value().to_string())
+        };
+        for (note, next) in [("First note", "s2"), ("Second note", "s3"), ("", "s4")] {
+            visual.update(|window, cx| {
+                let input = panel.read(cx).drafts.note.clone();
+                input.update(cx, |input, cx| input.set_value(note, window, cx));
+            });
+            h.event(visual, recording(next));
+            assert_eq!(field(visual), "");
+        }
+        assert_eq!(
+            text(visual, "old-note"),
+            "Unsent note from an earlier recording: First note\nSecond note"
+        );
+        let unsaved = |visual: &mut VisualTestContext| {
+            visual.update(|_, cx| panel.read(cx).has_unsaved_edits(cx))
+        };
+        assert!(unsaved(visual));
+        click(visual, "old-note-copy");
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some("First note\nSecond note".into())
+        );
+        click(visual, "old-note-clear");
+        assert!(!unsaved(visual));
+        assert!(!shown(visual, "old-note"));
+        assert!(h.agent.calls().is_empty(), "{:?}", h.agent.calls());
+    }
+
     /// Escape in an untitled recording's title field never focuses Discard.
     #[gpui::test]
     fn live_title_escape_keeps_focus_off_discard(cx: &mut TestAppContext) {

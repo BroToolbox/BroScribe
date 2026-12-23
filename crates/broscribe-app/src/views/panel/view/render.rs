@@ -1125,6 +1125,7 @@ impl RecordingPanel {
         {
             attention.extend(self.stop_reason_row(stopped, true, cx));
         }
+        attention.extend(self.old_note_notice(cx).filter(|_| !compact));
         let mut urgent_action = self.grace_pending(cx);
         let mut asks = Vec::new();
         let mut informational = Vec::new();
@@ -4877,16 +4878,67 @@ impl Render for TranscriptView {
 }
 
 impl RecordingPanel {
+    /// The note an earlier recording's end left unsent, once another recording
+    /// has taken the note field.
+    fn old_note_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.old_note.is_empty() {
+            return None;
+        }
+        let locale = i18n::locale(cx);
+        let copy = kit::design_button(
+            "old-note-copy",
+            i18n::t_in(locale, Key::ImportCopy),
+            kit::ActionStyle::default(),
+            cx,
+            |this, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.old_note.clone()));
+            },
+        );
+        let clear = kit::design_button(
+            "old-note-clear",
+            i18n::t_in(locale, Key::CalendarClear),
+            kit::ActionStyle::default(),
+            cx,
+            |this, window, cx| {
+                this.old_note.clear();
+                this.close_if_capture_ended(window, cx);
+                cx.notify();
+            },
+        );
+        Some(
+            kit::stack()
+                .child(kit::status_line(
+                    "old-note",
+                    kit::StatusKind::Attention,
+                    i18n::fmt_in(
+                        locale,
+                        Key::PanelControlsOldNote,
+                        &[("note", &self.old_note)],
+                    ),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(SPACE_2)
+                        .child(kit::focus_target(copy))
+                        .child(kit::focus_target(clear)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Drafts typed for a recording that ended before they were sent, with
     /// Clear; nothing when there are none.
     pub(super) fn unsent_drafts(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        if !self.has_unsent_drafts(cx) {
-            return Vec::new();
-        }
         let locale = i18n::locale(cx);
         let note = self.drafts.note.read(cx).value().trim().to_owned();
         let tags = self.drafts.tag.read(cx).value().trim().to_owned();
         let participant = self.participant_query(cx).trim();
+        if note.is_empty() && tags.is_empty() && participant.is_empty() {
+            return Vec::new();
+        }
         let mut items = vec![
             crate::ui::heading(
                 "unsent-drafts",

@@ -400,6 +400,7 @@ impl RecordingPanel {
             details_focus: cx.focus_handle(),
             details_back_focus: cx.focus_handle(),
             last_shown_session: None,
+            old_note: String::new(),
             urgent_control: cx.focus_handle(),
             following_visible: true,
             start_refusal: None,
@@ -851,6 +852,7 @@ impl RecordingPanel {
         !self.drafts.note.read(cx).value().trim().is_empty()
             || !self.drafts.tag.read(cx).value().trim().is_empty()
             || !self.participant_query(cx).trim().is_empty()
+            || !self.old_note.is_empty()
     }
 
     fn participant_query<'a>(&self, cx: &'a App) -> &'a str {
@@ -880,6 +882,7 @@ impl RecordingPanel {
             });
         }
         self.reset_live_title(window, cx);
+        self.old_note.clear();
         self.clear_unsent_drafts(window, cx);
     }
 
@@ -3147,6 +3150,11 @@ impl RecordingPanel {
             self.live_revision += 1;
             self.start_refusal = None;
             if let Some(session) = &active {
+                let note = self.drafts.note.read(cx).value().trim().to_owned();
+                if !self.old_note.is_empty() && !note.is_empty() {
+                    self.old_note.push('\n');
+                }
+                self.old_note.push_str(&note);
                 self.drafts = DraftInputs::new(Some(session), window, cx);
                 self.picker = None;
                 self.watching_stop = None;

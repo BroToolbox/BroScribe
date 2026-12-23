@@ -1168,6 +1168,7 @@
   "panel.controls.note_draft": "Note: {note}",
   "panel.controls.notices": "Transcript notices",
   "panel.controls.observed": "seen in the call · not confirmed",
+  "panel.controls.old_note": "Unsent note from an earlier recording: {note}",
   "panel.controls.open_library": "Open library",
   "panel.controls.other": "Other recordings",
   "panel.controls.participants": "Recording participants",

@@ -2032,6 +2032,9 @@ pub struct RecordingPanel {
     details_focus: gpui::FocusHandle,
     details_back_focus: gpui::FocusHandle,
     last_shown_session: Option<String>,
+    /// A note typed for an earlier recording and never sent, in memory only,
+    /// until the person clears it.
+    old_note: String,
     urgent_control: gpui::FocusHandle,
     following_visible: bool,
     start_refusal: Option<crate::daemon::StartRefusal>,

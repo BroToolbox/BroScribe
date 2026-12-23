@@ -1168,6 +1168,7 @@
   "panel.controls.note_draft": "Note : {note}",
   "panel.controls.notices": "Avis de transcription",
   "panel.controls.observed": "dans l’appel · présence non confirmée",
+  "panel.controls.old_note": "Note non envoyée d’un enregistrement précédent : {note}",
   "panel.controls.open_library": "Ouvrir la bibliothèque",
   "panel.controls.other": "Autres enregistrements",
   "panel.controls.participants": "Participants à l’enregistrement",
