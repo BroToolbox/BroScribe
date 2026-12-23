@@ -332,6 +332,43 @@ impl CalendarEvent {
     }
 }
 
+/// Where each service puts its meetings, *verify*. Meet has them at the root.
+const MEETING_PATHS: [(&str, &[&str]); 3] = [
+    ("teams", &["/l/meetup-join/", "/meet/"]),
+    ("webex", &["/j.php", "/meet/", "/join/"]),
+    ("zoom", &["/j/", "/w/", "/s/", "/my/"]),
+];
+
+/// The link a Join button may open for `app`. Anyone can send an invitation, so it must be
+/// `https` to a host of that service, with only URL characters, no user name and no other
+/// port. A link to a meeting comes before the service's other pages.
+pub(crate) fn join_link<'a>(links: &'a [String], app: &str) -> Option<&'a str> {
+    let safe = |link: &&String| {
+        let Some((scheme, rest)) = link.split_once("://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.strip_suffix(":443").unwrap_or(authority);
+        let only = |text: &str, marks: &[u8]| {
+            let mut bytes = text.bytes();
+            !text.is_empty() && bytes.all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
+        };
+        scheme.eq_ignore_ascii_case("https")
+            && host.split('.').all(|label| only(label, b"-"))
+            && host_app(&host.to_ascii_lowercase()) == Some(app)
+            && only(rest, b"-._~:/?#@!$&'()*+,;=%")
+    };
+    let meeting = |link: &&String| {
+        let page = link.split(['?', '#']).next().unwrap_or_default();
+        let page = page.to_ascii_lowercase();
+        let mut paths = MEETING_PATHS.iter().filter(|(service, _)| *service == app);
+        paths.any(|(_, paths)| paths.iter().any(|path| page.contains(path)))
+    };
+    let mut safe = links.iter().filter(safe);
+    let first = safe.clone().next();
+    safe.find(meeting).or(first).map(String::as_str)
+}
+
 pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
     links.iter().find_map(|l| {
         let authority = l.split_once("://")?.1.split(['/', '?', '#']).next()?;
@@ -341,19 +378,22 @@ pub(crate) fn meeting_app(links: &[String]) -> Option<String> {
             .split(':')
             .next()?
             .to_ascii_lowercase();
-        if host == "teams.microsoft.com" || host == "teams.live.com" {
-            Some("teams")
-        } else if host == "meet.google.com" {
-            Some("meet")
-        } else if host == "zoom.us" || host.ends_with(".zoom.us") {
-            Some("zoom")
-        } else if host == "webex.com" || host.ends_with(".webex.com") {
-            Some("webex")
-        } else {
-            None
-        }
-        .map(str::to_owned)
+        host_app(&host).map(str::to_owned)
     })
+}
+
+fn host_app(host: &str) -> Option<&'static str> {
+    if host == "teams.microsoft.com" || host == "teams.live.com" {
+        Some("teams")
+    } else if host == "meet.google.com" {
+        Some("meet")
+    } else if host == "zoom.us" || host.ends_with(".zoom.us") {
+        Some("zoom")
+    } else if host == "webex.com" || host.ends_with(".webex.com") {
+        Some("webex")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

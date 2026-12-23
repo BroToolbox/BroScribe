@@ -82,25 +82,9 @@ impl UpcomingEvent {
         self.event_id.is_some()
     }
 
-    /// The link a Join button may open. Anyone can send an invitation, so it must be `https`
-    /// to the meeting service shown as [`Self::app`], with only URL characters and nothing
-    /// before or inside the host that could hide where it leads.
+    /// The link a Join button may open, always to the service shown as [`Self::app`].
     pub fn join_link(&self) -> Option<&str> {
-        self.join_links.iter().map(String::as_str).find(|link| {
-            let Some((scheme, rest)) = link.split_once("://") else {
-                return false;
-            };
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            let only = |text: &str, marks: &[u8]| {
-                text.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
-            };
-            scheme.eq_ignore_ascii_case("https")
-                && only(authority, b"-.:")
-                && only(rest, b"-._~:/?#[]@!$&'()*+,;=%")
-                && self.app.is_some()
-                && super::meeting_app(&[(*link).to_owned()]) == self.app
-        })
+        super::join_link(&self.join_links, self.app.as_deref()?)
     }
 }
 
@@ -738,12 +722,56 @@ mod tests {
             "https://zoom.us/j/1\n",
             "https://zoom.us/j/\u{202e}1",
             "https://z\u{43e}om.us/j/1",
+            "https://zoom.us:80/j/1",
+            "https://zoom.us:/j/1",
+            "https://zoom.us:bad/j/1",
+            "https://zoom.us:443:443/j/1",
+            "https://.zoom.us/j/1",
+            "https://zoom.us/j/[1]",
             "zoom.us/j/1",
             "",
         ] {
             assert_eq!(join(Some("zoom"), &[bad]), None, "{bad:?}");
             assert_eq!(join(Some("zoom"), &[bad, zoom]).as_deref(), Some(zoom));
         }
+        // The meeting comes before other pages of its service, in whatever order they are.
+        for (app, page, meeting) in [
+            (
+                "zoom",
+                "https://zoom.us/rec/share/a",
+                "https://zoom.us/j/1?pwd=synthetic",
+            ),
+            (
+                "zoom",
+                "https://zoom.us/download",
+                "https://us02web.zoom.us/my/synthetic",
+            ),
+            (
+                "teams",
+                "https://teams.microsoft.com/l/channel/19%3Aa/General?next=/meet/",
+                "https://teams.microsoft.com/l/meetup-join/19%3ameeting_a/0",
+            ),
+            (
+                "teams",
+                "https://teams.live.com",
+                "https://teams.live.com/meet/1",
+            ),
+            (
+                "webex",
+                "https://synthetic.webex.com/webappng/sites/synthetic/recording/1",
+                "https://synthetic.webex.com/synthetic/j.php?MTID=1",
+            ),
+        ] {
+            let app = Some(app);
+            assert_eq!(join(app, &[page, meeting]).as_deref(), Some(meeting));
+            assert_eq!(join(app, &[meeting, page]).as_deref(), Some(meeting));
+            assert_eq!(join(app, &[page]).as_deref(), Some(page));
+        }
+        let meet = [
+            "https://meet.google.com/abc-defg-hij",
+            "https://meet.google.com/other",
+        ];
+        assert_eq!(join(Some("meet"), &meet).as_deref(), Some(meet[0]));
         // Never another service than the one the event shows.
         assert_eq!(join(Some("meet"), &[zoom]), None);
         assert_eq!(join(None, &["https://example.invalid/j/1"]), None);

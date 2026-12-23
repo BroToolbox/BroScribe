@@ -476,8 +476,10 @@ join links on earlier and then more distant events first. Each affected row
 has `details_omitted: true`. Older meetings without a key remain in
 the library.
 The next event, and an earlier one that has not ended, has a Join button when
-one of its links is safe: `https`, to the meeting service the row names, with
-only URL characters and no user name or other text before the host. The link
+one of its links is safe: `https`, to a host of the meeting service the row
+names, with only URL characters, no user name and no port but 443. A link with
+one of that service's meeting paths (*verify* against real invitations) comes
+before its other pages. The link
 opens through `BrowserLauncher`, and only while the current snapshot still
 holds it. A failure shows an alert without the link, which can contain the
 meeting's password. A guest the agent matched to one person opens that person.
