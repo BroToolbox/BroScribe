@@ -515,8 +515,8 @@ mod cases {
                 unreachable!()
             };
             state.recording.as_mut().unwrap().health = serde_json::from_value(json!({ "tracks": [
-                { "track": "mic", "state": "restarting", "dropped_frames": 0, "failures": 1 },
-                { "track": "system", "state": "capturing", "dropped_frames": 3, "failures": 0 }
+                { "track": "mic", "state": "restarting", "revision": 0, "dropped_frames": 0, "failures": 1 },
+                { "track": "system", "state": "capturing", "revision": 0, "dropped_frames": 3, "failures": 0 }
             ] }))
             .unwrap();
             Event::State(state)

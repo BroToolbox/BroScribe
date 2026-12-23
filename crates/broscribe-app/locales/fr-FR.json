@@ -1400,7 +1400,6 @@
   "panel.stop.mic": "Surveille uniquement le micro (la fenêtre d’appel est illisible).",
   "panel.stop.off": "L’arrêt automatique est désactivé pour cet enregistrement. Il continue jusqu’à ce que vous l’arrêtiez.",
   "panel.stop.on": "Arrêt automatique activé : l’enregistrement sera sauvegardé à la fin de l’appel dans {app}.",
-  "panel.stop.outdated": "L’arrêt automatique nécessite une version plus récente de BroScribe Agent.",
   "panel.stop.timeout": "{app} a libéré le micro (la fenêtre d’appel n’a pas permis de confirmer la fin)",
   "panel.stop.unlinked": "Aucun appel associé. L’enregistrement continue jusqu’à ce que vous l’arrêtiez.",
   "panel.stopped": "Enregistrement arrêté. Sauvegarde en cours.",

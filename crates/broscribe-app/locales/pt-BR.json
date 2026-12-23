@@ -1400,7 +1400,6 @@
   "panel.stop.mic": "Monitora apenas o microfone (não foi possível ler a janela da chamada).",
   "panel.stop.off": "Parada automática desativada para esta gravação. Ela continua até você encerrá-la.",
   "panel.stop.on": "Parada automática ativada: a gravação será salva quando a chamada no {app} terminar.",
-  "panel.stop.outdated": "A parada automática requer uma versão mais recente do BroScribe Agent.",
   "panel.stop.timeout": "{app} liberou o microfone (a janela da chamada não confirmou o fim)",
   "panel.stop.unlinked": "Sem vínculo com uma chamada. A gravação só para quando você a encerra.",
   "panel.stopped": "Gravação encerrada. Salvando a gravação.",

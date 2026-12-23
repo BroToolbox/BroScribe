@@ -622,7 +622,7 @@ impl Shared {
                 expected_roster: a.expected_roster.clone(),
                 tags: st.tags,
                 marks: a.marks.iter().cloned().collect(),
-                auto_stop: Some(a.auto_stop.status(&lock(&self.auto_stop_candidates))),
+                auto_stop: a.auto_stop.status(&lock(&self.auto_stop_candidates)),
                 health: a.handle.health(),
                 reader: crate::readers::status(a, st.status),
                 reader_health: a.reader_health.clone(),
@@ -10843,7 +10843,7 @@ pub(crate) mod tests {
     use broscribe_detect::{Clock as _, Detector};
 
     fn auto_status(d: &Daemon) -> broscribe_ipc::AutoStopStatus {
-        d.state().recording.unwrap().auto_stop.unwrap()
+        d.state().recording.unwrap().auto_stop
     }
 
     /// A detected Zoom call recording, bound and enabled.
@@ -11175,7 +11175,7 @@ pub(crate) mod tests {
             let mut out = Vec::new();
             while let Some(event) = sub.try_next() {
                 if let Event::State(state) = event {
-                    let status = state.recording.unwrap().auto_stop.unwrap();
+                    let status = state.recording.unwrap().auto_stop;
                     out.push(status.candidates.into_iter().map(|c| c.app_id).collect());
                 }
             }
@@ -11264,7 +11264,7 @@ pub(crate) mod tests {
             let mut shown = None;
             while let Some(event) = sub.try_next() {
                 if let Event::State(state) = event {
-                    shown = state.recording.unwrap().auto_stop;
+                    shown = Some(state.recording.unwrap().auto_stop);
                 }
             }
             assert!(shown.unwrap().pending.is_none(), "{what}: published");

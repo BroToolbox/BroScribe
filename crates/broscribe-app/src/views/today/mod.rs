@@ -38,7 +38,7 @@ struct Live {
     id: String,
     title: Option<String>,
     status: RecordingStatus,
-    auto_stop: Option<AutoStopStatus>,
+    auto_stop: AutoStopStatus,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -641,14 +641,7 @@ impl TodayView {
     }
 
     fn grace_remaining(&self, cx: &App) -> Option<u64> {
-        let pending = self
-            .capture
-            .live
-            .as_ref()?
-            .auto_stop
-            .as_ref()?
-            .pending
-            .as_ref()?;
+        let pending = self.capture.live.as_ref()?.auto_stop.pending.as_ref()?;
         let model = &self.daemon.as_ref()?.read(cx).panel;
         Some(panel::auto_stop_remaining(
             pending.remaining_s,
@@ -1067,7 +1060,7 @@ impl TodayView {
             },
             RecordingCommand::Keep(generation) => {
                 let Some(stop) = live
-                    .and_then(|live| live.auto_stop.as_ref())
+                    .map(|live| &live.auto_stop)
                     .filter(|stop| stop.generation == generation && stop.pending.is_some())
                 else {
                     return;

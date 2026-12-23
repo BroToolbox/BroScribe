@@ -1400,7 +1400,6 @@
   "panel.stop.mic": "Watches the microphone only (the call window can’t be read).",
   "panel.stop.off": "Automatic stop is off for this recording. It keeps recording until you stop it.",
   "panel.stop.on": "Automatic stop is on: saving when the {app} call ends.",
-  "panel.stop.outdated": "Automatic stop needs a newer BroScribe Agent.",
   "panel.stop.timeout": "{app} released the microphone (the call window could not confirm the end)",
   "panel.stop.unlinked": "Not linked to a call. This recording stops only when you stop it.",
   "panel.stopped": "Stopped. Saving the recording.",

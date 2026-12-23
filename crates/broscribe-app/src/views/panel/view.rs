@@ -240,8 +240,7 @@ impl RecordingPanel {
                 .model(cx)
                 .recording
                 .as_ref()
-                .and_then(|recording| recording.auto_stop.as_ref())
-                .is_some_and(|status| status.pending.is_some())
+                .is_some_and(|recording| recording.auto_stop.pending.is_some())
     }
 
     pub(super) fn has_urgent_action(&self, cx: &App) -> bool {
@@ -3309,8 +3308,7 @@ impl RecordingPanel {
         }
         let model = &daemon.panel;
         if model.recording.as_ref().is_some_and(|r| {
-            r.status == RecordingStatus::Recording
-                || r.auto_stop.as_ref().is_some_and(|a| a.pending.is_some())
+            r.status == RecordingStatus::Recording || r.auto_stop.pending.is_some()
         }) {
             return true;
         }
@@ -3505,8 +3503,7 @@ impl RecordingPanel {
     // ---- rendering parts ----
 
     /// Turns automatic stop on or off for the active recording, or links it
-    /// to a fresh detected call, against the shown binding generation. An
-    /// agent without automatic stop gets nothing to send.
+    /// to a fresh detected call, against the shown binding generation.
     pub(super) fn set_auto_stop(
         &mut self,
         (session, shown): &(String, AutoStopStatus),
@@ -3520,7 +3517,7 @@ impl RecordingPanel {
             .recording
             .as_ref()
             .filter(|recording| recording.session_id == *session)
-            .and_then(|recording| recording.auto_stop.as_ref())
+            .map(|recording| &recording.auto_stop)
         else {
             return;
         };

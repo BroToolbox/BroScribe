@@ -1103,8 +1103,8 @@ pub struct RecordingState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<RecordingMark>,
     /// Automatic stop of this recording (plan H).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_stop: Option<AutoStopStatus>,
+    #[serde(default)]
+    pub auto_stop: AutoStopStatus,
     /// Per-track capture state, dropped frames and disk headroom, as the
     /// capture engine last measured them. Diagnostics only: never call
     /// evidence and never an end.
@@ -1216,7 +1216,7 @@ pub struct AutoStopPending {
 }
 
 /// Automatic stop of one recording (`RecordingState.auto_stop`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoStopStatus {
     pub enabled: bool,
     /// The detection app the recording is bound to; `None`: manual.
