@@ -1709,7 +1709,8 @@ fn hints_of_several_files_name_their_track_and_can_be_checked() {
     assert_eq!(tracks, expected.into());
 
     let check = || ops::check_saved_voices(&fx.lib, None, MODEL).unwrap();
-    assert_eq!((check().checked, check().samples), (4, vec![]));
+    let found = check();
+    assert_eq!((found.checked, found.samples), (4, vec![]));
     let dir = fx.lib.list_meeting_dirs().unwrap().remove(0);
     let meeting = fx.lib.load_meeting_at(&dir).unwrap();
     let ana = meeting.speakers.iter().find(|s| s.track == "t0").unwrap();

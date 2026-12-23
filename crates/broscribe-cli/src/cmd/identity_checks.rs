@@ -46,11 +46,10 @@ fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
 /// Both ends of a stretch, with tenths when they fall in the same second.
 fn clock(stretch: [f64; 2]) -> [String; 2] {
     let [from, to] = stretch.map(render::format_hms);
-    let tenths = |s: f64| (s * 10.0) as u64 % 10;
     if from != to {
         return [from, to];
     }
-    stretch.map(|s| format!("{from}.{}", tenths(s)))
+    stretch.map(|s| format!("{from}.{}", (s * 10.0) as u64 % 10))
 }
 
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
@@ -175,18 +174,16 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
             found.saved_voices.checked
         )?;
         for sample in &found.saved_voices.samples {
-            let why = match (sample.doubt, sample.stretch.map(clock)) {
-                (ops::SavedVoiceDoubt::OtherVoice, Some([from, to])) => {
-                    format!("someone else speaks from {from} to {to}")
-                }
-                (ops::SavedVoiceDoubt::Pause, Some([from, to])) => {
-                    format!("no clear speech of theirs from {from} to {to}")
-                }
-                _ => "could not be checked, its meeting, recording or speaker is unknown".into(),
+            let when = sample.stretch.map(clock);
+            let when = when.map_or(String::new(), |[from, to]| format!(" from {from} to {to}"));
+            let why = match sample.doubt {
+                ops::SavedVoiceDoubt::OtherVoice => "someone else speaks",
+                ops::SavedVoiceDoubt::Pause => "no clear speech of theirs",
+                ops::SavedVoiceDoubt::Unchecked => "could not be checked, its origin is unknown",
             };
             writeln!(
                 out,
-                "  {} · sample {} · {} · {why}{}",
+                "  {} · sample {} · {} · {why}{when}{}",
                 sample.person_name,
                 sample.sample_id,
                 sample.meeting_id.as_ref().map_or("no meeting", |id| id.as_str()),
@@ -200,10 +197,11 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 checks.unreadable_meetings
             )?;
         }
-        // One broken profile can stop both checks, or only the second.
-        let unreadable = checks.unreadable_profiles.max(found.saved_voices.unreadable_profiles);
-        if unreadable > 0 {
-            writeln!(out, "{unreadable} profiles could not be read.")?;
+        let saved = found.saved_voices.unreadable_profiles;
+        for (n, check) in [(checks.unreadable_profiles, "names"), (saved, "saved samples")] {
+            if n > 0 {
+                writeln!(out, "{n} profiles could not be read to check {check}.")?;
+            }
         }
         Ok(())
     })

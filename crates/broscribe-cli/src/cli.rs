@@ -2590,7 +2590,8 @@ pub(crate) enum KeepLine {
 #[derive(Debug, Subcommand)]
 pub(crate) enum PeopleCmd {
     /// Check confirmed identifications against independent voice samples, and
-    /// saved voice samples against the meetings they come from.
+    /// saved voice samples against their meetings (not voice readings, single
+    /// corrected lines or samples from a meeting app).
     Recheck { person: Option<String> },
     /// Keep a name for the exact voice evidence returned by people recheck.
     KeepIdentification {

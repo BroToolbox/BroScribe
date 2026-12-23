@@ -159,6 +159,28 @@ fn a_saved_voice_is_in_doubt_only_where_naming_would_refuse_it() {
         ..seg(2, 1, 8.0, "Line")
     });
     both.speakers[0].clean_speech = vec![[0.0, 8.0], [12.0, 20.0]];
+    let mut both_hers = both.clone();
+    give_line(&mut both_hers, 2, ANA);
+    // An analysis from before saved speech: only lines tell the voices apart.
+    let mut older = m.clone();
+    older.utterance_people.clear();
+    older
+        .speakers
+        .iter_mut()
+        .for_each(|s| s.clean_speech.clear());
+    older.segments = vec![
+        seg(0, 1, 0.0, "Line"),
+        seg(1, 3, 2.0, "Line"),
+        seg(2, 1, 4.0, "Line"),
+    ];
+    // After a reprocess the sample's speaker is another one, whom the user
+    // named Bia. Found by its record, or by its seconds.
+    let mut of_bia = source(&m, Confirmation, 50.0, 52.0);
+    of_bia.set_speaker(&m, sid(3));
+    let mut found_by_range = of_bia.clone();
+    found_by_range.speaker_namespace = "earlier".into();
+    let mut guessed = m.clone();
+    guessed.speakers[2].assignment = Assignment::Auto;
 
     let sample = |start, end| source(&m, Confirmation, start, end);
     let doubt = |doubt, start, end| Some((doubt, Some([start, end])));
@@ -177,6 +199,31 @@ fn a_saved_voice_is_in_doubt_only_where_naming_would_refuse_it() {
             &both,
             doubt(OtherVoice, 8.0, 12.0),
         ),
+        (
+            "two voices, her line",
+            sample(0.0, 20.0),
+            &both_hers,
+            doubt(OtherVoice, 8.0, 12.0),
+        ),
+        (
+            "a line in an older meeting",
+            sample(0.0, 6.0),
+            &older,
+            doubt(OtherVoice, 2.0, 4.0),
+        ),
+        (
+            "a speaker now named Bia",
+            of_bia.clone(),
+            &m,
+            doubt(OtherVoice, 50.0, 52.0),
+        ),
+        (
+            "the same by its seconds",
+            found_by_range,
+            &m,
+            doubt(OtherVoice, 50.0, 52.0),
+        ),
+        ("only guessed to be Bia", of_bia, &guessed, None),
         (
             "long silence",
             sample(30.0, 42.0),
@@ -290,6 +337,25 @@ fn a_kept_saved_voice_stays_kept_until_its_doubt_changes() {
     lib.write(|tx| remove_voice_sample(tx, &ana, &first.sample_id))
         .unwrap();
     assert!(identity_checks::read_kept(&lib, &ana).unwrap().is_empty());
+}
+
+#[test]
+fn a_correction_anywhere_in_a_kept_sample_opens_it_again() {
+    let mut m = mixed_meeting();
+    // Ana is silent at 32-40 s. Her first words before it are a line apart.
+    m.segments[2].end = 30.4;
+    let rest = seg(9, 1, 30.4, "Line 9");
+    m.segments.push(Segment { end: 32.0, ..rest });
+    let (_tmp, lib) = library(&m, &[source(&m, VoiceprintKind::Confirmation, 30.0, 42.0)]);
+    let pause = only_sample(&lib, MODEL);
+    keep(&lib, &pause, MODEL).unwrap();
+    assert!(only_sample(&lib, MODEL).kept);
+    give_line(&mut m, 2, BIA);
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let now = only_sample(&lib, MODEL);
+    assert_eq!((now.doubt, now.stretch), (pause.doubt, pause.stretch));
+    assert!(!now.kept);
+    assert!(keep(&lib, &pause, MODEL).is_err());
 }
 
 #[test]

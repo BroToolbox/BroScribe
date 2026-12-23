@@ -1670,7 +1670,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech).",
+        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech, without voice readings, single corrected lines and meeting-app samples).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recheck_identifications(

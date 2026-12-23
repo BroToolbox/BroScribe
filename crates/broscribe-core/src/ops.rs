@@ -6752,14 +6752,16 @@ fn holds_own_speech(
         .speaker(speaker)
         .is_some_and(|own| has_saved_speech(meeting, &own.track));
     let own = learnable_speech(meeting, speaker);
-    !analysed
-        || ranges.all(|range| {
-            let [start, end] = range.map(f64::from);
-            let inside = own
-                .iter()
-                .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
-            attribution::continues_turn(inside.sum(), end - start)
-        })
+    !analysed || ranges.all(|range| is_own_speech(&own, range))
+}
+
+/// One range of [`holds_own_speech`], with the speaker's learnable speech.
+fn is_own_speech(own: &[(f64, f64)], range: [f32; 2]) -> bool {
+    let [start, end] = range.map(f64::from);
+    let inside = own
+        .iter()
+        .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
+    attribution::continues_turn(inside.sum(), end - start)
 }
 
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;

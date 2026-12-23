@@ -1,19 +1,21 @@
 //! Checks saved voice samples against what their meetings say now. A sample
 //! from an earlier version, or from before a line was corrected, can hold
 //! someone else's speech or a long pause. Reads files, never audio.
-use std::{collections::BTreeMap, iter, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::Serialize;
 
 use super::{
     SampleOutlierDecision, SegmentAttribution, UserSpeakerEvidence, attribution::continues_turn,
-    effective_attribution, effective_speaker, has_saved_speech, holds_own_speech,
-    identity_checks as checks, identity_review::review_revision, learnable_speech,
+    effective_attribution, effective_speaker, has_saved_speech, identity_checks as checks,
+    identity_review::review_revision, is_own_speech, learnable_speech,
     review_voice_files::read_person_name, sample_of_speaker, transcript_edits as ranges,
 };
 use crate::{
     Library, MeetingId, PersonId, Result, SpeakerId, WriteTx,
-    schema::{Assignment, Meeting, Strength, Voiceprint, VoiceprintKind},
+    schema::{
+        Assignment, Meeting, Speaker, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
+    },
 };
 
 /// Silence counts from this share of the sample (*verify*): earlier versions
@@ -108,10 +110,9 @@ pub fn check_saved_voices(
     let lookup = lib.meeting_lookup_tolerant()?;
     for (id, prints) in by_meeting {
         let meeting = id.and_then(|id| lookup.load_without_words(&id).ok());
-        let lines = meeting.as_ref().map(effective_attribution);
-        let meeting = meeting.as_ref().zip(lines.as_deref());
+        let meeting = meeting.map(scene);
         for (ix, print) in prints {
-            let found = examine(meeting, &people[ix], &print)?;
+            let found = examine(meeting.as_ref(), &people[ix], &print)?;
             out.checked += usize::from(found.as_ref().is_none_or(|f| f.revision.is_some()));
             out.samples.extend(found);
         }
@@ -126,10 +127,37 @@ pub fn check_saved_voices(
     Ok(out)
 }
 
-/// What is wrong with `print` as its meeting stands; `None` when naming would
-/// learn it today.
+/// The track of a sample by its mark, its current speaker, or being the only.
+pub(super) fn track_of<'a>(meeting: &'a Meeting, source: &'a VoiceprintSource) -> Option<&'a str> {
+    let current = source.speaker_namespace == meeting.speaker_namespace;
+    let speaker = source.speaker_id.filter(|_| current);
+    let speaker = speaker.and_then(|id| meeting.speaker(id));
+    let one = meeting.tracks.len() <= 1;
+    let only = meeting.speakers.first().filter(|_| one);
+    let track = speaker.or(only).map(|s| &s.track);
+    source.speaker_track.as_ref().or(track).map(String::as_str)
+}
+
+/// A meeting with its lines, the user's names and each speaker's learnable
+/// speech, computed once for all of its samples.
+type Scene = (
+    Meeting,
+    Vec<SegmentAttribution>,
+    UserSpeakerEvidence,
+    BTreeMap<SpeakerId, Vec<(f64, f64)>>,
+);
+
+fn scene(meeting: Meeting) -> Scene {
+    let lines = effective_attribution(&meeting);
+    let evidence = UserSpeakerEvidence::of_with_attribution(&meeting, &lines);
+    let speech = |s: &Speaker| (s.id, learnable_speech(&meeting, s.id));
+    let speech = meeting.speakers.iter().map(speech).collect();
+    (meeting, lines, evidence, speech)
+}
+
+/// What is wrong with `print` today; `None` when naming would learn it.
 fn examine(
-    meeting: Option<(&Meeting, &[SegmentAttribution])>,
+    scene: Option<&Scene>,
     (person, name, kept): &Profile,
     print: &Voiceprint,
 ) -> Result<Option<SavedVoice>> {
@@ -144,7 +172,8 @@ fn examine(
         stretch: None,
         kept: false,
     };
-    let Some((meeting, lines)) = meeting else {
+    let track = scene.and_then(|s| track_of(&s.0, source));
+    let Some(((meeting, lines, evidence, speech), track)) = scene.zip(track) else {
         return Ok(Some(found));
     };
     // The recording by its digest or that of the file it was made from.
@@ -152,37 +181,16 @@ fn examine(
         || meeting.recording.as_ref().is_some_and(|r| {
             source.sha256.as_ref() == Some(&r.sha256) || source.sha256 == r.source_sha256
         });
-    // The track by its mark, its speaker, or because there is only one.
-    let recorded = source.speaker_id.and_then(|id| meeting.speaker(id));
-    let recorded = recorded.filter(|_| source.speaker_namespace == meeting.speaker_namespace);
-    let track = source.speaker_track.as_ref().or(recorded.map(|s| &s.track));
-    let on_track = |t: &String| track.is_none_or(|track| track == t);
-    let speakers = || meeting.speakers.iter().filter(|s| on_track(&s.track));
+    let speakers = || meeting.speakers.iter().filter(|s| s.track == track);
     let owner = speakers().find(|s| sample_of_speaker(print, meeting, s.id, None));
     let audio: Vec<_> = source.audio_ranges().map(|r| r.map(f64::from)).collect();
     let length = seconds(&ranges::subtract_ranges(&audio, &[]));
     // A manifest hint names no speaker: only names the user gave refute it.
-    if !same_recording
-        || (track.is_none() && meeting.tracks.len() > 1)
-        || (owner.is_none() && source.kind != VoiceprintKind::Hint)
-        || length <= 0.0
+    if !same_recording || (owner.is_none() && source.kind != VoiceprintKind::Hint) || length <= 0.0
     {
         return Ok(Some(found));
     }
 
-    // Only stretches that naming would refuse today, by its own check.
-    let evidence = UserSpeakerEvidence::of_with_attribution(meeting, lines);
-    let mut refused: Vec<_> = source.audio_ranges().collect();
-    refused.retain(|&range| {
-        let [start, end] = range.map(f64::from);
-        owner.is_none_or(|s| {
-            !holds_own_speech(meeting, s.id, iter::once(range))
-                || !evidence.allows_sample(s.id, person, start, end)
-        })
-    });
-    if refused.is_empty() {
-        return Ok(None);
-    }
     let shown = owner.map(|s| effective_speaker(meeting, s.id));
     // `None` for a voice of this person, else whom the user named it.
     let other = |id: SpeakerId| {
@@ -193,36 +201,56 @@ fn examine(
             _ => shown.is_some_and(|s| s != speaker.id).then_some(None),
         }
     };
-    let (mut own, mut given, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    let analysed = has_saved_speech(meeting, track);
+    // What naming would refuse. An older analysis has only lines to go by.
+    let mut refused: Vec<_> = source.audio_ranges().collect();
+    refused.retain(|&range| {
+        let [start, end] = range.map(f64::from);
+        owner.is_none_or(|s| {
+            other(s.id).is_some()
+                || !(analysed && is_own_speech(&speech[&s.id], range))
+                || !evidence.allows_sample(s.id, person, start, end)
+        })
+    });
+    if refused.is_empty() {
+        return Ok(None);
+    }
+    // Speech with the person the user gave it to, and two voices at once.
+    let (mut own, mut named, mut both) = (Vec::new(), Vec::new(), Vec::new());
     for s in speakers() {
         match other(s.id) {
-            Some(who) => others.extend(s.clean_speech.iter().map(|&[a, b]| ((a, b), who))),
-            None => own.extend(learnable_speech(meeting, s.id)),
+            Some(who) => named.extend(s.clean_speech.iter().map(|&[a, b]| ((a, b), who))),
+            None => own.extend(&speech[&s.id]),
         }
     }
     for (segment, line) in meeting.segments.iter().zip(lines) {
-        let range = (segment.start, segment.end);
-        match line.line_person() {
-            _ if !on_track(&segment.track) => {}
-            Some(name) if name == person => given.push(range),
-            Some(name) => others.push((range, Some(name))),
-            None => {
-                others.extend(segment.speaker.and_then(other).map(|who| (range, who)));
-                // Two voices at once are no clear speech of either.
-                let both = segment.speech_overlap.iter().filter(|_| owner.is_some());
-                others.extend(both.map(|&[a, b]| ((a, b), None)));
+        if segment.track == track {
+            let given = line.line_person().map(Some);
+            let who = given.or_else(|| segment.speaker.and_then(other));
+            named.extend(who.map(|who| ((segment.start, segment.end), who)));
+            if owner.is_some() {
+                both.extend(segment.speech_overlap.iter().map(|&[a, b]| (a, b)));
             }
         }
     }
-    let voices: Vec<_> = others.iter().map(|&(range, _)| range).collect();
-    own.extend(&voices);
+    let of = |own: bool| -> Vec<_> {
+        let named = named
+            .iter()
+            .filter(|(_, who)| (*who == Some(person)) == own);
+        named.map(|&(range, _)| range).collect()
+    };
+    let (given, voices) = (of(true), of(false));
+    own.extend(voices.iter().chain(&both));
     let (mut heard, mut quiet) = (Vec::new(), Vec::new());
     for stretch in refused {
-        let rest = ranges::subtract_ranges(&[stretch.map(f64::from)], &given);
-        let part = ranges::intersect_ranges(&rest, &voices);
+        let stretch = [stretch.map(f64::from)];
+        let rest = ranges::subtract_ranges(&stretch, &given);
+        let mut part = ranges::intersect_ranges(&rest, &voices);
+        part.extend(ranges::intersect_ranges(&stretch, &both));
+        part = ranges::subtract_ranges(&part, &[]);
         if !continues_turn(0.0, seconds(&part)) {
             heard.extend(part);
-        } else if owner.is_some_and(|s| has_saved_speech(meeting, &s.track)) {
+        } else if owner.is_some() && analysed {
             quiet.extend(ranges::subtract_ranges(&rest, &own));
         }
     }
@@ -235,9 +263,9 @@ fn examine(
     } else {
         return Ok(None);
     };
-    // Who the voices are is part of what a Keep accepts, but never shown.
-    others.retain(|&((a, b), _)| parts.iter().any(|&[from, to]| a < to && from < b));
-    let revision = review_revision(&(&print.id, track, &audio, &parts, others))?;
+    // A Keep accepts the names of all voices in the sample. Never shown.
+    named.retain(|&((a, b), _)| audio.iter().any(|&[from, to]| a < to && from < b));
+    let revision = review_revision(&(&print.id, track, &audio, &parts, named))?;
     let revision = format!("{REVISION}{revision}");
     let (key, value) = checks::saved_voice_entry(print, &revision);
     found.kept = kept.get(&key) == Some(&value);
@@ -264,9 +292,9 @@ pub(super) fn keep(
     let print = prints.iter().find(|p| p.id == decision.sample_id);
     let print = print.ok_or_else(checks::sample_changed)?;
     let id = print.source.meeting_id.as_ref();
-    let meeting = id.and_then(|id| lib.load_meeting(id).ok());
-    let lines = meeting.as_ref().map(effective_attribution);
-    let found = examine(meeting.as_ref().zip(lines.as_deref()), &profile, print)?;
+    let meeting = id.and_then(|id| lib.load_meeting_without_words(id).ok());
+    let meeting = meeting.map(scene);
+    let found = examine(meeting.as_ref(), &profile, print)?;
     let shown = |f: &SavedVoice| f.revision.as_ref() == Some(&decision.revision);
     let found = found.filter(shown).ok_or_else(checks::sample_changed)?;
     if found.kept {
