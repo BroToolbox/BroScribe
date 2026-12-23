@@ -2783,10 +2783,15 @@ fn merge_metadata(
         m.title_source = Some(schema::TitleSource::User);
     }
     if let Some(s) = entry.started_at {
+        let known_before = m.known_start();
         if derived_times.contains(&m.started_at) {
             m.started_at = s;
         }
         m.started_at_known |= m.started_at == s;
+        // Summaries and templates were written without this date.
+        if m.known_start() != known_before {
+            m.set_generated_stale();
+        }
     }
     if m.languages.is_empty()
         && let Some(lang) = &entry.language
