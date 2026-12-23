@@ -196,6 +196,7 @@ fn left_reason_in(reason: &Left, locale: Locale) -> &'static str {
         Left::OtherProfile => Key::ActivityLeftReasonOtherProfile,
         Left::NotEmpty => Key::ActivityLeftReasonNotEmpty,
         Left::Unreadable => Key::ActivityLeftReasonUnreadable,
+        Left::MeetingCopy => Key::ActivityLeftReasonMeetingCopy,
     };
     i18n::t_in(locale, key)
 }

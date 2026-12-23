@@ -2227,7 +2227,7 @@ mod tests {
             ("broscribe-core/src/ops.rs", "fn forget_records("),
             (
                 "broscribe-core/src/ops/person_edit.rs",
-                "pub fn rerender_meetings_of(",
+                "pub(super) fn rerender_keeping_templates(",
             ),
             (
                 "broscribe-core/src/ops/person_merge.rs",
