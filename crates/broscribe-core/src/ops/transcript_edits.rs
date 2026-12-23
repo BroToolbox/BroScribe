@@ -628,6 +628,10 @@ fn apply_transcript_text_edits_inner(
         ));
     }
 
+    // Emptied text also withdraws samples of the meeting's other lines.
+    if new_text_by_idx.values().any(|text| text.is_empty()) {
+        super::check_sample_owners(&lib, &meeting)?;
+    }
     // Preflight voiceprint ownership for any person with line attributions on
     // the edited segments before writing.
     let mut affected_people = BTreeSet::new();

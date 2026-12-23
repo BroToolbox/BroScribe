@@ -10,6 +10,7 @@ use broscribe_core::config::Thresholds;
 use broscribe_core::identity::{self, MergeInput};
 use broscribe_core::index::Index;
 use broscribe_core::learning::evidence_fingerprint;
+use broscribe_core::library::is_meeting_home;
 use broscribe_core::ops;
 use broscribe_core::schema::{Assignment, Centroid, Meeting, ProcessingStatus, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
@@ -57,7 +58,11 @@ impl ShaLookupCache {
             }
             match lib.load_meeting_without_segments_at(&dir) {
                 Ok(m) => {
-                    let sha = m.recording.as_ref().map(|r| r.sha256.clone());
+                    let sha = m
+                        .recording
+                        .as_ref()
+                        .filter(|_| is_meeting_home(&dir, &m.id))
+                        .map(|r| r.sha256.clone());
                     if let Some(sha) = &sha {
                         self.by_sha
                             .entry(sha.clone())
@@ -164,7 +169,8 @@ pub(crate) fn find_meeting_by_sha(
     )
 }
 
-/// The first readable meeting `matches` accepts. Unreadable meeting files are
+/// The first readable meeting `matches` accepts, in its own folder: a copy
+/// decides nothing. Unreadable meeting files are
 /// isolated: skipped (logged without their path) unless `could_be(dir)` says
 /// that folder may be the very meeting sought; then, when no readable meeting
 /// matches, the lookup fails (`invalid_input` naming the folder) so the
@@ -189,7 +195,9 @@ fn find_meeting_judged(
     let mut suspect = None;
     for dir in lib.list_meeting_dirs()? {
         let error = match lib.load_meeting_without_words_at(&dir) {
-            Ok(m) if matches(&m) => return Ok(Some(lib.load_meeting_at(&dir)?)),
+            Ok(m) if matches(&m) && is_meeting_home(&dir, &m.id) => {
+                return Ok(Some(lib.load_meeting_at(&dir)?));
+            }
             Ok(_) => continue,
             Err(error) => error,
         };
@@ -1476,6 +1484,22 @@ pub(crate) mod unreadable_lookup_tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.id, meeting.id);
+
+        // An older copy that sorts first never answers for the meeting.
+        let dir = fixture.lib.meeting_dir(&meeting.id).unwrap();
+        let copy = dir.with_file_name("0-backup");
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
+        meeting.title = Some("Current".into());
+        fixture.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let mut cache = ShaLookupCache::default();
+        for found in [
+            find_meeting_by_sha(&fixture.lib, &sha, bytes),
+            cache.find_meeting_by_sha(&fixture.lib, &sha, bytes),
+            cache.find_meeting_by_sha(&fixture.lib, &sha, bytes),
+        ] {
+            assert_eq!(found.unwrap().unwrap().title.as_deref(), Some("Current"));
+        }
     }
 
     #[test]

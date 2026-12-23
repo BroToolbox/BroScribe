@@ -539,6 +539,10 @@ impl CanonicalIndex {
                 }
                 meta
             };
+            // What a copy holds must not decide what the meeting accepts.
+            if !broscribe_core::library::is_meeting_home(&dir, &meta.id) {
+                continue;
+            }
             if let Some(sha) = &meta.sha256 {
                 self.by_sha.entry(sha.clone()).or_insert_with(|| {
                     (
@@ -1472,9 +1476,8 @@ impl Run<'_, '_> {
             ext = encoder.extension().to_owned();
             // This attempt's own file: no other holder writes or removes it.
             let stage = crate::import::StagedAudio::for_encoder(env.lib, lease, encoder)?;
-            stage.encode(env.lib, lease, |out| {
+            let encoded = stage.encode(env.lib, lease, |out| {
                 crate::multitrack::encode_staged_sources(
-                    env.decoders,
                     &entry.sources,
                     &mut staged_pcm,
                     encoder,
@@ -1482,6 +1485,8 @@ impl Run<'_, '_> {
                 )
             })?;
             drop(staged_pcm);
+            // Dropping a refused stage removes only the file it sealed.
+            crate::multitrack::verify_encoded_tracks(env.decoders, &stage.path, &encoded)?;
             Some(stage)
         } else if entry.sources.is_empty() {
             let staged = stage_audio(env.lib, lease, path, handling, &ext)?;
@@ -2163,7 +2168,7 @@ impl Run<'_, '_> {
                 let person = people.iter().find(|p| &p.id == pid);
                 let meetings: BTreeSet<&MeetingId> = samples.iter().map(|s| &s.meeting).collect();
                 if agreement.enrolled && person.is_some() {
-                    let mut vps = lib.load_voiceprints(pid)?;
+                    let mut vps = lib.load_own_voiceprints(pid)?;
                     let known: BTreeSet<String> =
                         vps.embeddings.iter().map(|e| e.id.clone()).collect();
                     let new: Vec<Voiceprint> = agreement

@@ -94,7 +94,8 @@ jobs:
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
       - name: Shipping-script unit tests (offline fixtures)
-        run: python3 -m unittest discover -s scripts/tests
+        # One process per test file, the largest files first.
+        run: cd scripts/tests && ls -S test_*.py | xargs -n 1 -P 4 python3 -m unittest
 
       - name: Localized release notes
         env:
@@ -291,14 +292,7 @@ jobs:
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target aarch64-apple-darwin --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
       - name: Tests
         env:
@@ -308,9 +302,15 @@ jobs:
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
-      # broscribe-app sets test = false on its bin and has no integration tests,
-      # so cargo test alone does not link the shipping GUI executable.
-      - name: Link broscribe-app executable
+      # The tests link broscribe-app (its integration test needs the binary) with
+      # test features. Type-check the shipping packages with the features they
+      # ship with. Linking those needs a second code generation: on pull requests
+      # only the Linux arm64 job does it, here only pushes to main and manual runs.
+      - name: Check the shipping packages with their own features
+        run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
+
+      - name: Link broscribe-app executable (not on pull requests)
+        if: github.event_name != 'pull_request'
         run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app
 
       - name: Native menu separator paint
@@ -425,6 +425,10 @@ jobs:
           # manual dispatches; pull requests use the fast default budgets.
           BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
+          # arm64 links the shipping packages on every run, pull requests too; its
+          # saved cache holds what screenshots.yml builds. x64 only checks them on
+          # pull requests; main also checks, for the cache those restore.
+          BROSCRIBE_SHIPPING_STEPS: ${{ matrix.arch == 'arm64' && 'build' || github.event_name != 'pull_request' && 'check build' || 'check' }}
           LINUX_BASELINE: ${{ matrix.args }}
           BROSCRIBE_LINUX_CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry
           BROSCRIBE_LINUX_TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target
@@ -448,7 +452,7 @@ jobs:
 
   # Primary Windows lane (runs on PRs, pushes to main, and manual dispatches):
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
-  # broscribe-app binary link check, and third-party licence inventory.
+  # shipping package check, and third-party licence inventory.
   windows:
     name: Windows x86-64 MSVC (clippy and tests)
     needs: supply-chain
@@ -606,14 +610,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       # cargo test compiles all test harnesses and examples. Linking and
       # fake/synthetic tests are distinct from Windows hardware, permissions,
@@ -630,14 +627,14 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
 
-      # broscribe-app sets test = false on its bin and has no integration tests,
-      # so cargo test alone does not link the shipping GUI executable.
-      - name: Link broscribe-app executable
+      # As on macOS: on pull requests only the Linux arm64 job links with these
+      # features. windows-release does on pushes to main and manual runs.
+      - name: Check the shipping packages with their own features
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
           export PATH="$msvc_bin:$PATH"
-          scripts/build-target.sh x86_64-pc-windows-msvc build --locked -p broscribe-app --bin broscribe-app
+          scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Verify the Windows third-party licence inventory
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
@@ -813,14 +810,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc build --locked --workspace --release
 
       - name: Verify shipping binaries exclude dev-only features
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
-            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner)"
-          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
-            echo "error: shipping dependency graph activates a dev-only test feature" >&2
-            exit 1
-          fi
+        run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       - name: Lock file unchanged
         run: git diff --exit-code -- Cargo.lock
