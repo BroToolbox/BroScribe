@@ -1346,7 +1346,8 @@ impl Render for TemplatesSettings {
         let summary_default = config.enrichment.default_template.clone();
         let reason = if config.templates.auto.is_empty() {
             None
-        } else if !config.auto_enriches(Source::Import) && !config.auto_enriches(Source::Recording)
+        } else if !config.auto_enriches(Source::Import)
+            && !self.state.read(cx).summarizes_recorded_meetings()
         {
             Some((
                 i18n::t_in(locale, Key::SettingsTemplatesBlockerAutoOff),

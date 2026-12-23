@@ -5,7 +5,7 @@ mod editor;
 mod filter_picker;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::time::Duration;
 
@@ -211,6 +211,8 @@ struct ActionsView {
     resume_focus: Option<Pane>,
     active: bool,
     revisions: (u64, u64),
+    /// Who receives summaries, as last drawn.
+    receivers: String,
     results_revision: Option<(u64, u64)>,
     read: Option<Task<()>>,
     day_watch: Option<Task<()>>,
@@ -274,12 +276,11 @@ impl ActionsView {
                         this.read(true, false, cx);
                     }
                 }
-                // Settings is another window: the page can stay open while the
-                // providers it names change there.
-                if !state.read(cx).summary_receivers_asked()
-                    && this.results.as_ref().is_some_and(|r| r.catalog.is_empty())
-                {
-                    this.name_providers(cx);
+                // The empty page names who receives summaries, which can
+                // change in Settings, another window.
+                let receivers = state.read(cx).summary_receiver_names(this.locale);
+                if receivers != this.receivers {
+                    this.receivers = receivers;
                     cx.notify();
                 }
             }),
@@ -321,6 +322,7 @@ impl ActionsView {
             resume_focus: None,
             active: false,
             revisions,
+            receivers: String::new(),
             results_revision: None,
             read: None,
             day_watch: None,
@@ -497,7 +499,7 @@ impl ActionsView {
                             }
                         }
                         if results.catalog.is_empty() {
-                            this.name_providers(cx);
+                            (this.state).update(cx, |state, cx| state.ask_summary_receivers(cx));
                         }
                         this.results = Some(results);
                         this.results_revision = Some(revision);
@@ -816,18 +818,6 @@ impl ActionsView {
             }
             (kit::StatusKind::Failed, data::failure_key(error))
         });
-    }
-
-    /// Reads who summaries go to, for the empty page to name them.
-    fn name_providers(&self, cx: &mut Context<Self>) {
-        let lookup = self
-            .state
-            .update(cx, |state, cx| state.summary_receivers(false, cx));
-        cx.spawn(async move |weak, cx| {
-            let _ = lookup.await;
-            let _ = weak.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
     }
 
     fn summary_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {

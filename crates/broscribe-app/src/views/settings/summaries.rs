@@ -1,7 +1,6 @@
 //! Summaries & AI pane sections rendered under the AI provider settings.
 
 use broscribe_core::config::{AutoEnrich, INSTRUCTIONS_MAX_CHARS};
-use broscribe_core::schema::Source;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
@@ -101,10 +100,16 @@ impl SettingsView {
         let config = self.state.read(cx).config();
         let state = self.state.read(cx);
         let destinations = state.summary_receiver_names(locale);
-        let enabled = config.auto_enriches(Source::Recording);
-        // Until the note can name who receives each recording, the switch only
-        // turns off.
-        let unnamed = match state.known_summary_receivers() {
+        let enabled = state.summarizes_recorded_meetings();
+        let consented = (config.providers.values()).any(|p| p.is_consented());
+        let receivers = state.known_summary_receivers();
+        // What the user agrees to is what is on screen. Nobody named there is
+        // no confirmation: that press is refused and reads the names again.
+        let shown = match receivers {
+            Some(Ok(Some(receivers))) => receivers.confirmation.clone(),
+            _ => String::new(),
+        };
+        let unnamed = match receivers {
             None => Some(kit::status_line(
                 "summary-provider-unread",
                 StatusKind::Pending,
@@ -128,9 +133,9 @@ impl SettingsView {
         let control = Switch::new("settings-auto-recorded")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
             .checked(enabled)
-            .disabled(self.saving.contains("summary-recorded") || (unnamed.is_some() && !enabled))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                this.set_auto_enrich_recorded(*checked, cx);
+            .disabled(self.saving.contains("summary-recorded") || !(enabled || consented))
+            .on_change(cx.listener(move |this, checked, _, cx| {
+                this.set_auto_enrich_recorded(*checked, &shown, cx);
             }));
         kit::stack()
             .items_stretch()
@@ -453,7 +458,8 @@ mod tests {
             {
                 return crate::test_support::cli_result_json(serde_json::json!({
                     "providers": ["Claude"],
-                    "provider_confirmation": "synthetic-grant"
+                    "provider_confirmation": "synthetic-grant",
+                    "recorded_recipients": "synthetic-recipients"
                 }));
             }
             if second == "list" {
