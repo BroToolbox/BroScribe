@@ -8,7 +8,7 @@ use crate::ui::scroll_regions::{rust_sources, shipping, test_only};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Expr, Lit, Pat, Stmt, Token, Type};
+use syn::{BinOp, Expr, Lit, Pat, Stmt, Token, Type};
 
 fn tokens(words: &str) -> impl Iterator<Item = &str> {
     words
@@ -43,18 +43,13 @@ fn macos_permission_purpose_strings_match_in_app_and_agent() {
     }
 }
 
-/// The en-US texts of each catalogue key by its Rust variant name, without
-/// the title-case form of native macOS menus.
-static ENGLISH: LazyLock<BTreeMap<String, Vec<&str>>> = LazyLock::new(|| {
+/// The en-US texts of each catalogue key by its path in the code
+/// (`Key::CommonCancel`), without the title-case form of native macOS menus.
+static ENGLISH: LazyLock<BTreeMap<&str, Vec<&str>>> = LazyLock::new(|| {
     let mut texts = BTreeMap::<_, Vec<_>>::new();
     for entry in ALL_ENTRIES {
         if entry.locale == Locale::EnUs && entry.variant != "mac" {
-            let variant = entry
-                .key
-                .split(['.', '_'])
-                .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
-                .collect();
-            texts.entry(variant).or_default().push(entry.text);
+            texts.entry(entry.path).or_default().push(entry.text);
         }
     }
     texts
@@ -150,9 +145,10 @@ fn in_window_controls_use_sentence_case_and_second_person() {
     assert_eq!(control_problem("Change my languages"), Some("first person"));
     assert_eq!(control_problem("Change Languages"), Some("title case"));
     let mut findings = Vec::new();
-    for (path, _, control_keys) in &*APP_COPY {
-        for (line, key) in control_keys {
-            for label in &ENGLISH[key] {
+    for copy in &*APP_COPY {
+        let path = &copy.path;
+        for (line, key) in &copy.control_keys {
+            for label in &ENGLISH[key.as_str()] {
                 if let Some(problem) = control_problem(label) {
                     findings.push(format!("{path}:{line}: {problem}: {label}"));
                 }
@@ -699,7 +695,11 @@ const TOOLKIT_TEXT: &[(&str, usize)] = &[
     (".set_placeholder", 0),
     (".title", 0),
     (".tooltip", 0),
+    (".tooltip_with_action", 0),
     ("Label::new", 0),
+    ("Menu::new", 0),
+    ("MenuItem::action", 0),
+    ("MenuItem::os_action", 0),
     ("StyledText::new", 0),
     ("Tooltip::new", 0),
 ];
@@ -708,6 +708,7 @@ const TOOLKIT_TEXT: &[(&str, usize)] = &[
 const CONTROLS: &[(&str, usize)] = &[
     (".accessibility_label", 0),
     (".label", 0),
+    (".settings_link", 1),
     (".title", 0),
     ("ConfirmSpec::new", 0),
     ("ConfirmSpec::new", 4),
@@ -719,8 +720,8 @@ const CONTROLS: &[(&str, usize)] = &[
     ("heading", 1),
     ("radio_option", 1),
     ("section", 1),
-    ("settings_link", 1),
     ("text_action", 1),
+    ("wrapping_action", 1),
 ];
 
 /// Calls and macros that match or log a literal and never show it.
@@ -749,16 +750,24 @@ const INPUT_MACROS: &[&str] = &[
     "warn",
 ];
 
-/// Literals [`app_texts_come_from_the_catalogue`] accepts: names, a command
-/// shown as it is typed, and texts that the log, Details or a comparison take
-/// while the screen shows a catalogue text.
-#[rustfmt::skip]
-const NOT_CATALOGUE_TEXT: &[(&str, &str)] = &[
+/// What a display call may show as it is written: a name, a command to type,
+/// and the menu title AppKit looks for.
+const SHOWN_AS_WRITTEN: &[(&str, &str)] = &[
+    ("menu.rs", "Window"),
     ("ui/kit.rs", "Bro_"),
+    (
+        "views/settings/update.rs",
+        "broscribe update settings set --spec-stdin",
+    ),
+];
+
+/// Sentences that no display call shows: names, and texts that the log,
+/// Details or a comparison take while the screen shows a catalogue text.
+#[rustfmt::skip]
+const INTERNAL_SENTENCES: &[(&str, &str)] = &[
     ("ui/format.rs", "Norsk bokmål"),
     ("ui/theme.rs", "BroScribe Light (more contrast)"),
     ("ui/theme.rs", "BroScribe Dark (more contrast)"),
-    ("views/settings/update.rs", "broscribe update settings set --spec-stdin"),
     ("daemon.rs", "BroScribe Agent isn't running"),
     ("daemon.rs", "Agent protocol {protocol}"),
     ("daemon.rs", "BroScribe Agent isn't ready to record yet."),
@@ -792,23 +801,28 @@ struct TextParameters {
     found: BTreeMap<(String, usize), BTreeSet<usize>>,
 }
 
-/// Whether `ty` is `SharedString`, `impl Into<SharedString>` or an `Option`
-/// of either.
+/// Whether `ty` is `SharedString`, or an `Option`, an `impl Into` or an
+/// `impl IntoIterator` of it.
 fn takes_text(ty: &Type) -> bool {
-    let inner = |path: &syn::Path| {
+    let holds_text = |path: &syn::Path, holders: &[&str]| {
         path.segments.last().is_some_and(|last| {
-            matches!(&last.arguments, syn::PathArguments::AngleBracketed(generic)
-                if matches!(generic.args.first(), Some(syn::GenericArgument::Type(ty)) if takes_text(ty)))
+            holders.iter().any(|holder| last.ident == holder)
+                && matches!(&last.arguments, syn::PathArguments::AngleBracketed(generic)
+                    if matches!(generic.args.first(), Some(
+                        syn::GenericArgument::Type(ty)
+                        | syn::GenericArgument::AssocType(syn::AssocType { ty, .. })
+                    ) if takes_text(ty)))
         })
     };
-    let named = |path: &syn::Path, name| path.segments.last().is_some_and(|s| s.ident == name);
     match ty {
         Type::Path(ty) => {
-            named(&ty.path, "SharedString") || (named(&ty.path, "Option") && inner(&ty.path))
+            let last = ty.path.segments.last();
+            last.is_some_and(|last| last.ident == "SharedString")
+                || holds_text(&ty.path, &["Option"])
         }
         Type::ImplTrait(ty) => ty.bounds.iter().any(|bound| {
             matches!(bound, syn::TypeParamBound::Trait(bound)
-                if named(&bound.path, "Into") && inner(&bound.path))
+                if holds_text(&bound.path, &["Into", "IntoIterator"]))
         }),
         _ => false,
     }
@@ -859,16 +873,20 @@ impl Visit<'_> for TextParameters {
 /// controls show, each with its line.
 ///
 /// A literal is reported when it reaches a text argument of a display call
-/// (through `if`, `match`, closures, conversions, constants and names bound
-/// in the same function), or when it reads as a sentence, wherever it is.
-/// Not reported: one word or lowercase text that another function returns or a
-/// field holds.
+/// (through `if`, `match`, `+`, `format!`, lists, closures, conversions,
+/// constants and names bound in the same function), or when it reads as a
+/// sentence, wherever it is. Not reported: text that is no sentence (one word,
+/// lowercase or Title Case) when another function returns it, when a field, a
+/// tuple or a mapped list holds it, or when an app function takes it as a plain
+/// string.
 struct AppCopy<'a> {
     parameters: &'a TextParameters,
     /// What the constants, and the names bound in this function, stand for.
     values: Vec<(String, Expr)>,
-    literals: BTreeSet<(usize, String)>,
-    control_keys: Vec<(usize, String)>,
+    /// The literals a display call shows, then those that read as a sentence.
+    shown: BTreeSet<(usize, String)>,
+    sentences: BTreeSet<(usize, String)>,
+    control_keys: Found,
 }
 
 /// The string literals in a macro's tokens, without those in attributes and
@@ -896,6 +914,17 @@ fn token_literals(tokens: TokenStream) -> Vec<syn::LitStr> {
     found
 }
 
+fn macro_args(mac: &syn::Macro) -> syn::Result<Punctuated<Expr, Token![,]>> {
+    mac.parse_body_with(Punctuated::parse_terminated)
+}
+
+/// The line of `text`, and its words.
+fn place(text: &syn::LitStr) -> (usize, String) {
+    let value = text.value();
+    let words: Vec<_> = value.split_whitespace().collect();
+    (text.span().start().line, words.join(" "))
+}
+
 /// `name` or `Type::name`, whatever module comes before.
 fn call_name(function: &Expr) -> Option<String> {
     let Expr::Path(function) = function else {
@@ -915,15 +944,6 @@ fn call_name(function: &Expr) -> Option<String> {
 }
 
 impl AppCopy<'_> {
-    fn report(&mut self, text: &syn::LitStr) {
-        let words = text
-            .value()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.literals.insert((text.span().start().line, words));
-    }
-
     /// Reports the literals `expr` can show.
     fn shown(&mut self, expr: &Expr) {
         match expr {
@@ -932,11 +952,15 @@ impl AppCopy<'_> {
                     self.shown_literal(text);
                 }
             }
-            Expr::Macro(expr) if expr.mac.path.is_ident("format") => {
-                if let Some(text) = token_literals(expr.mac.tokens.clone()).first() {
-                    self.shown_literal(text);
+            Expr::Macro(expr)
+                if expr.mac.path.is_ident("format") || expr.mac.path.is_ident("vec") =>
+            {
+                if let Ok(args) = macro_args(&expr.mac) {
+                    args.iter().for_each(|arg| self.shown(arg));
                 }
             }
+            Expr::Array(expr) => expr.elems.iter().for_each(|text| self.shown(text)),
+            Expr::Assign(expr) => self.shown(&expr.right),
             Expr::Reference(expr) => self.shown(&expr.expr),
             Expr::Paren(expr) => self.shown(&expr.expr),
             Expr::Closure(expr) => self.shown(&expr.body),
@@ -948,6 +972,10 @@ impl AppCopy<'_> {
                 }
             }
             Expr::Match(expr) => expr.arms.iter().for_each(|arm| self.shown(&arm.body)),
+            Expr::Binary(expr) => {
+                self.shown(&expr.left);
+                self.shown(&expr.right);
+            }
             Expr::Call(call) => {
                 if let Some("SharedString::from" | "SharedString::new" | "String::from" | "Some") =
                     call_name(&call.func).as_deref()
@@ -965,14 +993,11 @@ impl AppCopy<'_> {
                 }
             }
             Expr::Path(path) => {
-                for at in 0..self.values.len() {
-                    if path.path.is_ident(&self.values[at].0) {
-                        // Taken out while it is read: `let name = name.into();`.
-                        let taken = Expr::Verbatim(TokenStream::new());
-                        let value = std::mem::replace(&mut self.values[at].1, taken);
-                        self.shown(&value);
-                        self.values[at].1 = value;
-                    }
+                if let Some(at) = bound(&self.values, &path.path) {
+                    // Only what was bound before: `let name = name.into();`.
+                    let later = self.values.split_off(at);
+                    self.shown(&later[0].1);
+                    self.values.extend(later);
                 }
             }
             _ => {}
@@ -983,13 +1008,30 @@ impl AppCopy<'_> {
         let words = strip_placeholders(&text.value());
         if words.contains(char::is_alphabetic) && words.trim_matches([' ', '-', '—']) != "BroScribe"
         {
-            self.report(text);
+            self.shown.insert(place(text));
         }
     }
 
     fn last_shown(&mut self, block: &syn::Block) {
-        if let Some(Stmt::Expr(expr, None)) = block.stmts.last() {
-            self.shown(expr);
+        let outer = self.values.len();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => self.bind(local),
+                Stmt::Expr(expr, None) => self.shown(expr),
+                _ => {}
+            }
+        }
+        self.values.truncate(outer);
+    }
+
+    fn bind(&mut self, local: &syn::Local) {
+        let pat = match &local.pat {
+            Pat::Type(typed) => &typed.pat,
+            pat => pat,
+        };
+        if let (Pat::Ident(name), Some(init)) = (pat, &local.init) {
+            self.values
+                .push((name.ident.to_string(), (*init.expr).clone()));
         }
     }
 
@@ -1000,21 +1042,28 @@ impl AppCopy<'_> {
                 self.shown(arg);
             }
             if CONTROLS.contains(&(name, at)) {
-                ControlKeys(&mut self.control_keys).visit_expr(arg);
+                let (mut label, mut values) = (arg, &self.values[..]);
+                while let Some(at) = variable(label).and_then(|name| bound(values, name)) {
+                    (label, values) = (&values[at].1, &values[..at]);
+                }
+                ControlKeys(&mut self.control_keys).visit_expr(label);
             }
         }
-    }
-
-    /// Reads a function and forgets the names it bound.
-    fn scoped(&mut self, function: impl FnOnce(&mut Self)) {
-        let outer = self.values.len();
-        function(self);
-        self.values.truncate(outer);
     }
 }
 
 impl<'ast> Visit<'ast> for AppCopy<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+
+    /// The constants come first: one can stand below its use.
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        for item in &file.items {
+            if let syn::Item::Const(item) = item {
+                self.visit_item_const(item);
+            }
+        }
+        visit::visit_file(self, file);
+    }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if !test_only(&item.attrs) {
@@ -1030,14 +1079,21 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if !test_only(&item.attrs) {
-            self.scoped(|copy| visit::visit_item_fn(copy, item));
+            visit::visit_item_fn(self, item);
         }
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         if !test_only(&item.attrs) {
-            self.scoped(|copy| visit::visit_impl_item_fn(copy, item));
+            visit::visit_impl_item_fn(self, item);
         }
+    }
+
+    /// Forgets the names bound in the block.
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let outer = self.values.len();
+        visit::visit_block(self, block);
+        self.values.truncate(outer);
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
@@ -1050,14 +1106,7 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
         visit::visit_local(self, local);
-        let pat = match &local.pat {
-            Pat::Type(typed) => &typed.pat,
-            pat => pat,
-        };
-        if let (Pat::Ident(name), Some(init)) = (pat, &local.init) {
-            self.values
-                .push((name.ident.to_string(), (*init.expr).clone()));
-        }
+        self.bind(local);
     }
 
     /// A pattern matches a literal; it never shows it.
@@ -1067,9 +1116,11 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
         }
     }
 
+    /// A comparison reads a literal; `+` joins it to a text.
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
+        let joined = matches!(expr.op, BinOp::Add(_) | BinOp::AddAssign(_));
         for side in [&expr.left, &expr.right] {
-            if !matches!(**side, Expr::Lit(_)) {
+            if joined || !matches!(**side, Expr::Lit(_)) {
                 self.visit_expr(side);
             }
         }
@@ -1112,7 +1163,7 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
         if INPUT_MACROS.contains(&name.as_str()) {
             return;
         }
-        if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
+        if let Ok(args) = macro_args(mac) {
             args.iter().for_each(|arg| self.visit_expr(arg));
         } else {
             for text in token_literals(mac.tokens.clone()) {
@@ -1130,13 +1181,13 @@ impl<'ast> Visit<'ast> for AppCopy<'_> {
             .is_some_and(|word| word.starts_with(char::is_uppercase))
             && words.any(|word| word.starts_with(char::is_lowercase))
         {
-            self.report(text);
+            self.sentences.insert(place(text));
         }
     }
 }
 
 /// Collects the catalogue keys in an expression.
-struct ControlKeys<'a>(&'a mut Vec<(usize, String)>);
+struct ControlKeys<'a>(&'a mut Found);
 
 impl<'ast> Visit<'ast> for ControlKeys<'_> {
     fn visit_path(&mut self, path: &'ast syn::Path) {
@@ -1144,18 +1195,39 @@ impl<'ast> Visit<'ast> for ControlKeys<'_> {
         if let (Some(key), Some(kind)) = (names.next(), names.next())
             && (kind == "Key" || kind == "PluralKey" || kind == "MenuKey")
         {
-            self.0.push((key.span().start().line, key.to_string()));
+            let line = key.span().start().line;
+            self.0.push((line, format!("{kind}::{key}")));
         }
         visit::visit_path(self, path);
     }
 }
 
+/// The variable that `expr` passes on: `label`, `&label` or `label.clone()`.
+fn variable(expr: &Expr) -> Option<&syn::Path> {
+    match expr {
+        Expr::Path(expr) => Some(&expr.path),
+        Expr::Reference(expr) => variable(&expr.expr),
+        Expr::MethodCall(call) if call.args.is_empty() => variable(&call.receiver),
+        _ => None,
+    }
+}
+
+/// Where the name `path` was last bound.
+fn bound(values: &[(String, Expr)], path: &syn::Path) -> Option<usize> {
+    values.iter().rposition(|(name, _)| path.is_ident(name))
+}
+
 type Found = Vec<(usize, String)>;
 
-/// Per app source: the literals and the control keys [`AppCopy`] finds.
-fn app_copy<'a>(
-    sources: impl IntoIterator<Item = &'a (String, String)>,
-) -> Vec<(String, Found, Found)> {
+/// What [`AppCopy`] finds in one app source.
+struct FileCopy {
+    path: String,
+    shown: Found,
+    sentences: Found,
+    control_keys: Found,
+}
+
+fn app_copy<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<FileCopy> {
     let files: Vec<_> = sources
         .into_iter()
         .map(|(path, source)| {
@@ -1174,38 +1246,44 @@ fn app_copy<'a>(
             let mut copy = AppCopy {
                 parameters: &parameters,
                 values: Vec::new(),
-                literals: BTreeSet::new(),
+                shown: BTreeSet::new(),
+                sentences: BTreeSet::new(),
                 control_keys: Vec::new(),
             };
             copy.visit_file(file);
-            (
-                (*path).clone(),
-                copy.literals.into_iter().collect(),
-                copy.control_keys,
-            )
+            FileCopy {
+                path: (*path).clone(),
+                shown: copy.shown.into_iter().collect(),
+                sentences: copy.sentences.into_iter().collect(),
+                control_keys: copy.control_keys,
+            }
         })
         .collect()
 }
 
-static APP_COPY: LazyLock<Vec<(String, Found, Found)>> = LazyLock::new(|| app_copy(shipping()));
+static APP_COPY: LazyLock<Vec<FileCopy>> = LazyLock::new(|| app_copy(shipping()));
 
 #[test]
 fn app_texts_come_from_the_catalogue() {
-    let mut unused: BTreeSet<_> = NOT_CATALOGUE_TEXT.iter().collect();
-    let mut findings = Vec::new();
-    for (path, literals, _) in &*APP_COPY {
-        for (line, words) in literals {
-            let text = (path.as_str(), words.as_str());
-            unused.remove(&text);
-            if !NOT_CATALOGUE_TEXT.contains(&text) {
-                findings.push(format!("{path}:{line}: {words}"));
+    let accepted = [SHOWN_AS_WRITTEN, INTERNAL_SENTENCES];
+    let mut unused: BTreeSet<_> = accepted.concat().into_iter().collect();
+    let mut findings = BTreeSet::new();
+    for copy in &*APP_COPY {
+        let path = &copy.path;
+        for (found, accepted) in [&copy.shown, &copy.sentences].into_iter().zip(accepted) {
+            for (line, words) in found {
+                let text = (path.as_str(), words.as_str());
+                unused.remove(&text);
+                if !accepted.contains(&text) {
+                    findings.insert(format!("{path}:{line}: {words}"));
+                }
             }
         }
     }
     assert!(
         findings.is_empty(),
         "Translate user-facing text through the catalogue.\n{}",
-        findings.join("\n")
+        findings.into_iter().collect::<Vec<_>>().join("\n")
     );
     assert!(unused.is_empty(), "no longer in the app: {unused:?}");
 }
@@ -1216,17 +1294,13 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
         let kit = r#"
             fn design_button(id: impl Into<ElementId>, label: impl Into<SharedString>) {}
             fn section(id: &'static str, title: &'static str) {}
+            fn tabs(id: impl Into<ElementId>, labels: impl IntoIterator<Item = SharedString>) {}
             impl Editor { fn row(&self, row_id: SharedString, name: Option<SharedString>) {} }
         "#;
         let sources = [kit, source].map(|source| ("view.rs".to_owned(), source.to_owned()));
-        let (_, literals, keys) = app_copy(&sources).pop().unwrap();
-        let words = |found: Found| {
-            found
-                .into_iter()
-                .map(|(_, words)| words)
-                .collect::<Vec<_>>()
-        };
-        (words(literals), words(keys))
+        let copy = app_copy(&sources).pop().unwrap();
+        [copy.shown, copy.sentences, copy.control_keys]
+            .map(|found| found.into_iter().map(|(_, words)| words).collect())
     };
     let bad = r#"
         const TITLE: &str = "Title";
@@ -1238,12 +1312,25 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             let tip = match kind { Kind::A => "tip", _ => { "other".into() } };
             button.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
             vec![div().placeholder(hint.unwrap_or("Search"))];
+            button.tooltip_with_action("Find", &Find, Some("FindBar"));
+            Menu::new("Captions").items([MenuItem::action("Show Live", ShowLive)]);
+            MenuItem::os_action("Copy", Copy, OsAction::Copy);
+            div().child("By ".to_owned() + name);
+            div().child("The file changed.");
+            text += " Was removed from this computer";
+            let text = name + "Something went wrong";
+            kit::tabs("pages", ["Overview".into(), "Notes".into()]);
+            div().child(format!("{}: {}", "Speaker", name));
+            div().child({ let label = "Block"; label });
+            div().child(BELOW);
         }
+        const BELOW: &str = "Below";
         fn failure() -> String { "The file changed.".to_owned() }
         fn retry(name: &str) -> String { format!("Couldn't read {name}") }
     "#;
+    let [shown, sentences, _]: [Vec<String>; 3] = found(bad);
     assert_eq!(
-        found(bad).0,
+        shown,
         [
             "Title",
             "Open {name}",
@@ -1255,6 +1342,25 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             "other",
             "tip",
             "Search",
+            "Find",
+            "Captions",
+            "Show Live",
+            "Copy",
+            "By",
+            "The file changed.",
+            "Notes",
+            "Overview",
+            "Speaker",
+            "Block",
+            "Below",
+        ]
+    );
+    assert_eq!(
+        sentences,
+        [
+            "The file changed.",
+            "Was removed from this computer",
+            "Something went wrong",
             "The file changed.",
             "Couldn't read {name}",
         ]
@@ -1267,6 +1373,13 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             kit::design_button("close", i18n::t(Key::CommonClose, cx));
             self.row("row".into(), Some(i18n::t(Key::CommonCancel, cx).into()));
             div().child(format!("{a} / {b}")).child(name.clone());
+            button.tooltip_with_action(i18n::t(Key::CommonSearch, cx), &Find, Some("FindBar"));
+            let label = i18n::t(Key::CommonSave, cx);
+            { let label = "row"; div().id(label); }
+            let label = label.clone();
+            Switch::new("save").accessibility_label(label);
+            kit::wrapping_action("discard", i18n::t(Key::CommonDiscard, cx));
+            self.settings_link("settings", i18n::t(Key::CommonSettings, cx));
             tracing::warn!("Couldn't read the file");
             let failure = CliError::new("io", "Couldn't read the file");
             if text == "The file changed." || text.contains("The file moved") {}
@@ -1275,5 +1388,15 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
         #[cfg(test)]
         fn fixture() { div().child("Test label"); }
     "#;
-    assert_eq!(found(good), (vec![], vec!["CommonClose".to_owned()]));
+    let [shown, sentences, keys]: [Vec<String>; 3] = found(good);
+    assert_eq!((shown, sentences), (vec![], vec![]));
+    assert_eq!(
+        keys,
+        [
+            "Key::CommonClose",
+            "Key::CommonSave",
+            "Key::CommonDiscard",
+            "Key::CommonSettings",
+        ]
+    );
 }
