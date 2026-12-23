@@ -488,6 +488,7 @@ impl Emitter<'_, '_> {
     }
 
     fn emit_silence(&mut self, frames: u64) -> Result<()> {
+        self.sink.lost(frames);
         let mut left = frames;
         while left > 0 {
             let n = left.min(SILENCE_CHUNK) as usize;
@@ -1052,6 +1053,32 @@ mod tests {
             energy(&sink.samples, 440.0, f64::from(rate))
                 > 100.0 * energy(&sink.samples, 880.0, f64::from(rate))
         );
+    }
+
+    /// The checks before raw audio is deleted rely on this report: damaged
+    /// packets count as lost, priming and padding never do.
+    #[test]
+    fn damaged_aac_packets_are_reported_as_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("damaged.m4a");
+        encode_tones(
+            &path,
+            48_000,
+            &[("mic", 440.0, 96_000), ("system", 880.0, 96_000)],
+        );
+        let lost = || {
+            let mut sink = CollectSink::default();
+            crate::decoder_chain()
+                .decode_track(&path, 0, &mut sink)
+                .unwrap();
+            sink.lost
+        };
+        assert_eq!(lost(), 0);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        bytes[mdat + 4_096..mdat + 12_288].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(lost() > 0);
     }
 
     #[test]

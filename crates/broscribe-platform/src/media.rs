@@ -40,6 +40,10 @@ pub trait PcmSink {
     /// (called after `format`), letting sinks pre-reserve output capacity once
     /// instead of repeatedly reallocating during long decodes.
     fn reserve_hint(&mut self, _frames: usize) {}
+    /// `frames` of the silence sent to `samples` stand in for audio the
+    /// decoder could not read or found missing. Codec priming and padding are
+    /// not lost audio.
+    fn lost(&mut self, _frames: u64) {}
     fn samples(&mut self, mono: &[f32]) -> Result<()>;
 }
 
@@ -201,6 +205,10 @@ impl PcmSink for TrackingSink<'_> {
 
     fn reserve_hint(&mut self, frames: usize) {
         self.inner.reserve_hint(frames);
+    }
+
+    fn lost(&mut self, frames: u64) {
+        self.inner.lost(frames);
     }
 
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
