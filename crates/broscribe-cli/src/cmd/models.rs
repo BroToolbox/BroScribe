@@ -292,11 +292,17 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
 }
 
 /// Whether any speaker centroid or person voiceprint of the library was
-/// computed with a model other than `model`.
+/// computed with a model other than `model`. A file that cannot be read may
+/// hold one: the pass runs and reports it.
 fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
     // The meetings a re-embedding covers.
-    for home in lib.meeting_homes(Library::load_meeting_without_segments_at)? {
-        let (_, m) = home?;
+    let Ok(homes) = lib.meeting_homes(Library::load_meeting_without_segments_at) else {
+        return Ok(true);
+    };
+    for home in homes {
+        let Ok((_, m)) = home else {
+            return Ok(true);
+        };
         if m.speakers
             .iter()
             .filter_map(|s| s.centroid.as_ref())
@@ -305,13 +311,15 @@ fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
             return Ok(true);
         }
     }
-    for p in lib.list_people()? {
-        if lib
-            .load_voiceprints(&p.id)?
-            .embeddings
-            .iter()
-            .any(|v| v.model != model)
-        {
+    let (people, skipped) = lib.list_people_with_skipped()?;
+    if !skipped.is_empty() {
+        return Ok(true);
+    }
+    for p in people {
+        let Ok(prints) = lib.load_voiceprints(&p.id) else {
+            return Ok(true);
+        };
+        if prints.embeddings.iter().any(|v| v.model != model) {
             return Ok(true);
         }
     }
@@ -1266,6 +1274,41 @@ mod tests {
             let store = ModelStore::new(&data);
             live_doctor(ctx, registry, &store, &data, "active", profile).unwrap()
         })
+    }
+
+    /// A file that cannot be read may hold voices of the previous model, so
+    /// choosing the same model again runs the pass, which names the file.
+    #[test]
+    fn an_unreadable_file_keeps_the_voice_switch_due() {
+        for file in [
+            "people/p-00000a/person.md",
+            "people/p-00000a/voiceprints.json",
+            "2026/12/example-00000a/meeting.json",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lib = Library::open(tmp.path()).unwrap();
+            let id = broscribe_core::PersonId::parse("p-00000a").unwrap();
+            let person = broscribe_core::schema::Person::new(id, "Ana Example");
+            lib.write(|tx| tx.save_person(&person)).unwrap();
+            assert!(!has_other_embeddings(&lib, "new").unwrap());
+            let file = tmp.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "---\nnot: [valid\n").unwrap();
+            assert!(has_other_embeddings(&lib, "new").unwrap(), "{file:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let folder = file.parent().unwrap();
+                let mode = |mode| {
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(folder, mode).unwrap();
+                };
+                mode(0o000);
+                let due = has_other_embeddings(&lib, "new");
+                mode(0o700);
+                assert!(due.unwrap(), "{folder:?}");
+            }
+        }
     }
 
     #[test]

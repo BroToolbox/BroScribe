@@ -436,7 +436,7 @@ impl WorkerModels {
         source: &crate::audio::TrackSource,
     ) -> Result<Option<Arc<Vec<f32>>>> {
         let path = resolve_confirmation_track_path(lib, meeting, source)?;
-        if !path.is_file() {
+        if !broscribe_core::cleanup::is_file(&path)? {
             if self
                 .decoded_track
                 .as_ref()
@@ -2884,8 +2884,7 @@ fn commit_confirmation(
         return done("no audio to sample: the centroid voiceprint stays".into());
     }
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
-    let current_runs =
-        crate::analyze::speaker_ranges(&crate::analyze::segment_runs(&meeting), shown_speaker);
+    let current_runs = broscribe_core::ops::learnable_speech(&meeting, shown_speaker);
     let rounding = broscribe_core::live_identity::ROUNDING_S;
     let prints: Vec<Voiceprint> = samples
         .iter()
@@ -2980,8 +2979,8 @@ fn save_confirmed_samples(
         if !present {
             vps.embeddings.push(p);
             slots -= 1;
-            n += 1;
         }
+        n += 1;
     }
     // Only retire the fallback if an authorized turn survived both
     // individual sample removals and the profile's size limit.
@@ -2989,11 +2988,13 @@ fn save_confirmed_samples(
         return Ok(("0 voice samples confirmed".into(), None));
     }
     let message = format!("{n} voice samples confirmed");
-    if &vps == before {
-        return Ok((message, None));
-    }
     let target = publication.current_target(meeting)?;
-    // Only a durable evidence change can request a recheck or retention.
+    if &vps == before {
+        // A single clean turn is the audio naming already saved as its
+        // fallback: nothing to learn, and nothing left to keep it for.
+        return Ok((message, target.filter(|_| n > 0)));
+    }
+    // Only a durable evidence change can request a recheck.
     publication.request_recheck(tx, model, target.as_ref())?;
     tx.save_voiceprints(&vps)?;
     let person = tx.library().load_person(&vps.person_id)?;
@@ -3996,6 +3997,235 @@ endpoint = "embeddings"
         let unknown = confirm_stale_reason(&fx.lib, &confirm, &model);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
+    }
+
+    /// The first analysis averages every clean stretch, also music on hold or
+    /// words that turn out to be someone else's. Naming confirms no voice from
+    /// those, not even one an automatic name had saved or a new voice model
+    /// copied. The speaker's own turns still teach their voice.
+    #[test]
+    fn naming_never_confirms_a_voice_without_words() {
+        struct Case {
+            name: &'static str,
+            /// Transcript lines: speaker, start and end.
+            lines: &'static [(u32, f64, f64)],
+            clean: &'static [[f64; 2]],
+            /// The stretches behind the first centroid.
+            learned: &'static [[f32; 2]],
+            switch_model: bool,
+            /// Audio no confirmed sample may hold.
+            foreign: [f32; 2],
+            /// Whether a voice is confirmed at once, and after the queue ran.
+            confirmed: [bool; 2],
+        }
+        let music = Case {
+            name: "two short replies and music on hold",
+            lines: &[(1, 0.0, 1.2), (1, 2.0, 3.2)],
+            clean: &[[0.0, 1.2], [2.0, 3.2], [10.0, 14.0]],
+            learned: &[[10.0, 14.0]],
+            switch_model: false,
+            foreign: [10.0, 14.0],
+            confirmed: [false, false],
+        };
+        let someone_else = Case {
+            name: "a stretch that is mostly someone else's line",
+            lines: &[(1, 0.0, 1.2), (1, 2.0, 3.2), (2, 3.2, 12.0)],
+            clean: &[[0.0, 1.2], [2.0, 6.0]],
+            learned: &[[2.0, 6.0]],
+            foreign: [3.2, 12.0],
+            ..music
+        };
+        let early_word = Case {
+            name: "the next speaker's first word starts early",
+            lines: &[(1, 0.0, 3.8), (2, 3.9, 5.0)],
+            clean: &[[0.0, 4.0]],
+            learned: &[[0.0, 4.0]],
+            foreign: [4.0, 14.0],
+            confirmed: [true, true],
+            ..music
+        };
+        let switched = Case {
+            name: "a new voice model after an automatic name",
+            lines: &[(1, 0.0, 3.0), (1, 5.0, 8.0)],
+            clean: &[[0.0, 3.0], [5.0, 8.0], [10.0, 14.0]],
+            learned: &[[0.0, 3.0], [5.0, 8.0], [10.0, 14.0]],
+            switch_model: true,
+            confirmed: [true, true],
+            ..music
+        };
+        for (case, auto) in [
+            (&music, false),
+            (&music, true),
+            (&someone_else, false),
+            (&someone_else, true),
+            (&early_word, false),
+            (&early_word, true),
+            (&switched, true),
+        ] {
+            let mut fx = Fixture::new();
+            let voices = [
+                (Some(0), 4.0),
+                (None, 1.0),
+                (Some(0), 3.0),
+                (None, 2.0),
+                (Some(1), 4.0),
+            ];
+            let file = fx.wav("hold.wav", &voices);
+            let out =
+                import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+            let id = &out.meeting_id;
+            let [s1, s2] = [1, 2].map(|n| SpeakerId::new(n).unwrap());
+            let person = schema::Person::new(fx.lib.new_person_id(), "Di Example");
+            let model = fx.config.profile.speaker_embedding.clone();
+            ops::with_index(&fx.lib, |tx, index| {
+                let meeting = tx.update_meeting(id, |m| {
+                    let base = m.segments[0].clone();
+                    m.segments.clear();
+                    for (i, &(speaker, start, end)) in case.lines.iter().enumerate() {
+                        m.segments.push(schema::Segment {
+                            id: i as u32,
+                            speaker: Some(SpeakerId::new(speaker)?),
+                            start,
+                            end,
+                            text: format!("Synthetic {i}"),
+                            words: Vec::new(),
+                            ..base.clone()
+                        });
+                    }
+                    m.speaker_mut(s2).unwrap().clean_speech = vec![[6.0, 12.0]];
+                    let sp = m.speaker_mut(s1).unwrap();
+                    sp.clean_speech = case.clean.to_vec();
+                    sp.centroid.as_mut().unwrap().ranges = case.learned.to_vec();
+                    if auto {
+                        sp.assignment = Assignment::Auto;
+                        sp.person_id = Some(person.id.clone());
+                    }
+                    Ok(())
+                })?;
+                index.upsert_meeting(tx, &meeting)?;
+                tx.save_person(&person)?;
+                index.upsert_person(tx, &person)?;
+                if auto {
+                    let weak = ops::weak_sample(&meeting, s1, &person.id)?.unwrap();
+                    tx.upsert_voiceprints(&person.id, vec![weak])?;
+                }
+                if let Some(line) = meeting.segments.get(2) {
+                    let line = [ops::segment_fingerprint(line)];
+                    ops::set_utterance_people(tx, index, id, &line, Some("Bo Example"), &model)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            if case.switch_model {
+                fx.config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+                fx.config.save(fx._tmp.path()).unwrap();
+                let next = FakeModelProvider::default()
+                    .load_embedder(&fx.config.profile.speaker_embedding)
+                    .unwrap();
+                let report = crate::reembed::reembed(&fx.lib, &fx.chain, next.as_ref()).unwrap();
+                assert_eq!(report.voiceprints_added, 1);
+            }
+            let model = fx.config.profile.speaker_embedding.clone();
+            ops::with_index(&fx.lib, |tx, index| {
+                ops::name_speaker(tx, index, id, s1, person.id.as_str(), Vec::new(), &model)
+            })
+            .unwrap();
+            let check = |when: &str, expected: bool| {
+                let name = format!("{}, automatic name: {auto}, {when}", case.name);
+                let prints = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+                let confirmed: Vec<_> = prints
+                    .iter()
+                    .filter(|p| p.strength == Strength::Confirmed)
+                    .flat_map(|p| p.source.audio_ranges())
+                    .collect();
+                assert_eq!(!confirmed.is_empty(), expected, "{name}: {confirmed:?}");
+                let [from, to] = case.foreign;
+                let foreign = |&[a, b]: &[f32; 2]| b.min(to) - a.max(from) > 0.5;
+                assert!(!confirmed.iter().any(foreign), "{name}: {confirmed:?}");
+                let meeting = fx.lib.load_meeting(id).unwrap();
+                let speaker = meeting.speaker(s1).unwrap();
+                assert_eq!(speaker.assignment, Assignment::Confirmed, "{name}");
+                assert_eq!(speaker.person_id.as_ref(), Some(&person.id), "{name}");
+            };
+            check("at once", case.confirmed[0]);
+            let confirm = ConfirmInput {
+                meeting_id: id.clone(),
+                speaker_id: s1,
+                person_id: person.id.clone(),
+                model,
+            };
+            fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
+            run(&fx, &fx._tmp.path().join("cache"));
+            check("after the queue ran", case.confirmed[1]);
+        }
+    }
+
+    /// A folder that cannot be opened now is no deleted recording: the job
+    /// fails and learns the voice on its retry.
+    #[test]
+    #[cfg(unix)]
+    fn a_voice_job_retries_a_recording_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0), (Some(0), 2.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let model = fx.config.profile.speaker_embedding.clone();
+        let named = ops::with_index(&fx.lib, |tx, index| {
+            tx.update_meeting(&out.meeting_id, |m| {
+                let recording = m.recording.as_mut().unwrap();
+                recording.sources = vec![schema::RecordingSource {
+                    path: file.clone(),
+                    track_index: 0,
+                    offset_s: 0.0,
+                    sha256: recording.sha256.clone(),
+                }];
+                Ok(())
+            })?;
+            ops::name_speaker(
+                tx,
+                index,
+                &out.meeting_id,
+                s1,
+                "Di Example",
+                Vec::new(),
+                &model,
+            )
+        })
+        .unwrap();
+        let confirm = ConfirmInput {
+            meeting_id: out.meeting_id.clone(),
+            speaker_id: s1,
+            person_id: named.person_id.clone(),
+            model,
+        };
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
+        let prints = || fx.lib.load_voiceprints(&named.person_id).unwrap();
+        let fallback = prints();
+
+        let folder = |mode| {
+            std::fs::set_permissions(&fx.input, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let cache = fx._tmp.path().join("cache");
+        folder(0o000);
+        let (summary, _) = run(&fx, &cache);
+        let direct = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            models().embedder.as_ref(),
+            &out.meeting_id,
+            s1,
+        );
+        folder(0o700);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(queue.list(CONFIRM_KIND).unwrap()[0].state, JobState::Failed);
+        assert_eq!(direct.map_err(|e| e.code()).unwrap_err(), "io");
+        assert_eq!(prints(), fallback);
+
+        let _ = run(&fx, &cache);
+        assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
+        assert_ne!(prints(), fallback, "the retry learns the turns");
     }
 
     #[test]

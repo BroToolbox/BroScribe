@@ -5801,7 +5801,7 @@
   "review.batch_restore_error": "Impossible de restaurer les voix sélectionnées.",
   "review.batch_partial": "{action} {changed}. Échec de la mise à jour de {count}. {first}",
   "review.name_saved": "{label} · nom enregistré sous {person}.",
-  "review.no_voice": "Aucune voix ajoutée. Cet intervenant n’a pas d’audio.",
+  "review.no_voice": "Aucune voix ajoutée pour le moment.",
   "review.checking": "Vérification des autres intervenants, en commençant par cette réunion.",
   "review.suggestion_changed": "La suggestion a changé. Vérifiez la sélection actuelle et réessayez.",
   "review.cannot_read": "Impossible de lire la voix sélectionnée.",
