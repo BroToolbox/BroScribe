@@ -4690,8 +4690,10 @@ fn measure_disk_use_snapshot(
         transcripts: library.map(|b| b.transcripts_bytes),
         other: library.map(|b| b.other_bytes()),
         largest_meetings: library
-            .zip(Library::open_existing(root).ok())
-            .map(|(b, library)| library.meeting_audio_use(&b.largest_meetings))
+            .and_then(|b| {
+                let index = broscribe_core::index::Index::open_unmigrated(root).ok()?;
+                index.largest_meetings(&b.meeting_audio).ok()
+            })
             .unwrap_or_default(),
         library_free,
         models,

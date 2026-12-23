@@ -12138,6 +12138,9 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
 #[test]
 fn disk_usage_names_the_largest_meetings_only_when_asked() {
     let f = Fixture::new();
+    std::fs::create_dir_all(f.lib()).unwrap();
+    let empty = f.json(&["library", "disk-usage", "--meetings"]);
+    assert_eq!(empty["largest_meetings"], serde_json::json!([]));
     let id = import_one(&f, "synthetic-standup.wav");
     let totals = f.json(&["library", "disk-usage"]);
     assert!(totals.get("largest_meetings").is_none());
@@ -12147,6 +12150,21 @@ fn disk_usage_names_the_largest_meetings_only_when_asked() {
     assert_eq!(largest[0]["id"], id.as_str());
     assert!(largest[0]["title"].is_string());
     assert_eq!(largest[0]["audio_bytes"], totals["audio_bytes"]);
+
+    // More audio beside a record linked from elsewhere names nobody.
+    #[cfg(unix)]
+    {
+        let stray = f.lib().join("2026/01/2026-01-01-0900-stray-ffffff");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("audio.wav"), vec![0; 5_000_000]).unwrap();
+        let elsewhere = f.tmp.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"id":"m-ffffff","title":"Elsewhere"}"#).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, stray.join("meeting.json")).unwrap();
+        let after = f.json(&["library", "disk-usage", "--meetings"]);
+        assert_eq!(after["largest_meetings"], named["largest_meetings"]);
+        let audio = |report: &Value| report["audio_bytes"].as_u64().unwrap();
+        assert_eq!(audio(&after), audio(&named) + 5_000_000);
+    }
 }
 
 #[test]

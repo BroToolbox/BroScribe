@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
@@ -212,6 +213,15 @@ pub struct MeetingRowDetails {
     pub short_voice_count: Option<u32>,
     /// Includes a retained summary that is now out of date.
     pub has_summary: bool,
+}
+
+/// A meeting and the bytes of its audio in the library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MeetingAudioUse {
+    pub id: MeetingId,
+    pub title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+    pub audio_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1070,6 +1080,34 @@ impl Index {
             return crate::Library::open_existing(&self.lib_root).map(Some);
         }
         Ok(None)
+    }
+
+    /// The ten meetings with the most audio, largest first, of the folders in
+    /// [`crate::fsutil::LibraryBreakdown::meeting_audio`]. A folder that isn't
+    /// the home of an indexed meeting is passed over; no record is read.
+    pub fn largest_meetings(&self, folders: &[(PathBuf, u64)]) -> Result<Vec<MeetingAudioUse>> {
+        let mut folders: Vec<_> = folders.iter().collect();
+        folders.sort_by(|(a, a_bytes), (b, b_bytes)| b_bytes.cmp(a_bytes).then_with(|| a.cmp(b)));
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title, started_at FROM meetings WHERE dir = ?1")
+            .map_err(db)?;
+        let mut largest = Vec::new();
+        for (dir, audio_bytes) in folders {
+            let mut rows = stmt.query([super::slashed(dir)]).map_err(db)?;
+            if let Some(row) = rows.next().map_err(db)? {
+                largest.push(MeetingAudioUse {
+                    id: meeting_id(&row.get::<_, String>(0).map_err(db)?)?,
+                    title: row.get(1).map_err(db)?,
+                    started_at: timestamp(&row.get::<_, String>(2).map_err(db)?)?,
+                    audio_bytes: *audio_bytes,
+                });
+            }
+            if largest.len() == 10 {
+                break;
+            }
+        }
+        Ok(largest)
     }
 
     /// Fetch picker labels in one pass, without building review evidence,

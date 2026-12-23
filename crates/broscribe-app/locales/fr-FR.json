@@ -4629,7 +4629,7 @@
   "settings.storage.disk_models_same_only": "Modèles\u00a0: {models}",
   "settings.storage.disk_models_separate": "Modèles\u00a0: {models} · {free}",
   "settings.storage.largest_heading": "Réunions qui occupent le plus d’espace",
-  "settings.storage.largest_note": "Les tailles sont celles de l’audio conservé dans la bibliothèque. Pour libérer de l’espace, ouvrez une réunion et supprimez son enregistrement, ou choisissez ci-dessous combien de temps conserver les enregistrements.",
+  "settings.storage.largest_note": "Les tailles comptent l’audio et la vidéo du dossier de chaque réunion. Ouvrez une réunion pour voir ce qui peut être supprimé.",
   "settings.storage.handling_heading": "Enregistrements importés",
   "settings.storage.handling_copy": "Copier dans la bibliothèque",
   "settings.storage.handling_copy_detail": "L’original reste en place\u00a0; la bibliothèque garde une copie.",

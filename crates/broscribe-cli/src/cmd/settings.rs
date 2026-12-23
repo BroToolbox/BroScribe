@@ -823,9 +823,10 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>, meetings: bool) -> Result<()> {
     // Unknown counts as separate: never one denominator for two volumes.
     let models_same_volume = broscribe_platform::same_volume(&path, &models).unwrap_or(false);
     let library_total_bytes = breakdown.library_total_bytes();
-    let largest = if meetings {
-        ctx.library_existing(&config)?
-            .meeting_audio_use(&breakdown.largest_meetings)
+    // An empty library has no index to ask.
+    let largest = if meetings && !breakdown.meeting_audio.is_empty() {
+        broscribe_core::index::Index::open_unmigrated(&path)?
+            .largest_meetings(&breakdown.meeting_audio)?
     } else {
         Vec::new()
     };
@@ -1190,15 +1191,13 @@ mod tests {
         let breakdown = library_breakdown(&root, &models, never).unwrap();
         assert_eq!(breakdown.all_bytes, 8769);
         assert_eq!(breakdown.audio_bytes, 3010);
-        // A meeting counts the audio of its subfolders, largest first.
+        // A meeting counts the audio of its subfolders.
+        let mut by_meeting = breakdown.meeting_audio.clone();
+        by_meeting.sort();
         assert_eq!(
-            breakdown.largest_meetings,
-            [("04/m-0000cc", 2000), ("03/m-0000aa", 1010)].map(|(dir, bytes)| (
-                broscribe_core::fsutil::stable_path(&root)
-                    .join("2026")
-                    .join(dir),
-                bytes
-            ))
+            by_meeting,
+            [("2026/03/m-0000aa", 1010), ("2026/04/m-0000cc", 2000)]
+                .map(|(dir, bytes)| (dir.into(), bytes))
         );
         assert_eq!(breakdown.transcripts_bytes, 630);
         assert_eq!(breakdown.nested_models_bytes, 5000);

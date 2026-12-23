@@ -643,12 +643,10 @@ pub struct LibraryBreakdown {
     pub nested_models_bytes: u64,
     /// The models folder is inside the library: the walk counted it.
     pub models_nested: bool,
-    /// The meeting folders that hold the most audio, with its bytes, largest
-    /// first. A meeting whose recording stays outside the library has none.
-    pub largest_meetings: Vec<(PathBuf, u64)>,
+    /// Each folder in a month folder that holds audio, from the library root,
+    /// with its bytes. A recording kept outside the library counts nothing.
+    pub meeting_audio: Vec<(PathBuf, u64)>,
 }
-
-const LARGEST_MEETINGS: usize = 10;
 
 impl LibraryBreakdown {
     /// The library's own files: everything but a nested models folder.
@@ -715,8 +713,6 @@ pub fn library_breakdown(
         },
         None,
     )];
-    // Each meeting folder and its audio; `dirs` carries a folder's place here.
-    let mut meetings: Vec<(PathBuf, u64)> = Vec::new();
     while let Some((dir, area, meeting)) = dirs.pop() {
         cancelled()?;
         let entries = match fs::read_dir(&dir) {
@@ -771,8 +767,9 @@ pub fn library_breakdown(
                     && area == BreakdownArea::Meetings
                     && child == BreakdownArea::Meetings
                 {
-                    meeting = Some(meetings.len());
-                    meetings.push((path.clone(), 0));
+                    meeting = Some(out.meeting_audio.len());
+                    let relative = path.strip_prefix(&root).unwrap_or(&path);
+                    out.meeting_audio.push((relative.to_owned(), 0));
                 }
                 dirs.push((path, child, meeting));
                 continue;
@@ -796,7 +793,7 @@ pub fn library_breakdown(
                 &mut out.transcripts_bytes
             } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
                 if let Some(ix) = meeting {
-                    let (_, audio) = &mut meetings[ix];
+                    let (_, audio) = &mut out.meeting_audio[ix];
                     *audio = audio.saturating_add(bytes);
                 }
                 &mut out.audio_bytes
@@ -806,10 +803,7 @@ pub fn library_breakdown(
             *slot = slot.saturating_add(bytes);
         }
     }
-    meetings.retain(|(_, audio)| *audio > 0);
-    meetings.sort_by(|(a, a_audio), (b, b_audio)| b_audio.cmp(a_audio).then_with(|| a.cmp(b)));
-    meetings.truncate(LARGEST_MEETINGS);
-    out.largest_meetings = meetings;
+    out.meeting_audio.retain(|(_, audio)| *audio > 0);
     Ok(out)
 }
 

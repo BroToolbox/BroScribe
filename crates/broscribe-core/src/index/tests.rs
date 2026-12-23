@@ -173,6 +173,35 @@ fn reader(lib: &Library) -> Index {
 }
 
 #[test]
+fn a_removed_meeting_leaves_its_place_among_the_largest_to_the_next() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut folders = Vec::new();
+    crate::ops::with_index(&lib, |tx, index| {
+        for n in 0..12_u32 {
+            let started = ts(&format!("2026-11-{:02}T10:00:00Z", n + 1));
+            let meeting = Meeting::new(mid(&format!("m-0000{n:02}")), Source::Recording, started);
+            let dir = tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+            let dir = dir.strip_prefix(lib.root()).unwrap().to_owned();
+            // A copy of the folder has the ID, but it is nobody's home.
+            folders.push((dir.with_extension("copy"), 5000));
+            folders.push((dir, u64::from(n)));
+        }
+        index.remove_meeting(tx, &mid("m-000011"))
+    })
+    .unwrap();
+    let largest = reader(&lib).largest_meetings(&folders).unwrap();
+    let largest: Vec<_> = largest
+        .iter()
+        .map(|meeting| (meeting.id.as_str().to_owned(), meeting.audio_bytes))
+        .collect();
+    let expected = (1..=10_u64).rev().map(|n| (format!("m-0000{n:02}"), n));
+    assert!(largest.iter().cloned().eq(expected), "{largest:?}");
+}
+
+#[test]
 fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
     let tmp = TempDir::new().unwrap();
     let lib = Library::open(tmp.path()).unwrap();

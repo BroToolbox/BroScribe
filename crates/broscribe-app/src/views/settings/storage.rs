@@ -23,7 +23,7 @@ pub(super) struct DiskUseSnapshot {
     pub models: Option<u64>,
     pub models_free: Option<u64>,
     pub models_same_volume: Option<bool>,
-    pub largest_meetings: Vec<broscribe_core::library::MeetingAudioUse>,
+    pub largest_meetings: Vec<broscribe_core::index::MeetingAudioUse>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1487,7 +1487,7 @@ mod tests {
         visual.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.disk_use.as_mut().unwrap().largest_meetings =
-                    vec![broscribe_core::library::MeetingAudioUse {
+                    vec![broscribe_core::index::MeetingAudioUse {
                         id: id.clone(),
                         title: Some("Synthetic planning".into()),
                         started_at: "2026-03-02T10:00:00+00:00".parse().unwrap(),
