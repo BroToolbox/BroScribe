@@ -3,7 +3,7 @@ use crate::ui::a11y_tree::draw_and_read;
 use crate::ui::kit::dialog_gate::{click, draw};
 use broscribe_core::config::ReadingSize;
 use broscribe_core::ops::playback_cache_path;
-use broscribe_core::schema::{Meeting, RecordingState, Source, VoiceprintSource};
+use broscribe_core::schema::{Meeting, ProcessingStatus, RecordingState, Source, VoiceprintSource};
 use broscribe_platform::fakes::{FakeAudioPlayer, FakeMicCapture, FakePaths, FakeSystemInfo};
 use gpui::component::Root;
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
@@ -1856,6 +1856,19 @@ fn self_profile_voice_dialog_cancels_and_returns_keyboard_focus(cx: &mut TestApp
     me.is_self = true;
     let other = Person::new(PersonId::random(), "Robin Fiction");
     save_people(&lib, &[&me, &other]);
+    // A draft of a recording still running is not offered as a saved meeting.
+    let mut draft = Meeting::new(
+        MeetingId::random(),
+        Source::Recording,
+        broscribe_core::schema::now(),
+    );
+    draft.processing.status = ProcessingStatus::Provisional;
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&draft)?;
+        tx.save_meeting(&draft)?;
+        index.upsert_meeting(tx, &draft)
+    })
+    .unwrap();
     let app = state(dir.path(), lib, dir.path().join("unused"), cx);
     let (people, window) = mounted(&app, cx);
     cx.run_until_parked();
