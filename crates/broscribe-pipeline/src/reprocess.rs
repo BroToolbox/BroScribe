@@ -32,7 +32,7 @@
 //!   changes the text, so its corrections are usually dropped. Speaker
 //!   identity never depends on them.
 //! - Whisper-style runtimes decode each language span in its language and get
-//!   hotwords (attendees, known people, configured terms).
+//!   hotwords (configured terms, attendees, known people).
 //! - A requested language ([`ReprocessOptions::language`]) replaces the saved
 //!   spans for recognition; the commit that publishes the transcript saves it.
 //!
@@ -68,7 +68,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
-use crate::audio::{TrackSource, meeting_tracks};
+use crate::audio::{CheckedFiles, TrackSource, decode_meeting_track, meeting_tracks};
 use crate::enrich::remap_speakers;
 use crate::finish::finish_meeting;
 use crate::import::ImportModels;
@@ -354,7 +354,12 @@ fn run_input(
         progress: env.progress,
         execution: env.execution,
     };
-    let run = |loaded| {
+    // A replaced file is refused before any model is loaded.
+    let mut checked = CheckedFiles::default();
+    for source in meeting_tracks(&meeting) {
+        checked.check_track(&source)?;
+    }
+    let mut run = |loaded| {
         reprocess_published(
             &env,
             loaded,
@@ -366,6 +371,7 @@ fn run_input(
             lease,
             input.search_confirmation.as_deref().unwrap_or_default(),
             cancelled,
+            &mut checked,
         )
     };
     match (meeting.import_kind, input.asr_only, cache) {
@@ -469,9 +475,10 @@ pub fn profile_named(active: &Profile, name: Option<&str>) -> Result<Profile> {
     }
 }
 
-/// Recognition hints for a meeting: its attendees, known people (names and
-/// aliases), the configured terms and the meeting's own, in that priority,
-/// without duplicates. Other audio gets only the configured and local terms.
+/// Recognition hints for a meeting: the configured terms (the Word list) and
+/// the meeting's own, its attendees, then known people (names and aliases),
+/// without duplicates. A model that takes only so many keeps the first ones.
+/// Other audio gets only the configured and local terms.
 pub fn hotwords(lib: &Library, env_terms: &[String], meeting: &Meeting) -> Result<Vec<String>> {
     if meeting.import_kind == ImportKind::OtherAudio {
         return collect_hotwords(std::iter::empty(), None, env_terms, &meeting.hotwords);
@@ -483,8 +490,8 @@ pub fn hotwords(lib: &Library, env_terms: &[String], meeting: &Meeting) -> Resul
     collect_hotwords(attendees, Some(lib), env_terms, &meeting.hotwords)
 }
 
-/// [`hotwords`] for audio that is not (yet) a meeting: known people (when
-/// a library exists) and the configured terms.
+/// [`hotwords`] for audio that is not (yet) a meeting: the configured terms
+/// and known people (when a library exists).
 pub fn library_hotwords(lib: Option<&Library>, env_terms: &[String]) -> Result<Vec<String>> {
     collect_hotwords(std::iter::empty(), lib, env_terms, &[])
 }
@@ -503,6 +510,9 @@ fn collect_hotwords<'a>(
             out.push(t.to_owned());
         }
     };
+    for t in env_terms.iter().chain(meeting_terms) {
+        push(t);
+    }
     attendees.for_each(&mut push);
     if let Some(lib) = lib {
         for p in lib.list_people()? {
@@ -511,9 +521,6 @@ fn collect_hotwords<'a>(
                 push(a);
             }
         }
-    }
-    for t in env_terms.iter().chain(meeting_terms) {
-        push(t);
     }
     Ok(out)
 }
@@ -584,30 +591,34 @@ fn transcribe_tracks(
     asr: &dyn Asr,
     meeting: &Meeting,
     sources: &[TrackSource],
+    checked: &mut CheckedFiles,
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
     let mut tracks = Vec::with_capacity(sources.len());
     for source in sources {
-        let samples = crate::audio::decode_meeting_track(env.lib, env.decoders, meeting, source)?;
+        let samples = decode_meeting_track(env.lib, env.decoders, meeting, source, checked)?;
+        // As in the full analysis: speech from before the meeting is never
+        // recognised, since text without word times could not be cut later.
+        let offset = source.offset_s.max(0.0);
+        let frames = multitrack::offset_frames(source.offset_s)?;
+        let (skip, _) = multitrack::placement(frames, samples.len());
         let languages: Vec<_> = meeting
             .languages
             .iter()
             .map(|l| LanguageSpan {
                 lang: l.lang.clone(),
-                from_s: l.from_s - source.offset_s,
-                to_s: l.to_s - source.offset_s,
+                from_s: l.from_s - offset,
+                to_s: l.to_s - offset,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples, vad, asr, &languages)?;
+        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages)?;
         for (range, words, _) in &mut regions {
-            range.0 = (range.0 + source.offset_s).max(0.0);
-            range.1 += source.offset_s;
-            for word in words.iter_mut() {
-                word.start = (word.start + source.offset_s).max(0.0);
-                word.end += source.offset_s;
+            range.0 += offset;
+            range.1 += offset;
+            for word in words {
+                word.start += offset;
+                word.end += offset;
             }
-            words.retain(|word| word.end > word.start);
         }
-        regions.retain(|(range, _, _)| range.1 > range.0);
         tracks.push((source.track.clone(), regions));
     }
     Ok(tracks)
@@ -641,13 +652,26 @@ pub(crate) fn reprocess(
         REPROCESS_KIND,
         &what,
         &AtomicBool::new(false),
-        |lease| reprocess_published(env, models.into(), meeting_id, opts, lease, "", None),
+        |lease| {
+            let checked = &mut CheckedFiles::default();
+            reprocess_published(
+                env,
+                models.into(),
+                meeting_id,
+                opts,
+                lease,
+                "",
+                None,
+                checked,
+            )
+        },
     )?
     .ok_or_else(|| Error::LibraryBusy(format!("{meeting_id} (a worker took its reprocessing)")))
 }
 
 /// Reprocessing published through `lease`'s checked commit; nothing is
 /// written once `cancelled` is set.
+#[allow(clippy::too_many_arguments)]
 fn reprocess_published(
     env: &Env<'_>,
     mut models: ImportModels<'_>,
@@ -656,6 +680,7 @@ fn reprocess_published(
     lease: &LeaseHandle,
     search_confirmation: &str,
     cancelled: Option<&AtomicBool>,
+    checked: &mut CheckedFiles,
 ) -> Result<ReprocessOutcome> {
     let interrupted = || {
         cancelled
@@ -716,7 +741,8 @@ fn reprocess_published(
         "{meeting_id}: analyzing stored recording tracks"
     ));
     if opts.asr_only || speaker_model.is_none() {
-        let regions = transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources)?;
+        let regions =
+            transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources, checked)?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
@@ -880,6 +906,7 @@ fn reprocess_published(
             setup,
             handling,
             me.as_ref(),
+            |i, _| decode_meeting_track(env.lib, env.decoders, &meeting, &sources[i], checked),
             |idx, samples, _, _| {
                 if has_captions {
                     staged[idx] = Some(multitrack::StagedTrackPcm::write(
@@ -1620,13 +1647,149 @@ mod tests {
         Action, ActionStatus, Enrichment, Person, Segment, StatusSource, enrichment_item_id, now,
     };
     use broscribe_core::{SpeakerId, ops};
+    use broscribe_models::AsrOutput;
+    use broscribe_models::fakes::ToneEmbedder;
+    use broscribe_platform::DecoderChain;
 
     use super::*;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{Fixture, models};
+    use crate::testutil::{Fixture, ReplacedOnRead, models};
 
     fn sid(n: u32) -> SpeakerId {
         SpeakerId::new(n).unwrap()
+    }
+
+    #[test]
+    fn a_replaced_reference_file_is_never_transcribed_again() {
+        let mut fx = Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
+        let original = std::fs::read(&file).unwrap();
+        let same = fx.input.join("same.wav");
+        std::fs::copy(&file, &same).unwrap();
+        let options = ImportOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &file, &options)
+            .unwrap()
+            .meeting_id;
+        for asr_only in [false, true] {
+            let run = |fx: &Fixture| {
+                let options = ReprocessOptions { asr_only };
+                reprocess(&fx.env(), &mut models(), &id, options)
+            };
+            let before = fx.lib.load_meeting(&id).unwrap();
+            std::fs::copy(&other, &file).unwrap();
+            let replaced = run(&fx).unwrap_err();
+            std::fs::write(&file, &original).unwrap();
+            let replacing = |with: &std::path::Path| {
+                DecoderChain::new(vec![Box::new(ReplacedOnRead(with.to_owned()))])
+            };
+            let chain = std::mem::replace(&mut fx.chain, replacing(&other));
+            let while_reading = run(&fx).unwrap_err();
+            for error in [replaced, while_reading] {
+                assert!(ops::is_recording_changed(&error), "{error}");
+            }
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+            // The same bytes put back, or saved again during the read.
+            std::fs::write(&file, &original).unwrap();
+            fx.chain = replacing(&same);
+            run(&fx).unwrap();
+            fx.chain = chain;
+        }
+    }
+
+    /// Hears one word per second, the language and the voice, without times.
+    struct UntimedAsr;
+    impl Asr for UntimedAsr {
+        fn accepts_hotwords(&self) -> bool {
+            false
+        }
+        fn transcribe(&self, audio: &[f32]) -> Result<AsrOutput> {
+            self.transcribe_with(audio, None)
+        }
+        fn transcribe_with(&self, audio: &[f32], lang: Option<&str>) -> Result<AsrOutput> {
+            let word = |second: &[f32]| {
+                let early = ToneEmbedder::dominant_frequency(second) < 300.0;
+                let voice = if early { "early" } else { "late" };
+                format!("{}-{voice}", lang.unwrap_or("none"))
+            };
+            Ok(AsrOutput {
+                text: audio.chunks(16_000).map(word).collect::<Vec<_>>().join(" "),
+                tokens: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn asr_only_never_restores_speech_from_before_the_meeting() {
+        let fx = Fixture::new();
+        // One stretch of speech: four seconds before the meeting, four in it.
+        let file = fx.wav("early.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let manifest = crate::manifest::parse(
+            &serde_json::json!({"format": crate::manifest::FORMAT, "version": 2, "meetings": [
+                {"sources": [{"path": file, "role": "participant", "offset_s": -4.0}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let options = crate::batch::BatchOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let mut set = models();
+        crate::batch::import_manifest(&fx.env(), &mut set, &manifest, &options).unwrap();
+        let dir = fx.lib.list_meeting_dirs().unwrap().remove(0);
+        let id = fx.lib.load_meeting_at(&dir).unwrap().id;
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.languages = vec![LanguageSpan {
+                        lang: "pt".into(),
+                        from_s: 2.0,
+                        to_s: 4.0,
+                    }];
+                    Ok(())
+                })
+            })
+            .unwrap();
+        set.asr = Box::new(UntimedAsr);
+        let options = ReprocessOptions { asr_only: true };
+        reprocess(&fx.env(), &mut set, &id, options).unwrap();
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let text: Vec<_> = meeting.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text.join(" "), "none-late none-late pt-late pt-late");
+        assert!(
+            meeting
+                .segments
+                .iter()
+                .all(|s| s.start >= 0.0 && s.end <= 4.0)
+        );
+    }
+
+    #[test]
+    fn recognition_hints_start_with_the_word_list_then_this_meeting() {
+        let fx = Fixture::new();
+        fx.lib
+            .write(|tx| {
+                for name in ["Bea Example", "Ana Example"] {
+                    tx.save_person(&Person::new(tx.library().new_person_id(), name))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let id = fx.lib.new_meeting_id().unwrap();
+        let mut meeting = Meeting::new(id, broscribe_core::schema::Source::Import, now());
+        meeting.participants = serde_json::from_value(serde_json::json!([
+            {"name": "Ana Example", "source": "manifest"}
+        ]))
+        .unwrap();
+        meeting.hotwords = vec!["Saved term".into()];
+        assert_eq!(
+            hotwords(&fx.lib, &["Listed term".into()], &meeting).unwrap(),
+            ["Listed term", "Saved term", "Ana Example", "Bea Example"]
+        );
     }
 
     fn swap(s: SpeakerId) -> SpeakerId {
@@ -2677,6 +2840,21 @@ mod tests {
         // The skipped run closed its reserved job.
         let queue = broscribe_core::queue::Queue::open(fx.lib.root()).unwrap();
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+        // Nor does a referenced file that another recording replaced.
+        let file = fx.wav("call.wav", &[(Some(1), 3.0)]);
+        let options = ImportOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &file, &options)
+            .unwrap()
+            .meeting_id;
+        fx.wav("call.wav", &[(Some(2), 3.0)]);
+        let idle = AtomicBool::new(false);
+        let error =
+            run_reprocess_interactive(&fx.env(), &id, None, false, &MissingModels, &idle, None)
+                .unwrap_err();
+        assert!(ops::is_recording_changed(&error), "{error}");
     }
 
     #[test]
@@ -3397,6 +3575,7 @@ mod tests {
                 &holder,
                 "",
                 None,
+                &mut CheckedFiles::default(),
             )
             .unwrap_err();
             assert_eq!(err.code(), "lease_lost");
