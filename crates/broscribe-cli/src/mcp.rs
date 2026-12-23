@@ -4986,6 +4986,56 @@ mod tests {
         );
     }
 
+    /// Edit previews wait for a running edit without holding up the
+    /// connection: other requests are answered and a waiting preview can be
+    /// cancelled.
+    #[test]
+    fn edit_previews_waiting_for_an_edit_leave_the_connection_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let (server, requests) = Server::new(&deps, lib, tmp.path().join("data"));
+        // As an edit does while it waits for the library.
+        let history = Arc::clone(&server.edit_history);
+        let (held_tx, held) = std_mpsc::channel();
+        let (release, release_rx) = std_mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _edit = history.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held.recv_timeout(BARRIER).expect("an edit is running");
+        serve_script(&deps, server, requests, move |mut c| async move {
+            let preview = json!({ "edit": {
+                "action": "remove_sample", "person": "Ana Example", "sample_id": "vp-synthetic",
+            }});
+            c.call(1, "edit_meeting_session", preview.clone()).await;
+            c.call(
+                2,
+                "edit_meeting_session",
+                json!({ "edit": { "action": "unconfirm", "meeting": id.as_str(), "speaker": "S1" } }),
+            )
+            .await;
+            c.cancel(1).await;
+            c.call(3, "get_meeting", json!({ "meeting_id": id.as_str() }))
+                .await;
+            c.ok(3).await;
+            release.send(()).unwrap();
+            // S1 has no confirmed name to withdraw: any answer will do.
+            c.answer(2).await;
+            assert!(
+                !c.seen
+                    .iter()
+                    .any(|m| m["id"] == 1 && m.get("method").is_none()),
+                "a cancelled preview is never answered: {:?}",
+                c.seen
+            );
+        });
+        holder.join().unwrap();
+    }
+
     /// A forget still running when its connection ends purges every cached
     /// photo of the person. The client goes away once the forget's blocking
     /// work ended, and that work returns only after the server's teardown

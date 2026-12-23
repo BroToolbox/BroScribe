@@ -181,63 +181,34 @@ impl Server {
                 revision,
                 confirm: false,
             } => {
-                let (can_undo, can_redo) = self
-                    .edit_history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .status();
-                let res = async {
-                    let mid = meeting_id(&meeting)?;
-                    let sid = speaker_id(&speaker)?;
+                let preview = move |lib: &Library| {
                     let fence = fence.map(|f| ops::SpeakerFence {
                         speaker_namespace: f.speaker_namespace,
                         grouping_revision: f.grouping_revision,
                     });
-                    self.gated(&ctx, move |lib, _| {
-                        let preview = ops::check_unconfirm_request(
-                            &lib,
-                            &mid,
-                            sid,
-                            person.as_deref(),
-                            fence.as_ref(),
-                            revision.as_deref(),
-                        )?;
-                        let mut value = crate::to_value(&preview)?;
-                        value["preview"] = json!(true);
-                        Ok(json!({
-                            "result": value,
-                            "can_undo": can_undo,
-                            "can_redo": can_redo,
-                        }))
-                    })
-                    .await
-                }
-                .await;
-                return reply_value(res);
+                    let preview = ops::check_unconfirm_request(
+                        lib,
+                        &meeting_id(&meeting)?,
+                        speaker_id(&speaker)?,
+                        person.as_deref(),
+                        fence.as_ref(),
+                        revision.as_deref(),
+                    )?;
+                    let mut value = crate::to_value(&preview)?;
+                    value["preview"] = json!(true);
+                    Ok(value)
+                };
+                return self.session_preview(&ctx, preview).await;
             }
             SessionEdit::RemoveSample {
                 person,
                 sample_id,
                 confirm: false,
             } => {
-                let (can_undo, can_redo) = self
-                    .edit_history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .status();
-                let res = self
-                    .gated(&ctx, move |lib, _| {
-                        let preview = crate::cmd::identity_checks::remove_sample_preview(
-                            &lib, &person, &sample_id,
-                        )?;
-                        Ok(json!({
-                            "result": preview,
-                            "can_undo": can_undo,
-                            "can_redo": can_redo,
-                        }))
-                    })
-                    .await;
-                return reply_value(res);
+                let preview = move |lib: &Library| {
+                    crate::cmd::identity_checks::remove_sample_preview(lib, &person, &sample_id)
+                };
+                return self.session_preview(&ctx, preview).await;
             }
             SessionEdit::Unconfirm {
                 meeting,
@@ -331,5 +302,29 @@ impl Server {
             Some(payload.to_string()),
         )
         .await
+    }
+}
+
+impl Server {
+    /// A read-only preview beside the session's Undo and Redo state. A
+    /// running edit holds the history while it waits for the library, so its
+    /// lock is taken off the protocol thread and released before the preview
+    /// reads anything.
+    async fn session_preview(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        preview: impl FnOnce(&Library) -> Result<Value> + Send + 'static,
+    ) -> CallToolResult {
+        let history = Arc::clone(&self.edit_history);
+        let cancel = Cancel::of(ctx);
+        let result = self.gated(ctx, move |lib, _| {
+            let (can_undo, can_redo) = history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .status();
+            cancel.check()?;
+            Ok(json!({ "result": preview(&lib)?, "can_undo": can_undo, "can_redo": can_redo }))
+        });
+        reply_value(result.await)
     }
 }
