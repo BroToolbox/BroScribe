@@ -3530,29 +3530,30 @@ mod tests {
             view.import_details = true;
             cx.notify();
         });
-        crate::ui::kit::assert_tab_region_at_both_sizes(
-            visual,
-            "Filter tokens",
-            "library-filter-tokens",
-            &[
-                "Remove filter Tag",
-                "Remove filter Source",
-                "Remove filter No summary",
-            ],
-        );
-        crate::ui::kit::assert_tab_region_at_both_sizes(
-            visual,
-            "Imports",
-            "library-import-run-list",
-            &["Dismiss"],
-        );
         // Cramped, the page itself scrolls and still reveals every control.
-        crate::ui::kit::assert_tab_region_at_both_sizes(
-            visual,
-            "Meetings page",
-            "library",
-            &["Import meeting…", "Meetings"],
-        );
+        for size in [
+            broscribe_core::config::ReadingSize::Standard,
+            broscribe_core::config::ReadingSize::Largest,
+        ] {
+            crate::ui::kit::use_text_size(visual, size);
+            crate::ui::kit::assert_tab_regions(
+                visual,
+                &format!("Meetings page at {size:?}"),
+                &[
+                    "library-filter-tokens",
+                    "library-import-run-list",
+                    "library",
+                ],
+                &[
+                    "Remove filter Tag",
+                    "Remove filter Source",
+                    "Remove filter No summary",
+                    "Dismiss",
+                    "Import meeting…",
+                    "Meetings",
+                ],
+            );
+        }
     }
 
     /// Round 13: the filter popover's fields scroll in two thirds of the
