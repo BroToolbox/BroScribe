@@ -339,14 +339,34 @@ pub struct PersonMeetingCandidate {
 /// Turns user text into a safe FTS5 query: each whitespace-separated term is
 /// quoted (inner `"` doubled) and the terms are joined by `AND`, so operators,
 /// `*`, `-`, `^`, column filters and parentheses are plain text. Terms without
-/// a letter or digit are dropped; `None` when nothing is left.
+/// a letter or digit are dropped; `None` when nothing is left. The
+/// [`open_word`] also matches the longer words it starts.
 pub fn fts_query(text: &str) -> Option<String> {
-    let terms: Vec<String> = text
+    fts_terms(text, open_word(text).is_some())
+}
+
+/// [`fts_query`] of part of a text; `open`: it ends with the [`open_word`].
+pub(super) fn fts_terms(text: &str, open: bool) -> Option<String> {
+    let mut terms: Vec<String> = text
         .split_whitespace()
         .filter(|t| t.chars().any(char::is_alphanumeric))
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
+    if open && let Some(last) = terms.last_mut() {
+        // Alone, the prefix would weigh every word it starts alike; the
+        // exact term adds its own score and so usually ranks first.
+        *last = format!("({last} OR {last} *)");
+    }
     (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+/// The last word of `text` when it may still be being typed: three or more
+/// letters or digits. A quote, `*` or other mark after it ends the word, and
+/// words in quotes always match whole.
+pub(super) fn open_word(text: &str) -> Option<&str> {
+    let mut words = text.trim_end().rsplit(|c: char| !c.is_alphanumeric());
+    let word = words.next()?;
+    (word.chars().count() >= 3 && text.matches('"').count().is_multiple_of(2)).then_some(word)
 }
 
 /// SQL display name of person alias `p` (NULL when unnamed), as
@@ -2176,7 +2196,8 @@ impl Index {
             .map_err(db)
     }
 
-    /// Searches the name, aliases, emails, company and role of indexed people.
+    /// Searches the name, aliases, emails, company and role of indexed people
+    /// by whole folded words, the [`open_word`] as the start of one.
     /// Each folded word must appear in at least one field. Returns only display fields.
     pub fn search_people_page(
         &self,
@@ -2245,7 +2266,8 @@ impl Index {
         })
     }
 
-    /// Searches distinct tags by whole folded words, with their meeting counts.
+    /// Searches distinct tags the way [`Index::search_people_page`] does, with
+    /// their meeting counts.
     pub fn search_tags_page(
         &self,
         text: &str,
@@ -2292,7 +2314,12 @@ impl Index {
             )));
         }
         let folded = fold_search_text(text);
-        let terms: BTreeSet<_> = search_words(&folded).collect();
+        let mut terms: BTreeSet<_> = search_words(&folded).map(str::to_owned).collect();
+        if let Some(word) = open_word(&folded) {
+            // No word holds `*`, so it can mark the one that may go on.
+            terms.remove(word);
+            terms.insert(format!("{word}*"));
+        }
         let terms = serde_json::to_string(&terms)
             .map_err(|error| Error::Internal(format!("search terms: {error}")))?;
         self.conn
@@ -2303,7 +2330,10 @@ impl Index {
                 |args| {
                     let field = fold_search_text(args.get_raw(0).as_str()?);
                     let term = args.get_raw(1).as_str()?;
-                    Ok(search_words(&field).any(|word| word == term))
+                    Ok(match term.strip_suffix('*') {
+                        Some(open) => search_words(&field).any(|word| word.starts_with(open)),
+                        None => search_words(&field).any(|word| word == term),
+                    })
                 },
             )
             .map_err(db)?;

@@ -2111,8 +2111,9 @@ impl TryFrom<ImportSpecFields> for ImportSpec {
 
 #[derive(Debug, Args)]
 pub(crate) struct SearchArgs {
-    /// Words to find (all must match in keyword mode). Optional: the
-    /// filters alone list matching utterances.
+    /// Words to find (all must match in keyword mode). The last one also
+    /// matches the longer words it starts, unless it is in quotes. Optional:
+    /// the filters alone list matching utterances.
     pub query: Option<String>,
     /// Search mode: auto, keyword, semantic or hybrid. Auto picks hybrid when
     /// text vectors are available and keyword otherwise (the default).

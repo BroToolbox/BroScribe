@@ -2071,7 +2071,7 @@
   "search.match_people": "Encontrado em pessoas",
   "search.match_tags": "Encontrado nas tags",
   "search.mode_hybrid": "Resultados por palavras e significado",
-  "search.mode_keyword": "Resultados por palavras exatas",
+  "search.mode_keyword": "Resultados por palavras",
   "search.mode_semantic": "Resultados por significado",
   "search.model_failed": "O modelo de busca não conseguiu processar esta busca.",
   "search.moments": "Trechos",

@@ -212,7 +212,7 @@ fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
     let after = people.next_cursor.as_ref();
     assert!(after.is_some());
     let next = index
-        .search_people_page("mira, example sao", 1, after)
+        .search_people_page("example, sao mira", 1, after)
         .unwrap();
     assert_eq!(next.items[0].id, second.id);
     assert!(next.next_cursor.is_none());
@@ -221,10 +221,17 @@ fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
     );
     assert!(
         index
-            .search_people_page("mira exam", 1, None)
+            .search_people_page("mir example", 1, None)
             .unwrap()
             .items
             .is_empty()
+    );
+    // The last word can still be being typed, here as in the text search.
+    let typed = index.search_people_page("mira exam", 1, None).unwrap();
+    assert_eq!(typed.items[0].id, first.id);
+    assert_eq!(
+        index.search_tags_page("orbi", 9, None).unwrap().items.len(),
+        3
     );
 
     let tags = index.search_tags_page("ORBIT cafe", 1, None).unwrap();
@@ -628,13 +635,16 @@ fn search_ignores_diacritics_and_case() {
 
 #[test]
 fn fts_syntax_in_user_text_is_quoted() {
-    assert_eq!(fts_query("budget"), Some(r#""budget""#.into()));
+    assert_eq!(
+        fts_query("budget"),
+        Some(r#"("budget" OR "budget" *)"#.into())
+    );
     assert_eq!(fts_query(r#"say "hi"#), Some(r#""say" AND """hi""#.into()));
     assert_eq!(fts_query("foo*"), Some(r#""foo*""#.into()));
-    assert_eq!(fts_query("-ship"), Some(r#""-ship""#.into()));
+    assert_eq!(fts_query("-ship"), Some(r#"("-ship" OR "-ship" *)"#.into()));
     assert_eq!(
         fts_query("NOT OR AND"),
-        Some(r#""NOT" AND "OR" AND "AND""#.into())
+        Some(r#""NOT" AND "OR" AND ("AND" OR "AND" *)"#.into())
     );
     assert_eq!(fts_query(r#" - * " ( ) "#), None);
 
@@ -665,6 +675,61 @@ fn fts_syntax_in_user_text_is_quoted() {
     }
     assert!(idx.search(&text("*")).unwrap().is_empty());
     assert!(idx.search(&text("   ")).unwrap().is_empty());
+}
+
+#[test]
+fn the_last_word_also_matches_the_words_it_starts() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut meeting = meetings().remove(0);
+    meeting.segments = vec![
+        seg(0, Some(1), 1.0, "The next budget opened last week."),
+        seg(1, Some(1), 4.0, "The first café bud opened last week."),
+    ];
+    for id in 2..12 {
+        let line = seg(id, Some(1), f64::from(id) * 4.0, "Nothing else to add.");
+        meeting.segments.push(line);
+    }
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        Index::rebuild(tx)
+    })
+    .unwrap();
+    let idx = reader(&lib);
+    let found = |words: &str| -> Vec<u32> {
+        let hits = idx.search(&text(words)).unwrap();
+        hits.iter().map(|hit| hit.segment_id).collect()
+    };
+    // The word itself ranks before the longer words it starts.
+    assert_eq!(found("bud"), [1, 0]);
+    assert_eq!(found("CAF"), [1]);
+    assert_eq!(found("opened budge "), [0]);
+    // Too short, finished, quoted, or not the last word: the whole word only.
+    for whole in [
+        "bu",
+        r#""budge""#,
+        r#""the first caf"#,
+        "budge*",
+        "budge week",
+    ] {
+        assert_eq!(found(whole), [] as [u32; 0], "{whole}");
+    }
+    assert_eq!(idx.search_meetings(&text("roadm")).unwrap().len(), 1);
+
+    // A page's cursor belongs to the words it was read with.
+    let first = idx
+        .search_page(&text("bud"), &CursorRequest::first(1))
+        .unwrap();
+    let after = CursorRequest::after(first.next_cursor.unwrap(), 1);
+    assert_eq!(
+        idx.search_page(&text("bud"), &after).unwrap().items[0].segment_id,
+        0
+    );
+    assert_eq!(
+        idx.search_page(&text("budg"), &after).unwrap_err().code(),
+        CURSOR_MISMATCH
+    );
 }
 
 #[test]
@@ -3138,6 +3203,19 @@ fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
         .unwrap();
     assert_eq!(acts.len(), 1);
     assert_eq!(acts[0].action_id, "a-mic");
+
+    // The last word can still be being typed; one before a label is whole.
+    for (words, found) in [
+        ("Voice 1 (mic) rollo", 1),
+        ("rollo Voice 1 (mic)", 0),
+        ("rollout Voice 1 (mic)", 1),
+    ] {
+        let query = DecisionQuery {
+            text: Some(words.into()),
+            ..Default::default()
+        };
+        assert_eq!(idx.list_decisions(&query).unwrap().len(), found, "{words}");
+    }
 
     // Different speaker number must not match S1.
     assert!(

@@ -24,7 +24,7 @@ use serde::Serialize;
 use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
-use super::search::{bad_row, parse_enum, timestamp};
+use super::search::{bad_row, fts_terms, open_word, parse_enum, timestamp};
 use super::{Index, action_status_str, db, enum_str, fold, fts_query, status_source_str};
 use crate::render::{self, PeopleLookup};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
@@ -646,7 +646,7 @@ fn label_fts_query(text: &str) -> Option<LabelQuery> {
         {
             continue;
         }
-        clauses.extend(fts_query(&text[tail..start]));
+        clauses.extend(fts_terms(&text[tail..start], false));
         let end = number_start + number.len();
         if voice
             && let Some(&(mic_start, mic)) = words.get(i + 2)
@@ -664,7 +664,7 @@ fn label_fts_query(text: &str) -> Option<LabelQuery> {
             tail = end;
         }
     }
-    clauses.extend(fts_query(&text[tail..]));
+    clauses.extend(fts_terms(&text[tail..], open_word(text).is_some()));
     (!clauses.is_empty()).then(|| LabelQuery {
         fts: clauses.join(" AND "),
         microphones,

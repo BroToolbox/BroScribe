@@ -2125,7 +2125,7 @@
   "search.match_people": "Matched in people",
   "search.match_tags": "Matched in tags",
   "search.mode_hybrid": "Matched by words and by meaning",
-  "search.mode_keyword": "Matched by exact words",
+  "search.mode_keyword": "Matched by words",
   "search.mode_semantic": "Matched by meaning",
   "search.model_failed": "The search model couldn't process this search.",
   "search.moments": "Moments",

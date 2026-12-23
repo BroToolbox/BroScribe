@@ -66,6 +66,7 @@ fn template_results_are_searchable_with_current_names() {
         template_ids(&idx.search_templates("Caio purse", None).unwrap()).len(),
         1
     );
+    assert_eq!(idx.search_templates("Caio pur", None).unwrap().len(), 1);
     // Utterance search is unchanged; nothing to find for blank text.
     assert!(idx.search_templates("  ", None).unwrap().is_empty());
     assert!(idx.search_templates("budget", None).unwrap().is_empty());
