@@ -7,7 +7,8 @@
 //! The position is the wall clock since the process started; pausing ends
 //! the process and resuming starts a new one at the paused position (Windows
 //! has no portable way to suspend a child), so a resume can repeat a few
-//! milliseconds.
+//! milliseconds. ffplay ends a bounded clip itself: that clock also counts
+//! the time ffplay takes to start, so it never cuts a clip short.
 //!
 //! Track and protocol probing run in [`PlaybackPreparation::run`], off the
 //! UI loop. Stopped `ffplay` children are killed at once and reaped by one
@@ -68,6 +69,10 @@ enum Playback {
         at_s: f64,
     },
 }
+
+/// How long past a clip's end by the wall clock ffplay may still run (its
+/// start-up, a slow output device) before it counts as stuck.
+const CLIP_END_GRACE: Duration = Duration::from_secs(5);
 
 impl FfplayPlayer {
     /// Finds `ffplay` and `ffprobe` in `PATH`, then in the usual extra folders.
@@ -587,6 +592,10 @@ impl AudioPlayer for FfplayPlayer {
         self.current.as_ref().map(Current::position_s)
     }
 
+    fn ends_clips(&self) -> bool {
+        true
+    }
+
     fn is_playing(&self) -> bool {
         matches!(
             self.current.as_ref().map(|c| &c.state),
@@ -603,19 +612,26 @@ impl AudioPlayer for FfplayPlayer {
             return PlayerState::Stopped;
         };
         let position_s = current.position_s();
-        let exited = match &mut current.state {
+        let end_s = current.end_s;
+        let (exited, stuck) = match &mut current.state {
             Playback::Paused { .. } => return PlayerState::Paused { position_s },
-            Playback::Running { child, .. } => child.try_wait(),
+            Playback::Running {
+                child,
+                from_s,
+                started,
+            } => (
+                child.try_wait(),
+                end_s.is_some_and(|end| {
+                    started.elapsed().as_secs_f64() >= end - *from_s + CLIP_END_GRACE.as_secs_f64()
+                }),
+            ),
         };
         match exited {
-            Ok(None) => {
-                if current.end_s.is_some_and(|end| position_s >= end) {
-                    self.end_current();
-                    PlayerState::Finished { position_s }
-                } else {
-                    PlayerState::Playing { position_s }
-                }
+            Ok(None) if stuck => {
+                self.end_current();
+                PlayerState::Finished { position_s }
             }
+            Ok(None) => PlayerState::Playing { position_s },
             Ok(Some(status)) if status.success() => {
                 self.current = None;
                 PlayerState::Finished { position_s }
@@ -932,6 +948,44 @@ mod tests {
             ..current
         };
         assert_eq!(current.position_s(), 1.5);
+    }
+
+    /// ffplay may take longer to start than a short clip lasts: the clip ends
+    /// when ffplay exits, and only a child stuck well past it is stopped.
+    #[test]
+    fn a_clip_ends_when_ffplay_exits_not_when_its_length_has_passed() {
+        let playing = |since: Duration| {
+            let mut child = sleeper();
+            let stdin = child.stdin.take();
+            let mut player = FfplayPlayer::with_binaries(None, None);
+            player.current = Some(Current {
+                path: PathBuf::from("/a.m4a"),
+                cache: None,
+                tracks: vec![0],
+                end_s: Some(1.3),
+                duration_s: None,
+                rate: 1.0,
+                state: Playback::Running {
+                    child,
+                    from_s: 1.0,
+                    started: Instant::now().checked_sub(since).unwrap(),
+                },
+            });
+            (player, stdin)
+        };
+        let (mut player, stdin) = playing(Duration::from_secs(1));
+        assert_eq!(player.poll(), PlayerState::Playing { position_s: 1.3 });
+        drop(stdin); // the child exits, as ffplay does at the clip's end
+        let until = Instant::now() + REAP_TIMEOUT;
+        while player.is_playing() && Instant::now() < until {
+            player.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!player.is_playing());
+
+        let (mut player, _stdin) = playing(CLIP_END_GRACE + Duration::from_secs(1));
+        assert_eq!(player.poll(), PlayerState::Finished { position_s: 1.3 });
+        assert_eq!(player.poll(), PlayerState::Stopped);
     }
 
     #[test]

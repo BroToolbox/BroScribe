@@ -707,7 +707,8 @@ impl SamplePlayback {
 
 /// Polls the player for this view's sample and applies what it reports;
 /// returns whether to keep polling. The clip's end timer starts once audio
-/// plays (not while the player is still loading the file).
+/// plays (not while the player is still loading the file), unless the player
+/// ends clips itself.
 fn observe<V: 'static>(
     view: &mut V,
     state: &Entity<AppState>,
@@ -719,10 +720,12 @@ fn observe<V: 'static>(
         return false;
     }
     let owner = field(view).owner;
+    let mut ends_clips = false;
     let polled = state.update(cx, |s, _| {
-        owner
-            .and_then(|owner| s.player_owned(owner))
-            .map(|p| p.poll())
+        owner.and_then(|owner| s.player_owned(owner)).map(|p| {
+            ends_clips = p.ends_clips();
+            p.poll()
+        })
     });
     let pb = field(view);
     match polled {
@@ -738,6 +741,7 @@ fn observe<V: 'static>(
                 cx.notify();
             }
             if pb.end_timer.is_none()
+                && !ends_clips
                 && let Some(owner) = owner
             {
                 let left = (pb.end_s - position_s).max(0.0);
@@ -5199,38 +5203,42 @@ mod tests {
                 cx,
             )
         });
-        state.update(cx, |state, _| {
-            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
-        });
         let view = cx.new(|_| Samples {
             playback: SamplePlayback::default(),
         });
-        view.update(cx, |view, cx| {
-            view.playback.play(
-                "short".into(),
-                Clip {
-                    source: ClipSource::Enrollment {
-                        person_id: person,
-                        sha256: "sha".into(),
+        // A player that ends clips itself (ffplay) may only just have started
+        // to sound by then: it is left to finish.
+        for ends_clips in [false, true] {
+            let mut player = FakeAudioPlayer::new(60.0);
+            player.ends_clips = ends_clips;
+            state.update(cx, |state, _| state.set_player(Box::new(player)));
+            view.update(cx, |view, cx| {
+                view.playback.play(
+                    "short".into(),
+                    Clip {
+                        source: ClipSource::Enrollment {
+                            person_id: person.clone(),
+                            sha256: "sha".into(),
+                        },
+                        start_s: 1.0,
+                        end_s: 1.1,
                     },
-                    start_s: 1.0,
-                    end_s: 1.1,
-                },
-                &state,
-                cx,
-                field,
-            )
-        });
-        cx.run_until_parked();
-        state.update(cx, |state, _| {
-            assert!(state.player_mut().unwrap().is_playing())
-        });
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(101));
-        cx.run_until_parked();
-        state.update(cx, |state, _| {
-            assert!(!state.player_mut().unwrap().is_playing())
-        });
+                    &state,
+                    cx,
+                    field,
+                )
+            });
+            cx.run_until_parked();
+            state.update(cx, |state, _| {
+                assert!(state.player_mut().unwrap().is_playing())
+            });
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(101));
+            cx.run_until_parked();
+            state.update(cx, |state, _| {
+                assert_eq!(state.player_mut().unwrap().is_playing(), ends_clips)
+            });
+        }
     }
 
     #[test]
