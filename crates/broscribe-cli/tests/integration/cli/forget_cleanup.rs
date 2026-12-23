@@ -75,3 +75,39 @@ fn retry_removes_cached_photos_after_an_unreadable_meeting() {
     assert!(photos.iter().all(|photo| !photo.exists()));
     assert!(!lib.person_dir(&id).exists());
 }
+
+#[test]
+fn a_retried_forget_lists_the_meeting_copies_it_left() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let person = Person::new(lib.new_person_id(), "Fixture Person");
+    let mut meeting = lib.load_meeting(&id).unwrap();
+    meeting
+        .participants
+        .push(serde_json::from_value(serde_json::json!({ "person_id": person.id })).unwrap());
+    lib.write(|tx| {
+        tx.save_person(&person)?;
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    let dir = lib.meeting_dir(&id).unwrap();
+    let copy = std::path::PathBuf::from(format!("{} copy", dir.display()));
+    std::fs::create_dir(&copy).unwrap();
+    let record = dir.join("meeting.json");
+    std::fs::copy(&record, copy.join("meeting.json")).unwrap();
+
+    let original = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"malformed").unwrap();
+    let (_, fail) = json_fail(&f, &["people", "forget", person.id.as_str(), "--yes"]);
+    assert_eq!(fail["error"]["code"], "cleanup_pending", "{fail}");
+    std::fs::write(&record, original).unwrap();
+
+    let retry = f.json(&["cleanup", "retry", &format!("person:{}", person.id)]);
+    assert_eq!(retry["state"], "deleted", "{retry}");
+    assert_eq!(
+        retry["left_in_place"],
+        serde_json::json!([{ "path": copy, "reason": "meeting_copy" }])
+    );
+    assert!(copy.join("meeting.json").is_file());
+}

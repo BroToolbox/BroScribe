@@ -682,3 +682,381 @@ fn company_and_role_validate_edit_clear_and_undo() {
     assert_eq!(legacy_undone.person.company.as_deref(), Some("Beta Inc"));
     assert_eq!(legacy_undone.person.role, None);
 }
+
+#[test]
+fn meetings_follow_the_first_email_and_ignore_aliases() {
+    let (_tmp, lib) = library();
+    let alias = edit(
+        &lib,
+        &PersonEditSpec {
+            add_aliases: vec!["Ani".into()],
+            add_emails: vec!["ana.second@example.com".into()],
+            ..PersonEditSpec::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(alias.fields, [PersonField::Aliases, PersonField::Emails]);
+    assert_eq!(alias.meetings_rerendered, 0, "meeting.md prints neither");
+
+    let primary = edit(
+        &lib,
+        &PersonEditSpec {
+            remove_emails: vec!["ana@example.com".into()],
+            ..PersonEditSpec::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(primary.meetings_rerendered, 1);
+    let text = md(&lib, MA);
+    assert!(text.contains("ana.second@example.com"), "{text}");
+    assert!(!text.contains("ana@example.com"), "{text}");
+
+    let undone = undo(&lib, &primary.undo_id.unwrap()).unwrap();
+    assert_eq!(undone.meetings_rerendered, 1);
+    assert!(md(&lib, MA).contains("ana@example.com"));
+}
+
+#[test]
+fn a_copied_meeting_folder_never_replaces_the_current_meeting() {
+    for (action, copy_name) in [
+        ("rename", "copy"),
+        ("merge", "copy"),
+        ("forget", "copy"),
+        ("forget", "backup"),
+    ] {
+        let (_tmp, lib) = library();
+        let dir = lib.meeting_dir(&mid(MA)).unwrap();
+        let copy = match copy_name {
+            // As Finder names a duplicate.
+            "copy" => PathBuf::from(format!("{} copy", dir.display())),
+            name => dir.with_file_name(name),
+        };
+        fs::create_dir(&copy).unwrap();
+        fs::copy(
+            dir.join(paths::MEETING_JSON),
+            copy.join(paths::MEETING_JSON),
+        )
+        .unwrap();
+        // The meeting changed since the copy: it no longer names Ana.
+        let mut current = lib.load_meeting(&mid(MA)).unwrap();
+        current.title = Some("Current title".into());
+        current.speakers[0].person_id = None;
+        current.speakers[0].assignment = Assignment::None;
+        lib.write(|tx| {
+            tx.save_meeting(&current)?;
+            Index::rebuild(tx).map(drop)
+        })
+        .unwrap();
+        let files =
+            || [&dir, &copy].map(|dir| fs::read_to_string(dir.join(paths::MEETING_JSON)).unwrap());
+        let before = files();
+        assert!(before[1].contains(ANA) && !before[0].contains(ANA));
+
+        match action {
+            "rename" => {
+                let spec = PersonEditSpec {
+                    name: Some("Ana Silva".into()),
+                    ..PersonEditSpec::default()
+                };
+                assert_eq!(edit(&lib, &spec).unwrap().meetings_rerendered, 0);
+            }
+            "merge" => {
+                let pair = PersonPair::new(pid(ANA), pid(BIA));
+                let request = MergePeople {
+                    source: pid(ANA),
+                    keep: pid(BIA),
+                    revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+                };
+                let (merged, undo) = with_index(&lib, |tx, index| {
+                    record_review_edit(tx, index, MODEL, |tx, index| {
+                        merge_people(tx, index, &request, MODEL, None)
+                    })
+                })
+                .unwrap();
+                assert_eq!(merged.meetings_changed, 0);
+                // The copy still names Ana: that is no newer use of her profile.
+                let mut undo = undo.unwrap();
+                for redo in [false, true] {
+                    undo.replay(&lib, redo).unwrap();
+                }
+            }
+            _ => {
+                let left = [crate::cleanup::LeftItem {
+                    path: copy.clone(),
+                    reason: crate::cleanup::Left::MeetingCopy,
+                }];
+                let preview = preview_forget(&lib, ANA, true, |_, _| {}).unwrap();
+                assert_eq!(preview.left_in_place, left);
+                assert_eq!(preview.named_meetings, 0);
+                let out = with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+                assert!(out.person_deleted);
+                assert!(out.meetings_changed.is_empty());
+                assert_eq!(out.left_in_place, left);
+            }
+        }
+        assert_eq!(files(), before, "{action} {copy_name}");
+    }
+}
+
+/// Every file of the library but the derived index, the pending list and
+/// the lock files.
+fn library_files(lib: &Library) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![lib.root().to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if [
+                paths::INDEX_DIR,
+                ".cleanup-pending.json",
+                ".cleanup-fence",
+                ".lock",
+            ]
+            .iter()
+            .any(|name| path.ends_with(name))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn changed_files(lib: &Library, before: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<String> {
+    let after = library_files(lib);
+    let files: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    files
+        .into_iter()
+        .filter(|file| before.get(*file) != after.get(*file))
+        .map(|file| file.display().to_string())
+        .collect()
+}
+
+#[test]
+fn a_conflicting_folder_stops_an_edit_before_its_first_change() {
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails.push("ana@example.com".into());
+    let bia = Person::new(pid(BIA), "Bia Example");
+    let (_tmp, lib) = setup(
+        vec![(ana, vec![basis(0)]), (bia, vec![])],
+        vec![ana_named(MA, 1), ana_named(MB, 2)],
+    );
+    let name = PersonEditSpec {
+        name: Some("Ana Silva".into()),
+        ..PersonEditSpec::default()
+    };
+    let edited = edit(&lib, &name).unwrap().undo_id.unwrap();
+    kept_enrollment(&lib, &pid(ANA), b"synthetic");
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    // The second meeting's folder is duplicated with its ID at the end.
+    let dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let copy = dir.with_file_name(format!("Copy of {name}"));
+    fs::create_dir(&copy).unwrap();
+    for with_record in [false, true] {
+        if with_record {
+            fs::copy(
+                dir.join(paths::MEETING_JSON),
+                copy.join(paths::MEETING_JSON),
+            )
+            .unwrap();
+        }
+        let before = library_files(&lib);
+        for action in ["rename", "email", "undo", "merge", "preview", "forget"] {
+            let error = match action {
+                "rename" => edit(
+                    &lib,
+                    &PersonEditSpec {
+                        name: Some("Ana Souza".into()),
+                        ..PersonEditSpec::default()
+                    },
+                )
+                .map(drop),
+                "email" => edit(
+                    &lib,
+                    &PersonEditSpec {
+                        emails: Some(vec!["new@example.com".into()]),
+                        ..PersonEditSpec::default()
+                    },
+                )
+                .map(drop),
+                "undo" => undo(&lib, &edited).map(drop),
+                "merge" => with_index(&lib, |tx, index| {
+                    merge_people(tx, index, &request, MODEL, None).map(drop)
+                }),
+                "preview" => preview_forget(&lib, ANA, true, |_, _| {}).map(drop),
+                _ => with_index(&lib, |tx, index| forget_person(tx, index, ANA).map(drop)),
+            }
+            .unwrap_err();
+            let expected = match action {
+                "preview" | "forget" => crate::cleanup::PENDING,
+                _ => "invalid_input",
+            };
+            assert_eq!(error.code(), expected, "{action}: {error}");
+            assert_eq!(changed_files(&lib, &before), [""; 0], "{action}");
+        }
+    }
+    let target = crate::cleanup::Target::Person(pid(ANA));
+    let pending = crate::cleanup::pending_entry(lib.root(), &target).unwrap();
+    let mut listed: Vec<_> = pending.unwrap().items.into_iter().collect();
+    listed.retain(|item| item.reason == crate::cleanup::Doubt::DuplicateMeeting);
+    assert_eq!(listed.len(), 2, "both folders are named: {listed:?}");
+
+    fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(undo(&lib, &edited).unwrap().meetings_rerendered, 2);
+}
+
+#[test]
+fn a_merge_shows_the_first_email_in_every_meeting_of_the_kept_profile() {
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.emails.push("bia@example.com".into());
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (bia, vec![])], vec![ana_named(MA, 1)]);
+    let shows = || md(&lib, MA).contains("bia@example.com");
+    let request = MergePeople {
+        source: pid(BIA),
+        keep: pid(ANA),
+        revision: preview_person_merge(&lib, &PersonPair::new(pid(ANA), pid(BIA)), MODEL)
+            .unwrap()
+            .revision,
+    };
+    let merge = || {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                merge_people(tx, index, &request, MODEL, None)
+            })
+        })
+    };
+    let (merged, edit) = merge().unwrap();
+    assert_eq!(merged.meetings_changed, 0);
+    assert!(shows());
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert!(!shows(), "Undo takes the address away");
+    edit.replay(&lib, true).unwrap();
+    assert!(shows(), "Redo gives it back");
+    edit.replay(&lib, false).unwrap();
+
+    // Interrupted after the profile was saved, the resumed merge still owes it.
+    let file = lib.meeting_dir(&mid(MA)).unwrap().join(paths::MEETING_MD);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(merge().is_err());
+    assert_eq!(lib.load_person(&pid(ANA)).unwrap().emails.len(), 1);
+    fs::remove_dir(&file).unwrap();
+    merge().unwrap();
+    assert!(shows());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_forget_lists_a_copy_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_tmp, lib) = library();
+    let dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let copy = dir.with_file_name(std::ffi::OsStr::from_bytes(b"backup-\xff"));
+    // Some file systems refuse such a name (APFS does).
+    if fs::create_dir(&copy).is_err() {
+        return;
+    }
+    fs::copy(
+        dir.join(paths::MEETING_JSON),
+        copy.join(paths::MEETING_JSON),
+    )
+    .unwrap();
+    let preview = preview_forget(&lib, ANA, true, |_, _| {}).unwrap();
+    serde_json::to_value(&preview).unwrap();
+    let out = with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    let value = serde_json::to_value(&out).unwrap();
+    assert!(
+        value["left_in_place"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("backup-")
+    );
+}
+
+#[test]
+fn an_unreadable_meeting_never_stops_a_person_edit() {
+    let bia = Person::new(pid(BIA), "Bia Example");
+    for name in ["2026-11-02-1000-damaged-0000b2", "backup copy"] {
+        let (_tmp, lib) = library();
+        lib.write(|tx| tx.save_person(&bia)).unwrap();
+        let damaged = lib
+            .meeting_dir(&mid(MA))
+            .unwrap()
+            .with_file_name(name)
+            .join(paths::MEETING_JSON);
+        fs::create_dir(damaged.parent().unwrap()).unwrap();
+        fs::write(&damaged, "{ not json").unwrap();
+
+        let renamed = edit(
+            &lib,
+            &PersonEditSpec {
+                name: Some("Ana Silva".into()),
+                emails: Some(vec!["ana.new@example.com".into()]),
+                ..PersonEditSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.meetings_rerendered, 1);
+        let text = md(&lib, MA);
+        assert!(text.contains("Ana Silva") && text.contains("ana.new@example.com"));
+        let undone = undo(&lib, &renamed.undo_id.unwrap()).unwrap();
+        assert_eq!(undone.meetings_rerendered, 1);
+
+        // A meeting's own folder may name the profile a merge removes.
+        let pair = PersonPair::new(pid(ANA), pid(BIA));
+        let request = MergePeople {
+            source: pid(ANA),
+            keep: pid(BIA),
+            revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+        };
+        let merged = with_index(&lib, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        });
+        assert_eq!(merged.is_ok(), name == "backup copy", "{name}: {merged:?}");
+    }
+}
+
+#[test]
+fn a_conflicting_folder_stops_a_merge_replay_before_its_first_change() {
+    let people = [(ANA, "Ana Example"), (BIA, "Bia Example")]
+        .map(|(id, name)| (Person::new(pid(id), name), vec![]));
+    let (_tmp, lib) = setup(people.into(), vec![ana_named(MA, 1), ana_named(MB, 2)]);
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    let mut merge = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let dir = lib.meeting_dir(&mid(MB)).unwrap();
+    let second = dir.with_file_name("Copy of 0000b2-0000b2");
+    for redo in [false, true] {
+        fs::create_dir(&second).unwrap();
+        let before = library_files(&lib);
+        let refused = merge.replay(&lib, redo).unwrap_err();
+        assert_eq!(refused.code(), "invalid_input", "redo: {redo}");
+        assert_eq!(changed_files(&lib, &before), [""; 0], "redo: {redo}");
+        fs::remove_dir(&second).unwrap();
+        merge.replay(&lib, redo).unwrap();
+    }
+}
