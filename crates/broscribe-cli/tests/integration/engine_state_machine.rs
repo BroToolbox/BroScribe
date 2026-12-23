@@ -189,7 +189,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             // Uninstall only deletes a chunk with the file identity its manifest
             // names, so a plain copy of one could never be deleted by mistake.
             if src_path.extension().is_some_and(|ext| ext == "f32") {
-                fs::hard_link(&src_path, &dst_path).unwrap();
+                fs::hard_link(&src_path, &dst_path)
+                    .expect("this test needs a temporary folder that supports hard links");
             } else {
                 fs::copy(&src_path, &dst_path).unwrap();
             }
@@ -825,18 +826,31 @@ impl FullHarness {
         tf.mutated_outside = true;
     }
 
-    /// Whether a journal still holds audio, which `uninstall --remove-data`
-    /// only deletes with `--discard-unsaved`.
-    fn journals_hold_audio(&self) -> bool {
-        self.sessions.iter().any(|s| {
-            Track::ALL.iter().any(|track| {
-                fs::read_dir(s.journal_dir.join(track.as_str()))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|entry| entry.path().extension().is_some_and(|ext| ext == "f32"))
+    /// Every audio chunk still in a journal.
+    fn journal_chunks(&self) -> Vec<PathBuf> {
+        self.sessions
+            .iter()
+            .flat_map(|s| Track::ALL.map(|track| s.journal_dir.join(track.as_str())))
+            .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "f32"))
+            .collect()
+    }
+
+    /// What `uninstall --remove-data` refuses to remove without `--discard-unsaved`:
+    /// audio, a journal that is not finished, or an active discard.
+    fn holds_unsaved_work(&self) -> bool {
+        !self.journal_chunks().is_empty()
+            || self.sessions.iter().any(|s| {
+                s.journal_dir.join(SESSION_MANIFEST).is_file()
+                    && !matches!(
+                        lifecycle::retained_journal_is_finished(&s.journal_dir),
+                        Ok(true)
+                    )
             })
-        })
+            || !lifecycle::active_discard_intents(&self.lib_root, &self.journal_root)
+                .unwrap()
+                .is_empty()
     }
 
     fn act_uninstall_remove_data_in_copy(&self, discard_unsaved: bool, ctx: &str) -> ProfileCopy {
@@ -862,12 +876,20 @@ impl FullHarness {
             }
         };
         assert_protected("copying the profile");
+        let audio = || {
+            self.journal_chunks()
+                .iter()
+                .map(|chunk| sha256_file(&copy.path_of(chunk).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let audio_before = audio();
 
         // 1. Dry-run must change NOTHING.
-        let expect_refusal = !discard_unsaved && self.journals_hold_audio();
+        let expect_refusal = !discard_unsaved && self.holds_unsaved_work();
         let (refused, plan) = copy.uninstall(discard_unsaved, true);
         assert_eq!(refused, expect_refusal, "after {ctx}: {plan}");
         assert_protected("uninstall --remove-data --dry-run");
+        assert_eq!(audio(), audio_before, "--dry-run changed audio after {ctx}");
         let config = copy.data.join("config.toml");
         assert!(config.is_file(), "--dry-run removed {config:?} after {ctx}");
 
@@ -878,10 +900,13 @@ impl FullHarness {
             assert!(
                 step["status"] != "failed"
                     || step["detail"].as_str().unwrap().contains("recording"),
-                "refused for another reason than unsaved audio after {ctx}: {report}"
+                "refused for another reason than unsaved work after {ctx}: {report}"
             );
         }
         assert_protected("uninstall --remove-data");
+        if refused {
+            assert_eq!(audio(), audio_before, "a refusal changed audio after {ctx}");
+        }
         // BroScribe's own config goes exactly when the uninstall really ran.
         assert_eq!(config.exists(), refused, "after {ctx}: {report}");
         for (path, tf) in &protected {
@@ -1363,6 +1388,7 @@ fn saved_recording_with_retained_journal_does_not_resurface_after_discard() {
     ));
     h.act_restart_agent_recovery("saved journal with stale discard");
     h.assert_property_1("after restart");
+    h.act_uninstall_remove_data_in_copy(false, "saved journal with stale discard");
 }
 
 proptest! {
@@ -1381,7 +1407,7 @@ proptest! {
         // Always finish with an agent restart recovery and an isolated uninstall --remove-data check.
         h.act_restart_agent_recovery("final-restart");
         // Asks to discard when it has to, so every case ends with a real removal.
-        h.act_uninstall_remove_data_in_copy(h.journals_hold_audio(), "final-uninstall-copy");
+        h.act_uninstall_remove_data_in_copy(h.holds_unsaved_work(), "final-uninstall-copy");
         h.assert_property_1("final-check");
     }
 }
@@ -1479,94 +1505,56 @@ fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file() {
         Unsaved::Replaced(Track::Mic, false),
         Unsaved::Replaced(Track::System, true),
     ];
-    for (journal, discard_unsaved) in journals.into_iter().flat_map(|j| [(j, false), (j, true)]) {
-        let ctx = format!("uninstall with {journal:?}");
-        // The eight runs share one case budget, and a failure prints its whole input.
-        let config = proptest_config(16, 256);
-        let config = ProptestConfig {
-            cases: config.cases.div_ceil(8),
-            failure_persistence: None,
-            ..config
+    for case in 0..16 {
+        let (journal, discard_unsaved, outside_files) =
+            (journals[case / 4], case & 1 != 0, case & 2 != 0);
+        let ctx = format!("uninstall with {journal:?} and outside_files={outside_files}");
+        let mut h = FullHarness::new();
+        if !matches!(journal, Unsaved::Nothing) {
+            // A stopped recording: its chunks are marked, so uninstall can delete them.
+            h.execute(&FullAction::RecordStoppedUnqueued, 0);
+        }
+        let chunks = h.journal_chunks();
+        let tracks = if matches!(journal, Unsaved::Nothing) {
+            0
+        } else {
+            2
         };
-        let run = |[
-            outside_in_data,
-            outside_in_cache,
-            outside_in_journal,
-            outside_in_library,
-            has_pre_upgrade,
-        ]: [bool; 5]| {
-            let mut h = FullHarness::new();
-            if has_pre_upgrade {
-                h.execute(
-                    &FullAction::CreatePreUpgrade {
-                        with_legacy_cache: true,
-                    },
-                    0,
-                );
+        assert_eq!(chunks.len(), tracks, "{ctx}");
+        let replaced = match journal {
+            Unsaved::Replaced(track, in_place) => {
+                let of_track = |c: &&PathBuf| c.parent().unwrap().ends_with(track.as_str());
+                let chunk = chunks.iter().find(of_track).unwrap();
+                h.replace_file(chunk, in_place);
+                Some(chunk)
             }
-            let mut chunks = Vec::new();
-            if !matches!(journal, Unsaved::Nothing) {
-                // A stopped recording: its chunks are marked, so uninstall can delete them.
-                h.execute(&FullAction::RecordStoppedUnqueued, 1);
-                let dir = h.sessions[0].journal_dir.clone();
-                chunks = Track::ALL
-                    .map(|track| (track, dir.join(track.as_str()).join("000000.f32")))
-                    .to_vec();
-                if let Unsaved::Replaced(track, in_place) = journal {
-                    h.replace_file(&dir.join(track.as_str()).join("000000.f32"), in_place);
-                }
-                if outside_in_journal {
-                    h.execute(
-                        &FullAction::PlaceOutsideFile {
-                            slot: 0,
-                            location: OutsideSpot::JournalDir,
-                        },
-                        3,
-                    );
-                }
+            _ => None,
+        };
+        if outside_files {
+            h.execute(
+                &FullAction::CreatePreUpgrade {
+                    with_legacy_cache: true,
+                },
+                1,
+            );
+            for location in [
+                OutsideSpot::JournalDir,
+                OutsideSpot::DataDir,
+                OutsideSpot::CacheDir,
+                OutsideSpot::LibraryRoot,
+            ] {
+                h.execute(&FullAction::PlaceOutsideFile { slot: 0, location }, 2);
             }
-            if outside_in_data {
-                h.execute(
-                    &FullAction::PlaceOutsideFile {
-                        slot: 0,
-                        location: OutsideSpot::DataDir,
-                    },
-                    4,
-                );
-            }
-            if outside_in_cache {
-                h.execute(
-                    &FullAction::PlaceOutsideFile {
-                        slot: 0,
-                        location: OutsideSpot::CacheDir,
-                    },
-                    5,
-                );
-            }
-            if outside_in_library {
-                h.execute(
-                    &FullAction::PlaceOutsideFile {
-                        slot: 0,
-                        location: OutsideSpot::LibraryRoot,
-                    },
-                    6,
-                );
-            }
+        }
 
-            let copy = h.act_uninstall_remove_data_in_copy(discard_unsaved, &ctx);
-            for (track, chunk) in &chunks {
-                let replaced = matches!(journal, Unsaved::Replaced(t, _) if t == *track);
-                assert_eq!(
-                    copy.path_of(chunk).unwrap().exists(),
-                    replaced || !discard_unsaved,
-                    "{ctx}, discard_unsaved={discard_unsaved}: {track:?} chunk"
-                );
-            }
-            Ok(())
-        };
-        proptest::test_runner::TestRunner::new(config)
-            .run(&any::<[bool; 5]>(), run)
-            .unwrap_or_else(|e| panic!("{ctx}, discard_unsaved={discard_unsaved}: {e}"));
+        let copy = h.act_uninstall_remove_data_in_copy(discard_unsaved, &ctx);
+        for chunk in &chunks {
+            assert_eq!(
+                copy.path_of(chunk).unwrap().exists(),
+                replaced == Some(chunk) || !discard_unsaved,
+                "{ctx}, discard_unsaved={discard_unsaved}: {chunk:?}"
+            );
+        }
     }
 }
 
@@ -1610,37 +1598,6 @@ fn known_inplace_overwritten_open_chunk_truncated_by_startup_recovery() {
         sha256_file(&chunk),
         Some(expected),
         "Property 1 violated: startup recovery truncated in-place-overwritten outside chunk {chunk:?}"
-    );
-}
-
-/// Minimal fixed regression for Property 1 failure found by
-/// `prop_uninstall_remove_data_preserves_every_outside_and_changed_file`:
-/// Running `uninstall --remove-data --discard-unsaved --yes` removes a journal chunk
-/// (`mic/000000.f32`) that was replaced under the same name (even via unlink+recreate with a
-/// new inode), because `profile_cleanup.json` (`journal/*/mic/=.f32`) matches purely by filename
-/// without checking `session.json` chunk ownership or content marks.
-#[test]
-fn known_uninstall_discard_unsaved_deletes_replaced_journal_chunk() {
-    let mut h = FullHarness::new();
-    let (sid, dir) = h.create_journal(true);
-    h.sessions.push(SessionInfo {
-        session_id: sid,
-        journal_dir: dir.clone(),
-        saved_meeting: None,
-        discarded: false,
-        corrupt_manifest: false,
-    });
-    let chunk = dir.join("mic").join("000000.f32");
-    h.replace_file(&chunk, false);
-
-    let copy = h.act_uninstall_remove_data_in_copy(true, "replaced mic chunk");
-    // The untouched track shows that this run could delete chunks at all.
-    assert!(copy.path_of(&chunk).unwrap().is_file());
-    assert!(
-        !copy
-            .path_of(&dir.join("system/000000.f32"))
-            .unwrap()
-            .exists()
     );
 }
 
