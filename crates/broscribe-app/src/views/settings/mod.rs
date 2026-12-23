@@ -2545,7 +2545,8 @@ impl SettingsView {
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if shows_models(page) {
             let catalog = self.state.read(cx).model_catalog().read(cx);
-            if catalog.list().rows.is_empty() && !catalog.loading() {
+            let unread = catalog.list().rows.is_empty() || catalog.error().is_some();
+            if unread && !catalog.loading() {
                 self.load_models(cx);
             }
         }
@@ -5629,9 +5630,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let have_models = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cli = TestCli::fake({
             let calls = Arc::clone(&calls);
             let have_models = Arc::clone(&have_models);
+            let failing = Arc::clone(&failing);
             move |req, _| {
                 let words = req.words();
                 let words: Vec<_> = words.iter().map(|word| word.as_ref()).collect();
@@ -5641,11 +5644,16 @@ mod tests {
                 } else {
                     serde_json::json!({})
                 };
+                let failed = command == "models list" && failing.load(Ordering::SeqCst);
                 calls.lock().unwrap().push(command);
+                if failed {
+                    return Err(CliError::answered("io", "synthetic failure"));
+                }
                 Ok(answer)
             }
         });
-        let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
         let counts = |visual: &mut gpui::VisualTestContext| {
             let mut commands = std::mem::take(&mut *calls.lock().unwrap());
             commands.sort();
@@ -5766,6 +5774,30 @@ mod tests {
             })
         });
         assert_eq!(calendar_reads(visual), 2);
+
+        // A failed read keeps the earlier models; the next page that shows them
+        // reads once more, and General doesn't.
+        let catalog = state.read_with(visual, |state, _| state.model_catalog().clone());
+        failing.store(true, Ordering::SeqCst);
+        catalog.update(visual, |catalog, cx| catalog.refresh(cx));
+        visual.run_until_parked();
+        failing.store(false, Ordering::SeqCst);
+        catalog.read_with(visual, |catalog, _| {
+            assert!(catalog.error().is_some() && !catalog.list().rows.is_empty());
+        });
+        counts(visual);
+        let mut commands = |page| {
+            visual.update(|window, cx| view.update(cx, |view, cx| view.set_page(page, window, cx)));
+            visual.run_until_parked();
+            counts(visual).0
+        };
+        assert_eq!(
+            commands(General),
+            owned(&["app open-at-login status", "daemon status"])
+        );
+        assert_eq!(commands(SpeechAndVoices), owned(&["models list"]));
+        assert_eq!(commands(SpeechModels), owned(&["providers list"]));
+        catalog.read_with(visual, |catalog, _| assert!(catalog.error().is_none()));
     }
 
     /// Settings covers Meetings without changing the route: its text search
@@ -5806,18 +5838,16 @@ mod tests {
             visual.run_until_parked();
         };
         leave(visual);
-        state.update(visual, |state, cx| {
-            state.navigate(Route::Meetings, cx);
-            state.search_meetings(
-                broscribe_core::index::SearchQuery {
-                    text: Some("synthetic".into()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
         visual.run_until_parked();
-        assert_eq!(count(), 1);
+        draw_twice(visual);
+        let field = visual.debug_bounds("library-search-control").unwrap();
+        visual.simulate_click(field.center(), gpui::Modifiers::none());
+        visual.simulate_input("synthetic");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        let typed = count();
+        assert!(typed > 0);
 
         visual.update(|window, cx| {
             main.update(cx, |main, cx| {
@@ -5838,9 +5868,41 @@ mod tests {
             });
             visual.run_until_parked();
         }
-        assert_eq!(count(), 1, "Settings covers Meetings");
+        assert_eq!(count(), typed, "Settings covers Meetings");
         leave(visual);
-        assert_eq!(count(), 2, "Meetings shows again");
+        assert_eq!(count(), typed + 1, "Meetings shows again");
+
+        // Left for People, Meetings is not shown: its search keeps waiting.
+        visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+        visual.update(|window, cx| {
+            let handle = window.window_handle().downcast().unwrap();
+            crate::ui::settings_window::register_main_window(handle, main.downgrade(), cx);
+            main.update(cx, |main, cx| {
+                main.open_settings_with_follow_up(
+                    Some(SettingsPage::Privacy),
+                    false,
+                    SettingsPageFollowUp::None,
+                    window,
+                    cx,
+                )
+            })
+        });
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.set_review_min_speech_s(7.).unwrap();
+            state.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        crate::ui::kit::dialog_gate::click(visual, "privacy-open-people", Role::Button);
+        visual.run_until_parked();
+        assert!(!main.read_with(visual, |main, _| main.is_settings_open()));
+        state.read_with(visual, |state, _| {
+            assert_eq!(state.route(), &Route::People { person: None });
+        });
+        assert_eq!(count(), typed + 1, "People shows, not Meetings");
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        assert_eq!(count(), typed + 2, "back on Meetings");
     }
 
     /// A voice reading that is read again can't be deleted until the answer,
@@ -6716,13 +6778,13 @@ mod tests {
                             named
                         })
                         .unwrap();
-                    let once: Vec<_> = named
-                        .iter()
-                        .filter(|(id, ..)| !repeats.contains(&id.as_str()))
-                        .cloned()
-                        .collect();
-                    spoken_log::assert_distinct(&once, &["system-check-*-state"]);
-                    all.extend(named);
+                    let (twice, once): (Vec<_>, Vec<_>) = named
+                        .into_iter()
+                        .partition(|(id, ..)| repeats.contains(&id.as_str()));
+                    for group in [once, twice] {
+                        spoken_log::assert_distinct(&group, &["system-check-*-state"]);
+                        all.extend(group);
+                    }
                 }
                 all
             };
@@ -6780,6 +6842,32 @@ mod tests {
         assert_eq!(role, Role::Label);
         assert!(folder.starts_with("Library folder: "), "{folder}");
 
+        let models = || {
+            parse_models_list(&serde_json::json!({"models": [
+                {"id": "synthetic-asr", "display_name": "Synthetic speech model", "roles": ["asr"], "license": "MIT",
+                 "license_verified": true, "bytes": 1024, "state": "missing",
+                 "active_for": ["asr"]}
+            ]}))
+        };
+        // A page that shows models reads a failed list again when it is entered,
+        // so the failure is set on each page.
+        let fail_models = |this: &SettingsView, cx: &mut Context<SettingsView>| {
+            let catalog = this.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.set_error_for_tests("Synthetic cause.".into(), cx);
+                *c.list_mut_for_tests() = models();
+                *c.doctor_mut_for_tests() =
+                    Some(Err(CliError::answered("synthetic", "Synthetic cause.")));
+                c.pulls_mut_for_tests().insert(
+                    "synthetic-asr".into(),
+                    PullState::Failed(crate::model_catalog::DownloadFailure::new(
+                        "Synthetic speech model",
+                        CliError::answered("io", "/synthetic/private/partial: disk full"),
+                    )),
+                );
+            });
+        };
+
         // Waits read as statuses.
         let waiting = named(cx, &|this, cx| {
             this.mics.loading = true;
@@ -6789,11 +6877,7 @@ mod tests {
             let catalog = this.state.read(cx).model_catalog().clone();
             catalog.update(cx, |c, cx| {
                 c.clear_for_tests(cx);
-                *c.list_mut_for_tests() = parse_models_list(&serde_json::json!({"models": [
-                    {"id": "synthetic-asr", "display_name": "Synthetic speech model", "roles": ["asr"], "license": "MIT",
-                     "license_verified": true, "bytes": 1024, "state": "missing",
-                     "active_for": ["asr"]}
-                ]}));
+                *c.list_mut_for_tests() = models();
                 c.pulls_mut_for_tests()
                     .insert("synthetic-asr".into(), PullState::Cancelling);
             });
@@ -6829,19 +6913,7 @@ mod tests {
             this.mics.result = Some(Err(
                 "Couldn't change the microphone. Synthetic cause.".into()
             ));
-            let catalog = this.state.read(cx).model_catalog().clone();
-            catalog.update(cx, |c, cx| {
-                c.set_error_for_tests("Synthetic cause.".into(), cx);
-                *c.doctor_mut_for_tests() =
-                    Some(Err(CliError::answered("synthetic", "Synthetic cause.")));
-                c.pulls_mut_for_tests().insert(
-                    "synthetic-asr".into(),
-                    PullState::Failed(crate::model_catalog::DownloadFailure::new(
-                        "Synthetic speech model",
-                        CliError::answered("io", "/synthetic/private/partial: disk full"),
-                    )),
-                );
-            });
+            fail_models(this, cx);
             this.enrollment.loaded = true;
             let cause = setup::SetupCause::Label(Key::FeedbackCauseCanceled);
             this.enrollment.error = Some(SettingNotice::Failure(
@@ -6893,8 +6965,9 @@ mod tests {
         }
 
         for locale in [crate::i18n::Locale::PtBr, crate::i18n::Locale::FrFr] {
-            let translated = named(cx, &|_, cx| {
+            let translated = named(cx, &|this, cx| {
                 crate::i18n::apply_locale(locale, cx);
+                fail_models(this, cx);
             });
             for id in ["settings-models-error", "settings-models-verified"] {
                 let (role, words) = node(&translated, id);
