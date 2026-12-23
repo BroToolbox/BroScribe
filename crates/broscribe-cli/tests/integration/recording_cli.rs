@@ -180,15 +180,6 @@ fn recording_commands_require_a_daemon() {
         vec!["record", "discard", "--session", "s-synthetic", "--yes"],
         vec!["record", "tag", "--session", "s-synthetic", "x"],
         vec!["record", "live"],
-        vec![
-            "record",
-            "live",
-            "--session",
-            "s-synthetic",
-            "--follow",
-            "--max-seconds",
-            "18446744073709551615",
-        ],
         vec!["record", "auto-stop", "--on"],
         vec![
             "record",
@@ -5713,6 +5704,19 @@ fn following_writes_each_newer_turn_once_within_the_agents_window() {
         lines[total + 2],
         serde_json::json!({"type": "end", "session_id": FOLLOWED, "reason": "session_ended"})
     );
+}
+
+#[test]
+fn a_follow_limit_beyond_the_clock_is_no_limit() {
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let after = [live_turn(FOLLOWED, "mic-1", 2), nothing_recording()];
+    let server = follow_agent(&deps, live_snapshot(&[]), Vec::new(), after.into_iter());
+    let lines = follow(&deps, &["--max-seconds", "18446744073709551615"]);
+    server.join().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["turn"]["turn_id"], "mic-1");
+    assert_eq!(lines[2]["reason"], "session_ended");
 }
 
 fn live_identity(session: &str, status: Value, epoch: u64) -> broscribe_ipc::Event {
