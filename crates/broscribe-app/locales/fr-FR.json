@@ -1966,7 +1966,7 @@
   "export.json": "JSON (.{extension})",
   "export.markdown": "Markdown (.{extension})",
   "export.no_folder": "Impossible de trouver un dossier existant en dehors de la bibliothèque BroScribe.",
-  "export.notes_changed": "Les notes enregistrées ont changé après l’ouverture de cette fenêtre. Vérifiez-les avant de les inclure.",
+  "export.notes_changed": "Les notes enregistrées ont changé ou ont été supprimées après l’ouverture de cette fenêtre. Lisez-les sur la page de la réunion, puis ouvrez de nouveau Exporter.",
   "export.options": "Options d’exportation",
   "export.outside_library": "Choisissez un dossier existant en dehors de la bibliothèque BroScribe.",
   "export.privacy": "Le fichier contient la transcription. Il reste sur cet ordinateur, sauf si vous le déplacez ou le partagez.",

@@ -4407,10 +4407,9 @@ fn export_spec_stdin_isolates_timed_and_saved_notes() {
     );
     let default_md = std::fs::read_to_string(&default_out).unwrap();
     assert!(default_md.contains("Timed observation"), "{default_md}");
-    assert!(
-        !default_md.contains(PRIVATE_SAVED_NOTE_SENTINEL),
-        "{default_md}"
-    );
+    for private in [PRIVATE_SAVED_NOTE_SENTINEL, "Replacement private notes"] {
+        assert!(!default_md.contains(private), "{default_md}");
+    }
 }
 
 #[test]

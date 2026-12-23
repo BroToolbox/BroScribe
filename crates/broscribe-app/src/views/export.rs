@@ -71,7 +71,8 @@ impl SectionChoice {
 
     fn caption_in(&self, locale: Locale) -> String {
         let label = self.label_in(locale);
-        let key = if !self.available {
+        // Saved notes are listed only when there are some: turned off, they changed.
+        let key = if !self.available && !self.saved_notes_only {
             Key::ExportUnavailable
         } else if self.stale {
             Key::ExportStale
@@ -565,7 +566,7 @@ impl ExportForm {
         };
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
-        let library = state.library().clone();
+        let library = state.library().root().to_owned();
         let executor = cx.background_executor().clone();
         let picked =
             choose_export_path(state, &suggested_file_name(&self.meeting, self.format), cx);
@@ -616,20 +617,7 @@ impl ExportForm {
                 Ok(task) => task.await.map_err(ExportError::Command),
                 Err(refusal) => Err(refusal),
             };
-            let result = match result {
-                Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED => {
-                    let library = library.clone();
-                    let fresh = executor
-                        .spawn(async move { library.load_meeting_without_words(&meeting) })
-                        .await;
-                    this.update(cx, |this, _| this.ask_for_saved_notes_again(fresh.ok()))
-                        .ok();
-                    Err(ExportError::NotesChanged)
-                }
-                other => other,
-            };
             let config = if result.is_ok() {
-                let library = library.root().to_owned();
                 remember_export_dir(data_dir, library, path.clone(), executor).await
             } else {
                 None
@@ -642,6 +630,10 @@ impl ExportForm {
                 }
                 match result {
                     Ok(_) => cx.emit(ExportEvent::Saved(path)),
+                    Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED => {
+                        this.withhold_saved_notes();
+                        this.notice = Some(ExportError::NotesChanged);
+                    }
                     Err(error) => this.notice = Some(error),
                 }
                 cx.notify();
@@ -651,17 +643,12 @@ impl ExportForm {
         .detach();
     }
 
-    /// Saved Notes changed after the user agreed to include them: offer the
-    /// `fresh` ones unticked and keep every other choice.
-    fn ask_for_saved_notes_again(&mut self, fresh: Option<Meeting>) {
+    /// This form never showed the notes that replaced the chosen ones, so it
+    /// cannot offer them. A form opened later can.
+    fn withhold_saved_notes(&mut self) {
         for choice in self.sections.iter_mut().filter(|c| c.saved_notes_only) {
+            choice.available = false;
             choice.checked = false;
-        }
-        if let Some(meeting) = fresh {
-            if meeting.notes_body.is_none() {
-                self.sections.retain(|choice| !choice.saved_notes_only);
-            }
-            self.meeting = meeting.into();
         }
     }
 
@@ -1298,52 +1285,57 @@ mod tests {
     }
 
     #[gpui::test]
-    fn saved_notes_changed_since_the_choice_are_refused_and_offered_again(cx: &mut TestAppContext) {
+    fn changed_saved_notes_are_refused_and_wait_for_a_new_form(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let sent: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
-        let log = sent.clone();
+        let current: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+        let (log, cli_notes) = (sent.clone(), current.clone());
         let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
             let spec: serde_json::Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
-            log.lock()
-                .unwrap()
-                .push(spec["saved_notes_revision"].clone());
-            Err(CliError::answered(ops::NOTES_CHANGED, "changed"))
+            let revision = spec["saved_notes_revision"].clone();
+            log.lock().unwrap().push(revision.clone());
+            if revision.is_null() || revision == *cli_notes.lock().unwrap() {
+                Ok(json!({"path": "x", "sections": [], "omitted": []}))
+            } else {
+                Err(CliError::answered(ops::NOTES_CHANGED, "changed"))
+            }
         });
         let mut meeting = lib.load_meeting(&s.meeting).unwrap();
         meeting.notes_body = Some("Synthetic notes on screen".into());
         let seen = ops::notes_body_revision(&meeting);
-        let form = cx.new(|_| ExportForm::new(app, meeting.clone()));
-        let saved = |f: &ExportForm| f.sections.iter().position(|c| c.saved_notes_only);
-        let export = |cx: &mut TestAppContext| {
+        let saved = |f: &ExportForm| f.sections.iter().position(|c| c.saved_notes_only).unwrap();
+        let export = |cx: &mut TestAppContext, form: &gpui::Entity<ExportForm>| {
             form.update(cx, |f, cx| {
-                f.toggle_section(saved(f).unwrap(), cx);
+                f.toggle_section(saved(f), cx);
                 f.export(cx);
             });
             let out = dir.path().join("synthetic.md");
             cx.simulate_new_path_selection(move |_| Some(out));
+            cx.run_until_parked();
         };
 
-        // Another program replaces the notes while the save dialog is open.
+        // Another program replaces the notes while the form is open.
+        let form = cx.new(|_| ExportForm::new(app.clone(), meeting.clone()));
         meeting.notes_body = Some("Synthetic replacement".into());
-        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-        export(cx);
-        cx.run_until_parked();
-        form.update(cx, |f, cx| {
-            assert_eq!(f.notice(), Some(&ExportError::NotesChanged));
-            assert!(!f.sections[saved(f).unwrap()].checked);
-            assert!(f.sections[0].checked && !f.running());
-            f.toggle_section(0, cx);
-        });
-        // Choosing them again agrees to the replacement, and only to that.
         let fresh = ops::notes_body_revision(&meeting);
-        meeting.notes_body = None;
-        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-        export(cx);
-        cx.run_until_parked();
-        assert_eq!(*sent.lock().unwrap(), [json!(seen), json!(fresh)]);
+        current.lock().unwrap().clone_from(&fresh);
+        export(cx, &form);
         form.read_with(cx, |f, _| {
-            assert!(saved(f).is_none());
-            assert!(!f.sections[0].checked, "the other choices were reset");
+            assert_eq!(f.notice(), Some(&ExportError::NotesChanged));
+            let notes = &f.sections[saved(f)];
+            assert!(!notes.checked && !notes.available);
+            assert_eq!(notes.caption_in(Locale::EnUs), "Saved notes");
         });
+        // The box stays off here, and the rest still exports.
+        export(cx, &form);
+        form.read_with(cx, |f, _| assert_eq!(f.notice(), None));
+        // A form opened from the reloaded page offers the new notes.
+        let reopened = cx.new(|_| ExportForm::new(app, meeting));
+        export(cx, &reopened);
+        reopened.read_with(cx, |f, _| assert_eq!(f.notice(), None));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [json!(seen), json!(null), json!(fresh)]
+        );
     }
 }
