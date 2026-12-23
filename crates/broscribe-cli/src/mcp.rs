@@ -974,7 +974,7 @@ struct SearchSummariesParams {
     /// Max results, 1–500 (default 20).
     #[serde(default)]
     limit: Option<u32>,
-    /// Default summary. saved_note is private: only if the user asks.
+    /// Default summary.
     #[serde(default, rename = "in")]
     scope: Option<SummaryScope>,
 }
@@ -984,7 +984,6 @@ struct SearchSummariesParams {
 enum SummaryScope {
     Summary,
     Note,
-    SavedNote,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -1694,7 +1693,6 @@ impl Server {
         let kinds: &[_] = match p.scope {
             None | Some(SummaryScope::Summary) => &[GeneratedKind::Summary],
             Some(SummaryScope::Note) => &[GeneratedKind::Note, GeneratedKind::Bookmark],
-            Some(SummaryScope::SavedNote) => &[GeneratedKind::SavedNote],
         };
         let SearchSummariesParams { query, limit, .. } = p;
         self.search_generated(&ctx, kinds, SearchGeneratedParams { query, limit })
@@ -5344,6 +5342,13 @@ mod tests {
     }
 
     #[test]
+    fn saved_notes_are_no_scope_of_a_search() {
+        let scope = |scope| json!({ "query": "x", "in": scope });
+        let read = serde_json::from_value::<SearchSummariesParams>;
+        assert!(read(scope("note")).is_ok() && read(scope("saved_note")).is_err());
+    }
+
+    #[test]
     fn handshake_wire_bytes_and_schema_compaction_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
@@ -5411,7 +5416,7 @@ mod tests {
             // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model;
             // 92,686 B tools/list (93,473 B handshake) after get_transcript's format and shorter descriptions.
             // 94,298 B tools/list (95,085 B handshake) after search_summaries and set_meeting_date;
-            // 94,488 B tools/list (95,275 B handshake) after search_summaries' `in`.
+            // 94,573 B tools/list (95,360 B handshake) after search_summaries' `in`.
             assert!(
                 tools_bytes <= 95_000,
                 "tools/list grew to {tools_bytes} B (budget <= 95,000 B; baseline 120,665 B)"

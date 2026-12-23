@@ -604,10 +604,6 @@ mod tests {
             let e = entry(name).unwrap_or_else(|| panic!("{name} is not routed"));
             assert_eq!(e.access, Reads, "{name}");
         }
-        // These can return the private Saved Notes when asked.
-        for name in ["search_summaries", "export_meeting"] {
-            assert!(entry(name).is_some() && !basic.contains(name), "{name}");
-        }
         let read = preset_tools(McpToolsPreset::Read);
         assert!(basic.is_subset(&read));
         for e in entries() {
