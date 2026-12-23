@@ -262,8 +262,8 @@ fn parse_vcard(text: &str) -> Vec<Contact> {
     out
 }
 
-/// Splits one CSV record (double-quoted fields, `""` escapes).
-fn csv_fields(line: &str) -> Vec<String> {
+/// Splits one CSV record at `separator` (double-quoted fields, `""` escapes).
+fn csv_fields(line: &str, separator: char) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -275,7 +275,9 @@ fn csv_fields(line: &str) -> Vec<String> {
                 chars.next();
             }
             '"' => quoted = !quoted,
-            ',' | ';' if !quoted => fields.push(std::mem::take(&mut cur).trim().to_owned()),
+            c if c == separator && !quoted => {
+                fields.push(std::mem::take(&mut cur).trim().to_owned());
+            }
             _ => cur.push(c),
         }
     }
@@ -284,45 +286,57 @@ fn csv_fields(line: &str) -> Vec<String> {
 }
 
 /// CSV with a header naming a `name` and an `e-mail` column, or headerless
-/// `name,email` rows.
+/// rows, where the e-mail is the cell with an address and the name the first
+/// other one.
 fn parse_csv(text: &str) -> Vec<Contact> {
-    let mut rows = text
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty())
-        .map(csv_fields);
-    let Some(first) = rows.next() else {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(first) = lines.first() else {
         return Vec::new();
     };
-    let header: Vec<String> = first.iter().map(|h| fold(h)).collect();
-    let email_col = header.iter().position(|h| h.contains("mail"));
+    // One separator per file: the other one can be part of a name.
+    let separator = if csv_fields(first, ';').len() > 1 {
+        ';'
+    } else {
+        ','
+    };
+    let mut rows: Vec<Vec<String>> = lines.iter().map(|l| csv_fields(l, separator)).collect();
+    let header: Vec<String> = rows[0].iter().map(|h| fold(h)).collect();
+    // "mail" is also in gmail.com and in names such as Maillard: a label's
+    // row has no address, and its column has one further down.
+    let email_col = header.iter().enumerate().position(|(i, h)| {
+        h.contains("mail")
+            && rows[1..]
+                .iter()
+                .any(|row| row.get(i).is_some_and(|cell| cell.contains('@')))
+    });
     let name_col = header
         .iter()
         .position(|h| h == "name" || h == "full name" || h == "display name")
         .or_else(|| header.iter().position(|h| h.contains("name")));
-    let has_header = email_col.is_some() || name_col.is_some();
-    let (name_col, email_col) = if has_header {
-        (name_col, email_col)
-    } else {
-        (Some(0), Some(1))
-    };
-    let pick = |row: &[String], col: Option<usize>| {
-        col.and_then(|i| row.get(i))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let data: Vec<Vec<String>> = if has_header {
-        rows.collect()
-    } else {
-        std::iter::once(first).chain(rows).collect()
-    };
-    data.iter()
+    let has_header =
+        !header.iter().any(|h| h.contains('@')) && (email_col.is_some() || name_col.is_some());
+    if has_header {
+        rows.remove(0);
+    }
+    let is_address = |cell: &String| cell.contains('@') && !cell.contains(char::is_whitespace);
+    rows.iter()
         .filter_map(|row| {
-            let name = pick(row.as_slice(), name_col);
-            let emails: Vec<String> = pick(row.as_slice(), email_col)
-                .filter(|e| e.contains('@'))
-                .into_iter()
-                .collect();
+            let (name, email) = if has_header {
+                (
+                    name_col.and_then(|i| row.get(i)),
+                    email_col
+                        .and_then(|i| row.get(i))
+                        .filter(|e| e.contains('@')),
+                )
+            } else {
+                (
+                    row.iter()
+                        .find(|cell| !cell.is_empty() && !is_address(cell)),
+                    row.iter().find(|cell| is_address(cell)),
+                )
+            };
+            let name = name.filter(|n| !n.is_empty()).cloned();
+            let emails: Vec<String> = email.cloned().into_iter().collect();
             (name.is_some() || !emails.is_empty()).then_some(Contact { name, emails })
         })
         .collect()
@@ -1190,6 +1204,46 @@ mod tests {
         let c = parse_csv("Ana Example,ana@example.com\n");
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].name.as_deref(), Some("Ana Example"));
+    }
+
+    #[test]
+    fn csv_without_header_keeps_the_first_contact_and_every_name() {
+        let shown = |text: &str| -> Vec<(Option<String>, Vec<String>)> {
+            parse_csv(text)
+                .into_iter()
+                .map(|c| (c.name, c.emails))
+                .collect()
+        };
+        for domain in ["gmail.com", "hotmail.com", "company.test"] {
+            let ana = format!("ana@{domain}");
+            let bo = ("Bo Test".to_owned(), "bo@example.com".to_owned());
+            assert_eq!(
+                shown(&format!("Ana Example,{ana}\nBo Test,bo@example.com\n")),
+                [
+                    (Some("Ana Example".into()), vec![ana.clone()]),
+                    (Some(bo.0), vec![bo.1.clone()]),
+                ],
+                "{domain}"
+            );
+            assert_eq!(
+                shown(&format!("{ana}\nbo@example.com\n")),
+                [(None, vec![ana]), (None, vec![bo.1])],
+                "{domain}"
+            );
+        }
+        // A name with "mail" in it is no label, and a semicolon file may
+        // hold unquoted commas.
+        assert_eq!(
+            shown("Maillard Example;\nExample, Ana;ana@gmail.com\n"),
+            [
+                (Some("Maillard Example".into()), vec![]),
+                (Some("Example, Ana".into()), vec!["ana@gmail.com".into()]),
+            ]
+        );
+        assert_eq!(
+            shown("Name;E-mail\nExample, Ana;ana@gmail.com\n"),
+            [(Some("Example, Ana".into()), vec!["ana@gmail.com".into()])]
+        );
     }
 
     #[test]
