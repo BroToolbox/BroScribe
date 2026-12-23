@@ -283,7 +283,7 @@ fn unnamed_voice_in(locale: Locale, meeting: &Meeting, id: SpeakerId) -> String 
 }
 
 fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> String {
-    if line.overlapping_speech && line.line_person.is_none() {
+    if line.is_unattributed() {
         return i18n::t_in(locale, Key::MeetingVoiceOverlap).to_owned();
     }
     if let Some(name) = line
@@ -317,8 +317,7 @@ fn qualified_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine)
 }
 
 pub(super) fn line_speaker_key(line: &TranscriptLine) -> String {
-    if line.overlapping_speech && line.line_person.is_none() {
-        // Nobody can tell whose words these are, so no speaker's filter has them.
+    if line.is_unattributed() {
         transcript::OVERLAP_LABEL.to_owned()
     } else if let Some(person) = &line.person_id {
         person.to_string()
@@ -3784,7 +3783,7 @@ impl MeetingView {
                     .find(|row| row.id == speaker && row.assignment == Assignment::Suggested)
             })
             .and_then(|row| row.proposal.as_ref());
-        let badge = if line.overlapping_speech && line.line_person.is_none() {
+        let badge = if line.is_unattributed() {
             Some((
                 kit::BadgeTone::Unresolved,
                 i18n::t(Key::MeetingVoiceOverlap, cx).to_owned(),

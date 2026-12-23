@@ -2333,7 +2333,8 @@ pub(crate) struct TranscriptArgs {
     /// Meeting ID (m-…).
     #[arg(required = true)]
     pub meeting: Option<String>,
-    /// Only this speaker: S1, S2, … or a person.
+    /// Only this speaker: S1, S2, …, a person or a shown label. "Overlapping
+    /// speech" gives the overlapping lines, which are no speaker's.
     #[arg(long)]
     pub speaker: Option<String>,
     /// From this time (hh:mm:ss, mm:ss or seconds).
