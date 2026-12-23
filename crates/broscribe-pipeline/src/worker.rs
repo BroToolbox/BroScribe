@@ -315,7 +315,7 @@ pub(crate) struct WorkerModels {
     /// jobs targeting the same track, bracketed by [`broscribe_core::cleanup::FileVersion`]
     /// so replaced or rewritten audio never hits a stale entry.
     decoded_track: Option<(DecodedTrackKey, Arc<Vec<f32>>)>,
-    /// Referenced files these jobs verified, each valid for its file version.
+    /// Referenced files the current voice job verified.
     checked: crate::audio::CheckedFiles,
 }
 
@@ -2215,6 +2215,7 @@ fn confirm_job(
     data_dir: &Path,
     emit: EventSink<'_>,
 ) -> Result<(String, Option<RetentionTarget>)> {
+    models.checked = Default::default();
     let publication: ConfirmationPublication = input(job)?;
     if job.input.get("speakers").is_some() {
         return confirm_centroids_job(

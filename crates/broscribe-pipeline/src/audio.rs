@@ -1,12 +1,13 @@
 //! Audio input: decode through the [`DecoderChain`], convert to 16 kHz mono
 //! f32 (design §6.3) and hash the source file.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub use broscribe_capture::resample::{Resample16k, TARGET_RATE};
-use broscribe_core::cleanup::FileVersion;
 use broscribe_core::{Error, Result, ops};
 #[cfg(test)]
 use broscribe_platform::PcmSink;
@@ -22,6 +23,8 @@ pub struct TrackSource {
     pub track_index: usize,
     pub offset_s: f64,
     pub sha256: String,
+    /// The file's saved size (0: only its hash was saved).
+    pub bytes: u64,
 }
 
 /// Resolve logical tracks without mixing audio. Relative paths are relative to
@@ -48,6 +51,7 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
                 track_index: s.track_index,
                 offset_s: s.offset_s,
                 sha256: s.sha256.clone(),
+                bytes: 0,
             })
             .collect();
     }
@@ -58,6 +62,7 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
             track_index: 0,
             offset_s: 0.0,
             sha256: recording.sha256.clone(),
+            bytes: recording.bytes,
         }];
     }
     meeting
@@ -70,42 +75,59 @@ pub fn meeting_tracks(meeting: &broscribe_core::schema::Meeting) -> Vec<TrackSou
             track_index: i,
             offset_s: 0.0,
             sha256: recording.sha256.clone(),
+            bytes: recording.bytes,
         })
         .collect()
 }
 
-/// Referenced files one operation has verified, so each is hashed once. They
-/// belong to someone else and may hold another recording by now. The
-/// library's own copies (relative paths) are not checked.
+/// The files outside the library one operation has hashed, with the size and
+/// modification time each had: a file is hashed again only when those change.
 #[derive(Default)]
-pub struct CheckedFiles(Vec<(PathBuf, String, FileVersion)>);
+pub struct CheckedFiles(HashMap<PathBuf, (Stamp, String)>);
+
+type Stamp = (u64, Option<SystemTime>);
 
 impl CheckedFiles {
-    /// The version of `source`'s file that holds the audio it was imported
-    /// with (`None` for the library's own copy); an error when it holds
-    /// anything else.
-    pub(crate) fn check(&mut self, source: &TrackSource) -> Result<Option<FileVersion>> {
-        let path = &source.path;
-        if !path.is_absolute() {
-            return Ok(None);
+    /// [`file_sha256`], read once.
+    pub fn hash(&mut self, path: &Path) -> Result<(String, u64)> {
+        let meta = std::fs::metadata(path).map_err(|e| Error::io_at(path, e))?;
+        let stamp = (meta.len(), meta.modified().ok());
+        if let Some((seen, sha)) = self.0.get(path)
+            && *seen == stamp
+        {
+            return Ok((sha.clone(), stamp.0));
         }
-        let mut file = File::open(path).map_err(|e| Error::io_at(path, e))?;
-        let version = FileVersion::from_file(&file).map_err(|e| Error::io_at(path, e))?;
-        let known = |(p, sha, v): &(PathBuf, String, FileVersion)| {
-            p == path && *sha == source.sha256 && *v == version
-        };
-        if !self.0.iter().any(known) {
-            if hash_audio(&mut file, path)?.0 != source.sha256 {
-                return Err(ops::recording_changed(path));
-            }
-            self.0.push((path.clone(), source.sha256.clone(), version));
+        let (sha, bytes) = file_sha256(path)?;
+        self.0.insert(path.to_owned(), (stamp, sha.clone()));
+        Ok((sha, bytes))
+    }
+
+    /// Refuses a file that no longer holds the audio saved as `sha256`,
+    /// `bytes` long (0: not saved). Without a saved hash there is nothing to
+    /// compare. Call it again after reading the file.
+    pub fn check(&mut self, path: &Path, sha256: &str, bytes: u64) -> Result<()> {
+        if sha256.is_empty() {
+            return Ok(());
         }
-        Ok(Some(version))
+        let meta = std::fs::metadata(path).map_err(|e| Error::io_at(path, e))?;
+        if (bytes != 0 && bytes != meta.len()) || self.hash(path)?.0 != sha256 {
+            return Err(ops::recording_changed(path));
+        }
+        Ok(())
+    }
+
+    /// [`Self::check`] of a referenced track; the library's own copies
+    /// (relative paths) are not checked.
+    pub(crate) fn check_track(&mut self, source: &TrackSource) -> Result<()> {
+        if source.path.is_absolute() {
+            self.check(&source.path, &source.sha256, source.bytes)?;
+        }
+        Ok(())
     }
 }
 
 /// Decodes one stored track. A referenced file must hold the audio it was
-/// imported with, before and after the read.
+/// imported with.
 pub fn decode_meeting_track(
     lib: &broscribe_core::Library,
     decoders: &DecoderChain,
@@ -113,27 +135,11 @@ pub fn decode_meeting_track(
     source: &TrackSource,
     checked: &mut CheckedFiles,
 ) -> Result<Vec<f32>> {
-    let path = if source.path.is_absolute() {
-        source.path.clone()
-    } else {
-        lib.meeting_dir(&meeting.id)?.join(&source.path)
-    };
-    let input = crate::manifest::ManifestSource {
-        path,
-        audio_track_index: Some(source.track_index),
-        role: broscribe_core::schema::TrackRole::Mixed,
-        person_hint: None,
-        offset_s: source.offset_s,
-    };
-    // Twice: opening the file in another app can change its version alone.
-    for _ in 0..2 {
-        let version = checked.check(source)?;
-        let samples = crate::multitrack::decode_source(decoders, &input)?;
-        if version == checked.check(source)? {
-            return Ok(samples);
-        }
-    }
-    Err(ops::recording_changed(&source.path))
+    let path = crate::confirm::resolve_confirmation_track_path(lib, meeting, source)?;
+    checked.check_track(source)?;
+    let samples = decode_track_16k(decoders, &path, source.track_index)?.samples;
+    checked.check_track(source)?;
+    Ok(samples)
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -467,6 +473,38 @@ mod tests {
         let s = vec![0.0; 16_000];
         assert_eq!(slice_s(&s, 0.5, 2.0).len(), 8_000);
         assert_eq!(slice_s(&s, 2.0, 3.0).len(), 0);
+    }
+
+    #[test]
+    fn a_file_is_hashed_once_and_compared_with_what_was_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("call.wav");
+        std::fs::write(&path, "first").unwrap();
+        let sha = file_sha256(&path).unwrap().0;
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let write = |text: &str, seconds| {
+            std::fs::write(&path, text).unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            let later = time + std::time::Duration::from_secs(seconds);
+            file.set_modified(later).unwrap();
+        };
+        let mut checked = CheckedFiles::default();
+        let mut refused = |sha: &str, bytes| match checked.check(&path, sha, bytes) {
+            Ok(()) => false,
+            Err(e) => {
+                assert!(ops::is_recording_changed(&e), "{e}");
+                true
+            }
+        };
+        assert!(!refused("", 9), "no hash was saved");
+        assert!(refused(&sha, 9), "another size");
+        assert!(!refused(&sha, 5));
+        write("other", 0);
+        assert!(!refused(&sha, 5), "same size and time: not hashed again");
+        write("other", 1);
+        assert!(refused(&sha, 5), "another time: hashed again");
+        write("first", 2);
+        assert!(!refused(&sha, 5), "the same bytes saved again");
     }
 
     #[test]

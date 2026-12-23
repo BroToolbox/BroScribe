@@ -1538,7 +1538,10 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
             Key::MeetingFailureTranscriptChanged
         }
         LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
-        _ if message.ends_with(broscribe_core::ops::RECORDING_CHANGED) => {
+        _ if message
+            .trim_end_matches('.')
+            .ends_with(broscribe_core::ops::RECORDING_CHANGED) =>
+        {
             Key::FeedbackCauseRecordingChanged
         }
         SETTINGS_FILE_UNREADABLE => Key::FeedbackCauseSettings,
@@ -3176,10 +3179,12 @@ mod tests {
         let replaced = broscribe_core::ops::recording_changed(Path::new("/synthetic/call.wav"));
         let replaced = stored_error(&replaced.to_string()).unwrap();
         for locale in [Locale::PtBr, Locale::FrFr] {
-            assert_eq!(
+            for text in [
                 core_user_text_in(locale, &replaced),
-                i18n::t_in(locale, Key::FeedbackCauseRecordingChanged)
-            );
+                CliError::from_core(&replaced).user_text_in(locale),
+            ] {
+                assert_eq!(text, i18n::t_in(locale, Key::FeedbackCauseRecordingChanged));
+            }
             let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
             let file = CliError::answered("io", private);
             let tool = CliError::new("io", private);

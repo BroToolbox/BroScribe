@@ -17,10 +17,10 @@ use crate::schema::{
 };
 use crate::{Error, Library, MeetingId, PersonId, Result};
 
-/// Why a referenced recording is refused: its file no longer holds the audio
-/// the meeting was made from.
+/// Why a recording outside the library is refused: another one was saved over
+/// its file.
 pub const RECORDING_CHANGED: &str =
-    "this file changed since it was imported; put the original file back and try again";
+    "this file was replaced; put the original back, or import the new one";
 
 /// The [`RECORDING_CHANGED`] refusal of the file at `path`.
 pub fn recording_changed(path: &Path) -> Error {

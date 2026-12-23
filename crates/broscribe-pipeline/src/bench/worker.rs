@@ -336,7 +336,7 @@ impl AudioCache {
                     self.tracks.push((source, samples));
                 }
             } else if let Some(path) = &e.audio_path {
-                let (sha256, _) = file_sha256(path)?;
+                let (sha256, bytes) = file_sha256(path)?;
                 self.same_audio = meetings_with_audio(env.lib, &sha256)?;
                 self.tracks.push((
                     TrackSource {
@@ -345,6 +345,7 @@ impl AudioCache {
                         track_index: 0,
                         offset_s: 0.0,
                         sha256,
+                        bytes,
                     },
                     decode_16k(env.decoders, path)?.samples,
                 ));

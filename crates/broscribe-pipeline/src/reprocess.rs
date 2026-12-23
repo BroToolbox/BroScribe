@@ -32,7 +32,7 @@
 //!   changes the text, so its corrections are usually dropped. Speaker
 //!   identity never depends on them.
 //! - Whisper-style runtimes decode each language span in its language and get
-//!   hotwords (attendees, known people, configured terms).
+//!   hotwords (configured terms, attendees, known people).
 //!
 //! Decoding and inference run outside the lock; the commit is one write,
 //! always inside a queue lease's checked commit: a queued run through the
@@ -347,7 +347,12 @@ fn run_input(
         progress: env.progress,
         execution: env.execution,
     };
-    let run = |loaded| {
+    // A replaced file is refused before any model is loaded.
+    let mut checked = CheckedFiles::default();
+    for source in meeting_tracks(&meeting) {
+        checked.check_track(&source)?;
+    }
+    let mut run = |loaded| {
         reprocess_published(
             &env,
             loaded,
@@ -358,6 +363,7 @@ fn run_input(
             lease,
             input.search_confirmation.as_deref().unwrap_or_default(),
             cancelled,
+            &mut checked,
         )
     };
     match (meeting.import_kind, input.asr_only, cache) {
@@ -613,13 +619,26 @@ pub(crate) fn reprocess(
         REPROCESS_KIND,
         &what,
         &AtomicBool::new(false),
-        |lease| reprocess_published(env, models.into(), meeting_id, opts, lease, "", None),
+        |lease| {
+            let checked = &mut CheckedFiles::default();
+            reprocess_published(
+                env,
+                models.into(),
+                meeting_id,
+                opts,
+                lease,
+                "",
+                None,
+                checked,
+            )
+        },
     )?
     .ok_or_else(|| Error::LibraryBusy(format!("{meeting_id} (a worker took its reprocessing)")))
 }
 
 /// Reprocessing published through `lease`'s checked commit; nothing is
 /// written once `cancelled` is set.
+#[allow(clippy::too_many_arguments)]
 fn reprocess_published(
     env: &Env<'_>,
     mut models: ImportModels<'_>,
@@ -628,6 +647,7 @@ fn reprocess_published(
     lease: &LeaseHandle,
     search_confirmation: &str,
     cancelled: Option<&AtomicBool>,
+    checked: &mut CheckedFiles,
 ) -> Result<ReprocessOutcome> {
     let interrupted = || {
         cancelled
@@ -657,11 +677,6 @@ fn reprocess_published(
         return Ok(out);
     }
     let sources = meeting_tracks(&meeting);
-    // Every file first: a replaced one is refused before any analysis.
-    let mut checked = CheckedFiles::default();
-    for source in &sources {
-        checked.check(source)?;
-    }
     let kind_changed = || Error::InvalidInput("Import kind changed during reprocessing".into());
     let read_current = |tx: &WriteTx<'_>| {
         let current = tx.library().load_meeting(meeting_id)?;
@@ -690,14 +705,8 @@ fn reprocess_published(
         "{meeting_id}: analyzing stored recording tracks"
     ));
     if opts.asr_only || speaker_model.is_none() {
-        let regions = transcribe_tracks(
-            env,
-            vad.as_mut(),
-            asr.as_ref(),
-            &meeting,
-            &sources,
-            &mut checked,
-        )?;
+        let regions =
+            transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources, checked)?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
@@ -859,7 +868,7 @@ fn reprocess_published(
             setup,
             handling,
             me.as_ref(),
-            |i, _| decode_meeting_track(env.lib, env.decoders, &meeting, &sources[i], &mut checked),
+            |i, _| decode_meeting_track(env.lib, env.decoders, &meeting, &sources[i], checked),
             |idx, samples, _, _| {
                 if has_captions {
                     staged[idx] = Some(multitrack::StagedTrackPcm::write(
@@ -1596,33 +1605,14 @@ mod tests {
     use broscribe_core::{SpeakerId, ops};
     use broscribe_models::AsrOutput;
     use broscribe_models::fakes::ToneEmbedder;
-    use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
-    use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
-    use std::path::Path;
+    use broscribe_platform::DecoderChain;
 
     use super::*;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{Fixture, models};
+    use crate::testutil::{Fixture, ReplacedOnRead, models};
 
     fn sid(n: u32) -> SpeakerId {
         SpeakerId::new(n).unwrap()
-    }
-
-    /// Another program saves `with` over the file as it is read.
-    struct ReplacedOnRead {
-        with: std::path::PathBuf,
-    }
-    impl MediaDecoder for ReplacedOnRead {
-        fn name(&self) -> &str {
-            "replaced-on-read"
-        }
-        fn probe(&self, path: &Path) -> Result<MediaInfo> {
-            SymphoniaDecoder::new().probe(path)
-        }
-        fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
-            std::fs::copy(&self.with, path).unwrap();
-            SymphoniaDecoder::new().decode(path, sink)
-        }
     }
 
     #[test]
@@ -1631,6 +1621,8 @@ mod tests {
         let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
         let other = fx.wav("other.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
         let original = std::fs::read(&file).unwrap();
+        let same = fx.input.join("same.wav");
+        std::fs::copy(&file, &same).unwrap();
         let options = ImportOptions {
             handling: Some(broscribe_core::schema::Handling::Reference),
             ..Default::default()
@@ -1647,18 +1639,20 @@ mod tests {
             std::fs::copy(&other, &file).unwrap();
             let replaced = run(&fx).unwrap_err();
             std::fs::write(&file, &original).unwrap();
-            let swapping = DecoderChain::new(vec![Box::new(ReplacedOnRead {
-                with: other.clone(),
-            })]);
-            let chain = std::mem::replace(&mut fx.chain, swapping);
+            let replacing = |with: &std::path::Path| {
+                DecoderChain::new(vec![Box::new(ReplacedOnRead(with.to_owned()))])
+            };
+            let chain = std::mem::replace(&mut fx.chain, replacing(&other));
             let while_reading = run(&fx).unwrap_err();
-            fx.chain = chain;
             for error in [replaced, while_reading] {
                 assert!(ops::is_recording_changed(&error), "{error}");
             }
             assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+            // The same bytes put back, or saved again during the read.
             std::fs::write(&file, &original).unwrap();
+            fx.chain = replacing(&same);
             run(&fx).unwrap();
+            fx.chain = chain;
         }
     }
 
@@ -2677,6 +2671,21 @@ mod tests {
         // The skipped run closed its reserved job.
         let queue = broscribe_core::queue::Queue::open(fx.lib.root()).unwrap();
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+        // Nor does a referenced file that another recording replaced.
+        let file = fx.wav("call.wav", &[(Some(1), 3.0)]);
+        let options = ImportOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..Default::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &file, &options)
+            .unwrap()
+            .meeting_id;
+        fx.wav("call.wav", &[(Some(2), 3.0)]);
+        let idle = AtomicBool::new(false);
+        let error =
+            run_reprocess_interactive(&fx.env(), &id, None, false, &MissingModels, &idle, None)
+                .unwrap_err();
+        assert!(ops::is_recording_changed(&error), "{error}");
     }
 
     #[test]
@@ -3374,6 +3383,7 @@ mod tests {
                 &holder,
                 "",
                 None,
+                &mut CheckedFiles::default(),
             )
             .unwrap_err();
             assert_eq!(err.code(), "lease_lost");
