@@ -82,6 +82,19 @@ fn voices_learn_from_saved_clean_speech() {
     m.speakers[1].clean_speech = vec![[2.0, 4.0]];
     let mine = [(0.0, 2.0), (4.0, 6.0), (10.0, 15.0)];
     assert_eq!(learnable_speech(&m, sid(1)), mine);
+    // Music on hold has no words. A late first word keeps its whole stretch,
+    // and is all there is on a track taken as one voice.
+    let mut held = m.clone();
+    held.speakers[1]
+        .clean_speech
+        .extend([[20.0, 24.0], [30.0, 70.0]]);
+    held.speakers.push(Speaker::new(sid(3), "t1"));
+    held.segments.push(seg(3, 2, 22.2, "Late"));
+    let mut alone = seg(4, 3, 2.2, "Late");
+    alone.track = "t1".into();
+    held.segments.push(alone);
+    assert_eq!(learnable_speech(&held, sid(2)), [(20.0, 24.0)]);
+    assert_eq!(learnable_speech(&held, sid(3)), [(2.2, 4.2)]);
     // A line of someone else inside the stretch, or one with two voices.
     for (speaker, overlap) in [(2, vec![]), (1, vec![[12.5, 12.8]])] {
         let mut line = seg(3, speaker, 12.0, "Someone else");

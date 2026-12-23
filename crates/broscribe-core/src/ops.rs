@@ -6547,9 +6547,10 @@ fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
 /// worker, centroids and re-embedding all cut their samples from it.
 ///
 /// Where the analysis saved who spoke when, this is the speaker's clean speech
-/// outside every other line. It leaves out voices the recogniser wrote no
-/// words for, and a gap between words does not cut it. Tracks without it
-/// (older analyses, tracks taken as one voice) use the runs of segments.
+/// outside every other line, where it touches a line of their own. It leaves
+/// out voices the recogniser wrote no words for, music and noise, and a gap
+/// between words does not cut it. Tracks without it (older analyses, tracks
+/// taken as one voice) use the runs of segments.
 pub fn learnable_speech(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
     let Some(own) = meeting.speaker(speaker) else {
         return Vec::new();
@@ -6561,17 +6562,16 @@ pub fn learnable_speech(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)
     {
         return speaker_runs(meeting, speaker, true);
     }
-    let others: Vec<_> = meeting
+    let (lines, others): (Vec<_>, Vec<_>) = meeting
         .segments
         .iter()
-        .filter(|s| {
-            s.track == own.track && (s.speaker != Some(speaker) || !s.speech_overlap.is_empty())
-        })
-        .map(|s| (s.start, s.end))
-        .collect();
+        .filter(|s| s.track == own.track)
+        .partition(|s| s.speaker == Some(speaker) && s.speech_overlap.is_empty());
+    let others: Vec<_> = others.iter().map(|s| (s.start, s.end)).collect();
     transcript_edits::subtract_ranges(&own.clean_speech, &others)
         .into_iter()
         .map(|[a, b]| (a, b))
+        .filter(|&(a, b)| lines.iter().any(|line| line.start < b && line.end > a))
         .collect()
 }
 
