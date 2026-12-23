@@ -133,7 +133,7 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
                 "{}  {}  {}  {}",
                 h.meeting_id,
                 h.started_at.format("%Y-%m-%d %H:%M"),
-                NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
+                plain_title(h.meeting_title.as_deref()),
                 transcript::format_line(
                     h.start,
                     &h.display_speaker_name(),
@@ -173,6 +173,15 @@ fn prepare_utterance_query(
         None
     };
     Ok(note)
+}
+
+/// A meeting's title on one line; "(untitled)" for none or a blank one.
+fn plain_title(title: Option<&str>) -> String {
+    let title = NameStyle::Plain.apply(title.unwrap_or_default());
+    if title.is_empty() {
+        return "(untitled)".into();
+    }
+    title
 }
 
 /// The `next_cursor` of a page value ([`page_value`]); `None` on the last
@@ -238,7 +247,7 @@ fn search_generated(ctx: &mut Ctx<'_>, a: &SearchArgs, kind: GeneratedKind) -> R
                     "{}  {}  {}",
                     h.meeting_id,
                     h.started_at.format("%Y-%m-%d %H:%M"),
-                    NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
+                    plain_title(h.meeting_title.as_deref()),
                 )?;
                 if let (Some(name), Some(id)) = (&h.template_name, &h.template_id) {
                     write!(out, "  {} ({id})", NameStyle::Plain.apply(name))?;

@@ -2009,6 +2009,26 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     }
     let (code, v) = f.cli(&["export", &first, "--include", "nonsense"]);
     assert_eq!((code, &v["error"]["code"]), (1, &json!("invalid_input")));
+
+    // As text: the date, the title or that there is none, and the stale mark.
+    broscribe_core::ops::with_index(&Library::open_existing(f.lib()).unwrap(), |tx, index| {
+        let mut m = tx.load_meeting(&f.ids[0])?;
+        m.title = Some("  ".into());
+        m.enrichment.as_mut().unwrap().stale = true;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let day = hit["started_at"].as_str().unwrap()[..16].replace('T', " ");
+    let line = format!("{first}  {day}  (untitled)");
+    let text = f.cli_text(&["search", "voice 1 met", "--in", "summary", "--limit", "50"]);
+    let summary = format!("{line} (out of date): **Voice 1** and Voice 2 **met**.");
+    assert!(text.lines().any(|l| l == summary), "{text}");
+    let text = f.cli_text(&["search", "holds budget", "--in", "template"]);
+    let template = format!(
+        "{line}  Budget check (bant): **Budget** Voice 1 **holds** the **budget** for memo 0."
+    );
+    assert!(text.lines().any(|l| l == template), "{text}");
 }
 
 #[test]
