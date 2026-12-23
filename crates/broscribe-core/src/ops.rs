@@ -5156,6 +5156,19 @@ pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime
     Ok(latest)
 }
 
+/// Whether an address in a meeting that started at `since` was forgotten
+/// after it: itself or, for a guest without a profile, with their `name`.
+pub fn address_forgotten_since(
+    lib: &Library,
+    since: DateTime<FixedOffset>,
+    address: &str,
+    name: Option<&str>,
+) -> Result<bool> {
+    let named = name.map(|name| name_forgotten_since(lib, name));
+    let at = forgotten_since(lib, &fold(address))?.max(named.transpose()?.flatten());
+    Ok(at.is_some_and(|at| at >= since))
+}
+
 /// Writes the person ID's tombstone before removing the profile and
 /// returns the time and nonce for every tombstone of this forget. The ID carries the
 /// [`SCRUB_PENDING`] list until [`settle_scrub`] finds every record and

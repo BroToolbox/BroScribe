@@ -189,7 +189,12 @@ pub fn add_times(lib: &Library, items: &mut [ActionItem]) {
     }
 }
 
-fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&MeetingId>) -> Result<()> {
+/// Gives back the linked meeting, read once.
+fn check_links(
+    lib: &Library,
+    owner: Option<&PersonId>,
+    meeting: Option<&MeetingId>,
+) -> Result<Option<Meeting>> {
     if let Some(owner) = owner {
         lib.load_person(owner)?;
         if ops::pending_person_merge(lib)?.is_some_and(|p| &p.source == owner)
@@ -204,15 +209,15 @@ fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&Meeting
             ));
         }
     }
-    if let Some(id) = meeting {
-        check_deletion(lib, id)?;
-        if lib.load_meeting(id)?.processing.status == ProcessingStatus::Provisional {
-            return Err(Error::InvalidInput(
-                "Wait for the meeting to finish processing.".into(),
-            ));
-        }
+    let Some(id) = meeting else { return Ok(None) };
+    check_deletion(lib, id)?;
+    let meeting = lib.load_meeting_without_words(id)?;
+    if meeting.processing.status == ProcessingStatus::Provisional {
+        return Err(Error::InvalidInput(
+            "Wait for the meeting to finish processing.".into(),
+        ));
     }
-    Ok(())
+    Ok(Some(meeting))
 }
 
 pub(crate) fn before_owner_change(tx: &WriteTx<'_>) -> Result<bool> {
@@ -333,17 +338,12 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
     let lib = tx.library();
     let mut items = load(lib)?;
     let value = text(&spec.text)?;
-    check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    let meeting = check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
     let at_s = spec.at_s.map(millis);
-    if let Some(at) = at_s {
-        let meeting = spec.meeting_id.as_ref();
-        let meeting = meeting.map(|id| lib.load_meeting_without_words(id));
-        let meeting = meeting.transpose()?;
-        if meeting.is_none_or(|meeting| lines_from(&meeting, at).next().is_none()) {
-            return Err(Error::InvalidInput(
-                "Choose a meeting and the start of one of its transcript lines.".into(),
-            ));
-        }
+    if at_s.is_some_and(|at| meeting.is_none_or(|m| lines_from(&m, at).next().is_none())) {
+        return Err(Error::InvalidInput(
+            "Choose a meeting and the start of one of its transcript lines.".into(),
+        ));
     }
     let id = loop {
         let id = format!("ma-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);

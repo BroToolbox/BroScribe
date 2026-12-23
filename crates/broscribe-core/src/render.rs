@@ -27,9 +27,9 @@ impl PeopleLookup {
         self.people.get(id)
     }
 
-    /// The user, when their profile was loaded.
-    pub fn me(&self) -> Option<&Person> {
-        self.people.values().find(|person| person.is_self)
+    /// The loaded profiles, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &Person> {
+        self.people.values()
     }
 
     /// The person's name; "Me" for the self person without a name.
