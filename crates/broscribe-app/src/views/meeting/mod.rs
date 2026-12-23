@@ -3793,7 +3793,11 @@ impl MeetingView {
         let step = if forward { 1 } else { tabs.len() - 1 };
         let section = tabs[(self.selected_tab() + step) % tabs.len()].0;
         self.set_tab(section, cx);
-        match section {
+        self.focus_tab(section, window, cx);
+    }
+
+    fn focus_tab(&mut self, tab: MeetingTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
             MeetingTab::Transcript => {
                 if let Some(row) = self.active_transcript_row() {
                     self.select_entry(row, window, cx);
@@ -4639,11 +4643,7 @@ impl MeetingView {
             return;
         }
         self.set_tab(tab, cx);
-        let section = match tab {
-            MeetingTab::Templates => about::Section::Templates,
-            _ => about::Section::Summary,
-        };
-        self.focus_about(section, window, cx);
+        self.focus_tab(tab, window, cx);
     }
 
     fn reveal_library_match(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
