@@ -8534,11 +8534,8 @@ mod tests {
         let pending = |window: gpui::WindowHandle<SettingsView>, cx: &mut TestAppContext| {
             window
                 .update(cx, |this, _, cx| {
-                    let p = this.providers.read(cx);
-                    (
-                        p.key_form_provider().map(str::to_owned),
-                        p.pending_consent().map(str::to_owned),
-                    )
+                    let (form, consent) = this.providers.read(cx).open_drafts();
+                    (form.map(str::to_owned), consent.map(str::to_owned))
                 })
                 .unwrap()
         };
@@ -8546,7 +8543,7 @@ mod tests {
             window
                 .update(cx, |this, window, cx| {
                     this.providers.update(cx, |p, cx| {
-                        p.open_key_form("remote".into(), window, cx);
+                        p.type_api_key("remote", "sk-synthetic", window, cx);
                         p.request_consent("remote".into(), cx);
                     })
                 })

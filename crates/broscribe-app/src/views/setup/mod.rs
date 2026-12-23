@@ -7736,7 +7736,7 @@ mod tests {
                 assert_eq!(this.step(), Step::Summaries);
                 assert_eq!(this.name.read(cx).value().to_string(), "Ana");
                 this.providers.update(cx, |p, cx| {
-                    p.open_key_form("remote".into(), window, cx);
+                    p.type_api_key("remote", "sk-synthetic", window, cx);
                     p.request_consent("remote".into(), cx);
                 });
                 // Back.
@@ -7749,8 +7749,7 @@ mod tests {
         window
             .update(cx, |this, _, cx| {
                 assert_eq!(this.step(), Step::AudioCheck);
-                let p = this.providers.read(cx);
-                assert_eq!((p.key_form_provider(), p.pending_consent()), (None, None));
+                assert_eq!(this.providers.read(cx).open_drafts(), (None, None));
             })
             .unwrap();
         assert!(!closed.get());
