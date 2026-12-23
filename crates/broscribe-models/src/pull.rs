@@ -664,27 +664,9 @@ fn prefers_identity_encoding(url: &str) -> bool {
     .any(|ext| name.ends_with(ext))
 }
 
-/// Strong RFC 9110 entity-tag suitable for `If-Range` (never weak `W/` tags,
-/// no whitespace/CTLs, no internal `"`, no `*`).
+/// Strong RFC 9110 entity-tag suitable for `If-Range` (never weak `W/` tags).
 fn strong_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
-    let mut iter = headers.get_all("etag").iter();
-    let first = iter.next()?;
-    if iter.next().is_some() {
-        return None;
-    }
-    let raw = first.to_str().ok()?.trim();
-    if raw.len() >= 2
-        && raw.len() <= 512
-        && raw.starts_with('"')
-        && raw.ends_with('"')
-        && raw[1..raw.len() - 1]
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
-    {
-        Some(raw.to_owned())
-    } else {
-        None
-    }
+    crate::http::header_etag(headers).filter(|tag| !tag.starts_with("W/"))
 }
 
 /// Whether any `Content-Encoding` header is non-UTF-8, empty, or names a
