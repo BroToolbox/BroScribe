@@ -759,13 +759,8 @@ fn apply_with(
                 ..
             }
     );
-    let mut candidates = candidates(
-        lib,
-        opts.meetings.as_deref(),
-        with_segments,
-        &mut report.unreadable,
-    )?
-    .into_iter();
+    let mut candidates =
+        candidates(lib, opts.meetings.as_deref(), &mut report.unreadable)?.into_iter();
     while let Some(candidate) = candidates.next() {
         let target = candidate.target();
         // Each meeting is planned, committed and reported on its own: one
@@ -775,6 +770,13 @@ fn apply_with(
         let outcome = (|| -> Result<()> {
             let decision = match candidate {
                 Candidate::Meeting(dir, mut meeting) => {
+                    if with_segments {
+                        // One whole transcript at a time, however many meetings.
+                        match lib.load_meeting_candidate(&dir)? {
+                            Some(whole) => *meeting = whole,
+                            None => return Ok(()),
+                        }
+                    }
                     if !source.accepts(&meeting)? {
                         return Ok(());
                     }
@@ -1384,7 +1386,7 @@ pub fn explain(
 ) -> Result<RetentionExplanation> {
     let now = now.unwrap_or_else(schema::now);
     let mut out = RetentionExplanation::default();
-    let candidates = candidates(lib, meetings, false, &mut out.unreadable)?;
+    let candidates = candidates(lib, meetings, &mut out.unreadable)?;
     let queue = Queue::open_existing(lib.root())?;
     if let Some(queue) = &queue {
         out.unreadable_jobs = queue.snapshot()?.invalid.len();
@@ -1547,7 +1549,8 @@ impl Candidate {
     }
 }
 
-/// The meetings to decide with their folders, read without the lock. A
+/// The meetings to decide with their folders, read without the lock and
+/// without their transcripts. A
 /// folder whose `meeting.json` cannot be read is a candidate too when its
 /// name gives its meeting ID (its removal is pending: R20A-3); the others
 /// are counted in `unreadable`. Only a failure to list the library itself
@@ -1555,7 +1558,6 @@ impl Candidate {
 fn candidates(
     lib: &Library,
     only: Option<&[MeetingId]>,
-    with_segments: bool,
     unreadable: &mut usize,
 ) -> Result<Vec<Candidate>> {
     let mut skipped = Vec::new();
@@ -1571,12 +1573,7 @@ fn candidates(
         {
             continue;
         }
-        let loaded = if with_segments {
-            lib.load_meeting_candidate(&dir)
-        } else {
-            lib.load_meeting_candidate_without_segments(&dir)
-        };
-        let (id, meeting) = match loaded {
+        let (id, meeting) = match lib.load_meeting_candidate_without_segments(&dir) {
             Ok(Some(m)) if scope.is_none() || id.as_ref() == Some(&m.id) => (m.id.clone(), Ok(m)),
             Ok(_) => continue,
             Err(error) => match id {
@@ -3399,6 +3396,42 @@ mod tests {
         assert_eq!(report.deleted[0].meeting_id, current);
         assert!(audio(&fx, &changed).is_file());
         assert!(!audio(&fx, &current).exists());
+    }
+
+    /// A published meeting's transcript is read when its turn comes, not together with
+    /// every other one before the first is decided.
+    #[test]
+    fn published_retention_reads_each_transcript_at_its_turn() {
+        let mut fx = Fixture::new();
+        let first = import(&fx, "first.wav", 0, Handling::Copy, None);
+        let second = import(&fx, "second.wav", 1, Handling::Copy, None);
+        let revisions = [&first, &second]
+            .map(|id| TranscriptRevision::capture(&fx.lib.load_meeting(id).unwrap()).unwrap());
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let data = fx.input.join("data");
+        fx.config.save(&data).unwrap();
+        let (lib, changed) = (fx.lib.clone(), second.clone());
+        AFTER_MEETING_COMMIT.set(Some(Box::new(move || {
+            lib.write(|tx| {
+                let mut meeting = tx.load_meeting(&changed)?;
+                meeting.segments[0].text = "A revised synthetic transcript.".into();
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        })));
+        let report = apply_publications(
+            &fx.lib,
+            &data,
+            &fx.probe,
+            &revisions,
+            &fx.input.join("cache"),
+        )
+        .unwrap();
+        assert_eq!(report.checked, 1, "the second was read after its change");
+        assert_eq!(report.deleted[0].meeting_id, first);
+        assert!(audio(&fx, &second).is_file());
     }
 
     #[test]
