@@ -23,7 +23,7 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::centroid_of;
-use crate::audio::{CheckedFiles, TrackSource, decode_16k, decode_meeting_track, meeting_tracks};
+use crate::audio::{CheckedFiles, TrackSource, decode_16k, decode_meeting_ranges, meeting_tracks};
 use crate::confirm::speaker_centroid_turns;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -229,7 +229,23 @@ fn reembed_in(
             if track_speakers.is_empty() && track_prints.is_empty() {
                 continue;
             }
-            let decoded = decode_meeting_track(lib, decoders, &meeting, source, &mut checked);
+            let mut speaker_turns = Vec::new();
+            for &id in track_speakers {
+                let turns = speaker_centroid_turns(lib, &meeting, id);
+                if let Some(turns) = attempt(&mut failed, turns) {
+                    speaker_turns.push((id, turns));
+                }
+            }
+            let mut wanted: Vec<_> = speaker_turns
+                .iter()
+                .flat_map(|(_, turns)| turns)
+                .copied()
+                .collect();
+            for (_, vp) in &track_prints {
+                wanted.extend(vp.source.audio_ranges().map(|[a, b]| (a.into(), b.into())));
+            }
+            let decoded =
+                decode_meeting_ranges(lib, decoders, &meeting, source, &wanted, &mut checked);
             if decoded.as_ref().is_err_and(ops::is_recording_changed) {
                 replaced = true;
                 report.speakers_kept += track_speakers.len();
@@ -239,11 +255,7 @@ fn reembed_in(
             let Some(samples) = attempt(&mut failed, decoded) else {
                 continue;
             };
-            for &id in track_speakers {
-                let turns = speaker_centroid_turns(lib, &meeting, id);
-                let Some(turns) = attempt(&mut failed, turns) else {
-                    continue;
-                };
+            for (id, turns) in speaker_turns {
                 let local: Vec<_> = turns
                     .iter()
                     .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
@@ -1193,8 +1205,12 @@ mod tests {
             (meeting, fx.lib.load_voiceprints(&person).unwrap())
         };
         let before = saved();
-        std::fs::copy(&other, &file).unwrap();
+        // Replaced while the samples are read, then before.
+        let during = crate::testutil::ReplacedOnRead(other);
+        let during = DecoderChain::new(vec![Box::new(during)]);
         for refused in [
+            crate::confirmation_samples(&fx.lib, &during, set.embedder.as_ref(), &id, speaker)
+                .map(drop),
             sample().map(drop),
             crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
         ] {

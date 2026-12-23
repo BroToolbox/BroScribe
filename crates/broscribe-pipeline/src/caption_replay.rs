@@ -25,6 +25,7 @@ use broscribe_readers::captions::folded_name;
 use broscribe_readers::{ActivityNaming, RosterMember, activity};
 
 use crate::Env;
+use crate::audio::Samples as _;
 use crate::record::CaptionWrites;
 
 /// Runs after identity resolution (`finish_meeting`) inside the same write
@@ -392,22 +393,24 @@ pub(crate) fn embed_saved_captions_with_staged(
         let Some(source) = source else {
             continue;
         };
-        let samples = crate::audio::decode_meeting_track(
+        let wanted: Vec<_> = ranges.iter().map(|r| (r[0].into(), r[1].into())).collect();
+        let samples = crate::audio::decode_meeting_ranges(
             env.lib,
             env.decoders,
             meeting,
             source,
+            &wanted,
             &mut checked,
         )?;
         let rate = f64::from(crate::audio::TARGET_RATE);
-        let duration = samples.len() as f64 / rate;
+        let duration = samples.total() as f64 / rate;
         let offset = source.offset_s;
         embed_track_ranges(&mut out, &track, ranges, embedder, |range| {
             let a = (f64::from(range[0]) - offset).max(0.0).min(duration);
             let b = (f64::from(range[1]) - offset).max(a).min(duration);
-            let first = ((a * rate) as usize).min(samples.len());
-            let last = ((b * rate) as usize).min(samples.len());
-            Ok(std::borrow::Cow::Borrowed(&samples[first..last]))
+            let first = ((a * rate) as usize).min(samples.total());
+            let last = ((b * rate) as usize).min(samples.total());
+            samples.part(first..last).map(std::borrow::Cow::Borrowed)
         })?;
     }
     Ok(out)

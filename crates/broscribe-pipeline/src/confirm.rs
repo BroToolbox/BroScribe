@@ -13,7 +13,7 @@ use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::{MIN_CLEAN_S, embed_ranges};
-use crate::audio::{TARGET_RATE, TrackSource, slice_s};
+use crate::audio::{KeptSamples, Samples, TARGET_RATE, TrackSource, part_s, slice_s};
 use crate::ranges::Range;
 
 /// Shortest enrollment chunk embedded.
@@ -52,7 +52,7 @@ pub fn embed_sample_ranges(
 }
 
 fn embed_sample_ranges_with_offset(
-    samples: &[f32],
+    samples: &(impl Samples + ?Sized),
     embedder: &dyn SpeakerEmbedder,
     ranges: &[Range],
     offset_s: f64,
@@ -63,7 +63,8 @@ fn embed_sample_ranges_with_offset(
         .filter(|(a, b)| {
             *a >= 0.0
                 && b - a >= MIN_CLEAN_S
-                && slice_s(samples, *a, *b).len() >= (MIN_CLEAN_S * f64::from(TARGET_RATE)) as usize
+                && part_s(samples.total(), *a, *b).len()
+                    >= (MIN_CLEAN_S * f64::from(TARGET_RATE)) as usize
         })
         .collect();
     Ok(to_samples(
@@ -425,7 +426,7 @@ pub(crate) fn confirmation_plan(
 }
 
 pub(crate) fn embed_confirmation_plan(
-    audio: &[f32],
+    audio: &KeptSamples,
     embedder: &dyn SpeakerEmbedder,
     meeting: &Meeting,
     plan: &ConfirmationPlan,
@@ -450,7 +451,7 @@ pub(crate) fn confirmation_samples_in(
     let Some(plan) = confirmation_plan(meeting, speaker, person, excluded)? else {
         return Ok(Vec::new());
     };
-    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &plan.source)? else {
+    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &plan)? else {
         return Ok(Vec::new());
     };
     embed_confirmation_plan(&audio, embedder, meeting, &plan)
@@ -468,24 +469,24 @@ pub(crate) fn resolve_confirmation_track_path(
     }
 }
 
-pub(crate) fn decode_confirmation_track(
+fn decode_confirmation_track(
     lib: &Library,
     decoders: &DecoderChain,
     meeting: &Meeting,
-    source: &TrackSource,
-) -> Result<Option<Vec<f32>>> {
+    ConfirmationPlan { turns, source }: &ConfirmationPlan,
+) -> Result<Option<KeptSamples>> {
     let path = resolve_confirmation_track_path(lib, meeting, source)?;
     if !broscribe_core::cleanup::is_file(&path)? {
         return Ok(None);
     }
     let checked = &mut Default::default();
-    crate::audio::decode_meeting_track(lib, decoders, meeting, source, checked).map(Some)
+    crate::audio::decode_meeting_ranges(lib, decoders, meeting, source, turns, checked).map(Some)
 }
 
 /// One embedding per range of `turns` (meeting time), read from the samples of
 /// a track that starts at `offset_s`.
 pub fn embed_confirmation_turns(
-    audio: &[f32],
+    audio: &(impl Samples + ?Sized),
     embedder: &dyn SpeakerEmbedder,
     turns: &[Range],
     offset_s: f64,
