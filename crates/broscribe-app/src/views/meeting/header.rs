@@ -433,6 +433,7 @@ impl MeetingView {
         let delete_meeting_label =
             crate::i18n::t_menu_in(locale, crate::i18n::MenuKey::MenuMeetingDelete, false);
         let referenced = recording_actions::is_referenced(data);
+        let imported = data.meeting.source == Source::Import;
         let view = cx.weak_entity();
         Button::new("meeting-more")
             .label(i18n::t_in(locale, Key::MeetingMore))
@@ -465,6 +466,15 @@ impl MeetingView {
                         .icon(IconName::Pencil)
                         .shortcut_for(crate::menu::RenameMeeting),
                     )
+                    .when(imported, |menu| {
+                        menu.item(
+                            action(
+                                i18n::t_in(locale, Key::MeetingHeaderChangeDate),
+                                Self::open_date,
+                            )
+                            .icon(IconName::Calendar),
+                        )
+                    })
                     .item(
                         action(
                             i18n::t_menu_in(locale, MenuKey::MenuMeetingCopyTranscript, false),
@@ -583,6 +593,42 @@ impl MeetingView {
             },
         )
         .accessibility_label(i18n::t(Key::ActionsNewHere, cx))
+    }
+
+    fn date_form(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let (field, _) = self.date_edit.as_ref()?;
+        let can_save = self.busy.is_none() && self.date_draft(cx).is_some();
+        Some(
+            div()
+                .track_focus(&self.date_form_focus)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().min_w(rems(13.75)).child(field.clone()))
+                .child(
+                    button(
+                        "date-save",
+                        i18n::t(Key::ActionsSave, cx),
+                        can_save,
+                        cx,
+                        Self::submit_date,
+                    )
+                    .map(|button| kit::primary(button, !can_save, cx))
+                    .small(),
+                )
+                .child(
+                    button(
+                        "date-cancel",
+                        i18n::t(Key::CommonCancel, cx),
+                        true,
+                        cx,
+                        Self::close_date,
+                    )
+                    .outline()
+                    .small(),
+                ),
+        )
     }
 
     pub(super) fn header(
@@ -745,6 +791,8 @@ impl MeetingView {
                     )),
             )
             .children(self.edit_line(&EditTarget::Title, "meeting-title-status", cx))
+            .children(self.date_form(cx))
+            .children(self.edit_line(&EditTarget::Date, "meeting-date-status", cx))
             .when_some(self.export_result.as_ref(), |header, path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
                 let path = path.clone();

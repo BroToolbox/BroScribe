@@ -1,13 +1,139 @@
 //! Fenced edits to the saved meeting and its generated actions.
 
-use chrono::NaiveDate;
+use std::path::Path;
+
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{attribution::person_label, save_and_index};
+use crate::config::Config;
 use crate::index::Index;
-use crate::schema::{Action, ActionOwner, Meeting, ReviewNote, ReviewSource};
-use crate::{Error, MeetingId, PersonId, Result, WriteTx};
+use crate::retention::delete_after;
+use crate::schema::{
+    Action, ActionOwner, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
+};
+use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx};
+
+/// What [`set_meeting_start`] saved.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StartOutcome {
+    pub meeting_id: MeetingId,
+    pub started_at: DateTime<FixedOffset>,
+    /// The new date made the recording due for deletion, so it is kept.
+    pub recording_kept: bool,
+}
+
+/// A meeting's start with what [`set_meeting_start`] changes beside it, for
+/// Undo. Equal only while none of it changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetingStart {
+    // Dates compare as instants; another offset can make it another day.
+    at: (DateTime<FixedOffset>, FixedOffset),
+    known: bool,
+    choice: Option<RetentionOverride>,
+    stale: Vec<bool>,
+}
+
+impl From<&Meeting> for MeetingStart {
+    fn from(meeting: &Meeting) -> Self {
+        Self {
+            at: (meeting.started_at, *meeting.started_at.offset()),
+            known: meeting.started_at_known,
+            choice: meeting
+                .recording
+                .as_ref()
+                .and_then(|r| r.retention_override),
+            stale: meeting.generated().map(|g| g.marked_stale()).collect(),
+        }
+    }
+}
+
+/// Corrects when an imported meeting started. The transcript, the names, the
+/// notes and the folder stay; summaries and template results, written for the
+/// earlier date, become out of date. `delete_after_days` counts from the
+/// start: a recording the new date alone makes due is kept.
+pub fn set_meeting_start(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    started_at: DateTime<FixedOffset>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<StartOutcome> {
+    write_meeting_start(lib, data_dir, id, check, |meeting, config| {
+        let now = crate::schema::now();
+        let due = |m: &Meeting| delete_after(m, config).is_some_and(|at| at <= now);
+        let was_due = due(meeting);
+        let before = meeting.known_start_and_offset();
+        meeting.started_at = started_at;
+        meeting.started_at_known = true;
+        if meeting.known_start_and_offset() != before {
+            meeting.set_generated_stale();
+        }
+        let now_due = !was_due && due(meeting);
+        let mut recording_kept = false;
+        if let Some(recording) = &mut meeting.recording
+            && now_due
+            && recording.retention_override.is_none()
+        {
+            recording.retention_override = Some(RetentionOverride::Keep);
+            recording_kept = true;
+        }
+        StartOutcome {
+            meeting_id: id.clone(),
+            started_at,
+            recording_kept,
+        }
+    })
+}
+
+/// Undoes or redoes [`set_meeting_start`]. `check` must find the meeting as
+/// that edit left it.
+pub fn restore_meeting_start(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    start: &MeetingStart,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<MeetingStart> {
+    write_meeting_start(lib, data_dir, id, check, |meeting, _| {
+        meeting.started_at = start.at.0;
+        meeting.started_at_known = start.known;
+        if let Some(recording) = &mut meeting.recording {
+            recording.retention_override = start.choice;
+        }
+        for (generated, stale) in meeting.generated_mut().zip(&start.stale) {
+            generated.set_stale(*stale);
+        }
+        MeetingStart::from(&*meeting)
+    })
+}
+
+fn write_meeting_start<T>(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    check: impl FnOnce() -> Result<()>,
+    edit: impl FnOnce(&mut Meeting, &Config) -> T,
+) -> Result<T> {
+    super::with_index_checked(lib, check, |tx, index| {
+        let mut meeting = tx.library().load_meeting(id)?;
+        if meeting.source != Source::Import {
+            return Err(Error::InvalidInput(
+                "only an imported meeting's date can be changed".into(),
+            ));
+        }
+        Config::with_current(data_dir, |config| {
+            let out = edit(&mut meeting, config);
+            let due = delete_after(&meeting, config);
+            if let Some(recording) = &mut meeting.recording {
+                recording.delete_after = due;
+            }
+            save_and_index(tx, index, &mut meeting)?;
+            Ok(out)
+        })
+    })
+}
 
 /// A text and source fence that can travel in argv without carrying the note.
 pub fn review_note_revision(note: &ReviewNote) -> String {
@@ -219,4 +345,88 @@ pub fn set_meeting_notes(
         index.upsert_meeting(tx, &meeting)?;
     }
     Ok(meeting)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::Retention;
+    use crate::index::SearchQuery;
+    use crate::schema::now;
+
+    fn at(s: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    /// An import dated today by its file, with a summary and the user's words.
+    fn imported(lib: &Library, source: Source) -> Meeting {
+        let mut meeting = Meeting::new(MeetingId::random(), source, now());
+        meeting.set_user_title(Some("Synthetic title".into()));
+        meeting.notes_body = Some("My words".into());
+        meeting.recording = serde_json::from_value(json!({
+            "state": "available", "handling": "copy", "path": "recording.wav",
+            "sha256": "0".repeat(64), "bytes": 1,
+        }))
+        .unwrap();
+        meeting.enrichment =
+            serde_json::from_value(json!({"provider": "fake", "created_at": now()})).unwrap();
+        super::super::with_index(lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            save_and_index(tx, index, &mut meeting)
+        })
+        .unwrap();
+        lib.load_meeting(&meeting.id).unwrap()
+    }
+
+    #[test]
+    fn a_changed_start_keeps_the_words_and_the_recording_and_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let mut config = Config::default();
+        config.retention = Retention::DeleteAfterDays { days: 30 };
+        config.save(dir.path()).unwrap();
+        let before = imported(&lib, Source::Import);
+        let folder = lib.meeting_dir(&before.id).unwrap();
+        let start = at("2026-01-10T09:30:00-03:00");
+        let set = |start| set_meeting_start(&lib, dir.path(), &before.id, start, || Ok(()));
+
+        assert!(set(start).unwrap().recording_kept);
+        let changed = lib.load_meeting(&before.id).unwrap();
+        assert_eq!(changed.known_start(), Some(start));
+        assert_eq!(changed.title, before.title);
+        assert_eq!(changed.notes_body, before.notes_body);
+        assert_eq!(lib.meeting_dir(&before.id).unwrap(), folder);
+        assert!(changed.enrichment.as_ref().unwrap().stale);
+        let recording = changed.recording.as_ref().unwrap();
+        assert_eq!(recording.retention_override, Some(RetentionOverride::Keep));
+        assert_eq!(recording.delete_after, None);
+        let index = Index::open(lib.root()).unwrap();
+        let hits = index.search_meetings(&SearchQuery::default()).unwrap();
+        assert_eq!(hits[0].started_at, start);
+
+        // Undo gives back the date, the retention rule and the fresh summary.
+        let undo = MeetingStart::from(&before);
+        restore_meeting_start(&lib, dir.path(), &before.id, &undo, || Ok(())).unwrap();
+        let undone = lib.load_meeting(&before.id).unwrap();
+        assert_eq!(MeetingStart::from(&undone), undo);
+        assert_eq!(undone.known_start(), None);
+        let due = undone.recording.unwrap().delete_after;
+        assert_eq!(due, Some(before.started_at + TimeDelta::days(30)));
+
+        // A date that leaves time follows the rule.
+        assert!(!set(now() - TimeDelta::days(1)).unwrap().recording_kept);
+    }
+
+    #[test]
+    fn a_recordings_own_start_cannot_be_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let recorded = imported(&lib, Source::Recording);
+        let error = set_meeting_start(&lib, dir.path(), &recorded.id, now(), || Ok(()));
+        assert_eq!(error.unwrap_err().code(), "invalid_input");
+        assert_eq!(lib.load_meeting(&recorded.id).unwrap(), recorded);
+    }
 }

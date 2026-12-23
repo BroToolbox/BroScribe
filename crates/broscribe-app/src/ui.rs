@@ -15467,8 +15467,10 @@ mod tests {
                 "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
                 // A confirmation's affirmative action and an empty state's action.
                 "ui/kit.rs" => 2,
-                // Export confirms the modal, and Save confirms the title editor.
-                "views/export.rs" | "views/meeting/header.rs" => 1,
+                // Export confirms the modal.
+                "views/export.rs" => 1,
+                // Save in the title editor and Save in the date editor.
+                "views/meeting/header.rs" => 2,
                 // The selected speaker has one primary decision.
                 "views/meeting/speakers.rs" => 1,
                 // Start identifying, Accept, focused confirmation and batch Link

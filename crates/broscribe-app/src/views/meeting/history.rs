@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Scope {
     Title,
+    Start,
     Tags,
     Action(String),
     Line {
@@ -24,6 +25,7 @@ pub(super) enum Scope {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Value {
     Title(MeetingTitle),
+    Start(ops::MeetingStart),
     Tags(Vec<String>, Vec<String>),
     Action(Box<Action>),
     Line(Vec<UtterancePerson>),
@@ -82,6 +84,7 @@ impl Scope {
     pub(super) fn read(&self, meeting: &Meeting) -> Result<Value> {
         Ok(match self {
             Self::Title => Value::Title(meeting.into()),
+            Self::Start => Value::Start(meeting.into()),
             Self::Tags => Value::Tags(meeting.tags.clone(), meeting.tags_removed.clone()),
             Self::Action(id) => Value::Action(Box::new(
                 meeting
@@ -181,6 +184,10 @@ impl FieldEdit {
                 self.check(lib, id)
             })
             .map(Value::Title);
+        }
+        if let Value::Start(start) = &self.restore {
+            return ops::restore_meeting_start(lib, data_dir, id, start, || self.check(lib, id))
+                .map(Value::Start);
         }
         ops::with_index_checked(
             lib,

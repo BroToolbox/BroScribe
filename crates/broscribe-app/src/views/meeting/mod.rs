@@ -975,6 +975,7 @@ pub enum AudioSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeetingEditKind {
     Rename,
+    ChangeDate,
     AddTag,
     RemoveTag,
     MarkDone,
@@ -1002,6 +1003,7 @@ impl MeetingEditKind {
         use crate::i18n::Key;
         match self {
             Self::Rename => Key::MeetingEditRename,
+            Self::ChangeDate => Key::MeetingEditChangeDate,
             Self::AddTag => Key::MeetingEditAddTag,
             Self::RemoveTag => Key::MeetingEditRemoveTag,
             Self::MarkDone => Key::MeetingEditMarkDone,
@@ -2765,6 +2767,7 @@ struct SpeakerFocusReturn {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum EditTarget {
     Title,
+    Date,
     Notes,
     Merge,
     Replace,
@@ -3141,6 +3144,9 @@ pub struct MeetingView {
     rename_form_focus: gpui::FocusHandle,
     rename_save_focus: gpui::FocusHandle,
     rename_opener: Option<gpui::FocusHandle>,
+    /// The open date field of an imported meeting.
+    date_edit: Option<(Entity<kit::DateField>, gpui::Subscription)>,
+    date_form_focus: gpui::FocusHandle,
     tag_focus: HashMap<String, gpui::FocusHandle>,
     overview: overview::Overview,
     speaker_focus: HashMap<(SpeakerId, SpeakerControl), gpui::FocusHandle>,
@@ -3505,6 +3511,8 @@ impl MeetingView {
             rename_form_focus: cx.focus_handle(),
             rename_save_focus: cx.focus_handle(),
             rename_opener: None,
+            date_edit: None,
+            date_form_focus: cx.focus_handle(),
             tag_focus: HashMap::new(),
             overview: overview::Overview::default(),
             speaker_focus: HashMap::new(),
@@ -6740,6 +6748,8 @@ impl MeetingView {
             self.cancel_transcript_split_edit(window, cx);
         } else if self.rename.is_some() && self.rename_form_focus.contains_focused(window, cx) {
             self.cancel_rename(window, cx);
+        } else if self.date_edit.is_some() && self.date_form_focus.contains_focused(window, cx) {
+            self.close_date(window, cx);
         } else if self.tag_open && self.tag_input.read(cx).focus_handle(cx).is_focused(window) {
             self.close_tag(window, cx);
         } else if find_focused && self.transcript_menu.is_none() {
@@ -6808,6 +6818,90 @@ impl MeetingView {
                     MeetingCause::Command(e),
                 ),
                 Err(e) => Notice::failed(Key::MeetingFailureRename, &e),
+            },
+        );
+    }
+
+    /// "Change date…": a date and time field with the start shown now.
+    fn open_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.date_edit.is_none() {
+            let Some(shown) = self.shown_start() else {
+                return;
+            };
+            self.edit_status.remove(&EditTarget::Date);
+            let field = cx.new(|cx| {
+                let name = i18n::t(Key::ImportDate, cx);
+                let mut field = kit::DateField::date_time("meeting-date", name, name, window, cx);
+                field.set_date_time(Some(shown), window, cx);
+                field
+            });
+            let changed = cx.subscribe(&field, |_, _, _: &kit::DateFieldEvent, cx| cx.notify());
+            self.date_edit = Some((field, changed));
+        }
+        if let Some((field, _)) = &self.date_edit {
+            field.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restore = self.date_form_focus.contains_focused(window, cx);
+        self.date_edit = None;
+        if restore {
+            self.delete_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The start in local time, to the minute the field can show.
+    fn shown_start(&self) -> Option<chrono::NaiveDateTime> {
+        use chrono::Timelike as _;
+        let start = self.data.as_ref()?.meeting.started_at;
+        let local = start.with_timezone(&chrono::Local).naive_local();
+        local.with_second(0)?.with_nanosecond(0)
+    }
+
+    /// The date in the open field, when it can be saved. The date shown can
+    /// be saved as it is while it is only the file's: that confirms it.
+    fn date_draft(&self, cx: &App) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        use chrono::TimeZone as _;
+        let value = self.date_edit.as_ref()?.0.read(cx).date_time_value(cx)?;
+        if Some(value) == self.shown_start() {
+            let meeting = &self.data.as_ref()?.meeting;
+            return (!meeting.started_at_known).then_some(meeting.started_at);
+        }
+        let start = chrono::Local.from_local_datetime(&value).earliest()?;
+        Some(start.fixed_offset())
+    }
+
+    fn submit_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.date_draft(cx) else {
+            return;
+        };
+        let id = self.meeting_id.clone();
+        let data_dir = self.state.read(cx).paths().data_dir.clone();
+        self.run_reversible_write(
+            EditTarget::Date,
+            history::Scope::Start,
+            MeetingEditKind::ChangeDate,
+            Key::MeetingWaitSave,
+            window,
+            cx,
+            move |lib, scope| {
+                scope.record(lib, &id, || {
+                    ops::set_meeting_start(lib, &data_dir, &id, start, || Ok(()))
+                })
+            },
+            |view, result, window, cx| match result {
+                Ok(outcome) => {
+                    view.close_date(window, cx);
+                    Notice::Done(if outcome.recording_kept {
+                        Key::MeetingEditDateSavedKept
+                    } else {
+                        Key::MeetingEditDateSaved
+                    })
+                }
+                Err(e) => Notice::failed(Key::MeetingFailureDate, &e),
             },
         );
     }
@@ -11488,6 +11582,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_imported_meetings_date_changes_in_place_and_undo_restores_it(cx: &mut TestAppContext) {
+        let (window, _app, lib, s, _dir) = open_edited(cx, |meeting, _| {
+            meeting.source = broscribe_core::schema::Source::Import;
+        });
+        let start = || {
+            let meeting = lib.load_meeting(&s.meeting).unwrap();
+            (meeting.started_at, ops::MeetingStart::from(&meeting))
+        };
+        let before = start();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 4).unwrap();
+        let chosen = day.and_hms_opt(9, 30, 0).unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.open_date(window, cx);
+                let (field, _) = view.date_edit.as_ref().unwrap();
+                field.clone().update(cx, |field, cx| {
+                    field.set_date_time(Some(chosen), window, cx);
+                });
+                view.submit_date(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let local = |at: chrono::DateTime<chrono::FixedOffset>| {
+            at.with_timezone(&chrono::Local).naive_local()
+        };
+        assert_eq!(local(start().0), chosen);
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.date_edit.is_none());
+                assert!(view.data.as_ref().unwrap().meeting.started_at_known);
+                view.replay_edit(false, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(start(), before);
+    }
+
+    #[gpui::test]
     fn rename_sends_the_title_on_stdin_and_keeps_the_draft_when_refused(cx: &mut TestAppContext) {
         let (window, _app, lib, s, dir) = open_edited(cx, |_, _| {});
         reply(
@@ -14778,6 +14910,7 @@ mod tests {
             menu(&mut visual),
             [
                 "Rename",
+                "Change date…",
                 "Copy transcript",
                 "Transcribe again…",
                 "When the recording is deleted",
@@ -14930,6 +15063,7 @@ mod tests {
         let reveal = NativePlatform::host_platform().reveal_object_label("recording");
         let commands = [
             "Rename",
+            "Change date…",
             "Copy transcript",
             "Copy summary",
             "Transcribe again…",

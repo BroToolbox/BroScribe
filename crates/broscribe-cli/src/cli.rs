@@ -313,6 +313,14 @@ pub(crate) enum Command {
         #[arg(long)]
         stdin: bool,
     },
+    /// Correct when an imported meeting started. Summaries and template
+    /// results become out of date; everything else stays.
+    Date {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// `YYYY-MM-DD`, `"YYYY-MM-DD HH:MM"` (local time) or RFC 3339.
+        date: String,
+    },
     /// Delete a meeting permanently: transcript, generated results, owned
     /// recording files, voice samples learned from it and caches. People,
     /// referenced originals outside the library and exports stay.

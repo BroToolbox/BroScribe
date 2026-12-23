@@ -236,6 +236,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("edit_transcript_text", Editing, Changes),
     ("merge_transcript_lines", Editing, Changes),
     ("queue_reprocess_meeting", Editing, Changes),
+    ("set_meeting_date", Editing, Changes),
     ("set_meeting_title", Editing, Changes),
     ("split_transcript_line", Editing, Changes),
     ("tag_meeting", Editing, Changes),
