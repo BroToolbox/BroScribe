@@ -201,8 +201,7 @@ fn reembed_in(
                 report.voiceprints_kept += 1;
                 continue;
             }
-            let complete = available_tracks.len() == tracks.len();
-            let Some(track) = origin_track(&meeting, &vp, &tracks, complete)
+            let Some(track) = origin_track(&meeting, &vp, &tracks)
                 .filter(|track| available_names.contains(track))
             else {
                 report.voiceprints_kept += 1;
@@ -472,21 +471,13 @@ fn attempt<T>(failed: &mut Option<Error>, result: Result<T>) -> Option<T> {
         .ok()
 }
 
-/// Lowest similarity at which a voice counts as the one in an old sample.
-/// shortcut: one value for every model, use its calibrated `suggest`
-/// threshold if samples that match are kept on the old model.
-const SAME_VOICE: f32 = 0.5;
-
-/// The track `vp` was learned from, `None` when that is not certain. In a
-/// meeting with several tracks a print that names neither its track nor a
-/// current speaker is matched by voice: every track must be there
-/// (`complete`), every voice that may be in the sample must be comparable, and
-/// one track alone must match. The best of what is left could be someone else.
+/// The track `vp` was learned from: the one it names, the only one, or its
+/// speaker's while the analysis is the same. Otherwise `None`: with several
+/// tracks a similar voice is no proof of the track.
 fn origin_track<'a>(
     meeting: &'a Meeting,
     vp: &'a Voiceprint,
     tracks: &'a [TrackSource],
-    complete: bool,
 ) -> Option<&'a str> {
     let source = &vp.source;
     if let Some(line) = &source.line {
@@ -500,46 +491,11 @@ fn origin_track<'a>(
     {
         return Some(&only.track);
     }
-    if let Some(id) = source.speaker_id
-        && source.speaker_namespace == meeting.speaker_namespace
-    {
-        return meeting.speaker(id).map(|s| s.track.as_str());
-    }
-    if !complete {
-        return None;
-    }
-    let old = vp.vector().ok()?;
-    let mut found: Option<&str> = None;
-    for speaker in &meeting.speakers {
-        // Without saved clean speech nobody knows when its speakers talked.
-        let analysed = meeting
-            .speakers
-            .iter()
-            .any(|s| s.track == speaker.track && !s.clean_speech.is_empty());
-        let mut spoken = meeting
-            .segments
-            .iter()
-            .filter(|s| s.speaker == Some(speaker.id))
-            .map(|s| (s.start, s.end))
-            .chain(speaker.clean_speech.iter().map(|&[a, b]| (a, b)));
-        let heard = spoken.any(|(start, end)| {
-            source
-                .audio_ranges()
-                .any(|[a, b]| end > f64::from(a) && start < f64::from(b))
-        });
-        if analysed && !heard {
-            continue;
-        }
-        let voice = speaker.centroid.as_ref().filter(|c| c.model == vp.model)?;
-        if broscribe_core::identity::cosine(&old, &voice.vector().ok()?) < SAME_VOICE {
-            continue;
-        }
-        if found.is_some_and(|track| track != speaker.track) {
-            return None;
-        }
-        found = Some(&speaker.track);
-    }
-    found
+    source
+        .speaker_id
+        .filter(|_| source.speaker_namespace == meeting.speaker_namespace)
+        .and_then(|id| meeting.speaker(id))
+        .map(|speaker| speaker.track.as_str())
 }
 
 /// The deterministic ID of `vp`'s new-model counterpart from `origin`.
@@ -985,8 +941,8 @@ mod tests {
     }
 
     /// Two people talk at once, one on the microphone, one on the system
-    /// track. A print from the microphone never learns the system's voice,
-    /// however little there is to compare it with.
+    /// track. A print that names neither its track nor a current speaker stays
+    /// on the old model, however well a voice there matches it.
     #[test]
     fn a_print_is_never_learned_from_another_track() {
         let fx = crate::testutil::Fixture::new();
@@ -995,32 +951,32 @@ mod tests {
         let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
         let old_model = fx.config.profile.speaker_embedding.as_str();
         let voice = [1.0, 0.0];
-        let (system, mic) = (SpeakerId::new(1).unwrap(), SpeakerId::new(2).unwrap());
+        let mic = SpeakerId::new(2).unwrap();
         let embedder = ToneEmbedder::new("new", 8);
         let single = fx.lib.load_meeting(&out.meeting_id).unwrap();
-        // Migrates one print; `Some` is the voice the new one holds.
-        let learned = |meeting: &Meeting, speaker_id: Option<SpeakerId>| {
+        // Migrates one print of `mic` in the analysis `namespace`, or of no
+        // speaker; `Some` is the voice the new one holds.
+        let learned = |meeting: &Meeting, namespace: Option<&str>| {
             let mut source = source(VoiceprintKind::Hint, Some(meeting.id.clone()), None);
-            source.speaker_id = speaker_id;
-            source.speaker_namespace = meeting.speaker_namespace.clone();
+            source.speaker_id = namespace.map(|_| mic);
+            source.speaker_namespace = namespace.unwrap_or_default().into();
             let person = save_prints(&fx, vec![old_print("old", old_model, &voice, source)]);
             fx.lib.write(|tx| tx.save_meeting(meeting)).unwrap();
             let report = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
             let prints = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
             let new = prints.iter().find(|p| p.model == "new");
-            assert_eq!(report.voiceprints_added, usize::from(new.is_some()));
+            let counts = (report.voiceprints_added, report.voiceprints_kept);
+            assert_eq!(counts, if new.is_some() { (1, 0) } else { (0, 1) });
             let new = new.map(|p| p.vector().unwrap());
             fx.lib
                 .write(|tx| tx.save_voiceprints(&Voiceprints::empty(person.id.clone())))
                 .unwrap();
             new
         };
-        let tone = |n| {
-            let audio = conversation(&[(Some(n), 3.0)]);
-            embedder.embed(&audio).unwrap().unwrap()
-        };
-        let same = |a: Option<Vec<f32>>, b: Vec<f32>| {
-            broscribe_core::identity::cosine(&a.unwrap(), &b) > 0.999
+        let same = |learned: Option<Vec<f32>>, tone| {
+            let audio = conversation(&[(Some(tone), 3.0)]);
+            let expected = embedder.embed(&audio).unwrap().unwrap();
+            broscribe_core::identity::cosine(&learned.unwrap(), &expected) > 0.999
         };
 
         let mut both = single.clone();
@@ -1032,8 +988,6 @@ mod tests {
             },
         );
         both.speakers.push(schema::Speaker::new(mic, "mic"));
-        both.speaker_mut(system).unwrap().centroid =
-            Some(schema::Centroid::new(old_model, &[0.0, 1.0], 1));
         let mut line = both.segments[0].clone();
         line.id = both.segments.len() as u32;
         line.track = "mic".into();
@@ -1048,37 +1002,22 @@ mod tests {
                 sha256: recording.sha256.clone(),
             })
             .into();
-        let with_voice = |meeting: &Meeting| {
-            let mut meeting = meeting.clone();
-            meeting.speaker_mut(mic).unwrap().centroid =
-                Some(schema::Centroid::new(old_model, &voice, 1));
-            meeting
-        };
+        let current = Some(both.speaker_namespace.as_str());
 
-        // Everything is there: by its speaker, or by the voice that matches.
-        assert!(same(learned(&both, Some(mic)), tone(0)));
-        assert!(same(learned(&with_voice(&both), None), tone(0)));
-        // The microphone's voice was forgotten, or nobody there matches.
+        assert!(same(learned(&both, current), 0));
         assert_eq!(learned(&both, None), None);
-        let mut nobody = both.clone();
-        nobody.speaker_mut(mic).unwrap().centroid =
-            Some(schema::Centroid::new(old_model, &[0.0, 1.0], 1));
-        assert_eq!(learned(&nobody, None), None);
-        // The microphone has no words then. It still holds the voice, and a
-        // system voice that matches as well leaves the origin open.
-        let mut wordless = with_voice(&both);
-        wordless.segments.pop();
-        assert!(same(learned(&wordless, None), tone(0)));
-        wordless.speaker_mut(system).unwrap().centroid =
-            Some(schema::Centroid::new(old_model, &[0.6, 0.8], 1));
-        assert_eq!(learned(&wordless, None), None);
+        assert_eq!(learned(&both, Some("an earlier analysis")), None);
+        // The microphone's voice is known and matches exactly.
+        let mut clear = both.clone();
+        clear.speaker_mut(mic).unwrap().centroid =
+            Some(schema::Centroid::new(old_model, &voice, 1));
+        assert_eq!(learned(&clear, None), None);
         // The microphone's file is gone.
-        let mut gone = with_voice(&both);
+        let mut gone = both.clone();
         gone.recording.as_mut().unwrap().sources[0].path = fx.input.join("gone.wav");
-        assert_eq!(learned(&gone, Some(mic)), None);
-        assert_eq!(learned(&gone, None), None);
+        assert_eq!(learned(&gone, current), None);
         // With a single track there is nothing to mistake.
-        assert!(same(learned(&single, None), tone(1)));
+        assert!(same(learned(&single, None), 1));
     }
 
     /// The new model's centroid follows the same edits as the normal one:

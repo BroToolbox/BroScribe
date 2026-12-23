@@ -1061,8 +1061,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         report.insert("enrollment".into(), enrolled);
     }
     // One bad file must not keep the other steps from running.
-    if let Some(error) = reembed_error {
-        return Err(error);
+    if let Some(e) = reembed_error {
+        return Err(Error::Service {
+            code: e.code(),
+            message: format!("setup did its other steps, but re-embedding the library failed: {e}"),
+        });
     }
 
     let mut missing = Vec::new();

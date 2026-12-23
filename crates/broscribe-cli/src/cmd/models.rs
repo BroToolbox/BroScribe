@@ -295,7 +295,10 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
 /// computed with a model other than `model`. A file that cannot be read may
 /// hold one: the pass runs and reports it.
 fn has_other_embeddings(lib: &Library, model: &str) -> Result<bool> {
-    for dir in lib.list_meeting_dirs()? {
+    let Ok(dirs) = lib.list_meeting_dirs() else {
+        return Ok(true);
+    };
+    for dir in dirs {
         let Ok(m) = lib.load_meeting_without_segments_at(&dir) else {
             return Ok(true);
         };
@@ -1281,6 +1284,19 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "---\nnot: [valid\n").unwrap();
             assert!(has_other_embeddings(&lib, "new").unwrap(), "{file:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let folder = file.parent().unwrap();
+                let mode = |mode| {
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(folder, mode).unwrap();
+                };
+                mode(0o000);
+                let due = has_other_embeddings(&lib, "new");
+                mode(0o700);
+                assert!(due.unwrap(), "{folder:?}");
+            }
         }
     }
 

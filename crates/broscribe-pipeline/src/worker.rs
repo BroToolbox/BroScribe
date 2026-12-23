@@ -3999,6 +3999,88 @@ endpoint = "embeddings"
         assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
     }
 
+    /// Two replies too short to learn from, then music on hold that the
+    /// analysis gave to the same speaker. Naming them confirms no voice, not
+    /// even one an automatic name had saved. A stretch with their words does,
+    /// also when the next speaker's first word starts before it ends.
+    #[test]
+    fn naming_never_confirms_a_voice_without_words() {
+        for (music, auto) in [(true, false), (true, true), (false, false), (false, true)] {
+            let fx = Fixture::new();
+            let file = fx.wav("hold.wav", &[(Some(0), 4.0), (None, 6.0), (Some(1), 4.0)]);
+            let out =
+                import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+            let id = &out.meeting_id;
+            let s1 = SpeakerId::new(1).unwrap();
+            let model = fx.config.profile.speaker_embedding.clone();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Di Example");
+            ops::with_index(&fx.lib, |tx, index| {
+                let meeting = tx.update_meeting(id, |m| {
+                    let lines = if music {
+                        [(s1, 0.0, 1.2), (s1, 2.0, 3.2)]
+                    } else {
+                        [(s1, 0.0, 3.8), (SpeakerId::new(2)?, 3.9, 5.0)]
+                    };
+                    let base = m.segments[0].clone();
+                    m.segments = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (speaker, start, end))| schema::Segment {
+                            id: i as u32,
+                            speaker: Some(speaker),
+                            start,
+                            end,
+                            words: Vec::new(),
+                            ..base.clone()
+                        })
+                        .collect();
+                    let sp = m.speaker_mut(s1).unwrap();
+                    let stretch = if music { [10.0, 14.0] } else { [0.0, 4.0] };
+                    sp.clean_speech = if music {
+                        vec![[0.0, 1.2], [2.0, 3.2], stretch]
+                    } else {
+                        vec![stretch]
+                    };
+                    sp.centroid.as_mut().unwrap().ranges = vec![stretch.map(|t| t as f32)];
+                    if auto {
+                        sp.assignment = Assignment::Auto;
+                        sp.person_id = Some(person.id.clone());
+                    }
+                    Ok(())
+                })?;
+                index.upsert_meeting(tx, &meeting)?;
+                tx.save_person(&person)?;
+                index.upsert_person(tx, &person)?;
+                if auto {
+                    let weak = ops::weak_sample(&meeting, s1, &person.id)?.unwrap();
+                    tx.upsert_voiceprints(&person.id, vec![weak])?;
+                }
+                let name = person.id.as_str();
+                ops::name_speaker(tx, index, id, s1, name, Vec::new(), &model)
+            })
+            .unwrap();
+            let confirmed = || {
+                let prints = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+                prints.iter().any(|p| p.strength == Strength::Confirmed)
+            };
+            let case = format!("music: {music}, auto: {auto}");
+            assert_eq!(confirmed(), !music, "{case}");
+            let confirm = ConfirmInput {
+                meeting_id: id.clone(),
+                speaker_id: s1,
+                person_id: person.id.clone(),
+                model,
+            };
+            fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
+            run(&fx, &fx._tmp.path().join("cache"));
+            assert_eq!(confirmed(), !music, "{case}, after the queue ran");
+            let meeting = fx.lib.load_meeting(id).unwrap();
+            let speaker = meeting.speaker(s1).unwrap();
+            assert_eq!(speaker.assignment, Assignment::Confirmed, "{case}");
+            assert_eq!(speaker.person_id.as_ref(), Some(&person.id), "{case}");
+        }
+    }
+
     /// A folder that cannot be opened now is no deleted recording: the job
     /// fails and learns the voice on its retry.
     #[test]

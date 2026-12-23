@@ -1893,6 +1893,7 @@ pub(super) fn name_speaker_with_revision(
     let before_speakers = meeting.speakers.clone();
 
     // Voiceprints from the samples, else from the centroid.
+    let own_centroid = centroid_holds_own_speech(&meeting, speaker_id);
     let mut prints = Vec::new();
     if !samples.is_empty() {
         for s in &samples {
@@ -1918,6 +1919,7 @@ pub(super) fn name_speaker_with_revision(
             prints.push(print);
         }
     } else if !conflicting_lines
+        && own_centroid
         && let Some(sample) = confirmation_centroid(&meeting, speaker_id, &pid)?
     {
         prints.push(sample);
@@ -2032,6 +2034,7 @@ pub(super) fn name_speaker_with_revision(
     let auto_id = unique_weak_sample_id(&meeting, speaker_id, &pid)?;
     for e in &mut vps.embeddings {
         if e.strength == Strength::Weak
+            && (own_centroid || e.source.kind != VoiceprintKind::Auto)
             && sample_of_speaker(e, &meeting, speaker_id, auto_id.as_ref())
             && e.source
                 .audio_ranges()
@@ -6555,11 +6558,7 @@ pub fn learnable_speech(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)
     let Some(own) = meeting.speaker(speaker) else {
         return Vec::new();
     };
-    if !meeting
-        .speakers
-        .iter()
-        .any(|s| s.track == own.track && !s.clean_speech.is_empty())
-    {
+    if !has_saved_speech(meeting, &own.track) {
         return speaker_runs(meeting, speaker, true);
     }
     let (lines, others): (Vec<_>, Vec<_>) = meeting
@@ -6573,6 +6572,28 @@ pub fn learnable_speech(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)
         .map(|[a, b]| (a, b))
         .filter(|&(a, b)| lines.iter().any(|line| line.start < b && line.end > a))
         .collect()
+}
+
+fn has_saved_speech(meeting: &Meeting, track: &str) -> bool {
+    let mut speakers = meeting.speakers.iter();
+    speakers.any(|s| s.track == track && !s.clean_speech.is_empty())
+}
+
+/// Whether naming may keep the centroid as a confirmed voice: the first
+/// analysis also averages stretches without a word, such as music on hold.
+/// Every stretch must hold [`learnable_speech`]. It need not lie inside, since
+/// the next speaker's first word often starts before the turn ends. Without
+/// saved clean speech or stretches there is nothing to check.
+fn centroid_holds_own_speech(meeting: &Meeting, speaker: SpeakerId) -> bool {
+    let Some(own) = meeting.speaker(speaker) else {
+        return false;
+    };
+    let own_speech = learnable_speech(meeting, speaker);
+    !has_saved_speech(meeting, &own.track)
+        || own.centroid.iter().flat_map(|c| &c.ranges).all(|r| {
+            let [start, end] = r.map(f64::from);
+            own_speech.iter().any(|&(a, b)| a < end && b > start)
+        })
 }
 
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;

@@ -7080,6 +7080,8 @@ fn setup_does_its_other_steps_before_reporting_a_bad_profile() {
     assert_eq!(code, 1, "{out}{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["error"]["code"], "io", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("did its other steps"), "{v}");
     let me = f.library().self_person().unwrap().unwrap();
     assert_eq!(me.name, "Robin Example");
 }
