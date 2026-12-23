@@ -934,7 +934,9 @@ impl Response {
         to_line(&wire)
     }
 
-    fn from_wire(wire: WireResponse) -> Result<Self, IpcError> {
+    fn from_value(value: Value) -> Result<Self, IpcError> {
+        let wire: WireResponse = serde_json::from_value(value)
+            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
         if wire.v != PROTOCOL_VERSION {
             return Err(unsupported_version(u64::from(wire.v)));
         }
@@ -949,12 +951,6 @@ impl Response {
             id: wire.id,
             outcome,
         })
-    }
-
-    fn from_value(value: Value) -> Result<Self, IpcError> {
-        let wire: WireResponse = serde_json::from_value(value)
-            .map_err(|e| IpcError::protocol(format!("invalid response: {e}")))?;
-        Self::from_wire(wire)
     }
 }
 
