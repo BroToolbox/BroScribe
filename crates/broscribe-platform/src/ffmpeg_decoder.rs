@@ -12,6 +12,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -25,6 +26,15 @@ pub const EXTRA_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 const READ_CHUNK: usize = 64 * 1024;
 /// Most of ffmpeg's stderr kept for error messages.
 const STDERR_TAIL: usize = 4 * 1024;
+
+/// What [`parse_probe`] reads, so that an unrelated comment or cover never
+/// reaches memory.
+const PROBE_ENTRIES: &str = "stream=codec_type,sample_rate,channels,duration\
+    :stream_tags=creation_time,language,title,handler_name\
+    :format=format_name,duration:format_tags=creation_time";
+/// ffprobe reads a file's headers; a slow network folder may need a while.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_MAX_OUTPUT: usize = 1 << 20;
 
 /// Drains `reader` through EOF and returns at most the last `cap` bytes,
 /// bounding intermediate buffering to at most `2 * cap + 8 KiB` so noisy
@@ -132,19 +142,17 @@ impl FfmpegDecoder {
     /// `MediaInfo` for the `index`-th audio stream.
     fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
         let (_, ffprobe) = self.binaries()?;
-        let output = Command::new(ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(file_url(path))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| Error::io(format!("running {}", ffprobe.display()), e))?;
+        let output = crate::bounded::capture(
+            Command::new(ffprobe)
+                .args(["-v", "error", "-print_format", "json"])
+                .args(["-select_streams", "a", "-show_entries", PROBE_ENTRIES])
+                .arg(file_url(path)),
+            PROBE_TIMEOUT,
+            PROBE_MAX_OUTPUT,
+            None,
+            true,
+            Stdio::null(),
+        )?;
         if !output.status.success() {
             return Err(Error::Decode(format!(
                 "{}: ffprobe failed ({}): {}",
@@ -304,8 +312,8 @@ fn pump(
     Ok(frames)
 }
 
-/// `MediaInfo` for the `index`-th audio stream of an `ffprobe -print_format
-/// json -show_format -show_streams` report.
+/// `MediaInfo` for the `index`-th audio stream of an ffprobe JSON report with
+/// [`PROBE_ENTRIES`].
 fn parse_probe(json: &str, path: &Path, index: usize) -> Result<MediaInfo> {
     let bad = |what: &str| Error::Decode(format!("{}: ffprobe {what}", path.display()));
     let v: Value = serde_json::from_str(json).map_err(|e| bad(&format!("output: {e}")))?;
@@ -563,6 +571,58 @@ mod tests {
         assert_eq!(sink.samples.len(), 48_000);
         let p = peak(&sink.samples);
         assert!((p - 0.5).abs() < 0.01, "peak {p}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_oversized_probe_reply_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = dir.path().join("ffprobe");
+        // Valid JSON behind two megabytes of an unrelated comment.
+        let script = format!(
+            "#!/bin/sh\nhead -c 2000000 /dev/zero | tr '\\0' ' '\ncat <<'END'\n{PROBE_JSON}\nEND\n"
+        );
+        crate::fakes::write_script(&ffprobe, script);
+        let ff = FfmpegDecoder::with_binaries(Some("ffmpeg".into()), Some(ffprobe));
+        assert!(ff.probe(Path::new("call.mp4")).is_err());
+    }
+
+    /// The fields asked for are the ones a report is read for.
+    #[test]
+    fn a_probe_keeps_the_tracks_titles_languages_and_date() {
+        let ff = FfmpegDecoder::locate();
+        let Some(ffmpeg) = ff.ffmpeg_path().filter(|_| ff.is_available()) else {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.mkv");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "color=size=16x16:rate=1:duration=1"])
+            .args(["-f", "lavfi", "-i", "sine=duration=1:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=duration=1:sample_rate=16000"])
+            .args(["-map", "0", "-map", "1", "-map", "2"])
+            .args(["-c:v", "rawvideo", "-c:a", "pcm_s16le"])
+            .args(["-metadata", "creation_time=2025-06-01T09:30:00Z"])
+            .args(["-metadata:s:a:0", "title=mic"])
+            .args(["-metadata:s:a:1", "title=system"])
+            .args(["-metadata:s:a:1", "language=por"])
+            .arg(file_url(&path))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let info = ff.probe_track(&path, 1).unwrap();
+        assert_eq!((info.sample_rate, info.audio_tracks), (16_000, 2));
+        assert_eq!(info.container, "matroska");
+        assert!(info.duration_s.is_some_and(|s| (s - 1.0).abs() < 0.1));
+        assert_eq!(
+            info.created_at.unwrap().to_rfc3339(),
+            "2025-06-01T09:30:00+00:00"
+        );
+        assert_eq!(info.tracks[0].title.as_deref(), Some("mic"));
+        assert_eq!(info.tracks[1].title.as_deref(), Some("system"));
+        assert_eq!(info.tracks[1].language.as_deref(), Some("por"));
     }
 
     #[test]

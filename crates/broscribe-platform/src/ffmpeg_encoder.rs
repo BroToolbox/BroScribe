@@ -180,17 +180,33 @@ impl AudioEncoder for FfmpegEncoder {
             .scratch_dir(out)
             .ok_or_else(|| Error::InvalidInput("missing AAC output name".into()))?;
         let work = work_dir(&scratch)?;
-        let mut parts = Vec::with_capacity(tracks.len());
-        let mut encoded = Vec::with_capacity(tracks.len());
-        for (i, track) in tracks.iter_mut().enumerate() {
-            let part = work.path().join(format!("track-{i}.m4a"));
-            let frames = self.encode_part(ffmpeg, &part, settings, track)?;
-            parts.push(part);
-            encoded.push(EncodedTrack {
-                title: track.title.to_string(),
-                frames,
-            });
-        }
+        let parts: Vec<PathBuf> = (0..tracks.len())
+            .map(|i| work.path().join(format!("track-{i}.m4a")))
+            .collect();
+        // One ffmpeg per track, all at once.
+        let encoded = std::thread::scope(|scope| {
+            let running: Vec<_> = tracks
+                .iter_mut()
+                .zip(&parts)
+                .map(|(track, part)| {
+                    scope.spawn(move || {
+                        let frames = self.encode_part(ffmpeg, part, settings, track)?;
+                        Ok(EncodedTrack {
+                            title: track.title.to_string(),
+                            frames,
+                        })
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|track| {
+                    track
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
         let titles: Vec<&str> = tracks.iter().map(|t| t.title).collect();
         let muxed = work.path().join("audio.m4a");
         self.mux(ffmpeg, &parts, &titles, &muxed)?;
@@ -524,6 +540,46 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tracks_are_encoded_at_the_same_time() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        /// Says that its track started, then waits for the other's.
+        struct Meets(Sender<()>, Receiver<()>);
+        impl crate::PcmSource for Meets {
+            fn read(&mut self, _: &mut [f32]) -> Result<usize> {
+                let _ = self.0.send(());
+                self.1
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .map_err(|_| Error::Internal("the other track has not started".into()))?;
+                Ok(0)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join("ffmpeg");
+        crate::fakes::write_script(&ffmpeg, "#!/bin/sh\nexec cat >/dev/null\n");
+        let (mic_started, sees_mic) = channel();
+        let (system_started, sees_system) = channel();
+        let error = FfmpegEncoder::with_binary(Some(ffmpeg))
+            .encode(
+                &dir.path().join("audio.m4a"),
+                &EncodeSettings::speech(16_000),
+                &mut [
+                    EncoderTrack {
+                        title: "mic",
+                        source: &mut Meets(mic_started, sees_system),
+                    },
+                    EncoderTrack {
+                        title: "system",
+                        source: &mut Meets(system_started, sees_mic),
+                    },
+                ],
+            )
+            .unwrap_err();
+        // Both tracks got through; the stand-in ffmpeg just writes no file.
+        assert_eq!(error.code(), "io", "{error}");
     }
 
     #[test]
