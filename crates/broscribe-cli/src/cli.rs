@@ -1475,6 +1475,10 @@ pub(crate) struct ReprocessArgs {
     /// Recognise the text again; keep speakers and diarization.
     #[arg(long)]
     pub asr_only: bool,
+    /// Spoken language of the whole recording: a BCP 47 tag the speech model
+    /// supports, or `auto` to detect it (default: keep the saved languages).
+    #[arg(long, value_name = "TAG")]
+    pub lang: Option<String>,
     /// Queue the reprocessing for the background worker and return its job
     /// ID instead of running it here; a queued or running reprocessing of
     /// the meeting is `library_busy` either way.

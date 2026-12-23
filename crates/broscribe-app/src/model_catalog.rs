@@ -81,6 +81,8 @@ pub(crate) struct ModelRow {
     pub accepts_hotwords: Option<bool>,
     pub download_hosts: Vec<String>,
     pub languages: Vec<String>,
+    /// Whether the speech model decodes in a language it is given.
+    pub takes_language: bool,
     pub has_model_files: bool,
     pub platforms: Vec<String>,
     pub platform_supported: bool,
@@ -433,6 +435,7 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
                         accepts_hotwords: r["accepts_hotwords"].as_bool(),
                         download_hosts: strings(&r["download_hosts"]),
                         languages: strings(&r["languages"]),
+                        takes_language: r["takes_language"].as_bool().unwrap_or(false),
                         has_model_files: r["has_model_files"].as_bool().unwrap_or_else(|| {
                             r["state"].as_str().is_some_and(|state| {
                                 state == INSTALLED || state.starts_with(CORRUPT_PREFIX)
@@ -2157,6 +2160,7 @@ mod tests {
                 disk_bytes: None,
                 platforms: Vec::new(),
                 languages: e.languages.clone(),
+                takes_language: e.takes_language(),
                 license: e.license.clone(),
                 license_verified: e.license_verified,
                 download_hosts: Vec::new(),

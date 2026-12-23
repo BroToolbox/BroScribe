@@ -95,6 +95,21 @@ impl ModelEntry {
         broscribe_core::model_languages::supports_language(&self.languages, lang)
     }
 
+    /// Whether this speech model decodes in the language it is given. The
+    /// others detect it themselves and ignore the choice.
+    pub fn takes_language(&self) -> bool {
+        self.runtime == crate::whisper::RUNTIME || self.params.contains_key("language")
+    }
+
+    /// Whether this speech model knows `lang`. Whisper resolves tags through
+    /// its decoder, including aliases; the others list theirs.
+    pub fn recognises_language(&self, lang: &str) -> bool {
+        if self.runtime == crate::whisper::RUNTIME {
+            return matches!(crate::whisper::whisper_language(lang), Ok(Some(_)));
+        }
+        self.supports_language(lang)
+    }
+
     /// Gate for `models pull` and `models use`: a model whose licence is not
     /// verified is refused unless the user passed `--allow-unverified-license`.
     pub fn check_license(&self, allow_unverified_license: bool) -> Result<()> {

@@ -614,6 +614,8 @@ pub(super) struct ReprocessInput {
     /// Re-run ASR only, keeping diarization.
     #[serde(default)]
     pub(super) asr_only: bool,
+    /// BCP 47 tag or auto (default: keep saved).
+    pub(super) language: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]

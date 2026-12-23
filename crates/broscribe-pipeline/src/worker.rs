@@ -6201,7 +6201,10 @@ mod follow_up_tests {
                                 &meetings[0],
                                 None,
                                 &crate::reprocess::SpeechProfile::from(&fx.config.profile),
-                                true,
+                                crate::reprocess::ReprocessOptions {
+                                    asr_only: true,
+                                    ..Default::default()
+                                },
                                 Some(&local),
                             )
                         })
@@ -6342,7 +6345,10 @@ mod follow_up_tests {
                     id,
                     None,
                     &crate::reprocess::SpeechProfile::from(&fx.config.profile),
-                    true,
+                    crate::reprocess::ReprocessOptions {
+                        asr_only: true,
+                        ..Default::default()
+                    },
                     Some(&local),
                 )
             })
@@ -13775,7 +13781,10 @@ mod follow_up_tests {
             &fx.env(),
             &mut models,
             &id,
-            ReprocessOptions { asr_only: true },
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let updated = fx.lib.load_meeting(&id).unwrap();

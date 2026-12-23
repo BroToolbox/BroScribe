@@ -608,6 +608,7 @@ impl Server {
                 meeting: p.meeting_id,
                 profile: p.profile,
                 asr_only: p.asr_only,
+                lang: p.language,
                 queue: true,
                 expect_speech_profile: None,
                 expect_retention: None,

@@ -8707,6 +8707,65 @@ fn reprocess_queue_pins_the_speech_models_across_settings_changes() {
     }
 }
 
+/// `reprocess --lang`: a language the chosen model takes is queued, one it
+/// ignores is queued with a note, and one it does not know queues nothing.
+#[test]
+fn reprocess_checks_the_language_against_the_chosen_model() {
+    use broscribe_core::queue::REPROCESS_KIND;
+
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "reprocess-language.wav");
+    let queue = Queue::open(f.lib()).unwrap();
+    for (profile, lang) in [
+        ("cohere-transcribe-2.0-nano", "hi"),
+        ("whisper-small", "tlh"),
+        ("whisper-small", "Portuguese"),
+        ("default", "ja"),
+    ] {
+        let args = [
+            "reprocess",
+            &id,
+            "--queue",
+            "--profile",
+            profile,
+            "--lang",
+            lang,
+        ];
+        let (_, v) = json_fail(&f, &args);
+        assert_eq!(v["error"]["code"], "invalid_input", "{profile} {lang}: {v}");
+    }
+    assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+
+    for (profile, lang, saved, ignored) in [
+        ("whisper-small", "PT-br", &["pt-BR"][..], false),
+        ("default", "Auto", &[], false),
+        ("default", "pt-PT", &["pt-PT"], true),
+    ] {
+        let v = f.json(&[
+            "reprocess",
+            &id,
+            "--queue",
+            "--profile",
+            profile,
+            "--lang",
+            lang,
+        ]);
+        let notes = v["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), usize::from(ignored), "{notes:?}");
+        if ignored {
+            assert!(
+                notes[0].as_str().unwrap().contains("no effect"),
+                "{notes:?}"
+            );
+        }
+        f.json(&["queue", "work"]);
+        let id = MeetingId::parse(&id).unwrap();
+        let meeting = f.library().load_meeting(&id).unwrap();
+        let languages: Vec<_> = meeting.languages.iter().map(|l| l.lang.as_str()).collect();
+        assert_eq!(languages, saved);
+    }
+}
+
 #[test]
 fn templates_run_queue_holds_one_job_per_meeting_and_template() {
     use broscribe_core::queue::{JobId, TEMPLATE_KIND};

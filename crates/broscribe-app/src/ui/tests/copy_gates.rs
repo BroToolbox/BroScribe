@@ -1896,6 +1896,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                     | "--queue"
                     | "--asr-only"
                     | "--profile"
+                    | "--lang"
                     | "--expect-speech-profile"
                     | "--expect-retention"
                     | "--expect-search"

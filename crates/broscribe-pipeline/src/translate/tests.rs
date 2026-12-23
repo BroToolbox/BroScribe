@@ -157,6 +157,7 @@ fn reprocess_input(id: &MeetingId, asr_only: bool) -> ReprocessJobInput {
         speech_profile: None,
         search_confirmation: None,
         asr_only,
+        language: None,
         interactive: false,
     }
 }
