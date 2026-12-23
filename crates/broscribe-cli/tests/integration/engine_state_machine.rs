@@ -186,7 +186,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             {
                 continue;
             }
-            fs::copy(&src_path, &dst_path).unwrap();
+            // Uninstall only deletes a chunk with the file identity its manifest
+            // names, so a plain copy of one could never be deleted by mistake.
+            if src_path.extension().is_some_and(|ext| ext == "f32") {
+                fs::hard_link(&src_path, &dst_path)
+                    .expect("this test needs a temporary folder that supports hard links");
+            } else {
+                fs::copy(&src_path, &dst_path).unwrap();
+            }
         }
     }
 }
@@ -207,6 +214,85 @@ fn run_cli_json(deps: &Deps, args: &[&str]) -> (i32, Value) {
         )
     });
     (code, value)
+}
+
+/// Checks that `uninstall` answered with a report of its steps, not an error,
+/// and that its exit status agrees. Returns whether it refused to remove anything.
+fn uninstall_refused(code: i32, report: &Value, dry_run: bool) -> bool {
+    assert_eq!(
+        report["uninstall_report"], true,
+        "uninstall gave no report (exit={code}): {report}"
+    );
+    assert_eq!(report["dry_run"], dry_run, "{report}");
+    let steps = report["steps"].as_array().unwrap();
+    assert!(!steps.is_empty(), "{report}");
+    let refused = steps.iter().any(|step| step["status"] == "failed");
+    assert_eq!(report["ready"], !refused, "{report}");
+    let expected = match (refused, dry_run) {
+        (false, _) => 0,
+        (true, true) => 2,
+        (true, false) => 1,
+    };
+    assert_eq!(code, expected, "{report}");
+    refused
+}
+
+/// The profile of a harness copied into its own home, so uninstall never
+/// changes the running one.
+struct ProfileCopy {
+    _home: tempfile::TempDir,
+    deps: Deps,
+    /// Each live root with its copy.
+    roots: [(PathBuf, PathBuf); 3],
+    data: PathBuf,
+}
+
+impl ProfileCopy {
+    fn new(h: &FullHarness) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let deps = isolated_cli_deps(&fs::canonicalize(home.path()).unwrap());
+        let data = deps.paths.data_dir();
+        let library = deps.paths.default_library_dir();
+        let roots = [
+            (h.data_dir.clone(), data.clone()),
+            (h.cache_dir.clone(), deps.paths.cache_dir()),
+            (h.lib_root.clone(), library.clone()),
+        ];
+        for (live, copy) in &roots {
+            copy_dir_recursive(live, copy);
+        }
+        // Point the copied config.toml at the copied library (NOT the live library!).
+        let mut config = Config::load(&data).unwrap();
+        config.library = Some(library.clone());
+        config.save(&data).unwrap();
+        assert_eq!(Config::load(&data).unwrap().library, Some(library));
+        // Re-claim profile identity on the copy so uninstall recognizes it as a valid profile.
+        drop(ModeLease::acquire(&data, Duration::ZERO).unwrap());
+        Self {
+            _home: home,
+            deps,
+            roots,
+            data,
+        }
+    }
+
+    /// Where the copy of a live profile file is; `None` for files outside the profile.
+    fn path_of(&self, live: &Path) -> Option<PathBuf> {
+        self.roots
+            .iter()
+            .find_map(|(root, copy)| Some(copy.join(live.strip_prefix(root).ok()?)))
+    }
+
+    /// Runs `uninstall --remove-data` and returns whether it refused, with its report.
+    fn uninstall(&self, discard_unsaved: bool, dry_run: bool) -> (bool, Value) {
+        let mut args = vec!["uninstall", "--remove-data"];
+        args.push(if dry_run { "--dry-run" } else { "--yes" });
+        if discard_unsaved {
+            args.push("--discard-unsaved");
+        }
+        let (code, report) = run_cli_json(&self.deps, &args);
+        (uninstall_refused(code, &report, dry_run), report)
+    }
 }
 
 fn isolated_cli_deps(home_root: &Path) -> Deps {
@@ -727,119 +813,127 @@ impl FullHarness {
         }
     }
 
-    fn act_uninstall_remove_data_in_copy(&mut self, discard_unsaved: bool, ctx: &str) {
-        // Clone library + profile + cache into a fresh isolated temp home so we NEVER mutate
-        // the active state machine or the host machine!
-        let copy_home = tempfile::tempdir().unwrap();
-        let copy_root = fs::canonicalize(copy_home.path()).unwrap();
-        let deps = isolated_cli_deps(&copy_root);
-        let copy_data = deps.paths.data_dir();
-        let copy_cache = deps.paths.cache_dir();
-        let copy_lib = deps.paths.default_library_dir();
-
-        copy_dir_recursive(&self.data_dir, &copy_data);
-        copy_dir_recursive(&self.cache_dir, &copy_cache);
-        copy_dir_recursive(&self.lib_root, &copy_lib);
-
-        // Point the copied config.toml at the copied library (NOT the live library!).
-        if let Ok(mut cfg) = Config::load(&copy_data) {
-            cfg.library = Some(copy_lib.clone());
-            let _ = cfg.save(&copy_data);
+    /// Puts outside bytes in a tracked file, or in a new file under the same name.
+    fn replace_file(&mut self, path: &Path, in_place: bool) {
+        let bytes = format!("replaced-by-outside-{}\n", self.next_id()).into_bytes();
+        if !in_place {
+            fs::remove_file(path).unwrap();
         }
-        // Re-claim profile identity on the copy so uninstall recognizes it as a valid profile.
-        let _copy_lease = ModeLease::acquire(&copy_data, Duration::ZERO).unwrap();
-        drop(_copy_lease);
+        fs::write(path, &bytes).unwrap();
+        let tf = self.files.get_mut(path).unwrap();
+        tf.sha256 = schema::sha256_hex(&bytes);
+        tf.len = bytes.len() as u64;
+        tf.mutated_outside = true;
+    }
 
-        // Map all strictly protected files inside data/cache/library into their copied paths
-        // and snapshot their bytes before uninstall!
-        let mut protected_copies: Vec<(PathBuf, String, u64, FileOrigin, FileRole)> = Vec::new();
-        for tf in self.files.values() {
-            if !tf.is_strictly_protected() {
-                continue;
+    /// Every audio chunk still in a journal.
+    fn journal_chunks(&self) -> Vec<PathBuf> {
+        self.sessions
+            .iter()
+            .flat_map(|s| Track::ALL.map(|track| s.journal_dir.join(track.as_str())))
+            .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "f32"))
+            .collect()
+    }
+
+    /// What `uninstall --remove-data` refuses to remove without `--discard-unsaved`:
+    /// audio, a journal that is not finished, or an active discard.
+    fn holds_unsaved_work(&self) -> bool {
+        !self.journal_chunks().is_empty()
+            || self.sessions.iter().any(|s| {
+                s.journal_dir.join(SESSION_MANIFEST).is_file()
+                    && !matches!(
+                        lifecycle::retained_journal_is_finished(&s.journal_dir),
+                        Ok(true)
+                    )
+            })
+            || !lifecycle::active_discard_intents(&self.lib_root, &self.journal_root)
+                .unwrap()
+                .is_empty()
+    }
+
+    fn act_uninstall_remove_data_in_copy(&self, discard_unsaved: bool, ctx: &str) -> ProfileCopy {
+        let copy = ProfileCopy::new(self);
+        // Outside files in the library, cache and data folders, pre-upgrade recordings and
+        // replaced files MUST survive `uninstall --remove-data`. BroScribe's own playback cache
+        // folder is cleared on purpose (`profile_cleanup.json` lists `playback/~.wav`).
+        let protected: Vec<(PathBuf, &TrackedFile)> = self
+            .files
+            .values()
+            .filter(|tf| tf.is_strictly_protected() && tf.role != FileRole::LegacyPlaybackCache)
+            .filter_map(|tf| Some((copy.path_of(&tf.path)?, tf)))
+            .collect();
+        let assert_protected = |when: &str| {
+            for (path, tf) in &protected {
+                assert_eq!(
+                    sha256_file(path),
+                    Some((tf.sha256.clone(), tf.len)),
+                    "Property 1 violated after {ctx}: {when} (discard_unsaved={discard_unsaved}) altered protected file {path:?} (origin={:?}, role={:?})",
+                    tf.origin,
+                    tf.role,
+                );
             }
-            // Whole-app `uninstall` intentionally clears BroScribe's playback cache folder
-            // (`profile_cleanup.json` lists `playback/~.wav`), while preserving unrecognized
-            // outside files in cache/data/library, pre-upgrade library recordings, and
-            // replaced/outside files.
-            if matches!(tf.role, FileRole::LegacyPlaybackCache) {
-                continue;
-            }
-            // Known bug: `uninstall --remove-data --discard-unsaved` matches `journal/*/mic/=.f32`
-            // by filename pattern via `profile_cleanup.json` without verifying chunk marks
-            // (tracked in `known_uninstall_discard_unsaved_deletes_replaced_journal_chunk`).
-            if discard_unsaved && matches!(tf.role, FileRole::JournalFile) {
-                continue;
-            }
-            let mapped = if let Ok(rel) = tf.path.strip_prefix(&self.lib_root) {
-                Some(copy_lib.join(rel))
-            } else if let Ok(rel) = tf.path.strip_prefix(&self.data_dir) {
-                Some(copy_data.join(rel))
-            } else if let Ok(rel) = tf.path.strip_prefix(&self.cache_dir) {
-                Some(copy_cache.join(rel))
-            } else {
-                None
-            };
-            if let Some(mapped_path) = mapped
-                && let Some((sha, len)) = sha256_file(&mapped_path)
-            {
-                // Note: inside the copied profile, outside files placed in library/cache/data
-                // and pre-upgrade / replaced files MUST survive `uninstall --remove-data` unless
-                // they are BroScribe's own removable library files when `--remove-data` removes
-                // the profile data (not library!). Remember: `--remove-data` removes profile data
-                // & caches, NOT the user's library (unless `--remove-library` is passed), and
-                // NEVER removes unrecognized/outside files anywhere!
-                protected_copies.push((mapped_path, sha, len, tf.origin, tf.role));
-            }
-        }
+        };
+        assert_protected("copying the profile");
+        let audio = || {
+            self.journal_chunks()
+                .iter()
+                .map(|chunk| sha256_file(&copy.path_of(chunk).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let audio_before = audio();
 
         // 1. Dry-run must change NOTHING.
-        let mut dry_args = vec!["uninstall", "--remove-data", "--dry-run"];
-        if discard_unsaved {
-            dry_args.push("--discard-unsaved");
-        }
-        let (_dry_code, _dry_report) = run_cli_json(&deps, &dry_args);
-        for (p, sha, len, _, _) in &protected_copies {
-            assert_eq!(
-                sha256_file(p),
-                Some((sha.clone(), *len)),
-                "Property 1 violated after {ctx}: uninstall --remove-data --dry-run modified {p:?}"
-            );
-        }
+        let expect_refusal = !discard_unsaved && self.holds_unsaved_work();
+        let (refused, plan) = copy.uninstall(discard_unsaved, true);
+        assert_eq!(refused, expect_refusal, "after {ctx}: {plan}");
+        assert_protected("uninstall --remove-data --dry-run");
+        assert_eq!(audio(), audio_before, "--dry-run changed audio after {ctx}");
+        let config = copy.data.join("config.toml");
+        assert!(config.is_file(), "--dry-run removed {config:?} after {ctx}");
 
         // 2. Real uninstall --remove-data --yes on the isolated copy.
-        let mut args = vec!["uninstall", "--remove-data", "--yes"];
-        if discard_unsaved {
-            args.push("--discard-unsaved");
+        let (refused, report) = copy.uninstall(discard_unsaved, false);
+        assert_eq!(refused, expect_refusal, "after {ctx}: {report}");
+        for step in report["steps"].as_array().unwrap() {
+            assert!(
+                step["status"] != "failed"
+                    || step["detail"].as_str().unwrap().contains("recording"),
+                "refused for another reason than unsaved work after {ctx}: {report}"
+            );
         }
-        let (_code, report) = run_cli_json(&deps, &args);
-
-        // Property 1: every outside file, pre-upgrade file, library file (not `--remove-library`),
-        // and replaced/changed file in the copy must remain completely intact!
-        for (p, sha, len, origin, role) in &protected_copies {
-            // If `--discard-unsaved` was explicitly passed, BroScribe's own unmodified journal
-            // files are allowed to go, EXCEPT outside files or replaced/changed journal files!
-            let actual = sha256_file(p);
-            assert_eq!(
-                actual.as_ref().map(|(s, l)| (s.as_str(), *l)),
-                Some((sha.as_str(), *len)),
-                "Property 1 violated after {ctx}: uninstall --remove-data (discard_unsaved={discard_unsaved}) altered protected file {p:?} (origin={origin:?}, role={role:?})\nreport: {report}"
+        assert_protected("uninstall --remove-data");
+        if refused {
+            assert_eq!(audio(), audio_before, "a refusal changed audio after {ctx}");
+        }
+        // BroScribe's own config goes exactly when the uninstall really ran.
+        assert_eq!(config.exists(), refused, "after {ctx}: {report}");
+        for (path, tf) in &protected {
+            assert!(
+                refused
+                    || tf.role != FileRole::JournalFile
+                    || report["steps"].as_array().unwrap().iter().any(|step| {
+                        step["status"] == "kept"
+                            && step["path"].as_str().map(Path::new) == Some(path)
+                    }),
+                "kept journal file {path:?} is missing from the report after {ctx}: {report}"
             );
         }
 
         // Property 2: every step reported as "kept" in the uninstall JSON report must actually
         // exist on disk!
-        if let Some(steps) = report.get("steps").and_then(Value::as_array) {
-            for step in steps {
-                if step.get("status").and_then(Value::as_str) == Some("kept")
-                    && let Some(path_str) = step.get("path").and_then(Value::as_str)
-                {
-                    assert!(
-                        fs::symlink_metadata(path_str).is_ok(),
-                        "Property 2 violated after {ctx}: uninstall reported kept path {path_str:?} that does not exist on disk"
-                    );
-                }
+        for step in report["steps"].as_array().unwrap() {
+            if step["status"] == "kept"
+                && let Some(path_str) = step["path"].as_str()
+            {
+                assert!(
+                    fs::symlink_metadata(path_str).is_ok(),
+                    "Property 2 violated after {ctx}: uninstall reported kept path {path_str:?} that does not exist on disk"
+                );
             }
         }
+        copy
     }
 
     fn execute(&mut self, action: &FullAction, step: usize) {
@@ -1041,7 +1135,6 @@ impl FullHarness {
                 self.track(p, FileOrigin::Outside, FileRole::OutsideFile);
             }
             FullAction::ReplaceFileSameName { slot, target_audio } => {
-                let n = self.next_id();
                 let want_role = if *target_audio {
                     FileRole::Recording
                 } else {
@@ -1063,21 +1156,8 @@ impl FullHarness {
                     return;
                 }
                 let p = candidates[*slot % candidates.len()].clone();
-                let bytes = format!("replaced-by-outside-{n}\n").into_bytes();
-                // For journal chunks, replace by unlink+recreate so we test mark/identity mismatch;
-                // in-place O_TRUNC overwrite of an open chunk is tracked separately in
-                // `known_inplace_overwritten_open_chunk_truncated_by_startup_recovery`.
-                if !*target_audio {
-                    let _ = fs::remove_file(&p);
-                }
-                fs::write(&p, &bytes).unwrap();
-                let sha = schema::sha256_hex(&bytes);
-                let len = bytes.len() as u64;
-                if let Some(tf) = self.files.get_mut(&p) {
-                    tf.sha256 = sha;
-                    tf.len = len;
-                    tf.mutated_outside = true;
-                }
+                // Journals tell a new file from the one they made, so replace theirs both ways.
+                self.replace_file(&p, *target_audio || self.seq.is_multiple_of(2));
             }
             FullAction::DeleteMeeting { slot } => {
                 let candidates: Vec<usize> = self
@@ -1308,6 +1388,7 @@ fn saved_recording_with_retained_journal_does_not_resurface_after_discard() {
     ));
     h.act_restart_agent_recovery("saved journal with stale discard");
     h.assert_property_1("after restart");
+    h.act_uninstall_remove_data_in_copy(false, "saved journal with stale discard");
 }
 
 proptest! {
@@ -1325,7 +1406,8 @@ proptest! {
         }
         // Always finish with an agent restart recovery and an isolated uninstall --remove-data check.
         h.act_restart_agent_recovery("final-restart");
-        h.act_uninstall_remove_data_in_copy(false, "final-uninstall-copy");
+        // Asks to discard when it has to, so every case ends with a real removal.
+        h.act_uninstall_remove_data_in_copy(h.holds_unsaved_work(), "final-uninstall-copy");
         h.assert_property_1("final-check");
     }
 }
@@ -1402,45 +1484,77 @@ proptest! {
             h.assert_property_1(&format!("restart-{r}"));
         }
     }
+}
 
-    /// Focused Property 1 & 2 for `uninstall --remove-data` in a copy: outside files in
-    /// data dir, cache dir, journal dir, and library dir (plus pre-upgrade meetings and
-    /// replaced journal chunks) are never removed, truncated, moved or overwritten.
-    #[test]
-    fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file(
-        outside_in_data in any::<bool>(),
-        outside_in_cache in any::<bool>(),
-        outside_in_journal in any::<bool>(),
-        outside_in_library in any::<bool>(),
-        has_pre_upgrade in any::<bool>(),
-        has_unsaved_journal in any::<bool>(),
-        replace_journal_chunk in any::<bool>(),
-        discard_unsaved in any::<bool>(),
-    ) {
+/// Focused Property 1 & 2 for `uninstall --remove-data` in a copy: outside files in
+/// data dir, cache dir, journal dir, and library dir (plus pre-upgrade meetings and
+/// replaced journal chunks) are never removed, truncated, moved or overwritten.
+/// Every journal state runs with and without `--discard-unsaved`.
+#[test]
+fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file() {
+    type InPlace = bool;
+    #[derive(Clone, Copy, Debug)]
+    enum Unsaved {
+        Nothing,
+        Intact,
+        Replaced(Track, InPlace),
+    }
+    let journals = [
+        Unsaved::Nothing,
+        Unsaved::Intact,
+        Unsaved::Replaced(Track::Mic, false),
+        Unsaved::Replaced(Track::System, true),
+    ];
+    for case in 0..16 {
+        let (journal, discard_unsaved, outside_files) =
+            (journals[case / 4], case & 1 != 0, case & 2 != 0);
+        let ctx = format!("uninstall with {journal:?} and outside_files={outside_files}");
         let mut h = FullHarness::new();
-        if has_pre_upgrade {
-            h.execute(&FullAction::CreatePreUpgrade { with_legacy_cache: true }, 0);
+        // Uninstall can delete the marked chunks of a stopped recording. In case 9 (a
+        // replaced microphone chunk) it crashed with its chunks open: unmarked, both stay.
+        let crashed = case == 9;
+        let recorded = !matches!(journal, Unsaved::Nothing);
+        if crashed {
+            h.execute(&FullAction::RecordCrashedUnfinished, 0);
+        } else if recorded {
+            h.execute(&FullAction::RecordStoppedUnqueued, 0);
         }
-        if has_unsaved_journal {
-            h.execute(&FullAction::RecordCrashedUnfinished, 1);
-            if replace_journal_chunk {
-                h.execute(&FullAction::ReplaceFileSameName { slot: 0, target_audio: false }, 2);
+        let chunks = h.journal_chunks();
+        assert_eq!(chunks.len(), 2 * usize::from(recorded), "{ctx}");
+        let replaced = match journal {
+            Unsaved::Replaced(track, in_place) => {
+                let of_track = |c: &&PathBuf| c.parent().unwrap().ends_with(track.as_str());
+                let chunk = chunks.iter().find(of_track).unwrap();
+                h.replace_file(chunk, in_place);
+                Some(chunk)
             }
-            if outside_in_journal {
-                h.execute(&FullAction::PlaceOutsideFile { slot: 0, location: OutsideSpot::JournalDir }, 3);
+            _ => None,
+        };
+        if outside_files {
+            h.execute(
+                &FullAction::CreatePreUpgrade {
+                    with_legacy_cache: true,
+                },
+                1,
+            );
+            for location in [
+                OutsideSpot::JournalDir,
+                OutsideSpot::DataDir,
+                OutsideSpot::CacheDir,
+                OutsideSpot::LibraryRoot,
+            ] {
+                h.execute(&FullAction::PlaceOutsideFile { slot: 0, location }, 2);
             }
-        }
-        if outside_in_data {
-            h.execute(&FullAction::PlaceOutsideFile { slot: 0, location: OutsideSpot::DataDir }, 4);
-        }
-        if outside_in_cache {
-            h.execute(&FullAction::PlaceOutsideFile { slot: 0, location: OutsideSpot::CacheDir }, 5);
-        }
-        if outside_in_library {
-            h.execute(&FullAction::PlaceOutsideFile { slot: 0, location: OutsideSpot::LibraryRoot }, 6);
         }
 
-        h.act_uninstall_remove_data_in_copy(discard_unsaved, "focused-uninstall");
+        let copy = h.act_uninstall_remove_data_in_copy(discard_unsaved, &ctx);
+        for chunk in &chunks {
+            assert_eq!(
+                copy.path_of(chunk).unwrap().exists(),
+                replaced == Some(chunk) || !discard_unsaved || crashed,
+                "{ctx}, discard_unsaved={discard_unsaved}: {chunk:?}"
+            );
+        }
     }
 }
 
@@ -1487,66 +1601,10 @@ fn known_inplace_overwritten_open_chunk_truncated_by_startup_recovery() {
     );
 }
 
-/// Minimal fixed regression for Property 1 failure found by
-/// `prop_uninstall_remove_data_preserves_every_outside_and_changed_file`:
-/// Running `uninstall --remove-data --discard-unsaved --yes` removes a journal chunk
-/// (`mic/000000.f32`) that was replaced under the same name (even via unlink+recreate with a
-/// new inode), because `profile_cleanup.json` (`journal/*/mic/=.f32`) matches purely by filename
-/// without checking `session.json` chunk ownership or content marks.
 #[test]
-fn known_uninstall_discard_unsaved_deletes_replaced_journal_chunk() {
-    let mut h = FullHarness::new();
-    let (sid, dir) = h.create_journal(false);
-    h.sessions.push(SessionInfo {
-        session_id: sid,
-        journal_dir: dir.clone(),
-        saved_meeting: None,
-        discarded: false,
-        corrupt_manifest: false,
-    });
-    let chunk = dir.join("mic").join("000000.f32");
-    let outside_bytes = b"replaced-by-outside-1\n";
-    fs::remove_file(&chunk).unwrap();
-    fs::write(&chunk, outside_bytes).unwrap();
-    let expected = (
-        schema::sha256_hex(outside_bytes),
-        outside_bytes.len() as u64,
-    );
-
-    // Run uninstall --remove-data --discard-unsaved --yes on an isolated copy.
-    let copy_home = tempfile::tempdir().unwrap();
-    let copy_root = fs::canonicalize(copy_home.path()).unwrap();
-    let deps = isolated_cli_deps(&copy_root);
-    let copy_data = deps.paths.data_dir();
-    let copy_cache = deps.paths.cache_dir();
-    let copy_lib = deps.paths.default_library_dir();
-    copy_dir_recursive(&h.data_dir, &copy_data);
-    copy_dir_recursive(&h.cache_dir, &copy_cache);
-    copy_dir_recursive(&h.lib_root, &copy_lib);
-    if let Ok(mut cfg) = Config::load(&copy_data) {
-        cfg.library = Some(copy_lib);
-        let _ = cfg.save(&copy_data);
-    }
-    let _lease = ModeLease::acquire(&copy_data, Duration::ZERO).unwrap();
-    drop(_lease);
-
-    let rel = chunk.strip_prefix(&h.data_dir).unwrap();
-    let copied_chunk = copy_data.join(rel);
-    assert_eq!(sha256_file(&copied_chunk), Some(expected.clone()));
-
-    let (_code, report) = run_cli_json(
-        &deps,
-        &["uninstall", "--remove-data", "--discard-unsaved", "--yes"],
-    );
-    assert!(
-        report["steps"].as_array().unwrap().iter().any(|step| {
-            step["status"] == "kept" && step["path"].as_str().map(Path::new) == Some(&copied_chunk)
-        }),
-        "{report}"
-    );
-    assert_eq!(
-        sha256_file(&copied_chunk),
-        Some(expected),
-        "Property 1 violated: uninstall --remove-data --discard-unsaved deleted replaced chunk {copied_chunk:?}\nreport: {report}"
-    );
+#[should_panic(expected = "uninstall gave no report")]
+fn uninstall_error_does_not_count_as_a_report() {
+    let home = tempfile::tempdir().unwrap();
+    let (code, error) = run_cli_json(&isolated_cli_deps(home.path()), &["uninstall", "--bogus"]);
+    uninstall_refused(code, &error, false);
 }
