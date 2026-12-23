@@ -1042,6 +1042,7 @@ mod tests {
         let mut sink = CollectSink::default();
         let info = MacMediaDecoder.decode(&path, &mut sink).unwrap();
         assert_eq!((info.sample_rate, info.audio_tracks), (rate, 1));
+        assert_eq!(sink.lost, 0);
         assert_eq!(info.tracks[0].title.as_deref(), Some("mic"));
         assert!(info.duration_s.is_some_and(|d| (d - 1.0).abs() < 0.05));
         assert!(

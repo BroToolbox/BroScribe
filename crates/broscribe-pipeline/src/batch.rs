@@ -1471,9 +1471,8 @@ impl Run<'_, '_> {
             ext = encoder.extension().to_owned();
             // This attempt's own file: no other holder writes or removes it.
             let stage = crate::import::StagedAudio::for_encoder(env.lib, lease, encoder)?;
-            stage.encode(env.lib, lease, |out| {
+            let encoded = stage.encode(env.lib, lease, |out| {
                 crate::multitrack::encode_staged_sources(
-                    env.decoders,
                     &entry.sources,
                     &mut staged_pcm,
                     encoder,
@@ -1481,6 +1480,8 @@ impl Run<'_, '_> {
                 )
             })?;
             drop(staged_pcm);
+            // Dropping a refused stage removes only the file it sealed.
+            crate::multitrack::verify_encoded_tracks(env.decoders, &stage.path, &encoded)?;
             Some(stage)
         } else if entry.sources.is_empty() {
             let staged = stage_audio(env.lib, lease, path, handling, &ext)?;
