@@ -6683,7 +6683,7 @@ fn ask_notification(
 pub(crate) mod tests {
     use super::*;
     use broscribe_core::queue::JobState;
-    use broscribe_ipc::recording_words::stop_reason_text;
+    use broscribe_ipc::recording_words::stop_notice;
     use broscribe_ipc::{ChunkCutoff, RecordingStatus, SessionStatus, StoppedSession};
     use broscribe_platform::{DeviceDetails, DeviceInfo};
 
@@ -12888,16 +12888,16 @@ pub(crate) mod tests {
     #[test]
     fn every_stop_reason_is_said_in_words() {
         for (reason, sentence) in STOP_SENTENCES {
-            assert_eq!(stop_reason_text(reason), sentence, "{reason}");
+            assert_eq!(stop_notice(reason).1, sentence, "{reason}");
         }
         // A journal error reads the same whatever its cause, or without one.
-        let journal = stop_reason_text("journal_error: synthetic");
+        let journal = stop_notice("journal_error: synthetic").1;
         for reason in ["journal_error", "journal_error:", "journal_error:no space"] {
-            assert_eq!(stop_reason_text(reason), journal, "{reason}");
+            assert_eq!(stop_notice(reason).1, journal, "{reason}");
         }
         // Anything else, a manual stop's own code included, is the general
         // sentence: there is no fallback to the code.
-        let unknown = stop_reason_text("owner_gone");
+        let unknown = stop_notice("owner_gone").1;
         let unknowns = [
             "",
             "user",
@@ -12909,12 +12909,12 @@ pub(crate) mod tests {
             "error: synthetic",
         ];
         for reason in unknowns {
-            assert_eq!(stop_reason_text(reason), unknown, "{reason:?}");
+            assert_eq!(stop_notice(reason).1, unknown, "{reason:?}");
             assert_eq!(stop_notice(reason).0, "");
         }
         let reasons = STOP_SENTENCES.iter().map(|(reason, _)| *reason);
         for reason in reasons.chain(unknowns) {
-            let text = stop_reason_text(reason);
+            let text = stop_notice(reason).1;
             assert!(text.ends_with('.'), "{text}");
             // No code, cause or other machine text.
             for raw in ["_", "error:", "os error", "/synthetic", "No space left"] {

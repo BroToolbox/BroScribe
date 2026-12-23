@@ -11792,7 +11792,7 @@ mod tests {
             current.read(current.find("stop-reason-attention-s1")),
             (
                 "Alert",
-                broscribe_ipc::recording_words::stop_reason_text("disk_low")
+                broscribe_ipc::recording_words::stop_notice("disk_low").1
             )
         );
         click(vcx, "stop-settings-attention-s1", Role::Button);
@@ -11814,7 +11814,7 @@ mod tests {
         let details = tree(vcx);
         assert_eq!(
             details.read(details.find("stop-reason-row-s1")).1,
-            broscribe_ipc::recording_words::stop_reason_text("disk_low")
+            broscribe_ipc::recording_words::stop_notice("disk_low").1
         );
     }
 

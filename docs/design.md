@@ -438,7 +438,7 @@ readers without progress-tick churn:
   standalone Tier B `journal_issues` as `Face::Attention` / `"Needs attention"`
   with localized Tier B guidance (never automatic-retry copy), offering
   localized `"Recording controls"` only when authorized. Legacy non-migrated
-  Panel/Today detail strings (`Retrying` causes, `stop_reason_text`, and
+  Panel/Today detail strings (`Retrying` causes, `stop_notice`, and
   `UNTITLED_MEETING`) remain English until their dedicated P7/Panel i18n phase.
 - **Recording controls & daemon handover notes:** `SaveFailure::LibraryBlocked`
   is checked before `Automatic` across Panel and Today (`save_failure`,
