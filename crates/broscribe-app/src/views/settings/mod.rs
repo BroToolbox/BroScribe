@@ -1808,7 +1808,6 @@ impl SettingsView {
                     }
                     if this.window_page == SettingsPage::Privacy {
                         this.providers.update(cx, |view, cx| view.reload(cx));
-                        this.search_providers.update(cx, |view, cx| view.reload(cx));
                         this.integrations.update(cx, |view, cx| view.reload(cx));
                         let updates = this.ensure_updates_view(cx);
                         updates.update(cx, |view, cx| view.refresh(cx));
@@ -1839,8 +1838,10 @@ impl SettingsView {
                         s.config().profile.text_embedding.clone(),
                     )
                 };
-                if this.active && revision != this.people_revision {
-                    this.people_revision = revision;
+                if this.active
+                    && this.window_page == SettingsPage::SpeechAndVoices
+                    && revision != this.people_revision
+                {
                     this.load_enrollment(cx);
                 }
                 if text_embedding != this.models.seen_text_embedding {
@@ -2236,7 +2237,6 @@ impl SettingsView {
             .model_catalog()
             .clone()
             .update(cx, |c, cx| c.ensure_loaded(cx));
-        this.load_enrollment(cx);
         this
     }
 
@@ -2400,21 +2400,6 @@ impl SettingsView {
         &self.pane_focus
     }
 
-    fn sync_people_revision(&mut self, cx: &mut Context<Self>) {
-        let people_rev = self.state.read(cx).people_revision();
-        if people_rev != self.people_revision {
-            self.people_revision = people_rev;
-            self.load_enrollment(cx);
-        }
-    }
-
-    pub(crate) fn set_embedded_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.active = active;
-        if active {
-            self.sync_people_revision(cx);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn is_active_for_test(&self) -> bool {
         self.active
@@ -2485,12 +2470,13 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.active = true;
-        self.sync_people_revision(cx);
         let target = page.unwrap_or_else(|| self.current_page());
         self.providers.update(cx, |p, cx| {
             p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
         });
-        self.entered_settings(cx);
+        // A terminal may have changed the settings; the page reads its own data.
+        reload_config(&self.state, cx).detach();
+        self.mics.result = None;
         if self.window_page == target {
             self.refresh_page_data(target, cx);
             crate::ui_state::remember_settings_page(target, cx);
@@ -2552,6 +2538,7 @@ impl SettingsView {
         updates
     }
 
+    /// Reads what `page` shows. Opening Settings reads nothing else but the config.
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
             SettingsPage::General => {
@@ -2585,6 +2572,7 @@ impl SettingsView {
                     self.load_models(cx);
                 }
             }
+            SettingsPage::SpeechAndVoices => self.load_enrollment(cx),
             SettingsPage::SpeechModels => {
                 self.search_providers.update(cx, |view, cx| view.reload(cx));
             }
@@ -2601,7 +2589,6 @@ impl SettingsView {
             SettingsPage::Notifications => self.load_notifications_permission(cx),
             SettingsPage::Privacy => {
                 self.providers.update(cx, |view, cx| view.reload(cx));
-                self.search_providers.update(cx, |view, cx| view.reload(cx));
                 self.agents.update(cx, |view, cx| view.reload(cx));
                 self.integrations.update(cx, |view, cx| view.reload(cx));
                 let updates = self.ensure_updates_view(cx);
@@ -2615,7 +2602,6 @@ impl SettingsView {
                 self.ensure_daemon_subscriptions(cx);
                 self.load_about_facts(cx);
             }
-            _ => {}
         }
     }
 
@@ -3451,20 +3437,6 @@ impl SettingsView {
             });
         })
         .detach();
-    }
-
-    /// Settings (re)opened: picks up config changes made from a terminal
-    /// (`audio pin`, `providers enable`), drops the last microphone message,
-    /// relists devices and refreshes provider detection, agent access and
-    /// the open-at-login setting.
-    fn entered_settings(&mut self, cx: &mut Context<Self>) {
-        reload_config(&self.state, cx).detach();
-        self.templates.update(cx, |t, cx| t.load(cx));
-        self.mics.result = None;
-        self.load_mics(cx);
-        self.providers
-            .update(cx, |providers, cx| providers.reload(cx));
-        self.agents.update(cx, |agents, cx| agents.reload(cx));
     }
 
     /// Reads the open-at-login setting with `app open-at-login status`.
@@ -4460,13 +4432,14 @@ impl SettingsView {
     fn load_enrollment(&mut self, cx: &mut Context<Self>) {
         self.enrollment.generation = self.enrollment.generation.wrapping_add(1);
         let generation = self.enrollment.generation;
+        self.people_revision = self.state.read(cx).people_revision();
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
-            let saved = match library.self_person()? {
-                Some(me) => !library.load_voiceprints(&me.id)?.embeddings.is_empty(),
-                None => false,
+            let Some(me) = library.self_person()? else {
+                return Ok((false, Vec::new()));
             };
-            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library)?))
+            let saved = !library.load_voiceprints(&me.id)?.embeddings.is_empty();
+            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library, &me.id)?))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -5493,6 +5466,13 @@ mod tests {
                 .filter(|l| l.ends_with("audio devices"))
                 .count()
         };
+        assert_eq!(listings(), 0, "General shows no microphone");
+        window
+            .update(cx, |this, window, cx| {
+                this.set_page(SettingsPage::Recording, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
         assert_eq!(listings(), 1);
         window
             .update(cx, |this, _, _| {
@@ -5513,7 +5493,9 @@ mod tests {
             .unwrap();
         assert_eq!(listings(), 1);
         window
-            .update(cx, |this, _, cx| this.entered_settings(cx))
+            .update(cx, |this, window, cx| {
+                this.on_enter_embedded(None, SettingsPageFollowUp::None, false, window, cx)
+            })
             .unwrap();
         cx.run_until_parked();
         assert_eq!(listings(), 2);
@@ -5638,6 +5620,119 @@ mod tests {
         (state, window)
     }
 
+    /// Opening Settings starts the commands and reads of the page it shows,
+    /// each once, and nothing for the other pages.
+    #[gpui::test]
+    fn opening_settings_reads_only_the_shown_page_and_once(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cli = TestCli::fake({
+            let calls = Arc::clone(&calls);
+            move |req, _| {
+                let words = req.words();
+                let words: Vec<_> = words.iter().map(|word| word.as_ref()).collect();
+                calls.lock().unwrap().push(words.join(" "));
+                Ok(serde_json::json!({}))
+            }
+        });
+        let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let mut open = |page, follow_up| {
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| view.on_leave_embedded(window, cx))
+            });
+            visual.run_until_parked();
+            calls.lock().unwrap().clear();
+            let reads = |visual: &mut gpui::VisualTestContext| {
+                view.read_with(visual, |view, cx| {
+                    let templates = view.templates.read(cx).load_generation();
+                    (templates, view.enrollment.generation)
+                })
+            };
+            let before = reads(visual);
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.on_enter_embedded(Some(page), follow_up, false, window, cx)
+                })
+            });
+            visual.run_until_parked();
+            let after = reads(visual);
+            let mut commands = std::mem::take(&mut *calls.lock().unwrap());
+            commands.sort();
+            (commands, after.0 - before.0, after.1 - before.1)
+        };
+        use SettingsPage::*;
+        for (page, commands, templates, voices) in [
+            (
+                General,
+                &["app open-at-login status", "daemon status"][..],
+                0,
+                0,
+            ),
+            (Recording, &["audio devices", "detect status"], 0, 0),
+            (SpeechAndVoices, &[], 0, 1),
+            (SpeechModels, &["providers list"], 0, 0),
+            (Dictation, &["audio devices"], 0, 0),
+            (Storage, &[], 0, 0),
+            (SummariesAndAi, &["providers list"], 0, 0),
+            (SummaryTemplates, &["providers list"], 1, 0),
+            (Calendars, &["integrations status"], 0, 0),
+            (Notifications, &[], 0, 0),
+            (AiTools, &["agents status"], 0, 0),
+            (
+                Privacy,
+                &[
+                    "agents status",
+                    "integrations status",
+                    "providers list",
+                    "update status",
+                ],
+                0,
+                0,
+            ),
+            (Updates, &["update status"], 0, 0),
+            (About, &[], 0, 0),
+        ] {
+            assert_eq!(
+                open(page, SettingsPageFollowUp::None),
+                (
+                    commands.iter().map(|c| c.to_string()).collect(),
+                    templates,
+                    voices
+                ),
+                "{page:?}"
+            );
+        }
+        assert_eq!(
+            open(
+                Calendars,
+                SettingsPageFollowUp::CalendarProvider("google".into())
+            ),
+            (vec!["integrations status".to_owned()], 0, 0)
+        );
+    }
+
+    /// A quit question can bring a closed Settings back; its page is read again.
+    #[gpui::test]
+    fn settings_brought_back_by_a_question_reads_its_page(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, main, view, visual) =
+            settings_host_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        assert!(
+            visual.update(|window, cx| {
+                main.update(cx, |main, cx| main.leave_settings(window, cx))
+            })
+        );
+        visual.run_until_parked();
+        let reads = view.read_with(visual, |view, _| view.login.generation);
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| main.open_settings_after_guard(window, cx))
+        });
+        view.read_with(visual, |view, _| {
+            assert!(view.active);
+            assert_eq!(view.login.generation, reads + 1);
+        });
+    }
+
     #[gpui::test]
     fn open_at_login_and_agent_access_go_through_the_cli(cx: &mut TestAppContext) {
         use crate::views::agents::tests::{commands, synthetic_agents_fake};
@@ -5646,8 +5741,15 @@ mod tests {
         let (_state, window) =
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         let count = |c: &str| commands(dir.path()).iter().filter(|l| *l == c).count();
-        assert_eq!(count("agents status"), 1);
         assert_eq!(count("app open-at-login status"), 1);
+        assert_eq!(count("agents status"), 0, "General shows no AI tool");
+        window
+            .update(cx, |this, window, cx| {
+                this.set_page(SettingsPage::AiTools, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(count("agents status"), 1);
         window
             .update(cx, |this, _, cx| {
                 assert_eq!(this.login.value, Some(true));
@@ -8541,6 +8643,14 @@ mod tests {
                 .filter(|l| l.ends_with("providers list"))
                 .count()
         };
+        assert_eq!(listings(), 0, "General shows no provider");
+        let go = |page, cx: &mut TestAppContext| {
+            window
+                .update(cx, |this, window, cx| this.set_page(page, window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        go(SettingsPage::SummariesAndAi, cx);
         assert_eq!(listings(), 1);
         let pending = |window: gpui::WindowHandle<SettingsView>, cx: &mut TestAppContext| {
             window
@@ -8568,16 +8678,11 @@ mod tests {
             pending(window, cx),
             (Some("remote".into()), Some("remote".into()))
         );
-        window
-            .update(cx, |this, window, cx| {
-                this.set_page(SettingsPage::SummariesAndAi, window, cx);
-                this.set_page(SettingsPage::General, window, cx);
-            })
-            .unwrap();
+        go(SettingsPage::General, cx);
         assert_eq!(pending(window, cx), (None, None));
         assert_eq!(listings(), 1);
         // Entering the provider pane refreshes detection and key state.
-        cx.run_until_parked();
+        go(SettingsPage::SummariesAndAi, cx);
         assert_eq!(listings(), 2);
         // The assistant replaces the page (Settings' drafts go) and its
         // close relists Settings' providers.

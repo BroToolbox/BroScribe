@@ -545,10 +545,9 @@ mod tests {
         });
         visual.run_until_parked();
         let before = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(before.contains("providers list"));
         assert!(
-            !before.contains("providers models"),
-            "cold General entry must not start model discovery: {before}"
+            !before.contains("providers"),
+            "cold General entry must not list providers or models: {before}"
         );
 
         visual.update(|window, cx| {

@@ -6823,13 +6823,10 @@ fn drop_majority(v: &mut Value, dropped: &BTreeSet<String>) -> usize {
 #[cfg(test)]
 mod tests;
 
-/// The kept enrollment passages of the Me person
+/// The kept enrollment passages of the Me person, `me`
 /// (`<lib>/people/<me>/enrollment/*.wav`): count and bytes.
-pub fn enrollment_files(library: &Library) -> Result<Vec<(PathBuf, u64)>> {
-    let Some(me) = library.self_person()? else {
-        return Ok(Vec::new());
-    };
-    let dir = library.person_dir(&me.id).join("enrollment");
+pub fn enrollment_files(library: &Library, me: &PersonId) -> Result<Vec<(PathBuf, u64)>> {
+    let dir = library.person_dir(me).join("enrollment");
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

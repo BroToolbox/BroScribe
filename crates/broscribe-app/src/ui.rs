@@ -1073,14 +1073,16 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(settings) = &self.settings {
-            settings.update(cx, |view, cx| view.set_embedded_active(true, cx));
-        }
         if self.settings_open {
             return;
         }
         self.enter_settings(window, cx);
-        if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
+        if let Some(settings) = self.settings.clone() {
+            let page = settings.update(cx, |view, cx| {
+                let follow_up = crate::views::settings::SettingsPageFollowUp::None;
+                view.on_enter_embedded(None, follow_up, false, window, cx);
+                view.current_page()
+            });
             self.reveal_settings_page_if_changed(page, window);
         }
         self.sync_sidebar_targets(cx);

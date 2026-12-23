@@ -1762,7 +1762,10 @@ pub(super) fn mic_test(ctx: &mut Ctx<'_>) -> Result<()> {
 
 pub(super) fn voice_status(ctx: &mut Ctx<'_>) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
-    let files = broscribe_core::ops::enrollment_files(&lib)?;
+    let files = match lib.self_person()? {
+        Some(me) => broscribe_core::ops::enrollment_files(&lib, &me.id)?,
+        None => Vec::new(),
+    };
     let bytes = files.iter().map(|(_, bytes)| bytes).sum::<u64>();
     let count = files.len();
     ctx.emit(json!({"readings": count, "bytes": bytes}), |out| {

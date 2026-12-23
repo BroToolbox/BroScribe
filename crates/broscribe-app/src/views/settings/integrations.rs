@@ -1507,7 +1507,7 @@ impl IntegrationsView {
             cx.notify();
         })
         .detach();
-        Self::with_native_support(state, NativePlatform::system_calendar().is_supported(), cx)
+        Self::unread(state, NativePlatform::system_calendar().is_supported(), cx)
     }
 
     pub(crate) fn in_setup(mut self) -> Self {
@@ -1560,13 +1560,10 @@ impl IntegrationsView {
         }
     }
 
-    fn with_native_support(
-        state: Entity<AppState>,
-        native_supported: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Reads nothing yet: the page that shows it calls [`Self::reload`].
+    fn unread(state: Entity<AppState>, native_supported: bool, cx: &mut Context<Self>) -> Self {
         let cli = state.read(cx).cli().clone();
-        let mut this = Self {
+        Self {
             native_supported,
             state,
             model: IntegrationsModel::default(),
@@ -1583,9 +1580,7 @@ impl IntegrationsView {
             in_setup: false,
             cli,
             executor: cx.background_executor().clone(),
-        };
-        this.reload(cx);
-        this
+        }
     }
     fn close_advanced(&mut self) {
         self.advanced = false;
@@ -2242,7 +2237,10 @@ impl IntegrationsView {
             self.advanced = is_direct(provider.as_deref());
             self.target = provider;
         }
-        self.reload(cx);
+        // Opening the page at a provider sets the target twice; one read serves both.
+        if !self.model.status_loading {
+            self.reload(cx);
+        }
         cx.notify();
     }
 
@@ -4052,6 +4050,19 @@ mod tests {
     }
 
     use super::*;
+
+    impl IntegrationsView {
+        /// A view whose page is open.
+        fn with_native_support(
+            state: Entity<AppState>,
+            native_supported: bool,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            let mut view = Self::unread(state, native_supported, cx);
+            view.reload(cx);
+            view
+        }
+    }
 
     #[test]
     fn advanced_calendar_permissions_are_explained_in_plain_words() {
@@ -6102,6 +6113,7 @@ mod tests {
             let (view, visual) = cx.add_window_view(move |window, cx| {
                 let mut view = IntegrationsView::new(state, window, cx);
                 view.native_supported = supported;
+                view.reload(cx);
                 view
             });
             visual.run_until_parked();

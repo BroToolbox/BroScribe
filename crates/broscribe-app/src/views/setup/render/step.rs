@@ -113,8 +113,12 @@ impl SetupAssistant {
                     None => {
                         let state = self.state.clone();
                         let calendars = cx.new(|cx| {
-                            crate::views::integrations::IntegrationsView::new(state, window, cx)
-                                .in_setup()
+                            let mut view = crate::views::integrations::IntegrationsView::new(
+                                state, window, cx,
+                            )
+                            .in_setup();
+                            view.reload(cx);
+                            view
                         });
                         self.calendars = Some(calendars.clone());
                         calendars
