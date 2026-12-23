@@ -379,10 +379,24 @@ impl RetentionGuard {
         }
     }
 
-    /// The days field shows what is saved once a choice is made or dropped:
-    /// a number left behind would count as a new edit.
-    fn show_days(&self, saved: String, window: &mut Window, cx: &mut App) {
-        if let Some(input) = &self.days_input {
+    fn days_text(&self, cx: &App) -> Option<SharedString> {
+        self.days_input.as_ref().map(|input| input.read(cx).value())
+    }
+
+    /// Once a choice is saved or dropped the days field shows the saved
+    /// number: the one it held when the choice was made would count as a new
+    /// edit. A number typed since then stays.
+    fn show_saved_days(
+        &self,
+        asked: &Option<SharedString>,
+        config: &Config,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(input) = &self.days_input
+            && self.days_text(cx) == *asked
+        {
+            let saved = retention_days_text(config);
             input.update(cx, |input, cx| input.set_value(saved, window, cx));
         }
     }
@@ -747,6 +761,8 @@ struct RetentionRequest<V> {
     /// match.
     choice: u64,
     latest_choice: Arc<AtomicU64>,
+    /// What the days field held when the choice was made.
+    days_text: Option<SharedString>,
 }
 
 impl<V> Clone for RetentionRequest<V> {
@@ -759,6 +775,7 @@ impl<V> Clone for RetentionRequest<V> {
             on_saved: self.on_saved.clone(),
             choice: self.choice,
             latest_choice: self.latest_choice.clone(),
+            days_text: self.days_text.clone(),
         }
     }
 }
@@ -840,8 +857,10 @@ pub(crate) fn request_retention_change<V: 'static>(
     guard(this).changed_elsewhere = false;
     let latest_choice = state.read(cx).retention_choices().clone();
     let choice = latest_choice.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let days_text = guard(this).days_text(cx);
     let request = RetentionRequest {
         state,
+        days_text,
         guard,
         proposed,
         trigger,
@@ -953,6 +972,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn hold_next_retention_write() -> futures::channel::oneshot::Sender<()> {
+    let (release, hold) = futures::channel::oneshot::channel();
+    HOLD_NEXT_RETENTION_WRITE.with(|next| *next.borrow_mut() = Some(hold));
+    release
+}
+
 /// Saves `request.proposed` only while it is still the newest choice and
 /// `config.toml` still holds `baseline`, deciding both under the config lock
 /// (`Config::update`). A superseded choice writes nothing and says nothing:
@@ -1018,15 +1044,19 @@ fn save_retention_change<V: 'static>(
                     let guard = (request.guard)(this);
                     if guard.generation == generation {
                         guard.status = None;
-                        guard.show_days(retention_days_text(state.read(cx).config()), window, cx);
+                        let config = state.read(cx).config().clone();
+                        guard.show_saved_days(&request.days_text, &config, window, cx);
                         (request.on_saved)(this, cx);
                     }
                     cx.notify();
                 }
                 Ok((config, RetentionWrite::Superseded)) => {
                     state.update(cx, |s, cx| s.apply_saved_config(config, cx));
-                    if (request.guard)(this).generation == generation {
-                        (request.guard)(this).status = None;
+                    let guard = (request.guard)(this);
+                    if guard.generation == generation {
+                        guard.status = None;
+                        let config = state.read(cx).config().clone();
+                        guard.show_saved_days(&request.days_text, &config, window, cx);
                         cx.notify();
                     }
                 }
@@ -1175,8 +1205,8 @@ fn open_retention_confirm_dialog<V: 'static>(
                 let guard = (cancel_request.guard)(this);
                 if guard.generation == generation {
                     guard.confirming = false;
-                    let saved = retention_days_text(cancel_request.state.read(cx).config());
-                    guard.show_days(saved, window, cx);
+                    let config = cancel_request.state.read(cx).config().clone();
+                    guard.show_saved_days(&cancel_request.days_text, &config, window, cx);
                     cx.notify();
                 }
             });
@@ -3603,6 +3633,7 @@ impl SettingsView {
             trigger,
             |this, cx| {
                 this.setting_notices.remove("retention");
+                this.setting_notices.remove("retention-days");
                 cx.notify();
             },
             window,
@@ -11922,8 +11953,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(has_dialog(vcx));
         // Delete is confirmed while the agent still runs on the open
         // library; the write waits before it takes the config lock.
-        let (release, hold) = futures::channel::oneshot::channel();
-        HOLD_NEXT_RETENTION_WRITE.with(|next| *next.borrow_mut() = Some(hold));
+        let release = hold_next_retention_write();
         click_button(vcx, "retention-confirm-delete");
         vcx.run_until_parked();
         assert!(!has_dialog(vcx));

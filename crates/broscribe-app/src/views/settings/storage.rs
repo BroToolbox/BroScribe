@@ -834,7 +834,10 @@ fn retention_choices_with_guard<V: 'static>(
     let build_opt =
         |mut button: kit::ChoiceOption, trigger: RetentionTrigger, detail: Stateful<Div>| {
             if let Some(guard) = guard {
-                button = button.track_focus(guard.focus_for(trigger));
+                // Choosing the saved policy again drops a number just typed.
+                button = button
+                    .track_focus(guard.focus_for(trigger))
+                    .allow_reselect(true);
             }
             if trigger == RetentionTrigger::Days {
                 let day_count = i18n::fmt_plural_in(
@@ -884,6 +887,7 @@ fn retention_choices_with_guard<V: 'static>(
     let on_keep = on_retention.clone();
     let on_immediate = on_retention.clone();
     let on_named = on_retention.clone();
+    let typed_days = days_input.cloned();
     group
         .option(build_opt(
             choice(
@@ -967,6 +971,10 @@ fn retention_choices_with_guard<V: 'static>(
                 i18n::t_in(locale, Key::SettingsStorageRetentionDays),
                 retention == Retention::DeleteAfterDays { days },
                 cx.listener(move |this, _: &bool, window, cx| {
+                    let days = typed_days
+                        .as_ref()
+                        .and_then(|input| parse_retention_days(&input.read(cx).value()))
+                        .unwrap_or(days);
                     on_retention(
                         this,
                         Retention::DeleteAfterDays { days },

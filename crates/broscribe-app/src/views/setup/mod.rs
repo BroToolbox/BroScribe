@@ -6032,7 +6032,15 @@ impl SetupAssistant {
             |this| &mut this.retention,
             retention,
             trigger,
-            |_, cx| cx.notify(),
+            |this, cx| {
+                if matches!(
+                    this.legacy_outcome,
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                ) {
+                    this.legacy_outcome = None;
+                }
+                cx.notify();
+            },
             window,
             cx,
         );
@@ -11712,9 +11720,12 @@ mod tests {
     }
 
     /// Tabbing through the days field is not a choice to delete recordings:
-    /// it shows 30 while they are kept forever. An edit still saves.
+    /// it shows 30 while they are kept forever. Only the number the user
+    /// typed last, or the option they clicked last, is saved.
     #[gpui::test]
     fn only_an_edited_days_field_turns_on_deletion(cx: &mut TestAppContext) {
+        use crate::views::settings::hold_next_retention_write;
+
         let dir = tempfile::tempdir().unwrap();
         let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         paths.library_from_env = None;
@@ -11723,9 +11734,10 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(paths, Config::default(), library, |req, _| {
-                    let edited = req.joined().contains("days:45");
+                    // Nothing to delete yet, whatever the policy: no dialog.
+                    let words = req.words();
                     Ok(serde_json::json!({
-                        "dry_run": true, "policy": if edited { "days:45" } else { "days:30" },
+                        "dry_run": true, "policy": words.last().map(AsRef::as_ref),
                         "recordings": 0, "bytes": 0, "kept_for_live_jobs": 0,
                         "kept_for_live_jobs_bytes": 0, "enrollment_files_removed": 0,
                         "unreadable": 0, "unreadable_people": 0,
@@ -11743,6 +11755,7 @@ mod tests {
             *out.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
+        visual.simulate_resize(gpui::size(px(710.), px(900.)));
         let view = slot.borrow().clone().unwrap();
         view.update(visual, |this, cx| this.go_to(Step::Storage, cx));
         visual.run_until_parked();
@@ -11756,37 +11769,55 @@ mod tests {
                     cx.emit(InputEvent::Blur);
                 });
             });
-            visual.run_until_parked();
-            state.read_with(visual, |state, _| state.config().retention)
         };
-        assert_eq!(leave(visual, None), Retention::KeepForever);
-        assert_eq!(
-            leave(visual, Some("045")),
-            Retention::DeleteAfterDays { days: 45 }
-        );
-        assert_eq!(days.read_with(visual, |days, _| days.value()), "45");
-        // A number typed just before choosing Keep forever is given up.
-        visual.update(|window, cx| {
-            days.update(cx, |input, cx| {
-                input.set_value("60", window, cx);
-                cx.emit(InputEvent::Blur);
-            });
-            view.update(cx, |this, cx| {
-                let keep = RetentionTrigger::Keep;
-                this.request_retention(Retention::KeepForever, keep, window, cx);
-            });
-        });
+        let saved = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            let shown = days.read_with(visual, |days, _| days.value().to_string());
+            (
+                state.read_with(visual, |state, _| state.config().retention),
+                shown,
+            )
+        };
+        let after = |days| Retention::DeleteAfterDays { days };
+        let kept = (Retention::KeepForever, "30".to_owned());
+
+        leave(visual, None);
+        assert_eq!(saved(visual), kept);
+        // Clicked while the typed number is still being saved, the selected
+        // option wins over it.
+        let release = hold_next_retention_write();
+        leave(visual, Some("60"));
         visual.run_until_parked();
-        assert_eq!(leave(visual, None), Retention::KeepForever);
-        assert_eq!(days.read_with(visual, |days, _| days.value()), "30");
+        click_setup_control(visual, "Forever");
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), kept);
+        // The option beside the field takes the typed number.
+        let release = hold_next_retention_write();
+        leave(visual, Some("045"));
+        visual.run_until_parked();
+        click_setup_control(visual, "Delete after 30 days");
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), (after(45), "45".to_owned()));
+        // A correction typed while the first number is being saved stays.
+        let release = hold_next_retention_write();
+        leave(visual, Some("7"));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            days.update(cx, |input, cx| input.set_value("90", window, cx));
+        });
+        release.send(()).unwrap();
+        assert_eq!(saved(visual), (after(7), "90".to_owned()));
+        leave(visual, None);
+        assert_eq!(saved(visual), (after(90), "90".to_owned()));
         // The untouched field follows a policy saved in another window.
         state.update(visual, |state, cx| {
             let mut config = state.config().clone();
-            config.retention = Retention::DeleteAfterDays { days: 9 };
+            config.retention = Retention::KeepForever;
             state.set_config(config, cx);
         });
-        visual.run_until_parked();
-        assert_eq!(days.read_with(visual, |days, _| days.value()), "9");
+        assert_eq!(saved(visual), kept);
+        leave(visual, None);
+        assert_eq!(saved(visual), kept);
     }
 
     fn setup_confirms_staged_copies(cx: &mut TestAppContext, kept: usize) {
