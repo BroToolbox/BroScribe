@@ -2564,7 +2564,20 @@ pub(crate) fn plan_caption_names(
         // Earlier versions linked other people's captions to the local user.
         // Without proof of a merge the voice stays unnamed and the link as it is:
         // matching the name anew would pass a forget filter that checked the link.
-        if linked.is_some_and(|p| p.is_self) && !link.is_some_and(merged_into_self) {
+        if let Some(me) = linked.filter(|p| p.is_self)
+            && !link.is_some_and(merged_into_self)
+        {
+            // A recheck keeps the name of a speaker without a usable voice
+            // vector: withdraw the one that rested on this link alone.
+            if let Some(speaker) = meeting.speaker_mut(naming.speaker_id)
+                && speaker.auto_source == Some(schema::AutoNameSource::Captions)
+                && ops::auto_person(speaker) == Some(&me.id)
+            {
+                speaker.person_id = None;
+                speaker.assignment = Assignment::None;
+                speaker.auto_source = None;
+                speaker.score = None;
+            }
             continue;
         }
         let matched = linked

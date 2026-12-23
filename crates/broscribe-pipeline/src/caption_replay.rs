@@ -1704,6 +1704,56 @@ pub(crate) mod tests {
         assert_eq!(fx.lib.load_meeting(&id).unwrap().participants, linked);
     }
 
+    /// Check speakers cannot resolve a voice without a vector, so it starts from
+    /// the saved name. Only a name that rested on the rejected link goes.
+    #[test]
+    fn recheck_withdraws_the_local_users_name_that_rested_on_an_unproven_link() {
+        use broscribe_core::schema::AutoNameSource::{Captions, Voice};
+        let own_row = &["calendar", "captions"][..];
+        for (assignment, source, evidence, kept) in [
+            (Assignment::Auto, Some(Captions), own_row, false),
+            (Assignment::Auto, Some(Voice), own_row, true),
+            (Assignment::Confirmed, None, own_row, true),
+            // Their merge.
+            (Assignment::Auto, Some(Captions), &["captions"][..], true),
+        ] {
+            let fx = Fixture::new();
+            let id = caption_named_meeting(&fx);
+            let me = local_user(&fx);
+            let voice = second_voice(&fx, &id).id;
+            ops::with_index(&fx.lib, |tx, index| {
+                let mut meeting = tx.library().load_meeting(&id)?;
+                for p in &mut meeting.participants {
+                    p.person_id = Some(me.id.clone());
+                    p.is_self = true;
+                    p.evidence = evidence.iter().map(|e| (*e).to_owned()).collect();
+                }
+                let speaker = meeting.speaker_mut(voice).unwrap();
+                speaker.person_id = Some(me.id.clone());
+                speaker.assignment = assignment;
+                speaker.auto_source = source;
+                speaker.centroid = None;
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            let linked = fx.lib.load_meeting(&id).unwrap().participants;
+            let model = caption_models().embedder.model_id().to_owned();
+            crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
+            let case = format!("{assignment:?} {source:?} {evidence:?}");
+            let speaker = second_voice(&fx, &id);
+            let expected = if kept {
+                (Some(me.id.clone()), assignment)
+            } else {
+                (None, Assignment::None)
+            };
+            assert_eq!((speaker.person_id, speaker.assignment), expected, "{case}");
+            let prints = fx.lib.load_voiceprints(&me.id).unwrap();
+            assert!(prints.embeddings.is_empty(), "{case}");
+            assert_eq!(fx.lib.load_meeting(&id).unwrap().participants, linked);
+        }
+    }
+
     #[test]
     fn reprocess_keeps_a_caption_person_the_user_merged_into_themselves() {
         let fx = Fixture::new();
