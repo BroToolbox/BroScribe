@@ -1219,7 +1219,10 @@ can shorten an existing deadline but cannot extend it. A failed WAV write
 still saves the finished text. A sweep immediately
 applies a lower cap or shorter retention, removes expired and orphaned audio,
 and cleans up interrupted atomic writes. Longer retention leaves existing
-expiration dates in effect. The agent recovers system output from
+expiration dates in effect. Every append, sweep and cleanup reads the saved
+settings while it holds the store lock, so an older choice never runs after a
+newer one; when they cannot be read, an append keeps the text without audio and
+removes nothing. The agent recovers system output from
 `<data_dir>/dictation/mute-recovery.json` before serving dictation. A successful
 restore removes the marker. For a pending mute, the agent attempts to restore output directly and keeps the
 marker until it can confirm the restore. Startup and retention
@@ -1292,14 +1295,29 @@ buffered. Recents are read from and removed in the profile's store directly,
 so they work without the agent; a tighter history or audio setting applies at
 once through `DictationStore::prune_retained`, which prunes committed entries
 and their audio under the store lock and never touches the agent's scratch
-WAVs, so it is safe while a dictation records. A Recent clip plays through the
+WAVs, so it is safe while a dictation records. The setting stays pending until
+that ends; when it fails, Settings says that the choice is saved but older
+dictations or audio may still be on this computer, and offers to try again. A
+Clear that emptied the list but left audio behind says so and offers to delete
+what it left: only audio that no dictation names by then, never a dictation. These notices name no file. A
+history that could not be read is never shown as empty, nor with rows of an
+earlier read: a failure of the disk offers only to read it again, and a file
+that is damaged or from a newer BroScribe, which also fails every new
+dictation, says so and is recovered with the confirmed Clear, whose count is
+unknown. That Clear checks once more and removes nothing when the file can be
+read by then. The list is also read again when the main window becomes active
+on the Dictation tab or its settings. A Recent clip plays through the
 app's player with a Stop button; removing it, clearing Recents or leaving the
 tab stops it, and a clip that cannot play says so. The popup is a
 nonactivating panel (pill at the bottom or top following the theme, or black
 in the camera notch, whose text, controls, search field and row fills use
 their own light-on-black colours in both themes) with no spinner, cursor
 blink, timer or animated wave: level bars change only when the agent reports
-a new level step, and the panel snaps to each state's size. It opens and
+a new level step, and the panel snaps to each state's size. Level steps and
+the live preview reach the popup as `LiveInput` events, so they redraw no other
+view. The popup's open translation list is redrawn with them and not cached:
+building its rows takes microseconds of a redraw of milliseconds. The panel looks like part of the notch or not according to the display
+it was last placed on, wherever the pointer goes next. It opens and
 closes after the controller's update returns, never from inside it or from
 its own click handlers. The live preview keeps committed words upright and
 the last two tentative words italic and muted. The translation list scrolls
@@ -1803,6 +1821,16 @@ after recognition, the CLI returns the recovered text with a nonzero exit
 status. JSON retains the saved-only outcome and its reason. The desktop app
 records a successful paste or copy on the original history entry if it still exists.
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
+`list` reads the saved file directly, as the app does, so it works without the
+agent; `delete` and `clear` go through the agent.
+`broscribe settings dictation-retention [show|set [--history-max <n>]
+[--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
+Recent settings of Settings › Dictation. When `set` would remove saved
+dictations or audio files, or cannot tell, it reports the counts and changes
+nothing without `--yes`. It holds the config lock and then the store lock from
+reading both to the end of the cleanup, so what it announces is what it would
+remove. A cleanup that fails leaves the setting saved, sets `cleanup_error` and exits nonzero. MCP has
+no tool for it.
 All of these commands accept `--json`.
 
 The agent exposes `dictation.start`, `dictation.finish`, `dictation.cancel`,
@@ -2181,7 +2209,7 @@ Decisions taken for the November 2026 remediation. They are the design from now 
 - **Counts-only diagnostics.** One collector serves `broscribe diagnostics`, MCP `get_diagnostics` and About › Copy diagnostics, and `doctor` uses the same capability probes. The report is a whitelist of typed counts and states: no titles, names, transcript text, paths, model IDs or other identifiers, and it never creates files, loads models, opens devices, requests permissions or uses the network. Availability, permission and observed runtime are separate; a capability counts as working at runtime only when the agent reports it so. Per-platform on-device proof of those probes is acceptance work, not something a test run shows.
 - **CLI output streams.** Per-invocation callbacks deliver live progress and interrupt notices through the lazy scoped injected-stderr pump (§11); stdout remains the command's JSON/NDJSON protocol.
 - **Dead-code cleanup.** Accessors and fields with no production consumer were removed or made test-only after reference checks; fakes, serde types, FFI callbacks and recovery hooks were kept even without obvious callers.
-- **Config writes.** Every settings write goes through `Config::update`: an OS lock on `<data_dir>/config.lock` acquired last (no other lock may be acquired while it is held; `config_busy` after 5 s), a fresh validated read, the edit, and an atomic write with `revision + 1`. A `save` from a stale copy fails with `config_stale`; invalid files are never overwritten and unchanged edits write nothing. Updater policy changes hold state → config order through the fresh Idle check and actual save. An unresolved `InstallRecord` also refuses changes as `update_pending`, even with an Idle journal; unreadable records fail closed until recovery proves the build and releases its admission. Commands revalidate loaded policy after acquiring state and refuse `config_stale` before downloads or installs. The app applies config only in persisted revision order.
+- **Config writes.** Every settings write goes through `Config::update`: an OS lock on `<data_dir>/config.lock` acquired last (no other lock may be acquired while it is held; `config_busy` after 5 s; one exception: `DictationStore::set_retention` holds it, writes the same way and takes the dictation store lock inside it, a leaf whose holders only read the config, without its lock), a fresh validated read, the edit, and an atomic write with `revision + 1`. A `save` from a stale copy fails with `config_stale`; invalid files are never overwritten and unchanged edits write nothing. Updater policy changes hold state → config order through the fresh Idle check and actual save. An unresolved `InstallRecord` also refuses changes as `update_pending`, even with an Idle journal; unreadable records fail closed until recovery proves the build and releases its admission. Commands revalidate loaded policy after acquiring state and refuse `config_stale` before downloads or installs. The app applies config only in persisted revision order.
 - **Trust store.** HTTPS from model code and integrations verifies against exactly the operating system's trust anchors, read once per process context; when none can be read, HTTPS requests fail with `trust_store_unavailable` before connecting and no other roots are substituted, while local models, agent CLIs, loopback servers and local calendars keep working. Certificate verification is never disabled.
 - **Child processes.** Model work runs inside an execution context that contains every child process tree it starts (agent CLI calls, their probes and model listings): descendants end with the call on success, timeout, cancellation and a failed prompt write, on every OS. On macOS one group `SIGKILL` can miss descendants forked after Darwin snapshots the group (a synthetic actively forking group kept live children in 71 of 100 runs), so macOS re-signals the group before reaping the leader; before the first accepted `SIGKILL` it retries `EPERM` for up to 75 ms and returns `EPERM` if the denial persists; after a signal is accepted it retries `EPERM` until the five-second group-kill deadline; a gone group or an exited leader ends the retry successfully. Linux holds `tasklist_lock` during group signal delivery and checks for a pending fatal signal under the corresponding write lock before publishing a fork, which closes this race. HTTP agents and CLI capability probes are reused per context.
 - **Quiet after relink, effective rules.** Stopping a recording that was relinked keeps both the app it started from and the linked app quiet until each releases the microphone. Readers are resolved from the rules the detector is actually running, so a broken user `detect.toml` no longer drops the reader. `broscribed --data-dir <path>` names the data directory explicitly.

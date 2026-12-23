@@ -49,6 +49,28 @@ fn has(visual: &mut VisualTestContext, id: &str) -> bool {
     })
 }
 
+/// Saves a synthetic dictation and its audio, with a policy that keeps it.
+fn save_with_audio(
+    data_dir: &std::path::Path,
+) -> (
+    broscribe_core::dictation::DictationEntry,
+    std::path::PathBuf,
+) {
+    Config::update(data_dir, |config| {
+        config.dictation.keep_audio = DictationAudioRetention::Months3;
+        Ok(())
+    })
+    .unwrap();
+    let store = DictationStore::new(data_dir);
+    let mut entry = save_recent(data_dir, "Synthetic one.", None, None);
+    store.remove(&entry.id).unwrap();
+    entry.id = broscribe_core::dictation::DictationId::generate();
+    let now = chrono::Local::now().fixed_offset();
+    let entry = store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
+    let audio = store.audio_path(&entry).unwrap().unwrap();
+    (entry, audio)
+}
+
 fn saved(state: &Entity<AppState>, visual: &mut VisualTestContext) -> Config {
     let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
     Config::load(&data_dir).unwrap()
@@ -417,4 +439,204 @@ fn the_recorder_pauses_shortcuts_and_ends_when_focus_or_the_page_moves(cx: &mut 
     fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
     visual.run_until_parked();
     assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+}
+
+#[gpui::test]
+fn a_damaged_history_is_not_an_empty_one_and_can_be_cleared(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    save_recent(&data_dir, "Synthetic one.", Some("Example Notes"), None);
+    let recents = data_dir.join("dictation/recents.json");
+    std::fs::write(&recents, b"[{").unwrap();
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+    visual.run_until_parked();
+    view.update(visual, |_, cx| cx.notify());
+    let damaged = "The dictation history can't be read. It is damaged or from a newer BroScribe. New dictations will fail until you clear it or update.";
+    assert_eq!(text(visual, "settings-dictation-clear-count"), damaged);
+    click_id(visual, "settings-dictation-clear");
+    click_id(visual, "dictation-clear-cancel");
+    visual.run_until_parked();
+    assert_eq!(std::fs::read(&recents).unwrap(), b"[{", "cancel keeps it");
+    click_id(visual, "settings-dictation-clear");
+    click_id(visual, "dictation-clear-confirm");
+    visual.run_until_parked();
+    assert!(DictationStore::new(&data_dir).list().unwrap().is_empty());
+    view.update(visual, |_, cx| cx.notify());
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "0 in the list now"
+    );
+}
+
+#[gpui::test]
+fn a_history_that_cannot_be_read_now_offers_to_read_it_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    save_recent(&data_dir, "Synthetic one.", None, None);
+    let refresh = |visual: &mut VisualTestContext| {
+        fakes
+            .controller
+            .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+        visual.run_until_parked();
+    };
+    refresh(visual);
+    assert!(has(visual, "settings-dictation-clear"));
+    let recents = data_dir.join("dictation/recents.json");
+    let saved = std::fs::read(&recents).unwrap();
+    std::fs::remove_file(&recents).unwrap();
+    std::fs::create_dir(&recents).unwrap();
+    refresh(visual);
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "Couldn't read recent dictations."
+    );
+    assert!(!has(visual, "settings-dictation-clear"));
+    std::fs::remove_dir(&recents).unwrap();
+    std::fs::write(&recents, saved).unwrap();
+    click_id(visual, "settings-dictation-read-again");
+    visual.run_until_parked();
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "1 in the list now"
+    );
+}
+
+#[gpui::test]
+fn clearing_a_damaged_history_that_was_repaired_meanwhile_keeps_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    let entry = save_recent(&data_dir, "Synthetic one.", None, None);
+    let recents = data_dir.join("dictation/recents.json");
+    let saved = std::fs::read(&recents).unwrap();
+    std::fs::write(&recents, b"[{").unwrap();
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+    visual.run_until_parked();
+    click_id(visual, "settings-dictation-clear");
+    std::fs::write(&recents, saved).unwrap();
+    click_id(visual, "dictation-clear-confirm");
+    visual.run_until_parked();
+    assert_eq!(DictationStore::new(&data_dir).list().unwrap(), [entry]);
+    assert_eq!(
+        text(visual, "status-dictation-recent"),
+        "The dictation history can be read again, so nothing was cleared."
+    );
+    assert_eq!(
+        text(visual, "settings-dictation-clear-count"),
+        "1 in the list now"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_clear_that_leaves_audio_offers_a_cleanup_that_keeps_every_dictation(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    let (entries, clips): (Vec<_>, Vec<_>) = (0..6).map(|_| save_with_audio(&data_dir)).unzip();
+    let recents = data_dir.join("dictation/recents.json");
+    let saved = std::fs::read(&recents).unwrap();
+    let orphan = clips[0].with_file_name("d-0123456789abcdef.wav");
+    std::fs::write(&orphan, b"RIFF synthetic").unwrap();
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_recents(cx));
+    visual.run_until_parked();
+    let folder = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(orphan.parent().unwrap(), permissions).unwrap();
+    };
+    folder(0o500);
+    click_id(visual, "settings-dictation-clear");
+    click_id(visual, "dictation-clear-confirm");
+    visual.run_until_parked();
+    folder(0o700);
+    let notice = text(visual, "status-dictation-recent");
+    assert!(
+        notice.starts_with("Recent cleared, but some audio may still be on this computer."),
+        "{notice}"
+    );
+    // Six dictations are back, over a limit that is now five.
+    std::fs::write(&recents, saved).unwrap();
+    Config::update(&data_dir, |config| {
+        config.dictation.history_max = 5;
+        Ok(())
+    })
+    .unwrap();
+    assert!(orphan.exists());
+    click_id(visual, "status-dictation-recent-retry");
+    visual.run_until_parked();
+    assert!(!orphan.exists());
+    assert!(clips.iter().all(|clip| clip.exists()));
+    let kept = DictationStore::new(&data_dir).list().unwrap();
+    assert!(kept.iter().eq(entries.iter().rev()));
+    assert!(!has(visual, "status-dictation-recent"));
+}
+
+#[gpui::test]
+fn a_retention_choice_says_when_kept_audio_could_not_be_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, view, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+    let (entry, audio) = save_with_audio(&data_dir);
+    // Something other than a file under the audio's name: it cannot be removed.
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+
+    view.update(visual, |view, cx| {
+        view.save_retention(|c| c.keep_audio = DictationAudioRetention::Never, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        saved(&state, visual).dictation.keep_audio,
+        DictationAudioRetention::Never
+    );
+    let notice = text(visual, "status-dictation-recent");
+    assert!(
+        notice.starts_with(
+            "Setting saved, but older dictations or audio may still be on this computer."
+        ),
+        "{notice}"
+    );
+    assert!(!notice.contains(entry.id.as_str()), "{notice}");
+    assert!(!notice.contains("dictation/"), "{notice}");
+
+    std::fs::remove_dir(&audio).unwrap();
+    std::fs::write(&audio, b"RIFF synthetic").unwrap();
+    click_id(visual, "status-dictation-recent-retry");
+    visual.run_until_parked();
+    assert!(!audio.exists());
+    assert!(!has(visual, "status-dictation-recent"));
 }

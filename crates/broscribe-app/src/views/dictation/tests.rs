@@ -20,18 +20,25 @@ fn quiet(config: &mut Config) {
 }
 
 fn mount<'a>(state: &Entity<AppState>, cx: &'a mut TestAppContext) -> &'a mut VisualTestContext {
+    mount_view(state, cx).1
+}
+
+fn mount_view<'a>(
+    state: &Entity<AppState>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<DictationView>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         crate::ui::theme::init(cx);
         cx.bind_keys(crate::menu::key_bindings(cx));
     });
-    let state = state.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
-        let view = cx.new(|cx| DictationView::new(state, cx));
-        Root::new(view, window, cx)
+    let view = cx.new(|cx| DictationView::new(state.clone(), cx));
+    let (_, vcx) = cx.add_window_view({
+        let view = view.clone();
+        move |window, cx| Root::new(view, window, cx)
     });
     vcx.simulate_resize(size(px(1280.), px(800.)));
     vcx.run_until_parked();
-    vcx
+    (view, vcx)
 }
 
 fn text(vcx: &mut VisualTestContext, id: &str) -> String {
@@ -583,22 +590,18 @@ fn the_tab_loads_the_model_ahead_only_when_a_shortcut_is_on(cx: &mut TestAppCont
 #[gpui::test]
 fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let state = dictation_state(cx, dir.path(), quiet);
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.keep_audio =
+            broscribe_core::dictation_config::DictationAudioRetention::Days3;
+    });
     let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     let now = chrono::Local::now().fixed_offset();
     let mut entry = save_recent(&data, "Synthetic kept audio.", None, None);
     let store = DictationStore::new(&data);
     store.remove(&entry.id).unwrap();
     entry.id = DictationId::generate();
-    let saved = store
-        .append(
-            entry,
-            Some(b"RIFF synthetic"),
-            10,
-            broscribe_core::dictation_config::DictationAudioRetention::Days3,
-            now,
-        )
-        .unwrap();
+    let saved = store.append(entry, Some(b"RIFF synthetic"), now).unwrap();
     std::fs::remove_file(store.audio_path(&saved).unwrap().unwrap()).unwrap();
     attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     let vcx = mount(&state, cx);
@@ -609,4 +612,122 @@ fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
         "Couldn't play that dictation's audio. It may have expired."
     );
     assert_eq!(text(vcx, "dictation-recent-play-0"), "Play");
+}
+
+#[gpui::test]
+fn an_unread_history_is_never_called_empty(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    save_recent(&data, "Synthetic one.", None, None);
+    let recents = data.join("dictation/recents.json");
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    assert!(has(vcx, "dictation-recent-text-0"));
+    std::fs::write(&recents, b"[{").unwrap();
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_recents(cx));
+    vcx.run_until_parked();
+    assert!(
+        !has(vcx, "dictation-recent-text-0"),
+        "no rows of an earlier read"
+    );
+    let retry = "dictation-recent-failed-retry";
+    let shown = |vcx: &mut VisualTestContext| {
+        [
+            "dictation-recent-count",
+            "dictation-recent-empty",
+            "dictation-recent-clear",
+            retry,
+        ]
+        .map(|id| has(vcx, id))
+    };
+    // Damaged: reading again cannot help, clearing does.
+    assert_eq!(shown(vcx), [false, false, true, false]);
+    // Any other failure may pass.
+    std::fs::remove_file(&recents).unwrap();
+    std::fs::create_dir(&recents).unwrap();
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_recents(cx));
+    vcx.run_until_parked();
+    assert_eq!(shown(vcx), [false, false, false, true]);
+    std::fs::remove_dir(&recents).unwrap();
+    click_id(vcx, retry);
+    assert_eq!(shown(vcx), [true, true, false, false]);
+}
+
+#[gpui::test]
+fn the_meter_and_preview_redraw_the_popup_and_not_the_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let (tab, vcx) = mount_view(&state, cx);
+    fakes.controller.update(vcx, |ctl, cx| ctl.try_it(cx));
+    vcx.run_until_parked();
+    let (popup, vcx) = popup(&fakes, false, vcx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    assert_eq!(text(vcx, "dictation-popup-bar"), "Listening");
+    let redraws = [0, 0].map(|n| Rc::new(std::cell::Cell::new(n)));
+    let _watch = vcx.update(|_, cx| {
+        let [on_tab, on_popup] = redraws.clone();
+        (
+            cx.observe(&tab, move |_, _| on_tab.set(on_tab.get() + 1)),
+            cx.observe(&popup, move |_, _| on_popup.set(on_popup.get() + 1)),
+        )
+    });
+    for level in [0.2, 0.9].repeat(6) {
+        send(
+            &fakes,
+            LinkEvent::Dictation(DictationEvent::Level {
+                dictation_id: DictationId::generate(),
+                level,
+            }),
+            vcx,
+        );
+    }
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Partial {
+            dictation_id: DictationId::generate(),
+            text: "Synthetic words so far".into(),
+        }),
+        vcx,
+    );
+    assert_eq!(redraws.map(|n| n.get()), [0, 13], "[tab, popup]");
+}
+
+#[gpui::test]
+fn the_popup_keeps_its_notch_look_until_it_moves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.position = broscribe_core::dictation_config::DictationPopupPosition::Notch;
+    });
+    let overlay = Rc::new(FakeOverlay::default());
+    overlay.notch.set(true);
+    let fakes = attach_dictation(&state, overlay.clone(), cx);
+    cx.update(crate::ui::theme::init);
+    fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
+    cx.run_until_parked();
+    let (view, vcx) = popup(&fakes, true, cx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    // The pointer goes to a display without a notch; the popup stays.
+    overlay.notch.set(false);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: DictationId::generate(),
+            level: 0.5,
+        }),
+        vcx,
+    );
+    assert!(view.read_with(vcx, |view, _| view.in_notch()));
+    // A new size places it again, now on the pointer's display.
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.set_languages_open(true, cx));
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |view, _| view.in_notch()));
 }

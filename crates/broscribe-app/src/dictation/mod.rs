@@ -29,7 +29,7 @@ use broscribe_platform::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 
 use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
@@ -117,6 +117,16 @@ pub enum Phase {
 pub enum RecentIssue {
     Play,
     Remove,
+}
+
+/// Why Recent could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentsFailure {
+    /// The history file is damaged or from a newer BroScribe: nothing can be
+    /// read or added until the user clears it or updates.
+    Damaged,
+    /// Reading may work later.
+    Unavailable,
 }
 
 pub struct Session {
@@ -214,7 +224,7 @@ pub struct DictationController {
     serial: u64,
     last_failure: Option<Failure>,
     recents: Option<Vec<DictationEntry>>,
-    recents_failed: bool,
+    recents_failure: Option<RecentsFailure>,
     recents_generation: u64,
     fresh: Option<DictationId>,
     recent_issue: Option<RecentIssue>,
@@ -226,6 +236,12 @@ pub struct DictationController {
     _watch: Subscription,
     _hotkey_loop: Task<()>,
 }
+
+/// The audio level or the live preview changed. Only the popup shows them, so
+/// they do not notify the controller's other observers.
+pub struct LiveInput;
+
+impl EventEmitter<LiveInput> for DictationController {}
 
 impl DictationController {
     pub fn new(
@@ -261,7 +277,7 @@ impl DictationController {
             serial: 0,
             last_failure: None,
             recents: None,
-            recents_failed: false,
+            recents_failure: None,
             recents_generation: 0,
             fresh: None,
             recent_issue: None,
@@ -335,8 +351,9 @@ impl DictationController {
         self.recents.as_deref()
     }
 
-    pub fn recents_failed(&self) -> bool {
-        self.recents_failed
+    /// Why the last read of Recent failed; [`Self::recents`] is then `None`.
+    pub fn recents_failure(&self) -> Option<RecentsFailure> {
+        self.recents_failure
     }
 
     /// The entry the last dictation saved, highlighted in Recent.
@@ -774,12 +791,16 @@ impl DictationController {
                     return;
                 }
                 session.level = step;
+                cx.emit(LiveInput);
+                return;
             }
             LinkEvent::Dictation(DictationEvent::Partial { text, .. }) => {
                 if session.phase != Phase::Listening {
                     return;
                 }
                 session.partial = text;
+                cx.emit(LiveInput);
+                return;
             }
             LinkEvent::Dictation(DictationEvent::Processing { .. }) => {
                 if !session.is_active() {
@@ -1190,11 +1211,15 @@ impl DictationController {
                     Ok(mut entries) => {
                         entries.truncate(RECENTS_CAP);
                         this.recents = Some(entries);
-                        this.recents_failed = false;
+                        this.recents_failure = None;
                     }
                     Err(error) => {
                         tracing::warn!(code = error.code(), "reading dictation Recent");
-                        this.recents_failed = true;
+                        this.recents = None;
+                        this.recents_failure = Some(match error {
+                            broscribe_core::Error::Schema(_) => RecentsFailure::Damaged,
+                            _ => RecentsFailure::Unavailable,
+                        });
                     }
                 }
                 cx.notify();
@@ -1227,11 +1252,22 @@ impl DictationController {
         .detach();
     }
 
-    /// Clears Recent and any kept audio; the number removed.
-    pub fn clear_recents(&mut self, cx: &mut Context<Self>) -> Task<broscribe_core::Result<usize>> {
+    /// Clears Recent and any kept audio. For a `damaged` history, `false` when
+    /// it can be read after all: then nothing is cleared.
+    pub fn clear_recents(
+        &mut self,
+        damaged: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<broscribe_core::Result<bool>> {
         self.stop_recent(cx);
         let store = self.store();
-        let clear = cx.background_spawn(async move { store.clear() });
+        let clear = cx.background_spawn(async move {
+            if damaged {
+                store.clear_damaged()
+            } else {
+                store.clear().map(|_| true)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = clear.await;
             let _ = this.update(cx, |this, cx| {
@@ -1243,22 +1279,31 @@ impl DictationController {
     }
 
     /// Applies a tightened history or audio setting now instead of at the
-    /// agent's next sweep. Only committed entries are pruned, under the
-    /// store lock, so this is safe while the agent is capturing.
-    pub fn apply_retention_now(&mut self, cx: &mut Context<Self>) {
+    /// agent's next sweep, or with `orphans_only` deletes just the audio no
+    /// dictation names; the number of files removed. It runs under the store
+    /// lock with the list and policy saved by then and never touches a clip
+    /// being recorded.
+    pub fn clean_up_recents(
+        &mut self,
+        orphans_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<broscribe_core::Result<usize>> {
         let store = self.store();
-        let config = self.config(cx).clone();
         let prune = cx.background_spawn(async move {
-            let now = chrono::Local::now().fixed_offset();
-            store.prune_retained(now, config.history_max, config.keep_audio)
+            if orphans_only {
+                store.sweep_orphans()
+            } else {
+                store.prune_retained(chrono::Local::now().fixed_offset())
+            }
         });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = prune.await {
-                tracing::warn!(code = error.code(), "applying dictation retention");
+            let result = prune.await;
+            if let Err(error) = &result {
+                tracing::warn!(code = error.code(), "cleaning up dictation Recent");
             }
             let _ = this.update(cx, |this, cx| this.refresh_recents(cx));
+            result
         })
-        .detach();
     }
 
     /// Loads the speech model ahead of the first dictation.

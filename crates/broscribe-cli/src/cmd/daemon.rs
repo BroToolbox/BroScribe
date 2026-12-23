@@ -77,6 +77,7 @@ const SERVICE_CODES: &[&str] = &[
     "partial_outcome",
     "cancelled",
     "dictation_busy",
+    broscribe_core::dictation::DICTATION_AUDIO_LEFT,
     "dictation_connection_closed",
     "dictation_not_owned",
     "dictation_microphone",
@@ -1024,6 +1025,7 @@ mod tests {
             assert_eq!(error.code(), code);
             assert_eq!(error.to_string(), "synthetic");
         }
+        assert!(service_code("dictation_audio_left").is_some());
         assert_eq!(
             remote_error(false, IpcError::new("not_found", "synthetic")).code(),
             "not_found"

@@ -1,6 +1,8 @@
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
+use broscribe_core::dictation::{DictationStore, RetentionChange};
+use broscribe_core::dictation_config::DictationConfig;
 use broscribe_core::publication::PROVIDER_APPROVAL_CHANGED;
 use broscribe_core::schema::{Handling, Source};
 use broscribe_core::{Error, Result, learning};
@@ -11,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::cli::{
-    CalendarSettingsCmd, HandlingArg, NotificationsCmd, NotificationsSetArgs, OnOff, SettingsCmd,
-    SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
+    CalendarSettingsCmd, DictationRetentionCmd, HandlingArg, NotificationsCmd,
+    NotificationsSetArgs, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
@@ -448,6 +450,69 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
         }
         SettingsCmd::Notifications { action } => notifications(ctx, action),
         SettingsCmd::Calendar { action } => calendar(ctx, action),
+        SettingsCmd::DictationRetention { action } => dictation_retention(ctx, action),
+    }
+}
+
+/// The desktop's two Recent settings, applied at once as the app does.
+fn dictation_retention(ctx: &mut Ctx<'_>, action: Option<DictationRetentionCmd>) -> Result<()> {
+    let report = |config: &DictationConfig| {
+        let (max, audio) = (config.history_max, config.keep_audio);
+        json!({"history_max": max, "keep_audio": audio})
+    };
+    let Some(DictationRetentionCmd::Set {
+        history_max,
+        keep_audio,
+        yes,
+    }) = action
+    else {
+        let value = report(&ctx.config()?.dictation);
+        return ctx.emit(value.clone(), |out| super::write_value(out, &value, 0));
+    };
+    let now = ctx.deps.clock.now().fixed_offset();
+    let change = DictationStore::new(ctx.data_dir()).set_retention(now, yes, |config| {
+        ctx.check_request_cancelled()?;
+        config.history_max = history_max.unwrap_or(config.history_max);
+        config.keep_audio = keep_audio.unwrap_or(config.keep_audio);
+        Ok(())
+    })?;
+    match change {
+        RetentionChange::Unconfirmed(saved, removes) => {
+            let mut value = report(&saved);
+            value["changed"] = false.into();
+            value["confirmation_required"] = true.into();
+            value["removes"] = removes
+                .map(|(dictations, audio)| json!({"dictations": dictations, "audio": audio}))
+                .into();
+            ctx.emit(value, |out| {
+                match removes {
+                    Some((dictations, audio)) => writeln!(
+                        out,
+                        "This permanently removes saved dictations: {dictations}, audio recordings: {audio}."
+                    )?,
+                    None => writeln!(
+                        out,
+                        "The dictation history can't be checked, so what this removes is unknown."
+                    )?,
+                }
+                writeln!(out, "Nothing changed. Use --yes to save this setting.")
+            })
+        }
+        RetentionChange::Saved(config, changed, cleanup) => {
+            let failure = cleanup.err().map(|error| error.code());
+            if let Some(code) = failure {
+                ctx.note(format!(
+                    "Setting saved, but older dictations or audio may still be on this computer ({code})."
+                ));
+                ctx.exit_code = Some(1);
+            }
+            let text = report(&config);
+            let mut value = text.clone();
+            value["changed"] = changed.into();
+            value["confirmation_required"] = false.into();
+            value["cleanup_error"] = failure.into();
+            ctx.emit(value, |out| super::write_value(out, &text, 0))
+        }
     }
 }
 
