@@ -1061,6 +1061,105 @@ fn a_conflicting_folder_stops_a_merge_replay_before_its_first_change() {
     }
 }
 
+/// The meetings whose `meeting.md` still shows `old`.
+fn showing(lib: &Library, old: &str) -> BTreeSet<MeetingId> {
+    [MA, MB, MC]
+        .into_iter()
+        .filter(|id| md(lib, id).contains(old))
+        .map(mid)
+        .collect()
+}
+
+fn listed(lib: &Library) -> BTreeSet<MeetingId> {
+    Index::health(lib.root()).unwrap().meetings
+}
+
+fn stop_after(step: &str) {
+    match step {
+        "meeting.json" => crate::library::FAIL_AFTER_MEETING_JSON.set(true),
+        file => fsutil::FAIL_DIR_SYNC_FOR.set(Some(match file {
+            "person.md" => paths::PERSON_MD,
+            _ => paths::MEETING_MD,
+        })),
+    }
+}
+
+fn three_meetings() -> (TempDir, Library) {
+    let bia = Person::new(pid(BIA), "Bia Example");
+    setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+            (bia, vec![]),
+        ],
+        vec![ana_named(MA, 1), ana_named(MB, 2), ana_named(MC, 3)],
+    )
+}
+
+fn index_db(lib: &Library) -> rusqlite::Connection {
+    rusqlite::Connection::open(Index::path(lib.root())).unwrap()
+}
+
+/// Fails the index write of meeting `id`, as a full disk would.
+fn refuse_indexing(lib: &Library, id: &str) {
+    index_db(lib)
+        .execute_batch(&format!(
+            "CREATE TRIGGER stop BEFORE INSERT ON meetings WHEN NEW.id = '{id}'
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_forget_stopped_between_two_steps_leaves_no_data_unlisted() {
+    for step in ["meeting.json", "meeting.md", "index commit"] {
+        for retry_first in [false, true] {
+            let case = format!("{step}, retry first {retry_first}");
+            let (_tmp, lib) = three_meetings();
+            let indexed = || -> BTreeSet<MeetingId> {
+                let db = index_db(&lib);
+                let mut rows = db
+                    .prepare("SELECT meeting_id FROM speakers WHERE person_id = ?1")
+                    .unwrap();
+                rows.query_map([ANA], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(|id| mid(&id.unwrap()))
+                    .collect()
+            };
+            assert_eq!(indexed().len(), 3);
+            if step == "index commit" {
+                refuse_indexing(&lib, MC);
+            } else {
+                stop_after(step);
+            }
+            let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+            forget().unwrap_err();
+            let exposed = || &showing(&lib, "Ana Example") | &indexed();
+            assert!(!exposed().is_empty(), "{case}");
+            assert!(listed(&lib).is_superset(&exposed()), "{case}");
+            let target = crate::cleanup::Target::Person(pid(ANA));
+            let entry = crate::cleanup::pending_entry(lib.root(), &target).unwrap();
+            assert!(entry.is_some(), "{case}: the forget can be retried");
+
+            if step == "index commit" {
+                index_db(&lib).execute_batch("DROP TRIGGER stop").unwrap();
+            }
+            let repair = || lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
+            if !retry_first {
+                repair();
+            }
+            forget().unwrap();
+            assert!(listed(&lib).is_superset(&exposed()), "{case}");
+            repair();
+            assert_eq!(exposed(), BTreeSet::new(), "{case}");
+            assert!(Index::health(lib.root()).unwrap().is_current(), "{case}");
+            for (file, bytes) in library_files(&lib) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains("Ana Example"), "{case}: {}", file.display());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_suggested_merge_reads_only_its_two_profiles() {
     let people = [

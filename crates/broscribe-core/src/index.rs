@@ -856,11 +856,14 @@ impl Index {
     /// They are listed before the commit makes the database complete, so an
     /// interruption between the two never loses them, and everything else
     /// listed comes off only after it.
+    ///
+    /// A listed meeting whose interrupted save cannot be finished stays listed.
     pub fn rebuild(tx: &WriteTx<'_>) -> Result<RebuildReport> {
         Self::rebuild_from_files(tx, false)
     }
 
     fn rebuild_from_files(tx: &WriteTx<'_>, review_backfill: bool) -> Result<RebuildReport> {
+        let unfinished = tx.finish_listed_saves(&read_pending(tx.root())?.meetings);
         let lib = tx.library();
         let mut conn = open_rw(lib.root())?;
         let t = conn
@@ -882,7 +885,10 @@ impl Index {
 
         let mut report = RebuildReport::default();
         // What this rebuild could not index: still pending afterwards.
-        let mut unindexed = PendingRepair::default();
+        let mut unindexed = PendingRepair {
+            meetings: unfinished.into_keys().collect(),
+            ..PendingRepair::default()
+        };
         let mut people_names: HashMap<PersonId, (String, String)> = HashMap::new();
         for id in person_ids_on_disk(lib)? {
             match lib.load_person(&id) {
@@ -1296,7 +1302,8 @@ impl Index {
     /// lock: rebuilds the whole index when it asks for that (a deleted or
     /// recreated incomplete database included; afterwards only what the
     /// rebuild skipped stays listed), else re-indexes what is listed from
-    /// the library files: people first (meetings name them), then meetings;
+    /// the library files: people first (meetings name them), then meetings,
+    /// whose `meeting.md` and template files are written again first;
     /// a listed item whose files are gone loses its rows. Items whose files
     /// cannot be read stay listed and are reported. Nothing to do when it
     /// is current.
@@ -1315,6 +1322,7 @@ impl Index {
             )?);
             return Ok(report);
         }
+        let mut unfinished = tx.finish_listed_saves(&health.meetings);
         let mut branch_errors = Vec::new();
         let lookup = (!health.meetings.is_empty() || health.needs_import_kind_backfill())
             .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
@@ -1420,6 +1428,13 @@ impl Index {
                 Ok((dir, meeting)) => {
                     index.upsert_meeting_at(tx, &meeting, &dir)?;
                     report.meetings += 1;
+                    if let Some(error) = unfinished.remove(id) {
+                        report.skipped.push(SkippedFile {
+                            path: dir.join(paths::MEETING_MD),
+                            error: error.to_string(),
+                        });
+                        continue;
+                    }
                 }
                 Err(Error::NotFound(_)) if complete_scan => {
                     // Index repair updates only the index; readable playback
@@ -1498,6 +1513,9 @@ impl Index {
     /// Upserts `meeting`'s rows from `dir` and clears its pending-repair
     /// entry without repairing unrelated library folders.
     pub fn repair_meeting(tx: &WriteTx<'_>, meeting: &Meeting, dir: &Path) -> Result<()> {
+        if read_pending(tx.root())?.meetings.contains(&meeting.id) {
+            tx.rerender_meeting(&meeting.id, None)?;
+        }
         let mut index = Self::open(tx.root())?;
         index.upsert_meeting_at(tx, meeting, dir)?;
         let one = BTreeSet::from([IndexItem::Meeting(meeting.id.clone())]);

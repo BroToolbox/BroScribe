@@ -2120,6 +2120,39 @@ impl WriteTx<'_> {
         self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, kept, &mut false)
     }
 
+    /// Writes `meeting.md` and the template files again from the saved
+    /// record, which stays as it is. The meeting must be listed for repair
+    /// ([`Self::mark_meetings`]) until its index update.
+    pub(crate) fn rerender_meeting(
+        &self,
+        id: &MeetingId,
+        kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
+    ) -> Result<Meeting> {
+        let (dir, meeting) = self.find_meeting(id)?;
+        self.write_meeting_at(&meeting, dir, MeetingWrite::RenderedOnly, kept, &mut false)?;
+        Ok(meeting)
+    }
+
+    /// Finishes the saves `listed` for repair: each may have stopped with a
+    /// new `meeting.json` or person beside an older `meeting.md` or template
+    /// file. Returns the ones that must stay listed.
+    pub(crate) fn finish_listed_saves(
+        &self,
+        listed: &BTreeSet<MeetingId>,
+    ) -> BTreeMap<MeetingId, Error> {
+        let mut unfinished = BTreeMap::new();
+        for id in listed {
+            match self.rerender_meeting(id, None) {
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "couldn't finish a meeting's files");
+                    unfinished.insert(id.clone(), error);
+                }
+            }
+        }
+        unfinished
+    }
+
     /// An explicit template run refuses a conflict at that template's path.
     pub fn save_meeting_for_template(
         &mut self,
@@ -2163,8 +2196,10 @@ impl WriteTx<'_> {
         Ok(meeting)
     }
 
-    fn save_dir(&self, meeting: &Meeting) -> Result<PathBuf> {
-        self.meeting_dir(&meeting.id).or_else(|e| match e {
+    /// The folder `meeting` is saved in. An edit with an Undo first keeps the
+    /// meeting as it is there.
+    fn save_dir(&mut self, meeting: &Meeting) -> Result<PathBuf> {
+        let dir = self.meeting_dir(&meeting.id).or_else(|e| match e {
             // A folder created but not yet holding meeting.json.
             Error::NotFound(_) => {
                 let rel = paths::meeting_rel_dir(
@@ -2176,7 +2211,11 @@ impl WriteTx<'_> {
                 if dir.is_dir() { Ok(dir) } else { Err(e) }
             }
             e => Err(e),
-        })
+        })?;
+        if let Some(edit) = &mut self.review_edit {
+            edit.meeting(self.lib, &meeting.id, &dir)?;
+        }
+        Ok(dir)
     }
 
     /// Publishes an interrupted save in its original folder, even after a title edit.
@@ -2206,7 +2245,7 @@ impl WriteTx<'_> {
     }
 
     fn write_meeting_at(
-        &mut self,
+        &self,
         meeting: &Meeting,
         dir: PathBuf,
         policy: MeetingWrite,
@@ -2223,9 +2262,7 @@ impl WriteTx<'_> {
         crate::ops::check_overlay(meeting, None).map_err(|e| {
             Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
         })?;
-        if let Some(edit) = &mut self.review_edit {
-            edit.meeting(self.lib, &meeting.id, &dir)?;
-        }
+        let rendered_only = policy == MeetingWrite::RenderedOnly;
         let fixed;
         let meeting = if meeting.schema_version == SCHEMA_VERSION {
             meeting
@@ -2301,7 +2338,7 @@ impl WriteTx<'_> {
             Err(_) => true,
         };
         let index_item = IndexItem::Meeting(meeting.id.clone());
-        let marked_index = self.index_changed(index_item.clone())?;
+        let marked_index = !rendered_only && self.index_changed(index_item.clone())?;
         let mut wrote_record = false;
         let write_result = (|| -> Result<()> {
             if vouches_falsely {
@@ -2314,12 +2351,14 @@ impl WriteTx<'_> {
                     .or_else(|_| render_pending_meeting_md(meeting, &people))?;
                 fsutil::write_atomic_tracked(&md_path, pending.as_bytes(), &mut wrote_record)?;
             }
-            let record = dir.join(paths::MEETING_JSON);
-            if !crate::cleanup::present(&record)? {
-                crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
-                wrote_record = true;
+            if !rendered_only {
+                let record = dir.join(paths::MEETING_JSON);
+                if !crate::cleanup::present(&record)? {
+                    crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
+                    wrote_record = true;
+                }
+                fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             }
-            fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             #[cfg(test)]
             if FAIL_AFTER_MEETING_JSON.replace(false) {
                 return Err(Error::Internal("failpoint after meeting.json".into()));
@@ -2833,7 +2872,11 @@ pub(crate) fn canonical_file_present(path: &Path) -> Result<bool> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MeetingWrite<'a> {
-    QueueOnly { synced: bool },
+    QueueOnly {
+        synced: bool,
+    },
+    /// Everything but `meeting.json`, for a meeting already listed for repair.
+    RenderedOnly,
     KeepAll,
     Refuse(&'a str),
 }
