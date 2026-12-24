@@ -2686,7 +2686,7 @@ async fn retention_loop_compacts_on_compact_every_without_spinning_on_poll_every
     );
     cfg.data_dir_overridden = true;
     cfg.poll_every = Duration::from_millis(20);
-    cfg.compact_every = Duration::from_millis(200);
+    cfg.compact_every = Duration::from_secs(1);
     cfg.retention_every = Duration::from_secs(60);
     let admission = Arc::new(
         broscribe_core::maintenance::ModeLease::acquire(
@@ -2744,7 +2744,7 @@ async fn retention_loop_compacts_on_compact_every_without_spinning_on_poll_every
     let calls_after_startup = info.calls.load(Ordering::SeqCst);
     assert!(VectorCache::needs_compaction(lib.root()).unwrap());
 
-    // Across multiple 20 ms poll_every ticks (< 200 ms compact_every), deferred
+    // Across multiple 20 ms poll_every ticks (< 1 s compact_every), deferred
     // compaction must NOT spin or retry on poll_every.
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
@@ -2753,7 +2753,7 @@ async fn retention_loop_compacts_on_compact_every_without_spinning_on_poll_every
         "poll_every ticks must not retry deferred compaction"
     );
 
-    // Raise free space: compaction must run on the 200 ms compact_every cadence
+    // Raise free space: compaction must run on the 1 s compact_every cadence
     // without waiting 60 s for retention_every.
     info.free.store(u64::MAX, Ordering::SeqCst);
     let compact_deadline = std::time::Instant::now() + Duration::from_secs(3);

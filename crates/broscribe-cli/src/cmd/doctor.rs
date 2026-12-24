@@ -1454,9 +1454,29 @@ mod tests {
         );
         VectorCache::install_update_blocker_for_test(lib.root());
 
-        // 1. Non-cancellation vector migration failure still reports the completed
-        //    index repair (`repaired`, `database`, `pending`) with exit 0, and the
-        //    legacy row genuinely failed conversion rather than being pruned away.
+        // 1. Confirmed preview repair: non-cancellation vector migration failure
+        //    still reports `"status": "done"` (`repaired`, `database`, `pending`)
+        //    with exit 0, and the legacy row genuinely failed conversion rather
+        //    than being pruned away.
+        let mut preview_out = Vec::new();
+        let mut preview_err = Vec::new();
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut preview_out,
+            &mut preview_err,
+            |ctx| library_repair(ctx, &[RepairScopeArg::Index], true, None, None),
+        )
+        .unwrap();
+        let preview_token =
+            serde_json::from_slice::<Value>(&preview_out).unwrap()["preview_confirmation"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
         let mut out = Vec::new();
         let mut err = Vec::new();
         let (res, exit_code) = Ctx::scoped(
@@ -1468,14 +1488,22 @@ mod tests {
             &mut out,
             &mut err,
             |ctx| {
-                let r = library_repair(ctx, &[RepairScopeArg::Index], false, None, None);
+                let r = library_repair(
+                    ctx,
+                    &[RepairScopeArg::Index],
+                    false,
+                    None,
+                    Some(&preview_token),
+                );
                 (r, ctx.exit_code)
             },
         );
         res.expect("non-cancellation vector failure must not fail library repair");
         assert_eq!(exit_code, None);
         let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["status"], "done");
         let index_scope = &value["scopes"]["index"];
+        assert_eq!(index_scope["status"], "done");
         assert_eq!(index_scope["repaired"]["rebuilt"]["meetings"], 1);
         assert_eq!(index_scope["database"], "ready");
         assert_eq!(index_scope["pending"]["rebuild"], false);

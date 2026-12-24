@@ -571,11 +571,6 @@ impl VectorCache {
             }
         }
 
-        let mut staged = StagedFile::create_private(&index_dir, "vectors.sqlite")?;
-        let Some(staged_str) = staged.path.to_str().map(str::to_owned) else {
-            return Ok(CompactOutcome::Deferred);
-        };
-
         // `synchronous = OFF` avoids holding the SHARED read lock across
         // `VACUUM INTO`'s commit fsync; `staged` is flushed via `fsutil::sync_file`
         // after dropping `conn`.
@@ -583,22 +578,7 @@ impl VectorCache {
             "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF;",
         )
         .map_err(db)?;
-        if before_page_size < 32768 {
-            // 32 KiB WITHOUT ROWID pages hold <= 8,197 B inline; wider rows
-            // (e.g. 4,096-d f16 = 8,192 B + key) would spill a 32 KiB overflow page each.
-            let max_payload: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(length(model) + length(text_sha256) + length(vector)), 0)
-                     FROM vectors",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db)?;
-            if max_payload <= 8000 {
-                conn.execute_batch("PRAGMA page_size = 32768;")
-                    .map_err(db)?;
-            }
-        }
+        let mut staged: Option<StagedFile> = None;
         let mut aborted_cancelled = false;
         let mut aborted_deferred = false;
         let vacuum_res = with_progress_handler(
@@ -615,11 +595,37 @@ impl VectorCache {
                     false
                 }
             },
-            || conn.execute("VACUUM INTO ?1", [&staged_str]),
+            || -> Result<rusqlite::Result<()>> {
+                if before_page_size < 32768 {
+                    // 32 KiB WITHOUT ROWID pages hold <= 8,197 B inline; wider
+                    // rows (e.g. 4,096-d f16 = 8,192 B + key) spill a 32 KiB
+                    // overflow page each.
+                    let max_payload: i64 = match conn.query_row(
+                        "SELECT COALESCE(MAX(octet_length(model) + octet_length(text_sha256) + length(vector)), 0)
+                         FROM vectors",
+                        [],
+                        |r| r.get(0),
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    if max_payload <= 8000
+                        && let Err(e) = conn.execute_batch("PRAGMA page_size = 32768;")
+                    {
+                        return Ok(Err(e));
+                    }
+                }
+                let file = StagedFile::create_private(&index_dir, "vectors.sqlite")?;
+                let Some(staged_str) = file.path.to_str().map(str::to_owned) else {
+                    return Ok(Ok(()));
+                };
+                staged = Some(file);
+                Ok(conn.execute("VACUUM INTO ?1", [&staged_str]).map(|_| ()))
+            },
         );
         drop(conn);
-        match vacuum_res {
-            Ok(_) => {}
+        match vacuum_res? {
+            Ok(()) => {}
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
                 return if aborted_cancelled {
                     Err(interrupted())
@@ -630,6 +636,9 @@ impl VectorCache {
             Err(e) if is_busy_error(&e) => return Ok(CompactOutcome::Deferred),
             Err(e) => return Err(db(e)),
         }
+        let Some(mut staged) = staged else {
+            return Ok(CompactOutcome::Deferred);
+        };
         if aborted_cancelled || cancelled() {
             return Err(interrupted());
         }
@@ -685,8 +694,7 @@ impl VectorCache {
             if !shrank {
                 // Never publish a larger file; clear `f32_migration` in place so
                 // future passes don't retry forever.
-                let no_fsync = cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
-                return match clear_f32_migration(&live_path, Duration::ZERO, no_fsync) {
+                return match clear_f32_migration(&live_path, Duration::ZERO, false) {
                     Ok(()) => Ok(CompactOutcome::NotNeeded),
                     Err(e) if is_busy_error(&e) => Ok(CompactOutcome::Deferred),
                     Err(e) => Err(db(e)),
@@ -1393,8 +1401,8 @@ fn with_progress_handler<F, T>(
     conn: &Connection,
     n_ops: i32,
     mut should_abort: F,
-    body: impl FnOnce() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T>
+    body: impl FnOnce() -> T,
+) -> T
 where
     F: FnMut() -> bool,
 {
@@ -1443,7 +1451,6 @@ fn open_conn(path: &Path, create: bool) -> rusqlite::Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     if pages == 0 {
         // `vectors` is a WITHOUT ROWID table (index B-tree), so SQLite's inline
         // cell limit is `(page_size - 12) * 64 / 255 - 23`: 1,002 B at 4 KiB
@@ -1452,10 +1459,6 @@ fn open_conn(path: &Path, create: bool) -> rusqlite::Result<Connection> {
         // keeping 384-d, 768-d, 1024-d, and 1536-d vectors inline with zero
         // overflow pages.
         conn.execute_batch("PRAGMA page_size = 32768;")?;
-    } else if page_size < 32768 && pages <= 4096 {
-        // Upgrade small existing caches (<= 16 MiB) in place without blocking
-        // startup on multi-GB libraries; ignore lock contention with readers.
-        let _ = conn.execute_batch("PRAGMA page_size = 32768; VACUUM;");
     }
     conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;")?;
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -1538,11 +1541,6 @@ fn open_conn(path: &Path, create: bool) -> rusqlite::Result<Connection> {
         [format!("{:032x}", rand::random::<u128>())],
     )?;
     t.commit()?;
-    let current_page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let current_pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    if current_page_size < 32768 && current_pages <= 4096 {
-        let _ = conn.execute_batch("PRAGMA page_size = 32768; VACUUM;");
-    }
     Ok(conn)
 }
 
@@ -2850,7 +2848,8 @@ mod tests {
 
     #[test]
     fn compaction_guards_wide_4096d_page_size_and_never_publishes_larger_copy() {
-        // (a) Legacy 4 KiB-page cache with 4,096-d vectors (f16 payload > 8,000 B):
+        // (a) Legacy v1 4 KiB-page cache with 4,096-d vectors (f16 payload > 8,000 B):
+        //     full v1 -> convert_f32_in_turns -> compact_migrated_cache -> VectorCache::open
         //     must NOT promote to 32 KiB pages (would spill 32 KiB overflow pages)
         //     and must never leave the live file larger than before.
         let tmp = tempfile::tempdir().unwrap();
@@ -2868,10 +2867,9 @@ mod tests {
             conn.execute_batch(DDL).unwrap();
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES
-                    ('schema_version', '2'),
+                    ('schema_version', '1'),
                     ('instance', ?1),
-                    ('revision', '5'),
-                    ('f32_migration', 'rows')",
+                    ('revision', '5')",
                 ["c".repeat(32)],
             )
             .unwrap();
@@ -2883,18 +2881,8 @@ mod tests {
                 stmt.execute(params![format!("w-{i:04}"), &blob]).unwrap();
             }
         }
-        // Convert rows in place on the 4 KiB DB without triggering open_conn's small-DB vacuum.
-        {
-            let conn = Connection::open(&path).unwrap();
-            let f16_blob = encode_vector(&vec![0.25f32; 4096]);
-            conn.execute("UPDATE vectors SET vector = ?1", [&f16_blob])
-                .unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-                [F32_MIGRATION_KEY, F32_MIGRATION_COMPACT],
-            )
-            .unwrap();
-        }
+        let converted = VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
+        assert_eq!(converted, 20);
         let bytes_before = fs::metadata(&path).unwrap().len();
         let outcome =
             VectorCache::compact_migrated_cache(&lib, |_| Ok(u64::MAX), &[], || false, || false)
@@ -2904,18 +2892,26 @@ mod tests {
         assert!(staged_temps_in(lib.root()).is_empty());
         let bytes_after = fs::metadata(&path).unwrap().len();
         assert!(
-            bytes_after <= bytes_before,
-            "4096-d compaction must not grow file: before={bytes_before} after={bytes_after}"
+            bytes_after < bytes_before,
+            "4096-d compaction must shrink file: before={bytes_before} after={bytes_after}"
         );
-        let check = Connection::open(&path).unwrap();
-        let page_size: i64 = check
+        // Writable reopen must keep 4 KiB pages without re-VACUUMing to 32 KiB.
+        let reopened = VectorCache::open(lib.root()).unwrap();
+        assert_eq!(reopened.count(None).unwrap(), 20);
+        let page_size: i64 = reopened
+            .conn
             .query_row("PRAGMA page_size", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
             page_size, 4096,
-            "4096-d rows must not promote page_size to 32 KiB"
+            "4096-d rows must not promote page_size to 32 KiB on compact or reopen"
         );
-        drop(check);
+        drop(reopened);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            bytes_after,
+            "writable reopen must not grow compacted 4096-d cache"
+        );
 
         // (b) Small already-packed 4 KiB-page cache where promoting to 32 KiB would
         //     make staged_bytes > file_bytes: clears f32_migration in place, does not
@@ -3026,13 +3022,24 @@ mod tests {
     fn compaction_aborts_mid_vacuum_on_defer_and_cancel() {
         use std::cell::Cell;
 
+        let staged_file_len = |lib_root: &Path| -> Option<u64> {
+            let index_dir = lib_root.join(paths::INDEX_DIR);
+            staged_temps_in(lib_root)
+                .into_iter()
+                .find(|name| !name.ends_with("-journal"))
+                .and_then(|name| fs::metadata(index_dir.join(name)).ok())
+                .map(|m| m.len())
+        };
+
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let owned: Vec<(String, Vec<f32>)> = (0..400usize)
+        // 2,000 × 4-d rows on a 32 KiB-page cache skips the <32 KiB payload scan
+        // and exceeds SQLite's 4,096-opcode progress threshold inside VACUUM INTO.
+        let owned: Vec<(String, Vec<f32>)> = (0..2_000usize)
             .map(|i| {
-                let mut v = vec![0.0f32; 384];
-                v[i % 384] = 1.0;
-                (format!("h-{i:04}"), v)
+                let mut v = [0.0f32; 4];
+                v[i % 4] = 1.0;
+                (format!("h-{i:05}"), v.to_vec())
             })
             .collect();
         let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
@@ -3042,10 +3049,15 @@ mod tests {
         VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
         VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+        let page_size: i64 = Connection::open(VectorCache::path(lib.root()))
+            .unwrap()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_size, 32768);
 
-        // 1. Defer triggered inside VACUUM INTO progress handler.
+        // 1. Defer triggered inside VACUUM INTO progress handler (staged is still 0 B).
         let defer_calls = Cell::new(0usize);
-        let saw_staged_defer = Cell::new(false);
+        let staged_len_at_defer = Cell::new(None);
         let outcome = VectorCache::compact_migrated_cache(
             &lib,
             |_| Ok(u64::MAX),
@@ -3054,7 +3066,7 @@ mod tests {
                 let n = defer_calls.get() + 1;
                 defer_calls.set(n);
                 if n >= 2 {
-                    saw_staged_defer.set(!staged_temps_in(lib.root()).is_empty());
+                    staged_len_at_defer.set(staged_file_len(lib.root()));
                     true
                 } else {
                     false
@@ -3064,16 +3076,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, CompactOutcome::Deferred);
-        assert!(
-            defer_calls.get() >= 2 && saw_staged_defer.get(),
-            "expected progress handler callback while staged file was open in VACUUM INTO"
+        assert_eq!(defer_calls.get(), 2);
+        assert_eq!(
+            staged_len_at_defer.get(),
+            Some(0),
+            "VACUUM INTO must abort before committing pages to staged"
         );
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
         assert!(staged_temps_in(lib.root()).is_empty());
 
-        // 2. Cancellation triggered inside VACUUM INTO progress handler.
+        // 2. Cancellation triggered inside VACUUM INTO progress handler (staged is still 0 B).
         let cancel_calls = Cell::new(0usize);
-        let saw_staged_cancel = Cell::new(false);
+        let staged_len_at_cancel = Cell::new(None);
         let err = VectorCache::compact_migrated_cache(
             &lib,
             |_| Ok(u64::MAX),
@@ -3083,7 +3097,7 @@ mod tests {
                 let n = cancel_calls.get() + 1;
                 cancel_calls.set(n);
                 if n >= 2 {
-                    saw_staged_cancel.set(!staged_temps_in(lib.root()).is_empty());
+                    staged_len_at_cancel.set(staged_file_len(lib.root()));
                     true
                 } else {
                     false
@@ -3092,9 +3106,83 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
+        assert_eq!(cancel_calls.get(), 2);
+        assert_eq!(
+            staged_len_at_cancel.get(),
+            Some(0),
+            "VACUUM INTO must abort before committing pages to staged"
+        );
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+        assert!(staged_temps_in(lib.root()).is_empty());
+    }
+
+    #[test]
+    fn compaction_aborts_mid_payload_scan_on_cancel() {
+        use std::cell::Cell;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let path = VectorCache::path(lib.root());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = DELETE;
+                 PRAGMA synchronous = OFF;",
+            )
+            .unwrap();
+            conn.execute_batch(DDL).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES
+                    ('schema_version', '2'),
+                    ('instance', ?1),
+                    ('revision', '7'),
+                    ('f32_migration', 'compact')",
+                ["e".repeat(32)],
+            )
+            .unwrap();
+            let blob = encode_vector(&[1.0, 0.0, 0.0, 0.0]);
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', ?1, 4, ?2)",
+                    )
+                    .unwrap();
+                for i in 0..2_000usize {
+                    stmt.execute(params![format!("s-{i:05}"), &blob]).unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+
+        let cancel_calls = Cell::new(0usize);
+        let saw_no_staged_yet = Cell::new(false);
+        let err = VectorCache::compact_migrated_cache(
+            &lib,
+            |_| Ok(u64::MAX),
+            &[],
+            || false,
+            || {
+                let n = cancel_calls.get() + 1;
+                cancel_calls.set(n);
+                if n >= 2 {
+                    // Abort fires inside the max_payload scan before StagedFile
+                    // or VACUUM INTO is even started.
+                    saw_no_staged_yet.set(staged_temps_in(lib.root()).is_empty());
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "interrupted");
+        assert_eq!(cancel_calls.get(), 2);
         assert!(
-            cancel_calls.get() >= 2 && saw_staged_cancel.get(),
-            "expected progress handler callback while staged file was open in VACUUM INTO"
+            saw_no_staged_yet.get(),
+            "4 KiB payload scan must abort before creating staged file or starting VACUUM INTO"
         );
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
         assert!(staged_temps_in(lib.root()).is_empty());
