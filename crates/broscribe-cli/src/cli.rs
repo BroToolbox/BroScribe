@@ -793,15 +793,19 @@ pub(crate) struct EnrichArgs {
     /// Meeting ID (m-…).
     #[arg(required_unless_present = "all", conflicts_with = "all")]
     pub meeting: Option<String>,
-    /// Every transcribed meeting without a summary (or with one that
-    /// predates changes to the transcript).
+    /// Every transcribed meeting without a summary (pass `--include-outdated`
+    /// to also refresh outdated summaries).
     #[arg(long)]
     pub all: bool,
-    /// Leave existing summaries in place, including out-of-date summaries.
-    #[arg(long, requires = "all")]
+    /// Leave existing summaries in place, including out-of-date summaries
+    /// (the default for `--all`; kept for compatibility).
+    #[arg(long, requires = "all", conflicts_with_all = ["include_outdated", "meeting"])]
     pub missing_only: bool,
+    /// Also replace existing summaries that predate transcript or speaker edits.
+    #[arg(long, requires = "all", conflicts_with_all = ["missing_only", "meeting"])]
+    pub include_outdated: bool,
     /// Count eligible meetings without sending text or writing summaries.
-    #[arg(long, requires = "missing_only", conflicts_with = "yes")]
+    #[arg(long, requires = "all", conflicts_with_all = ["yes", "meeting"])]
     pub dry_run: bool,
     /// Require the Search destination returned by the preview.
     #[arg(long, conflicts_with = "dry_run")]
@@ -810,7 +814,7 @@ pub(crate) struct EnrichArgs {
     #[arg(long, conflicts_with = "dry_run")]
     pub expect_providers: Option<String>,
     /// Require the consequences returned by the summary preview.
-    #[arg(long, requires_all = ["all", "missing_only"], conflicts_with = "dry_run")]
+    #[arg(long, requires = "all", conflicts_with_all = ["dry_run", "meeting"])]
     pub expect_preview: Option<String>,
     /// Use only this provider (default: the profile's llm list).
     #[arg(long, value_name = "ID")]
@@ -844,6 +848,13 @@ pub(crate) struct EnrichArgs {
 }
 
 impl EnrichArgs {
+    /// Whether `--all` restricts selection to meetings with no summary yet.
+    /// Defaults to `true` for `--all` unless `--include-outdated` is explicitly
+    /// passed; always `false` for single-meeting `enrich <id>`.
+    pub fn missing_only_scope(&self) -> bool {
+        self.all && !self.include_outdated
+    }
+
     /// The run's template choice: `""` for `--no-template` (the standard
     /// summary), the ID for `--template`, `None` for the saved default.
     pub fn template_choice(&self) -> Option<&str> {
@@ -1053,10 +1064,72 @@ pub(crate) enum FollowUpAction {
     Reminders,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub(crate) struct ExportArgs {
-    /// Meeting ID (m-…).
-    pub meeting: String,
+    /// Meeting ID (m-…). Mutually exclusive with `--out-dir`.
+    #[arg(required_unless_present = "out_dir", conflicts_with = "out_dir")]
+    pub meeting: Option<String>,
+    /// Export matching meetings into an existing folder outside the library and data folder
+    /// (one file per meeting, mode 0600 on Unix and folder permissions on Windows, never
+    /// overwriting existing files).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["meeting", "out", "spec_stdin"])]
+    pub out_dir: Option<PathBuf>,
+    /// Preview matching meetings and filenames for `--out-dir` without writing files.
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub dry_run: bool,
+    /// Require the frozen preview token returned by `export --out-dir --dry-run --json`.
+    #[arg(long, requires = "out_dir", conflicts_with_all = ["dry_run", "meeting"])]
+    pub expect_preview: Option<String>,
+    /// Words to find in titles, tags and participants (with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub query: Option<String>,
+    /// Only meetings with this person (ID, name, alias or e-mail; with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub person: Option<String>,
+    /// Only meetings with this tag (with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub tag: Option<String>,
+    /// Only meetings with an enrichment topic containing this (with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub topic: Option<String>,
+    /// Only meetings from this detector app ID (with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub app: Option<String>,
+    /// Only recorded or imported meetings (with `--out-dir`).
+    #[arg(long, value_enum, requires = "out_dir", conflicts_with = "meeting")]
+    pub source: Option<MeetingSourceArg>,
+    /// Only meetings with unresolved voices (use =false for the inverse; with `--out-dir`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        requires = "out_dir",
+        conflicts_with = "meeting"
+    )]
+    pub needs_names: Option<bool>,
+    /// Only meetings with a saved summary (use =false for the inverse; with `--out-dir`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        requires = "out_dir",
+        conflicts_with = "meeting"
+    )]
+    pub has_summary: Option<bool>,
+    /// Meetings since: 30d, 12h, 2w, YYYY-MM-DD or RFC 3339 (with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub since: Option<String>,
+    /// Meetings before: same forms as --since (a date includes that day; with `--out-dir`).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub until: Option<String>,
+    /// Date order when no query ranks the results (with `--out-dir`).
+    #[arg(long, value_enum, requires = "out_dir", conflicts_with = "meeting")]
+    pub order: Option<MeetingOrderArg>,
+    /// Maximum number of matching meetings to export (with `--out-dir`; default: all).
+    #[arg(long, requires = "out_dir", conflicts_with = "meeting")]
+    pub limit: Option<usize>,
     /// Sections, comma-separated: transcript, summary, decisions, actions, notes,
     /// template:<id> (default: every one the meeting has except Saved Notes).
     #[arg(long, value_delimiter = ',', value_name = "SECTIONS")]
@@ -4574,6 +4647,9 @@ mod recording_args_tests {
             vec!["enrich", "template", "clear"],
             vec!["enrich", "m-0000a1", "--template", "bant", "--queue"],
             vec!["enrich", "m-0000a1", "--no-template"],
+            vec!["enrich", "--all", "--dry-run"],
+            vec!["enrich", "--all", "--missing-only", "--dry-run"],
+            vec!["enrich", "--all", "--include-outdated", "--dry-run"],
             vec!["templates", "list"],
             vec!["templates", "list", "--meeting", "m-0000a1"],
             vec!["templates", "show", "bant"],
@@ -4610,6 +4686,32 @@ mod recording_args_tests {
                 "--out",
                 "-",
             ],
+            vec![
+                "export",
+                "--out-dir",
+                "vault",
+                "--tag",
+                "client-x",
+                "--person",
+                "Ana Example",
+                "--since",
+                "2026-10-01",
+                "--until",
+                "2026-12-31",
+                "--dry-run",
+            ],
+            vec![
+                "export",
+                "--out-dir",
+                "vault",
+                "--topic",
+                "roadmap",
+                "--has-summary=true",
+                "--limit",
+                "10",
+                "--expect-preview",
+                "abc123",
+            ],
         ] {
             let argv = ["broscribe", "--json"]
                 .into_iter()
@@ -4621,10 +4723,28 @@ mod recording_args_tests {
             vec!["enrich", "instructions", "set", "Focus on risks"],
             vec!["enrich", "template", "set"],
             vec!["enrich", "m-0000a1", "--template", "bant", "--no-template"],
+            vec!["enrich", "--all", "--missing-only", "--include-outdated"],
+            vec!["enrich", "m-0000a1", "--include-outdated"],
+            vec!["enrich", "m-0000a1", "--dry-run"],
+            vec!["enrich", "m-0000a1", "--expect-preview", "tok"],
             vec!["templates", "new", "my-recap"],
             vec!["templates", "run", "m-0000a1", "bant", "--model", "m"],
             vec!["search", "x", "--in", "notes"],
+            vec!["export"],
             vec!["export", "m-0000a1", "--format", "pdf"],
+            vec!["export", "m-0000a1", "--out-dir", "vault"],
+            vec!["export", "--out-dir", "vault", "--out", "one.md"],
+            vec!["export", "--out-dir", "vault", "--spec-stdin"],
+            vec!["export", "m-0000a1", "--tag", "client-x"],
+            vec!["export", "m-0000a1", "--dry-run"],
+            vec![
+                "export",
+                "--out-dir",
+                "vault",
+                "--dry-run",
+                "--expect-preview",
+                "tok",
+            ],
         ] {
             let argv = ["broscribe"].into_iter().chain(bad.iter().copied());
             assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");

@@ -149,7 +149,7 @@ impl ActionsView {
             cx.notify();
             return;
         }
-        self.pane = Pane::Actions;
+        self.set_pane(Pane::Actions);
         let previous_outcome = self.outcome.take();
         let text =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ActionsWhat, cx)));
@@ -228,7 +228,7 @@ impl ActionsView {
         cx.notify();
     }
 
-    fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.write.is_none()
             && let Some(editor) = self.editor.take()
         {

@@ -75,6 +75,7 @@ pub(super) struct Maintenance {
     pub(super) agent: Option<AgentStatusSnapshot>,
     focus: BTreeMap<Operation, FocusHandle>,
     pub(super) repair_scopes: BTreeSet<RepairScope>,
+    pub(super) include_outdated_summaries: bool,
     pub(super) cleanup_feedback: Option<crate::views::activity::ActionFeedback>,
     pub(super) cleanup_feedback_details: Option<String>,
     pub(super) retention_details: BTreeMap<Operation, String>,
@@ -522,7 +523,7 @@ pub(super) enum Request {
     AgentRestart,
     AgentStop,
     Recheck,
-    Summarise,
+    Summarise { include_outdated: bool },
     Retention(RetentionPolicy),
     Doctor,
     LibraryCheck,
@@ -539,7 +540,7 @@ impl Request {
             Self::AgentRestart => AgentRestart,
             Self::AgentStop => AgentStop,
             Self::Recheck => Recheck,
-            Self::Summarise => Summarise,
+            Self::Summarise { .. } => Summarise,
             Self::Retention(_) => Retention,
             Self::Doctor => Doctor,
             Self::LibraryCheck => LibraryCheck,
@@ -552,7 +553,12 @@ impl Request {
     fn preview_args(&self) -> Option<Vec<OsString>> {
         match self {
             Self::Recheck => Some(args(["identity", "re-resolve", "--dry-run"])),
-            Self::Summarise => Some(args(["enrich", "--all", "--missing-only", "--dry-run"])),
+            Self::Summarise {
+                include_outdated: false,
+            } => Some(args(["enrich", "--all", "--missing-only", "--dry-run"])),
+            Self::Summarise {
+                include_outdated: true,
+            } => Some(args(["enrich", "--all", "--include-outdated", "--dry-run"])),
             Self::Retention(policy) => Some(args([
                 "retention",
                 "apply",
@@ -578,7 +584,12 @@ impl Request {
             Self::AgentStart | Self::AgentRestart => args(["daemon", "start"]),
             Self::AgentStop => args(["daemon", "stop"]),
             Self::Recheck => args(["identity", "re-resolve"]),
-            Self::Summarise => args(["enrich", "--all", "--missing-only", "--yes"]),
+            Self::Summarise {
+                include_outdated: false,
+            } => args(["enrich", "--all", "--missing-only", "--yes"]),
+            Self::Summarise {
+                include_outdated: true,
+            } => args(["enrich", "--all", "--include-outdated", "--yes"]),
             Self::Retention(policy) => {
                 args(["retention", "apply", "--expect-policy", &policy.cli_value()])
             }
@@ -604,7 +615,7 @@ impl Request {
 
     fn previews_retention(&self) -> bool {
         match self {
-            Self::Retention(_) | Self::Summarise | Self::Recheck => true,
+            Self::Retention(_) | Self::Summarise { .. } | Self::Recheck => true,
             Self::Repair(scopes) => scopes.contains(&RepairScope::Identity),
             _ => false,
         }
@@ -1245,7 +1256,7 @@ fn preview_spec_in(
         Request::AgentRestart | Request::AgentStop => {
             agent_confirm_spec(matches!(request, Request::AgentRestart), locale)
         }
-        Request::Summarise => {
+        Request::Summarise { include_outdated } => {
             let mut spec = confirmation(
                 t_in(locale, Key::MaintenanceBulkTitle),
                 t_in(locale, Key::MaintenanceBulkButton),
@@ -1256,15 +1267,59 @@ fn preview_spec_in(
                 return Err(Failure::Provider(issue.to_owned()));
             }
             let count = answer["meetings"].as_u64().ok_or_else(missing_answer)?;
+            let (missing, replacing) = if *include_outdated {
+                if answer["scope"].as_str() != Some("missing_and_outdated") {
+                    return Err(missing_answer());
+                }
+                let missing = answer["missing"].as_u64().ok_or_else(missing_answer)?;
+                let replacing = answer["replacing"].as_u64().ok_or_else(missing_answer)?;
+                if missing.checked_add(replacing) != Some(count) {
+                    return Err(missing_answer());
+                }
+                (missing, replacing)
+            } else {
+                if let Some(scope) = answer["scope"].as_str()
+                    && scope != "missing_only"
+                {
+                    return Err(missing_answer());
+                }
+                if answer["replacing"].as_u64().is_some_and(|n| n > 0) {
+                    return Err(missing_answer());
+                }
+                (count, 0)
+            };
             let meetings = plural_in(locale, PluralKey::SettingsRepairMeetings, count);
-            spec.changes.push(line(
-                "settings-summary-changes",
+            let changes_text = if *include_outdated && replacing > 0 {
+                let replacing_words =
+                    plural_in(locale, PluralKey::SettingsRepairMeetings, replacing);
+                if missing == 0 {
+                    fmt_in(
+                        locale,
+                        Key::MaintenanceBulkChangesOutdatedOnly,
+                        &[("replacing", &replacing_words)],
+                    )
+                } else {
+                    let missing_words =
+                        plural_in(locale, PluralKey::SettingsRepairMeetings, missing);
+                    fmt_in(
+                        locale,
+                        Key::MaintenanceBulkChangesWithOutdated,
+                        &[
+                            ("meetings", &meetings),
+                            ("missing", &missing_words),
+                            ("replacing", &replacing_words),
+                        ],
+                    )
+                }
+            } else {
                 fmt_in(
                     locale,
                     Key::MaintenanceBulkChanges,
                     &[("meetings", &meetings)],
-                ),
-            ));
+                )
+            };
+            spec.changes
+                .push(line("settings-summary-changes", changes_text));
             let destinations = answer["summary_providers"]
                 .as_array()
                 .ok_or_else(missing_answer)?;
@@ -1295,7 +1350,14 @@ fn preview_spec_in(
             )?;
             spec.stays.push(line(
                 "settings-summary-stays",
-                t_in(locale, Key::MaintenanceBulkStays),
+                t_in(
+                    locale,
+                    if replacing > 0 {
+                        Key::MaintenanceBulkStaysOutdated
+                    } else {
+                        Key::MaintenanceBulkStays
+                    },
+                ),
             ));
             spec
         }
@@ -1451,10 +1513,15 @@ impl SettingsView {
                     && answer["dry_run"].as_bool() == Some(true)
                     && answer["meetings"].as_u64() == Some(0)
                 {
-                    this.maintenance.feedback.insert(
-                        operation,
-                        CommandFeedback::Notice(StatusKind::Info, Key::MaintenanceNoSummary),
-                    );
+                    let key = match request {
+                        Request::Summarise {
+                            include_outdated: true,
+                        } => Key::MaintenanceNoSummaryOrOutdated,
+                        _ => Key::MaintenanceNoSummary,
+                    };
+                    this.maintenance
+                        .feedback
+                        .insert(operation, CommandFeedback::Notice(StatusKind::Info, key));
                     return;
                 }
                 match preview_spec_in(&request, &answer, crate::i18n::locale(cx)) {
@@ -1946,10 +2013,19 @@ fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedb
         Request::Doctor => return doctor_feedback(locale, value),
         Request::LibraryCheck => return library_feedback(value, locale),
         Request::Recheck => recheck_feedback(locale, value)?,
-        Request::Summarise => {
+        Request::Summarise { include_outdated } => {
             let (done, queued, failed, skipped) = summarise_counts(value)?;
-            (
-                completion_kind(failed > 0),
+            let text = if *include_outdated && skipped == 0 {
+                fmt_in(
+                    locale,
+                    Key::MaintenanceBulkRefreshResult,
+                    &[
+                        ("done", &integer_in(locale, done)),
+                        ("queued", &integer_in(locale, queued)),
+                        ("failed", &integer_in(locale, failed)),
+                    ],
+                )
+            } else {
                 fmt_in(
                     locale,
                     Key::MaintenanceBulkResult,
@@ -1959,8 +2035,9 @@ fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedb
                         ("failed", &integer_in(locale, failed)),
                         ("skipped", &count_in(locale, skipped)),
                     ],
-                ),
-            )
+                )
+            };
+            (completion_kind(failed > 0), text)
         }
         Request::Retention(_) => retention_feedback(locale, value)?,
         Request::Repair(scopes) => return repair_result_feedback_in(locale, scopes, value),
@@ -1974,7 +2051,7 @@ fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedb
         }
     };
     let mut feedback = vec![(kind, words)];
-    if matches!(request, Request::Summarise | Request::Recheck) {
+    if matches!(request, Request::Summarise { .. } | Request::Recheck) {
         feedback.extend(follow_up_retention(locale, value));
     }
     Some(feedback)
@@ -1997,7 +2074,7 @@ fn summarise_counts(value: &Value) -> Option<(usize, usize, usize, u64)> {
         usize::try_from(value["enriched"].as_u64()?).ok()?,
         usize::try_from(value["queued"].as_u64()?).ok()?,
         usize::try_from(value["failed"].as_u64()?).ok()?,
-        value["skipped_existing"].as_u64()?,
+        value["skipped_existing"].as_u64().unwrap_or(0),
     ))
 }
 
@@ -2704,7 +2781,14 @@ mod tests {
             assert_eq!(feedback[0], (StatusKind::Done, expected.into()));
             assert_eq!(feedback[1].0, StatusKind::Attention);
             assert_eq!(feedback[2].0, StatusKind::Failed);
-            let feedback = feedback_in(locale, &Request::Summarise, &summary).unwrap();
+            let feedback = feedback_in(
+                locale,
+                &Request::Summarise {
+                    include_outdated: false,
+                },
+                &summary,
+            )
+            .unwrap();
             assert_eq!(feedback.len(), 1);
             assert!(feedback[0].1.contains(count));
         }
@@ -3265,7 +3349,12 @@ mod tests {
             "search_confirmation": "local-search-shown",
         });
         for request in [
-            Request::Summarise,
+            Request::Summarise {
+                include_outdated: false,
+            },
+            Request::Summarise {
+                include_outdated: true,
+            },
             Request::Recheck,
             Request::Retention(RetentionPolicy::KeepForever),
             Request::Repair(vec![RepairScope::Index]),
@@ -3329,7 +3418,12 @@ mod tests {
                 Request::Retention(RetentionPolicy::KeepForever),
                 "retention apply",
             ),
-            (Request::Summarise, "enrich --all"),
+            (
+                Request::Summarise {
+                    include_outdated: false,
+                },
+                "enrich --all",
+            ),
             (Request::Recheck, "identity re-resolve"),
             (
                 Request::Repair(vec![RepairScope::Identity, RepairScope::Deletions]),
@@ -3364,7 +3458,7 @@ mod tests {
                 });
                 let mut answer = match &request {
                     Request::Retention(_) => retention,
-                    Request::Summarise | Request::Recheck => json!({
+                    Request::Summarise { .. } | Request::Recheck => json!({
                         "dry_run": true, "meetings": 3, "summary_providers": ["Example Summary"],
                         "provider_confirmation": "summary-approved",
                         "total": {
@@ -3500,7 +3594,12 @@ mod tests {
     fn r51_bulk_maintenance_shows_retention_receipts(cx: &mut gpui::TestAppContext) {
         use super::super::tests::TestCli;
 
-        for request in [Request::Summarise, Request::Recheck] {
+        for request in [
+            Request::Summarise {
+                include_outdated: false,
+            },
+            Request::Recheck,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let reply = json!({
                 "enriched": [{}], "queued": [], "failed": [], "skipped_existing": 0,
@@ -3595,7 +3694,9 @@ mod tests {
         visual.simulate_resize(gpui::size(px(960.), px(1300.)));
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
-                let request = Request::Summarise;
+                let request = Request::Summarise {
+                    include_outdated: false,
+                };
                 view.set_page(request.owning_pane(), window, cx);
                 let approval = MaintenanceApproval {
                     request: request.clone(),
@@ -3624,7 +3725,9 @@ mod tests {
     #[test]
     fn bulk_summary_confirmation_discloses_due_recordings_and_remote_search_input() {
         let spec = preview_spec(
-            &Request::Summarise,
+            &Request::Summarise {
+                include_outdated: false,
+            },
             &json!({
                 "dry_run": true,
                 "meetings": 3,
@@ -3665,10 +3768,280 @@ mod tests {
         );
         assert!(
             preview_spec(
-                &Request::Summarise,
+                &Request::Summarise {
+                    include_outdated: false,
+                },
                 &json!({ "dry_run": true, "meetings": 3 })
             )
             .is_err()
         );
+    }
+
+    #[gpui::test]
+    fn f33_include_outdated_checkbox_flows_through_preview_disclosure_and_apply(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::tests::TestCli;
+        use crate::ui::a11y_tree::draw_and_read;
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("commands");
+        let preview_file = dir.path().join("preview.json");
+        let retention = json!({
+            "dry_run": true, "policy": "keep", "recordings": 0, "bytes": 0,
+            "kept_for_live_jobs": 0, "kept_for_live_jobs_bytes": 0,
+            "enrollment_files_removed": 0, "leftovers_removed": 0,
+            "due_dates_updated": 0, "unreadable": 0, "unreadable_people": 0,
+            "unreadable_jobs": 0,
+        });
+        let make_preview = |scope: &str, missing: u64, replacing: u64, token: &str| {
+            json!({
+                "dry_run": true,
+                "scope": scope,
+                "meetings": missing + replacing,
+                "missing": missing,
+                "replacing": replacing,
+                "summary_providers": ["Example Summary"],
+                "provider_confirmation": "summary-approved",
+                "preview_confirmation": token,
+                "after_save": {
+                    "remote_search_provider": null,
+                    "search_confirmation": "search-approved",
+                    "retention": retention,
+                },
+            })
+        };
+        std::fs::write(
+            &preview_file,
+            make_preview("missing_and_outdated", 1, 2, "outdated-token").to_string(),
+        )
+        .unwrap();
+
+        let cli = TestCli::fake({
+            let log = log.clone();
+            let preview_file = preview_file.clone();
+            move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log, &full);
+                if full.contains("--dry-run") {
+                    let bytes = std::fs::read(&preview_file).unwrap();
+                    crate::test_support::cli_result_raw(0, &bytes)
+                } else {
+                    // Include-outdated execution omits skipped_existing.
+                    Ok(json!({
+                        "status": "complete",
+                        "enriched": [{}, {}, {}],
+                        "queued": [],
+                        "failed": [],
+                    }))
+                }
+            }
+        });
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                ..Default::default()
+            },
+        );
+        let (_, view, visual) =
+            super::super::tests::settings_root_window_with(cx, dir.path(), config, cli);
+        visual.simulate_resize(gpui::size(px(960.), px(1200.)));
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::SummariesAndAi, window, cx);
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        // Default is missing-only (unchecked).
+        assert!(!view.read_with(visual, |v, _| v.maintenance.include_outdated_summaries));
+        assert!(
+            Request::Summarise {
+                include_outdated: false
+            }
+            .preview_args()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--missing-only")
+        );
+        assert!(
+            Request::Summarise {
+                include_outdated: true
+            }
+            .preview_args()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--include-outdated")
+        );
+        assert!(
+            !Request::Summarise {
+                include_outdated: true
+            }
+            .preview_args()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--missing-only")
+        );
+
+        // Toggle "Include outdated summaries" via the UI checkbox.
+        let checkbox = visual
+            .debug_bounds("settings-batch-summary-include-outdated")
+            .expect("include-outdated checkbox");
+        visual.simulate_click(checkbox.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(view.read_with(visual, |v, _| v.maintenance.include_outdated_summaries));
+
+        // Request preview -> runs enrich --all --include-outdated --dry-run and
+        // discloses library-wide scope, replacement count, and manual action edits.
+        view.update_in(visual, |view, window, cx| {
+            let include_outdated = view.maintenance.include_outdated_summaries;
+            view.request_maintenance(Request::Summarise { include_outdated }, window, cx);
+        });
+        visual.run_until_parked();
+        draw(visual);
+        let (dialog_text, stays_text) = visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            let stays = tree.read(tree.find("settings-summary-stays")).1.to_owned();
+            let dialog = tree
+                .nodes
+                .into_iter()
+                .find(|node| node.role == "AlertDialog")
+                .expect("bulk summary confirmation dialog")
+                .description;
+            (dialog, stays)
+        });
+        assert!(dialog_text.contains("whole library"), "{dialog_text}");
+        assert!(
+            dialog_text.contains("2 meetings with an outdated summary that will be replaced"),
+            "{dialog_text}"
+        );
+        assert!(
+            stays_text.contains("manual edits to action items"),
+            "{stays_text}"
+        );
+        assert!(
+            !stays_text.contains("ecordings"),
+            "stays must not claim recordings stay: {stays_text}"
+        );
+
+        // Confirm -> refreshes preview, then applies without --missing-only and with --expect-preview.
+        click(visual, "settings-operation-accept", Role::Button);
+        let commands = std::fs::read_to_string(&log).unwrap();
+        let preview_lines: Vec<_> = commands
+            .lines()
+            .filter(|line| line.contains("enrich") && line.contains("--dry-run"))
+            .collect();
+        let apply_lines: Vec<_> = commands
+            .lines()
+            .filter(|line| line.contains("enrich") && line.contains("--yes"))
+            .collect();
+        assert_eq!(preview_lines.len(), 2, "{commands}");
+        assert!(
+            preview_lines
+                .iter()
+                .all(|l| l.contains("--include-outdated") && !l.contains("--missing-only")),
+            "{commands}"
+        );
+        assert_eq!(apply_lines.len(), 1, "{commands}");
+        assert!(
+            apply_lines[0].contains("--include-outdated")
+                && !apply_lines[0].contains("--missing-only"),
+            "{commands}"
+        );
+        assert!(
+            apply_lines[0].contains("--expect-preview outdated-token"),
+            "{commands}"
+        );
+        view.read_with(visual, |view, _| {
+            assert_eq!(
+                view.maintenance.feedback[&Summarise].render_in(Locale::EnUs, Summarise),
+                vec![(
+                    StatusKind::Done,
+                    "Summarized 3 · Queued 0 · Failed 0.".into()
+                )]
+            );
+        });
+
+        // Toggling the checkbox clears prior batch feedback; reopening the
+        // BulkSummaries shortcut resets the checkbox back to missing-only.
+        let checkbox = visual
+            .debug_bounds("settings-batch-summary-include-outdated")
+            .expect("include-outdated checkbox");
+        visual.simulate_click(checkbox.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(!view.maintenance.include_outdated_summaries);
+            assert!(!view.maintenance.feedback.contains_key(&Summarise));
+        });
+        view.update_in(visual, |view, window, cx| {
+            view.maintenance.include_outdated_summaries = true;
+            view.focus_summary_section(
+                crate::state::SummarySettingsSection::BulkSummaries,
+                window,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert!(!view.read_with(visual, |v, _| v.maintenance.include_outdated_summaries));
+
+        // Outdated-only preview disclosure and scope mismatch guards.
+        let outdated_only = preview_spec(
+            &Request::Summarise {
+                include_outdated: true,
+            },
+            &make_preview("missing_and_outdated", 0, 4, "t2"),
+        )
+        .unwrap();
+        assert!(outdated_only.changes[0].1.contains(
+            "4 meetings across the whole library with an outdated summary that will be replaced"
+        ));
+        assert!(
+            preview_spec(
+                &Request::Summarise {
+                    include_outdated: true,
+                },
+                &make_preview("missing_only", 2, 0, "wrong-scope"),
+            )
+            .is_err()
+        );
+        assert!(
+            preview_spec(
+                &Request::Summarise {
+                    include_outdated: false,
+                },
+                &make_preview("missing_and_outdated", 1, 1, "wrong-scope"),
+            )
+            .is_err()
+        );
+
+        // Zero-match include-outdated notice distinguishes itself from missing-only.
+        std::fs::write(
+            &preview_file,
+            make_preview("missing_and_outdated", 0, 0, "empty").to_string(),
+        )
+        .unwrap();
+        view.update_in(visual, |view, window, cx| {
+            view.request_maintenance(
+                Request::Summarise {
+                    include_outdated: true,
+                },
+                window,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert_eq!(
+                view.maintenance.feedback[&Summarise].render_in(Locale::EnUs, Summarise),
+                vec![(
+                    StatusKind::Info,
+                    t_in(Locale::EnUs, Key::MaintenanceNoSummaryOrOutdated).to_owned()
+                )]
+            );
+        });
     }
 }

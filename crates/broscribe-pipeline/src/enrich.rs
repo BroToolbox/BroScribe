@@ -135,6 +135,8 @@ pub struct EnrichJobInput {
     pub auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_confirmation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_confirmation: Option<String>,
 }
 
 impl EnrichJobInput {
@@ -177,32 +179,105 @@ pub fn effective_instructions(job: Option<&str>, config: &Config) -> Result<Opti
     Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
-/// The template a summary follows: the job's own (`""`: the Standard
-/// summary), else the saved default `[enrichment] default_template`, read
-/// when the job starts. A template that cannot be loaded (deleted since it
-/// was chosen) yields `None` and a note saying the Standard summary was
-/// used instead; a run never fails for it.
-pub fn effective_template(
+/// Resolved summary template snapshot captured at preview/admission/queue time
+/// so execution enforces the exact template definition the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSnapshot {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub digest: String,
+}
+
+impl TemplateSnapshot {
+    /// Explicit template choice to pass downstream (`""` pins the Standard
+    /// summary even if `[enrichment] default_template` changes later).
+    pub fn pinned_choice(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+}
+
+enum ResolvedTemplate<'a> {
+    Standard,
+    Loaded(Template),
+    Unavailable(&'a str, Error),
+}
+
+impl<'a> ResolvedTemplate<'a> {
+    fn load(job: Option<&'a str>, config: &'a Config, data_dir: &Path) -> Self {
+        let Some(id) = job
+            .or(config.enrichment.default_template.as_deref())
+            .filter(|id| !id.is_empty())
+        else {
+            return Self::Standard;
+        };
+        match templates::get(data_dir, id) {
+            Ok(template) => Self::Loaded(template),
+            Err(error) => Self::Unavailable(id, error),
+        }
+    }
+
+    fn digest(&self) -> Result<String> {
+        let state = match self {
+            Self::Standard => serde_json::json!({ "kind": "standard" }),
+            Self::Loaded(template) => serde_json::json!({
+                "kind": "template",
+                "id": template.id,
+                "name": template.name,
+                "description": template.description,
+                "body": template.body,
+            }),
+            Self::Unavailable(id, error) => serde_json::json!({
+                "kind": "unavailable",
+                "id": id,
+                "code": error.code(),
+            }),
+        };
+        broscribe_core::confirmation::digest(&state)
+    }
+
+    fn snapshot(&self) -> Result<TemplateSnapshot> {
+        let (id, name) = match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template.id.clone()), Some(template.name.clone())),
+            // A hand-edited invalid `[enrichment] default_template` in config.toml
+            // cannot be stored in `EnrichJobInput::template` and can never load a
+            // template file, so pin the run cleanly to the Standard summary.
+            Self::Unavailable(id, _) if templates::validate_id(id).is_err() => {
+                return Self::Standard.snapshot();
+            }
+            Self::Unavailable(id, _) => (Some((*id).to_owned()), None),
+        };
+        Ok(TemplateSnapshot {
+            id,
+            name,
+            digest: self.digest()?,
+        })
+    }
+
+    fn into_effective(self) -> (Option<Template>, Option<String>) {
+        match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template), None),
+            Self::Unavailable(id, error) => (
+                None,
+                Some(format!(
+                    "template {id} is unavailable ({}): the standard summary was used",
+                    error.code()
+                )),
+            ),
+        }
+    }
+}
+
+/// Resolves the active summary template once, returning its ID, display name,
+/// and stable content digest (binding ID, name, description, and body without
+/// exposing instructions).
+pub fn resolve_template_snapshot(
     job: Option<&str>,
     config: &Config,
     data_dir: &Path,
-) -> (Option<Template>, Option<String>) {
-    let Some(id) = job
-        .or(config.enrichment.default_template.as_deref())
-        .filter(|id| !id.is_empty())
-    else {
-        return (None, None);
-    };
-    match templates::get(data_dir, id) {
-        Ok(template) => (Some(template), None),
-        Err(error) => (
-            None,
-            Some(format!(
-                "template {id} is unavailable ({}): the standard summary was used",
-                error.code()
-            )),
-        ),
-    }
+) -> Result<TemplateSnapshot> {
+    ResolvedTemplate::load(job, config, data_dir).snapshot()
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
@@ -306,6 +381,7 @@ fn import_pass(meeting_id: &MeetingId, auto: bool, confirmation: Option<&str>) -
         interactive: false,
         auto,
         provider_confirmation: confirmation.map(str::to_owned),
+        template_confirmation: None,
     }
 }
 
@@ -314,6 +390,7 @@ fn import_pass(meeting_id: &MeetingId, auto: bool, confirmation: Option<&str>) -
 /// [`EnrichJobInput`]): a finished (`done`/`failed`) job of the meeting
 /// restarts with this input; a queued or running one is `library_busy`.
 /// The caller kicks the queue.
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_enrich_request(
     tx: &mut WriteTx<'_>,
     meeting_id: &MeetingId,
@@ -322,6 +399,7 @@ pub fn enqueue_enrich_request(
     instructions: Option<&str>,
     template: Option<&str>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let input = EnrichJobInput {
         meeting_id: meeting_id.clone(),
@@ -332,6 +410,7 @@ pub fn enqueue_enrich_request(
         interactive: false,
         auto: false,
         provider_confirmation: provider_confirmation.map(str::to_owned),
+        template_confirmation: template_confirmation.map(str::to_owned),
     };
     input.check()?;
     let value = bind_generation_input(tx, meeting_id, job_input(&input)?)?;
@@ -475,6 +554,7 @@ pub fn run_enrich_job(
         lease,
         None,
         input.provider_confirmation.as_deref(),
+        input.template_confirmation.as_deref(),
         auto,
     )
     .map(QueuedRun::Ran)
@@ -490,7 +570,7 @@ pub fn parse_job_input(input: &Value) -> Result<EnrichJobInput> {
 
 /// Opens the providers `config` and `registry` (read when the job started)
 /// allow and runs [`enrich_published`] with the [`effective_instructions`]
-/// and [`effective_template`].
+/// and [`ResolvedTemplate`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
     env: &Env<'_>,
@@ -506,11 +586,29 @@ fn run_with_providers(
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
     expected: Option<&str>,
+    expected_template: Option<&str>,
     auto: AutoApproval<'_>,
 ) -> Result<EnrichOutcome> {
     check_llm_confirmation(config, registry, provider, expected, auto)?;
     let instructions = effective_instructions(instructions, config)?;
-    let (template, fallback) = effective_template(template, config, data_dir);
+    let resolved = ResolvedTemplate::load(template, config, data_dir);
+    // A template deleted after confirmation/queuing falls back safely to the
+    // built-in Standard summary with a notice (zero unapproved instructions
+    // sent); any loaded template whose definition changed (including body-only
+    // edits or recreation after deletion) is refused before contacting a
+    // provider.
+    if let Some(expected_tpl) = expected_template
+        && !matches!(resolved, ResolvedTemplate::Unavailable(_, _))
+        && resolved.digest()? != expected_tpl
+    {
+        return Err(Error::Service {
+            code: TEMPLATE_CHANGED,
+            message:
+                "The summary template changed after confirmation. Preview again before summarizing."
+                    .into(),
+        });
+    }
+    let (template, fallback) = resolved.into_effective();
     if let Some(note) = &fallback {
         env.say(format_args!("{meeting_id}: {note}"));
     }
@@ -555,6 +653,12 @@ pub enum InteractiveEnrich {
 /// A missing-summary run found a summary before reserving its job.
 pub const SUMMARY_ALREADY_EXISTS: &str = "summary_already_exists";
 
+/// A batch run found that this meeting's existing summary changed after preview.
+pub const SUMMARY_CHANGED: &str = "summary_changed";
+
+/// The resolved summary template definition changed after confirmation.
+pub const TEMPLATE_CHANGED: &str = "template_changed";
+
 /// Runs a synchronous enrichment (`enrich <meeting>`) through the meeting's
 /// queue job, so it and queued requests exclude each other: enqueues (or
 /// restarts a finished job) with `interactive: true`, claims it with a
@@ -579,7 +683,9 @@ pub fn run_enrich_interactive(
     template: Option<&str>,
     cancelled: &AtomicBool,
     missing_only: bool,
+    expected_enrichment: Option<Option<&str>>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
     retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<InteractiveEnrich> {
@@ -591,7 +697,9 @@ pub fn run_enrich_interactive(
         instructions,
         template,
         missing_only,
+        expected_enrichment,
         provider_confirmation,
+        template_confirmation,
         retention_confirmation,
         check,
     )?;
@@ -614,6 +722,7 @@ pub fn run_enrich_interactive(
             Some(lease),
             Some(cancelled),
             provider_confirmation,
+            template_confirmation,
             AutoApproval::Manual,
         )
     })?;
@@ -633,7 +742,9 @@ fn reserve_interactive(
     instructions: Option<&str>,
     template: Option<&str>,
     missing_only: bool,
+    expected_enrichment: Option<Option<&str>>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
     retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<JobId> {
@@ -647,6 +758,7 @@ fn reserve_interactive(
         interactive: true,
         auto: false,
         provider_confirmation: provider_confirmation.map(str::to_owned),
+        template_confirmation: template_confirmation.map(str::to_owned),
     };
     input.check()?;
     let value = job_input(&input)?;
@@ -657,6 +769,27 @@ fn reserve_interactive(
                 code: SUMMARY_ALREADY_EXISTS,
                 message: "This meeting already has a summary.".into(),
             });
+        }
+        if let Some(expected) = expected_enrichment {
+            let current_digest = current
+                .enrichment
+                .as_ref()
+                .map(broscribe_core::confirmation::digest)
+                .transpose()?;
+            if current_digest.as_deref() != expected {
+                if current.enrichment.is_some()
+                    && !broscribe_core::ops::enrichment_is_stale(&current)
+                {
+                    return Err(Error::Service {
+                        code: SUMMARY_ALREADY_EXISTS,
+                        message: "This meeting already has an up-to-date summary.".into(),
+                    });
+                }
+                return Err(Error::Service {
+                    code: SUMMARY_CHANGED,
+                    message: "This meeting's summary changed after the preview.".into(),
+                });
+            }
         }
         let mut value = with_revision(revision, value)?;
         if let Some(retention) = retention_confirmation {
@@ -686,7 +819,9 @@ fn reserve_current(
         instructions,
         None,
         missing_only,
+        None,
         provider_confirmation,
+        None,
         None,
         || Ok(()),
     )
@@ -1006,7 +1141,7 @@ pub fn open_llm_providers_at(
 
 /// Enriches one meeting with `providers` (in fallback order) and the user's
 /// `instructions` and `template` (already resolved, see
-/// [`effective_instructions`] and [`effective_template`]).
+/// [`effective_instructions`] and [`ResolvedTemplate`]).
 /// Inference runs outside the lock; the result is committed through
 /// [`publish`] in one short write that re-reads the meeting and preserves
 /// what the user set meanwhile. Stops with `interrupted` once `cancelled`
@@ -3550,33 +3685,41 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         let name = |t: Option<Template>| t.map(|t| t.id);
+        let resolve = |job: Option<&str>, cfg: &Config| {
+            ResolvedTemplate::load(job, cfg, dir.path()).into_effective()
+        };
         // No default: the standard summary, silently.
-        assert_eq!(effective_template(None, &config, dir.path()), (None, None));
+        assert_eq!(resolve(None, &config), (None, None));
         config.enrichment.default_template = Some("meeting-notes".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!(name(template), Some("meeting-notes".into()));
         assert_eq!(note, None);
         // The job's own wins; an empty one is the standard summary.
-        let (template, _) = effective_template(Some("bant"), &config, dir.path());
+        let (template, _) = resolve(Some("bant"), &config);
         assert_eq!(name(template), Some("bant".into()));
-        assert_eq!(
-            effective_template(Some(""), &config, dir.path()),
-            (None, None)
-        );
+        assert_eq!(resolve(Some(""), &config), (None, None));
         // A template deleted since it was chosen: the standard summary and a
         // note, never an error.
-        let (template, note) = effective_template(Some("gone"), &config, dir.path());
+        let (template, note) = resolve(Some("gone"), &config);
         assert_eq!(template, None);
         assert!(note.unwrap().contains("template gone is unavailable"));
         config.enrichment.default_template = Some("gone".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!((template, note.is_some()), (None, true));
+        // A hand-edited invalid default_template in config.toml pins cleanly to
+        // Standard instead of failing EnrichJobInput::check with invalid_input.
+        let standard = resolve_template_snapshot(Some(""), &config, dir.path()).unwrap();
+        config.enrichment.default_template = Some("Weekly Notes".into());
+        let invalid_default = resolve_template_snapshot(None, &config, dir.path()).unwrap();
+        assert_eq!(invalid_default.id, None);
+        assert_eq!(invalid_default.pinned_choice(), "");
+        assert_eq!(invalid_default.digest, standard.digest);
         // The choice travels in the job input; an invalid ID is refused.
         let fx = Fixture::new();
         let id = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some(""), None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some(""), None, None))
             .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["template"], "");
@@ -3586,7 +3729,9 @@ pub(crate) mod tests {
         );
         let err = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some("Not An Id"), None))
+            .write(|tx| {
+                enqueue_enrich_request(tx, &id, None, None, None, Some("Not An Id"), None, None)
+            })
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         // Jobs queued before templates existed have no choice.
@@ -3625,7 +3770,16 @@ pub(crate) mod tests {
             let job = fx
                 .lib
                 .write(|tx| {
-                    enqueue_enrich_request(tx, &id, None, None, None, choice, Some(&confirmation))
+                    enqueue_enrich_request(
+                        tx,
+                        &id,
+                        None,
+                        None,
+                        None,
+                        choice,
+                        Some(&confirmation),
+                        None,
+                    )
                 })
                 .unwrap();
             if let Some(hook) = before_run {
@@ -3734,7 +3888,7 @@ pub(crate) mod tests {
         let id = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some(""), None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some(""), None, None, None))
             .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["instructions"], "");
@@ -3744,7 +3898,9 @@ pub(crate) mod tests {
         );
         let err = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some("\u{7}"), None, None))
+            .write(|tx| {
+                enqueue_enrich_request(tx, &id, None, None, Some("\u{7}"), None, None, None)
+            })
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         // Automatic runs are marked so `[templates] auto` may follow them.
@@ -4042,7 +4198,16 @@ pub(crate) mod tests {
             .lib
             .write(|tx| {
                 let local = Some("openai-http");
-                enqueue_enrich_request(tx, &meeting, local, None, instructions, None, Some("asked"))
+                enqueue_enrich_request(
+                    tx,
+                    &meeting,
+                    local,
+                    None,
+                    instructions,
+                    None,
+                    Some("asked"),
+                    None,
+                )
             })
             .unwrap();
         let asked = queue.get(&asked).unwrap();
@@ -4859,6 +5024,75 @@ endpoint = "chat/completions"
         assert_eq!(skipped.code(), SUMMARY_ALREADY_EXISTS);
         assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
 
+        // An include-outdated batch bound to an existing summary digest returns
+        // SUMMARY_ALREADY_EXISTS when a fresh (non-stale) summary is now saved,
+        // and SUMMARY_CHANGED when a stale summary was edited after preview.
+        let revision = TranscriptRevision::capture(&fx.lib.load_meeting(&id).unwrap()).unwrap();
+        let stale_digest =
+            broscribe_core::confirmation::digest(&"synthetic-older-summary").unwrap();
+        let already_fresh = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Some(stale_digest.as_str())),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(already_fresh.code(), SUMMARY_ALREADY_EXISTS);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
+        let worker_won = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(worker_won.code(), SUMMARY_ALREADY_EXISTS);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
+        // Mark the existing summary stale, then check digest drift returns SUMMARY_CHANGED
+        // (a per-meeting failure that does not abort the rest of the batch).
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.load_meeting(&id)?;
+                m.enrichment.as_mut().unwrap().stale = true;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        let stale_changed = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Some(stale_digest.as_str())),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(stale_changed.code(), SUMMARY_CHANGED);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
         // A worker claims between the enqueue and the claim: reported queued.
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let worker = queue
@@ -4876,7 +5110,7 @@ endpoint = "chat/completions"
         assert_eq!(busy.code(), "library_busy");
         let busy = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap_err();
         assert_eq!(busy.code(), "library_busy");
         worker
@@ -4888,7 +5122,16 @@ endpoint = "chat/completions"
         let queued = fx
             .lib
             .write(|tx| {
-                enqueue_enrich_request(tx, &id, Some("fake"), Some("model-x"), None, None, None)
+                enqueue_enrich_request(
+                    tx,
+                    &id,
+                    Some("fake"),
+                    Some("model-x"),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             })
             .unwrap();
         let input = queue.get(&queued).unwrap().input;
@@ -4960,7 +5203,7 @@ endpoint = "chat/completions"
         // Nor does a later automatic enqueue revive it as a retry… only an
         // explicit request does.
         fx.lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap();
         assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
     }
@@ -4973,7 +5216,7 @@ endpoint = "chat/completions"
             let err = fx
                 .lib
                 .write(|tx| {
-                    enqueue_enrich_request(tx, &id, provider, Some(model), None, None, None)
+                    enqueue_enrich_request(tx, &id, provider, Some(model), None, None, None, None)
                 })
                 .unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{model}");
@@ -6260,5 +6503,69 @@ endpoint = "chat/completions"
             prefs_end1 > 1_000,
             "static prefix includes rules and preferences"
         );
+    }
+
+    #[test]
+    fn f33_body_only_template_edit_after_queuing_is_refused_without_sending() {
+        use broscribe_core::queue::Queue;
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        templates::save_user(&fx.input, "weekly", "Weekly focus", "", "Original body.").unwrap();
+
+        let (base_url, calls) = serve_chat_counted(&reply("{{S2}} writes notes", "S2", &[]));
+
+        let mut config = Config::default();
+        let mut provider = consented_http();
+        provider.base_url = Some(base_url);
+        config.providers.insert("openai-http".into(), provider);
+        config.enrichment.default_template = Some("weekly".into());
+        config.save(&fx.input).unwrap();
+
+        let registry = ProviderRegistry::load(&fx.input).unwrap();
+        let (_, provider_conf) = llm_confirmation(&config, &registry, None).unwrap();
+        let tpl_conf = resolve_template_snapshot(None, &config, &fx.input)
+            .unwrap()
+            .digest;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich_request(
+                    tx,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&provider_conf),
+                    Some(&tpl_conf),
+                )
+            })
+            .unwrap();
+
+        // Body-only edit: keep template ID and name identical.
+        templates::save_user(
+            &fx.input,
+            "weekly",
+            "Weekly focus",
+            "",
+            "Modified instructions.",
+        )
+        .unwrap();
+
+        let probe = FakeProcessProbe::new(std::process::id());
+        let lease = queue.claim(&fx.lib, &job, &probe).unwrap().unwrap();
+        let input = lease.claimed_job().input.clone();
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let err = run_enrich_job(&fx.env(), &input, &fx.input, &secrets, Some(&lease)).unwrap_err();
+        assert_eq!(err.code(), TEMPLATE_CHANGED, "{err}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "provider must not be contacted after a body-only template edit"
+        );
+        lease.release(&fx.lib).unwrap();
     }
 }

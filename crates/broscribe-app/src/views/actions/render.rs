@@ -45,7 +45,10 @@ impl gpui::Render for ActionsView {
             })
             .child(self.filters_bar(cx))
             .when(
-                self.read.is_some() || self.read_error.is_some() || self.outcome.is_some(),
+                self.read.is_some()
+                    || self.read_error.is_some()
+                    || self.outcome.is_some()
+                    || self.copy_notice.is_some(),
                 |page| page.child(self.feedback(cx)),
             )
             .when_some(self.results.as_ref(), |page, r| {
@@ -151,17 +154,18 @@ impl ActionsView {
         let t = |key| i18n::t(key, cx);
         let catalog = self.results.as_ref().map(|r| &r.catalog);
         let actions = self.pane == Pane::Actions;
+        let can_copy = self.can_copy_list();
         let tabs = kit::tabs(
             "actions-tabs",
             t(Key::ActionsRegion),
             [t(Key::NavActions).into(), t(Key::ActionsDecisions).into()],
             self.pane.slot(),
             cx.listener(|this, index: &usize, _, cx| {
-                this.pane = if *index == 0 {
+                this.set_pane(if *index == 0 {
                     Pane::Actions
                 } else {
                     Pane::Decisions
-                };
+                });
                 cx.notify();
             }),
             cx,
@@ -307,6 +311,20 @@ impl ActionsView {
                             this.advanced = !this.advanced;
                             cx.notify();
                         },
+                    ))
+                    .child(kit::focus_target(
+                        kit::design_button(
+                            "actions-copy-list",
+                            t(Key::ActionsCopyList),
+                            ActionStyle {
+                                size: ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            Self::copy_list,
+                        )
+                        .debug_selector(|| "actions-copy-list".into())
+                        .disabled(!can_copy),
                     ))
                     .when(filtered, |bar| {
                         bar.child(caption_link(
@@ -508,6 +526,21 @@ impl ActionsView {
                         )
                         .into_any_element(),
                     ),
+                    cx,
+                ))
+            })
+            .when_some(self.copy_notice, |el, (pane, count)| {
+                let key = if pane == Pane::Actions {
+                    PluralKey::ActionsCopiedActions
+                } else {
+                    PluralKey::ActionsCopiedDecisions
+                };
+                el.child(kit::notice_line(
+                    "actions-copy-status",
+                    StatusKind::Done,
+                    i18n::plural_in(self.locale, key, count as u64),
+                    "",
+                    None,
                     cx,
                 ))
             })
