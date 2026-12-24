@@ -408,11 +408,7 @@ impl SettingsView {
                 let (kind, text) = match result {
                     MicResult::Pinned(name) => (
                         StatusKind::Done,
-                        i18n::fmt_in(
-                            locale,
-                            Key::SettingsRecordingMicPinned,
-                            &[("name", name)],
-                        ),
+                        i18n::fmt_in(locale, Key::SettingsRecordingMicPinned, &[("name", name)]),
                     ),
                     MicResult::DefaultSaved => (
                         StatusKind::Done,
