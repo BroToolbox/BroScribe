@@ -285,12 +285,13 @@ fn can_use_for_dictation(config: &Config, entry: &ProviderEntry) -> bool {
 }
 
 /// Enables `id` with recorded consent, keeping an earlier consent time;
-/// `true` when that is new. The text just accepted names the Word list.
-fn grant_consent(config: &mut Config, id: &str) -> bool {
+/// `true` when that is new. Only the text for an `llm` provider names the
+/// Word list ([`ProviderEntry::consent_text`]).
+fn grant_consent(config: &mut Config, id: &str, purpose: ProviderPurpose) -> bool {
     let pc = config.providers.entry(id.to_owned()).or_default();
     let changed = !pc.is_consented();
     pc.enabled = true;
-    pc.word_list = true;
+    pc.word_list = purpose == ProviderPurpose::Llm;
     if changed {
         pc.consented_at = Some(schema::now());
     }
@@ -356,7 +357,7 @@ pub(super) fn enable(
         if let Some(origin) = &consent_origin {
             check_http_origin(c, id, origin)?;
         }
-        Ok(grant_consent(c, id))
+        Ok(grant_consent(c, id, entry.purpose))
     })?;
     if changed && can_use_for_dictation(&config, entry) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
@@ -948,7 +949,10 @@ mod tests {
         assert!(Config::load(&data).unwrap().provider(id).is_none());
 
         // Older versions could leave consent and a secret without a URL.
-        Config::update(&data, |config| Ok(grant_consent(config, id))).unwrap();
+        Config::update(&data, |config| {
+            Ok(grant_consent(config, id, ProviderPurpose::Llm))
+        })
+        .unwrap();
         secrets.set(&account, KEY).unwrap();
         let configure = [
             "providers",
@@ -992,7 +996,11 @@ mod tests {
         let typo_arg = typo.to_str().unwrap();
         // What the app saved before these commands ran.
         let mut meanwhile = Config::default();
-        assert!(grant_consent(&mut meanwhile, "codex-cli"));
+        assert!(grant_consent(
+            &mut meanwhile,
+            "codex-cli",
+            ProviderPurpose::Llm
+        ));
         meanwhile.profile.llm = vec!["codex-cli".into()];
         meanwhile.save(&data).unwrap();
 
@@ -1079,7 +1087,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let deps = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
         let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
-        Config::update(&data, |config| Ok(grant_consent(config, "gemini-cli"))).unwrap();
+        Config::update(&data, |config| {
+            Ok(grant_consent(config, "gemini-cli", ProviderPurpose::Llm))
+        })
+        .unwrap();
         let (code, v) = run_json(&deps, &["providers", "disable", "gemini-cli"]);
         assert_eq!(code, 0, "{v}");
         // No row stays behind that could only be turned off.

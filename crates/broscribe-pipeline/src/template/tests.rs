@@ -790,6 +790,36 @@ fn long_templates_reduce_in_bounded_levels_and_publish_the_document() {
     assert_eq!(out.attempts.len(), 13);
 }
 
+/// What a provider wrote with the Word list is as private as the list.
+#[test]
+fn notes_made_with_the_word_list_never_reach_a_provider_without_it() {
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, long_segments(2));
+    let template = builtin(&fx, "meddic");
+    for listed in [true, false] {
+        // The first one writes the notes of both parts, then stops answering.
+        let mut first = FakeLlm::new("first");
+        if listed {
+            first = first.with_word_list();
+        }
+        let second = FakeLlm::new("second");
+        for _ in 0..2 {
+            first.push_reply(md("- Zylophor was discussed"));
+        }
+        for _ in 0..3 {
+            second.push_reply(md("- Something was discussed"));
+        }
+        let env = fx.env();
+        let providers: [&dyn LlmProvider; 2] = [&first, &second];
+        let out = run_template(&env, &providers, &id, &template, None, DEFAULT_TIMEOUT).unwrap();
+        assert_eq!((out.provider.as_str(), first.calls()), ("second", 4));
+        let sent = second.prompts();
+        assert_eq!(sent.len(), if listed { 3 } else { 1 });
+        let told = sent.iter().any(|prompt| prompt.contains("Zylophor"));
+        assert_eq!(told, !listed);
+    }
+}
+
 #[test]
 fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
     struct CancelOnSpan<'a> {

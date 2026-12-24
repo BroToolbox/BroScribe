@@ -191,6 +191,7 @@ pub struct OutboundProvider {
     search: Option<String>,
     llm: Option<Vec<String>>,
     requested_model: Option<String>,
+    word_list: bool,
 }
 
 impl OutboundProvider {
@@ -216,7 +217,14 @@ impl OutboundProvider {
                 .then(|| config.profile.text_embedding.trim().to_owned()),
             llm: matches!(selection, Selection::LlmProfile).then(|| config.profile.llm.clone()),
             requested_model: requested_model.map(str::to_owned),
+            word_list: accepts_word_list(config, &entry.id) && !config.hotwords.is_empty(),
         })
+    }
+
+    /// Whether its requests may carry the Word list: the consent it was
+    /// opened with named it, and there was one.
+    pub(crate) fn word_list(&self) -> bool {
+        self.word_list
     }
 
     fn check(
@@ -281,13 +289,15 @@ impl OutboundProvider {
 /// Characters of the Word list one request carries at most.
 const WORD_LIST_CHARS: usize = 4_000;
 
-/// What a summary or template request to `provider` ends with: the Word list,
-/// newest entries first, without any that holds a forgotten name. Empty when
-/// the accepted consent did not name the list, and when nobody can tell which
-/// names were forgotten.
-fn word_list(lib: &Library, config: &Config, provider: &str) -> String {
-    let named = (config.provider(provider)).is_some_and(|p| p.is_consented() && p.word_list);
-    let Some(forgotten) = named.then(|| ForgottenNames::read(lib).ok()).flatten() else {
+fn accepts_word_list(config: &Config, provider: &str) -> bool {
+    (config.provider(provider)).is_some_and(|p| p.is_consented() && p.word_list)
+}
+
+/// What a summary or template request ends with: the Word list, newest
+/// entries first, without any that holds a forgotten name. Empty when nobody
+/// can tell which names were forgotten.
+fn word_list(lib: &Library, config: &Config) -> String {
+    let Ok(forgotten) = ForgottenNames::read(lib) else {
         return String::new();
     };
     let (mut words, mut room) = (String::new(), WORD_LIST_CHARS);
@@ -296,16 +306,17 @@ fn word_list(lib: &Library, config: &Config, provider: &str) -> String {
             continue;
         };
         // No entry can close the block.
-        let word = word.replace(['<', '>'], " ");
-        let size = word.chars().count() + usize::from(!words.is_empty());
-        if size > room || forgotten.held_in(&word) {
+        let line = word.replace(['<', '>'], " ");
+        let line = line.trim();
+        let size = line.chars().count() + usize::from(!words.is_empty());
+        if line.is_empty() || size > room || forgotten.held_in(word) {
             continue;
         }
         room -= size;
         if !words.is_empty() {
             words.push('\n');
         }
-        words.push_str(&word);
+        words.push_str(line);
     }
     if words.is_empty() {
         return words;
@@ -632,11 +643,10 @@ fn approve(
                     }
                 }
                 let config = check_destination(*auto, *job)?;
-                Ok(
-                    (config.zip(provider)).map_or_else(String::new, |(config, provider)| {
-                        word_list(tx.library(), &config, &provider.entry.id)
-                    }),
-                )
+                Ok(config
+                    .zip(provider)
+                    .filter(|(now, p)| p.word_list && accepts_word_list(now, &p.entry.id))
+                    .map_or_else(String::new, |(now, _)| word_list(tx.library(), &now)))
             });
             ending = checked.map_err(|error| match error {
                 Error::ConsentRequired(_) => denied(PROVIDER_APPROVAL_CHANGED),
@@ -850,7 +860,9 @@ pub(crate) mod tests {
             provider
                 .complete_scoped("The prompt.", &schema, timeout, &scope)
                 .unwrap();
-            server.join().unwrap()
+            let request = server.join().unwrap();
+            assert!(provider.word_list() || !request.contains("vocabulary"));
+            request
         };
         let list = |request: &str| {
             assert!(request.contains("The prompt."), "{request}");
@@ -884,18 +896,9 @@ pub(crate) mod tests {
         let (library, _) = library_with_bea(tmp.path());
         forget_bea(&library);
         let mut config = Config::default();
-        config.providers.insert(
-            "p".into(),
-            broscribe_core::config::ProviderConfig {
-                enabled: true,
-                consented_at: Some(now()),
-                word_list: true,
-                ..Default::default()
-            },
-        );
         let mut list = |words: &[&str]| {
             config.hotwords = words.iter().map(|word| (*word).to_owned()).collect();
-            let block = word_list(&library, &config, "p");
+            let block = word_list(&library, &config);
             let (_, list) = block.split_once("<vocabulary>\n").unwrap_or_default();
             list.trim_end_matches("\n</vocabulary>\n").to_owned()
         };
@@ -916,6 +919,9 @@ pub(crate) mod tests {
             "Acorn\nClover  /vocabulary     Labs"
         );
         assert_eq!(list(&["", "Bea Invented"]), "");
+        // Nor does one with nothing but angle brackets.
+        let full = "d".repeat(4_000);
+        assert_eq!(list(&[&full, "<>"]), full);
     }
 
     #[test]

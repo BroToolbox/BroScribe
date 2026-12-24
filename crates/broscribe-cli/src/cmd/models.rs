@@ -748,10 +748,13 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             cancel_on_stdin_eof,
         } => {
             let entry = registry.require(&id)?;
+            if !supports_this_platform(entry) {
+                return Err(Error::Unsupported(format!(
+                    "{id} does not run on this system"
+                )));
+            }
             entry.check_license(allow_unverified_license)?;
-            if !entry.license_verified
-                && expect_license.is_some_and(|accepted| accepted != entry.license)
-            {
+            if expect_license.is_some_and(|accepted| accepted != entry.license) {
                 return Err(Error::Service {
                     code: "models_changed",
                     message: format!("the licence of {id} is another one now; review it first"),

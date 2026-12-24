@@ -396,6 +396,10 @@ impl LlmProvider for AgentCliProvider {
         self.model.as_deref()
     }
 
+    fn word_list(&self) -> bool {
+        (self.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
+    }
+
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
         self.call(prompt, schema, timeout, None)
     }
@@ -1026,6 +1030,7 @@ printf '{"summary":"ok"}' > "$of"
                 assert!(prompt.starts_with(SECRET), "{transport}: {prompt}");
                 let end = "\n<vocabulary>\nJuniper\n</vocabulary>\n";
                 assert!(prompt.ends_with(end), "{transport}: {prompt}");
+                assert!(provider.word_list(), "{transport}");
                 let argv = std::fs::read_to_string(log.join("argv")).unwrap();
                 assert!(!argv.contains("Juniper"), "{argv}");
             }

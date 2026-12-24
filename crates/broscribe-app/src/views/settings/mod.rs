@@ -3849,9 +3849,7 @@ impl SettingsView {
         // What each question is about: the model, its name and its licence.
         let unverified: Vec<(String, Option<String>, String)> = {
             let catalog = state.read(cx).model_catalog().read(cx);
-            let Ok(mut rows) = required_profile_models(catalog.list()) else {
-                return;
-            };
+            let mut rows = required_profile_models(catalog.list()).unwrap_or_default();
             rows.retain(|row| !row.installed());
             // Nothing to ask about a set that can't be downloaded.
             if rows.iter().any(|row| !row.platform_supported) {
@@ -7542,9 +7540,12 @@ mod tests {
         }
 
         fn list(&self, vcx: &mut gpui::VisualTestContext, license: &str, supported: bool) {
+            let fingerprint = Config::default().profile.speech_profile_fingerprint();
+            self.show(vcx, three_missing_models(&fingerprint, license, supported));
+        }
+
+        fn show(&self, vcx: &mut gpui::VisualTestContext, models: Value) {
             self.state.update(vcx, |state, cx| {
-                let fingerprint = state.config().profile.speech_profile_fingerprint();
-                let models = three_missing_models(&fingerprint, license, supported);
                 let list = parse_models_list(&models);
                 *self.listed.lock().unwrap() = models;
                 (state.model_catalog()).update(cx, |c, cx| c.set_list_for_tests(list, cx));
@@ -7575,21 +7576,44 @@ mod tests {
         page.list(vcx, "C-1", false);
         click(vcx, "transcription-download-all", Role::Button);
         refused(vcx, "Couldn't download Beech. This isn't supported here.");
-        // Another licence arrives while the question about the first is open.
+        // The list changes while the question about Clover's licence is open:
+        // another licence, another profile, a set without Clover, no set.
+        let current = Config::default().profile.speech_profile_fingerprint();
+        let mut without_clover = three_missing_models(&current, "C-1", true);
+        without_clover["profile_models"] = serde_json::json!(["beech"]);
+        let unknown = serde_json::json!({
+            "active_speech_profile": {"speech_profile_fingerprint": current},
+            "profile_models_error": "synthetic reason",
+        });
+        for (models, why) in [
+            (
+                three_missing_models(&current, "C-2", true),
+                "Couldn't download Clover. The model or its license changed",
+            ),
+            (
+                three_missing_models("another profile", "C-1", true),
+                "Couldn't download Acorn. The model or its license changed",
+            ),
+            (
+                without_clover,
+                "Couldn't download Beech. The model or its license changed",
+            ),
+            (
+                unknown,
+                "Couldn't find the models needed for transcription.",
+            ),
+        ] {
+            page.list(vcx, "C-1", true);
+            click(vcx, "transcription-download-all", Role::Button);
+            page.show(vcx, models);
+            click(vcx, "license-accept", Role::Button);
+            refused(vcx, why);
+        }
+        // Room for one model is not room for the set, and it counts where
+        // the models go.
         page.list(vcx, "C-1", true);
-        click(vcx, "transcription-download-all", Role::Button);
-        page.list(vcx, "C-2", true);
-        click(vcx, "license-accept", Role::Button);
-        refused(
-            vcx,
-            "Couldn't download Clover. The model or its license changed",
-        );
-        // Room for one model is not room for the set.
         page.view.update(vcx, |view, _| {
-            view.deps.system = Arc::new(broscribe_platform::fakes::FakeSystemInfo {
-                free_disk_bytes: 900_000_000,
-                ..Default::default()
-            });
+            view.deps.system = Arc::new(crate::test_support::ModelsVolume);
         });
         click(vcx, "transcription-download-all", Role::Button);
         click(vcx, "license-accept", Role::Button);
@@ -7600,37 +7624,43 @@ mod tests {
     fn download_all_stops_after_the_running_model_when_the_profile_changes(
         cx: &mut TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (page, vcx) = DownloadAll::open(cx, dir.path());
-        let state = page.state.clone();
-        page.list(vcx, "C-1", true);
-        vcx.update(|_, cx| {
-            let downloads = state.read(cx).model_downloads().clone();
-            downloads.update(cx, |downloads, cx| {
-                let accepted = [("clover".to_owned(), "C-1".to_owned())];
-                let system = Arc::new(broscribe_platform::fakes::FakeSystemInfo::default());
-                assert!(downloads.start_speech_profile(state.clone(), &accepted, system, cx));
+        // The command line can save another profile before the app reads it.
+        for noticed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (page, vcx) = DownloadAll::open(cx, dir.path());
+            let state = page.state.clone();
+            page.list(vcx, "C-1", true);
+            vcx.update(|_, cx| {
+                let downloads = state.read(cx).model_downloads().clone();
+                downloads.update(cx, |downloads, cx| {
+                    let accepted = [("clover".to_owned(), "C-1".to_owned())];
+                    let system = Arc::new(broscribe_platform::fakes::FakeSystemInfo::default());
+                    assert!(downloads.start_speech_profile(state.clone(), &accepted, system, cx));
+                });
             });
-        });
-        while !page.pulled("acorn") {
-            assert!(vcx.executor().tick(), "the first model was never asked for");
+            while !page.pulled("acorn") {
+                assert!(vcx.executor().tick(), "the first model was never asked for");
+            }
+            state.update(vcx, |state, cx| {
+                let mut config = state.config().clone();
+                config.profile.asr = "another-speech-model".into();
+                config.save(&state.paths().data_dir).unwrap();
+                if noticed {
+                    state.set_config(config, cx);
+                }
+            });
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.find("settings-setup-download");
+                tree.find("settings-setup-cancel");
+            });
+            vcx.run_until_parked();
+            assert!(!page.pulled("beech") && !page.pulled("clover"));
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(tree.all("settings-setup-cancel").is_empty());
+            });
         }
-        state.update(vcx, |state, cx| {
-            let mut config = state.config().clone();
-            config.profile.asr = "another-speech-model".into();
-            state.set_config(config, cx);
-        });
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            tree.find("settings-setup-download");
-            tree.find("settings-setup-cancel");
-        });
-        vcx.run_until_parked();
-        assert!(!page.pulled("beech") && !page.pulled("clover"));
-        vcx.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("settings-setup-cancel").is_empty());
-        });
     }
 
     #[gpui::test]

@@ -465,30 +465,36 @@ pub fn folded_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize
     ranges
 }
 
-/// The runs of letters and digits in `text`, with the accents that follow.
-pub fn letter_runs(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+/// What a name in `text` can start and end with: each run of letters and
+/// digits, with the accents that follow, and each other visible character.
+pub fn name_parts(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
-        match runs.last_mut() {
-            Some(run) if run.end == at && (c.is_alphanumeric() || is_combining_mark(c)) => {
-                run.end = end;
+        let letter = c.is_alphanumeric() || is_combining_mark(c);
+        match parts.last_mut() {
+            Some(part) if letter && part.end == at && is_word(&text[part.clone()]) => {
+                part.end = end;
             }
-            _ if c.is_alphanumeric() => runs.push(at..end),
+            _ if !c.is_whitespace() => parts.push(at..end),
             _ => {}
         }
     }
-    runs
+    parts
+}
+
+fn is_word(part: &str) -> bool {
+    part.starts_with(char::is_alphanumeric)
 }
 
 /// A name by its letters and digits alone, folded: "Bea-Invented" and "Bea
 /// Invented" have the same one.
 pub fn run_key(name: &str) -> String {
-    let runs: Vec<&str> = letter_runs(name)
-        .into_iter()
-        .map(|run| &name[run])
+    let words: Vec<&str> = (name_parts(name).into_iter())
+        .map(|part| &name[part])
+        .filter(|part| is_word(part))
         .collect();
-    fold_search_text(&runs.join(" "))
+    fold_search_text(&words.join(" "))
 }
 
 /// Whether `range` of `text` is not part of a longer word. As in Search, a

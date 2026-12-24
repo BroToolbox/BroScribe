@@ -634,25 +634,25 @@ pub(crate) enum PullState {
 
 /// A download can outlive the window or the language it started in.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DownloadFailure {
-    pub(crate) name: Option<String>,
-    error: CliError,
+pub(crate) enum DownloadFailure {
+    Model(Option<String>, CliError),
+    /// Nobody can tell which models the profile needs.
+    Profile(ProfileModelsError),
 }
 
 impl DownloadFailure {
     pub(crate) fn new(name: Option<&str>, error: CliError) -> Self {
-        Self {
-            name: name.map(str::to_owned),
-            error,
-        }
+        Self::Model(name.map(str::to_owned), error)
     }
 
     pub(crate) fn words_in(&self, locale: Locale) -> String {
-        let name = self
-            .name
-            .as_deref()
-            .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel));
-        download_failure_in(locale, name, &self.error)
+        match self {
+            Self::Model(name, error) => {
+                let unnamed = || i18n::t_in(locale, Key::SetupUnnamedModel);
+                download_failure_in(locale, name.as_deref().unwrap_or_else(unnamed), error)
+            }
+            Self::Profile(error) => error.text_in(locale),
+        }
     }
 }
 

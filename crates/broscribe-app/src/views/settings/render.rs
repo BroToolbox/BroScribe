@@ -90,7 +90,7 @@ impl SettingsView {
         };
         let confirmed_ready = matches_profile && catalog.list().all_profile_models_installed();
         // Why the shared download of these models ended early.
-        let stopped = (!missing.is_empty())
+        let stopped = (!confirmed_ready)
             .then(|| downloads.stopped_for_speech_profile(profile, locale))
             .flatten();
         let all_ready = confirmed_ready && !running;

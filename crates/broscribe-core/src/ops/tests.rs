@@ -2048,15 +2048,23 @@ fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
     bea.aliases = vec![
         "Jean-Luc O'Exemple".into(),
         "One Two Three Four Five Six Seven Eight Nine".into(),
+        "Sample, Mary-Ann".into(),
     ];
     let (_tmp, lib) = setup(vec![(bea, Vec::new())], Vec::new());
     let holds = |text: &str| ForgottenNames::read(&lib).unwrap().held_in(text);
     assert!(!holds("Bea Invented"), "nobody was forgotten yet");
     with_index(&lib, |tx, idx| forget_person(tx, idx, "Bea Invented")).unwrap();
-    // As versions without the letter key left it.
-    let old = tombstone_path(lib.root(), "ana exemple jr.");
-    fs::write(old, schema::now().to_rfc3339()).unwrap();
+    // As versions without the letter key left them.
+    for old in ["ana exemple jr.", "@bea_acorn"] {
+        let old = tombstone_path(lib.root(), old);
+        fs::write(old, schema::now().to_rfc3339()).unwrap();
+    }
     for text in [
+        &format!("Bea{}Invented", " ".repeat(190)),
+        "@bea_acorn",
+        "Juniper (@Bea_Acorn)!",
+        "Mary Ann Sample",
+        "Sample Mary Ann",
         "bea  invented",
         "Bea Invented's team",
         "Bea Invented\u{2019}s team",
@@ -2075,6 +2083,7 @@ fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
         "Bea Inventedly",
         "Invented Labs",
         "Ana",
+        "@bea",
     ] {
         assert!(!holds(text), "{text}");
     }

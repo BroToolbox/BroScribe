@@ -64,6 +64,11 @@ pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     /// Model requested for this provider's calls, if any (`None`: the CLI's default).
     fn model(&self) -> Option<&str>;
+    /// Whether its requests may carry the Word list, so that its replies can
+    /// hold what only that list says.
+    fn word_list(&self) -> bool {
+        false
+    }
     /// Sends `prompt` and returns the reply, already checked against `schema`,
     /// with the model the vendor reported. Errors never contain prompt or
     /// reply text, nor reported model text.

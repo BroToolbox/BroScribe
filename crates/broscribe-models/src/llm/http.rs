@@ -415,6 +415,10 @@ impl LlmProvider for OpenAiHttpProvider {
         Some(&self.http.model)
     }
 
+    fn word_list(&self) -> bool {
+        (self.http.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
+    }
+
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
         self.complete(prompt, schema, timeout, None)
     }

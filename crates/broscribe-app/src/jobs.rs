@@ -3525,6 +3525,12 @@ mod tests {
         assert!(!timed_out.from_cli);
         assert_eq!(timed_out.user_text(), tool_stopped);
         assert_eq!(timed_out.download_text_in(Locale::EnUs), tool_stopped);
+        // The sentence of `models pull`.
+        let full = "1500000000 bytes to download, 900000000 bytes free on this disk";
+        assert_eq!(
+            CliError::new("disk_low", full).download_text_in(Locale::EnUs),
+            "Not enough free space. 1.5 GB needed, 900 MB free on this disk."
+        );
         for (code, message, words) in [
             (
                 "schema",

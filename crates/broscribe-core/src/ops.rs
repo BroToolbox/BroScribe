@@ -5092,6 +5092,12 @@ fn name_keys(name: &str) -> [String; 3] {
     ]
 }
 
+/// The keys that find a name whatever stands between its words, as written
+/// and with "Last, First" turned round.
+fn run_keys(name: &str) -> [String; 2] {
+    [name, &names::normalize_name(name)].map(names::run_key)
+}
+
 /// The names and aliases of everyone who was forgotten in a library, as the
 /// digests that name their tombstones.
 pub struct ForgottenNames(HashSet<std::ffi::OsString>);
@@ -5109,21 +5115,20 @@ impl ForgottenNames {
             return false;
         }
         let forgotten = |name: &str| {
-            (name_keys(name).into_iter().chain([names::run_key(name)]))
+            (name_keys(name).into_iter().chain(run_keys(name)))
                 .any(|key| self.0.contains(std::ffi::OsStr::new(&key_digest(&key))))
         };
-        let runs = names::letter_runs(text);
-        runs.iter().enumerate().any(|(i, first)| {
-            runs[i..]
-                .iter()
-                .map(|last| first.start..last.end)
-                .take_while(|name| text[name.clone()].chars().count() <= names::NAME_MAX_CHARS)
-                .any(|name| {
-                    // Older tombstones know "Bea Invented Jr." only by its dot.
-                    let dot = text[name.end..].starts_with('.');
-                    forgotten(&text[name.clone()])
-                        || dot && forgotten(&text[name.start..name.end + 1])
+        // Older tombstones know "Bea Invented Jr." and "@bea" only by their
+        // signs. A name has a limit; the space between its words has none.
+        let parts = names::name_parts(text);
+        parts.iter().enumerate().any(|(i, first)| {
+            let mut size = 0;
+            (parts[i..].iter())
+                .take_while(|part| {
+                    size += text[(*part).clone()].chars().count();
+                    size <= names::NAME_MAX_CHARS
                 })
+                .any(|last| forgotten(&text[first.start..last.end]))
         })
     }
 }
@@ -6934,7 +6939,9 @@ impl HintKeys {
             .chain(
                 self.names
                     .iter()
-                    .flat_map(|name| [names::folded_name(name), names::run_key(name)])
+                    .flat_map(|name| {
+                        std::iter::once(names::folded_name(name)).chain(run_keys(name))
+                    })
                     .filter(|name| !name.is_empty())
                     .map(|name| key_digest(&name)),
             )

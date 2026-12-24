@@ -1067,7 +1067,7 @@ fn enrich_published(
     let schema = enrichment_schema();
     let check = |v: &Value| check_enrichment(v, &ctx);
     // A failure after an interruption is the interruption.
-    let complete = |prompt: &str| {
+    let complete = |providers: &[&dyn LlmProvider], prompt: &str| {
         go_on()?;
         complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
             .map_err(|e| go_on().err().unwrap_or(e))
@@ -1094,54 +1094,35 @@ fn enrich_published(
             template_body,
             &day,
         );
-        go_on()?;
-        complete(&prompt)?
+        complete(providers, &prompt)?
     } else {
-        let mut parts = Vec::with_capacity(chunks.len());
-        for (i, chunk) in chunks.iter().enumerate() {
-            let part = Part {
-                index: i + 1,
-                count: chunks.len(),
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-            };
-            let prompt = transcript_prompt(
-                &chunk.text,
-                &chunk.notes,
-                language.as_deref(),
-                Some(part),
-                with_labels,
-                instructions,
-                template_body,
-                &day,
-            );
-            go_on()?;
-            let out = complete(&prompt)?;
-            attempts.extend(out.attempts);
-            issues.extend(out.issues);
-            parts.push(Spanned {
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-                value: out.value,
-            });
-        }
-        // Each level's replies are checked like the map's; the final one's
-        // provider and model are what the stored enrichment records.
-        reduce_levels(
-            parts,
+        map_reduce(
+            providers,
+            &chunks,
+            complete,
+            |chunk, part| {
+                transcript_prompt(
+                    &chunk.text,
+                    &chunk.notes,
+                    language.as_deref(),
+                    Some(part),
+                    with_labels,
+                    instructions,
+                    template_body,
+                    &day,
+                )
+            },
             |reply: &EnrichmentReply| {
                 serde_json::to_string(&CompactReply::from_reply(reply)).map_or(0, |s| s.len())
             },
             |parts, stage| {
-                let prompt = reduce_prompt(
+                reduce_prompt(
                     parts,
                     stage,
                     language.as_deref(),
                     instructions,
                     template_body,
-                )?;
-                go_on()?;
-                complete(&prompt)
+                )
             },
             &mut attempts,
             &mut issues,
@@ -1652,6 +1633,64 @@ pub(crate) fn reduce_batches(
         start = end;
     }
     out
+}
+
+/// Asks for notes of every chunk and merges them ([`reduce_levels`]). Each
+/// reply is checked alike; the final one's provider and model are what the
+/// stored result records. Notes made with the Word list never go to a
+/// provider whose consent did not name it: when the others fail, such a
+/// provider starts again from the transcript.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_reduce<T>(
+    providers: &[&dyn LlmProvider],
+    chunks: &[Chunk],
+    complete: impl Fn(&[&dyn LlmProvider], &str) -> Result<ChainOutput<T>>,
+    map_prompt: impl Fn(&Chunk, Part) -> String,
+    size: impl Fn(&T) -> usize,
+    reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
+    attempts: &mut Vec<Attempt>,
+    issues: &mut Vec<String>,
+) -> Result<ChainOutput<T>> {
+    let has_list = |id: &str| (providers.iter()).any(|p| p.id() == id && p.word_list());
+    let mut writers = providers.to_vec();
+    loop {
+        // Who may read the notes made so far.
+        let mut readers = writers.clone();
+        let mut listed = false;
+        let mut parts = Vec::with_capacity(chunks.len());
+        for (i, chunk) in chunks.iter().enumerate() {
+            let part = Part {
+                index: i + 1,
+                count: chunks.len(),
+                from_s: chunk.from_s,
+                to_s: chunk.to_s,
+            };
+            let out = complete(&writers, &map_prompt(chunk, part))?;
+            listed |= has_list(&out.provider);
+            attempts.extend(out.attempts);
+            issues.extend(out.issues);
+            parts.push(Spanned {
+                from_s: chunk.from_s,
+                to_s: chunk.to_s,
+                value: out.value,
+            });
+        }
+        let reduce = |parts: &[Spanned<T>], stage| {
+            if listed {
+                readers.retain(|p| p.word_list());
+            }
+            let out = complete(&readers, &reduce_prompt(parts, stage)?)?;
+            listed |= has_list(&out.provider);
+            Ok(out)
+        };
+        match reduce_levels(parts, &size, reduce, attempts, issues) {
+            Err(Error::Inference(why)) if readers.len() < writers.len() => {
+                writers.retain(|p| !p.word_list());
+                *issues = vec![why];
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Reduces `parts` (in time order, at least one) level by level: while
@@ -5323,6 +5362,27 @@ endpoint = "chat/completions"
 
     const SPAN_REDUCE: &str = "of the span from";
     const FINAL_REDUCE: &str = "one summary of the whole meeting";
+
+    #[test]
+    fn summary_notes_made_with_the_word_list_stay_with_providers_that_have_it() {
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 2);
+        let old = FakeLlm::new("old");
+        let first = FakeLlm::new("first").with_word_list();
+        let other = FakeLlm::new("other").with_word_list();
+        let says = |summary: &str| {
+            json!({"summary": summary, "topics": [], "keywords": [], "tags": [],
+                   "decisions": [], "actions": []})
+        };
+        for _ in 0..2 {
+            first.push_reply(says("Zylophor was discussed."));
+        }
+        other.push_reply(says("The whole meeting."));
+        let out = enrich(&fx.env(), &[&first, &old, &other], &id).unwrap();
+        assert_eq!(out.provider, "other");
+        assert_eq!((old.calls(), other.calls()), (0, 1));
+        assert!(other.prompts()[0].contains("Zylophor"));
+    }
 
     #[test]
     fn long_meetings_reduce_in_bounded_levels_and_publish_the_final_reply() {
