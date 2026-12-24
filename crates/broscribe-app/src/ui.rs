@@ -15213,7 +15213,33 @@ mod tests {
             );
         });
 
-        // 4. Switching C -> B (which HAS a report) loads B's report.
+        // 4. Switching C -> B (which HAS a report) loads B's report, and
+        //    recheck_progress follows only the loaded job's active worker.
+        authorize_daemon_for_tests_app(&state, cx);
+        let send_progress = |job_id: &str, message: &str, cx: &mut TestAppContext| {
+            state.update(cx, |st, cx| {
+                st.daemon_progress(
+                    &broscribe_ipc::JobProgress {
+                        job_id: job_id.into(),
+                        kind: broscribe_core::learning::REIDENTIFY_KIND.into(),
+                        meeting_id: None,
+                        phase: "started".into(),
+                        fraction: None,
+                        failure_attempt: None,
+                        message: Some(message.into()),
+                    },
+                    cx,
+                );
+            });
+        };
+        send_progress(req_a.job_id.as_str(), "Checking A", cx);
+        state.read_with(cx, |st, _| {
+            assert_eq!(
+                st.recheck_progress(),
+                None,
+                "active worker for A must not report progress while C has no status"
+            );
+        });
         switch_model("synthetic-model-b", cx);
         cx.run_until_parked();
         assert_eq!(
@@ -15226,6 +15252,17 @@ mod tests {
                 .as_deref(),
             Some("synthetic-model-b")
         );
+        state.read_with(cx, |st, _| {
+            assert_eq!(
+                st.recheck_progress(),
+                None,
+                "active worker for A must be ignored while B's status is shown"
+            );
+        });
+        send_progress(req_b.job_id.as_str(), "Checking B", cx);
+        state.read_with(cx, |st, _| {
+            assert_eq!(st.recheck_progress(), Some("Checking B"));
+        });
 
         // 5. An explicit older-model forget request (targeting model X != B)
         //    must be preserved across a switch B -> C.

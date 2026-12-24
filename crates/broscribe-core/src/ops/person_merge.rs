@@ -185,7 +185,7 @@ pub(super) fn read_optional<T: serde::de::DeserializeOwned>(
     }
 }
 
-struct DuplicateVoice {
+pub(super) struct DuplicateVoice {
     id: PersonId,
     voice: Vec<f32>,
     norm: f64,
@@ -425,7 +425,7 @@ fn visit_duplicates(
     Ok(())
 }
 
-fn duplicate_voice(
+pub(super) fn duplicate_voice(
     id: PersonId,
     prints: Arc<Voiceprints>,
     model: &str,

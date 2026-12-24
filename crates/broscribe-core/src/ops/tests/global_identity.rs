@@ -1689,22 +1689,26 @@ fn precomputed_sample_and_duplicate_norms_stay_bit_exact_and_reject_zero_means()
         identity::cosine(&tiny, &tiny).to_bits()
     );
 
-    // Duplicate detection uses precomputed norms bit-identically at a 0.90 boundary
-    // and excludes the cancelling zero-mean profile.
-    let thresholds = Thresholds {
-        merge: Some(0.90),
-        ..Default::default()
-    };
-    let pairs = person_duplicates(&lib, MODEL, Some(&thresholds)).unwrap();
+    // Duplicate detection uses precomputed norms bit-identically at the 0.90 floor
+    // and rejects the cancelling zero-mean profile at DuplicateVoice creation.
+    let pairs = person_duplicates(&lib, MODEL, None).unwrap();
     let ab = pairs
         .iter()
         .find(|p| p.pair == PersonPair::new(pid(ANA), pid(BIA)))
         .expect("boundary pair at 0.90");
     let mean_a = identity::mean_normalized(&[a]).unwrap();
     let mean_b = identity::mean_normalized(&[b]).unwrap();
+    assert!(ab.score >= 0.90_f32, "expected >= 0.90, got {}", ab.score);
     assert_eq!(
         ab.score.to_bits(),
         identity::cosine(&mean_a, &mean_b).to_bits()
+    );
+    let dan_prints = std::sync::Arc::new(lib.load_voiceprints(&pid(DAN)).unwrap());
+    assert!(
+        super::super::person_merge::duplicate_voice(pid(DAN), dan_prints, MODEL)
+            .unwrap()
+            .is_none(),
+        "cancelling samples must yield no DuplicateVoice"
     );
     assert!(
         pairs

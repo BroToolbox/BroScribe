@@ -1142,25 +1142,10 @@ impl AppState {
                 ),
                 broscribe_core::learning::job_id(&old_profile.speaker_embedding),
             ];
-            if self.recheck_request.as_ref().is_some_and(|request| {
+            if self.recheck_request.as_ref().is_none_or(|request| {
                 request.source_meeting.is_some() || old_jobs.contains(&request.job_id)
             }) {
                 self.recheck_request = None;
-            }
-            let preserved_job = self
-                .recheck_request
-                .as_ref()
-                .filter(|request| request.source_meeting.is_none())
-                .map(|request| &request.job_id);
-            if preserved_job.is_none()
-                || self
-                    .recheck
-                    .value
-                    .status
-                    .as_ref()
-                    .map(|status| &status.job_id)
-                    != preserved_job
-            {
                 self.recheck.value = Recheck::default();
                 self.recheck.error = None;
             }
@@ -1932,18 +1917,11 @@ impl AppState {
     /// The running recheck's own progress text (counts), when its worker
     /// reported one.
     pub fn recheck_progress(&self) -> Option<&str> {
-        let job_id = self
-            .recheck
-            .value
-            .status
-            .as_ref()
-            .map(|status| status.job_id.as_str());
+        let id = self.recheck.value.status.as_ref()?.job_id.as_str();
         self.jobs
             .active
             .iter()
-            .find(|j| {
-                j.kind.as_deref() == Some(REIDENTIFY_KIND) && job_id.is_none_or(|id| j.job_id == id)
-            })
+            .find(|j| j.kind.as_deref() == Some(REIDENTIFY_KIND) && j.job_id == id)
             .and_then(|j| j.message.as_deref())
     }
 
