@@ -3830,11 +3830,15 @@ pub(crate) enum CalendarCmd {
     },
     /// Set a recording preference for an event ID returned by calendar upcoming.
     /// `auto`, `ask` and `never` replace the app rule for this occurrence;
-    /// `default` returns it to the app rule.
+    /// `default` removes the choice, so the series' choice or the app rule decides.
     Policy {
         event: String,
         #[arg(value_enum)]
         policy: CalendarPolicyArg,
+        /// Set or remove the choice for every meeting in this event's series. It can only
+        /// make the app rule stricter, so `auto` is refused.
+        #[arg(long)]
+        series: bool,
     },
 }
 
@@ -3843,7 +3847,7 @@ pub(crate) enum CalendarPolicyArg {
     Auto,
     Ask,
     Never,
-    /// Use the app rule.
+    /// Remove the choice.
     Default,
 }
 

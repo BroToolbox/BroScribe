@@ -7,11 +7,11 @@ use crate::{
 
 /// The Graph event properties BroScribe reads on the account holder's own calendars;
 /// bodies, locations and attachments are never requested.
-const GRAPH_OWN_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,responseStatus,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
+const GRAPH_OWN_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,responseStatus,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,seriesMasterId,originalStart";
 
 /// On shared, delegated and group calendars, `responseStatus` belongs to the mailbox owner
 /// rather than the authenticated reader and is never inspected, so it is omitted.
-const GRAPH_SHARED_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
+const GRAPH_SHARED_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,seriesMasterId,originalStart";
 
 const GRAPH_CALENDAR_VIEW_TOP: &str = "1000";
 const GRAPH_CALENDAR_VIEW_FALLBACK_TOP: &str = "100";
@@ -461,6 +461,7 @@ impl Backend<'_> {
                 google: None,
                 remote: Some(stamp.clone()),
                 ical_uid: text(&v, "iCalUId"),
+                series_id: text(&v, "seriesMasterId"),
                 occurrence_id,
             });
         }

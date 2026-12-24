@@ -1,7 +1,7 @@
 //! Calendar reads use the helper's cache authority. This command never triggers a sync.
 
 use broscribe_core::{Error, Result, calendar::EventRecordingPolicy};
-use broscribe_integrations::upcoming::UpcomingCalendar;
+use broscribe_integrations::upcoming::{PolicySource, SavedChoice, UpcomingCalendar};
 use broscribe_ipc::Call;
 
 use crate::{
@@ -10,13 +10,6 @@ use crate::{
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
-    let is_clear = matches!(
-        action,
-        CalendarCmd::Policy {
-            policy: CalendarPolicyArg::Default,
-            ..
-        }
-    );
     let call = match action {
         CalendarCmd::Upcoming {
             limit,
@@ -29,21 +22,23 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
                 &ctx.library_path(&ctx.config()?).0,
             )),
         },
-        CalendarCmd::Policy { event, policy } => match policy {
-            CalendarPolicyArg::Auto => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Auto,
-            },
-            CalendarPolicyArg::Ask => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Ask,
-            },
-            CalendarPolicyArg::Never => Call::CalendarPolicyOverride {
-                event_id: event,
-                policy: EventRecordingPolicy::Never,
-            },
-            CalendarPolicyArg::Default => Call::CalendarPolicyClear { event_id: event },
-        },
+        CalendarCmd::Policy {
+            event,
+            policy,
+            series,
+        } => {
+            let policy = match policy {
+                CalendarPolicyArg::Auto if series => {
+                    let why = "a series can be set to ask, never or default, not to auto";
+                    return Err(Error::InvalidInput(why.into()));
+                }
+                CalendarPolicyArg::Auto => Some(EventRecordingPolicy::Auto),
+                CalendarPolicyArg::Ask => Some(EventRecordingPolicy::Ask),
+                CalendarPolicyArg::Never => Some(EventRecordingPolicy::Never),
+                CalendarPolicyArg::Default => None,
+            };
+            Call::calendar_choice(event, policy, series)
+        }
     };
     ctx.check_request_cancelled()?;
     let upcoming = matches!(call, Call::CalendarUpcoming { .. });
@@ -53,12 +48,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         )
     })?;
     if !upcoming {
-        let message = if is_clear {
-            "Recording policy reset to app default."
-        } else {
-            "Recording policy saved."
-        };
-        return ctx.emit(response, |out| writeln!(out, "{message}"));
+        let label = response["policy_label"].as_str();
+        let label = label.unwrap_or("Recording policy unconfirmed").to_owned();
+        let rule = rule(serde_json::from_value(response["decided_by"].clone()).ok());
+        return ctx.emit(response, |out| writeln!(out, "Saved. {label}{rule}."));
     }
     let agenda: UpcomingCalendar = serde_json::from_value(response.clone()).map_err(|_| {
         Error::Internal("BroScribe Agent returned an invalid calendar agenda".into())
@@ -83,11 +76,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         for event in agenda.events {
             writeln!(
                 out,
-                "{}–{} · {} · {}",
+                "{}–{} · {} · {}{}",
                 event.start,
                 event.end,
                 event.title.as_deref().unwrap_or("Untitled event"),
                 event.policy_label,
+                rule(event.decided_by),
             )?;
             if event.details_omitted {
                 writeln!(
@@ -103,6 +97,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
             }
             if let Some(id) = event.event_id {
                 writeln!(out, "  Event ID {id}")?;
+            }
+            for (choice, what) in [(event.own, "this meeting"), (event.series, "the series")] {
+                if choice == Some(SavedChoice::Unreadable) {
+                    writeln!(out, "  The choice for {what} can't be read.")?;
+                }
             }
             for link in event.join_links {
                 writeln!(out, "  {link}")?;
@@ -123,4 +122,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Whose rule explains the outcome before it, when the agent names one.
+fn rule(source: Option<PolicySource>) -> &'static str {
+    match source {
+        Some(PolicySource::Event) => " (this meeting)",
+        Some(PolicySource::Series) => " (whole series)",
+        Some(PolicySource::App) => " (app rule)",
+        None => "",
+    }
 }

@@ -505,7 +505,16 @@ pub enum Call {
         event_id: String,
         policy: broscribe_core::calendar::EventRecordingPolicy,
     },
-    /// Return the occurrence to its app rule.
+    /// Save a choice for every occurrence of this one's series, or remove it with `null`.
+    /// It can only lower the app rule, so `auto` is refused.
+    #[serde(rename = "calendar.policy.series")]
+    CalendarPolicySeries {
+        event_id: String,
+        /// Required: a missing policy must fail, never remove the choice.
+        #[serde(deserialize_with = "Option::deserialize")]
+        policy: Option<broscribe_core::calendar::EventRecordingPolicy>,
+    },
+    /// Return the occurrence to its series' choice or app rule.
     #[serde(rename = "calendar.policy.clear")]
     CalendarPolicyClear { event_id: String },
     #[serde(rename = "audio_check")]
@@ -584,6 +593,19 @@ pub enum Call {
 }
 
 impl Call {
+    /// Saves the user's choice for an event, or for its whole `series`. `None` removes it.
+    pub fn calendar_choice(
+        event_id: String,
+        policy: Option<broscribe_core::calendar::EventRecordingPolicy>,
+        series: bool,
+    ) -> Self {
+        match policy {
+            _ if series => Self::CalendarPolicySeries { event_id, policy },
+            Some(policy) => Self::CalendarPolicyOverride { event_id, policy },
+            None => Self::CalendarPolicyClear { event_id },
+        }
+    }
+
     /// The wire method name.
     pub fn method(&self) -> &'static str {
         match self {
@@ -635,6 +657,7 @@ impl Call {
             Call::CalendarPolicy { .. } => "calendar.policy",
             Call::CalendarPolicyOverride { .. } => "calendar.policy.override",
             Call::CalendarPolicyClear { .. } => "calendar.policy.clear",
+            Call::CalendarPolicySeries { .. } => "calendar.policy.series",
             Call::AudioCheck { .. } => "audio_check",
             Call::CaptureSample { .. } => "capture_sample",
             Call::CaptureSampleStop { .. } => "capture_sample_stop",
@@ -2333,6 +2356,22 @@ mod extension_tests {
         assert_eq!(value["method"], "calendar.policy.override");
         assert_eq!(value["params"], json!({"event_id": "e", "policy": "never"}));
         assert_eq!(Request::parse(&wire).unwrap().call, explicit);
+        // Leaving the policy out, or misspelling it, must fail. Only null removes the choice.
+        for wrong in [
+            json!({"event_id": "e"}),
+            json!({"event_id": "e", "polcy": "ask"}),
+        ] {
+            assert!(Request::parse(&raw("calendar.policy.series", wrong)).is_err());
+        }
+        for policy in [Some(EventRecordingPolicy::Ask), None] {
+            let event_id = "e".into();
+            let series = Request::new(Call::CalendarPolicySeries { event_id, policy });
+            let wire = series.to_line().unwrap();
+            let value: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(value["method"], "calendar.policy.series");
+            assert_eq!(value["params"], json!({"event_id": "e", "policy": policy}));
+            assert_eq!(Request::parse(&wire).unwrap().call, series.call);
+        }
     }
 
     #[test]

@@ -217,7 +217,7 @@ impl Accounts {
     }
     fn event() -> Value {
         let start = Utc::now();
-        json!({"id":"same-event","iCalUId":"same-meeting","subject":"Synthetic planning","start":{"dateTime":start.to_rfc3339()},"end":{"dateTime":(start+Delta::hours(1)).to_rfc3339()},"attendees":[{"type":"required","emailAddress":{"name":"Example Reader","address":"reader@a.example.invalid"},"status":{"response":"accepted"}}]})
+        json!({"id":"same-event","iCalUId":"same-meeting","seriesMasterId":"synthetic-series","subject":"Synthetic planning","start":{"dateTime":start.to_rfc3339()},"end":{"dateTime":(start+Delta::hours(1)).to_rfc3339()},"attendees":[{"type":"required","emailAddress":{"name":"Example Reader","address":"reader@a.example.invalid"},"status":{"response":"accepted"}}]})
     }
     pub(super) fn expire(&self, account: &AccountRef) {
         let prefix = format!(
@@ -282,6 +282,7 @@ fn verified_two_tenant_accounts_never_share_ids_credentials_selection_or_photos(
     let a = h.select(&a, &[own()]);
     let b = h.select(&b, &[own()]);
     let ea = h.sync(&a.account).cache.events.remove(0);
+    assert_eq!(ea.series_id.as_deref(), Some("synthetic-series"));
     let eb = h.sync(&b.account).cache.events.remove(0);
     assert_eq!(ea.id, eb.id);
     assert_ne!(ea.remote, eb.remote);
