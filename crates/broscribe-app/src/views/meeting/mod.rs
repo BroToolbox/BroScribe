@@ -3055,6 +3055,7 @@ pub struct MeetingView {
     about_expansion: about::Expansion,
     participants_expanded: bool,
     job_display: header::JobDisplay,
+    last_neighbours: [Option<MeetingId>; 2],
     load_generation: u64,
     /// True from when a full reload begins until its generation finishes in
     /// `apply_load`, preventing a subsequent meetings-only notification from
@@ -3444,6 +3445,7 @@ impl MeetingView {
             about_expansion: about::Expansion::default(),
             participants_expanded: false,
             job_display: header::JobDisplay::default(),
+            last_neighbours: [None, None],
             load_generation: 0,
             full_reload_pending: false,
             seen_meetings_revision: meetings_revision,
@@ -3710,6 +3712,16 @@ impl MeetingView {
             self.state.update(cx, |state, cx| {
                 state.open_identify(Some(self.meeting_id.clone()), cx)
             });
+        }
+    }
+
+    pub(crate) fn neighbours(&self) -> [Option<MeetingId>; 2] {
+        if self.delete.is_none()
+            && let Some(data) = &self.data
+        {
+            data.neighbours.clone()
+        } else {
+            self.last_neighbours.clone()
         }
     }
 
@@ -4102,6 +4114,9 @@ impl MeetingView {
                             || data.library_tags != library_tags
                             || data.linked_actions != linked_actions)
                     {
+                        if view.delete.is_none() {
+                            view.last_neighbours = neighbours.clone();
+                        }
                         data.neighbours = neighbours;
                         data.library_tags = library_tags;
                         data.linked_actions = linked_actions;
@@ -4561,6 +4576,9 @@ impl MeetingView {
             if !was_active && self.translation.active() {
                 self.close_line_actions(Some(window), cx);
             }
+        }
+        if self.delete.is_none() || self.last_neighbours == [None, None] {
+            self.last_neighbours = data.neighbours.clone();
         }
         self.data = Some(data);
         // A job already running when the page opens: its end is a change too.
@@ -15657,6 +15675,7 @@ mod tests {
                     fraction: Some(told),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
             ));
             app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
@@ -16176,6 +16195,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         app.update(&mut visual, |app, cx| app.daemon_progress(&progress, cx));
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
@@ -17259,6 +17279,121 @@ mod lane_tests {
                 .1
                 .contains("were left in place")
         );
+    }
+
+    #[gpui::test]
+    fn deleting_meeting_opened_before_library_loads_selects_removed_meetings_neighbour(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
+            cx,
+            dir.path(),
+            fixture::fake_cli(dir.path()),
+        );
+        // Build 4 meetings [A, B, C, D] newest-first; C is deleted before Meetings ever loads.
+        let base = lib.load_meeting(&synthetic.meeting).unwrap();
+        let make = |title: &str, days_ago: i64| {
+            let mut m = base.clone();
+            m.id = MeetingId::random();
+            m.title = Some(title.into());
+            m.started_at = base.started_at - chrono::TimeDelta::days(days_ago);
+            m
+        };
+        let a = base.clone();
+        let b = make("Meeting B", 1);
+        let c = make("Meeting C", 2);
+        let d = make("Meeting D", 3);
+        lib.write(|tx| {
+            for m in [&b, &c, &d] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+            }
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Connect a daemon with an active live recording so LibraryView already
+        // has a `Now` row even though Meetings has not loaded yet.
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                std::sync::Arc::new(crate::daemon::SocketTransport::new(
+                    dir.path().to_path_buf(),
+                )),
+                cx,
+            )
+        });
+        app.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(
+                serde_json::from_value(json!({
+                    "session_id": "s-live-delete",
+                    "status": "recording",
+                    "started_at": base.started_at,
+                    "elapsed_s": 10.0,
+                    "app": "zoom",
+                    "title": "Active call",
+                    "health": {"tracks": []}
+                }))
+                .unwrap(),
+            );
+            cx.notify();
+        });
+
+        app.update(cx, |state, cx| state.open_meeting(c.id.clone(), cx));
+        fixture::reply(
+            dir.path(),
+            json!({"state":"planned","dry_run":true,"preview_confirmation":"synthetic-preview"}),
+        );
+        let (main, window) =
+            fixture::meeting_test_shell(cx, app.clone(), gpui::size(px(1100.), px(650.)));
+        let meeting = main.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual, |s, _| s.search().generation()),
+            0,
+            "Meetings query stays deferred while on Meeting C"
+        );
+        assert!(
+            main.read_with(&visual, |m, cx| m.library_view().read(cx).has_meetings()),
+            "active live recording already populates the Now row before Meetings loads"
+        );
+
+        visual.update(|window, cx| {
+            meeting.update(cx, |view, cx| {
+                view.open_library_command(crate::views::library::RowCommand::Delete, window, cx)
+            })
+        });
+        visual.run_until_parked();
+
+        // Remove C from the index just as real `broscribe delete --yes` does before navigating.
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            index.remove_meeting(tx, &c.id)?;
+            Ok(())
+        })
+        .unwrap();
+        fixture::reply(
+            dir.path(),
+            json!({"state":"deleted","dry_run":false,"left_in_place":[]}),
+        );
+        click(&mut visual, "delete-meeting-confirm", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual, |state, _| state.route().clone()),
+            Route::Meetings
+        );
+        visual.update(|_, cx| {
+            let library = main.read(cx).library_view().clone();
+            assert_eq!(
+                library.read(cx).selected_meeting(),
+                Some(&d.id),
+                "deleting C from [A, B, C, D] before Meetings loads must select neighbour D, not Now or A ({})",
+                a.id
+            );
+        });
     }
 
     #[gpui::test]

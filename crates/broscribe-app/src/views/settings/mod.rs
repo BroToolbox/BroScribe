@@ -1286,7 +1286,7 @@ fn open_retention_confirm_dialog<V: 'static>(
     );
 }
 
-pub(crate) use broscribe_core::config::valid_language_tag;
+pub(crate) use broscribe_core::config::valid_recording_language_tag;
 
 /// A secondary line of text, read as itself (`Role::Label`).
 pub(crate) fn muted(
@@ -1491,6 +1491,13 @@ struct MicOption {
     selected: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum MicResult {
+    Pinned(String),
+    DefaultSaved,
+    Failed(CliError),
+}
+
 #[derive(Default)]
 struct MicsModel {
     /// The last list `audio devices` returned; `None` until one loaded, or
@@ -1498,10 +1505,10 @@ struct MicsModel {
     devices: Option<Vec<InputDevice>>,
     loading: bool,
     generation: u64,
-    error: Option<String>,
+    error: Option<CliError>,
     /// An `audio pin` child is running.
     pinning: bool,
-    result: Option<std::result::Result<String, String>>,
+    result: Option<MicResult>,
 }
 
 /// "Start BroScribe at login" (`app open-at-login`).
@@ -1665,7 +1672,7 @@ pub struct SettingsView {
     meeting_apps_generation: u64,
     detection_off: bool,
     detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
-    permissions: Option<std::result::Result<Value, String>>,
+    permissions: Option<std::result::Result<Value, setup::SetupCause>>,
     permission_generation: u64,
     audio_check_names: Option<(String, String)>,
     notifications_permission: Option<&'static str>,
@@ -2848,7 +2855,6 @@ impl SettingsView {
         let generation = self.permission_generation;
         let state = self.state.read(cx);
         let measured = last_audio_check(state.config()).cloned();
-        let locale = i18n::locale(cx);
         let data = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
             let opener = NativePlatform::system_settings();
@@ -2856,7 +2862,7 @@ impl SettingsView {
                 || opener.supports(SettingsPane::SystemAudio)
             {
                 let (call, timeout) = setup::permission_call(None);
-                setup::helper_call(&data, call, timeout).map_err(|error| error.text_in(locale))
+                setup::helper_call(&data, call, timeout)
             } else {
                 Ok(Value::Null)
             };
@@ -3046,7 +3052,7 @@ impl SettingsView {
         if text == self.seen_language || self.saving.contains("language") {
             return;
         }
-        if !text.is_empty() && !valid_language_tag(&text) {
+        if !text.is_empty() && !valid_recording_language_tag(&text) {
             self.report_setting(
                 "language",
                 SettingNotice::Failed(Key::SettingsModelsLanguageTag),
@@ -3409,11 +3415,7 @@ impl SettingsView {
                     }
                     Err(e) => {
                         this.mics.devices = None;
-                        this.mics.error = Some(failure_text(
-                            i18n::t(Key::FeedbackSettingsListMics, cx),
-                            &e.user_text_in(i18n::locale(cx)),
-                            "",
-                        ));
+                        this.mics.error = Some(e);
                     }
                 }
                 cx.notify();
@@ -3448,26 +3450,10 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let Ok(reload) = this.update(cx, |this, cx| {
-                let locale = crate::i18n::locale(cx);
                 this.mics.result = Some(match (result, name) {
-                    (Ok(_), Some(name)) => Ok(crate::i18n::fmt_in(
-                        locale,
-                        crate::i18n::Key::SettingsRecordingMicPinned,
-                        &[("name", &name)],
-                    )),
-                    (Ok(_), None) => Ok(crate::i18n::t_in(
-                        locale,
-                        crate::i18n::Key::SettingsRecordingMicDefaultSaved,
-                    )
-                    .to_owned()),
-                    (Err(e), _) => Err(failure_text(
-                        crate::i18n::t_in(
-                            locale,
-                            crate::i18n::Key::SettingsRecordingMicChangeFailed,
-                        ),
-                        &e.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                    (Ok(_), Some(name)) => MicResult::Pinned(name),
+                    (Ok(_), None) => MicResult::DefaultSaved,
+                    (Err(e), _) => MicResult::Failed(e),
                 });
                 this.load_mics(cx);
                 reload_config(&this.state, cx)
@@ -4200,11 +4186,10 @@ impl SettingsView {
         self.people_revision = self.state.read(cx).people_revision();
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
-            let Some(me) = library.self_person()? else {
+            let Some((me_id, saved)) = setup::read_me_voice_state(&library)? else {
                 return Ok((false, Vec::new()));
             };
-            let saved = !library.load_voiceprints(&me.id)?.embeddings.is_empty();
-            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library, &me.id)?))
+            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library, &me_id)?))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -5255,7 +5240,7 @@ mod tests {
         pinned.save(&data_dir).unwrap();
         window
             .update(cx, |this, _, _| {
-                this.mics.result = Some(Ok("An earlier message.".into()))
+                this.mics.result = Some(MicResult::DefaultSaved)
             })
             .unwrap();
         assert_eq!(listings(), 1);
@@ -5296,10 +5281,7 @@ mod tests {
         assert!(log().contains("--json audio pin --clear"), "{}", log());
         window
             .update(cx, |this, _, _| {
-                assert_eq!(
-                    this.mics.result,
-                    Some(Ok("Recording with the system default microphone.".into()))
-                );
+                assert_eq!(this.mics.result, Some(MicResult::DefaultSaved));
             })
             .unwrap();
 
@@ -5341,9 +5323,7 @@ mod tests {
                 assert!(!this.mics.pinning);
                 assert_eq!(
                     this.mics.result,
-                    Some(Ok(
-                        "Recording with Synthetic USB Mic while it is connected.".into()
-                    ))
+                    Some(MicResult::Pinned("Synthetic USB Mic".into()))
                 );
             })
             .unwrap();
@@ -6673,10 +6653,11 @@ mod tests {
         // Failures read as alerts, each beside its control.
         let failed = named(cx, &|this, cx| {
             this.mics.loading = false;
-            this.mics.error = Some("Couldn't list the microphones. Synthetic cause.".into());
-            this.mics.result = Some(Err(
-                "Couldn't change the microphone. Synthetic cause.".into()
-            ));
+            this.mics.error = Some(CliError::answered("synthetic", "Synthetic cause."));
+            this.mics.result = Some(MicResult::Failed(CliError::answered(
+                "synthetic",
+                "Synthetic cause.",
+            )));
             fail_models(this, cx);
             this.enrollment.loaded = true;
             let cause = setup::SetupCause::Label(Key::FeedbackCauseCanceled);
@@ -6753,7 +6734,7 @@ mod tests {
 
         // Successes are statuses with their words.
         let done = named(cx, &|this, cx| {
-            this.mics.result = Some(Ok("Recording with the system default microphone.".into()));
+            this.mics.result = Some(MicResult::DefaultSaved);
             let catalog = this.state.read(cx).model_catalog().clone();
             catalog.update(cx, |c, _| {
                 *c.doctor_mut_for_tests() = Some(Ok(serde_json::json!({"ok": true, "models": []})));
@@ -8345,9 +8326,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
         let preview = serde_json::json!({
-            "ready": true, "confirmation": "synthetic-preview", "manual_steps": [
+            "ready": true, "confirmation": "synthetic-preview",
+            "manual_steps": [
                 "Review BroScribe’s permissions in System Settings › Privacy & Security."
-            ], "steps": [{
+            ],
+            "manual_step_ids": ["review_permissions"],
+            "steps": [{
+                "action_id": "remove_library",
                 "action": "Remove library", "path": "/synthetic/library", "status": "skipped"
             }]
         });
@@ -8410,6 +8395,134 @@ mod tests {
         vcx.update(|window, _| assert!(opener.is_focused(window)));
         assert!(cli_log(dir.path()).contains("uninstall --dry-run"));
         assert!(!cli_log(dir.path()).contains("uninstall --yes"));
+    }
+
+    #[gpui::test]
+    fn legacy_uninstall_preview_without_ids_localizes_and_unknown_planned_action_blocks_confirm(
+        cx: &mut TestAppContext,
+    ) {
+        // 1. Legacy v0.6.0 preview (no action_id or manual_step_ids): planned & skipped rows
+        //    and manual steps localize in all three locales and keep Confirm enabled.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({
+            "ready": true,
+            "confirmation": "synthetic-legacy-token",
+            "manual_steps": [
+                "Review BroScribe’s permissions in System Settings › Privacy & Security."
+            ],
+            "steps": [
+                { "action": "Remove cache", "path": "/synthetic/cache", "status": "planned" },
+                { "action": "Remove library", "path": "/synthetic/library", "status": "skipped" }
+            ]
+        });
+        let cli = TestCli::fake(move |_, _| Ok(legacy.clone()));
+        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx);
+                this.open_uninstall(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        for locale in Locale::ALL {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let t = |key| i18n::t_in(locale, key);
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            let planned = format!("{} (/synthetic/cache)", t(Key::UninstallCache));
+            let kept = format!("{} (/synthetic/library)", t(Key::UninstallKeepLibrary));
+            for expected in [
+                planned.as_str(),
+                kept.as_str(),
+                t(Key::UninstallPermissions),
+            ] {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| n.name.contains(expected) || n.description.contains(expected)),
+                    "missing legacy localized text {expected:?} in {locale:?}"
+                );
+            }
+            let confirm_disabled = vcx.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|n| {
+                        n.role() == Some(Role::Button)
+                            && n.path()
+                                .last()
+                                .is_some_and(|last| last.to_string() == "uninstall-confirm")
+                    })
+                    .map(|n| n.disabled() == Some(true))
+            });
+            assert_eq!(
+                confirm_disabled,
+                Some(false),
+                "legacy known plan should remain confirmable in {locale:?}"
+            );
+        }
+
+        // 2. Future/unknown planned action_id with a real confirmation token must disable
+        //    Confirm and refuse apply.
+        let dir2 = tempfile::tempdir().unwrap();
+        let unknown = serde_json::json!({
+            "ready": true,
+            "confirmation": "synthetic-unknown-token",
+            "manual_steps": [],
+            "manual_step_ids": [],
+            "steps": [
+                {
+                    "action_id": "future_destructive_step",
+                    "action": "Remove library",
+                    "path": "/synthetic/future",
+                    "status": "planned"
+                }
+            ]
+        });
+        let cli2 = TestCli::fake(move |_, _| Ok(unknown.clone()));
+        let (_, view2, vcx2) = settings_root_window_with(cx, dir2.path(), Config::default(), cli2);
+        vcx2.update(|window, cx| {
+            view2.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx);
+                this.open_uninstall(window, cx);
+            });
+        });
+        vcx2.run_until_parked();
+        draw_twice(vcx2);
+        let confirm_disabled = vcx2.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.role() == Some(Role::Button)
+                        && n.path()
+                            .last()
+                            .is_some_and(|last| last.to_string() == "uninstall-confirm")
+                })
+                .map(|n| n.disabled() == Some(true))
+        });
+        assert_eq!(
+            confirm_disabled,
+            Some(true),
+            "unknown planned action must disable Confirm"
+        );
+        for locale in Locale::ALL {
+            vcx2.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx2.run_until_parked();
+            let tree = vcx2.update(crate::ui::a11y_tree::draw_and_read);
+            let guidance = i18n::t_in(locale, Key::UninstallUnknownPlan);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|n| n.name.contains(guidance) || n.description.contains(guidance)),
+                "missing unknown-plan guidance in {locale:?}"
+            );
+        }
+        vcx2.update(|window, cx| {
+            view2.update(cx, |this, cx| this.load_uninstall(true, window, cx));
+        });
+        assert!(
+            !view2.read_with(vcx2, |view, _| view.uninstall.applying()),
+            "apply must refuse unknown planned actions without entering Applying"
+        );
     }
 
     #[gpui::test]
@@ -9796,11 +9909,20 @@ mod tests {
 
     #[test]
     fn language_tags() {
-        for ok in ["en", "pt-BR", "pt-PT", "zh-Hant-TW", "yue"] {
-            assert!(valid_language_tag(ok), "{ok}");
+        let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
+        let too_long = format!("en{}", "-abcdefgh".repeat(7));
+        for ok in [
+            "en",
+            "pt-BR",
+            "pt-PT",
+            "zh-Hant-TW",
+            "yue",
+            max_len.as_str(),
+        ] {
+            assert!(valid_recording_language_tag(ok), "{ok}");
         }
-        for bad in ["", "e", "english", "pt_BR", "pt-", "-BR"] {
-            assert!(!valid_language_tag(bad), "{bad}");
+        for bad in ["", "e", "english", "pt_BR", "pt-", "-BR", too_long.as_str()] {
+            assert!(!valid_recording_language_tag(bad), "{bad}");
         }
     }
 
@@ -14895,6 +15017,203 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "expected French NBSP colon in spoken fact_row: {build_spoken:?}"
             );
             crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn second_transcription_language_choice_blocked_while_first_save_is_in_flight(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.profile.asr = "parakeet-en-fr".into();
+        cfg.default_language = Some("en".into());
+        cfg.set_preferred_languages(["en", "fr", "pt"]).unwrap();
+        let listing = serde_json::json!({
+            "models": [{
+                "id": "parakeet-en-fr",
+                "display_name": "Parakeet EN/FR",
+                "roles": ["asr"],
+                "languages": ["en", "fr"],
+                "state": "installed",
+                "active_for": ["asr"],
+                "license": "CC-BY-4.0",
+                "license_verified": true,
+                "platform_supported": true
+            }],
+            "profiles": [{
+                "id": "parakeet-en-fr",
+                "description": "Parakeet EN/FR",
+                "asr": "parakeet-en-fr",
+                "languages": ["en", "fr"],
+                "active": true
+            }]
+        });
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        visual.run_until_parked();
+
+        // Open the language picker and select French, then before the first write settles
+        // attempt to open the picker and select Portuguese.
+        let trigger = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox) && node.value() == Some("English")
+                })
+                .expect("settings-language-picker ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let fr_center = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Français · French")
+                })
+                .expect("French option")
+                .bounds()
+                .center()
+        });
+        let click_without_parking =
+            |visual: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+                visual.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+            };
+        // Click French without parking so the first config write is in flight.
+        click_without_parking(visual, fr_center);
+        assert!(view.read_with(visual, |this, _| this.saving.contains("language")));
+
+        // While saving, clicking the picker must not open a second selection for Portuguese.
+        let trigger_during_save = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.label() == Some("Meeting language")
+                })
+                .expect("settings-language-picker while saving")
+                .bounds()
+        });
+        click_without_parking(
+            visual,
+            gpui::point(
+                trigger_during_save.center().x,
+                trigger_during_save.top() + gpui::px(12.),
+            ),
+        );
+        let pt_option = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Português · Portuguese")
+                })
+                .map(|node| node.bounds().center())
+        });
+        if let Some(pt_center) = pt_option {
+            click_without_parking(visual, pt_center);
+        }
+        assert!(
+            pt_option.is_none(),
+            "picker must stay disabled while language write is in flight"
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir).unwrap().default_language.as_deref(),
+            Some("fr")
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(view.read(cx).language.read(cx).value().as_ref(), "fr");
+            assert!(tree.all("settings-language-support").is_empty());
+        });
+
+        // A failed write still rolls back both the selected language and unsupported warning.
+        std::fs::remove_file(data_dir.join("config.toml")).unwrap();
+        std::fs::create_dir_all(data_dir.join("config.toml")).unwrap();
+        let trigger_after = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.label() == Some("Meeting language")
+                })
+                .expect("settings-language-picker after save")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(
+                trigger_after.center().x,
+                trigger_after.top() + gpui::px(12.),
+            ),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let pt_center = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Português · Portuguese")
+                })
+                .expect("Portuguese option")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(pt_center, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(view.read(cx).language.read(cx).value().as_ref(), "fr");
+            assert!(tree.all("settings-language-support").is_empty());
         });
     }
 }

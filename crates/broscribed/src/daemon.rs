@@ -779,6 +779,10 @@ impl Shared {
         stopped
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.shutdown.is_triggered()
+    }
+
     /// Admits one capture (a recording, setup sample, audio check or
     /// permission prompt) under the session mutex `session` guards: refused
     /// while the daemon stops, while an install admission is held, until
@@ -1433,7 +1437,7 @@ impl Daemon {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shared.stopping.load(Ordering::Acquire) || self.shared.shutdown.is_triggered()
+        self.shared.is_shutting_down()
     }
 
     /// At agent start: opens the status app when
@@ -4828,13 +4832,7 @@ fn open_session(
     let config = config_or_default(&s.cfg.data_dir);
     let language = match &params.language {
         Some(language) => Some(language.clone()),
-        None => config.default_language.clone().filter(|language| {
-            let valid = valid_language(language);
-            if !valid {
-                tracing::warn!("config.toml default_language is not a language tag; ignoring it");
-            }
-            valid
-        }),
+        None => config.usable_default_language(),
     };
     let devices = lock(&s.devices).clone();
     let mic = lock(&s.sample_mic).clone();
@@ -4933,12 +4931,7 @@ fn warning_kind(warning: &CaptureWarning) -> &'static str {
 /// A BCP 47-shaped tag (`en`, `pt-BR`, `zh-Hant-TW`) short enough for a live
 /// language frame, so a session language never breaks the live preview.
 fn valid_language(tag: &str) -> bool {
-    let mut parts = tag.split('-');
-    tag.len() <= broscribe_ipc::live::MAX_LANGUAGE_BYTES
-        && parts.next().is_some_and(|l| {
-            (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic())
-        })
-        && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+    broscribe_core::config::valid_recording_language_tag(tag)
 }
 
 /// The tag that asks recognition to detect the language. As a start or
@@ -13539,6 +13532,7 @@ pub(crate) mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         assert!(d.shared.reserve_job(progress.clone()));
         let refusal = d
@@ -13583,6 +13577,7 @@ pub(crate) mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         let client = restarted.connect();
         assert_eq!(
@@ -13712,6 +13707,7 @@ pub(crate) mod tests {
             fraction: Some(0.0),
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         let client = d.connect();
         assert!(d.shared.reserve_job(progress.clone()));

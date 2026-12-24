@@ -74,7 +74,7 @@ pub(crate) fn notice_key(notice: Notice) -> Key {
     }
 }
 
-pub(crate) fn notice_pane(notice: Notice) -> Option<(SettingsPane, Key)> {
+fn notice_pane(notice: Notice) -> Option<(SettingsPane, Key)> {
     let pane = match notice {
         Notice::InputMonitoring => (
             SettingsPane::InputMonitoring,
@@ -89,7 +89,7 @@ pub(crate) fn notice_pane(notice: Notice) -> Option<(SettingsPane, Key)> {
         .then_some(pane)
 }
 
-pub(crate) fn notice_text(notice: Notice, locale: Locale) -> String {
+fn notice_text(notice: Notice, locale: Locale) -> String {
     match notice {
         Notice::ShortcutTaken(shortcut) => i18n::fmt_in(
             locale,
@@ -100,13 +100,60 @@ pub(crate) fn notice_text(notice: Notice, locale: Locale) -> String {
     }
 }
 
-pub(crate) fn open_pane(pane: SettingsPane, cx: &App) {
+fn open_pane(pane: SettingsPane, cx: &App) {
     cx.background_spawn(async move {
         if let Err(error) = NativePlatform::system_settings().open(pane) {
             tracing::warn!(code = error.code(), "opening system settings");
         }
     })
     .detach();
+}
+
+pub(crate) fn notice_rows<V: 'static>(
+    line_id: &'static str,
+    open_id: &'static str,
+    notices: impl IntoIterator<Item = Notice>,
+    locale: Locale,
+    cx: &Context<V>,
+) -> Vec<gpui::AnyElement> {
+    notices
+        .into_iter()
+        .enumerate()
+        .map(|(index, notice)| {
+            let line = kit::status_line(
+                (line_id, index),
+                StatusKind::Attention,
+                notice_text(notice, locale),
+                cx,
+            );
+            let open = notice_pane(notice).map(|(pane, label)| {
+                kit::design_button(
+                    (open_id, index),
+                    i18n::t_in(locale, label),
+                    ActionStyle {
+                        variant: ActionVariant::Outline,
+                        ..ActionStyle::default()
+                    },
+                    cx,
+                    move |_, _, cx| open_pane(pane, cx),
+                )
+            });
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .child(
+                    div()
+                        .flex_grow(1.)
+                        .flex_basis(rems(14.))
+                        .min_w_0()
+                        .child(line),
+                )
+                .children(open)
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// A language tag's primary subtag in capitals (`pt-BR` → `PT`).
@@ -408,42 +455,13 @@ impl DictationView {
         let Some(controller) = self.controller(cx) else {
             return out;
         };
-        for (index, notice) in controller.read(cx).notices(cx).into_iter().enumerate() {
-            let line = kit::status_line(
-                ("dictation-notice", index),
-                StatusKind::Attention,
-                notice_text(notice, locale),
-                cx,
-            );
-            let open = notice_pane(notice).map(|(pane, label)| {
-                kit::design_button(
-                    ("dictation-notice-open", index),
-                    i18n::t_in(locale, label),
-                    ActionStyle {
-                        variant: ActionVariant::Outline,
-                        ..ActionStyle::default()
-                    },
-                    cx,
-                    move |_, _, cx| open_pane(pane, cx),
-                )
-            });
-            out.push(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(
-                        div()
-                            .flex_grow(1.)
-                            .flex_basis(rems(14.))
-                            .min_w_0()
-                            .child(line),
-                    )
-                    .children(open)
-                    .into_any_element(),
-            );
-        }
+        out.extend(notice_rows(
+            "dictation-notice",
+            "dictation-notice-open",
+            controller.read(cx).notices(cx),
+            locale,
+            cx,
+        ));
         out
     }
 

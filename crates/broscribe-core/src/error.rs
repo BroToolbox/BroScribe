@@ -54,6 +54,8 @@ pub enum Error {
         person_id: crate::PersonId,
         person_name: Option<String>,
     },
+    #[error("{}", .0.english())]
+    RepairPreviewChanged(crate::confirmation::RepairPreviewReason),
     /// A known service failure whose stable code must survive CLI/IPC translation.
     #[error("{message}")]
     Service { code: &'static str, message: String },
@@ -83,7 +85,9 @@ impl Error {
             Error::Decode(_) => "decode",
             Error::Inference(_) => "inference",
             Error::LeaseLost(_) => "lease_lost",
-            Error::IdentityRepairPreviewChanged { .. } => crate::confirmation::CHANGED_CODE,
+            Error::IdentityRepairPreviewChanged { .. } | Error::RepairPreviewChanged(_) => {
+                crate::confirmation::CHANGED_CODE
+            }
             Error::Service { code, .. } => code,
             Error::Internal(_) => "internal",
         }
@@ -101,137 +105,50 @@ impl Error {
     pub fn io_at(path: &Path, source: std::io::Error) -> Self {
         Error::io(path.display().to_string(), source)
     }
-}
 
-/// Lossless, cloneable snapshot of an [`Error`] for batched lookups that must
-/// preserve exact error variants, codes and `io::ErrorKind`s across multiple
-/// queried keys without re-reading disk.
-#[derive(Clone, Debug)]
-pub(crate) enum StoredError {
-    DaemonUnavailable(String),
-    NotConfigured(String),
-    ConsentRequired(String),
-    ReauthRequired(String),
-    McpDisabled(String),
-    LibraryBusy(String),
-    NotFound(String),
-    AlreadyExists(String),
-    AccountExists {
-        account_id: crate::calendar::AccountId,
-    },
-    InvalidInput(String),
-    InvalidManifest(String),
-    Unsupported(String),
-    ModelMissing(String),
-    Schema(String),
-    Io {
-        context: String,
-        kind: std::io::ErrorKind,
-        message: String,
-    },
-    Decode(String),
-    Inference(String),
-    LeaseLost(String),
-    IdentityRepairPreviewChanged {
-        person_id: crate::PersonId,
-        person_name: Option<String>,
-    },
-    Service {
-        code: &'static str,
-        message: String,
-    },
-    Internal(String),
-}
-
-impl StoredError {
-    pub(crate) fn from_error(error: &Error) -> Self {
-        match error {
-            Error::DaemonUnavailable(s) => Self::DaemonUnavailable(s.clone()),
-            Error::NotConfigured(s) => Self::NotConfigured(s.clone()),
-            Error::ConsentRequired(s) => Self::ConsentRequired(s.clone()),
-            Error::ReauthRequired(s) => Self::ReauthRequired(s.clone()),
-            Error::McpDisabled(s) => Self::McpDisabled(s.clone()),
-            Error::LibraryBusy(s) => Self::LibraryBusy(s.clone()),
-            Error::NotFound(s) => Self::NotFound(s.clone()),
-            Error::AlreadyExists(s) => Self::AlreadyExists(s.clone()),
-            Error::AccountExists { account_id } => Self::AccountExists {
-                account_id: account_id.clone(),
-            },
-            Error::InvalidInput(s) => Self::InvalidInput(s.clone()),
-            Error::InvalidManifest(s) => Self::InvalidManifest(s.clone()),
-            Error::Unsupported(s) => Self::Unsupported(s.clone()),
-            Error::ModelMissing(s) => Self::ModelMissing(s.clone()),
-            Error::Schema(s) => Self::Schema(s.clone()),
-            Error::Io { context, source } => Self::Io {
-                context: context.clone(),
-                kind: source.kind(),
-                message: source.to_string(),
-            },
-            Error::Decode(s) => Self::Decode(s.clone()),
-            Error::Inference(s) => Self::Inference(s.clone()),
-            Error::LeaseLost(s) => Self::LeaseLost(s.clone()),
-            Error::IdentityRepairPreviewChanged {
-                person_id,
-                person_name,
-            } => Self::IdentityRepairPreviewChanged {
-                person_id: person_id.clone(),
-                person_name: person_name.clone(),
-            },
-            Error::Service { code, message } => Self::Service {
-                code,
-                message: message.clone(),
-            },
-            Error::Internal(s) => Self::Internal(s.clone()),
-        }
-    }
-
-    pub(crate) fn to_error(&self) -> Error {
+    /// Copies an [`Error`] for batched lookups, preserving variants, codes,
+    /// messages and `io::ErrorKind` across multiple queried keys without
+    /// re-reading disk.
+    pub(crate) fn copy_for_lookup(&self) -> Self {
         match self {
-            Self::DaemonUnavailable(s) => Error::DaemonUnavailable(s.clone()),
-            Self::NotConfigured(s) => Error::NotConfigured(s.clone()),
-            Self::ConsentRequired(s) => Error::ConsentRequired(s.clone()),
-            Self::ReauthRequired(s) => Error::ReauthRequired(s.clone()),
-            Self::McpDisabled(s) => Error::McpDisabled(s.clone()),
-            Self::LibraryBusy(s) => Error::LibraryBusy(s.clone()),
-            Self::NotFound(s) => Error::NotFound(s.clone()),
-            Self::AlreadyExists(s) => Error::AlreadyExists(s.clone()),
-            Self::AccountExists { account_id } => Error::AccountExists {
+            Error::DaemonUnavailable(s) => Error::DaemonUnavailable(s.clone()),
+            Error::NotConfigured(s) => Error::NotConfigured(s.clone()),
+            Error::ConsentRequired(s) => Error::ConsentRequired(s.clone()),
+            Error::ReauthRequired(s) => Error::ReauthRequired(s.clone()),
+            Error::McpDisabled(s) => Error::McpDisabled(s.clone()),
+            Error::LibraryBusy(s) => Error::LibraryBusy(s.clone()),
+            Error::NotFound(s) => Error::NotFound(s.clone()),
+            Error::AlreadyExists(s) => Error::AlreadyExists(s.clone()),
+            Error::AccountExists { account_id } => Error::AccountExists {
                 account_id: account_id.clone(),
             },
-            Self::InvalidInput(s) => Error::InvalidInput(s.clone()),
-            Self::InvalidManifest(s) => Error::InvalidManifest(s.clone()),
-            Self::Unsupported(s) => Error::Unsupported(s.clone()),
-            Self::ModelMissing(s) => Error::ModelMissing(s.clone()),
-            Self::Schema(s) => Error::Schema(s.clone()),
-            Self::Io {
-                context,
-                kind,
-                message,
-            } => Error::Io {
+            Error::InvalidInput(s) => Error::InvalidInput(s.clone()),
+            Error::InvalidManifest(s) => Error::InvalidManifest(s.clone()),
+            Error::Unsupported(s) => Error::Unsupported(s.clone()),
+            Error::ModelMissing(s) => Error::ModelMissing(s.clone()),
+            Error::Schema(s) => Error::Schema(s.clone()),
+            Error::Io { context, source } => Error::Io {
                 context: context.clone(),
-                source: std::io::Error::new(*kind, message.clone()),
+                source: std::io::Error::new(source.kind(), source.to_string()),
             },
-            Self::Decode(s) => Error::Decode(s.clone()),
-            Self::Inference(s) => Error::Inference(s.clone()),
-            Self::LeaseLost(s) => Error::LeaseLost(s.clone()),
-            Self::IdentityRepairPreviewChanged {
+            Error::Decode(s) => Error::Decode(s.clone()),
+            Error::Inference(s) => Error::Inference(s.clone()),
+            Error::LeaseLost(s) => Error::LeaseLost(s.clone()),
+            Error::IdentityRepairPreviewChanged {
                 person_id,
                 person_name,
             } => Error::IdentityRepairPreviewChanged {
                 person_id: person_id.clone(),
                 person_name: person_name.clone(),
             },
-            Self::Service { code, message } => Error::Service {
+            Error::RepairPreviewChanged(reason) => Error::RepairPreviewChanged(*reason),
+            Error::Service { code, message } => Error::Service {
                 code,
                 message: message.clone(),
             },
-            Self::Internal(s) => Error::Internal(s.clone()),
+            Error::Internal(s) => Error::Internal(s.clone()),
         }
     }
-}
-
-pub(crate) fn clone_lookup_error(error: &Error) -> StoredError {
-    StoredError::from_error(error)
 }
 
 impl From<std::io::Error> for Error {
@@ -268,5 +185,57 @@ mod tests {
             .code(),
             "secret_store_timeout"
         );
+    }
+
+    #[test]
+    fn copy_for_lookup_preserves_codes_messages_and_io_kind() {
+        let io_err = Error::io(
+            "/library/2026/01",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        let copied_io = io_err.copy_for_lookup();
+        assert_eq!(copied_io.code(), "io");
+        assert_eq!(copied_io.to_string(), io_err.to_string());
+        assert!(matches!(
+            copied_io,
+            Error::Io { ref context, ref source }
+                if context == "/library/2026/01"
+                    && source.kind() == std::io::ErrorKind::PermissionDenied
+                    && source.to_string() == "denied"
+        ));
+
+        let svc = Error::Service {
+            code: crate::secret::TIMEOUT_CODE,
+            message: "timed out".into(),
+        };
+        let copied_svc = svc.copy_for_lookup();
+        assert_eq!(copied_svc.code(), svc.code());
+        assert_eq!(copied_svc.to_string(), svc.to_string());
+
+        let preview = Error::IdentityRepairPreviewChanged {
+            person_id: crate::PersonId::parse("p-000001").unwrap(),
+            person_name: Some("Alex".into()),
+        };
+        let copied_preview = preview.copy_for_lookup();
+        assert_eq!(copied_preview.code(), preview.code());
+        assert_eq!(copied_preview.to_string(), preview.to_string());
+        assert!(matches!(
+            copied_preview,
+            Error::IdentityRepairPreviewChanged { ref person_id, ref person_name }
+                if person_id.as_str() == "p-000001" && person_name.as_deref() == Some("Alex")
+        ));
+
+        let reason = Error::RepairPreviewChanged(
+            crate::confirmation::RepairPreviewReason::SavedMeetingsNeedRepair,
+        );
+        let copied_reason = reason.copy_for_lookup();
+        assert_eq!(copied_reason.code(), crate::confirmation::CHANGED_CODE);
+        assert_eq!(copied_reason.to_string(), reason.to_string());
+        assert!(matches!(
+            copied_reason,
+            Error::RepairPreviewChanged(
+                crate::confirmation::RepairPreviewReason::SavedMeetingsNeedRepair
+            )
+        ));
     }
 }

@@ -943,6 +943,45 @@ fn scalar(v: &serde_json::Value) -> String {
     }
 }
 
+/// Updates `config.toml` under its lock when `apply` is `Some` (checking
+/// request cancellation first), or reads the current config when `None`.
+/// Returns the resulting config and whether this command changed it.
+pub(super) fn update_config(
+    ctx: &Ctx<'_>,
+    apply: Option<impl FnOnce(&mut Config) -> Result<()>>,
+) -> Result<(Config, bool)> {
+    match apply {
+        None => Ok((ctx.config()?, false)),
+        Some(apply) => {
+            let (saved, before_rev) = Config::update(ctx.data_dir(), |config| {
+                ctx.check_request_cancelled()?;
+                let before_rev = config.revision();
+                apply(config)?;
+                Ok(before_rev)
+            })?;
+            let changed = saved.revision() != before_rev;
+            Ok((saved, changed))
+        }
+    }
+}
+
+/// Resolves `reference` to one person profile, or returns `not_found`.
+pub(crate) fn require_person(
+    lib: &Library,
+    reference: &str,
+) -> Result<broscribe_core::schema::Person> {
+    broscribe_core::ops::find_person(lib, reference)?
+        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
+}
+
+/// Resolves `reference` to one person ID, or returns `not_found`.
+pub(crate) fn require_person_id(
+    lib: &Library,
+    reference: &str,
+) -> Result<broscribe_core::PersonId> {
+    require_person(lib, reference).map(|person| person.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

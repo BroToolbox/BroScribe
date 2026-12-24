@@ -816,6 +816,94 @@ impl broscribe_platform::PcmSink for Resample16k {
     }
 }
 
+/// Places microphone chunks onto a fixed-length timeline starting at `epoch`
+/// at `rate` Hz. Contiguous chunks at the same sample rate (including untimed
+/// ones) are resampled together so fractional block ratios never drift,
+/// pre-roll before `epoch` is trimmed cleanly, and timestamp gaps stay zero.
+pub fn place_chunks(
+    chunks: Vec<broscribe_platform::MicChunk>,
+    epoch: std::time::Instant,
+    length: usize,
+    rate: u32,
+) -> broscribe_core::Result<Vec<f32>> {
+    if rate == 0 {
+        return Err(broscribe_core::Error::InvalidInput(
+            "unsupported audio check target rate".into(),
+        ));
+    }
+    let mut recorded = vec![0.0; length];
+    let mut cached: Option<(u32, Resampler)> = None;
+    let mut samples = Vec::new();
+    let mut run_start_s = 0.0f64;
+    let mut run_rate: Option<u32> = None;
+    let mut run_buf: Vec<f32> = Vec::new();
+    let mut cursor_s = 0.0f64;
+
+    let mut flush = |start_s: f64, in_rate: u32, buf: &mut Vec<f32>| {
+        if buf.is_empty() || length == 0 {
+            buf.clear();
+            return;
+        }
+        let resampler = match &mut cached {
+            Some((r, resampler)) if *r == in_rate => resampler,
+            slot => {
+                &mut slot
+                    .insert((in_rate, Resampler::new(f64::from(in_rate), f64::from(rate))))
+                    .1
+            }
+        };
+        resampler.process(buf, &mut samples);
+        buf.clear();
+        let n = samples.len();
+        let signed_start = (start_s * f64::from(rate)).round() as i64;
+        if signed_start <= -(n as i64) || signed_start >= length as i64 {
+            return;
+        }
+        let skip = (-signed_start).max(0) as usize;
+        let start = signed_start.max(0) as usize;
+        let take = (n - skip).min(length - start);
+        recorded[start..start + take].copy_from_slice(&samples[skip..skip + take]);
+    };
+
+    for chunk in chunks {
+        if !(8_000..=384_000).contains(&chunk.sample_rate) {
+            return Err(broscribe_core::Error::InvalidInput(
+                "unsupported audio check capture rate".into(),
+            ));
+        }
+        if chunk.samples_mono_f32.is_empty() {
+            continue;
+        }
+        let dur_s = chunk.samples_mono_f32.len() as f64 / f64::from(chunk.sample_rate);
+        let host_s = chunk.host_time.map(|at| {
+            if at >= epoch {
+                at.duration_since(epoch).as_secs_f64()
+            } else {
+                -epoch.duration_since(at).as_secs_f64()
+            }
+        });
+        let contiguous = run_rate == Some(chunk.sample_rate)
+            && host_s.is_none_or(|s| (s - cursor_s).abs() * f64::from(rate) <= 0.5);
+        if contiguous {
+            run_buf.extend_from_slice(&chunk.samples_mono_f32);
+            cursor_s += dur_s;
+        } else {
+            if let Some(in_rate) = run_rate {
+                flush(run_start_s, in_rate, &mut run_buf);
+            }
+            let start_s = host_s.unwrap_or(cursor_s);
+            run_start_s = start_s;
+            run_rate = Some(chunk.sample_rate);
+            run_buf.extend_from_slice(&chunk.samples_mono_f32);
+            cursor_s = start_s + dur_s;
+        }
+    }
+    if let Some(in_rate) = run_rate {
+        flush(run_start_s, in_rate, &mut run_buf);
+    }
+    Ok(recorded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1130,5 +1218,59 @@ mod tests {
         let c = Resampler::new(48_000.0, 16_000.0);
         let d = Resampler::new(48_000.0, 16_000.0);
         assert!(Arc::ptr_eq(&c.poly, &d.poly));
+    }
+
+    #[test]
+    fn place_chunks_handles_preroll_gaps_and_fractional_untimed_blocks() {
+        use broscribe_platform::MicChunk;
+        use std::time::{Duration, Instant};
+
+        let epoch = Instant::now();
+        // 1. Pre-roll before epoch + a 50 ms gap after 100 ms.
+        let mut pre = MicChunk::new(vec![0.25; 4_800], 48_000); // 100 ms: [-50 ms, +50 ms)
+        pre.host_time = Some(epoch - Duration::from_millis(50));
+        let mut after_gap = MicChunk::new(vec![0.5; 4_800], 48_000); // 100 ms: [+100 ms, +200 ms)
+        after_gap.host_time = Some(epoch + Duration::from_millis(100));
+        let placed = place_chunks(vec![pre, after_gap], epoch, 4_000, 16_000).unwrap();
+        assert!((placed[400] - 0.25).abs() < 0.02, "interior pre-roll tail");
+        assert!(
+            placed[900..1_500].iter().all(|s| *s == 0.0),
+            "50 ms gap must stay silent"
+        );
+        assert!(
+            (placed[2_400] - 0.5).abs() < 0.02,
+            "interior post-gap chunk"
+        );
+
+        // 2. Untimed 48 kHz 512-sample chunks over 4 s must match exact 64,000 samples.
+        let impulse_at_48k = 180_000usize; // 3.75 s -> sample 60,000 at 16 kHz
+        let mut raw = vec![0.0f32; 192_000];
+        for sample in &mut raw[impulse_at_48k..impulse_at_48k + 480] {
+            *sample = 1.0;
+        }
+        let chunks: Vec<MicChunk> = raw
+            .chunks(512)
+            .map(|c| MicChunk::new(c.to_vec(), 48_000))
+            .collect();
+        let out = place_chunks(chunks, epoch, 64_000, 16_000).unwrap();
+        let peak_idx = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert!(
+            (60_000..=60_160).contains(&peak_idx),
+            "expected peak near 60,080 without drift, got {peak_idx}"
+        );
+
+        // 3. Invalid capture rate is refused.
+        let bad = MicChunk::new(vec![0.0; 16], 1_000);
+        assert_eq!(
+            place_chunks(vec![bad], epoch, 160, 16_000)
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
     }
 }

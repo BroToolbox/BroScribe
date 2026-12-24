@@ -1207,4 +1207,51 @@ mod tests {
     fn status_probe_budget_covers_just_started_agent() {
         assert!(ANSWER_TIMEOUT >= Duration::from_secs(3));
     }
+
+    #[test]
+    fn watch_event_never_leaks_retention_stop_diagnostic() {
+        let line = broscribe_ipc::WorkerLine::parse(
+            r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Retention stopped.","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}}"#,
+        )
+        .expect("worker line parses");
+        let progress = broscribe_ipc::JobProgress {
+            job_id: "j-1".into(),
+            kind: "import".into(),
+            meeting_id: None,
+            failure_attempt: None,
+            phase: "progress".into(),
+            fraction: None,
+            message: line.message,
+            retention_stop: line.retention_stop,
+        };
+        let progress_out = watch_event(&broscribe_ipc::Event::JobProgress(progress.clone()))
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(
+            !progress_out.contains("/synthetic/private"),
+            "CLI/MCP watch leaked diagnostic in job_progress: {progress_out}"
+        );
+        assert!(progress_out.contains("\"code\":\"io\""), "{progress_out}");
+
+        let mut state: broscribe_ipc::DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 42,
+            "version": "test",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": "/synthetic/lib",
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        state.jobs.running = Some(progress);
+        let state_out = watch_event(&broscribe_ipc::Event::State(Box::new(state)))
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(
+            !state_out.contains("/synthetic/private"),
+            "CLI/MCP watch leaked diagnostic in daemon state: {state_out}"
+        );
+    }
 }

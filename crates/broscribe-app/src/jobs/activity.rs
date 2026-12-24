@@ -29,12 +29,6 @@ use crate::daemon::{DaemonClient, DaemonEvent};
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::state::AppState;
 
-/// Implemented by state that belongs to the app, such as download progress
-/// received over a child process's pipes.
-pub trait ActivityProvider {
-    fn activity_items(&self) -> Vec<ActivityItem>;
-}
-
 type DownloadAction = Rc<dyn Fn(&mut App) -> bool>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2571,6 +2565,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: None,
                         message: None,
+                        retention_stop: None,
                     },
                     JobSource::Daemon,
                 ),
@@ -2587,6 +2582,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: Some(attempt_4.clone()),
                         message: Some("late replay".into()),
+                        retention_stop: None,
                     },
                     JobSource::Daemon,
                 ),
@@ -2872,6 +2868,7 @@ mod tests {
                     failure_attempt: None,
                     fraction: None,
                     message: Some("transient".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -2888,6 +2885,7 @@ mod tests {
                     failure_attempt: Some("queue:9".into()),
                     fraction: None,
                     message: Some("newer failure".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -2979,6 +2977,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: None,
                         message: Some("transient".into()),
+                        retention_stop: None,
                     },
                     JobSource::LocalWorker,
                 ),
@@ -3024,6 +3023,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: None,
                         message: Some("transient".into()),
+                        retention_stop: None,
                     },
                     JobSource::LocalWorker,
                 ),

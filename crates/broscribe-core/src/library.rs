@@ -17,12 +17,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 mod merge_recovery;
-
-use crate::error::{StoredError, clone_lookup_error};
 
 use crate::index::IndexItem;
 use crate::lock::{LibraryLock, LockGuard};
@@ -679,11 +677,24 @@ impl Library {
 
     /// Keep readable branches available for scoped lookups and retention.
     pub fn scan_meeting_folders(&self, skipped: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+        self.scan_meeting_folders_since(None, skipped)
+    }
+
+    /// Meeting folders from `(year, month)` onward, recording any unreadable
+    /// year or month directory in `skipped` without touching older branches.
+    pub fn scan_meeting_folders_since(
+        &self,
+        since: Option<(i32, u32)>,
+        skipped: &mut Vec<Error>,
+    ) -> Result<Vec<PathBuf>> {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         SCAN_MEETING_FOLDERS.set(SCAN_MEETING_FOLDERS.get() + 1);
         let mut out = Vec::new();
         for year in subdirs(&self.root)? {
-            if !is_digits(&year, 4) {
+            let Some(year_num) = dir_digits(&year, 4) else {
+                continue;
+            };
+            if since.is_some_and(|(y, _)| (year_num as i32) < y) {
                 continue;
             }
             let months = match subdirs(&year) {
@@ -694,7 +705,10 @@ impl Library {
                 }
             };
             for month in months {
-                if !is_digits(&month, 2) {
+                let Some(month_num) = dir_digits(&month, 2) else {
+                    continue;
+                };
+                if since.is_some_and(|(y, m)| (year_num as i32, month_num) < (y, m)) {
                     continue;
                 }
                 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -784,6 +798,24 @@ impl Library {
         Ok(!folders
             .iter()
             .any(|dir| crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id)))
+    }
+
+    /// The lexicographically first candidate meeting folder matching `id`'s
+    /// short hex suffix without opening `meeting.json`, or `None` when none
+    /// exists or a calendar branch could not be listed (callers fall back to
+    /// authoritative lookup).
+    pub fn first_meeting_candidate_dir(&self, id: &MeetingId) -> Result<Option<PathBuf>> {
+        let suffix = format!("-{}", id.short_hex());
+        let mut skipped = Vec::new();
+        let folders = self.scan_meeting_folders(&mut skipped)?;
+        if !skipped.is_empty() {
+            return Ok(None);
+        }
+        Ok(folders.into_iter().find(|dir| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix))
+        }))
     }
 
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
@@ -934,11 +966,11 @@ impl Library {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         SCAN_MEETING_FOLDERS.set(SCAN_MEETING_FOLDERS.get() + 1);
         let mut dirs = Vec::new();
-        let mut skipped_error: Option<StoredError> = None;
-        let mut year_errors: HashMap<String, StoredError> = HashMap::new();
+        let mut skipped_error: Option<Arc<Error>> = None;
+        let mut year_errors: HashMap<String, Arc<Error>> = HashMap::new();
         let mut month_entries: HashMap<
             (String, String),
-            std::result::Result<Vec<OsString>, StoredError>,
+            std::result::Result<Vec<OsString>, Arc<Error>>,
         > = HashMap::new();
 
         for year in subdirs(&self.root)? {
@@ -952,9 +984,9 @@ impl Library {
             let months = match subdirs(&year) {
                 Ok(months) => months,
                 Err(error) => {
-                    let stored = clone_lookup_error(&error);
+                    let stored = Arc::new(error);
                     if skipped_error.is_none() {
-                        skipped_error = Some(stored.clone());
+                        skipped_error = Some(Arc::clone(&stored));
                     }
                     year_errors.insert(year_name, stored);
                     continue;
@@ -976,9 +1008,9 @@ impl Library {
                         month_entries.insert((year_name.clone(), month_name), Ok(names));
                     }
                     Err(error) => {
-                        let stored = clone_lookup_error(&error);
+                        let stored = Arc::new(error);
                         if skipped_error.is_none() {
-                            skipped_error = Some(stored.clone());
+                            skipped_error = Some(Arc::clone(&stored));
                         }
                         month_entries.insert((year_name.clone(), month_name), Err(stored));
                     }
@@ -1409,18 +1441,10 @@ impl Library {
     /// calls so planning across many meetings avoids reloading every `person.md`,
     /// reading the pending merge file, and canonicalizing the store root per meeting.
     pub fn prepare_meeting_update_preflight(&self) -> MeetingUpdatePreflight {
-        let pending_source =
-            crate::ops::pending_meeting_write_source(self).map_err(|e| StoredError::from_error(&e));
-        let people_ok = self
-            .people_lookup()
-            .map(|_| ())
-            .map_err(|e| StoredError::from_error(&e));
-        let store =
-            crate::cleanup::StoreRoot::open(self.root()).map_err(|e| StoredError::from_error(&e));
         MeetingUpdatePreflight {
-            pending_source,
-            people_ok,
-            store,
+            pending_source: crate::ops::pending_meeting_write_source(self),
+            people_ok: self.people_lookup().map(|_| ()),
+            store: crate::cleanup::StoreRoot::open(self.root()),
         }
     }
 
@@ -1445,22 +1469,24 @@ impl Library {
     ) {
         removal.prepare_meeting_index(meeting.id.clone());
         let record = dir.join(paths::MEETING_JSON);
-        let merge_check = match &preflight.pending_source {
-            Ok(source) => crate::ops::check_meeting_write_against(source.as_ref(), meeting),
-            Err(stored) => Err(stored.to_error()),
-        };
-        if let Err(error) = merge_check
-            .and_then(|()| {
-                crate::ops::check_overlay(meeting, None).map_err(|e| {
-                    Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
-                })
+        if let Err(error) = &preflight.pending_source {
+            removal.failed(error, &record);
+        } else if let Err(error) = crate::ops::check_meeting_write_against(
+            preflight
+                .pending_source
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref),
+            meeting,
+        )
+        .and_then(|()| {
+            crate::ops::check_overlay(meeting, None).map_err(|e| {
+                Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
             })
-            .and_then(|()| match &preflight.people_ok {
-                Ok(()) => Ok(()),
-                Err(stored) => Err(stored.to_error()),
-            })
-        {
+        }) {
             removal.failed(&error, &record);
+        } else if let Err(error) = &preflight.people_ok {
+            removal.failed(error, &record);
         }
         match &preflight.store {
             Ok(Some(store)) => {
@@ -1483,7 +1509,7 @@ impl Library {
                 }
             }
             Ok(None) => removal.doubt(&record, crate::cleanup::Doubt::NotUpdated),
-            Err(stored) => removal.failed(&stored.to_error(), &record),
+            Err(error) => removal.failed(error, &record),
         }
     }
 
@@ -1583,7 +1609,7 @@ pub(crate) enum CachedCandidate {
     Absent,
     NotRegularFile,
     Loaded(Box<Meeting>),
-    LoadError(StoredError),
+    LoadError(Arc<Error>),
 }
 
 /// Per-batch cache of candidate meeting folders so mixed journal-less and
@@ -1607,16 +1633,16 @@ impl MeetingCandidateCache {
 /// for batched session-meeting lookups.
 pub struct TolerantMeetingLookup<'a> {
     lookup: MeetingLookup<'a>,
-    skipped_error: Option<StoredError>,
-    year_errors: HashMap<String, StoredError>,
-    month_entries: HashMap<(String, String), std::result::Result<Vec<OsString>, StoredError>>,
+    skipped_error: Option<Arc<Error>>,
+    year_errors: HashMap<String, Arc<Error>>,
+    month_entries: HashMap<(String, String), std::result::Result<Vec<OsString>, Arc<Error>>>,
 }
 
 impl TolerantMeetingLookup<'_> {
     fn or_skipped<T>(&self, res: Result<T>) -> Result<T> {
         match res {
             Err(Error::NotFound(msg)) => match &self.skipped_error {
-                Some(error) => Err(error.to_error()),
+                Some(error) => Err(error.copy_for_lookup()),
                 None => Err(Error::NotFound(msg)),
             },
             other => other,
@@ -1697,15 +1723,14 @@ impl TolerantMeetingLookup<'_> {
                     Ok(metadata) if metadata.is_file() => {
                         match self.lookup.lib.load_meeting_at(dir) {
                             Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
-                            Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                            Err(error) => CachedCandidate::LoadError(Arc::new(error)),
                         }
                     }
                     Ok(_) => CachedCandidate::NotRegularFile,
                     Err(error) if error.kind() == ErrorKind::NotFound => CachedCandidate::Absent,
-                    Err(error) => CachedCandidate::LoadError(clone_lookup_error(&Error::io_at(
-                        &meeting_json,
-                        error,
-                    ))),
+                    Err(error) => {
+                        CachedCandidate::LoadError(Arc::new(Error::io_at(&meeting_json, error)))
+                    }
                 };
                 cache.entries.insert(dir.to_owned(), outcome);
             }
@@ -1715,12 +1740,12 @@ impl TolerantMeetingLookup<'_> {
                     return Ok((**meeting).clone());
                 }
                 Some(CachedCandidate::Loaded(_)) => {}
-                Some(CachedCandidate::LoadError(error)) => return Err(error.to_error()),
+                Some(CachedCandidate::LoadError(error)) => return Err(error.copy_for_lookup()),
                 None => {}
             }
         }
         match &self.skipped_error {
-            Some(error) => Err(error.to_error()),
+            Some(error) => Err(error.copy_for_lookup()),
             None => Err(Error::NotFound(format!("meeting {id}"))),
         }
     }
@@ -1730,7 +1755,7 @@ impl TolerantMeetingLookup<'_> {
     /// branch could not be listed.
     pub(crate) fn month_names(&self, year: &str, month: &str) -> Result<Vec<String>> {
         if let Some(error) = self.year_errors.get(year) {
-            return Err(error.to_error());
+            return Err(error.copy_for_lookup());
         }
         match self.month_entries.get(&(year.to_owned(), month.to_owned())) {
             Some(Ok(names)) => {
@@ -1741,7 +1766,7 @@ impl TolerantMeetingLookup<'_> {
                 out.sort();
                 Ok(out)
             }
-            Some(Err(error)) => Err(error.to_error()),
+            Some(Err(error)) => Err(error.copy_for_lookup()),
             None => Ok(Vec::new()),
         }
     }
@@ -2840,9 +2865,9 @@ impl WriteTx<'_> {
 
 /// Hoisted library-wide checks shared across a batch of meeting record preflights.
 pub struct MeetingUpdatePreflight {
-    pending_source: std::result::Result<Option<PersonId>, StoredError>,
-    people_ok: std::result::Result<(), StoredError>,
-    store: std::result::Result<Option<crate::cleanup::StoreRoot>, StoredError>,
+    pending_source: Result<Option<PersonId>>,
+    people_ok: Result<()>,
+    store: Result<Option<crate::cleanup::StoreRoot>>,
 }
 
 use crate::fold;
@@ -2869,10 +2894,15 @@ pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
     home
 }
 
+fn dir_digits(path: &Path, len: usize) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    (name.len() == len && name.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| name.parse().ok())
+        .flatten()
+}
+
 fn is_digits(path: &Path, len: usize) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.len() == len && n.bytes().all(|b| b.is_ascii_digit()))
+    dir_digits(path, len).is_some()
 }
 
 fn has_library_ledgers(root: &Path) -> Result<bool> {

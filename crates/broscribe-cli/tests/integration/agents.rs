@@ -112,7 +112,7 @@ impl Fixture {
                 cli: bin.join("broscribe"),
                 home: Some(root.join("home")),
                 search: SearchPaths::new(vec![agent_dir]),
-                vars: Vec::new(),
+                vars: broscribe_cli::AgentVars::Explicit(Vec::new()),
                 // An installed build: no location note.
                 about: about(Vec::new()),
                 uninstall: Arc::new(broscribe_platform::uninstall::FakeDesktopUninstall::default()),
@@ -618,12 +618,12 @@ fn the_last_registration_result_is_kept_between_invocations() {
 #[test]
 fn vendors_get_only_allow_listed_environment() {
     let mut f = Fixture::new(&[("codex", "export -p > \"$state\"")]);
-    f.deps.agents.vars = vec![
+    f.deps.agents.vars = broscribe_cli::AgentVars::Explicit(vec![
         ("HOME".into(), f.home().into()),
         ("CODEX_HOME".into(), f.root.join("codex-home").into()),
         ("BROSCRIBE_LIBRARY".into(), "/elsewhere".into()),
         ("SECRET_TOKEN".into(), "synthetic".into()),
-    ];
+    ]);
     f.json(&["mcp", "enable"]);
     let env = std::fs::read_to_string(f.root.join("codex.registered")).unwrap();
     // `export -p` quotes values differently per shell.

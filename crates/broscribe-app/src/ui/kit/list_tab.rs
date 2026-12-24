@@ -903,73 +903,14 @@ pub(crate) fn named_layer(
 /// assistive technology meets only the named host. A host the toolkit did
 /// name keeps its name.
 pub(crate) fn name_enclosing(role: gpui::Role, name: impl Into<SharedString>) -> impl IntoElement {
-    NameHost {
-        role,
-        name: name.into(),
-    }
-}
-
-struct NameHost {
-    role: gpui::Role,
-    name: SharedString,
-}
-
-impl Element for NameHost {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some("kit-name-host".into())
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (window.request_layout(gpui::Style::default(), [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
-
-    fn a11y_role(&self) -> Option<gpui::Role> {
-        Some(gpui::Role::GenericContainer)
-    }
-
-    fn a11y_synthetic_children(&mut self, _: &mut (), builder: &mut gpui::A11ySubtreeBuilder) {
-        if let Some(host) = builder.ancestor_node(self.role)
+    let name = name.into();
+    a11y_host("kit-name-host", move |builder| {
+        if let Some(host) = builder.ancestor_node(role)
             && host.label().is_none()
         {
-            host.set_label(self.name.to_string());
+            host.set_label(name.to_string());
         }
-    }
+    })
 }
 
 /// A zero-size element that writes what assistive technology needs onto
@@ -979,19 +920,19 @@ impl Element for NameHost {
 /// container, which AccessKit's platform adapters leave out.
 pub(crate) fn a11y_host(
     id: impl Into<ElementId>,
-    write: impl FnOnce(&mut gpui::A11ySubtreeBuilder) + 'static,
+    write: impl FnMut(&mut gpui::A11ySubtreeBuilder) + 'static,
 ) -> impl IntoElement {
     A11yHost {
         id: id.into(),
-        write: Some(Box::new(write)),
+        write: Box::new(write),
     }
 }
 
-type A11yWrite = Box<dyn FnOnce(&mut gpui::A11ySubtreeBuilder)>;
+type A11yWrite = Box<dyn FnMut(&mut gpui::A11ySubtreeBuilder)>;
 
 struct A11yHost {
     id: ElementId,
-    write: Option<A11yWrite>,
+    write: A11yWrite,
 }
 
 impl Element for A11yHost {
@@ -1044,9 +985,7 @@ impl Element for A11yHost {
     }
 
     fn a11y_synthetic_children(&mut self, _: &mut (), builder: &mut gpui::A11ySubtreeBuilder) {
-        if let Some(write) = self.write.take() {
-            write(builder);
-        }
+        (self.write)(builder);
     }
 }
 
@@ -1169,11 +1108,7 @@ impl Element for ListItem {
             }),
         }
         self.namer = self.name.clone().map(|name| {
-            let mut namer = NameHost {
-                role: gpui::Role::Dialog,
-                name,
-            }
-            .into_any_element();
+            let mut namer = name_enclosing(gpui::Role::Dialog, name).into_any_element();
             namer.layout_as_root(
                 size(AvailableSpace::MinContent, AvailableSpace::MinContent),
                 window,

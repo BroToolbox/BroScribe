@@ -127,9 +127,9 @@ pub(crate) use person_merge::{
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
 pub use recording::{
-    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RECORDING_CHANGED,
-    RecordingKeepCheck, RecordingKeepEdit, RecordingKeepOutcome, ReferenceClipResolver,
-    StopKeepingEffect, clip_of, clip_of_sample, clip_of_sample_in_meeting,
+    Clip, ClipFiles, ClipSource, ClipUnavailableReason, ENROLLMENT_DIR, PlaybackCache,
+    RECORDING_CHANGED, RecordingKeepCheck, RecordingKeepEdit, RecordingKeepOutcome,
+    ReferenceClipResolver, StopKeepingEffect, clip_of, clip_of_sample, clip_of_sample_in_meeting,
     confirmations_hold_recording, enqueue_playback_cache, is_readable_playback_cache_name,
     is_recording_changed, legacy_playback_cache_sha, listed_jobs, locate_clip,
     locate_meeting_clip_at, open_ready_playback_cache, playback_cache_candidate,

@@ -507,20 +507,14 @@ impl RecordControl {
         ))
     }
 
-    fn wire_agent_recovery_button(
-        &self,
+    fn label_agent_button(
         button: Button,
-        action: AgentRecovery,
-        locale: Locale,
+        focus: &FocusHandle,
+        label: &'static str,
         vertical_card: bool,
     ) -> Button {
-        let label = action.label_in(locale, false);
-        let button = button
-            .outline()
-            .track_focus(&self.recovery_focus)
-            .accessibility_label(label)
-            .disabled(self.agent.is_none());
-        let button = if vertical_card {
+        let button = button.track_focus(focus).accessibility_label(label);
+        if vertical_card {
             button
                 .small()
                 .h_auto()
@@ -530,7 +524,22 @@ impl RecordControl {
                 .child(div().min_w_0().whitespace_normal().text_left().child(label))
         } else {
             button.label(label)
-        };
+        }
+    }
+
+    fn wire_agent_recovery_button(
+        &self,
+        button: Button,
+        action: AgentRecovery,
+        locale: Locale,
+        vertical_card: bool,
+    ) -> Button {
+        let button = Self::label_agent_button(
+            button.outline().disabled(self.agent.is_none()),
+            &self.recovery_focus,
+            action.label_in(locale, false),
+            vertical_card,
+        );
         let agent = self.agent.clone();
         button.on_click(move |_, _, cx| {
             if let Some(agent) = &agent {
@@ -547,22 +556,12 @@ impl RecordControl {
         locale: Locale,
         vertical_card: bool,
     ) -> Button {
-        let label = i18n::t_in(locale, Key::CommonCopyDetails);
-        let button = button
-            .ghost()
-            .track_focus(&self.copy_details_focus)
-            .accessibility_label(label);
-        let button = if vertical_card {
-            button
-                .small()
-                .h_auto()
-                .min_h(kit::CONTROL_SM)
-                .max_w_full()
-                .py(kit::SPACE_1)
-                .child(div().min_w_0().whitespace_normal().text_left().child(label))
-        } else {
-            button.label(label)
-        };
+        let button = Self::label_agent_button(
+            button.ghost(),
+            &self.copy_details_focus,
+            i18n::t_in(locale, Key::CommonCopyDetails),
+            vertical_card,
+        );
         let agent = self.agent.clone();
         button.on_click(move |_, _, cx| {
             if let Some(agent) = &agent {

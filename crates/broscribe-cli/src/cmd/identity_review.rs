@@ -74,12 +74,10 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
 pub(super) fn merge_preview(ctx: &mut Ctx<'_>, a: &str, b: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let resolve = |reference: &str| {
-        ops::find_person(&lib, reference)?
-            .map(|person| person.id)
-            .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
-    };
-    let pair = ops::PersonPair::new(resolve(a)?, resolve(b)?);
+    let pair = ops::PersonPair::new(
+        super::require_person_id(&lib, a)?,
+        super::require_person_id(&lib, b)?,
+    );
     let preview = ops::preview_person_merge(&lib, &pair, &config.profile.speaker_embedding)?;
     ctx.emit(json!(preview), |out| {
         writeln!(
@@ -122,12 +120,10 @@ pub(super) fn not_same(ctx: &mut Ctx<'_>, a: &str, b: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let pair = lib.write(|tx| {
-        let resolve = |reference: &str| {
-            ops::find_person(tx.library(), reference)?
-                .map(|person| person.id)
-                .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
-        };
-        let pair = ops::PersonPair::new(resolve(a)?, resolve(b)?);
+        let pair = ops::PersonPair::new(
+            super::require_person_id(tx.library(), a)?,
+            super::require_person_id(tx.library(), b)?,
+        );
         ops::dismiss_person_duplicate(tx, &pair)?;
         Ok(pair)
     })?;
@@ -739,9 +735,7 @@ fn session_command(
                     json!(outcome)
                 }
                 SessionCommand::RemoveSample { person, sample_id } => {
-                    let person_id = ops::find_person(tx.library(), &person)?
-                        .map(|p| p.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    let person_id = super::require_person_id(tx.library(), &person)?;
                     json!(ops::remove_voice_sample(tx, &person_id, &sample_id)?)
                 }
                 SessionCommand::KeepIdentification { decision } => {
@@ -757,9 +751,7 @@ fn session_command(
                     meeting,
                     speaker,
                 } => {
-                    let person_id = ops::find_person(tx.library(), &person)?
-                        .map(|p| p.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    let person_id = super::require_person_id(tx.library(), &person)?;
                     let reopened = ops::reopen_identification(
                         tx,
                         &person_id,
@@ -775,9 +767,7 @@ fn session_command(
                     })
                 }
                 SessionCommand::ReopenSample { person, sample_id } => {
-                    let person_id = ops::find_person(tx.library(), &person)?
-                        .map(|p| p.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    let person_id = super::require_person_id(tx.library(), &person)?;
                     let reopened = ops::reopen_sample_outlier(tx, &person_id, &sample_id, model)?;
                     json!({
                         "person_id": person_id,

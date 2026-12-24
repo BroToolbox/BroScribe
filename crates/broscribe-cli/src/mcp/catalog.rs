@@ -408,10 +408,17 @@ pub(crate) fn tokens(tool: &rmcp::model::Tool) -> usize {
     serde_json::to_vec(tool).map_or(0, |bytes| bytes.len().div_ceil(4))
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENTRIES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The catalog joined with the router's definitions, in group order. A
 /// catalogued name the router lacks is left out, so nothing unrouted is
 /// ever offered; a routed tool the catalog lacks is never listed.
 pub(crate) fn entries() -> &'static [Entry] {
+    #[cfg(test)]
+    ENTRIES_CALLS.with(|c| c.set(c.get() + 1));
     static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
         let router = Server::shared_router();
@@ -431,20 +438,42 @@ pub(crate) fn entries() -> &'static [Entry] {
     })
 }
 
-fn entry(name: &str) -> Option<&'static Entry> {
-    entries().iter().find(|e| e.name == name)
+fn catalog_item(name: &str) -> Option<(&'static str, Group, Access)> {
+    CATALOG.iter().copied().find(|&(tool, _, _)| tool == name)
+}
+
+fn preset_contains(preset: McpToolsPreset, name: &str, access: Access) -> bool {
+    match preset {
+        McpToolsPreset::Basic => BASIC.contains(&name),
+        McpToolsPreset::Read => access == Reads,
+        McpToolsPreset::All => true,
+    }
 }
 
 fn preset_tools(preset: McpToolsPreset) -> BTreeSet<&'static str> {
-    entries()
+    CATALOG
         .iter()
-        .filter(|e| match preset {
-            McpToolsPreset::Basic => e.in_basic(),
-            McpToolsPreset::Read => e.access == Reads,
-            McpToolsPreset::All => true,
-        })
-        .map(|e| e.name)
+        .filter(|&&(name, _, access)| preset_contains(preset, name, access))
+        .map(|&(name, _, _)| name)
         .collect()
+}
+
+/// Whether `[mcp] tools` in `config` enables `name` (ignoring `[mcp] enabled`),
+/// without allocating a set or serializing tool schemas.
+pub(crate) fn is_enabled(config: &Config, name: &str) -> bool {
+    let Some((canonical, _, access)) = catalog_item(name) else {
+        return false;
+    };
+    match config.mcp.tools.as_ref() {
+        None => preset_contains(McpToolsPreset::Basic, canonical, access),
+        Some(McpToolsConfig::Preset(preset)) => preset_contains(*preset, canonical, access),
+        Some(McpToolsConfig::List(names)) => names.iter().any(|saved| saved == canonical),
+    }
+}
+
+/// Whether a running server serves `name` now (false while MCP is off).
+pub(crate) fn is_served(config: &Config, name: &str) -> bool {
+    config.mcp_enabled() && is_enabled(config, name)
 }
 
 /// `[mcp] tools` resolved against the catalog.
@@ -476,17 +505,21 @@ pub(crate) fn selection(config: &Config) -> Selection {
             unknown: Vec::new(),
         },
         Some(McpToolsConfig::List(names)) => {
-            let (known, unknown): (Vec<_>, Vec<_>) =
-                names.iter().partition(|name| entry(name).is_some());
+            let mut enabled = BTreeSet::new();
+            let mut unknown = Vec::new();
+            for name in names {
+                match catalog_item(name) {
+                    Some((canonical, _, _)) => {
+                        enabled.insert(canonical);
+                    }
+                    None => unknown.push(name.clone()),
+                }
+            }
             Selection {
                 preset: "custom",
                 defaulted_from_upgrade,
-                enabled: known
-                    .into_iter()
-                    .filter_map(|n| entry(n))
-                    .map(|e| e.name)
-                    .collect(),
-                unknown: unknown.into_iter().cloned().collect(),
+                enabled,
+                unknown,
             }
         }
     }
@@ -510,7 +543,7 @@ pub(crate) fn validate(spec: McpToolsConfig) -> Result<McpToolsConfig> {
     let unknown: Vec<&str> = names
         .iter()
         .map(|name| name.trim())
-        .filter(|name| entry(name).is_none())
+        .filter(|name| catalog_item(name).is_none())
         .collect();
     if !unknown.is_empty() {
         let formatted: Vec<String> = unknown.iter().map(|name| format!("{name:?}")).collect();
@@ -687,7 +720,10 @@ mod tests {
         assert_eq!(basic.len(), 12);
         assert_eq!(basic, BASIC.into_iter().collect());
         for name in BASIC {
-            let e = entry(name).unwrap_or_else(|| panic!("{name} is not routed"));
+            let e = entries()
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} is not routed"));
             assert_eq!(e.access, Reads, "{name}");
         }
         let read = preset_tools(McpToolsPreset::Read);
@@ -752,6 +788,48 @@ mod tests {
             ]))
             .unwrap(),
             McpToolsConfig::List(vec!["get_meeting".into(), "list_people".into()])
+        );
+    }
+
+    #[test]
+    fn catalog_selection_and_validation_skip_schema_serialization() {
+        ENTRIES_CALLS.with(|c| c.set(0));
+        let mut config = Config::default();
+        for enabled in [None, Some(false), Some(true)] {
+            config.mcp.enabled = enabled;
+            for tools in [
+                None,
+                Some(McpToolsConfig::Preset(McpToolsPreset::Basic)),
+                Some(McpToolsConfig::Preset(McpToolsPreset::Read)),
+                Some(McpToolsConfig::Preset(McpToolsPreset::All)),
+                Some(McpToolsConfig::List(vec![
+                    "get_meeting".into(),
+                    "gone_tool".into(),
+                    "get_meeting".into(),
+                ])),
+            ] {
+                config.mcp.tools = tools;
+                let selected = selection(&config);
+                let live = served(&config);
+                for &(name, _, _) in CATALOG {
+                    assert_eq!(
+                        is_enabled(&config, name),
+                        selected.enabled.contains(name),
+                        "{name}"
+                    );
+                    assert_eq!(is_served(&config, name), live.contains(name), "{name}");
+                }
+                assert!(!is_enabled(&config, "gone_tool"));
+                assert!(!is_served(&config, "gone_tool"));
+                assert!(!is_enabled(&config, "not_a_real_tool"));
+                assert!(!is_served(&config, "not_a_real_tool"));
+            }
+        }
+        let _ = validate(McpToolsConfig::List(vec!["get_meeting".into()])).unwrap();
+        assert_eq!(
+            ENTRIES_CALLS.with(|c| c.get()),
+            0,
+            "selection, served, is_enabled, is_served, and validate must not trigger entries() schema serialization"
         );
     }
 }

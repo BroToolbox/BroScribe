@@ -31,7 +31,7 @@ pub use capture::{
     ChunkCutoff, DiskHealth, DiskLevel, LiveSink, OrphanFailure, OrphanRecovery, SessionConfig,
     SessionHandle, SessionStatus, StoppedSession, TrackHealth, TrackState,
 };
-pub use jobs::{BATCH_JOBS_ENV, RecordJobInput, WorkerLine};
+pub use jobs::{BATCH_JOBS_ENV, RecordJobInput, RetentionStop, WorkerLine};
 pub use live::{
     Frame, LiveEvent, LiveFrame, LiveSegment, LiveSpeaker, Track, read_frame, write_frame,
     write_frame_compact_into,

@@ -233,9 +233,14 @@ fn setup_json_keeps_ids_and_completes_only_the_steps_taken() {
 fn text_size_is_reported_and_persisted_with_json() {
     let dir = tempfile::tempdir().unwrap();
     let deps = fixture(dir.path());
+    let steps = json!(["small", "standard", "large", "larger", "largest"]);
     let (code, initial, _) = command(&deps, &["settings", "text-size"]);
     assert_eq!(code, 0);
-    assert_eq!(initial, json!({"reading_size": "standard", "scale": 1.0}));
+    assert_eq!(initial["reading_size"], "standard");
+    assert_eq!(initial["scale"], 1.0);
+    assert_eq!(initial["steps"], steps);
+    assert_eq!(initial["changed"], false);
+    assert_eq!(command(&deps, &["app", "reading-size"]).1, initial);
 
     for (step, scale) in [
         ("small", 0.875),
@@ -244,13 +249,20 @@ fn text_size_is_reported_and_persisted_with_json() {
         ("larger", 1.5),
         ("largest", 2.0),
     ] {
-        let expected = json!({"reading_size": step, "scale": scale});
         let (code, saved, _) = command(&deps, &["settings", "text-size", step]);
         assert_eq!(code, 0);
-        assert_eq!(saved, expected);
+        assert_eq!(saved["reading_size"], step);
+        assert_eq!(saved["scale"], scale);
+        assert_eq!(saved["steps"], steps);
+        assert_eq!(saved["changed"], true);
         let (code, read, _) = command(&deps, &["settings", "text-size"]);
         assert_eq!(code, 0);
-        assert_eq!(read, expected);
+        assert_eq!(read["reading_size"], step);
+        assert_eq!(read["scale"], scale);
+        assert_eq!(read["steps"], steps);
+        assert_eq!(read["changed"], false);
+        assert_eq!(read["revision"], saved["revision"]);
+        assert_eq!(command(&deps, &["app", "reading-size"]).1, read);
     }
 }
 
@@ -1391,4 +1403,58 @@ fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
     );
     assert!(note.contains("may still be on this computer"), "{note}");
     assert!(!note.contains(kept[0].id.as_str()), "{note}");
+}
+
+#[test]
+fn default_language_enforces_recording_byte_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
+    let too_long = format!("en{}", "-abcdefgh".repeat(7));
+    assert_eq!(max_len.len(), broscribe_core::config::MAX_LANGUAGE_BYTES);
+    assert_eq!(
+        too_long.len(),
+        broscribe_core::config::MAX_LANGUAGE_BYTES + 1
+    );
+
+    let (code, value, _) = command(&deps, &["settings", "default-language", &max_len]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["default_language"], max_len);
+
+    let (code, _, _) = command(&deps, &["settings", "default-language", &too_long]);
+    assert_ne!(code, 0, "65-byte default language must be rejected");
+    assert_eq!(
+        command(&deps, &["settings", "default-language"]).1["default_language"],
+        max_len
+    );
+
+    // Rejecting invalid --lang in a fresh data dir must not create the library.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_deps = fixture(fresh.path());
+    let (code, _, _) = command(
+        &fresh_deps,
+        &["setup", "--non-interactive", "--lang", &too_long],
+    );
+    assert_ne!(code, 0, "65-byte setup --lang must be rejected");
+    assert!(
+        !fresh.path().join("library").exists(),
+        "invalid setup --lang must fail before creating the library"
+    );
+
+    let (code, _, _) = command(&deps, &["setup", "--non-interactive", "--lang", &too_long]);
+    assert_ne!(code, 0, "65-byte setup --lang must be rejected");
+    assert_eq!(
+        command(&deps, &["settings", "default-language"]).1["default_language"],
+        max_len
+    );
+
+    let (code, value, _) = command(&deps, &["setup", "--non-interactive", "--lang", &max_len]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["language"], max_len);
+
+    // v0.6.0 compatibility: `--lang auto` (any case) maps to auto-detect.
+    let (code, value, _) = command(&deps, &["setup", "--non-interactive", "--lang", "AUTO"]);
+    assert_eq!(code, 0, "{value}");
+    assert!(value["language"].is_null(), "{value}");
+    assert!(command(&deps, &["settings", "default-language"]).1["default_language"].is_null());
 }

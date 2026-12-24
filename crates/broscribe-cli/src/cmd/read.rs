@@ -111,7 +111,9 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         None => {
             let hits = index.search(&q)?;
             let results = hits.iter().map(hit_value).collect::<Result<Vec<_>>>()?;
-            (hits, json!({ "results": results }))
+            let mut out = serde_json::Map::new();
+            out.insert("results".into(), Value::Array(results));
+            (hits, Value::Object(out))
         }
         Some(request) => {
             let mut hits = Vec::new();
@@ -318,7 +320,9 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
         None => {
             let hits = index.search_meetings(&q)?;
             let rows = hits.iter().map(meeting_row).collect::<Result<Vec<_>>>()?;
-            (hits, json!({ "meetings": rows }))
+            let mut out = serde_json::Map::new();
+            out.insert("meetings".into(), Value::Array(rows));
+            (hits, Value::Object(out))
         }
         Some(request) => {
             let mut hits = Vec::new();
@@ -340,8 +344,12 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
                 Ok(row)
             })
             .collect::<Result<Vec<_>>>()?;
-        value["transcript_matches"] = json!(rows);
-        rows
+        if ctx.json {
+            value["transcript_matches"] = Value::Array(rows);
+            Vec::new()
+        } else {
+            rows
+        }
     } else {
         Vec::new()
     };
@@ -815,17 +823,18 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
             }
             map
         });
+        let segments: Vec<Value> = shown
+            .iter()
+            .map(|s| segment_value(s, &m, &people, segments_by_id.as_ref()))
+            .collect();
         let mut value = json!({
             "meeting_id": m.id,
             "title": m.title,
             "started_at": m.started_at,
-            "segments": shown
-                .iter()
-                .map(|s| segment_value(s, &m, &people, segments_by_id.as_ref()))
-                .collect::<Vec<_>>(),
             "bookmarks": m.bookmarks,
             "notes": m.notes,
         });
+        value["segments"] = Value::Array(segments);
         page.describe(&mut value);
         if let Some(view) = &view {
             let stale = apply_translation(view, shown, value["segments"].as_array_mut());
@@ -1139,8 +1148,7 @@ pub(super) fn duplicates(
 pub(super) fn person(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let p = ops::find_person(&lib, reference)?
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
+    let p = super::require_person(&lib, reference)?;
     let view = ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &p.id)?;
     ctx.emit_try_lazy(
         || to_value(&view),
@@ -1487,8 +1495,7 @@ pub(super) fn person_photo(
 ) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let person = ops::find_person(&lib, reference)?
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
+    let person = super::require_person(&lib, reference)?;
     let service = super::integrations::service(ctx)?;
     let account = account
         .map(super::integrations::qualified_account)

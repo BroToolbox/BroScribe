@@ -409,16 +409,13 @@ impl SearchView {
                 )
                 .into_any_element()
             }
-            Row::Result(key) => {
+            Row::Result(key, source) => {
                 let selected = active.as_ref() == Some(key);
                 let focused = self.row_focus[key].is_focused(window);
                 let result = match key {
                     ResultKey::Meeting(id) => self.meeting(
                         key,
-                        self.results
-                            .meetings
-                            .iter()
-                            .find(|hit| hit.meeting_id == *id),
+                        source.map(|ix| &self.results.meetings[ix]),
                         self.results
                             .group_by_id
                             .get(id)
@@ -428,12 +425,7 @@ impl SearchView {
                         cx,
                     ),
                     ResultKey::Person(id) => {
-                        let person = self
-                            .results
-                            .people
-                            .iter()
-                            .find(|person| person.id == *id)
-                            .expect("projected person");
+                        let person = &self.results.people[source.expect("projected person")];
                         let identity = if person.is_self {
                             AvatarIdentity::Me
                         } else {
@@ -473,12 +465,7 @@ impl SearchView {
                         )
                     }
                     ResultKey::Tag(tag) => {
-                        let (_, count) = self
-                            .results
-                            .tags
-                            .iter()
-                            .find(|(name, _)| name == tag)
-                            .expect("projected tag");
+                        let (_, count) = &self.results.tags[source.expect("projected tag")];
                         let details =
                             i18n::plural(PluralKey::LibraryListMeetingCount, u64::from(*count), cx);
                         self.action_row(
@@ -509,8 +496,8 @@ impl SearchView {
                                 .child(details),
                         )
                     }
-                    ResultKey::Generated(id, item) => {
-                        let hit = self.results.generated(id, item);
+                    ResultKey::Generated(_, _) => {
+                        let hit = &self.results.generated[source.expect("projected text")];
                         self.generated(key, hit, selected, focused, cx)
                     }
                     ResultKey::Moment(id, segment) => self.moment(

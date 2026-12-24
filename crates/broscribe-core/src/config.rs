@@ -1239,11 +1239,17 @@ pub fn valid_language_tag(tag: &str) -> bool {
         && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// A BCP 47-shaped tag short enough for live recording language frames
+/// ([`MAX_LANGUAGE_BYTES`]).
+pub fn valid_recording_language_tag(tag: &str) -> bool {
+    tag.len() <= MAX_LANGUAGE_BYTES && valid_language_tag(tag)
+}
+
 /// Normalizes a BCP 47-shaped tag (`EN` -> `en`, `pt-br` -> `pt-BR`,
 /// `zh-hant-tw` -> `zh-Hant-TW`), rejecting empty, oversized, or malformed tags.
 pub fn normalize_language_tag(tag: &str) -> Option<String> {
     let trimmed = tag.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_LANGUAGE_BYTES || !valid_language_tag(trimmed) {
+    if trimmed.is_empty() || !valid_recording_language_tag(trimmed) {
         return None;
     }
     let mut parts = trimmed.split('-');
@@ -1818,6 +1824,19 @@ impl Config {
         validate_review_min_speech_s(seconds)?;
         self.review_min_speech_s = (seconds != REVIEW_MIN_SPEECH_S).then_some(seconds);
         Ok(())
+    }
+
+    /// `default_language` when it fits live recording frames, warning and
+    /// returning `None` if an older or hand-edited config holds an invalid or
+    /// oversized tag.
+    pub fn usable_default_language(&self) -> Option<String> {
+        self.default_language.clone().filter(|language| {
+            let valid = valid_recording_language_tag(language);
+            if !valid {
+                tracing::warn!("config.toml default_language is not a language tag; ignoring it");
+            }
+            valid
+        })
     }
 
     /// Explicitly configured preferred languages (empty when not set yet).
@@ -3806,6 +3825,14 @@ mod notification_tests {
             assert!(valid_preferred_language_tag(tag), "{tag}");
         }
         // Exercises MAX_LANGUAGE_BYTES (>64 bytes) on a valid BCP 47 shape, plus within-cap acceptance.
+        let valid_64 = format!("en{}-abcde", "-abcdefg".repeat(7));
+        assert_eq!(valid_64.len(), MAX_LANGUAGE_BYTES);
+        assert!(valid_recording_language_tag(&valid_64));
+        assert!(valid_language_tag(&valid_64));
+        let over_64_exact = format!("en{}", "-abcdefgh".repeat(7));
+        assert_eq!(over_64_exact.len(), MAX_LANGUAGE_BYTES + 1);
+        assert!(!valid_recording_language_tag(&over_64_exact));
+        assert!(valid_language_tag(&over_64_exact));
         let valid_62 = format!("en{}", "-abcd".repeat(12));
         assert_eq!(valid_62.len(), 62);
         assert!(valid_preferred_language_tag(&valid_62));

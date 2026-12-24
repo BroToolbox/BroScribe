@@ -172,7 +172,10 @@ pub const RECORDING_LOCATIONS: &[ListedLocation] = &[
 /// Audio that is no meeting recording ([`RECORDING_LOCATIONS`]).
 pub const NOT_A_MEETING_RECORDING: &[(&str, &str)] = &[
     ("broscribe-cli/src/cmd/voice.rs", "pub(super) fn setup_try("),
-    ("broscribe-cli/src/cmd/audio_check.rs", "fn measure("),
+    (
+        "broscribe-cli/src/cmd/audio_check.rs",
+        "fn measure_standalone(",
+    ),
     ("broscribe-cli/src/cmd/timeline.rs", "fn write_clip("),
     ("broscribed/src/audio_check.rs", "pub(crate) fn write_wav("),
     ("broscribed/src/dictation.rs", "fn send_audio("),

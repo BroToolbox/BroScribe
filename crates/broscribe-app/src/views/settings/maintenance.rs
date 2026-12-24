@@ -2477,66 +2477,49 @@ fn repaired_index_counts(result: &Value) -> (&Value, Key, CountFields) {
     }
 }
 
+fn repair_preview_reason_key(reason: broscribe_core::confirmation::RepairPreviewReason) -> Key {
+    use broscribe_core::confirmation::RepairPreviewReason as Reason;
+    match reason {
+        Reason::SearchDestinationChanged => Key::FeedbackSettingsRepairSearch,
+        Reason::FullRebuildNeeded => Key::FeedbackSettingsRepairFull,
+        Reason::UpgradeBackfillNeeded => Key::FeedbackSettingsRepairUpgrade,
+        Reason::SavedMeetingsNeedRepair => Key::FeedbackSettingsRepairImports,
+        Reason::ManualActionsNeedRepair => Key::FeedbackSettingsRepairActions,
+        Reason::MoreItemsNeedRepair => Key::FeedbackSettingsRepairMore,
+        Reason::SkippedMeetingReadable => Key::FeedbackSettingsRepairReadable,
+        Reason::ManualActionsChanged => Key::FeedbackSettingsRepairActionsChanged,
+        Reason::MeetingsAndPeopleChanged => Key::FeedbackSettingsRepairBothChanged,
+        Reason::MeetingsChanged => Key::FeedbackSettingsRepairMeetingsChanged,
+        Reason::PeopleChanged => Key::FeedbackSettingsRepairPeopleChanged,
+    }
+}
+
 /// The CLI uses the same preview_changed code for independent repair
-/// scopes. Interpret only its fixed index messages and never echo file data.
+/// scopes. Localize by structured reason ID and never echo file data.
 fn repair_preview_change_in(
     locale: Locale,
     scope: RepairScope,
     result: &Value,
     message: &str,
 ) -> String {
-    let key = match (scope, message) {
-        (RepairScope::Identity, _) if result["person_id"].is_string() => {
-            let name = result["person_name"]
-                .as_str()
-                .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackSettingsSomeone));
-            let name = broscribe_core::render::NameStyle::Plain.apply(name);
-            return i18n::fmt_in(
-                locale,
-                Key::FeedbackSettingsVoiceChanged,
-                &[("name", &name)],
-            );
-        }
-        (
-            RepairScope::Identity,
-            "The Search destination for speaker rechecks changed since the preview.",
-        ) => Key::FeedbackSettingsRepairSearch,
-        (RepairScope::Index, "The search index now needs a full rebuild.") => {
-            Key::FeedbackSettingsRepairFull
-        }
-        (RepairScope::Index, "The search index now needs an upgrade backfill.") => {
-            Key::FeedbackSettingsRepairUpgrade
-        }
-        (RepairScope::Index, "Imported recordings now need index repair.") => {
-            Key::FeedbackSettingsRepairImports
-        }
-        (RepairScope::Index, "Manual actions now need index repair.") => {
-            Key::FeedbackSettingsRepairActions
-        }
-        (RepairScope::Index, "More meetings or people need index repair since the preview.") => {
-            Key::FeedbackSettingsRepairMore
-        }
-        (RepairScope::Index, "A meeting the preview would skip can now be read.") => {
-            Key::FeedbackSettingsRepairReadable
-        }
-        (RepairScope::Index, "Manual actions changed since the preview.") => {
-            Key::FeedbackSettingsRepairActionsChanged
-        }
-        (RepairScope::Index, "Meeting and person files changed since the preview.") => {
-            Key::FeedbackSettingsRepairBothChanged
-        }
-        (RepairScope::Index, "Meeting files changed since the preview.") => {
-            Key::FeedbackSettingsRepairMeetingsChanged
-        }
-        (RepairScope::Index, "Person files changed since the preview.") => {
-            Key::FeedbackSettingsRepairPeopleChanged
-        }
-        _ => {
-            return CliError::answered(broscribe_core::confirmation::CHANGED_CODE, message)
-                .user_text_in(locale);
-        }
-    };
-    i18n::t_in(locale, key).to_owned()
+    if scope == RepairScope::Identity && result["person_id"].is_string() {
+        let name = result["person_name"]
+            .as_str()
+            .unwrap_or_else(|| i18n::t_in(locale, Key::FeedbackSettingsSomeone));
+        let name = broscribe_core::render::NameStyle::Plain.apply(name);
+        return i18n::fmt_in(
+            locale,
+            Key::FeedbackSettingsVoiceChanged,
+            &[("name", &name)],
+        );
+    }
+    if let Some(reason) = result.get("reason").and_then(|value| {
+        serde_json::from_value::<broscribe_core::confirmation::RepairPreviewReason>(value.clone())
+            .ok()
+    }) {
+        return i18n::t_in(locale, repair_preview_reason_key(reason)).to_owned();
+    }
+    CliError::answered(broscribe_core::confirmation::CHANGED_CODE, message).user_text_in(locale)
 }
 
 fn repair_feedback_in(
@@ -2843,7 +2826,11 @@ mod tests {
                 "temps": {"status": "done", "removed": 1, "orphan_temp_files": 0},
                 "deletions": {"status": "done", "finished": 0, "pending": 0},
                 "identity": {"status": "done", "samples_removed": 1, "rechecks_requested": 1},
-                "index": {"status": "preview_changed", "message": "Meeting files changed since the preview."},
+                "index": {
+                    "status": "preview_changed",
+                    "reason": "meetings_changed",
+                    "message": "Meeting files changed since the preview.",
+                },
             },
         });
         let feedback = repair_result_feedback_in(Locale::EnUs, &RepairScope::ALL, &report).unwrap();
@@ -2876,6 +2863,56 @@ mod tests {
                 .1
                 .contains("Rechecks are queued and wait for a worker")
         );
+    }
+
+    #[test]
+    fn repair_preview_reasons_localize_from_structured_id_and_fall_back_safely() {
+        use broscribe_core::confirmation::RepairPreviewReason;
+
+        for reason in RepairPreviewReason::ALL {
+            let scope = if reason == RepairPreviewReason::SearchDestinationChanged {
+                RepairScope::Identity
+            } else {
+                RepairScope::Index
+            };
+            let error = broscribe_core::Error::RepairPreviewChanged(reason);
+            assert_eq!(error.code(), broscribe_core::confirmation::CHANGED_CODE);
+            let report = json!({
+                "scopes": {
+                    scope.key(): {
+                        "status": "preview_changed",
+                        "code": error.code(),
+                        "reason": reason,
+                        "message": "reworded prose /synthetic/private",
+                    }
+                }
+            });
+            for locale in Locale::ALL {
+                let (kind, words) = repair_feedback_in(locale, scope, &report).unwrap();
+                assert_eq!(kind, StatusKind::Attention);
+                assert!(
+                    words.contains(i18n::t_in(locale, repair_preview_reason_key(reason))),
+                    "{reason:?} in {locale:?}: {words}"
+                );
+                assert!(!words.contains("/synthetic"));
+            }
+        }
+        // Unknown or omitted reason falls back without echoing raw error prose.
+        for reason in [json!("future_reason"), Value::Null] {
+            let report = json!({
+                "scopes": {
+                    "index": {
+                        "status": "preview_changed",
+                        "reason": reason,
+                        "message": "raw detail /synthetic/private",
+                    }
+                }
+            });
+            for locale in Locale::ALL {
+                let (_, words) = repair_feedback_in(locale, RepairScope::Index, &report).unwrap();
+                assert!(!words.contains("/synthetic"));
+            }
+        }
     }
 
     #[test]

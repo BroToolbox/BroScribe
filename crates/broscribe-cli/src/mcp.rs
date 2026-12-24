@@ -50,7 +50,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use broscribe_core::config::Config;
-use broscribe_core::export::ExportFormat;
 use broscribe_core::index::{
     CURSOR_MISMATCH, CursorRequest, GeneratedKind, Index, MAX_PAGE_SIZE, MeetingHit, PageCursor,
     QueryVector, SearchHit, SearchMode, SearchQuery,
@@ -59,7 +58,7 @@ use broscribe_core::manual_actions::{self, ActionKey};
 use broscribe_core::ops;
 use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
-use broscribe_core::schema::{ActionStatus, Meeting};
+use broscribe_core::schema::Meeting;
 use broscribe_core::transcript::{self, TranscriptFilter};
 use broscribe_core::translation;
 use broscribe_core::{Error, Library, MeetingId, Result};
@@ -547,24 +546,6 @@ impl From<SearchModeParam> for SearchMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ActionStatusParam {
-    Open,
-    Done,
-    Dropped,
-}
-
-impl From<ActionStatusParam> for ActionStatus {
-    fn from(value: ActionStatusParam) -> Self {
-        match value {
-            ActionStatusParam::Open => Self::Open,
-            ActionStatusParam::Done => Self::Done,
-            ActionStatusParam::Dropped => Self::Dropped,
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ActionItemsParams {
     source: Option<crate::cli::ActionSourceArg>,
@@ -572,7 +553,7 @@ struct ActionItemsParams {
     #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
-    status: Option<ActionStatusParam>,
+    status: Option<crate::cli::ActionStatusArg>,
     due: Option<crate::cli::DueArg>,
     #[serde(default)]
     since: Option<String>,
@@ -611,7 +592,7 @@ struct DecisionsParams {
 struct ActionStatusParams {
     meeting_id: Option<String>,
     action_id: String,
-    status: ActionStatusParam,
+    status: crate::cli::ActionStatusArg,
     expected: Option<String>,
 }
 
@@ -997,27 +978,6 @@ enum SummaryScope {
     Note,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ExportFormatParam {
-    #[default]
-    Md,
-    Txt,
-    Json,
-    Srt,
-}
-
-impl From<ExportFormatParam> for ExportFormat {
-    fn from(value: ExportFormatParam) -> Self {
-        match value {
-            ExportFormatParam::Md => Self::Markdown,
-            ExportFormatParam::Txt => Self::Text,
-            ExportFormatParam::Json => Self::Json,
-            ExportFormatParam::Srt => Self::Srt,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExportParams {
     meeting_id: String,
@@ -1029,7 +989,7 @@ struct ExportParams {
     /// Timed notes and bookmarks (default true).
     include_timed_notes: Option<bool>,
     #[serde(default)]
-    format: ExportFormatParam,
+    format: crate::cli::ExportFormatArg,
     /// Default true.
     #[serde(default)]
     timestamps: Option<bool>,
@@ -1302,7 +1262,7 @@ impl Server {
     ) -> CallToolResult {
         let now = self.now();
         let cancel = Cancel::of(&ctx);
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, config| {
                 let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
                 let mut q = search_query(&p, None, page.is_some(), at)?;
@@ -1321,7 +1281,9 @@ impl Server {
                             .into_iter()
                             .map(row)
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(json!({ "results": results }))
+                        let mut out = serde_json::Map::new();
+                        out.insert("results".into(), Value::Array(results));
+                        Ok(Value::Object(out))
                     }
                     Some(page) => {
                         query::page_value("results", index.search_meetings_page(&q, &page)?, row)
@@ -1418,9 +1380,8 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated(&ctx, move |lib, _| {
-                let person = ops::find_person(&lib, &p.person)?
-                    .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &person.id)
+                let person_id = crate::cmd::require_person_id(&lib, &p.person)?;
+                ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &person_id)
             })
             .await,
         )
@@ -1433,7 +1394,7 @@ impl Server {
         Parameters(p): Parameters<ActionItemsParams>,
     ) -> CallToolResult {
         let now = self.now();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
                 let q = query::action_query(
@@ -1466,7 +1427,7 @@ impl Server {
         Parameters(p): Parameters<DecisionsParams>,
     ) -> CallToolResult {
         let now = self.now();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let q = query::decision_query(
                     &DecisionFilters {
@@ -1494,7 +1455,7 @@ impl Server {
     ) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
         let can_upgrade = self.mode == broscribe_core::maintenance::Mode::Normal;
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, config| {
                 if p.dismissed && p.too_short {
                     return Err(Error::InvalidInput("Choose dismissed or too_short.".into()));
@@ -1528,7 +1489,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, config| {
                 Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
                 crate::to_value(&ops::preview_short_reviews(&lib, &config)?)
@@ -1543,7 +1504,7 @@ impl Server {
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
         let can_upgrade = self.mode == broscribe_core::maintenance::Mode::Normal;
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, config| {
                 if can_upgrade {
                     Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
@@ -1620,7 +1581,7 @@ impl Server {
         Parameters(p): Parameters<ListTemplatesParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, config| {
                 let meeting = p
                     .meeting_id
@@ -1649,7 +1610,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TemplateResultParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 query::template_result_view(&lib, &meeting_id(&p.meeting_id)?, &p.template_id)
             })
@@ -1694,7 +1655,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ExportParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let doc = query::export_doc_with_notes_options(
                     &lib,
@@ -1727,7 +1688,7 @@ impl Server {
         Parameters(p): Parameters<LivePreviewParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let (mut client, state) = agent_on_library(&data_dir, lib.root())?;
                 let session_id = p
@@ -1764,7 +1725,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<EditPersonParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = broscribe_core::PersonId::parse(&p.person_id)?;
                 let spec = ops::PersonEditSpec {
@@ -1797,7 +1758,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<KeepIdentificationParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = ops::IdentityCheckDecision {
                     meeting_id: meeting_id(&p.meeting_id)?,
@@ -1821,13 +1782,11 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<KeepSampleOutlierParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = lib.write(|tx| {
                     cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
                     let decision = ops::SampleOutlierDecision {
                         person_id,
                         sample_id: p.sample_id.clone(),
@@ -1850,45 +1809,20 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ReopenIdentificationParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
-                let has_meeting_pair = p.meeting_id.is_some() || p.speaker_id.is_some();
-                let has_sample = p.sample_id.is_some();
-                let mode_count =
-                    usize::from(p.all) + usize::from(has_meeting_pair) + usize::from(has_sample);
-                if mode_count != 1 {
-                    return Err(Error::InvalidInput(
-                        "pass meeting_id and speaker_id, or sample_id, or all: true (exactly one)"
-                            .into(),
-                    ));
-                }
-                if has_meeting_pair && (p.meeting_id.is_none() || p.speaker_id.is_none()) {
-                    return Err(Error::InvalidInput(
-                        "give both meeting_id and speaker_id".into(),
-                    ));
-                }
-                let mid = p.meeting_id.as_deref().map(meeting_id).transpose()?;
-                let sid = p.speaker_id.as_deref().map(speaker_id).transpose()?;
-                let model = &config.profile.speaker_embedding;
-                let (person_id, reopened) = lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                    let reopened = if let Some(sample_id) = p.sample_id.as_deref() {
-                        ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
-                    } else {
-                        ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
-                    };
-                    Ok((person_id, reopened))
-                })?;
-                Ok(json!({
-                    "person_id": person_id,
-                    "meeting_id": mid,
-                    "speaker_id": sid,
-                    "sample_id": p.sample_id,
-                    "reopened": reopened,
-                }))
+                let outcome = crate::cmd::identity_checks::reopen_locked(
+                    &lib,
+                    &config,
+                    &p.person,
+                    p.meeting_id.as_deref(),
+                    p.speaker_id.as_deref(),
+                    p.sample_id.as_deref(),
+                    p.all,
+                    false,
+                    || cancel.check(),
+                )?;
+                crate::to_value(&outcome)
             })
             .await,
         )
@@ -1900,7 +1834,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<RemoveVoiceSampleParams>,
     ) -> CallToolResult {
-        reply(self.remove_sample(&ctx, p).await)
+        reply_value(self.remove_sample(&ctx, p).await)
     }
 
     #[tool(description = "Create a local profile without voice data.")]
@@ -1909,7 +1843,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<AddPersonParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let spec = ops::NewPersonSpec {
                     name: p.name,
@@ -1936,7 +1870,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<CheckReviewNoteParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 ops::with_index_checked(
@@ -1956,7 +1890,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<AddActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let spec = manual_actions::Create {
                     text: p.text,
@@ -1988,7 +1922,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<EditActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let key = ActionKey::new(
                     p.meeting_id.as_deref().map(meeting_id).transpose()?,
@@ -2022,7 +1956,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<DeleteActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let item = actions::delete(
                     &lib,
@@ -2044,7 +1978,7 @@ impl Server {
         Parameters(p): Parameters<CancelGenerationParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
                 let id = JobId::parse(&p.job_id)?;
@@ -2073,7 +2007,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<RestoreGenerationParams>,
     ) -> CallToolResult {
-        reply(self.gated_write(&ctx, move |lib, _, cancel| {
+        reply_value(self.gated_write(&ctx, move |lib, _, cancel| {
             let id = meeting_id(&p.meeting_id)?;
             let expected = chrono::DateTime::parse_from_rfc3339(&p.expected)
                 .map_err(|_| Error::InvalidInput("expected result creation time in RFC 3339 form".into()))?;
@@ -2174,7 +2108,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TagParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let tags = ops::with_index_checked(
@@ -2197,7 +2131,7 @@ impl Server {
         Parameters(p): Parameters<TitleParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let title = crate::query::checked_title(&p.title)?;
@@ -2218,7 +2152,7 @@ impl Server {
         Parameters(p): Parameters<DateParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let start = crate::args::parse_start(&p.date)?;
@@ -2239,7 +2173,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ActionStatusParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let key = ActionKey::new(
                     p.meeting_id.as_deref().map(meeting_id).transpose()?,
@@ -2295,7 +2229,7 @@ impl Server {
         kinds: &'static [GeneratedKind],
         p: SearchGeneratedParams,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated(ctx, move |lib, _| {
                 let limit = limit(p.limit)?;
                 let (hits, partial) =
@@ -2490,12 +2424,9 @@ impl Server {
                 Ok((outcome, config))
             })
             .await?;
-        let mut value = crate::to_value(&outcome)?;
-        value["meeting_id"] = json!(id);
-        self.after_identity(outcome.retention, search_config, &mut value)
-            .await?;
-        self.kick_agent().await;
-        Ok(value)
+        let value = crate::to_value(&outcome)?;
+        self.finish_speaker_mutation(&id, value, outcome.retention, search_config)
+            .await
     }
 
     async fn unconfirm(
@@ -2551,9 +2482,20 @@ impl Server {
                 Ok((outcome, config))
             })
             .await?;
-        let mut value = crate::to_value(&outcome)?;
+        let value = crate::to_value(&outcome)?;
+        self.finish_speaker_mutation(&id, value, outcome.retention, search_config)
+            .await
+    }
+
+    async fn finish_speaker_mutation(
+        &self,
+        id: &MeetingId,
+        mut value: Value,
+        retention: Option<RetentionTarget>,
+        search_config: Arc<Config>,
+    ) -> Result<Value> {
         value["meeting_id"] = json!(id);
-        self.after_identity(outcome.retention, search_config, &mut value)
+        self.after_identity(retention, search_config, &mut value)
             .await?;
         self.kick_agent().await;
         Ok(value)
@@ -2579,9 +2521,7 @@ impl Server {
             .gated_write(ctx, move |lib, _, cancel| {
                 lib.write(|tx| {
                     cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
                     ops::remove_voice_sample(tx, &person_id, &p.sample_id)
                 })
             })
@@ -2842,18 +2782,18 @@ impl ServerHandler for Server {
         let routed = self.tool_router.has_route(&name);
         let access = self
             .gated_local(&context, move |_, config| {
-                Ok(!routed || catalog::selection(&config).enabled.contains(name.as_str()))
+                Ok(!routed || catalog::is_enabled(&config, &name))
             })
             .await;
         match access {
-            Err(error) => return Ok(reply::<Value>(Err(error)).into()),
+            Err(error) => return Ok(reply_value(Err(error)).into()),
             Ok(false) => return Err(protocol_error(&tool_not_enabled(&request.name))),
             Ok(true) => {}
         }
         if !maintenance_tool(&request)
             && let Err(error) = self.require_normal()
         {
-            return Ok(reply::<Value>(Err(error)).into());
+            return Ok(reply_value(Err(error)).into());
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(call).await
@@ -2883,11 +2823,9 @@ impl ServerHandler for Server {
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: self
-                .tool_router
-                .list_all()
-                .into_iter()
-                .filter(|tool| served.contains(tool.name.as_ref()))
+            tools: served
+                .iter()
+                .filter_map(|name| self.tool_router.get(name).cloned())
                 .collect(),
             meta: None,
             next_cursor: None,
@@ -2897,9 +2835,10 @@ impl ServerHandler for Server {
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        served_tools(&self.data_dir)
+        crate::shared_config_cache()
+            .load_effective(&self.data_dir)
             .ok()
-            .filter(|served| served.contains(name))
+            .filter(|config| catalog::is_served(config, name))
             .and_then(|_| self.tool_router.get(name).cloned())
     }
 
@@ -2943,10 +2882,15 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
         let data_dir = self.data_dir.clone();
-        let served = blocking(move || served_tools(&data_dir))
-            .await
-            .map_err(|e| protocol_error(&e))?;
-        let templates = if RESOURCE_TOOLS.iter().all(|tool| served.contains(tool)) {
+        let allowed = blocking(move || {
+            let config = crate::shared_config_cache().load_effective(&data_dir)?;
+            Ok(RESOURCE_TOOLS
+                .iter()
+                .all(|tool| catalog::is_served(&config, tool)))
+        })
+        .await
+        .map_err(|e| protocol_error(&e))?;
+        let templates = if allowed {
             vec![
                 ResourceTemplate::new(URI_TEMPLATE, "meeting-transcript")
                     .with_title("Meeting transcript")
@@ -2970,8 +2914,10 @@ impl ServerHandler for Server {
         let read_uri = uri.clone();
         match self
             .gated_local(&context, move |lib, config| {
-                let enabled = catalog::selection(&config).enabled;
-                if let Some(tool) = RESOURCE_TOOLS.iter().find(|t| !enabled.contains(*t)) {
+                if let Some(tool) = RESOURCE_TOOLS
+                    .iter()
+                    .find(|t| !catalog::is_enabled(&config, t))
+                {
                     return Err(tool_not_enabled(tool));
                 }
                 read_transcript_resource(&lib, &read_uri)
@@ -3167,11 +3113,6 @@ fn served_tools_snapshot(data_dir: &Path) -> Result<ServedToolsSnapshot> {
     let bytes = Config::read_optional_bytes(&path).map_err(|e| Error::io_at(&path, e))?;
     let config = Config::parse_bytes(&path, bytes.as_deref())?;
     Ok((bytes, catalog::served(&config)))
-}
-
-/// The tools this server lists and accepts now (none while MCP is off).
-fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
-    served_tools_snapshot(data_dir).map(|(_, served)| served)
 }
 
 /// Re-reads `[mcp]` every [`TOOLS_POLL`] while the session's transport is
@@ -3448,7 +3389,9 @@ fn generation_status(lib: &Library, id: &MeetingId) -> Result<Value> {
             }));
         }
     }
-    Ok(json!({ "meeting_id": id, "jobs": jobs }))
+    let mut out = json!({ "meeting_id": id });
+    out["jobs"] = Value::Array(jobs);
+    Ok(out)
 }
 
 fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
@@ -3484,7 +3427,7 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         .zip(&review_notes)
         .map(|(position, note)| position.map(|_| ops::review_note_revision(note)))
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "meeting_id": m.id,
         "title": m.title,
         "started_at": m.started_at,
@@ -3496,7 +3439,6 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "languages": m.languages,
         "language_effective": m.language_effective,
         "participants": m.participants,
-        "speakers": speakers,
         "speaker_groups": m.speaker_groups,
         "not_same": m.not_same,
         "recording": m.recording.as_ref().map(|r| json!({ "state": r.state, "handling": r.handling })),
@@ -3508,7 +3450,9 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "review_note_revisions": review_note_revisions,
         "enrichment": query::enrichment_view(m, people),
         "transcript_uri": transcript_uri(&m.id),
-    }))
+    });
+    out["speakers"] = Value::Array(speakers);
+    Ok(out)
 }
 
 /// Bounded cache of recently paginated transcripts in this MCP process,
@@ -3518,7 +3462,8 @@ const TRANSCRIPT_CACHE_MAX: usize = 4;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TranscriptCacheKey {
-    meeting_path: PathBuf,
+    library_root: PathBuf,
+    meeting_id: MeetingId,
     include_words: bool,
 }
 
@@ -3528,17 +3473,46 @@ enum PersonFileState {
     Regular(broscribe_core::cleanup::FileVersion),
 }
 
+struct TranscriptInputs {
+    meeting: Meeting,
+    people: PeopleLookup,
+    prepared: transcript::PreparedTranscript,
+    segments_by_id: std::collections::HashMap<u32, usize>,
+}
+
+impl TranscriptInputs {
+    fn new(meeting: Meeting, people: PeopleLookup, include_words: bool) -> Self {
+        let prepared = transcript::PreparedTranscript::new(&meeting);
+        let mut segments_by_id = if include_words {
+            std::collections::HashMap::with_capacity(meeting.segments.len())
+        } else {
+            std::collections::HashMap::new()
+        };
+        if include_words {
+            for (idx, seg) in meeting.segments.iter().enumerate() {
+                segments_by_id.entry(seg.id).or_insert(idx);
+            }
+        }
+        Self {
+            meeting,
+            people,
+            prepared,
+            segments_by_id,
+        }
+    }
+}
+
 struct CachedTranscript {
     key: TranscriptCacheKey,
+    meeting_dir: PathBuf,
+    meeting_path: PathBuf,
     meeting_version: broscribe_core::cleanup::FileVersion,
     person_versions: Vec<(PathBuf, PersonFileState)>,
-    meeting: Arc<Meeting>,
-    people: Arc<PeopleLookup>,
-    segments_by_id: Arc<std::collections::HashMap<u32, usize>>,
+    inputs: Arc<TranscriptInputs>,
 }
 
 static TRANSCRIPT_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::VecDeque<CachedTranscript>>,
+    std::sync::Mutex<std::collections::VecDeque<Arc<CachedTranscript>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 
 fn file_version_if_regular(path: &Path) -> Option<broscribe_core::cleanup::FileVersion> {
@@ -3566,113 +3540,122 @@ fn person_file_state(path: &Path) -> Option<PersonFileState> {
     }
 }
 
-type TranscriptInputs = (
-    Arc<Meeting>,
-    Arc<PeopleLookup>,
-    Arc<std::collections::HashMap<u32, usize>>,
-);
-
 fn load_transcript_inputs(
     lib: &Library,
     id: &MeetingId,
     include_words: bool,
-) -> Result<TranscriptInputs> {
-    let dir = lib.meeting_dir(id)?;
-    let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
-    if let Some(meeting_version) = file_version_if_regular(&meeting_path) {
-        let key = TranscriptCacheKey {
-            meeting_path: meeting_path.clone(),
+) -> Result<Arc<TranscriptInputs>> {
+    let cache_key = std::fs::canonicalize(lib.root())
+        .ok()
+        .map(|library_root| TranscriptCacheKey {
+            library_root,
+            meeting_id: id.clone(),
             include_words,
-        };
-        {
-            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = cache.iter().position(|entry| {
-                entry.key == key
-                    && entry.meeting_version == meeting_version
-                    && entry
-                        .person_versions
-                        .iter()
-                        .all(|(path, state)| person_file_state(path) == Some(*state))
-            }) {
-                let hit = cache.remove(pos).expect("index valid");
-                let out = (
-                    Arc::clone(&hit.meeting),
-                    Arc::clone(&hit.people),
-                    Arc::clone(&hit.segments_by_id),
-                );
-                cache.push_front(hit);
-                return Ok(out);
-            }
-        }
-        let meeting = if include_words {
-            lib.load_meeting_at(&dir)?
-        } else {
-            lib.load_meeting_without_words_at(&dir)?
-        };
-        let referenced = Library::referenced_person_ids(&meeting);
-        let person_versions: Option<Vec<(PathBuf, PersonFileState)>> = referenced
-            .iter()
-            .map(|pid| {
-                let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
-                person_file_state(&path).map(|state| (path, state))
-            })
-            .collect();
-        let people = Arc::new(lib.people_lookup_for_ids(referenced.iter())?);
-        let segments_by_id = Arc::new(if include_words {
-            let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
-            for (idx, seg) in meeting.segments.iter().enumerate() {
-                map.entry(seg.id).or_insert(idx);
-            }
-            map
-        } else {
-            std::collections::HashMap::new()
         });
-        let meeting = Arc::new(meeting);
-        // Re-verify `meeting.json` and every referenced `person.md` did not
-        // change during the read before caching.
-        if let Some(person_versions) = person_versions
-            && file_version_if_regular(&meeting_path) == Some(meeting_version)
-            && person_versions
-                .iter()
-                .all(|(path, state)| person_file_state(path) == Some(*state))
-        {
+
+    if let Some(key) = &cache_key {
+        let candidate = {
+            let cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.iter().find(|entry| entry.key == *key).cloned()
+        };
+        // Validate folder selection, meeting.json and referenced person.md files
+        // outside the global cache mutex.
+        if let Some(entry) = candidate {
+            let valid = lib
+                .first_meeting_candidate_dir(id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(entry.meeting_dir.as_path())
+                && file_version_if_regular(&entry.meeting_path) == Some(entry.meeting_version)
+                && entry
+                    .person_versions
+                    .iter()
+                    .all(|(path, state)| person_file_state(path) == Some(*state));
             let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|entry| entry.key != key);
-            if cache.len() >= TRANSCRIPT_CACHE_MAX {
-                cache.pop_back();
+            if valid {
+                if let Some(pos) = cache.iter().position(|e| Arc::ptr_eq(e, &entry)) {
+                    let hit = cache.remove(pos).expect("index valid");
+                    cache.push_front(hit);
+                }
+                return Ok(Arc::clone(&entry.inputs));
             }
-            cache.push_front(CachedTranscript {
-                key,
-                meeting_version,
-                person_versions,
-                meeting: Arc::clone(&meeting),
-                people: Arc::clone(&people),
-                segments_by_id: Arc::clone(&segments_by_id),
-            });
+            cache.retain(|e| !Arc::ptr_eq(e, &entry));
         }
-        return Ok((meeting, people, segments_by_id));
     }
 
-    let meeting = if include_words {
-        lib.load_meeting(id)?
-    } else {
-        lib.load_meeting_without_words(id)?
-    };
-    let people = lib.people_lookup_for_meeting(&meeting)?;
-    let segments_by_id = if include_words {
-        let mut map = std::collections::HashMap::with_capacity(meeting.segments.len());
-        for (idx, seg) in meeting.segments.iter().enumerate() {
-            map.entry(seg.id).or_insert(idx);
+    // Single-read fast path: inspect the first candidate directory without
+    // pre-parsing meeting.json, falling back to authoritative lookup when an
+    // earlier candidate is unpublished, mismatched, or unreadable.
+    let mut cacheable = None;
+    let mut loaded = None;
+    if let Some(key) = cache_key
+        && let Some(dir) = lib.first_meeting_candidate_dir(id)?
+    {
+        let meeting_path = dir.join(broscribe_core::paths::MEETING_JSON);
+        if let Some(meeting_version) = file_version_if_regular(&meeting_path)
+            && let Some(meeting) = if include_words {
+                lib.load_meeting_candidate(&dir)?
+            } else {
+                lib.load_meeting_candidate_without_words(&dir)?
+            }
+            && meeting.id == *id
+        {
+            cacheable = Some((key, dir, meeting_path, meeting_version));
+            loaded = Some(meeting);
         }
-        map
-    } else {
-        std::collections::HashMap::new()
+    }
+
+    let meeting = match loaded {
+        Some(meeting) => meeting,
+        None if include_words => lib.load_meeting(id)?,
+        None => lib.load_meeting_without_words(id)?,
     };
-    Ok((
-        Arc::new(meeting),
-        Arc::new(people),
-        Arc::new(segments_by_id),
-    ))
+    let referenced = Library::referenced_person_ids(&meeting);
+    let person_versions: Option<Vec<(PathBuf, PersonFileState)>> =
+        cacheable.as_ref().and_then(|_| {
+            referenced
+                .iter()
+                .map(|pid| {
+                    let path = lib.person_dir(pid).join(broscribe_core::paths::PERSON_MD);
+                    person_file_state(&path).map(|state| (path, state))
+                })
+                .collect()
+        });
+    let people = lib.people_lookup_for_ids(referenced.iter())?;
+    let inputs = Arc::new(TranscriptInputs::new(meeting, people, include_words));
+
+    // Re-verify folder selection, `meeting.json` and every referenced
+    // `person.md` did not change during the read before caching.
+    if let (Some((key, dir, meeting_path, meeting_version)), Some(person_versions)) =
+        (cacheable, person_versions)
+        && lib
+            .first_meeting_candidate_dir(id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(dir.as_path())
+        && file_version_if_regular(&meeting_path) == Some(meeting_version)
+        && person_versions
+            .iter()
+            .all(|(path, state)| person_file_state(path) == Some(*state))
+    {
+        let entry = Arc::new(CachedTranscript {
+            key: key.clone(),
+            meeting_dir: dir,
+            meeting_path,
+            meeting_version,
+            person_versions,
+            inputs: Arc::clone(&inputs),
+        });
+        let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|existing| existing.key != key);
+        if cache.len() >= TRANSCRIPT_CACHE_MAX {
+            cache.pop_back();
+        }
+        cache.push_front(entry);
+    }
+    Ok(inputs)
 }
 
 /// `get_transcript`: core's one transcript projection (order, shown
@@ -3695,24 +3678,29 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         .map(crate::args::parse_clock)
         .transpose()?;
     let to_s = p.to.as_deref().map(crate::args::parse_clock).transpose()?;
-    let (meeting, people, segments_by_id) = load_transcript_inputs(lib, &id, p.include_words)?;
+    let inputs = load_transcript_inputs(lib, &id, p.include_words)?;
+    let TranscriptInputs {
+        meeting,
+        people,
+        prepared,
+        segments_by_id,
+    } = inputs.as_ref();
     let filter = TranscriptFilter {
         who: p
             .speaker
             .as_deref()
-            .map(|s| transcript::resolve_who(lib, &meeting, &people, s))
+            .map(|s| transcript::resolve_who_with(lib, meeting, people, Some(prepared), s))
             .transpose()?,
         from_s,
         to_s,
     };
-    let mut all = transcript::transcript(&meeting, &people, &filter);
+    let (total, mut shown) = prepared.page(meeting, people, &filter, p.offset, max_count);
     let view = p
         .translation
         .as_deref()
-        .map(|lang| translation::View::new(&meeting, lang))
+        .map(|lang| translation::View::new(meeting, lang))
         .transpose()?;
-    let page = query::TranscriptPage::new(all.len(), p.offset, max_count);
-    let shown = &mut all[page.rows.clone()];
+    let page = query::TranscriptPage::new(total, p.offset, max_count);
     let mut out = json!({
         "meeting_id": meeting.id,
         "title": meeting.title,
@@ -3724,9 +3712,9 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     page.describe(&mut out);
     if as_text {
         if let Some(view) = &view {
-            crate::cmd::read::apply_translation(view, shown, None);
+            crate::cmd::read::apply_translation(view, &mut shown, None);
         }
-        let lines: Vec<String> = transcript::merge_lines(shown)
+        let lines: Vec<String> = transcript::merge_lines(&shown)
             .iter()
             .map(|line| line.display(render::NameStyle::Plain))
             .collect();
@@ -3740,7 +3728,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 "meeting_id": meeting.id,
                 "segment_id": s.segment_id,
                 "speaker_id": s.speaker.map(|id| id.to_string()),
-                "speaker": s.json_speaker_label(&meeting, &people),
+                "speaker": s.json_speaker_label(meeting, people),
                 "start": s.start,
                 "end": s.end,
                 "at": render::format_hms(s.start),
@@ -5447,8 +5435,13 @@ mod tests {
         });
     }
 
+    static TRANSCRIPT_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn get_transcript_reads_a_stored_translation() {
+        let _guard = TRANSCRIPT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -5572,6 +5565,9 @@ mod tests {
 
     #[test]
     fn get_transcript_slices_and_list_templates_omits_body_optionally() {
+        let _guard = TRANSCRIPT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
         let data_dir = tmp.path().join("data");
@@ -5830,6 +5826,9 @@ mod tests {
 
     #[test]
     fn get_transcript_cache_invalidates_on_meeting_and_person_edits() {
+        let _guard = TRANSCRIPT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
         let data_dir = tmp.path().join("data");
@@ -5922,6 +5921,179 @@ mod tests {
                 "Updated utterance text"
             );
         });
+    }
+
+    #[test]
+    fn get_transcript_cache_avoids_meeting_reads_and_handles_moves_duplicates_and_isolation() {
+        let _guard = TRANSCRIPT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_a_dir = tmp.path().join("lib-a");
+        let lib_b_dir = tmp.path().join("lib-b");
+        let id = seed(&lib_a_dir);
+        let lib_a = Library::open_existing(&lib_a_dir).unwrap();
+        let lib_b = Library::open(&lib_b_dir).unwrap();
+
+        // Give meeting in lib-a a named speaker and word timings so words,
+        // speaker filters, and paging all exercise real data.
+        let person_id = {
+            let pid = lib_a.new_person_id();
+            let person = broscribe_core::schema::Person::new(pid.clone(), "Cache Speaker");
+            lib_a
+                .write(|tx| {
+                    tx.save_person(&person)?;
+                    let mut m = tx.load_meeting(&id)?;
+                    m.speakers[0].person_id = Some(pid.clone());
+                    m.speakers[0].assignment = broscribe_core::schema::Assignment::Confirmed;
+                    for seg in &mut m.segments {
+                        seg.words = vec![broscribe_core::schema::Word {
+                            start: seg.start,
+                            end: seg.end,
+                            text: seg.text.clone(),
+                        }];
+                    }
+                    tx.save_meeting(&m)
+                })
+                .unwrap();
+            pid
+        };
+        let params =
+            |offset: Option<usize>, limit: Option<u32>, speaker: Option<&str>, words: bool| {
+                TranscriptParams {
+                    meeting_id: id.to_string(),
+                    speaker: speaker.map(str::to_owned),
+                    from: None,
+                    to: None,
+                    offset,
+                    limit,
+                    include_words: words,
+                    translation: None,
+                    format: TranscriptFormatParam::Json,
+                }
+            };
+
+        // Cold miss reads meeting.json once (not twice via meeting_dir + load).
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        let full = transcript(&lib_a, &params(None, None, None, false)).unwrap();
+        #[cfg(debug_assertions)]
+        assert_eq!(broscribe_core::library::meeting_reads(), 1);
+        let full_rows = full["utterances"].as_array().unwrap();
+        assert!(full_rows.len() >= 2);
+
+        // Warm paginated hits perform zero meeting.json reads (one folder scan
+        // checks canonical folder selection without opening meeting.json), and
+        // concatenated pages match the unpaged output exactly.
+        let mut paged_rows = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            #[cfg(debug_assertions)]
+            broscribe_core::library::reset_read_counters();
+            let page = transcript(&lib_a, &params(Some(offset), Some(1), None, false)).unwrap();
+            #[cfg(debug_assertions)]
+            {
+                assert_eq!(broscribe_core::library::meeting_reads(), 0);
+                assert_eq!(broscribe_core::library::scan_meeting_folders_count(), 1);
+            }
+            paged_rows.extend(page["utterances"].as_array().unwrap().iter().cloned());
+            match page["next_offset"].as_u64() {
+                Some(next) => offset = next as usize,
+                None => break,
+            }
+        }
+        assert_eq!(paged_rows, *full_rows);
+
+        // Speaker-filtered reads also hit the cache with zero meeting.json reads.
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        let by_speaker = transcript(
+            &lib_a,
+            &params(Some(0), Some(1), Some("Cache Speaker"), false),
+        )
+        .unwrap();
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(broscribe_core::library::meeting_reads(), 0);
+            assert_eq!(broscribe_core::library::scan_meeting_folders_count(), 1);
+        }
+        assert_eq!(by_speaker["utterances"].as_array().unwrap().len(), 1);
+
+        // Requesting include_words: true does not reuse the wordless cache entry.
+        let with_words = transcript(&lib_a, &params(Some(0), Some(1), None, true)).unwrap();
+        assert!(
+            with_words["utterances"][0]["words"]
+                .as_array()
+                .is_some_and(|w| !w.is_empty())
+        );
+
+        // Library isolation: same MeetingId in lib-b returns lib-b's transcript.
+        let mut other = lib_a.load_meeting(&id).unwrap();
+        other.segments[0].text = "Distinct library B line".into();
+        lib_b
+            .write(|tx| {
+                tx.create_meeting_dir(&other)?;
+                tx.save_meeting(&other)
+            })
+            .unwrap();
+        let b_res = transcript(&lib_b, &params(Some(0), Some(1), None, false)).unwrap();
+        assert_eq!(b_res["utterances"][0]["text"], "Distinct library B line");
+
+        // Fresh global person resolution: adding an alias to a person is immediately seen.
+        lib_a
+            .write(|tx| {
+                let mut person = tx.library().load_person(&person_id)?;
+                person.aliases.push("FreshAlias".into());
+                tx.save_person(&person)
+            })
+            .unwrap();
+        let by_alias =
+            transcript(&lib_a, &params(Some(0), Some(1), Some("FreshAlias"), false)).unwrap();
+        assert_eq!(by_alias["utterances"].as_array().unwrap().len(), 1);
+
+        // Relocating the meeting folder invalidates the cached path and serves the moved record.
+        let orig_dir = lib_a.meeting_dir(&id).unwrap();
+        let moved_dir = orig_dir
+            .parent()
+            .unwrap()
+            .join(format!("2026-06-02-moved-{}", id.short_hex()));
+        std::fs::rename(&orig_dir, &moved_dir).unwrap();
+        let moved_res = transcript(&lib_a, &params(Some(0), Some(1), None, false)).unwrap();
+        assert_eq!(moved_res["meeting_id"], id.as_str());
+
+        // Creating a lexicographically earlier duplicate folder with the same ID takes precedence.
+        let earlier_dir = lib_a_dir
+            .join("2020")
+            .join("01")
+            .join(format!("2020-01-01-earlier-{}", id.short_hex()));
+        std::fs::create_dir_all(&earlier_dir).unwrap();
+        let mut earlier_meeting = lib_a.load_meeting_at(&moved_dir).unwrap();
+        earlier_meeting.segments[0].text = "Earlier duplicate canonical line".into();
+        std::fs::write(
+            earlier_dir.join(broscribe_core::paths::MEETING_JSON),
+            serde_json::to_vec(&earlier_meeting).unwrap(),
+        )
+        .unwrap();
+        let dup_res = transcript(&lib_a, &params(Some(0), Some(1), None, false)).unwrap();
+        assert_eq!(
+            dup_res["utterances"][0]["text"],
+            "Earlier duplicate canonical line"
+        );
+
+        // Deleting all folders for the meeting invalidates and evicts the cache entry.
+        let canonical_a = std::fs::canonicalize(&lib_a_dir).unwrap();
+        std::fs::remove_dir_all(&earlier_dir).unwrap();
+        std::fs::remove_dir_all(&moved_dir).unwrap();
+        let err = transcript(&lib_a, &params(Some(0), Some(1), None, false)).unwrap_err();
+        assert_eq!(err.code(), "not_found");
+        let still_cached = TRANSCRIPT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| {
+                e.key.library_root == canonical_a && e.key.meeting_id == id && !e.key.include_words
+            });
+        assert!(!still_cached, "stale deleted entry must be evicted");
     }
 
     #[test]

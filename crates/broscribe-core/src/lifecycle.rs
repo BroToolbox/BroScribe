@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -43,7 +44,6 @@ use crate::cleanup::{
     self, DamagedMeetingOwner, Doubt, PendingEntry, Removal, Removed, Target, remove_file,
 };
 use crate::config::MeetingDeleteActions;
-use crate::error::{StoredError, clone_lookup_error};
 use crate::index::Index;
 use crate::ledger::{self, Ledger, Mark, Owner, Scope, Stores, Taken};
 use crate::library::{CachedCandidate, MeetingCandidateCache, TolerantMeetingLookup};
@@ -1143,20 +1143,16 @@ pub enum PublicationCheck {
 pub struct DiscardStatusBatch {
     library_root: PathBuf,
     journal_root: PathBuf,
-    statuses: std::result::Result<cleanup::DiscardStatusMap, StoredError>,
+    statuses: Result<cleanup::DiscardStatusMap>,
 }
 
 impl DiscardStatusBatch {
     /// Loads `pending.json` once for `(library_root, journal_root)`.
     pub fn load(library_root: &Path, journal_root: &Path) -> Self {
-        let statuses = match cleanup::discard_status_map(library_root, journal_root) {
-            Ok(map) => Ok(map),
-            Err(error) => Err(clone_lookup_error(&error)),
-        };
         Self {
             library_root: library_root.to_owned(),
             journal_root: journal_root.to_owned(),
-            statuses,
+            statuses: cleanup::discard_status_map(library_root, journal_root),
         }
     }
 
@@ -1164,7 +1160,7 @@ impl DiscardStatusBatch {
     pub fn discard_requested(&self, session: &str) -> Result<bool> {
         let map = match &self.statuses {
             Ok(map) => map,
-            Err(error) => return Err(error.to_error()),
+            Err(error) => return Err(error.copy_for_lookup()),
         };
         let (pending, dismissed) = match map.get(session) {
             Some((pending, dismissed)) => (*pending, dismissed.clone()),
@@ -1390,9 +1386,8 @@ pub fn session_meetings_batch(
                     tolerant_lookup = Some(lookup);
                 }
                 Err(error) => {
-                    let stored = clone_lookup_error(&error);
                     for (session_id, _) in &journal_less {
-                        out.insert(session_id.clone(), Err(stored.to_error()));
+                        out.insert(session_id.clone(), Err(error.copy_for_lookup()));
                     }
                 }
             },
@@ -1402,9 +1397,8 @@ pub fn session_meetings_batch(
                 }
             }
             Err(error) => {
-                let stored = clone_lookup_error(&error);
                 for (session_id, _) in &journal_less {
-                    out.insert(session_id.clone(), Err(stored.to_error()));
+                    out.insert(session_id.clone(), Err(error.copy_for_lookup()));
                 }
             }
         }
@@ -1437,10 +1431,9 @@ pub fn session_meetings_batch(
         let names = match names {
             Ok(names) => names,
             Err(error) => {
-                let stored = clone_lookup_error(&error);
                 for bucket in minutes.into_values() {
                     for (session_id, _) in bucket {
-                        out.insert(session_id, Err(stored.to_error()));
+                        out.insert(session_id, Err(error.copy_for_lookup()));
                     }
                 }
                 continue;
@@ -1450,8 +1443,8 @@ pub fn session_meetings_batch(
         for (minute, bucket) in minutes {
             let mut readable_by_key: HashMap<(String, DateTime<chrono::Utc>), Vec<Meeting>> =
                 HashMap::new();
-            let mut damaged_for_session: HashMap<String, StoredError> = HashMap::new();
-            let mut ambiguous_damaged: Option<StoredError> = None;
+            let mut damaged_for_session: HashMap<String, Arc<Error>> = HashMap::new();
+            let mut ambiguous_damaged: Option<Arc<Error>> = None;
 
             let start = names.partition_point(|n| n.as_str() < minute.as_str());
             for name in names[start..].iter().take_while(|n| n.starts_with(&minute)) {
@@ -1461,9 +1454,8 @@ pub fn session_meetings_batch(
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(error) => {
-                        let stored = clone_lookup_error(&error);
                         if ambiguous_damaged.is_none() {
-                            ambiguous_damaged = Some(stored);
+                            ambiguous_damaged = Some(Arc::new(error));
                         }
                         continue;
                     }
@@ -1475,7 +1467,7 @@ pub fn session_meetings_batch(
                 ) {
                     let loaded = match lib.load_meeting_at(&dir) {
                         Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
-                        Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                        Err(error) => CachedCandidate::LoadError(Arc::new(error)),
                     };
                     candidate_cache.entries.insert(dir.clone(), loaded);
                 }
@@ -1503,18 +1495,18 @@ pub fn session_meetings_batch(
                                     DamagedMeetingOwner::Session(owner_session) => {
                                         damaged_for_session
                                             .entry(owner_session)
-                                            .or_insert_with(|| stored_err.clone());
+                                            .or_insert_with(|| Arc::clone(stored_err));
                                     }
                                     DamagedMeetingOwner::Unknown => {
                                         if ambiguous_damaged.is_none() {
-                                            ambiguous_damaged = Some(stored_err.clone());
+                                            ambiguous_damaged = Some(Arc::clone(stored_err));
                                         }
                                     }
                                 }
                             }
                             Err(_) => {
                                 if ambiguous_damaged.is_none() {
-                                    ambiguous_damaged = Some(stored_err.clone());
+                                    ambiguous_damaged = Some(Arc::clone(stored_err));
                                 }
                             }
                         }
@@ -1524,9 +1516,9 @@ pub fn session_meetings_batch(
 
             for (session_id, started) in bucket {
                 if let Some(error) = damaged_for_session.get(&session_id) {
-                    out.insert(session_id, Err(error.to_error()));
+                    out.insert(session_id, Err(error.copy_for_lookup()));
                 } else if let Some(error) = &ambiguous_damaged {
-                    out.insert(session_id, Err(error.to_error()));
+                    out.insert(session_id, Err(error.copy_for_lookup()));
                 } else {
                     #[allow(clippy::manual_unwrap_or_default)]
                     let found = match readable_by_key.remove(&(session_id.clone(), started)) {

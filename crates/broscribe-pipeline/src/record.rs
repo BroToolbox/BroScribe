@@ -745,7 +745,7 @@ fn run_recording(
             .meta
             .language
             .clone()
-            .or_else(|| env.config.default_language.clone()),
+            .or_else(|| env.config.usable_default_language()),
         changes.into_iter().map(|change| {
             (
                 timeline.time_map.recording_s(change.at_ns).min(duration),
@@ -3188,6 +3188,76 @@ mod tests {
             spans(Some("AUTO"), &[(10., "en")]),
             [("en".to_owned(), 10., 30.)]
         );
+    }
+
+    #[test]
+    fn invalid_default_language_is_ignored_in_recording_spans() {
+        let run_case =
+            |session: &str, default_language: Option<String>, journal_language: Option<String>| {
+                let mut fixture = Fixture::new();
+                fixture.config.default_language = default_language;
+                fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+                let mut w = JournalWriter::create(
+                    &fixture._tmp.path().join("journal"),
+                    session,
+                    SessionMeta {
+                        library_root: Some(fixture.lib.root().canonicalize().unwrap()),
+                        setup: Some("headphones".into()),
+                        language: journal_language,
+                        ..Default::default()
+                    },
+                    2.0,
+                    std::process::id(),
+                )
+                .unwrap();
+                for track in CaptureTrack::ALL {
+                    w.begin_segment(track, 0, None, 16000, 0).unwrap();
+                    w.append(track, 0, &speech(2.0, -18.0, 3)).unwrap();
+                }
+                broscribe_core::ledger::Store::journal(&journal_root(&fixture), fixture.lib.root())
+                    .record(
+                        &broscribe_core::ledger::Owner::Session(session.into()),
+                        w.dir(),
+                        broscribe_core::ledger::Kind::Journal,
+                    )
+                    .unwrap();
+                let input = RecordInput {
+                    session_id: session.into(),
+                    journal_dir: w.dir().to_owned(),
+                    cutoff: None,
+                };
+                w.finish(2_000_000_000, "user").unwrap();
+                let lease = claim(&fixture, &input, false);
+                let encoder = FakeEncoder::default();
+                let id = run(
+                    &fixture.env(),
+                    &mut models(),
+                    &lease,
+                    &input,
+                    false,
+                    &encoder,
+                    &NoQuery,
+                )
+                .unwrap();
+                lease.release(&fixture.lib).unwrap();
+                fixture.lib.load_meeting(&id).unwrap().languages
+            };
+
+        let too_long = format!("en{}", "-abcdefgh".repeat(7));
+        assert_eq!(
+            too_long.len(),
+            broscribe_core::config::MAX_LANGUAGE_BYTES + 1
+        );
+        assert!(run_case("s-overlong", Some(too_long), None).is_empty());
+
+        let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
+        assert_eq!(max_len.len(), broscribe_core::config::MAX_LANGUAGE_BYTES);
+        let spans = run_case("s-max", Some(max_len.clone()), None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].lang, max_len);
+
+        // Explicit `auto` in the journal still overrides a valid default.
+        assert!(run_case("s-auto", Some("pt-BR".into()), Some("auto".into())).is_empty());
     }
 
     #[test]

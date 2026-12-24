@@ -548,6 +548,17 @@ pub struct PlaybackCache {
     pub sha256: String,
 }
 
+/// Why a voice sample's audio clip cannot be played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipUnavailableReason {
+    VoiceReadingDeleted,
+    MeetingDeleted,
+    NoRecording,
+    SampleRecordingReplaced,
+    RecordingDeleted,
+    RecordingMissing,
+}
+
 /// A clip's files as found on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClipFiles {
@@ -557,7 +568,7 @@ pub enum ClipFiles {
         cache: Option<PlaybackCache>,
         mix_required: bool,
     },
-    Unavailable(String),
+    Unavailable(ClipUnavailableReason),
 }
 
 /// Finds the files of `source` (reads the disk: background executor only).
@@ -575,14 +586,16 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
                     mix_required: false,
                 }
             } else {
-                ClipFiles::Unavailable("The voice reading was deleted.".into())
+                ClipFiles::Unavailable(ClipUnavailableReason::VoiceReadingDeleted)
             })
         }
         ClipSource::Meeting { meeting_id, sha256 } => {
             let (dir, meeting) = match lib.find_meeting_without_segments(meeting_id) {
                 Ok(found) => found,
                 Err(Error::NotFound(_)) => {
-                    return Ok(ClipFiles::Unavailable("The meeting was deleted.".into()));
+                    return Ok(ClipFiles::Unavailable(
+                        ClipUnavailableReason::MeetingDeleted,
+                    ));
                 }
                 Err(e) => return Err(e),
             };
@@ -601,23 +614,23 @@ pub fn locate_meeting_clip_at(
     sha256: Option<&str>,
 ) -> Result<ClipFiles> {
     let Some(rec) = meeting.recording.as_ref() else {
-        return Ok(ClipFiles::Unavailable(
-            "This meeting has no recording.".into(),
-        ));
+        return Ok(ClipFiles::Unavailable(ClipUnavailableReason::NoRecording));
     };
     if sha256.is_some_and(|s| s != rec.sha256) {
         return Ok(ClipFiles::Unavailable(
-            "The recording this sample came from is no longer in the meeting.".into(),
+            ClipUnavailableReason::SampleRecordingReplaced,
         ));
     }
     match rec.state {
         RecordingState::Available => {}
         RecordingState::Deleted => {
-            return Ok(ClipFiles::Unavailable("The recording was deleted.".into()));
+            return Ok(ClipFiles::Unavailable(
+                ClipUnavailableReason::RecordingDeleted,
+            ));
         }
         RecordingState::Missing => {
             return Ok(ClipFiles::Unavailable(
-                "The recording file is missing.".into(),
+                ClipUnavailableReason::RecordingMissing,
             ));
         }
     }
@@ -630,7 +643,7 @@ pub fn locate_meeting_clip_at(
         || rec.sources.iter().any(|source| !source.path.is_file())
     {
         return Ok(ClipFiles::Unavailable(
-            "The recording file is missing.".into(),
+            ClipUnavailableReason::RecordingMissing,
         ));
     }
     let ready = ready_playback_cache(lib, cache_dir, &meeting.id, &rec.sha256)

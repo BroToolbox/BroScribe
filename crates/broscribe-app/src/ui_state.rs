@@ -715,7 +715,7 @@ pub(crate) fn claim_update_notice(cx: &mut App, scope: &str, build: u64) -> Task
     let store = cx.global_mut::<UiStateStore>();
     store.state.update_notices.claimed_build = Some(build);
     store.dirty = true;
-    save_state(cx, |saved| saved)
+    save_state(cx, false, |saved| saved)
 }
 
 /// A newer feed, offer or uninstall can supersede an in-flight claim.
@@ -761,22 +761,37 @@ pub(crate) fn undo_update_delivery(cx: &mut App, scope: &str, build: u64, previo
 /// Writes the remembered state off the UI thread when it changed since
 /// the last write; the task ends when it is written.
 pub fn save(cx: &mut App) -> Task<()> {
-    save_state(cx, |_| ())
+    save_state(cx, false, |_| ())
+}
+
+/// Flushes dirty or previously issued state writes on quit so in-flight
+/// detached writes finish and temporarily failed writes retry, while honoring
+/// uninstall suspension and retired generations.
+pub fn flush_on_quit(cx: &mut App) -> Task<()> {
+    save_state(cx, true, |_| ())
 }
 
 fn save_state<T: Send + 'static>(
     cx: &mut App,
+    flush_issued: bool,
     result: impl FnOnce(bool) -> T + Send + 'static,
 ) -> Task<T> {
     if !cx.has_global::<UiStateStore>() {
         return Task::ready(result(false));
     }
     let store = cx.global_mut::<UiStateStore>();
-    if store.uninstalling || !store.dirty {
+    if store.uninstalling {
         return Task::ready(result(false));
     }
-    store.dirty = false;
-    store.generation += 1;
+    if flush_issued {
+        store.panel_write.take();
+    }
+    if store.dirty {
+        store.dirty = false;
+        store.generation += 1;
+    } else if !flush_issued || store.generation == 0 {
+        return Task::ready(result(false));
+    }
     let generation = store.generation;
     let state = store.state.clone();
     let path = store.path.clone();
@@ -1502,6 +1517,114 @@ mod tests {
         assert_eq!(
             panel_frame(&RecordingControlsState::default(), &[laptop, external]),
             None
+        );
+    }
+
+    #[gpui::test]
+    fn quit_flush_waits_for_in_flight_writes_retries_failures_and_honors_uninstall(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Blocked in-flight detached write: quit flush must wait for the
+        //    write mutex before completing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let written = cx.update(|cx| {
+            install(dir.path(), cx);
+            cx.global::<UiStateStore>().written.clone()
+        });
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let written = written.clone();
+            let released = released.clone();
+            std::thread::spawn(move || {
+                let guard = written.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                released.store(true, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        locked_rx.recv().unwrap();
+        let waited = Arc::new(AtomicBool::new(false));
+        let waited_check = waited.clone();
+        let released_check = released.clone();
+        cx.update(|cx| {
+            remember_sidebar(false, cx);
+            save(cx).detach();
+            let flush = flush_on_quit(cx);
+            cx.spawn(async move |_| {
+                flush.await;
+                waited_check.store(released_check.load(Ordering::SeqCst), Ordering::SeqCst);
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        holder.join().unwrap();
+        assert!(
+            waited.load(Ordering::SeqCst),
+            "quit flush returned before the in-flight write lock was released"
+        );
+        assert!(!UiState::load(&path).main_window.unwrap().sidebar_visible);
+
+        // 2. Temporarily failed detached write: quit flush retries once the
+        //    path is writable again without needing a new edit.
+        let retry_dir = tempfile::tempdir().unwrap();
+        let retry_path = retry_dir.path().join(FILE_NAME);
+        std::fs::create_dir(&retry_path).unwrap();
+        cx.update(|cx| {
+            install(retry_dir.path(), cx);
+            remember_sidebar(false, cx);
+            save(cx).detach();
+        });
+        cx.run_until_parked();
+        assert!(retry_path.is_dir());
+        std::fs::remove_dir(&retry_path).unwrap();
+        cx.update(|cx| {
+            let flush = flush_on_quit(cx);
+            cx.spawn(async move |_| flush.await).detach();
+        });
+        cx.run_until_parked();
+        assert!(
+            retry_path.is_file(),
+            "quit flush did not retry failed write"
+        );
+        assert!(
+            !UiState::load(&retry_path)
+                .main_window
+                .unwrap()
+                .sidebar_visible
+        );
+
+        // 3. Uninstall suspension before quit retry: never recreates the deleted
+        //    data folder.
+        let uninstall_dir = tempfile::tempdir().unwrap();
+        let data_dir = uninstall_dir.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        let uninstall_path = data_dir.join(FILE_NAME);
+        std::fs::create_dir(&uninstall_path).unwrap();
+        cx.update(|cx| {
+            install(&data_dir, cx);
+            remember_sidebar(false, cx);
+            save(cx).detach();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let suspend = suspend_for_uninstall(cx);
+            cx.spawn(async move |_| suspend.await).detach();
+        });
+        cx.run_until_parked();
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        cx.update(|cx| {
+            let flush = flush_on_quit(cx);
+            cx.spawn(async move |_| flush.await).detach();
+        });
+        cx.run_until_parked();
+        assert!(
+            !data_dir.exists(),
+            "quit flush recreated data folder after uninstall suspension"
         );
     }
 }

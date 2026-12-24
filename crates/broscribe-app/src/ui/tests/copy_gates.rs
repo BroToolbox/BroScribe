@@ -784,11 +784,6 @@ const INTERNAL_SENTENCES: &[(&str, &str)] = &[
     ("views/actions/data.rs", "Missing action meeting."),
     ("views/import_sheet.rs", "Couldn’t open the file picker."),
     ("views/settings/maintenance.rs", "Leftover cleanup"),
-    // The CLI's plan texts, matched to word them in the app's language.
-    ("views/settings/uninstall.rs", "A saved recording's original audio is kept at {path}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it."),
-    ("views/settings/uninstall.rs", "Unsaved or processing recordings may remain at {path}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files."),
-    ("views/settings/uninstall.rs", "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals."),
-    ("views/settings/uninstall.rs", "The helper folder {path} is missing. Applying this plan clears the obsolete reference."),
 ];
 
 /// Reads which app functions, methods (`.name`) and associated functions

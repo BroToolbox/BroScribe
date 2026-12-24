@@ -84,6 +84,15 @@ impl Reading {
 }
 
 impl MeetingView {
+    fn resplice_transcript_rows(&mut self) {
+        let start = self.transcript_item(0);
+        self.transcript_list.splice_focusable(
+            start..start + self.transcript_rows.len(),
+            self.transcript_rows.iter().cloned().map(Some),
+        );
+        self.hint_transcript_row_heights();
+    }
+
     pub(super) fn resume_translation(&mut self, cx: &mut Context<Self>) {
         if self.translation.language.is_empty() || self.translation.active() {
             return;
@@ -94,12 +103,7 @@ impl MeetingView {
                 // The editor or tab change owns focus on this path.
                 self.close_line_actions(None, cx);
                 self.update_find(cx);
-                let start = self.transcript_item(0);
-                self.transcript_list.splice_focusable(
-                    start..start + self.transcript_rows.len(),
-                    self.transcript_rows.iter().cloned().map(Some),
-                );
-                self.hint_transcript_row_heights();
+                self.resplice_transcript_rows();
             }
         }
     }
@@ -150,12 +154,7 @@ impl MeetingView {
         self.transcript_copy_status = None;
         self.lookup_translation_providers(cx);
         self.update_find(cx);
-        let start = self.transcript_item(0);
-        self.transcript_list.splice_focusable(
-            start..start + self.transcript_rows.len(),
-            self.transcript_rows.iter().cloned().map(Some),
-        );
-        self.hint_transcript_row_heights();
+        self.resplice_transcript_rows();
         cx.notify();
     }
 
