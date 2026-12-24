@@ -16,7 +16,11 @@ use crate::Ctx;
 use crate::cli::ExportArgs;
 use crate::query::export_doc_with_notes_options;
 
-fn outside_profile_parent(data_dir: &Path, library: &Path, path: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn outside_profile_parent(
+    data_dir: &Path,
+    library: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>> {
     let data_dir = data_dir
         .canonicalize()
         .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;

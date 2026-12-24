@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use broscribe_core::library::TolerantMeetingLookup;
 use broscribe_core::ops::{
-    Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip, locate_meeting_clip_at,
+    Clip, ClipFiles, ClipSource, ClipUnavailableReason, enqueue_playback_cache, locate_clip,
+    locate_meeting_clip_at,
 };
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
@@ -77,22 +78,38 @@ pub(super) fn meeting_clip(
     meeting: &str,
     from: &str,
     to: &str,
-    path: &Path,
+    out: Option<&Path>,
+    spec_stdin: bool,
 ) -> Result<()> {
     let id = super::meeting_id(meeting)?;
     let lib = ctx.library_existing(&ctx.config()?)?;
+    let (path, sha256, expect_segments) = if spec_stdin {
+        let spec: crate::cli::MeetingClipSpec = ctx.input_json("meeting clip")?;
+        (spec.out, spec.recording_sha256, spec.expect_segments)
+    } else {
+        let out = out
+            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?
+            .to_path_buf();
+        (out, None, None)
+    };
     let clip = Clip {
         source: ClipSource::Meeting {
             meeting_id: id,
-            sha256: None,
+            sha256,
         },
         start_s: parse_clock(from)?,
         end_s: parse_clock(to)?,
     };
-    write_clip(ctx, &lib, &clip, path)
+    write_clip(ctx, &lib, &clip, &path, expect_segments.as_deref())
 }
 
-fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Result<()> {
+fn write_clip(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    clip: &Clip,
+    path: &Path,
+    expect_segments: Option<&[crate::cli::ClipSegmentCheck]>,
+) -> Result<()> {
     let (from, to) = (clip.start_s, clip.end_s);
     if !from.is_finite() || !to.is_finite() || from < 0.0 || to <= from {
         return Err(Error::InvalidInput("clip requires 0 <= start < end".into()));
@@ -100,9 +117,11 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
     let destination = if ctx.request_library.is_some() {
         super::export::mcp_export_path(ctx.data_dir(), lib.root(), path, "wav")?
     } else {
-        let parent =
-            broscribe_core::export::outside_library_parent(lib.root(), path).ok_or_else(|| {
-                Error::InvalidInput("choose an existing folder outside the library".into())
+        let parent = super::export::outside_profile_parent(ctx.data_dir(), lib.root(), path)?
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "choose an existing folder outside the library and data folder".into(),
+                )
             })?;
         let name = path
             .file_name()
@@ -110,20 +129,52 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
         parent.join(name)
     };
     let path_text = super::export::export_path_text(&destination)?;
+    if destination.symlink_metadata().is_ok() {
+        return Err(Error::AlreadyExists(path_text.to_owned()));
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?;
     let cache = &ctx.paths.cache_dir;
     let (files, meeting) = match &clip.source {
         ClipSource::Meeting { meeting_id, sha256 } => {
-            let (dir, m) = lib.find_meeting_without_segments(meeting_id)?;
+            let (dir, m) = if expect_segments.is_some() {
+                lib.find_meeting_without_words(meeting_id)?
+            } else {
+                lib.find_meeting_without_segments(meeting_id)?
+            };
+            if let Some(checks) = expect_segments {
+                let valid = !checks.is_empty()
+                    && checks.iter().all(|check| {
+                        let mut found = m.segments.iter().filter(|s| s.id == check.id);
+                        found
+                            .next()
+                            .filter(|_| found.next().is_none())
+                            .is_some_and(|seg| ops::segment_fingerprint(seg) == check.fingerprint)
+                    });
+                if !valid {
+                    return Err(Error::Service {
+                        code: "line_changed",
+                        message: "The transcript line changed since this clip was chosen.".into(),
+                    });
+                }
+            }
             let files = locate_meeting_clip_at(lib, cache, &dir, &m, sha256.as_deref())?;
             (files, Some(m))
         }
         source => (locate_clip(lib, cache, source)?, None),
     };
-    let ClipFiles::Found { audio, .. } = files else {
-        return Err(Error::NotFound("source audio for this clip".into()));
+    let audio = match files {
+        ClipFiles::Found { audio, .. } => audio,
+        ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
+            return Err(Error::Service {
+                code: "recording_changed",
+                message: "The recording changed since this clip was chosen.".into(),
+            });
+        }
+        ClipFiles::Unavailable(_) => {
+            return Err(Error::NotFound("source audio for this clip".into()));
+        }
     };
     let start = (from * f64::from(TARGET_RATE)).round() as usize;
     let end = (to * f64::from(TARGET_RATE)).round() as usize;
@@ -304,7 +355,7 @@ pub(super) fn person_clip(
         .find(|vp| vp.id == sample)
         .and_then(|vp| ops::clip_of_sample(&lib, &id, &vp.source))
         .ok_or_else(|| Error::NotFound("playable voice sample".into()))?;
-    write_clip(ctx, &lib, &clip, path)
+    write_clip(ctx, &lib, &clip, path, None)
 }
 
 /// One bookmark or note, as the meeting view's timeline shows it.

@@ -3194,6 +3194,9 @@ pub struct MeetingView {
     transcript_cursor: Option<usize>,
     transcript_menu: Option<kit::RowPopup>,
     transcript_copy_status: Option<saved_transcript::CopyStatus>,
+    line_clip: Option<saved_transcript::LineClipState>,
+    line_clip_generation: u64,
+    clip_focus: gpui::FocusHandle,
     line_edit: Option<saved_transcript::LineEdit>,
     transcript_edit_generation: u64,
     vector_refresh_failed: Option<MeetingCause>,
@@ -3578,6 +3581,9 @@ impl MeetingView {
             transcript_invalidated: false,
             transcript_menu: None,
             transcript_copy_status: None,
+            line_clip: None,
+            line_clip_generation: 0,
+            clip_focus: cx.focus_handle(),
             line_edit: None,
             transcript_edit_generation: 0,
             vector_refresh_failed: None,
@@ -6965,6 +6971,11 @@ impl MeetingView {
             && (!self.find_open || self.merge_has_focus(window, cx))
         {
             self.dismiss_merge(window, cx);
+        } else if self.line_clip.is_some()
+            && transcript_visible
+            && (!self.find_open || self.clip_focus.contains_focused(window, cx))
+        {
+            self.cancel_line_clip(window, cx);
         } else if self.find_open
             && transcript_visible
             && self.naming.is_none()
@@ -16255,6 +16266,218 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert!(tree.all("transcript-copy-visible").is_empty());
         assert!(tree.all("transcript-copy-status").is_empty());
+    }
+
+    #[gpui::test]
+    fn save_audio_clip_from_line_menu_checks_revisions_guards_destination_and_cancels(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio_dir = tempfile::tempdir().unwrap();
+        let source_audio = audio_dir.path().join("synthetic.m4a");
+        std::fs::write(&source_audio, b"synthetic").unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let (app, lib, fixture) = fixtures::state_with_fake_cli_and_edit(
+            cx,
+            dir.path(),
+            |m, s| {
+                header_meeting(m, s);
+                reference_audio(&source_audio, m, s);
+                m.segments[1].start = 10.0;
+                m.segments[1].end = 13.5;
+            },
+            move |req, _| {
+                let joined = req.joined();
+                if joined.starts_with("meeting clip ") {
+                    assert!(
+                        !joined.contains("private-clip"),
+                        "destination must never enter argv: {joined}"
+                    );
+                    let spec: serde_json::Value =
+                        serde_json::from_slice(req.stdin.unwrap()).unwrap();
+                    log.lock().unwrap().push((joined, spec.clone()));
+                    return Ok(json!({"path": spec["out"], "from_s": 10.0, "to_s": 13.5}));
+                }
+                Ok(json!({}))
+            },
+        );
+        let id = fixture.meeting.clone();
+        let (handle, visual) =
+            cx.add_window_view(|window, cx| MeetingView::new(app.clone(), id.clone(), window, cx));
+        visual.run_until_parked();
+
+        // Row menu exposes "Save audio clip…" when audio is available.
+        let menu_items = |visual: &mut gpui::VisualTestContext| {
+            visual
+                .update(crate::ui::a11y_tree::draw_and_read)
+                .nodes
+                .into_iter()
+                .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
+                .map(|node| node.name)
+                .collect::<Vec<_>>()
+        };
+        handle.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Transcript, cx);
+            view.open_transcript_menu(1, true, window, cx);
+        });
+        assert!(menu_items(visual).contains(&"Save audio clip…".to_owned()));
+        visual.simulate_keystrokes("escape");
+
+        // Open clip confirmation from line 1 (exact range 0:10–0:13, all-voices notice).
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let notice = tree.read(tree.find("line-clip-status")).1;
+        assert!(notice.contains("0:10") && notice.contains("0:13"));
+        assert!(notice.contains("All audible voices in this range are included."));
+
+        // Canceling the native save picker returns cleanly to Confirm with zero CLI calls.
+        click_meeting_control(visual, "line-clip-choose");
+        visual.simulate_new_path_selection(|_| None);
+        visual.run_until_parked();
+        assert!(calls.lock().unwrap().is_empty());
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        tree.find("line-clip-choose");
+
+        // Destination inside library (and symlink alias to library) is refused before CLI invocation.
+        let mut inside_targets = vec![lib.root().join("private-clip.wav")];
+        #[cfg(unix)]
+        {
+            let alias = export_dir.path().join("lib-alias");
+            std::os::unix::fs::symlink(lib.root(), &alias).unwrap();
+            inside_targets.push(alias.join("private-clip.wav"));
+        }
+        for inside in inside_targets {
+            handle.update_in(visual, |view, window, cx| {
+                view.open_line_clip(1, window, cx);
+            });
+            click_meeting_control(visual, "line-clip-choose");
+            visual.simulate_new_path_selection(move |_| Some(inside));
+            visual.run_until_parked();
+            assert!(calls.lock().unwrap().is_empty());
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(
+                tree.read(tree.find("line-clip-status"))
+                    .1
+                    .contains("outside")
+            );
+        }
+
+        // Existing destination is refused before CLI invocation (no clobber).
+        let existing = export_dir.path().join("private-clip-existing.wav");
+        std::fs::write(&existing, b"keep").unwrap();
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+        });
+        click_meeting_control(visual, "line-clip-choose");
+        visual.simulate_new_path_selection(move |_| Some(existing));
+        visual.run_until_parked();
+        assert!(calls.lock().unwrap().is_empty());
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.read(tree.find("line-clip-status"))
+                .1
+                .contains("already exists")
+        );
+
+        // Valid outside-library destination runs meeting clip --spec-stdin with exact range & checks.
+        let output = export_dir.path().join("private-clip-quote.wav");
+        let output_expected = output.clone();
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+        });
+        click_meeting_control(visual, "line-clip-choose");
+        visual.simulate_new_path_selection(move |_| Some(output));
+        visual.run_until_parked();
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.contains("--from 10 --to 13.5 --spec-stdin"));
+            assert_eq!(calls[0].1["out"], output_expected.to_str().unwrap());
+            assert_eq!(
+                calls[0].1["recording_sha256"],
+                broscribe_core::schema::sha256_hex(b"synthetic")
+            );
+            assert_eq!(calls[0].1["expect_segments"].as_array().unwrap().len(), 1);
+        }
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.read(tree.find("line-clip-status"))
+                .1
+                .contains("private-clip-quote.wav")
+        );
+        tree.find("line-clip-reveal");
+
+        // Canceling an in-flight save signals the cancel flag and reports canceled.
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel_flag.clone();
+        handle.update_in(visual, |view, _, cx| {
+            view.line_clip = Some(saved_transcript::LineClipState::Saving {
+                start: 10.0,
+                end: 13.5,
+                cancel: saved_transcript::ClipCancel(flag),
+            });
+            cx.notify();
+        });
+        click_meeting_control(visual, "line-clip-cancel");
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::SeqCst));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("line-clip-status")).1,
+            "Audio clip canceled."
+        );
+
+        // Replacing the recording hash after opening Confirm refuses without invoking the CLI.
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+            let data = view.data.as_mut().unwrap();
+            if let AudioSource::Available { sha256, .. } = &mut data.audio {
+                *sha256 = "0000000000000000000000000000000000000000000000000000000000000000".into();
+            }
+        });
+        click_meeting_control(visual, "line-clip-choose");
+        visual.run_until_parked();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.read(tree.find("line-clip-status"))
+                .1
+                .contains("changed")
+        );
+
+        // Changing the line after opening Confirm refuses without invoking the CLI.
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+            let data = view.data.as_mut().unwrap();
+            Arc::make_mut(&mut data.meeting).segments[1].text = "Changed words".into();
+        });
+        click_meeting_control(visual, "line-clip-choose");
+        visual.run_until_parked();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.read(tree.find("line-clip-status"))
+                .1
+                .contains("changed")
+        );
+
+        // Row menu omits "Save audio clip…" when the recording is deleted.
+        handle.update_in(visual, |view, window, cx| {
+            view.data.as_mut().unwrap().audio = AudioSource::Deleted;
+            view.open_transcript_menu(1, true, window, cx);
+        });
+        assert!(!menu_items(visual).contains(&"Save audio clip…".to_owned()));
+        visual.simulate_keystrokes("escape");
+
+        // Dismiss closes the clip panel cleanly.
+        click_meeting_control(visual, "line-clip-dismiss");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("line-clip-panel").is_empty());
     }
 
     #[gpui::test]

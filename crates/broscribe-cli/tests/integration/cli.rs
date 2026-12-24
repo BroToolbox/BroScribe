@@ -11912,6 +11912,172 @@ fn audit_exports_reject_non_utf8_destinations_before_writing() {
 }
 
 #[test]
+fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
+    use serde_json::json;
+
+    let f = Fixture::new();
+    let input = f.wav("synthetic-clip-source.wav");
+    let imported = f.json(&["import", input.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let lib = Library::open(f.lib()).unwrap();
+    let mut meeting = lib.load_meeting(&MeetingId::parse(id).unwrap()).unwrap();
+    let sha = meeting.recording.as_ref().unwrap().sha256.clone();
+    meeting.segments = vec![broscribe_core::schema::Segment {
+        id: 7,
+        track: "mixed".into(),
+        speaker: None,
+        start: 0.0,
+        end: 1.0,
+        text: "Synthetic quote.".into(),
+        original_text: None,
+        words: vec![],
+        speech_overlap: vec![],
+    }];
+    let fp = broscribe_core::ops::segment_fingerprint(&meeting.segments[0]);
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+    // Valid clip via --spec-stdin writes a new private WAV.
+    let out_dir = f.tmp.path().join("exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out = out_dir.join("quote.wav");
+    let spec = json!({
+        "out": out,
+        "recording_sha256": sha,
+        "expect_segments": [{"id": 7, "fingerprint": fp}],
+    });
+    let saved = f.json_stdin(
+        &[
+            "meeting",
+            "clip",
+            id,
+            "--from",
+            "0",
+            "--to",
+            "1",
+            "--spec-stdin",
+        ],
+        &spec.to_string(),
+    );
+    assert_eq!(saved["path"], out.to_str().unwrap());
+    assert!(out.is_file());
+
+    // Existing destination is refused with already_exists (no clobber).
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            id,
+            "--from",
+            "0",
+            "--to",
+            "1",
+            "--spec-stdin",
+        ],
+        &spec.to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "already_exists"
+    );
+
+    // Library, data-dir, and symlink-alias destinations are refused with invalid_input.
+    let mut bad_paths = vec![f.lib().join("inside.wav"), f.data_dir().join("inside.wav")];
+    #[cfg(unix)]
+    {
+        let alias = f.tmp.path().join("lib-alias");
+        std::os::unix::fs::symlink(f.lib(), &alias).unwrap();
+        bad_paths.push(alias.join("via-alias.wav"));
+    }
+    for bad in bad_paths {
+        let bad_spec = json!({
+            "out": bad,
+            "recording_sha256": sha,
+            "expect_segments": [{"id": 7, "fingerprint": fp}],
+        });
+        let (code, stdout, _) = f.run_stdin(
+            &[
+                "--json",
+                "meeting",
+                "clip",
+                id,
+                "--from",
+                "0",
+                "--to",
+                "1",
+                "--spec-stdin",
+            ],
+            &bad_spec.to_string(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+            "invalid_input"
+        );
+        assert!(!bad.exists());
+    }
+
+    // Mismatched recording hash is refused with recording_changed.
+    let wrong_sha_out = out_dir.join("wrong-sha.wav");
+    let wrong_sha = json!({
+        "out": wrong_sha_out,
+        "recording_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "expect_segments": [{"id": 7, "fingerprint": fp}],
+    });
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            id,
+            "--from",
+            "0",
+            "--to",
+            "1",
+            "--spec-stdin",
+        ],
+        &wrong_sha.to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "recording_changed"
+    );
+    assert!(!wrong_sha_out.exists());
+
+    // Edited line is refused with line_changed.
+    meeting.segments[0].text = "Edited quote.".into();
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let stale_line_out = out_dir.join("stale-line.wav");
+    let stale_line = json!({
+        "out": stale_line_out,
+        "recording_sha256": sha,
+        "expect_segments": [{"id": 7, "fingerprint": fp}],
+    });
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            id,
+            "--from",
+            "0",
+            "--to",
+            "1",
+            "--spec-stdin",
+        ],
+        &stale_line.to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "line_changed"
+    );
+    assert!(!stale_line_out.exists());
+}
+
+#[test]
 fn audit_import_commit_drops_participant_forgotten_during_decode() {
     use broscribe_core::{Result, ops, schema::Person};
     use broscribe_platform::{MediaDecoder, MediaInfo, PcmSink};

@@ -1,9 +1,15 @@
 //! The saved meeting's variable-height transcript, find bar and line actions.
 
+use std::ffi::OsString;
 use std::ops::Range;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
+use crate::views::export;
 use broscribe_core::confirmation;
 use broscribe_core::names::fold_search_text;
 use broscribe_core::schema::Bookmark;
@@ -14,6 +20,7 @@ use gpui::component::input::Copy;
 use gpui::{
     HighlightStyle, InteractiveText, ListAlignment, MouseButton, StyledText, UnderlineStyle,
 };
+use serde_json::json;
 
 use super::*;
 use crate::ui::kit::{InSet as _, SetSize as _, Textarea};
@@ -270,6 +277,67 @@ pub(super) enum CopyStatus {
     Line,
     Visible,
     Transcript,
+}
+
+#[derive(Clone)]
+pub(super) struct LineClipTarget {
+    segment_ids: Vec<u32>,
+    fingerprints: Vec<ops::SegmentFingerprint>,
+    recording_sha256: String,
+    start: f64,
+    end: f64,
+    suggested_name: String,
+}
+
+pub(super) struct ClipCancel(pub(super) Arc<AtomicBool>);
+
+impl Drop for ClipCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(super) enum LineClipState {
+    Confirm {
+        target: LineClipTarget,
+        picking: bool,
+    },
+    Saving {
+        start: f64,
+        end: f64,
+        cancel: ClipCancel,
+    },
+    Saved(PathBuf),
+    Notice(StatusKind, Key),
+    FailedCli(CliError),
+}
+
+impl LineClipState {
+    fn failed(key: Key) -> Self {
+        Self::Notice(StatusKind::Failed, key)
+    }
+}
+
+fn suggested_clip_name(meeting: &Meeting, start: f64) -> String {
+    let base = meeting
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(meeting.id.as_str());
+    format!("{base}-{}.wav", format_clock(start)).replace(['/', '\\', ':', '\0'], "-")
+}
+
+fn clip_outside_profile(state: &AppState, path: &Path) -> bool {
+    broscribe_core::export::outside_library_parent(state.library().root(), path).is_some_and(
+        |parent| {
+            state
+                .paths()
+                .data_dir
+                .canonicalize()
+                .is_ok_and(|data_dir| !parent.starts_with(data_dir))
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2706,6 +2774,305 @@ impl MeetingView {
         }
     }
 
+    pub(super) fn open_line_clip(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((data, sha256, line)) = (!self.translation.active())
+            .then_some(self.data.as_ref())
+            .flatten()
+            .and_then(|d| match &d.audio {
+                AudioSource::Available { sha256, .. } => d.lines.get(ix).map(|l| (d, sha256, l)),
+                _ => None,
+            })
+            .filter(|(_, _, l)| l.start.is_finite() && l.end.is_finite() && l.end > l.start)
+        else {
+            return;
+        };
+        let Some(fingerprints) = data.unique_line_fingerprints(&line.segment_ids) else {
+            self.line_clip = Some(LineClipState::failed(Key::MeetingClipChanged));
+            cx.notify();
+            return;
+        };
+        self.line_clip_generation += 1;
+        self.line_clip = Some(LineClipState::Confirm {
+            target: LineClipTarget {
+                segment_ids: line.segment_ids.clone(),
+                fingerprints,
+                recording_sha256: sha256.clone(),
+                start: line.start,
+                end: line.end,
+                suggested_name: suggested_clip_name(&data.meeting, line.start),
+            },
+            picking: false,
+        });
+        self.clip_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn clip_target_still_current(&self, target: &LineClipTarget) -> bool {
+        !self.translation.active()
+            && self.data.as_ref().is_some_and(|data| {
+                matches!(
+                    &data.audio,
+                    AudioSource::Available { sha256, .. } if sha256 == &target.recording_sha256
+                ) && data.unique_line_fingerprints_match(&target.segment_ids, &target.fingerprints)
+            })
+    }
+
+    pub(super) fn choose_line_clip_path(&mut self, cx: &mut Context<Self>) {
+        let Some(LineClipState::Confirm { target, picking }) = self.line_clip.as_mut() else {
+            return;
+        };
+        if *picking {
+            return;
+        }
+        let target = target.clone();
+        if !self.clip_target_still_current(&target) {
+            self.line_clip = Some(LineClipState::failed(Key::MeetingClipChanged));
+            cx.notify();
+            return;
+        }
+        let picked = export::choose_export_path(self.state.read(cx), &target.suggested_name, cx);
+        self.line_clip_generation += 1;
+        let generation = self.line_clip_generation;
+        if let Some(LineClipState::Confirm { picking, .. }) = self.line_clip.as_mut() {
+            *picking = true;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let choice = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.line_clip_generation != generation {
+                    return;
+                }
+                this.line_clip = Some(match choice {
+                    Ok(Some(path)) => return this.start_line_clip_save(target, path, cx),
+                    Ok(None) => LineClipState::Confirm {
+                        target,
+                        picking: false,
+                    },
+                    Err(export::ExportError::NoFolder) => {
+                        LineClipState::failed(Key::ExportNoFolder)
+                    }
+                    Err(_) => LineClipState::failed(Key::ExportSaveDialog),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_line_clip_save(
+        &mut self,
+        target: LineClipTarget,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        let invalid = if !self.clip_target_still_current(&target) {
+            Some(Key::MeetingClipChanged)
+        } else if !clip_outside_profile(state, &path) {
+            Some(Key::MeetingClipOutside)
+        } else if path.to_str().is_none() {
+            Some(Key::ExportInvalidName)
+        } else if path.symlink_metadata().is_ok() {
+            Some(Key::MeetingClipExists)
+        } else {
+            None
+        };
+        if let Some(key) = invalid {
+            self.line_clip = Some(LineClipState::failed(key));
+            cx.notify();
+            return;
+        }
+        let checks: Vec<_> = target
+            .segment_ids
+            .iter()
+            .zip(&target.fingerprints)
+            .map(|(&id, fp)| json!({ "id": id, "fingerprint": fp }))
+            .collect();
+        let spec = json!({
+            "out": path.to_str().expect("checked UTF-8"),
+            "recording_sha256": target.recording_sha256,
+            "expect_segments": checks,
+        })
+        .to_string()
+        .into_bytes();
+        let (from_arg, to_arg) = (target.start.to_string(), target.end.to_string());
+        let args = [
+            "meeting",
+            "clip",
+            self.meeting_id.as_str(),
+            "--from",
+            &from_arg,
+            "--to",
+            &to_arg,
+            "--spec-stdin",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let cli = state.cli().clone();
+        let data_dir = state.paths().data_dir.clone();
+        let library = state.library().root().to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.line_clip_generation += 1;
+        let generation = self.line_clip_generation;
+        self.line_clip = Some(LineClipState::Saving {
+            start: target.start,
+            end: target.end,
+            cancel: ClipCancel(cancel.clone()),
+        });
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            cli.run_blocking_cancellable_stdin(&args, ChildKind::Command, spec, cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let remembered = if result.is_ok() {
+                let bg = cx.background_executor().clone();
+                export::remember_export_dir(data_dir, library, path.clone(), bg).await
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(config) = remembered {
+                    this.state.update(cx, |s, cx| s.set_config(config, cx));
+                }
+                if this.line_clip_generation != generation {
+                    return;
+                }
+                this.line_clip = Some(match result {
+                    Ok(_) => LineClipState::Saved(path),
+                    Err(e) => match e.code.as_str() {
+                        "cancelled" => {
+                            LineClipState::Notice(StatusKind::Attention, Key::MeetingClipCanceled)
+                        }
+                        "recording_changed" | "line_changed" | "not_found" => {
+                            LineClipState::failed(Key::MeetingClipChanged)
+                        }
+                        "already_exists" => LineClipState::failed(Key::MeetingClipExists),
+                        "invalid_input" => LineClipState::failed(Key::MeetingClipOutside),
+                        _ => LineClipState::FailedCli(e),
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_line_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_clip_generation += 1;
+        match self.line_clip.take() {
+            Some(LineClipState::Saving { cancel, .. }) => {
+                drop(cancel);
+                self.line_clip = Some(LineClipState::Notice(
+                    StatusKind::Attention,
+                    Key::MeetingClipCanceled,
+                ));
+            }
+            Some(_) => {}
+            None => return,
+        }
+        if let Some(row) = self.active_transcript_row() {
+            self.select_entry(row, window, cx);
+        } else {
+            self.detail_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn line_clip_panel(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let state = self.line_clip.as_ref()?;
+        let locale = i18n::locale(cx);
+        let range = |k, s, e| {
+            i18n::fmt_in(
+                locale,
+                k,
+                &[("from", &format_clock(s)), ("to", &format_clock(e))],
+            )
+        };
+        let active = matches!(
+            state,
+            LineClipState::Confirm { .. } | LineClipState::Saving { .. }
+        );
+        let (dismiss_id, dismiss_key) = if active {
+            ("line-clip-cancel", Key::CommonCancel)
+        } else {
+            ("line-clip-dismiss", Key::CommonDismiss)
+        };
+        let (kind, text, action) = match state {
+            LineClipState::Confirm { target, picking } => {
+                let label = i18n::t_in(locale, Key::MeetingClipChoose);
+                let btn = kit::button("line-clip-choose", label, !*picking, cx, |this, _, cx| {
+                    this.choose_line_clip_path(cx)
+                })
+                .map(|b| kit::primary(b, *picking, cx))
+                .small()
+                .into_any_element();
+                (
+                    StatusKind::Info,
+                    range(Key::MeetingClipConfirm, target.start, target.end),
+                    Some(btn),
+                )
+            }
+            LineClipState::Saving { start, end, .. } => (
+                StatusKind::Pending,
+                range(Key::MeetingClipSaving, *start, *end),
+                None,
+            ),
+            LineClipState::Saved(path) => {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                let reveal_path = path.clone();
+                let btn = Button::new("line-clip-reveal")
+                    .label(i18n::reveal_label(NativePlatform::host_platform(), cx))
+                    .ghost()
+                    .small()
+                    .on_click(move |_, _, cx| export::reveal_file(&reveal_path, cx))
+                    .into_any_element();
+                (
+                    StatusKind::Done,
+                    i18n::fmt_in(locale, Key::MeetingClipSaved, &[("file", &file)]),
+                    Some(btn),
+                )
+            }
+            LineClipState::Notice(kind, key) => (*kind, i18n::t_in(locale, *key).to_owned(), None),
+            LineClipState::FailedCli(err) => (
+                StatusKind::Failed,
+                crate::jobs::failure_text(
+                    i18n::t_in(locale, Key::MeetingClipFailed),
+                    &err.user_text_in(locale),
+                    "",
+                ),
+                None,
+            ),
+        };
+        let dismiss = button(
+            dismiss_id,
+            i18n::t_in(locale, dismiss_key),
+            true,
+            cx,
+            Self::cancel_line_clip,
+        );
+        Some(
+            div()
+                .id("line-clip-panel")
+                .track_focus(&self.clip_focus)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .px(kit::SPACE_3)
+                .py(kit::SPACE_2)
+                .child(kit::status_line("line-clip-status", kind, text, cx))
+                .children(action)
+                .child(dismiss.ghost().small()),
+        )
+    }
+
     pub(crate) fn copy_visible_lines(&mut self, cx: &mut Context<Self>) {
         if self.transcript_speaker.is_empty() {
             return;
@@ -3159,7 +3526,7 @@ impl MeetingView {
         }
     }
 
-    fn open_transcript_menu(
+    pub(super) fn open_transcript_menu(
         &mut self,
         ix: usize,
         keyboard: bool,
@@ -3174,6 +3541,10 @@ impl MeetingView {
             return;
         };
         let can_play = !matches!(self.playable(), Playable::Nothing);
+        let can_save_clip = matches!(data.audio, AudioSource::Available { .. })
+            && line.start.is_finite()
+            && line.end.is_finite()
+            && line.end > line.start;
         let can_edit_meeting = self.finished();
         let has_speakers = data.meeting.import_kind.is_meeting();
         let can_split = has_speakers
@@ -3372,6 +3743,15 @@ impl MeetingView {
                         .icon(IconName::Copy)
                         .shortcut_for(gpui::component::input::Copy),
                     )
+                    .when(can_save_clip, |menu| {
+                        menu.item(
+                            command(
+                                i18n::t_in(locale, Key::MeetingLineSaveClip).into(),
+                                Self::open_line_clip,
+                            )
+                            .icon(IconName::Download),
+                        )
+                    })
             },
             |this, _, cx| {
                 this.transcript_menu = None;

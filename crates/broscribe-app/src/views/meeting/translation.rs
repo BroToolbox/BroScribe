@@ -172,6 +172,12 @@ impl MeetingView {
             }
         }
         self.close_merge(cx);
+        if matches!(
+            self.line_clip,
+            Some(saved_transcript::LineClipState::Confirm { .. })
+        ) {
+            self.line_clip = None;
+        }
     }
 
     pub(super) fn select_translation(

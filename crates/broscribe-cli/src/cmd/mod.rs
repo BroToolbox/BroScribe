@@ -194,7 +194,8 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 from,
                 to,
                 out,
-            } => timeline::meeting_clip(ctx, &meeting, &from, &to, &out),
+                spec_stdin,
+            } => timeline::meeting_clip(ctx, &meeting, &from, &to, out.as_deref(), spec_stdin),
             MeetingCmd::Timeline { meeting } => timeline::timeline(ctx, &meeting),
             MeetingCmd::Bookmark {
                 meeting,
