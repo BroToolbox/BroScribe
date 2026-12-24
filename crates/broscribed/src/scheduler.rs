@@ -3,14 +3,15 @@ use crate::daemon::{Shared, lock};
 use broscribe_core::{
     Result, ops,
     queue::{
-        DEFAULT_RETRY_BACKOFF, Job, JobId, JobState, MAX_ATTEMPTS, Queue, QueueSnapshot,
-        RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, StoppedRelease, default_retry_delay,
-        is_import_kind,
+        CONFIRM_KIND, DEFAULT_RETRY_BACKOFF, Job, JobId, JobState, MAX_ATTEMPTS, Queue,
+        QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, StoppedRelease,
+        default_retry_delay, is_import_kind,
     },
     schema,
 };
 use broscribe_ipc::{
-    Event, JobProgress, NoticeKind, NotificationRequest, StoppedRecordingState, WorkerLine,
+    BATCH_JOBS_ENV, Event, JobProgress, NoticeKind, NotificationRequest, StoppedRecordingState,
+    WorkerLine,
 };
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
@@ -249,6 +250,8 @@ fn until(at: DateTime<FixedOffset>, t: DateTime<FixedOffset>) -> Duration {
 struct Scan {
     /// The job to run now.
     job: Option<Job>,
+    /// The voice jobs right behind it that its worker takes too.
+    batch: Vec<Job>,
     /// The chosen import needs journal settlement, independent of ASR.
     recover_moves: bool,
     /// Runnable jobs (the chosen one included).
@@ -264,6 +267,12 @@ struct Scan {
     /// `Shared.retry_gen` observed before the final queue snapshot, fencing
     /// stale scans from overwriting a concurrent `retry_recording`.
     retry_gen: u64,
+}
+
+/// What a voice job loads: the meeting's audio and a voice model.
+fn voice_of(job: &Job) -> Option<(&str, &str)> {
+    let text = |key| job.input.get(key).and_then(serde_json::Value::as_str);
+    (job.kind == CONFIRM_KIND).then(|| Some((text("meeting_id")?, text("model")?)))?
 }
 
 /// A snapshot of the queue with only the jobs of this agent's profile.
@@ -309,6 +318,7 @@ fn next(s: &Shared) -> Result<Scan> {
         ..Scan::default()
     };
     let mut exhausted = HashSet::new();
+    let mut voice = None;
     for j in &snap.jobs {
         // The queue's own rules decide what may run now (claimable, its
         // lease not held by a live process, `not_before` and the retry delay
@@ -352,6 +362,12 @@ fn next(s: &Shared) -> Result<Scan> {
         if scan.job.is_none() || (recover && !scan.recover_moves) {
             scan.job = Some(j.clone());
             scan.recover_moves = recover;
+            scan.batch.clear();
+            voice = voice_of(j);
+        } else if voice.is_some() && voice_of(j) == voice {
+            scan.batch.push(j.clone());
+        } else {
+            voice = None;
         }
     }
     let running = lock(&s.jobs).running.clone();
@@ -476,7 +492,7 @@ pub(crate) async fn run(s: Arc<Shared>) {
             Ok(Ok((scan, changed))) => {
                 let had_job = scan.job.is_some();
                 if let Some(job) = scan.job
-                    && run_job(&s, job, scan.recover_moves).await
+                    && run_job(&s, job, scan.batch, scan.recover_moves).await
                 {
                     continue;
                 }
@@ -575,20 +591,17 @@ enum Exit {
     },
 }
 
-/// Ranks the waiting recordings again while a worker runs, and says in `wake`
-/// when that is due next.
-async fn rank_again(s: &Arc<Shared>, wake: &mut Option<Duration>) {
+/// Ranks the waiting recordings again while a worker runs, and says when that
+/// is due next.
+fn rank_again(s: &Arc<Shared>) -> tokio::task::JoinHandle<Option<Duration>> {
     let s = s.clone();
-    let ranked = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (changed, wake) = rerank_queued_stopped(&s);
         if changed {
             s.publish_state();
         }
         wake
-    });
-    if let Ok(next) = ranked.await {
-        *wake = next;
-    }
+    })
 }
 
 async fn sleep_or_pending(wake: Option<Duration>) {
@@ -638,7 +651,8 @@ impl Drop for ClearRunning<'_> {
     }
 }
 
-async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
+/// Runs `job`, then the voice jobs of `batch`, in one worker.
+async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool) -> bool {
     let (reserved, local_session, mut next_rank_wake) = tokio::task::spawn_blocking({
         let s = s.clone();
         let job = job.clone();
@@ -672,6 +686,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         return false;
     }
     let id = job.id.to_string();
+    let rest: Vec<JobId> = batch.iter().map(|job| job.id.clone()).collect();
     let args: Vec<OsString> = if recover_moves {
         vec![OsString::from("recover-moves")]
     } else {
@@ -679,10 +694,13 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
     };
     let spawn_result = {
         let s = s.clone();
+        let rest: Vec<&str> = rest.iter().map(JobId::as_str).collect();
+        let rest = rest.join(" ");
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
             let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), &refs);
-            cmd.stdin(std::process::Stdio::null())
+            cmd.env(BATCH_JOBS_ENV, rest);
+            cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
                 .kill_on_drop(true);
@@ -690,9 +708,9 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         })
         .await
     };
-    // The worker's last message, carried into the final event so the
-    // result (a speaker recheck's counts) outlives the run.
-    let last_message: Arc<Mutex<Option<String>>> = Arc::default();
+    // The worker's current job and its last message, carried into the final
+    // event so the result (a speaker recheck's counts) outlives the run.
+    let current = Arc::new(Mutex::new((job, None::<String>)));
     // Fences detached `spawn_blocking` progress closures if `reader` is
     // aborted on shutdown or drain timeout: locked before `s.jobs`/`s.stopped`
     // and set to `false` by `finalize` before emitting the terminal event.
@@ -701,11 +719,12 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         Ok(Ok(mut child)) => {
             let pid = child.id();
             let out = child.stdout.take().expect("piped child stdout");
+            // Open while a batch may go on.
+            let mut stdin = child.stdin.take().filter(|_| !batch.is_empty());
             let s2 = s.clone();
-            let job2 = job.clone();
             let session2 = local_session.clone();
             let active2 = Arc::clone(&progress_active);
-            let last = Arc::clone(&last_message);
+            let current2 = Arc::clone(&current);
             let mut reader = tokio::spawn(async move {
                 let mut lines = BufReader::new(out);
                 while let Ok(Some(line)) = broscribe_platform_native::ipc::read_line(
@@ -721,14 +740,21 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                     let Some(phase) = line.phase() else {
                         continue;
                     };
-                    if line.message.is_some() {
-                        *lock(&*last) = line.message.clone();
-                    }
-                    let failure_attempt = line
-                        .failure_attempt
-                        .filter(|_| line.job_id.as_deref() == Some(job2.id.as_str()));
+                    let named = |j: &&Job| line.job_id.as_deref() == Some(j.id.as_str());
+                    let (job3, advanced) = {
+                        let mut current = lock(&*current2);
+                        let next = batch.iter().find(named);
+                        let next = next.filter(|next| next.id != current.0.id);
+                        if let Some(next) = next {
+                            *current = (next.clone(), None);
+                        }
+                        if line.message.is_some() {
+                            current.1 = line.message.clone();
+                        }
+                        (current.0.clone(), next.is_some())
+                    };
+                    let failure_attempt = line.failure_attempt.clone().filter(|_| named(&&job3));
                     let s3 = s2.clone();
-                    let job3 = job2.clone();
                     let session3 = session2.clone();
                     let active3 = Arc::clone(&active2);
                     let _ = tokio::task::spawn_blocking(move || {
@@ -747,24 +773,46 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                         );
                     })
                     .await;
+                    if advanced {
+                        // The next job of a batch no longer stands before
+                        // the recordings.
+                        s2.rank_wake.notify_one();
+                    }
                 }
             });
             let outcome = {
                 let mut child_wait = std::pin::pin!(child.wait());
-                loop {
+                let mut rank = false;
+                let mut ranking = None;
+                let outcome = loop {
+                    if s.is_recording() {
+                        // The worker ends after the job that runs.
+                        drop(stdin.take());
+                    }
+                    if rank && ranking.is_none() {
+                        rank = false;
+                        ranking = Some(rank_again(s));
+                    }
                     tokio::select! {
                         st = &mut child_wait => {
                             break WaitOutcome::Exited(st.is_ok_and(|st| st.success()));
                         }
                         () = s.shutdown.wait() => break WaitOutcome::Shutdown,
-                        () = s.rank_wake.notified() => {
-                            rank_again(s, &mut next_rank_wake).await;
-                        }
-                        () = sleep_or_pending(next_rank_wake) => {
-                            rank_again(s, &mut next_rank_wake).await;
+                        () = s.rank_wake.notified() => rank = true,
+                        () = sleep_or_pending(next_rank_wake), if ranking.is_none() => rank = true,
+                        // Never awaited alone: a recording must be heard.
+                        ranked = async { ranking.as_mut().expect("ranking").await },
+                            if ranking.is_some() =>
+                        {
+                            ranking = None;
+                            next_rank_wake = ranked.unwrap_or(next_rank_wake);
                         }
                     }
+                };
+                if let Some(ranking) = ranking {
+                    let _ = ranking.await;
                 }
+                outcome
             };
             let exit = match outcome {
                 WaitOutcome::Exited(success) => Exit::Exited(success),
@@ -774,7 +822,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
                     let token = match pid {
                         Some(pid) => {
                             let s3 = s.clone();
-                            let id = job.id.clone();
+                            let id = lock(&*current).0.id.clone();
                             tokio::task::spawn_blocking(move || holder_token(&s3, &id, pid))
                                 .await
                                 .ok()
@@ -800,13 +848,22 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         }
         Ok(Err(_)) | Err(_) => Exit::Exited(false),
     };
+    let (job, message) = lock(&*current).clone();
     let s2 = s.clone();
     let job2 = job.clone();
     let complete = tokio::task::spawn_blocking(move || {
         let ended = match exit {
             // A planned stop is no crash: its claim is released without an
             // attempt, and no crash takeover runs.
-            Exit::Stopped { pid, token } => release_stopped(&s2, &job2.id, pid, token.as_deref()),
+            Exit::Stopped { pid, token } => {
+                let mut ended = release_stopped(&s2, &job2.id, pid, token.as_deref());
+                // It may have taken the next job of its batch meanwhile.
+                for id in &rest {
+                    let released = release_stopped(&s2, id, pid, None);
+                    ended = ended.and_then(|ended| released.map(|_| ended));
+                }
+                ended
+            }
             // A recovery worker crash is never a transcription attempt.
             Exit::Exited(false) if recover_moves => {
                 lock(&s2.waiting).insert(job2.id.clone(), Instant::now() + s2.cfg.retry_backoff);
@@ -834,7 +891,6 @@ async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
         Err(_) => (Reconciled::Failed, None),
     };
     let done = ended == Reconciled::Done;
-    let message = lock(&*last_message).take();
     let s2 = s.clone();
     let job2 = job.clone();
     let active2 = Arc::clone(&progress_active);
@@ -1352,6 +1408,8 @@ pub(crate) mod tests {
                     "-NoLogo".into(),
                     "-NoProfile".into(),
                     "-NonInteractive".into(),
+                    "-InputFormat".into(),
+                    "None".into(),
                     "-Command".into(),
                     // The daemon appends worker arguments; these synthetic
                     // bodies deliberately ignore them, as the Unix scripts do.
@@ -1827,37 +1885,45 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let daemon = daemon_with(
             tmp.path(),
-            script_worker(tmp.path(), "exec sleep 30", "Start-Sleep -Seconds 30"),
+            script_worker(
+                tmp.path(),
+                r#"echo '{"event":"progress","message":"'$$'"}'; exec sleep 30"#,
+                r#"Write-Output ('{"event":"progress","message":"' + $PID + '"}'); Start-Sleep -Seconds 30"#,
+            ),
         );
         let lib = &daemon.shared.lib;
         let queue = Queue::open(lib.root()).unwrap();
-        let id = lib
-            .write(|tx| queue.enqueue(tx, "synthetic", "stopped-run", serde_json::json!({})))
-            .unwrap();
-        let job = queue.get(&id).unwrap();
+        let job = enqueue_voice(&daemon.shared, "m-0000a1", "stopped-run");
+        let next = enqueue_voice(&daemon.shared, "m-0000a1", "next");
+        let (id, next_id) = (job.id.clone(), next.id.clone());
         let events = daemon.subscribe();
         let mut starting = daemon.subscribe();
-        // Shut down after reservation, when the worker may stop and hand
-        // the job back. A shut-down agent cannot reserve a new worker.
+        // Shut down when the worker just took the second job, before the
+        // agent heard of it.
         let stop = async {
             while let Some(event) = starting.next().await {
-                if matches!(event, Event::JobProgress(p) if p.job_id == id.as_str() && p.phase == "started")
+                if let Event::JobProgress(p) = event
+                    && let Some(pid) = p.message
                 {
+                    let worker = FakeProcessProbe::new(pid.parse().unwrap());
+                    drop(queue.claim(lib, &next_id, &worker).unwrap().unwrap());
                     daemon.trigger_shutdown();
                     return;
                 }
             }
         };
         tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(run_job(&daemon.shared, job, false), stop)
+            tokio::join!(run_job(&daemon.shared, job, vec![next], false), stop)
         })
         .await
         .unwrap();
-        let after = queue.get(&id).unwrap();
-        assert_eq!(
-            (after.state, after.attempts, after.error),
-            (JobState::Queued, 0, None)
-        );
+        for id in [&id, &next_id] {
+            let after = queue.get(id).unwrap();
+            assert_eq!(
+                (after.state, after.attempts, after.lease, after.error),
+                (JobState::Queued, 0, None, None)
+            );
+        }
         assert_eq!(
             progress_of(&events, &id).last().map(|p| p.0.as_str()),
             Some("waiting")
@@ -2226,9 +2292,12 @@ pub(crate) mod tests {
             .unwrap();
         let job = queue.get(&id).unwrap();
         let events = daemon.subscribe();
-        tokio::time::timeout(Duration::from_secs(10), run_job(&daemon.shared, job, false))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_job(&daemon.shared, job, Vec::new(), false),
+        )
+        .await
+        .unwrap();
         let message = Some("2 of 4 meetings checked".to_owned());
         assert_eq!(
             progress_of(&events, &id),
@@ -2241,6 +2310,144 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(queue.get(&id).unwrap().attempts, 0);
+    }
+
+    fn enqueue_voice(s: &Shared, meeting: &str, key: &str) -> Job {
+        let queue = Queue::open(s.lib.root()).unwrap();
+        let input = serde_json::json!({ "meeting_id": meeting, "model": "synthetic" });
+        let id = s
+            .lib
+            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, key, input))
+            .unwrap();
+        queue.get(&id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_batch_takes_only_the_voices_right_behind_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = daemon(tmp.path());
+        let s = &daemon.shared;
+        let queue = Queue::open(s.lib.root()).unwrap();
+        let first = enqueue_voice(s, "m-0000a1", "first");
+        let second = enqueue_voice(s, "m-0000a1", "second");
+        let summary = s
+            .lib
+            .write(|tx| queue.enqueue(tx, "enrich", "summary", serde_json::json!({})))
+            .unwrap();
+        let later = enqueue_voice(s, "m-0000a1", "later");
+        enqueue_voice(s, "m-0000b2", "another meeting");
+        let chosen = || {
+            let scan = next(s).unwrap();
+            let batch: Vec<_> = scan.batch.into_iter().map(|job| job.id).collect();
+            (scan.job.unwrap().id, batch)
+        };
+        assert_eq!(chosen(), (first.id.clone(), vec![second.id.clone()]));
+        for done in [first.id, second.id] {
+            s.lib
+                .write(|tx| queue.set_state(tx, &done, JobState::Done, None))
+                .unwrap();
+        }
+        assert_eq!(chosen(), (summary.clone(), vec![]));
+        s.lib
+            .write(|tx| queue.set_state(tx, &summary, JobState::Done, None))
+            .unwrap();
+        assert_eq!(chosen(), (later.id, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_recording_ends_a_batch_while_the_queue_is_ranked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = |text| format!(r#"{{"event":"progress","message":"{text}"}}"#);
+        let (up, closed) = (line("up"), line("closed"));
+        let daemon = daemon_with(
+            tmp.path(),
+            script_worker(
+                tmp.path(),
+                &format!("echo '{up}'; cat > /dev/null; echo '{closed}'"),
+                &format!(
+                    "Write-Output '{up}'; [Console]::In.ReadToEnd() | Out-Null; \
+                     Write-Output '{closed}'"
+                ),
+            ),
+        );
+        let s = &daemon.shared;
+        let [job, next] = ["first", "second"].map(|key| enqueue_voice(s, "m-0000a1", key));
+        let mut events = daemon.subscribe();
+        let mut said = async |text: &str| {
+            while let Some(event) = events.next().await {
+                if matches!(event, Event::JobProgress(p) if p.message.as_deref() == Some(text)) {
+                    return;
+                }
+            }
+        };
+        let record = async {
+            said("up").await;
+            // A ranking that has begun stops at this lock.
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let (unlock, may_unlock) = std::sync::mpsc::channel::<()>();
+            let shared = s.clone();
+            let holder = std::thread::spawn(move || {
+                let _waiting = lock(&shared.waiting);
+                locked.send(()).unwrap();
+                let _ = may_unlock.recv();
+            });
+            is_locked.recv().unwrap();
+            let rankings = s.rerank_gen.load(Ordering::Acquire);
+            s.rank_wake.notify_one();
+            while s.rerank_gen.load(Ordering::Acquire) == rankings {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            s.test_recording().store(true, Ordering::Release);
+            s.rank_wake.notify_one();
+            said("closed").await;
+            drop(unlock);
+            holder.join().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(run_job(s, job, vec![next], false), record)
+        })
+        .await
+        .expect("the worker hears of the recording before the ranking ends");
+    }
+
+    #[tokio::test]
+    async fn a_crash_in_a_batch_is_charged_to_the_job_that_ran() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|key| JobId::for_key(CONFIRM_KIND, key));
+        let done = format!(r#"{{"event":"job_done","job_id":"{first}","message":"one"}}"#);
+        let started = |id| format!(r#"{{"event":"job_started","job_id":"{id}"}}"#);
+        let daemon = daemon_with(
+            tmp.path(),
+            script_worker(
+                tmp.path(),
+                // An older worker takes one job ID and no further argument.
+                &format!(
+                    "echo '{done}'; echo '{}'; [ $# -ne 4 ] || exit 1",
+                    started("'$BROSCRIBE_BATCH_JOBS'")
+                ),
+                &format!(
+                    "Write-Output '{done}'; Write-Output '{}'; exit 1",
+                    started(second.as_str())
+                ),
+            ),
+        );
+        let s = &daemon.shared;
+        let events = daemon.subscribe();
+        let jobs = ["first", "second"].map(|key| enqueue_voice(s, "m-0000a1", key));
+        let [job, next] = jobs;
+        tokio::time::timeout(Duration::from_secs(20), run_job(s, job, vec![next], false))
+            .await
+            .unwrap();
+        let queue = Queue::open(s.lib.root()).unwrap();
+        let attempts = |id| queue.get(id).unwrap().attempts;
+        assert_eq!((attempts(&first), attempts(&second)), (0, 1));
+        assert_eq!(
+            progress_of(&events, &second),
+            [
+                ("started".into(), None, None),
+                ("crashed".into(), None, None)
+            ]
+        );
     }
 
     #[tokio::test]

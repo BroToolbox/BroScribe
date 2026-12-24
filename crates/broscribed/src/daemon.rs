@@ -588,6 +588,11 @@ impl Shared {
         &self.stopped
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_recording(&self) -> &AtomicBool {
+        &self.recording
+    }
+
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Acquire)
     }
@@ -4772,6 +4777,8 @@ fn start_recording(
         discard_requested,
     });
     s.recording.store(true, Ordering::Release);
+    // A batch of voice jobs ends after the one that runs.
+    s.rank_wake.notify_one();
     // The session owns admission now: every admission refuses while it
     // exists, so the slot is released under the same mutex.
     drop(slot);
