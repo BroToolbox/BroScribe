@@ -7277,6 +7277,9 @@ mod tests {
                     "Review",
                     "Actions",
                     "People",
+                    "Live",
+                    "Dictation",
+                    "Activity",
                 ]
             );
             assert_eq!(
@@ -7306,7 +7309,7 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(
             main.read_with(visual, |main, _| main.shown.route.clone()),
-            Route::people()
+            Route::Activity
         );
         kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
         assert_open(visual, "its button");
