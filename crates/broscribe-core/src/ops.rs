@@ -5067,6 +5067,10 @@ fn forget_subject(
 /// [`Library::list_people`] skips it.
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
+/// Extension of the second copy of each mark but the ID's that forgetting a
+/// person leaves: forgetting the voice of a namesake replaces only the first.
+const PERSON_MARK: &str = "person";
+
 pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
     root.join(FORGOTTEN_DIR).join(key_digest(key))
 }
@@ -5131,12 +5135,24 @@ fn pending_scrub(root: &Path, id: &PersonId) -> Result<(BTreeSet<String>, bool)>
 /// When a person known by `key` (ID, e-mail, name, alias or `self`; folded)
 /// was last forgotten; `None` when never (or the tombstone is unreadable).
 pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<FixedOffset>>> {
-    let path = tombstone_path(lib.root(), key);
-    match fs::read_to_string(&path) {
-        Ok(s) => Ok(DateTime::parse_from_rfc3339(s.split_whitespace().next().unwrap_or("")).ok()),
+    let mark = read_mark(&tombstone_path(lib.root(), key))?;
+    Ok(mark.as_deref().and_then(mark_time))
+}
+
+/// The time and nonce in a tombstone, the same in all of one forget.
+fn read_mark(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let mark = text.split_once(SCRUB_PENDING).map_or(&*text, |(at, _)| at);
+            Ok(Some(mark.trim().to_owned()))
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io_at(&path, e)),
+        Err(e) => Err(Error::io_at(path, e)),
     }
+}
+
+fn mark_time(mark: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(mark.split_whitespace().next()?).ok()
 }
 
 /// When a person whose name or alias reads as `name` under caption
@@ -5144,29 +5160,58 @@ pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<Fixed
 /// accents) was last forgotten.
 pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime<FixedOffset>>> {
     let mut latest = None;
-    // The literal and normalised keys also match tombstones that predate
-    // the folded name keys.
-    for key in [
-        fold(name),
-        fold(&names::normalize_name(name)),
-        names::folded_name(name),
-    ] {
+    for key in name_keys(name) {
         latest = latest.max(forgotten_since(lib, &key)?);
     }
     Ok(latest)
 }
 
+/// The literal and normalised keys also match tombstones that predate the
+/// folded name keys.
+fn name_keys(name: &str) -> [String; 3] {
+    [
+        fold(name),
+        fold(&names::normalize_name(name)),
+        names::folded_name(name),
+    ]
+}
+
 /// Whether an address in a meeting that started at `since` was forgotten
 /// after it: itself or, for a guest without a profile, with their `name`.
+/// Forgetting only a voice says nothing about an address.
 pub fn address_forgotten_since(
     lib: &Library,
     since: DateTime<FixedOffset>,
     address: &str,
     name: Option<&str>,
 ) -> Result<bool> {
-    let named = name.map(|name| name_forgotten_since(lib, name));
-    let at = forgotten_since(lib, &fold(address))?.max(named.transpose()?.flatten());
-    Ok(at.is_some_and(|at| at >= since))
+    let names = name.map(name_keys).into_iter().flatten();
+    for key in std::iter::once(fold(address)).chain(names) {
+        let path = tombstone_path(lib.root(), &key);
+        let later = |mark: &String| mark_time(mark).is_some_and(|at| at >= since);
+        if read_mark(&path.with_extension(PERSON_MARK))?.is_some_and(|mark| later(&mark)) {
+            return Ok(true);
+        }
+        if let Some(mark) = read_mark(&path)?.filter(later)
+            && !of_voice_only(lib, &mark)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `mark` is from forgetting only a voice: the profile it was for is
+/// still here, and not because forgetting the person was interrupted.
+fn of_voice_only(lib: &Library, mark: &str) -> Result<bool> {
+    for person in lib.list_people()? {
+        let own = read_mark(&tombstone_path(lib.root(), person.id.as_str()))?;
+        if own.as_deref() == Some(mark) {
+            let leaving = crate::cleanup::Target::Person(person.id);
+            return Ok(crate::cleanup::pending_entry(lib.root(), &leaving)?.is_none());
+        }
+    }
+    Ok(false)
 }
 
 /// Writes the person ID's tombstone before removing the profile and
@@ -5194,13 +5239,17 @@ fn prepare_tombstone(root: &Path, keys: &HintKeys) -> Result<String> {
 
 /// Finish the other tombstones using the saved digests even when the profile
 /// was removed by an earlier attempt.
-fn write_tombstones(root: &Path, keys: &HintKeys, at: &str) -> Result<()> {
+fn write_tombstones(root: &Path, keys: &HintKeys, at: &str, anonymise: bool) -> Result<()> {
     let dir = root.join(FORGOTTEN_DIR);
     let id_digest = key_digest(&keys.id);
     let line = format!("{at}\n");
     for digest in keys.tombstone_digests() {
         if digest != id_digest {
-            fsutil::write_atomic(&dir.join(digest), line.as_bytes())?;
+            let path = dir.join(digest);
+            if anonymise {
+                fsutil::write_atomic(&path.with_extension(PERSON_MARK), line.as_bytes())?;
+            }
+            fsutil::write_atomic(&path, line.as_bytes())?;
         }
     }
     if keys.is_self {
@@ -5532,7 +5581,7 @@ fn forget(
             prepare_tombstone(&root, &keys)
         };
         let record = |tx: &mut WriteTx<'_>, at: String| {
-            write_tombstones(&root, &keys, &at)?;
+            write_tombstones(&root, &keys, &at, anonymise)?;
             if !actions.is_empty() {
                 let mut items = crate::manual_actions::load(&lib)?;
                 for item in &mut items {

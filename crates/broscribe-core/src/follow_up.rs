@@ -167,18 +167,18 @@ impl FollowUp {
 
 /// One address for each person at the meeting except the user: the one the
 /// calendar invited, else the first of the live profile of someone the user
-/// chose or an address names. A name never offers an address, but it can
-/// withhold one: a guest's who was forgotten by name, and a profile's while a
-/// guest nobody knows was invited under that name.
+/// chose or whose voice they confirmed. A name never offers an address, but it
+/// can withhold one: a guest's who was forgotten by name, and a profile's while
+/// a guest nobody knows was invited under that name.
 fn offered_addresses(
     meeting: &crate::schema::Meeting,
     people: &crate::render::PeopleLookup,
     forgotten: impl Fn(&str, Option<&str>) -> bool,
 ) -> Vec<String> {
+    use crate::fold;
     use crate::names::folded_name;
     use crate::schema::{Assignment, Participant, Person};
     let rows = &meeting.participants;
-    let fold = |address: &str| address.trim().to_lowercase();
     let has = |person: &Person, address: &str| person.emails.iter().any(|e| fold(e) == address);
     // An address belongs to the one live profile that has it, else to the
     // person its row is linked to, else to a guest.
@@ -189,7 +189,10 @@ fn offered_addresses(
     };
     let linked = |row: &Participant| people.get(row.person_id.as_ref()?);
     let is_user = |person: &Person| {
-        let own = |row: &Participant| row.is_self && row.person_id.as_ref() == Some(&person.id);
+        let own = |row: &Participant| {
+            let holder = holder(row).map(|holder| &holder.id);
+            row.is_self && [holder, row.person_id.as_ref()].contains(&Some(&person.id))
+        };
         person.is_self || rows.iter().any(own)
     };
     let is_users = |address: &str| {
@@ -213,13 +216,13 @@ fn offered_addresses(
     let invited: Vec<_> = invited.collect();
     let guests: Vec<_> = (invited.iter())
         .filter_map(|(_, _, name)| name.map(folded_name))
+        .filter(|name| !name.is_empty())
         .collect();
     let by_user = |row: &&Participant| row.evidence.iter().any(|e| e == "user");
     let voices = meeting.speakers.iter();
     let voices = voices.filter(|speaker| speaker.assignment == Assignment::Confirmed);
     let certain = (rows.iter().filter(by_user).filter_map(linked))
         .chain(voices.filter_map(|speaker| people.get(speaker.person_id.as_ref()?)))
-        .chain(rows.iter().filter_map(holder))
         .filter(|person| {
             let mut names = std::iter::once(&person.name).chain(&person.aliases);
             !names.any(|name| guests.contains(&folded_name(name)))
@@ -764,7 +767,7 @@ mod tests {
     fn offered(rows: &[Participant], voices: &[&str]) -> Vec<String> {
         let person = |id: &str, name: &str, emails: &[&str]| Person {
             emails: emails.iter().map(|&email| email.into()).collect(),
-            aliases: vec![format!("{} at work", &name[..2])],
+            aliases: vec![format!("{} at work", &name[..2]), "(Guest)".into()],
             is_self: id == ME,
             ..Person::new(crate::PersonId::parse(id).unwrap(), name)
         };
@@ -803,15 +806,14 @@ mod tests {
         ] {
             assert_eq!(offered(&rows, &[ADA]), ["ada@work.test"], "{rows:?}");
         }
-        // Someone the user chose, or an address names, has the address of
-        // today's profile.
-        let chosen = row("user", BO, "Bo Example", "bo@old.test");
+        // Someone the user chose has the address of today's profile. An
+        // earlier version copied theirs into the row, and Ada has it now.
+        let chosen = row("user", BO, "Bo Example", "ada@work.test");
         assert_eq!(offered(&[chosen], &[]), ["bo@new.test"]);
-        let named = row("roster", ADA, "Ada Example", "ada@work.test");
-        assert_eq!(offered(&[named], &[]), ["ada@home.test"]);
         // A name may be the other Sam's. A guest without an invitation, and
         // a person whose profile is gone, have no address to offer.
         for unknown in [
+            row("roster", ADA, "Ada Example", "ada@work.test"),
             row("roster", SAM, "Sam Example", ""),
             row("captions", SAM, "Sam Example", ""),
             row("roster", "", "Guest Example", "guest@meeting.test"),
@@ -847,6 +849,10 @@ mod tests {
         let other = row("calendar", "", "Sam Example", "sam@two.test");
         let both = ["sam@two.test", "sam@one.test"];
         assert_eq!(offered(&[other], &[SAM]), both);
+        // This is no name.
+        let nameless = row("calendar", "", "(Guest)", "guest@example.test");
+        let both = ["guest@example.test", "sam@one.test"];
+        assert_eq!(offered(&[nameless], &[SAM]), both);
     }
 
     #[test]
@@ -877,6 +883,10 @@ mod tests {
         let again = row("calendar", "", "Someone", "me@third.test");
         let linked = me(row("roster", BO, "Bo Example", ""));
         assert_eq!(offered(&[marked, again, linked], &[BO]), NONE);
+        // The profile that has the address of a marked row is theirs too.
+        let work = me(row("calendar", "", "Someone", "ada@work.test"));
+        let home = row("calendar", "", "Ada Example", "ada@home.test");
+        assert_eq!(offered(&[work, home], &[ADA]), NONE);
     }
 
     #[test]

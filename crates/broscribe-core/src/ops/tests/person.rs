@@ -1761,11 +1761,19 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
             let meeting = lib.load_meeting(&mid(id)).unwrap();
             FollowUp::participant_addresses(&lib, &meeting).unwrap()
         };
-        assert_eq!(offered(MA), ["ana@work.example", "bia@example.com"]);
+        let both = ["ana@work.example", "bia@example.com"];
+        assert_eq!(offered(MA), both);
+        // Forgetting only the voice says nothing about an address.
+        with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
+        assert_eq!(offered(MA), both);
+        assert_eq!(offered(MB), ["Ana@example.com"]);
         let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
         if stopped {
             stop_after("meeting.json");
             forget().unwrap_err();
+            // The profile is still there, and so is the address in this row.
+            assert!(lib.load_person(&pid(ANA)).is_ok());
+            assert!(offered(MB).is_empty());
         }
         forget().unwrap();
         assert_eq!(offered(MA), ["bia@example.com"], "stopped {stopped}");
@@ -1804,14 +1812,18 @@ fn a_guest_forgotten_by_name_is_not_offered() {
         evidence: vec!["calendar".into()],
         ..Default::default()
     }];
-    let ana = Person::new(pid(ANA), "Ana Example");
-    let (_tmp, lib) = setup(vec![(ana, vec![])], vec![invited]);
+    let ana = |id: &str| (Person::new(pid(id), "Ana Example"), vec![]);
+    let (_tmp, lib) = setup(vec![ana(ANA), ana(CAI)], vec![invited]);
     let offered = || {
         let meeting = lib.load_meeting(&mid(MA)).unwrap();
         FollowUp::participant_addresses(&lib, &meeting).unwrap()
     };
+    with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
     assert_eq!(offered(), ["ana@work.example"]);
     with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    assert!(offered().is_empty());
+    // The voice of a namesake later does not bring the address back.
+    with_index(&lib, |tx, index| forget_voice(tx, index, CAI)).unwrap();
     assert!(offered().is_empty());
 }
 
