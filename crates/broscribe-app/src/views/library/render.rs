@@ -2176,6 +2176,30 @@ impl Render for LibraryView {
                 .justify_end()
                 .child(self.import_split_button(false, cx))
         });
+        let summarize_missing =
+            (self.filters.has_summary == Some(false) && displayed_count > 0 && !self.show_loading)
+                .then(|| {
+                    kit::focus_target(
+                        kit::design_button(
+                            "library-summarize-missing",
+                            i18n::t_in(locale, Key::LibrarySummarizeMissing),
+                            kit::ActionStyle {
+                                size: kit::ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            |this: &mut Self, _, cx| {
+                                this.state.update(cx, |_, cx| {
+                                    cx.emit(crate::state::AppEvent::OpenSummarySettings(
+                                        crate::state::SummarySettingsSection::BulkSummaries,
+                                    ))
+                                });
+                            },
+                        )
+                        .debug_selector(|| "library-summarize-missing".into())
+                        .tooltip(i18n::t_in(locale, Key::LibrarySummarizeMissingTooltip)),
+                    )
+                });
         let header = (!empty_library).then(|| {
             let embedded_controls = self.embedded.then(|| {
                 div()
@@ -2205,11 +2229,20 @@ impl Render for LibraryView {
                         .items_center()
                         .justify_between()
                         .gap(row_gap)
-                        .children(summary_words.map(|words| {
-                            text_line("library-summary", Role::Status, words)
-                                .text_role(TextRole::Label)
-                                .font_weight(FontWeight::SEMIBOLD)
-                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(kit::SPACE_2)
+                                .min_w_0()
+                                .children(summary_words.map(|words| {
+                                    text_line("library-summary", Role::Status, words)
+                                        .text_role(TextRole::Label)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                }))
+                                .children(summarize_missing),
+                        )
                         .children(embedded_controls),
                 )
         });

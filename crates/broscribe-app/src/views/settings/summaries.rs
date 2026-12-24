@@ -13,8 +13,10 @@ use crate::ui::format::integer_in;
 use crate::ui::kit::{self, StatusKind, Switch, Textarea};
 
 use super::maintenance::{Operation, Request};
-use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
-use super::{SettingsView, muted, row};
+use super::render::{
+    settings_card, settings_card_row, settings_group, settings_section, switch_setting,
+};
+use super::{SettingsView, heading, muted, row};
 
 impl SettingsView {
     pub(super) fn append_summaries_and_ai_pane(
@@ -37,7 +39,13 @@ impl SettingsView {
                     .track_focus(&self.summary_section_focus[1])
                     .child(self.render_summaries_section(cx)),
             )
-            .child(self.render_bulk_summary(cx))
+            .child(
+                kit::stack()
+                    .items_stretch()
+                    .id("summary-settings-bulk")
+                    .track_focus(&self.summary_section_focus[3])
+                    .child(self.render_bulk_summary(cx)),
+            )
     }
 
     pub(super) fn render_summaries_section(&self, cx: &mut Context<Self>) -> Div {
@@ -274,26 +282,61 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let operation = Operation::Summarise;
         let config = self.state.read(cx).config();
-        let disabled = if self.maintenance.is_busy(operation, cx) {
+        let busy = self.maintenance.is_busy(operation, cx);
+        let disabled = if busy {
             Some(i18n::t_in(locale, Key::SettingsSummariesBulkBusy))
         } else if !self.providers.read(cx).has_active_summary_provider(config) {
             Some(i18n::t_in(locale, Key::SettingsSummariesBulkNoProvider))
         } else {
             None
         };
-        self.maintenance_card(
-            i18n::t_in(locale, Key::SettingsSummariesBulkHeading),
-            i18n::t_in(locale, Key::SettingsSummariesBulkHelp),
-            operation,
-            self.maintenance_button(
-                operation,
-                i18n::t_in(locale, Key::SettingsSummariesBulkButton),
-                kit::ActionVariant::Primary,
-                disabled,
-                cx,
-                |this, window, cx| this.request_maintenance(Request::Summarise, window, cx),
-            ),
-            cx,
+        let include_outdated = self.maintenance.include_outdated_summaries;
+        settings_group(cx).child(
+            kit::stack()
+                .w_full()
+                .child(heading(
+                    format!("{}-heading", operation.id()),
+                    i18n::t_in(locale, Key::SettingsSummariesBulkHeading),
+                ))
+                .child(muted(
+                    format!("{}-help", operation.id()),
+                    i18n::t_in(locale, Key::SettingsSummariesBulkHelp),
+                    cx,
+                ))
+                .child(kit::focus_target(
+                    kit::Checkbox::new("settings-batch-summary-include-outdated")
+                        .debug_selector(|| "settings-batch-summary-include-outdated".into())
+                        .label(i18n::t_in(
+                            locale,
+                            Key::SettingsSummariesBulkIncludeOutdated,
+                        ))
+                        .checked(include_outdated)
+                        .disabled(busy)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.maintenance.include_outdated_summaries = *checked;
+                            this.maintenance.feedback.remove(&Operation::Summarise);
+                            cx.notify();
+                        })),
+                ))
+                .child(kit::focus_target(
+                    self.maintenance_button(
+                        operation,
+                        i18n::t_in(locale, Key::SettingsSummariesBulkButton),
+                        kit::ActionVariant::Primary,
+                        disabled,
+                        cx,
+                        |this, window, cx| {
+                            let include_outdated = this.maintenance.include_outdated_summaries;
+                            this.request_maintenance(
+                                Request::Summarise { include_outdated },
+                                window,
+                                cx,
+                            )
+                        },
+                    )
+                    .self_start(),
+                ))
+                .child(self.maintenance_feedback(operation, cx)),
         )
     }
 }

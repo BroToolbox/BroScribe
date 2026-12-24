@@ -3565,38 +3565,6 @@ impl Index {
         ids.iter().map(|s| meeting_id(s)).collect()
     }
 
-    /// Indexed meetings (newest first) whose `import_kind` is `'meeting'` and
-    /// that currently have no enrichment row or a stale enrichment row, along
-    /// with their relative folder `dir`.
-    pub fn unenriched_meeting_dirs(&self) -> Result<Vec<(MeetingId, String)>> {
-        self.read_snapshot_without_vectors(|| {
-            let meetings = self.dated_meetings();
-            let kind_filter = if self.version >= super::schema::IMPORT_KIND_VERSION {
-                "m.import_kind = 'meeting' AND "
-            } else {
-                ""
-            };
-            let mut stmt = self
-                .conn
-                .prepare(&format!(
-                    "SELECT m.id, m.dir
-                     FROM {meetings} m
-                     LEFT JOIN enrichments e ON e.meeting_id = m.id
-                     WHERE {kind_filter}(e.meeting_id IS NULL OR e.stale = 1)
-                     ORDER BY m.started_unix DESC, m.id"
-                ))
-                .map_err(db)?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(db)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(db)?;
-            rows.into_iter()
-                .map(|(id, dir)| Ok((meeting_id(&id)?, dir)))
-                .collect()
-        })
-    }
-
     /// The meetings person `id` is related to, newest first (then by ID),
     /// each with how: a candidate list for reading the meetings' files,
     /// which decide (an index row never names anyone by itself).

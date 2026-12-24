@@ -263,6 +263,7 @@ pub enum SummarySettingsSection {
     Providers,
     AutomaticSummaries,
     Templates,
+    BulkSummaries,
 }
 
 /// Why the library the saved settings name is not the open one

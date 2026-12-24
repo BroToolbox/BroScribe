@@ -7533,6 +7533,7 @@ mod follow_up_tests {
                     None,
                     Some("weekly"),
                     Some(&confirmation),
+                    None,
                 )
             })
             .unwrap();

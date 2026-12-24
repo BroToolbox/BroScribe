@@ -793,15 +793,19 @@ pub(crate) struct EnrichArgs {
     /// Meeting ID (m-…).
     #[arg(required_unless_present = "all", conflicts_with = "all")]
     pub meeting: Option<String>,
-    /// Every transcribed meeting without a summary (or with one that
-    /// predates changes to the transcript).
+    /// Every transcribed meeting without a summary (pass `--include-outdated`
+    /// to also refresh outdated summaries).
     #[arg(long)]
     pub all: bool,
-    /// Leave existing summaries in place, including out-of-date summaries.
-    #[arg(long, requires = "all")]
+    /// Leave existing summaries in place, including out-of-date summaries
+    /// (the default for `--all`; kept for compatibility).
+    #[arg(long, requires = "all", conflicts_with_all = ["include_outdated", "meeting"])]
     pub missing_only: bool,
+    /// Also replace existing summaries that predate transcript or speaker edits.
+    #[arg(long, requires = "all", conflicts_with_all = ["missing_only", "meeting"])]
+    pub include_outdated: bool,
     /// Count eligible meetings without sending text or writing summaries.
-    #[arg(long, requires = "missing_only", conflicts_with = "yes")]
+    #[arg(long, requires = "all", conflicts_with_all = ["yes", "meeting"])]
     pub dry_run: bool,
     /// Require the Search destination returned by the preview.
     #[arg(long, conflicts_with = "dry_run")]
@@ -810,7 +814,7 @@ pub(crate) struct EnrichArgs {
     #[arg(long, conflicts_with = "dry_run")]
     pub expect_providers: Option<String>,
     /// Require the consequences returned by the summary preview.
-    #[arg(long, requires_all = ["all", "missing_only"], conflicts_with = "dry_run")]
+    #[arg(long, requires = "all", conflicts_with_all = ["dry_run", "meeting"])]
     pub expect_preview: Option<String>,
     /// Use only this provider (default: the profile's llm list).
     #[arg(long, value_name = "ID")]
@@ -844,6 +848,13 @@ pub(crate) struct EnrichArgs {
 }
 
 impl EnrichArgs {
+    /// Whether `--all` restricts selection to meetings with no summary yet.
+    /// Defaults to `true` for `--all` unless `--include-outdated` is explicitly
+    /// passed; always `false` for single-meeting `enrich <id>`.
+    pub fn missing_only_scope(&self) -> bool {
+        self.all && !self.include_outdated
+    }
+
     /// The run's template choice: `""` for `--no-template` (the standard
     /// summary), the ID for `--template`, `None` for the saved default.
     pub fn template_choice(&self) -> Option<&str> {
@@ -4574,6 +4585,9 @@ mod recording_args_tests {
             vec!["enrich", "template", "clear"],
             vec!["enrich", "m-0000a1", "--template", "bant", "--queue"],
             vec!["enrich", "m-0000a1", "--no-template"],
+            vec!["enrich", "--all", "--dry-run"],
+            vec!["enrich", "--all", "--missing-only", "--dry-run"],
+            vec!["enrich", "--all", "--include-outdated", "--dry-run"],
             vec!["templates", "list"],
             vec!["templates", "list", "--meeting", "m-0000a1"],
             vec!["templates", "show", "bant"],
@@ -4621,6 +4635,10 @@ mod recording_args_tests {
             vec!["enrich", "instructions", "set", "Focus on risks"],
             vec!["enrich", "template", "set"],
             vec!["enrich", "m-0000a1", "--template", "bant", "--no-template"],
+            vec!["enrich", "--all", "--missing-only", "--include-outdated"],
+            vec!["enrich", "m-0000a1", "--include-outdated"],
+            vec!["enrich", "m-0000a1", "--dry-run"],
+            vec!["enrich", "m-0000a1", "--expect-preview", "tok"],
             vec!["templates", "new", "my-recap"],
             vec!["templates", "run", "m-0000a1", "bant", "--model", "m"],
             vec!["search", "x", "--in", "notes"],
