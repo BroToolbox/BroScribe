@@ -29,7 +29,7 @@ use broscribe_core::ops::{
     ReviewEdit, SampleOutlier, SampleOutlierDecision, SpeakerFence,
 };
 use broscribe_core::schema::{Assignment, VoiceprintKind};
-use broscribe_core::{MeetingId, PersonId, Result, SpeakerId};
+use broscribe_core::{MeetingId, PersonId, Result, SpeakerId, WriteTx, config::Config};
 use gpui::{
     AnyElement, Div, Entity, InteractiveElement as _, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
@@ -386,6 +386,37 @@ impl ReviewView {
         cx.notify();
     }
 
+    /// Runs `edit` as one step of the review history. The keys are the pending
+    /// message, the failure and the history label; `done` gives the outcome
+    /// kept in the history and the message shown.
+    fn run_check_edit<T: 'static>(
+        &mut self,
+        [pending, failed, history_label]: [Key; 3],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut WriteTx<'_>, &Config) -> Result<T> + Send + 'static,
+        done: impl FnOnce(T) -> (ReviewText, ReviewText) + Send + 'static,
+    ) {
+        let app = self.state.read(cx);
+        let lib = app.library().clone();
+        let config = app.config().clone();
+        self.run_identity_write(pending, failed, window, cx, move || {
+            let model = &config.profile.speaker_embedding;
+            let (value, edit) = broscribe_core::ops::with_index(&lib, |tx, index| {
+                broscribe_core::ops::record_review_edit(tx, index, model, |tx, _| edit(tx, &config))
+            })?;
+            let (status, message) = done(value);
+            Ok(IdentityWriteOutcome {
+                history_label,
+                status,
+                message,
+                edit,
+                learning: None,
+                recheck_focus: None,
+            })
+        });
+    }
+
     fn keep_identification(
         &mut self,
         decision: IdentityCheckDecision,
@@ -393,29 +424,14 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app = self.state.read(cx);
-        let lib = app.library().clone();
-        let config = app.config().clone();
-        let model = config.profile.speaker_embedding.clone();
-        self.run_identity_write(
-            Key::ReviewSaveId,
-            Key::ReviewCannotKeep,
+        self.run_check_edit(
+            [Key::ReviewSaveId, Key::ReviewCannotKeep, Key::ReviewIdLabel],
             window,
             cx,
-            move || {
-                let ((), edit) = broscribe_core::ops::with_index(&lib, |tx, index| {
-                    broscribe_core::ops::record_review_edit(tx, index, &model, |tx, _| {
-                        broscribe_core::ops::keep_identification(tx, &decision, &config)
-                    })
-                })?;
-                Ok(IdentityWriteOutcome {
-                    history_label: Key::ReviewIdLabel,
-                    status: labelled_outcome(Key::ReviewIdKept, &label),
-                    message: Key::ReviewIdSaved.into(),
-                    edit,
-                    learning: None,
-                    recheck_focus: None,
-                })
+            move |tx, config| broscribe_core::ops::keep_identification(tx, &decision, config),
+            move |()| {
+                let kept = labelled_outcome(Key::ReviewIdKept, &label);
+                (kept, Key::ReviewIdSaved.into())
             },
         );
     }
@@ -427,29 +443,45 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app = self.state.read(cx);
-        let lib = app.library().clone();
-        let config = app.config().clone();
-        let model = config.profile.speaker_embedding.clone();
-        self.run_identity_write(
-            Key::ReviewSavingSample,
-            Key::ReviewCannotKeepSample,
+        self.run_check_edit(
+            [
+                Key::ReviewSavingSample,
+                Key::ReviewCannotKeepSample,
+                Key::ReviewSampleLabel,
+            ],
             window,
             cx,
-            move || {
-                let ((), edit) = broscribe_core::ops::with_index(&lib, |tx, index| {
-                    broscribe_core::ops::record_review_edit(tx, index, &model, |tx, _| {
-                        broscribe_core::ops::keep_sample_outlier(tx, &decision, &config)
-                    })
-                })?;
-                Ok(IdentityWriteOutcome {
-                    history_label: Key::ReviewSampleLabel,
-                    status: labelled_outcome(Key::ReviewSampleKept, &label),
-                    message: Key::ReviewSampleSaved.into(),
-                    edit,
-                    learning: None,
-                    recheck_focus: None,
-                })
+            move |tx, config| broscribe_core::ops::keep_sample_outlier(tx, &decision, config),
+            move |()| {
+                let kept = labelled_outcome(Key::ReviewSampleKept, &label);
+                (kept, Key::ReviewSampleSaved.into())
+            },
+        );
+    }
+
+    fn run_reopen(
+        &mut self,
+        label: CheckLabel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        reopen: impl FnOnce(&mut WriteTx<'_>, &str) -> Result<usize> + Send + 'static,
+    ) {
+        self.run_check_edit(
+            [
+                Key::ReviewReopening,
+                Key::ReviewCannotReopen,
+                Key::ReviewReopenedLabel,
+            ],
+            window,
+            cx,
+            move |tx, config| reopen(tx, &config.profile.speaker_embedding),
+            move |reopened| {
+                let outcome = if reopened == 0 {
+                    Key::ReviewAlreadyOpen.into()
+                } else {
+                    labelled_outcome(Key::ReviewReopened, &label)
+                };
+                (outcome.clone(), outcome)
             },
         );
     }
@@ -463,41 +495,15 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app = self.state.read(cx);
-        let lib = app.library().clone();
-        let model = app.config().profile.speaker_embedding.clone();
-        self.run_identity_write(
-            Key::ReviewReopening,
-            Key::ReviewCannotReopen,
-            window,
-            cx,
-            move || {
-                let (reopened, edit) = broscribe_core::ops::with_index(&lib, |tx, index| {
-                    broscribe_core::ops::record_review_edit(tx, index, &model, |tx, _| {
-                        broscribe_core::ops::reopen_identification(
-                            tx,
-                            &person_id,
-                            meeting_id.as_ref(),
-                            speaker_id,
-                            &model,
-                        )
-                    })
-                })?;
-                let outcome = if reopened == 0 {
-                    Key::ReviewAlreadyOpen.into()
-                } else {
-                    labelled_outcome(Key::ReviewReopened, &label)
-                };
-                Ok(IdentityWriteOutcome {
-                    history_label: Key::ReviewReopenedLabel,
-                    status: outcome.clone(),
-                    message: outcome,
-                    edit,
-                    learning: None,
-                    recheck_focus: None,
-                })
-            },
-        );
+        self.run_reopen(label, window, cx, move |tx, model| {
+            broscribe_core::ops::reopen_identification(
+                tx,
+                &person_id,
+                meeting_id.as_ref(),
+                speaker_id,
+                model,
+            )
+        });
     }
 
     fn reopen_sample_outlier(
@@ -508,37 +514,9 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app = self.state.read(cx);
-        let lib = app.library().clone();
-        let model = app.config().profile.speaker_embedding.clone();
-        self.run_identity_write(
-            Key::ReviewReopening,
-            Key::ReviewCannotReopen,
-            window,
-            cx,
-            move || {
-                let (reopened, edit) = broscribe_core::ops::with_index(&lib, |tx, index| {
-                    broscribe_core::ops::record_review_edit(tx, index, &model, |tx, _| {
-                        broscribe_core::ops::reopen_sample_outlier(
-                            tx, &person_id, &sample_id, &model,
-                        )
-                    })
-                })?;
-                let outcome = if reopened == 0 {
-                    Key::ReviewAlreadyOpen.into()
-                } else {
-                    labelled_outcome(Key::ReviewReopened, &label)
-                };
-                Ok(IdentityWriteOutcome {
-                    history_label: Key::ReviewReopenedLabel,
-                    status: outcome.clone(),
-                    message: outcome,
-                    edit,
-                    learning: None,
-                    recheck_focus: None,
-                })
-            },
-        );
+        self.run_reopen(label, window, cx, move |tx, model| {
+            broscribe_core::ops::reopen_sample_outlier(tx, &person_id, &sample_id, model)
+        });
     }
 
     fn unconfirm_identity_check(
