@@ -718,6 +718,16 @@ struct Request {
 /// many repaints, whether or not job events arrived.
 const RECONCILE_TICKS: u32 = 5;
 
+/// The last verified `meeting.json` directory/version paired with the target's
+/// `created_at` read from that exact file, letting bound pending polls skip
+/// reparsing the meeting while the file version is unchanged.
+#[derive(Clone)]
+struct CheckedMeeting {
+    dir: std::path::PathBuf,
+    version: Option<broscribe_core::cleanup::FileVersion>,
+    result_created: Option<DateTime<FixedOffset>>,
+}
+
 /// The instructions disclosure.
 struct Instructions {
     open: bool,
@@ -773,6 +783,7 @@ pub struct GeneratePanel {
     ticker: Option<Task<()>>,
     /// `created_at` of the meeting's result for the target as last loaded.
     result_created: Option<DateTime<FixedOffset>>,
+    checked_meeting: Option<CheckedMeeting>,
     can_restore: bool,
     editing_generation: bool,
     edit_error: Option<CliError>,
@@ -888,6 +899,7 @@ impl GeneratePanel {
             pending: None,
             ticker: None,
             result_created: None,
+            checked_meeting: None,
             can_restore: false,
             editing_generation: false,
             edit_error: None,
@@ -1151,6 +1163,19 @@ impl GeneratePanel {
     /// Whether the meeting has a result for the target (Regenerate).
     pub fn has_enrichment(&self) -> bool {
         self.result_created.is_some()
+    }
+
+    pub(crate) fn set_meeting_version(
+        &mut self,
+        dir: Option<&std::path::Path>,
+        version: Option<broscribe_core::cleanup::FileVersion>,
+        result_created: Option<DateTime<FixedOffset>>,
+    ) {
+        self.checked_meeting = dir.zip(version).map(|(dir, version)| CheckedMeeting {
+            dir: dir.to_path_buf(),
+            version: Some(version),
+            result_created,
+        });
     }
 
     /// What the meeting view knows: when the target's result was created
@@ -1853,20 +1878,70 @@ impl GeneratePanel {
         let target = self.target.clone();
         let read = job.clone();
         let expected = self.request.as_ref().and_then(|r| r.generation_run.clone());
+        let cached = self.checked_meeting.clone();
         let task = cx.background_executor().spawn(async move {
             let found = read_job(&lib, &read, &meeting, &target, expected.as_deref())?;
-            let current = match &found {
-                JobRead::Finished(created) => *created,
-                _ => target.result_created(&lib.load_meeting_without_segments(&meeting)?),
+            let (current, new_cache) = match &found {
+                JobRead::Cancelled | JobRead::Superseded => (None, None),
+                JobRead::Finished(created) => (*created, None),
+                JobRead::Pending(pending) => {
+                    let bound = expected.is_some()
+                        && pending.generation_run.as_deref() == expected.as_deref();
+                    let version_of = crate::views::meeting::meeting_json_version_if_regular;
+                    if bound
+                        && let Some(cached) = &cached
+                        && cached.version.is_some()
+                        && version_of(&cached.dir) == cached.version
+                    {
+                        (cached.result_created, None)
+                    } else if let Some(cached) = &cached
+                        && let Some(ver_before) = version_of(&cached.dir)
+                        && let Ok(loaded) = lib.load_meeting_without_segments_at(&cached.dir)
+                        && loaded.id == meeting
+                    {
+                        let created = target.result_created(&loaded);
+                        let ver_after = version_of(&cached.dir);
+                        (
+                            created,
+                            Some(CheckedMeeting {
+                                dir: cached.dir.clone(),
+                                version: (ver_after == Some(ver_before)).then_some(ver_before),
+                                result_created: created,
+                            }),
+                        )
+                    } else {
+                        let (dir, loaded) = lib.find_meeting_without_segments(&meeting)?;
+                        let created = target.result_created(&loaded);
+                        (
+                            created,
+                            Some(CheckedMeeting {
+                                dir,
+                                version: None,
+                                result_created: created,
+                            }),
+                        )
+                    }
+                }
+                _ => (
+                    target.result_created(&lib.load_meeting_without_segments(&meeting)?),
+                    None,
+                ),
             };
-            Ok::<_, Error>((found, current))
+            Ok::<_, Error>((found, current, new_cache))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.checking = false;
+                if let Ok((_, _, Some(checked))) = &result {
+                    this.checked_meeting = Some(checked.clone());
+                }
                 if this.run == run && this.phase.job() == Some(&job) {
-                    this.apply_job_read(&job, result, cx);
+                    this.apply_job_read(
+                        &job,
+                        result.map(|(found, current, _)| (found, current)),
+                        cx,
+                    );
                 }
                 // Events (or a new run) that arrived while reading are
                 // checked again.
@@ -6268,5 +6343,117 @@ mod tests {
             log(f.dir.path(), "models.log").lines().count(),
             models_before
         );
+    }
+
+    #[gpui::test]
+    fn pending_polls_reuse_file_version_and_terminal_reads_skip_meeting(cx: &mut TestAppContext) {
+        // 1. Bound pending polls reuse the cached meeting FileVersion without rereading
+        // meeting.json, yet still detect a silent publish on the next tick.
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        enqueue_job(&f.lib, &f.s.meeting);
+        generate(&f, cx);
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
+            assert!(
+                p.request
+                    .as_ref()
+                    .and_then(|r| r.generation_run.as_deref())
+                    .is_some(),
+                "bound run token expected"
+            );
+        });
+        broscribe_core::library::reset_read_counters();
+        for _ in 0..(3 * RECONCILE_TICKS) {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "unchanged pending polls must not reread meeting.json"
+        );
+        // Silent publish still ends the run on the next reconcile tick.
+        publish_silently(&f, "2026-11-15T00:00:00Z");
+        for _ in 0..RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(p.phase(), &Phase::Done);
+        });
+
+        // 2. Cancelled run resolves to Phase::Cancelled even when meeting.json is unavailable.
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        enqueue_job(&f.lib, &f.s.meeting);
+        generate(&f, cx);
+        cx.run_until_parked();
+        let queue = Queue::open(f.lib.root()).unwrap();
+        let run = queue.get(&f.job).unwrap().generation_run.unwrap();
+        f.lib
+            .write(|tx| queue.cancel_generation(tx, &f.job, &run))
+            .unwrap();
+        let meeting_json = f
+            .lib
+            .meeting_dir(&f.s.meeting)
+            .unwrap()
+            .join(broscribe_core::paths::MEETING_JSON);
+        std::fs::remove_file(&meeting_json).unwrap();
+        for _ in 0..RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(
+                p.phase(),
+                &Phase::Cancelled,
+                "unreadable meeting must not mask Cancelled"
+            );
+        });
+
+        // 3. Superseded run resolves to Phase::Idle even when meeting.json is unavailable.
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        enqueue_job(&f.lib, &f.s.meeting);
+        generate(&f, cx);
+        cx.run_until_parked();
+        let queue = Queue::open(f.lib.root()).unwrap();
+        let run = queue.get(&f.job).unwrap().generation_run.unwrap();
+        f.lib
+            .write(|tx| {
+                queue.cancel_generation(tx, &f.job, &run)?;
+                queue.restart_finished(
+                    tx,
+                    ENRICH_KIND,
+                    f.s.meeting.as_str(),
+                    json!({ "meeting_id": f.s.meeting }),
+                )
+            })
+            .unwrap();
+        let meeting_json = f
+            .lib
+            .meeting_dir(&f.s.meeting)
+            .unwrap()
+            .join(broscribe_core::paths::MEETING_JSON);
+        std::fs::remove_file(&meeting_json).unwrap();
+        for _ in 0..RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(
+                p.phase(),
+                &Phase::Idle,
+                "unreadable meeting must not mask Superseded"
+            );
+        });
     }
 }

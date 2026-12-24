@@ -1393,7 +1393,9 @@ pub(crate) fn load_meeting_data(
     load_meeting_data_inner(lib, id, cache_dir, true)
 }
 
-fn meeting_json_version_if_regular(dir: &Path) -> Option<broscribe_core::cleanup::FileVersion> {
+pub(crate) fn meeting_json_version_if_regular(
+    dir: &Path,
+) -> Option<broscribe_core::cleanup::FileVersion> {
     let path = dir.join(broscribe_core::paths::MEETING_JSON);
     if !matches!(broscribe_core::cleanup::regular_file(&path), Ok(true)) {
         return None;
@@ -4247,16 +4249,20 @@ impl MeetingView {
         self.generate.update(cx, |g, cx| {
             g.set_summary(data.meeting.enrichment.as_ref(), cx);
             g.set_can_restore(data.meeting.previous_enrichment.is_some(), cx);
-            g.set_meeting(
-                data.meeting.enrichment.as_ref().map(|e| e.created_at),
-                data.enrichment_stale,
-                data.enrich_job,
-                cx,
-            )
+            let created = data.meeting.enrichment.as_ref().map(|e| e.created_at);
+            g.set_meeting_version(
+                data.meeting_dir.as_deref(),
+                data.meeting_json_version,
+                created,
+            );
+            g.set_meeting(created, data.enrichment_stale, data.enrich_job, cx)
         });
         let (meeting, people) = (data.meeting.clone(), data.people.clone());
-        self.templates
-            .update(cx, |t, cx| t.set_meeting(meeting, people, cx));
+        let (meeting_dir, meeting_version) = (data.meeting_dir.clone(), data.meeting_json_version);
+        self.templates.update(cx, |t, cx| {
+            t.set_meeting_version(meeting_dir, meeting_version);
+            t.set_meeting(meeting, people, cx)
+        });
         self.native = match &data.audio {
             AudioSource::Available { path, sha256, .. }
                 if data
