@@ -3307,6 +3307,15 @@
     "one": "{n} resumo de reunião",
     "other": "{n} resumos de reuniões"
   },
+  "actions.copy_list": "Copiar lista",
+  "actions.copied_actions": {
+    "one": "{n} ação copiada.",
+    "other": "{n} ações copiadas."
+  },
+  "actions.copied_decisions": {
+    "one": "{n} decisão copiada.",
+    "other": "{n} decisões copiadas."
+  },
   "delete.meeting.title": "Excluir reunião permanentemente?",
   "delete.meeting.named": "Excluir “{title}” permanentemente?",
   "delete.meeting.content": "A transcrição, o resumo, as decisões, as ações do resumo, os resultados dos modelos, os marcadores, as notas e os dados de busca desta reunião serão excluídos.",

@@ -2590,12 +2590,48 @@ impl CheckedExportDir {
         })
     }
 
+    /// Resolves `out_dir` through symlinks, verifies it is an existing folder
+    /// outside both `library` and `data_dir` via
+    /// [`crate::export::outside_profile_parent`], and pins its physical
+    /// directory identity through a no-follow walk.
+    pub fn open_outside(data_dir: &Path, library: &Path, out_dir: &Path) -> Result<Self> {
+        let invalid = || {
+            Error::InvalidInput(
+                "Choose an existing folder outside the BroScribe library and data folder.".into(),
+            )
+        };
+        if out_dir.as_os_str().is_empty() {
+            return Err(invalid());
+        }
+        let parent =
+            crate::export::outside_profile_parent(data_dir, library, &out_dir.join("export"))?
+                .ok_or_else(invalid)?;
+        Self::open(parent).map_err(|error| match error {
+            Error::Io { source, .. }
+                if matches!(
+                    source.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput
+                ) =>
+            {
+                invalid()
+            }
+            other => other,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Stable physical identity of this verified directory, used to bind
+    /// batch previews against equal-path directory replacement.
+    pub fn identity(&self) -> FileIdentity {
+        self.stamp.identity()
+    }
+
     /// Whether `name` already exists (including symlinks) in this folder.
     pub fn entry_exists(&self, name: &std::ffi::OsStr) -> Result<bool> {
+        validate_export_file_name(name)?;
         match self.dir.entry(name) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -2605,8 +2641,10 @@ impl CheckedExportDir {
 
     /// Re-verifies this exact directory still sits at `self.path` without
     /// following symlinks, then writes and publishes `name` atomically with
-    /// mode 0600, no-clobber, and directory sync.
-    pub fn write_new_private_file(self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
+    /// no-clobber and directory sync (mode 0600 on Unix; destination folder
+    /// permissions on Windows).
+    pub fn write_new_private_file(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
+        validate_export_file_name(name)?;
         let dest = self.path.join(name);
         let io = |e| Error::io_at(&dest, e);
         let changed = || Error::Service {
@@ -2617,11 +2655,29 @@ impl CheckedExportDir {
         if current.stamp().map_err(io)?.identity() != self.stamp.identity() {
             return Err(changed());
         }
-        publish_verified_file(self.dir, &dest, |file| {
+        publish_verified_file(current, &dest, |file| {
             file.write_all(bytes).map_err(io)?;
             Ok(crate::ledger::bytes_mark(bytes))
         })?;
         Ok(())
+    }
+}
+
+fn validate_export_file_name(name: &std::ffi::OsStr) -> Result<()> {
+    let mut components = Path::new(name).components();
+    let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+        && !name.is_empty()
+        && !name
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(b, 0 | b'/' | b'\\' | b':'));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(
+            "Choose a plain export filename without folders or colons.".into(),
+        ))
     }
 }
 

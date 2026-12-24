@@ -3307,6 +3307,15 @@
     "one": "{n} résumé de réunion",
     "other": "{n} résumés de réunion"
   },
+  "actions.copy_list": "Copier la liste",
+  "actions.copied_actions": {
+    "one": "{n} action copiée.",
+    "other": "{n} actions copiées."
+  },
+  "actions.copied_decisions": {
+    "one": "{n} décision copiée.",
+    "other": "{n} décisions copiées."
+  },
   "delete.meeting.title": "Supprimer définitivement la réunion ?",
   "delete.meeting.named": "Supprimer définitivement « {title} » ?",
   "delete.meeting.content": "La transcription, le résumé, les décisions, les actions du résumé, les résultats des modèles, les signets, les notes et les entrées de recherche de cette réunion seront supprimés.",

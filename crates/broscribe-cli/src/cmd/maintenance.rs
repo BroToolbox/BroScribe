@@ -64,7 +64,9 @@ pub(crate) fn allowed(command: &Command) -> bool {
         ),
         Command::FollowUp { action, .. } => *action == crate::cli::FollowUpAction::Preview,
         Command::Export(args) => {
-            !args.spec_stdin && args.out.as_ref().is_none_or(|path| path == Path::new("-"))
+            !args.spec_stdin
+                && args.out_dir.is_none()
+                && args.out.as_ref().is_none_or(|path| path == Path::new("-"))
         }
         Command::Maintenance { .. } => true,
         Command::Daemon {

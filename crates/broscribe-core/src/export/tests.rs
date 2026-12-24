@@ -993,3 +993,223 @@ fn follow_up_keeps_only_current_open_tasks_and_never_includes_private_notes() {
     assert!(stale.summary_stale && stale.tasks.is_empty());
     assert!(stale.mail.body.is_empty() && stale.invite.agenda.is_empty());
 }
+
+#[test]
+fn f27_batch_export_filename_is_dated_slugged_and_unique_by_id() {
+    let started = chrono::DateTime::parse_from_rfc3339("2026-11-13T14:05:00-03:00").unwrap();
+    let id = MeetingId::parse("m-7f3a2c").unwrap();
+    assert_eq!(
+        batch_export_filename(
+            &started,
+            Some("Q4 Roadmap: Client X!"),
+            &id,
+            ExportFormat::Markdown
+        ),
+        "2026-11-13-q4-roadmap-client-x-m-7f3a2c.md"
+    );
+    assert_eq!(
+        batch_export_filename(&started, None, &id, ExportFormat::Json),
+        "2026-11-13-untitled-m-7f3a2c.json"
+    );
+    assert_eq!(
+        batch_export_filename(&started, Some("会議"), &id, ExportFormat::Text),
+        "2026-11-13-untitled-m-7f3a2c.txt"
+    );
+}
+
+#[test]
+fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
+    use crate::cleanup::CheckedExportDir;
+    use std::ffi::OsStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let lib = tmp.path().join("lib");
+    let out = tmp.path().join("exports");
+    std::fs::create_dir_all(lib.join("nested")).unwrap();
+    std::fs::create_dir_all(data.join("nested")).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let plain_file = tmp.path().join("not-a-dir.md");
+    std::fs::write(&plain_file, b"existing").unwrap();
+
+    // Rejects library, data_dir, nested subdirectories, missing paths, empty path, and files.
+    for bad in [
+        lib.clone(),
+        lib.join("nested"),
+        data.clone(),
+        data.join("nested"),
+        tmp.path().join("does-not-exist"),
+        PathBuf::new(),
+        plain_file,
+    ] {
+        assert_eq!(
+            CheckedExportDir::open_outside(&data, &lib, &bad)
+                .err()
+                .expect("should refuse protected or invalid export dir")
+                .code(),
+            "invalid_input",
+            "{}",
+            bad.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let link_to_lib = tmp.path().join("link-to-lib");
+        std::os::unix::fs::symlink(&lib, &link_to_lib).unwrap();
+        assert_eq!(
+            CheckedExportDir::open_outside(&data, &lib, &link_to_lib)
+                .err()
+                .expect("symlink into library must be refused")
+                .code(),
+            "invalid_input"
+        );
+        let link_to_data = tmp.path().join("link-to-data");
+        std::os::unix::fs::symlink(&data, &link_to_data).unwrap();
+        assert_eq!(
+            CheckedExportDir::open_outside(&data, &lib, &link_to_data)
+                .err()
+                .expect("symlink into data dir must be refused")
+                .code(),
+            "invalid_input"
+        );
+    }
+
+    let checked = CheckedExportDir::open_outside(&data, &lib, &out).unwrap();
+    assert_eq!(
+        checked.path().canonicalize().unwrap(),
+        out.canonicalize().unwrap()
+    );
+
+    // Invalid filenames refused before touching disk.
+    for bad_name in ["", ".", "..", "../escape.md", "sub/file.md", "bad:name.md"] {
+        assert_eq!(
+            checked
+                .write_new_private_file(OsStr::new(bad_name), b"x")
+                .unwrap_err()
+                .code(),
+            "invalid_input",
+            "{bad_name}"
+        );
+        assert_eq!(
+            checked
+                .entry_exists(OsStr::new(bad_name))
+                .unwrap_err()
+                .code(),
+            "invalid_input",
+            "{bad_name}"
+        );
+    }
+
+    // Multi-file exclusive writes succeed, refuse to clobber, and leave ZERO
+    // hidden scratch/temporary files behind (including dotfiles).
+    let names = [
+        "2026-11-13-sync-m-0000a1.md",
+        "2026-11-13-sync-m-0000a2.md",
+        "2026-11-13-sync-m-0000a3.md",
+    ];
+    for (idx, file_name) in names.iter().enumerate() {
+        let name = OsStr::new(file_name);
+        assert!(!checked.entry_exists(name).unwrap());
+        checked
+            .write_new_private_file(name, format!("version-{idx}").as_bytes())
+            .unwrap();
+        assert!(checked.entry_exists(name).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(out.join(name)).unwrap(),
+            format!("version-{idx}")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(out.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "batch export file must be mode 0600");
+        }
+    }
+
+    let clobber = checked
+        .write_new_private_file(OsStr::new(names[0]), b"overwrite attempt")
+        .unwrap_err();
+    assert_eq!(clobber.code(), "already_exists");
+    assert_eq!(std::fs::read(out.join(names[0])).unwrap(), b"version-0");
+
+    let mut entries: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries, names,
+        "export directory must hold only the visible exported files (no leftover dotfiles)"
+    );
+    for file_name in names {
+        std::fs::remove_file(out.join(file_name)).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        0,
+        "removing visible exported files must leave the directory completely empty"
+    );
+
+    // Moving the verified folder into `library` or `data_dir` mid-batch fails
+    // closed with `destination_changed` without writing inside protected roots.
+    // On Windows NTFS the pinned open directory handle already prevents renaming
+    // an open folder out from under `CheckedExportDir`.
+    #[cfg(unix)]
+    for (label, protected_parent) in [("library", &lib), ("data_dir", &data)] {
+        let batch_dir = tmp.path().join(format!("move-to-{label}"));
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let checked_dir = CheckedExportDir::open_outside(&data, &lib, &batch_dir).unwrap();
+        let moved_inside = protected_parent.join(format!("moved-{label}"));
+        std::fs::rename(&batch_dir, &moved_inside).unwrap();
+        let err = checked_dir
+            .write_new_private_file(OsStr::new("2026-11-13-moved-m-0000a4.md"), b"secret")
+            .unwrap_err();
+        assert_eq!(err.code(), "destination_changed", "{label}: {err}");
+        assert!(
+            !moved_inside.join("2026-11-13-moved-m-0000a4.md").exists(),
+            "must never write inside {label} after directory move"
+        );
+    }
+
+    // Swapping the verified folder with a symlink into `library` fails closed
+    // with `destination_changed` (writing neither into `library` nor into the moved folder).
+    #[cfg(unix)]
+    {
+        let swap_dir = tmp.path().join("swap-export");
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        let checked_swap = CheckedExportDir::open_outside(&data, &lib, &swap_dir).unwrap();
+        let moved = tmp.path().join("swap-export-original");
+        std::fs::rename(&swap_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&lib, &swap_dir).unwrap();
+        let second = OsStr::new("2026-11-13-after-swap-m-0000a5.md");
+        let err = checked_swap
+            .write_new_private_file(second, b"bound write")
+            .unwrap_err();
+        assert_eq!(err.code(), "destination_changed", "{err}");
+        assert!(!lib.join(second).exists());
+        assert!(!moved.join(second).exists());
+    }
+
+    // Equal-path replacement changes the directory's physical identity (drop the
+    // first handle before renaming so NTFS allows the cross-process directory swap,
+    // while keeping `old_path` on disk so the volume cannot recycle its file ID).
+    let replace_dir = tmp.path().join("replace-empty");
+    std::fs::create_dir_all(&replace_dir).unwrap();
+    let first_checked = CheckedExportDir::open_outside(&data, &lib, &replace_dir).unwrap();
+    let first_identity = first_checked.identity();
+    drop(first_checked);
+    let old_path = tmp.path().join("replace-empty-old");
+    std::fs::rename(&replace_dir, &old_path).unwrap();
+    std::fs::create_dir_all(&replace_dir).unwrap();
+    let second_checked = CheckedExportDir::open_outside(&data, &lib, &replace_dir).unwrap();
+    assert_ne!(
+        first_identity,
+        second_checked.identity(),
+        "replacing an empty directory at the same path must produce a new identity"
+    );
+}

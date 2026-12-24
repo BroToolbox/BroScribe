@@ -15,8 +15,8 @@ use gpui::component::input::{InputEvent, InputState};
 
 use crate::ui::kit::{DateField, DateFieldEvent};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, KeyDownEvent,
-    ListAlignment, ListState, Subscription, Task, Window,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, IntoElement as _,
+    KeyDownEvent, ListAlignment, ListState, Subscription, Task, Window,
 };
 
 use self::data::{Catalog, Due, Edit, Filters, Key, Results, Source, Status};
@@ -162,7 +162,7 @@ impl Surface {
             let active = matches!(route, Route::Actions);
             if active && let Some(words) = from_search {
                 view.resume_focus = None;
-                view.pane = Pane::Actions;
+                view.set_pane(Pane::Actions);
                 view.words
                     .update(cx, |input, cx| input.set_value(words, window, cx));
                 view.words_changed(false, cx);
@@ -244,6 +244,7 @@ struct ActionsView {
     undo: Option<UndoOffer>,
     undo_generation: u64,
     outcome: Option<(kit::StatusKind, CopyKey)>,
+    copy_notice: Option<(Pane, usize)>,
     reveal_after_edit: bool,
     edit_pane: Option<Pane>,
     /// Kept while other filters arrive: it is checked at every read.
@@ -361,6 +362,7 @@ impl ActionsView {
             undo: None,
             undo_generation: 0,
             outcome: None,
+            copy_notice: None,
             reveal_after_edit: false,
             edit_pane: None,
             catalog: None,
@@ -419,7 +421,7 @@ impl ActionsView {
             self.read(false, cx);
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
-                    self.pane = pane;
+                    self.set_pane(pane);
                     self.panes[pane.slot()].focus.focus(window, cx);
                 } else {
                     self.focus_words(window, cx);
@@ -443,6 +445,7 @@ impl ActionsView {
     }
 
     fn filter_changed(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.copy_notice = None;
         for pane in &mut self.panes {
             pane.selected = None;
             pane.list.scroll_to(gpui::ListOffset::default());
@@ -477,8 +480,9 @@ impl ActionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane = Pane::Actions;
+        self.set_pane(Pane::Actions);
         self.advanced = advanced;
+        self.copy_notice = None;
         self.resume_focus = None;
         self.results = None;
         self.rows = Default::default();
@@ -539,7 +543,10 @@ impl ActionsView {
                             this.show_selection(Pane::Actions, cx);
                         }
                     }
-                    Err(error) => this.read_error = Some(data::failure_key(&error)),
+                    Err(error) => {
+                        this.copy_notice = None;
+                        this.read_error = Some(data::failure_key(&error));
+                    }
                 }
                 cx.notify();
             });
@@ -746,7 +753,7 @@ impl ActionsView {
         };
         let edit = offer.edit.clone();
         if let Some(pane) = self.edit_pane {
-            self.pane = pane;
+            self.set_pane(pane);
             self.panes[pane.slot()].focus.focus(window, cx);
         }
         self.save(edit, true, cx);
@@ -836,6 +843,157 @@ impl ActionsView {
         self.state
             .update(cx, |state, cx| state.navigate(Route::Meetings, cx));
     }
+
+    pub(super) fn set_pane(&mut self, pane: Pane) {
+        if self.pane != pane {
+            self.pane = pane;
+            self.copy_notice = None;
+        }
+    }
+
+    pub(super) fn can_copy_list(&self) -> bool {
+        if self.read.is_some() || self.read_error.is_some() {
+            return false;
+        }
+        self.results
+            .as_ref()
+            .is_some_and(|results| match self.pane {
+                Pane::Actions => !results.actions.is_empty(),
+                Pane::Decisions => !results.decisions.is_empty(),
+            })
+    }
+
+    fn copy_list(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_copy_list() {
+            return;
+        }
+        let Some(results) = self.results.as_ref() else {
+            return;
+        };
+        let (count, text) = match self.pane {
+            Pane::Actions => (
+                results.actions.len(),
+                format_visible_actions(self.locale, &results.actions, &results.catalog),
+            ),
+            Pane::Decisions => (
+                results.decisions.len(),
+                format_visible_decisions(self.locale, &results.decisions, &results.catalog),
+            ),
+        };
+        if count == 0 || text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copy_notice = Some((self.pane, count));
+        cx.notify();
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn person_label(
+    catalog: &Catalog,
+    person_id: Option<&PersonId>,
+    fallback: Option<&str>,
+) -> Option<String> {
+    person_id
+        .and_then(|id| catalog.by_person.get(id))
+        .map(|&index| catalog.people[index].name.clone())
+        .or_else(|| fallback.map(str::to_owned))
+        .map(|name| one_line(&name))
+        .filter(|name| !name.is_empty())
+}
+
+fn format_visible_actions(
+    locale: i18n::Locale,
+    actions: &[Arc<broscribe_core::index::ActionItem>],
+    catalog: &Catalog,
+) -> String {
+    use broscribe_core::follow_up::{TaskDraft, format_task_list_with};
+
+    if actions.is_empty() {
+        return String::new();
+    }
+    let drafts: Vec<TaskDraft> = actions
+        .iter()
+        .map(|item| TaskDraft {
+            title: item.text.clone(),
+            owner: person_label(
+                catalog,
+                item.owner_person_id.as_ref(),
+                item.owner.as_deref(),
+            ),
+            due: item.due.map(|date| date.to_string()),
+        })
+        .collect();
+    let formatted = format_task_list_with(&drafts, |due| {
+        let date = due
+            .parse()
+            .map(|day| crate::ui::format::month_day_year(locale, day))
+            .unwrap_or_else(|_| due.to_owned());
+        i18n::fmt_in(locale, CopyKey::FormatDueOn, &[("date", &date)])
+    });
+    actions
+        .iter()
+        .zip(formatted.lines())
+        .map(|(item, base)| {
+            let mut line = match item.status {
+                ActionStatus::Open => base.to_owned(),
+                ActionStatus::Done => base
+                    .strip_prefix("- [ ] ")
+                    .map_or_else(|| base.to_owned(), |rest| format!("- [x] {rest}")),
+                ActionStatus::Dropped => base.strip_prefix("- [ ] ").map_or_else(
+                    || base.to_owned(),
+                    |rest| {
+                        format!(
+                            "- [ ] [{}] {rest}",
+                            i18n::t_in(locale, CopyKey::ActionsDropped)
+                        )
+                    },
+                ),
+            };
+            if item.meeting_id.is_some() {
+                let meeting = one_line(data::meeting_title(item.meeting_title.as_deref(), locale));
+                if !meeting.is_empty() {
+                    line.push_str(" — ");
+                    line.push_str(&meeting);
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_visible_decisions(
+    locale: i18n::Locale,
+    decisions: &[Arc<broscribe_core::index::DecisionItem>],
+    catalog: &Catalog,
+) -> String {
+    if decisions.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut previous: Option<&MeetingId> = None;
+    for item in decisions {
+        if previous != Some(&item.meeting_id) {
+            if previous.is_some() {
+                out.push('\n');
+            }
+            let title = one_line(data::meeting_title(item.meeting_title.as_deref(), locale));
+            let date = crate::ui::format::local_date_in(locale, &item.started_at);
+            out.push_str(&format!("{title} ({date})\n"));
+            previous = Some(&item.meeting_id);
+        }
+        let text = one_line(&item.text);
+        match person_label(catalog, item.by_person_id.as_ref(), item.by.as_deref()) {
+            Some(who) => out.push_str(&format!("- {text} ({who})\n")),
+            None => out.push_str(&format!("- {text}\n")),
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 /// A picker value for the option or sentinel that `key` labels.

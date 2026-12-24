@@ -15998,3 +15998,265 @@ fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_sta
     );
     server.join().unwrap();
 }
+
+#[test]
+fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_clobbers() {
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32, title: &str, tag: &str| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        let id = MeetingId::parse(
+            f.json(&["import", path.to_str().unwrap(), "--title", title])["meeting_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = f.json(&["tag", id.as_str(), tag]);
+        id
+    };
+
+    let m1 = import_distinct("f27-1.wav", 0.11, "Client X Kickoff", "+client-x");
+    let m2 = import_distinct("f27-2.wav", 0.22, "Client X Review", "+client-x");
+    let _m3 = import_distinct("f27-3.wav", 0.33, "Internal Sync", "+internal");
+
+    // Store private Saved Notes on m1 so we can prove default batch export omits them.
+    let lib = f.library();
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&m1)?;
+        meeting.notes_body = Some("SECRET_SAVED_NOTE_BODY".into());
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+
+    // Refuse --out-dir inside library or data_dir.
+    let lib_str = f.lib().to_string_lossy().into_owned();
+    let data_str = f.data_dir().to_string_lossy().into_owned();
+    for protected in [&lib_str, &data_str] {
+        let (code, err) = json_fail(&f, &["export", "--out-dir", protected, "--tag", "client-x"]);
+        assert_eq!(code, 1, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_input", "{err}");
+    }
+
+    let out_dir = f.tmp.path().join("vault-export");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_str = out_dir.to_string_lossy().into_owned();
+
+    // Preview freezes matching IDs + unique filenames without writing any files.
+    let preview = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["meetings"], 2, "{preview}");
+    assert_eq!(preview["new_files"], 2, "{preview}");
+    assert_eq!(preview["include_saved_notes"], false, "{preview}");
+    assert_eq!(preview["existing_conflicts"], 0, "{preview}");
+    let planned = preview["planned"].as_array().unwrap();
+    assert_eq!(planned.len(), 2, "{preview}");
+    let m1_entry = planned
+        .iter()
+        .find(|row| row["meeting_id"] == m1.as_str())
+        .expect("m1 in preview");
+    let m2_entry = planned
+        .iter()
+        .find(|row| row["meeting_id"] == m2.as_str())
+        .expect("m2 in preview");
+    let m1_file = m1_entry["filename"].as_str().unwrap().to_owned();
+    let m2_file = m2_entry["filename"].as_str().unwrap().to_owned();
+    assert!(m1_file.ends_with(&format!("-{m1}.md")), "{m1_file}");
+    assert!(m2_file.ends_with(&format!("-{m2}.md")), "{m2_file}");
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+    let token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+
+    // Replacing the empty destination directory with a different empty directory
+    // at the exact same path invalidates the bound preview token.
+    let displaced = f.tmp.path().join("vault-export-displaced");
+    std::fs::rename(&out_dir, &displaced).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (code, dir_replaced) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token,
+        ],
+    );
+    assert_eq!(code, 1, "{dir_replaced}");
+    assert_eq!(
+        dir_replaced["error"]["code"], "preview_changed",
+        "equal-path directory replacement must invalidate preview: {dir_replaced}"
+    );
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // Re-preview on the replacement folder, then pre-create m2's target file:
+    // stale --expect-preview fails before writing anything.
+    let preview_fresh = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    let token_fresh = preview_fresh["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(out_dir.join(&m2_file), b"DO_NOT_OVERWRITE").unwrap();
+    let (code, changed) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token_fresh,
+        ],
+    );
+    assert_eq!(code, 1, "{changed}");
+    assert_eq!(changed["error"]["code"], "preview_changed", "{changed}");
+    assert!(!out_dir.join(&m1_file).exists());
+
+    // Refresh preview: discloses existing conflict, and applying writes m1
+    // (without Saved Notes, mode 0600 on Unix) while refusing to clobber m2.
+    let preview2 = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(preview2["new_files"], 1, "{preview2}");
+    assert_eq!(preview2["existing_conflicts"], 1, "{preview2}");
+    let (text_code, text_preview, _) = f.run(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(text_code, 0, "{text_preview}");
+    assert!(
+        text_preview.contains("2 matching meeting(s): 1 new file(s)")
+            && text_preview.contains("1 existing file(s)")
+            && text_preview.contains("--dry-run --json"),
+        "{text_preview}"
+    );
+    let token2 = preview2["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, partial) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token2,
+        ],
+    );
+    assert_eq!(code, 1, "{partial}");
+    assert_eq!(partial["status"], "partial", "{partial}");
+    assert_eq!(partial["include_saved_notes"], false, "{partial}");
+    assert_eq!(
+        partial["exported"].as_array().unwrap().len(),
+        1,
+        "{partial}"
+    );
+    assert_eq!(partial["exported"][0]["meeting_id"], m1.as_str());
+    assert_eq!(partial["failed"].as_array().unwrap().len(), 1, "{partial}");
+    assert_eq!(partial["failed"][0]["meeting_id"], m2.as_str());
+    assert_eq!(partial["failed"][0]["code"], "already_exists");
+    assert!(partial["not_started"].as_array().unwrap().is_empty());
+
+    // Directory holds ONLY the expected visible files — zero leftover scratch dotfiles.
+    let mut actual_entries: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    actual_entries.sort();
+    let mut expected_entries = vec![m1_file.clone(), m2_file.clone()];
+    expected_entries.sort();
+    assert_eq!(
+        actual_entries, expected_entries,
+        "batch export must leave zero hidden temporary files after success or conflict"
+    );
+
+    // Verify existing file stayed untouched and exported file omitted Saved Notes.
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join(&m2_file)).unwrap(),
+        "DO_NOT_OVERWRITE"
+    );
+    let m1_content = std::fs::read_to_string(out_dir.join(&m1_file)).unwrap();
+    assert!(m1_content.contains("Client X Kickoff"), "{m1_content}");
+    assert!(
+        !m1_content.contains("SECRET_SAVED_NOTE_BODY"),
+        "default batch export must exclude private Saved Notes"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(out_dir.join(&m1_file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Opt-in Saved Notes requires explicit --include notes --include-saved-notes.
+    let notes_dir = f.tmp.path().join("vault-with-notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let notes_str = notes_dir.to_string_lossy().into_owned();
+    let with_notes = f.json(&[
+        "export",
+        "--out-dir",
+        &notes_str,
+        "--query",
+        "Kickoff",
+        "--include",
+        "notes",
+        "--include-saved-notes",
+    ]);
+    assert_eq!(with_notes["status"], "complete", "{with_notes}");
+    assert_eq!(with_notes["include_saved_notes"], true, "{with_notes}");
+    let notes_content = std::fs::read_to_string(notes_dir.join(&m1_file)).unwrap();
+    assert!(
+        notes_content.contains("SECRET_SAVED_NOTE_BODY"),
+        "{notes_content}"
+    );
+    let notes_entries: Vec<String> = std::fs::read_dir(&notes_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(notes_entries, vec![m1_file.clone()]);
+
+    // Maintenance mode refuses `export --out-dir` (including `--dry-run`).
+    f.json(&["maintenance", "enable"]);
+    let (code, maint) = json_fail(&f, &["export", "--out-dir", &out_str, "--dry-run"]);
+    assert_eq!(code, 1, "{maint}");
+    assert_eq!(
+        maint["error"]["code"],
+        broscribe_core::maintenance::ERROR_CODE,
+        "{maint}"
+    );
+    f.json(&["maintenance", "disable"]);
+}

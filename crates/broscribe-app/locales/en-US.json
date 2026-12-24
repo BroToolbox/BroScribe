@@ -3370,6 +3370,15 @@
     "one": "{n} meeting summary",
     "other": "{n} meeting summaries"
   },
+  "actions.copy_list": "Copy list",
+  "actions.copied_actions": {
+    "one": "Copied {n} action item.",
+    "other": "Copied {n} action items."
+  },
+  "actions.copied_decisions": {
+    "one": "Copied {n} decision.",
+    "other": "Copied {n} decisions."
+  },
   "delete.meeting.title": "Delete meeting permanently?",
   "delete.meeting.named": "Delete “{title}” permanently?",
   "delete.meeting.content": "Removes this meeting’s transcript, summary and its action items, decisions, template results, bookmarks, notes and search entries.",
