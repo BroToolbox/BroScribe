@@ -1014,14 +1014,35 @@ pub(crate) enum TemplatesAutoCmd {
 }
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, schemars::JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    ValueEnum,
+    serde::Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExportFormatArg {
+    #[default]
     Md,
     Txt,
     Json,
     Srt,
+}
+
+impl From<ExportFormatArg> for broscribe_core::export::ExportFormat {
+    fn from(format: ExportFormatArg) -> Self {
+        match format {
+            ExportFormatArg::Md => Self::Markdown,
+            ExportFormatArg::Txt => Self::Text,
+            ExportFormatArg::Json => Self::Json,
+            ExportFormatArg::Srt => Self::Srt,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1121,11 +1142,32 @@ fn page_size(s: &str) -> Result<usize, String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    ValueEnum,
+    serde::Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ActionStatusArg {
     Open,
     Done,
     Dropped,
+}
+
+impl From<ActionStatusArg> for broscribe_core::schema::ActionStatus {
+    fn from(status: ActionStatusArg) -> Self {
+        match status {
+            ActionStatusArg::Open => Self::Open,
+            ActionStatusArg::Done => Self::Done,
+            ActionStatusArg::Dropped => Self::Dropped,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Deserialize, schemars::JsonSchema)]
@@ -1443,8 +1485,11 @@ pub(crate) enum AppCmd {
     },
 }
 
-/// `config::ReadingSize` steps, smallest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+// `config::ReadingSize` steps, smallest first.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ReadingSizeArg {
     Small,
     Standard,
@@ -1718,7 +1763,7 @@ pub(crate) enum SettingsCmd {
         value: Option<MeetingDeleteActions>,
     },
     /// Report or set the text size used by BroScribe windows.
-    TextSize { value: Option<TextSizeArg> },
+    TextSize { value: Option<ReadingSizeArg> },
     /// Report or set whether BroScribe's windows are light, dark or follow the system (the default).
     Theme { value: Option<ThemeArg> },
     /// Report or set the app UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).
@@ -1991,16 +2036,6 @@ pub(crate) enum SpeakerNamingCmd {
         #[arg(long, value_name = "PERCENT")]
         minimum_lead: Option<f32>,
     },
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TextSizeArg {
-    Small,
-    Standard,
-    Large,
-    Larger,
-    Largest,
 }
 
 // Maps to `config::ThemeChoice`.

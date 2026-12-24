@@ -50,7 +50,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use broscribe_core::config::Config;
-use broscribe_core::export::ExportFormat;
 use broscribe_core::index::{
     CURSOR_MISMATCH, CursorRequest, GeneratedKind, Index, MAX_PAGE_SIZE, MeetingHit, PageCursor,
     QueryVector, SearchHit, SearchMode, SearchQuery,
@@ -59,7 +58,7 @@ use broscribe_core::manual_actions::{self, ActionKey};
 use broscribe_core::ops;
 use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
-use broscribe_core::schema::{ActionStatus, Meeting};
+use broscribe_core::schema::Meeting;
 use broscribe_core::transcript::{self, TranscriptFilter};
 use broscribe_core::translation;
 use broscribe_core::{Error, Library, MeetingId, Result};
@@ -547,24 +546,6 @@ impl From<SearchModeParam> for SearchMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ActionStatusParam {
-    Open,
-    Done,
-    Dropped,
-}
-
-impl From<ActionStatusParam> for ActionStatus {
-    fn from(value: ActionStatusParam) -> Self {
-        match value {
-            ActionStatusParam::Open => Self::Open,
-            ActionStatusParam::Done => Self::Done,
-            ActionStatusParam::Dropped => Self::Dropped,
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ActionItemsParams {
     source: Option<crate::cli::ActionSourceArg>,
@@ -572,7 +553,7 @@ struct ActionItemsParams {
     #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
-    status: Option<ActionStatusParam>,
+    status: Option<crate::cli::ActionStatusArg>,
     due: Option<crate::cli::DueArg>,
     #[serde(default)]
     since: Option<String>,
@@ -611,7 +592,7 @@ struct DecisionsParams {
 struct ActionStatusParams {
     meeting_id: Option<String>,
     action_id: String,
-    status: ActionStatusParam,
+    status: crate::cli::ActionStatusArg,
     expected: Option<String>,
 }
 
@@ -997,27 +978,6 @@ enum SummaryScope {
     Note,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ExportFormatParam {
-    #[default]
-    Md,
-    Txt,
-    Json,
-    Srt,
-}
-
-impl From<ExportFormatParam> for ExportFormat {
-    fn from(value: ExportFormatParam) -> Self {
-        match value {
-            ExportFormatParam::Md => Self::Markdown,
-            ExportFormatParam::Txt => Self::Text,
-            ExportFormatParam::Json => Self::Json,
-            ExportFormatParam::Srt => Self::Srt,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExportParams {
     meeting_id: String,
@@ -1029,7 +989,7 @@ struct ExportParams {
     /// Timed notes and bookmarks (default true).
     include_timed_notes: Option<bool>,
     #[serde(default)]
-    format: ExportFormatParam,
+    format: crate::cli::ExportFormatArg,
     /// Default true.
     #[serde(default)]
     timestamps: Option<bool>,
@@ -1420,9 +1380,8 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated(&ctx, move |lib, _| {
-                let person = ops::find_person(&lib, &p.person)?
-                    .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &person.id)
+                let person_id = crate::cmd::require_person_id(&lib, &p.person)?;
+                ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &person_id)
             })
             .await,
         )
@@ -1827,9 +1786,7 @@ impl Server {
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = lib.write(|tx| {
                     cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
                     let decision = ops::SampleOutlierDecision {
                         person_id,
                         sample_id: p.sample_id.clone(),
@@ -1854,43 +1811,18 @@ impl Server {
     ) -> CallToolResult {
         reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
-                let has_meeting_pair = p.meeting_id.is_some() || p.speaker_id.is_some();
-                let has_sample = p.sample_id.is_some();
-                let mode_count =
-                    usize::from(p.all) + usize::from(has_meeting_pair) + usize::from(has_sample);
-                if mode_count != 1 {
-                    return Err(Error::InvalidInput(
-                        "pass meeting_id and speaker_id, or sample_id, or all: true (exactly one)"
-                            .into(),
-                    ));
-                }
-                if has_meeting_pair && (p.meeting_id.is_none() || p.speaker_id.is_none()) {
-                    return Err(Error::InvalidInput(
-                        "give both meeting_id and speaker_id".into(),
-                    ));
-                }
-                let mid = p.meeting_id.as_deref().map(meeting_id).transpose()?;
-                let sid = p.speaker_id.as_deref().map(speaker_id).transpose()?;
-                let model = &config.profile.speaker_embedding;
-                let (person_id, reopened) = lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                    let reopened = if let Some(sample_id) = p.sample_id.as_deref() {
-                        ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
-                    } else {
-                        ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
-                    };
-                    Ok((person_id, reopened))
-                })?;
-                Ok(json!({
-                    "person_id": person_id,
-                    "meeting_id": mid,
-                    "speaker_id": sid,
-                    "sample_id": p.sample_id,
-                    "reopened": reopened,
-                }))
+                let outcome = crate::cmd::identity_checks::reopen_locked(
+                    &lib,
+                    &config,
+                    &p.person,
+                    p.meeting_id.as_deref(),
+                    p.speaker_id.as_deref(),
+                    p.sample_id.as_deref(),
+                    p.all,
+                    false,
+                    || cancel.check(),
+                )?;
+                crate::to_value(&outcome)
             })
             .await,
         )
@@ -2492,12 +2424,9 @@ impl Server {
                 Ok((outcome, config))
             })
             .await?;
-        let mut value = crate::to_value(&outcome)?;
-        value["meeting_id"] = json!(id);
-        self.after_identity(outcome.retention, search_config, &mut value)
-            .await?;
-        self.kick_agent().await;
-        Ok(value)
+        let value = crate::to_value(&outcome)?;
+        self.finish_speaker_mutation(&id, value, outcome.retention, search_config)
+            .await
     }
 
     async fn unconfirm(
@@ -2553,9 +2482,20 @@ impl Server {
                 Ok((outcome, config))
             })
             .await?;
-        let mut value = crate::to_value(&outcome)?;
+        let value = crate::to_value(&outcome)?;
+        self.finish_speaker_mutation(&id, value, outcome.retention, search_config)
+            .await
+    }
+
+    async fn finish_speaker_mutation(
+        &self,
+        id: &MeetingId,
+        mut value: Value,
+        retention: Option<RetentionTarget>,
+        search_config: Arc<Config>,
+    ) -> Result<Value> {
         value["meeting_id"] = json!(id);
-        self.after_identity(outcome.retention, search_config, &mut value)
+        self.after_identity(retention, search_config, &mut value)
             .await?;
         self.kick_agent().await;
         Ok(value)
@@ -2581,9 +2521,7 @@ impl Server {
             .gated_write(ctx, move |lib, _, cancel| {
                 lib.write(|tx| {
                     cancel.check()?;
-                    let person_id = ops::find_person(tx.library(), &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
                     ops::remove_voice_sample(tx, &person_id, &p.sample_id)
                 })
             })

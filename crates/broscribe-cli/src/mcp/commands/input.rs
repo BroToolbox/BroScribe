@@ -757,7 +757,7 @@ pub(super) struct SetAppSettingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextSizeInput {
-    pub(super) size: TextSizeArg,
+    pub(super) size: ReadingSizeArg,
 }
 
 #[derive(Deserialize, JsonSchema)]

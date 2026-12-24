@@ -1148,8 +1148,7 @@ pub(super) fn duplicates(
 pub(super) fn person(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let p = ops::find_person(&lib, reference)?
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
+    let p = super::require_person(&lib, reference)?;
     let view = ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &p.id)?;
     ctx.emit_try_lazy(
         || to_value(&view),
@@ -1496,8 +1495,7 @@ pub(super) fn person_photo(
 ) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let person = ops::find_person(&lib, reference)?
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
+    let person = super::require_person(&lib, reference)?;
     let service = super::integrations::service(ctx)?;
     let account = account
         .map(super::integrations::qualified_account)

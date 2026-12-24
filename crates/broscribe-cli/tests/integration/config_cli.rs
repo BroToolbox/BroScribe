@@ -233,9 +233,14 @@ fn setup_json_keeps_ids_and_completes_only_the_steps_taken() {
 fn text_size_is_reported_and_persisted_with_json() {
     let dir = tempfile::tempdir().unwrap();
     let deps = fixture(dir.path());
+    let steps = json!(["small", "standard", "large", "larger", "largest"]);
     let (code, initial, _) = command(&deps, &["settings", "text-size"]);
     assert_eq!(code, 0);
-    assert_eq!(initial, json!({"reading_size": "standard", "scale": 1.0}));
+    assert_eq!(initial["reading_size"], "standard");
+    assert_eq!(initial["scale"], 1.0);
+    assert_eq!(initial["steps"], steps);
+    assert_eq!(initial["changed"], false);
+    assert_eq!(command(&deps, &["app", "reading-size"]).1, initial);
 
     for (step, scale) in [
         ("small", 0.875),
@@ -244,13 +249,20 @@ fn text_size_is_reported_and_persisted_with_json() {
         ("larger", 1.5),
         ("largest", 2.0),
     ] {
-        let expected = json!({"reading_size": step, "scale": scale});
         let (code, saved, _) = command(&deps, &["settings", "text-size", step]);
         assert_eq!(code, 0);
-        assert_eq!(saved, expected);
+        assert_eq!(saved["reading_size"], step);
+        assert_eq!(saved["scale"], scale);
+        assert_eq!(saved["steps"], steps);
+        assert_eq!(saved["changed"], true);
         let (code, read, _) = command(&deps, &["settings", "text-size"]);
         assert_eq!(code, 0);
-        assert_eq!(read, expected);
+        assert_eq!(read["reading_size"], step);
+        assert_eq!(read["scale"], scale);
+        assert_eq!(read["steps"], steps);
+        assert_eq!(read["changed"], false);
+        assert_eq!(read["revision"], saved["revision"]);
+        assert_eq!(command(&deps, &["app", "reading-size"]).1, read);
     }
 }
 

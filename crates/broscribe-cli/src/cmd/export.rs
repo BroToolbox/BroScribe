@@ -13,17 +13,8 @@ use serde_json::json;
 
 use super::meeting_id;
 use crate::Ctx;
-use crate::cli::{ExportArgs, ExportFormatArg};
+use crate::cli::ExportArgs;
 use crate::query::export_doc_with_notes_options;
-
-fn export_format(f: ExportFormatArg) -> ExportFormat {
-    match f {
-        ExportFormatArg::Md => ExportFormat::Markdown,
-        ExportFormatArg::Txt => ExportFormat::Text,
-        ExportFormatArg::Json => ExportFormat::Json,
-        ExportFormatArg::Srt => ExportFormat::Srt,
-    }
-}
 
 fn outside_profile_parent(data_dir: &Path, library: &Path, path: &Path) -> Result<Option<PathBuf>> {
     let data_dir = data_dir
@@ -72,7 +63,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
     let id = meeting_id(&a.meeting)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let format = export_format(a.format);
+    let format = ExportFormat::from(a.format);
     let mcp_destination = if ctx.request_library.is_some() {
         let path = a.out.as_deref().ok_or_else(|| {
             Error::InvalidInput("Choose a destination file for the export.".into())

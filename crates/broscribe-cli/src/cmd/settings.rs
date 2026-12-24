@@ -1,5 +1,5 @@
 use broscribe_core::config::{
-    AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
+    AutoEnrich, Config, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
 use broscribe_core::dictation::{DictationStore, RetentionChange};
 use broscribe_core::dictation_config::DictationConfig;
@@ -14,23 +14,22 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::cli::{
     CalendarSettingsCmd, DictationRetentionCmd, HandlingArg, NotificationsCmd,
-    NotificationsSetArgs, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
+    NotificationsSetArgs, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd,
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
     match action {
         SettingsCmd::ManualActionsOnDelete { value } => {
             use broscribe_core::config::MeetingDeleteActions;
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.actions.on_meeting_delete = value;
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.actions.on_meeting_delete = value;
+                        Ok(())
+                    }
+                }),
+            )?;
             let choice = config.actions.on_meeting_delete;
             let text = match choice {
                 MeetingDeleteActions::Ask => {
@@ -45,57 +44,32 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "{text}")
             })
         }
-        SettingsCmd::TextSize { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.appearance.reading_size = match value {
-                        TextSizeArg::Small => ReadingSize::Small,
-                        TextSizeArg::Standard => ReadingSize::Standard,
-                        TextSizeArg::Large => ReadingSize::Large,
-                        TextSizeArg::Larger => ReadingSize::Larger,
-                        TextSizeArg::Largest => ReadingSize::Largest,
-                    };
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
-            let reading_size = config.appearance.reading_size;
-            let scale = reading_size.scale();
-            ctx.emit(
-                json!({"reading_size": reading_size, "scale": scale}),
-                |out| writeln!(out, "Text size: {reading_size:?} ({}%)", scale * 100.),
-            )
-        }
+        SettingsCmd::TextSize { value } => super::app::reading_size(ctx, value),
         SettingsCmd::Theme { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.appearance.theme = value.into();
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.appearance.theme = value.into();
+                        Ok(())
+                    }
+                }),
+            )?;
             let theme = config.appearance.theme.name();
             ctx.emit(json!({ "theme": theme }), |out| {
                 writeln!(out, "Appearance: {theme}")
             })
         }
         SettingsCmd::AppLanguage { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.app.language = value.into();
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.app.language = value.into();
+                        Ok(())
+                    }
+                }),
+            )?;
             let language = config.app.language.as_canonical_str();
             let stored = config.app.language.unknown_stored();
             let payload = match stored {
@@ -119,15 +93,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             preset,
         } => speaker_naming(ctx, expected_model.as_deref(), preset),
         SettingsCmd::ReviewMinSpeechS { value } => {
-            let config = if let Some(seconds) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.set_review_min_speech_s(seconds)
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|seconds| {
+                    move |config: &mut Config| config.set_review_min_speech_s(seconds)
+                }),
+            )?;
             let seconds = config.review_min_speech_s();
             ctx.emit(json!({"review_min_speech_s": seconds}), |out| {
                 writeln!(out, "Review minimum talk time: {seconds} s")
@@ -158,26 +129,29 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             })
         }
         SettingsCmd::DefaultLanguage { value } => {
-            let config = if let Some(value) = value {
-                let value = value.trim();
-                let language = if value.eq_ignore_ascii_case("auto") {
-                    None
-                } else if broscribe_core::config::valid_language_tag(value) {
-                    Some(value.to_owned())
-                } else {
-                    return Err(broscribe_core::Error::InvalidInput(
-                        "Use a language such as en or pt-BR, or auto.".into(),
-                    ));
-                };
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.default_language = language;
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let language = value
+                .map(|value| {
+                    let value = value.trim();
+                    if value.eq_ignore_ascii_case("auto") {
+                        Ok(None)
+                    } else if broscribe_core::config::valid_language_tag(value) {
+                        Ok(Some(value.to_owned()))
+                    } else {
+                        Err(broscribe_core::Error::InvalidInput(
+                            "Use a language such as en or pt-BR, or auto.".into(),
+                        ))
+                    }
+                })
+                .transpose()?;
+            let (config, _) = super::update_config(
+                ctx,
+                language.map(|language| {
+                    move |config: &mut Config| {
+                        config.default_language = language;
+                        Ok(())
+                    }
+                }),
+            )?;
             ctx.emit(
                 json!({"default_language": config.default_language}),
                 |out| {
@@ -190,15 +164,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             )
         }
         SettingsCmd::PreferredLanguages { languages } => {
-            let config = if let Some(languages) = languages {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.set_preferred_languages(languages)
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                languages.map(|languages| {
+                    move |config: &mut Config| config.set_preferred_languages(languages)
+                }),
+            )?;
             let preferred = config.effective_preferred_languages();
             let configured = !config.preferred_languages().is_empty();
             ctx.emit(
@@ -250,20 +221,19 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             ctx.emit(output, |out| writeln!(out, "Last Settings pane: {pane}"))
         }
         SettingsCmd::ImportHandling { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.import_handling = match value {
-                        HandlingArg::Copy => Handling::Copy,
-                        HandlingArg::Reference => Handling::Reference,
-                        HandlingArg::Move => Handling::Move,
-                    };
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.import_handling = match value {
+                            HandlingArg::Copy => Handling::Copy,
+                            HandlingArg::Reference => Handling::Reference,
+                            HandlingArg::Move => Handling::Move,
+                        };
+                        Ok(())
+                    }
+                }),
+            )?;
             let text = match config.import_handling {
                 Handling::Copy => "Imported recordings are copied into the library.",
                 Handling::Reference => "Imported recordings stay in place.",
@@ -287,9 +257,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 ))
             };
             let mut approved = None;
-            let config = if value.is_some() || recorded.is_some() {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
+            let (config, _) = super::update_config(
+                ctx,
+                (value.is_some() || recorded.is_some()).then_some(|config: &mut Config| {
                     if let Some(value) = value {
                         config.auto_enrich = match value {
                             OnOff::On => AutoEnrich::New,
@@ -313,11 +283,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                         None => {}
                     }
                     Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+                }),
+            )?;
             let imports = config.auto_enriches(Source::Import);
             let found = approved.map_or_else(|| resolve(&config), |found| Ok(Ok(found)));
             let unread = found.as_ref().err().map(Error::code);
@@ -376,16 +343,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             )
         }
         SettingsCmd::ConsentReminder { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.consent_reminder = matches!(value, OnOff::On);
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.consent_reminder = matches!(value, OnOff::On);
+                        Ok(())
+                    }
+                }),
+            )?;
             let state = if config.consent_reminder { "on" } else { "off" };
             ctx.emit(
                 json!({"consent_reminder": config.consent_reminder}),
@@ -393,17 +359,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             )
         }
         SettingsCmd::SpeakerActivity { value } => {
-            let config = if let Some(value) = value {
-                let mode: broscribe_core::config::UiSpeakerNaming = value.into();
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.readers.speaker_activity = Some(mode);
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    let mode: broscribe_core::config::UiSpeakerNaming = value.into();
+                    move |config: &mut Config| {
+                        config.readers.speaker_activity = Some(mode);
+                        Ok(())
+                    }
+                }),
+            )?;
             let mode = config.readers.speaker_activity_mode();
             ctx.emit(json!({"speaker_activity": mode}), |out| {
                 writeln!(
@@ -414,17 +379,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             })
         }
         SettingsCmd::VisualFallback { value } => {
-            let config = if let Some(value) = value {
-                let on = matches!(value, OnOff::On);
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.readers.visual_fallback = Some(on);
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    let on = matches!(value, OnOff::On);
+                    move |config: &mut Config| {
+                        config.readers.visual_fallback = Some(on);
+                        Ok(())
+                    }
+                }),
+            )?;
             let on = config.readers.visual_fallback_enabled();
             let state = if on { "on" } else { "off" };
             ctx.emit(json!({"visual_fallback": on}), |out| {
@@ -432,16 +396,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             })
         }
         SettingsCmd::BrowserCalls { value } => {
-            let config = if let Some(value) = value {
-                Config::update(ctx.data_dir(), |config| {
-                    ctx.check_request_cancelled()?;
-                    config.detect.browser_calls = Some(matches!(value, OnOff::On));
-                    Ok(())
-                })?
-                .0
-            } else {
-                ctx.config()?
-            };
+            let (config, _) = super::update_config(
+                ctx,
+                value.map(|value| {
+                    move |config: &mut Config| {
+                        config.detect.browser_calls = Some(matches!(value, OnOff::On));
+                        Ok(())
+                    }
+                }),
+            )?;
             let on = config.detect.browser_calls_enabled();
             let state = if on { "on" } else { "off" };
             ctx.emit(json!({"browser_calls": on}), |out| {
@@ -517,8 +480,8 @@ fn dictation_retention(ctx: &mut Ctx<'_>, action: Option<DictationRetentionCmd>)
 }
 
 fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<()> {
-    let config = match action {
-        None | Some(NotificationsCmd::Show) => ctx.config()?,
+    let apply = match action {
+        None | Some(NotificationsCmd::Show) => None,
         Some(NotificationsCmd::Set(args)) => {
             let NotificationsSetArgs {
                 meeting_started_ask,
@@ -546,8 +509,7 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
                     "Choose at least one notification setting to change.".into(),
                 ));
             }
-            Config::update(ctx.data_dir(), |config| {
-                ctx.check_request_cancelled()?;
+            Some(move |config: &mut Config| {
                 let n = &mut config.notifications;
                 if let Some(lead) = calendar_lead_minutes {
                     n.set_calendar_lead_minutes(lead.minutes())?;
@@ -567,10 +529,10 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
                     }
                 }
                 Ok(())
-            })?
-            .0
+            })
         }
     };
+    let (config, _) = super::update_config(ctx, apply)?;
     let n = &config.notifications;
     let mut payload = serde_json::to_value(n)
         .map_err(|e| Error::Internal(format!("encoding notification settings: {e}")))?;
@@ -607,19 +569,16 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
 }
 
 fn calendar(ctx: &mut Ctx<'_>, action: Option<CalendarSettingsCmd>) -> Result<()> {
-    let config = match action {
-        None | Some(CalendarSettingsCmd::Show) => ctx.config()?,
+    let apply = match action {
+        None | Some(CalendarSettingsCmd::Show) => None,
         Some(CalendarSettingsCmd::Set {
             use_invitees_for_suggestions,
-        }) => {
-            Config::update(ctx.data_dir(), |config| {
-                ctx.check_request_cancelled()?;
-                config.calendar.use_invitees_for_suggestions = Some(use_invitees_for_suggestions);
-                Ok(())
-            })?
-            .0
-        }
+        }) => Some(move |config: &mut Config| {
+            config.calendar.use_invitees_for_suggestions = Some(use_invitees_for_suggestions);
+            Ok(())
+        }),
     };
+    let (config, _) = super::update_config(ctx, apply)?;
     let on = config.calendar.invitees_for_suggestions();
     ctx.emit(json!({"use_invitees_for_suggestions": on}), |out| {
         writeln!(

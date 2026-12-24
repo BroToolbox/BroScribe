@@ -2857,6 +2857,10 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             cli(&deps(&root), &library, &["app", "live-identity", "off"]).0,
             0
         );
+        assert_eq!(
+            cli(&deps(&root), &library, &["settings", "text-size", "larger"]).0,
+            0
+        );
         for (tool, args, command) in [
             (
                 "set_text_size",
