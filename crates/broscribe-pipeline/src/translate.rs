@@ -15,7 +15,7 @@
 //!   [`CHUNK_MAX_SEGMENTS`] segments, not an enrichment's 48,000. A segment
 //!   longer than that is cut at spaces (else at a character boundary) into
 //!   pieces, each alone in its own request, and put back together in order.
-//!   Each request is tried twice by [`complete_with_fallback`]; the reply must
+//!   Each request is tried twice by [`complete_or_note`]; the reply must
 //!   name every requested segment exactly once ([`check_translation`]).
 //! - **Translating again.** Lines whose saved translation is current and came
 //!   from the same destination and model are kept; only the others are sent.
@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use broscribe_core::config::Config;
@@ -53,7 +53,7 @@ use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
-    check_translation, complete_with_fallback, translation_schema,
+    check_translation, complete_or_note, translation_schema,
 };
 use broscribe_models::outbound::{
     AutoApproval, JobApproval, RequestScope, llm_confirmation, llm_provider_ids,
@@ -64,8 +64,9 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    check_llm_confirmation, check_request, claim_and_run, interrupted, neutralise_tags,
-    open_llm_providers_at, publish, record_generation_publication, require_job_confirmation,
+    check_cancelled, check_llm_confirmation, check_request, check_run, claim_and_run,
+    complete_parts, neutralise_tags, open_llm_providers_at, publish, record_generation_publication,
+    require_job_confirmation, rest_of,
 };
 
 /// Queue kind for transcript translations.
@@ -605,10 +606,7 @@ fn translate_published(
     }
     let meeting_id = &input.meeting_id;
     let what = format!("translation of {meeting_id} into {}", input.lang);
-    let go_on = || match cancelled {
-        Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
-        _ => Ok(()),
-    };
+    let go_on = || check_run(cancelled, lease, &what);
     go_on()?;
     let meeting = env.lib.load_meeting_without_words(meeting_id)?;
     // The transcript this job was requested for, before anything is sent.
@@ -646,6 +644,8 @@ fn translate_published(
     let mut issues = Vec::new();
     // The model every reply reported, if it did.
     let mut models = Vec::new();
+    let mut rest = rest_of(providers);
+    let mut failed = Vec::new();
     // The lines that changed, then the others: these only when no line changed
     // (the user wants a fresh translation) or another model answered, since
     // the stored credit names one model for every line.
@@ -660,8 +660,8 @@ fn translate_published(
             input.lang,
             chunks.len()
         ));
-        for chunk in &chunks {
-            let lines: Vec<&Unit> = chunk.iter().map(|&i| &units[i]).collect();
+        let replies = complete_parts(chunks.len(), &mut rest, go_on, &mut failed, |i, noted| {
+            let lines: Vec<&Unit> = chunks[i].iter().map(|&idx| &units[idx]).collect();
             let expected: Vec<TranslationExpectation> = lines
                 .iter()
                 .map(|u| TranslationExpectation {
@@ -671,10 +671,12 @@ fn translate_published(
                 .collect();
             let text = prompt(&input.lang, &lines);
             go_on()?;
-            let out = complete_with_fallback(providers, &text, &schema, timeout, &scope, |v| {
+            complete_or_note(providers, &text, &schema, timeout, &scope, noted, |v| {
                 check_translation(v, &expected)
             })
-            .map_err(|e| go_on().err().unwrap_or(e))?;
+            .map_err(|e| check_cancelled(cancelled, &what).err().unwrap_or(e))
+        })?;
+        for out in replies {
             models.push(out.reported_model);
             attempts.extend(out.attempts);
             issues.extend(out.issues);
