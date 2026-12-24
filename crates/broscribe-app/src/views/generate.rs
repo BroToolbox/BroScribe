@@ -2222,7 +2222,7 @@ gpui::actions!(generation_options, [SubmitGeneration]);
 
 pub(crate) const OPTIONS_CONTEXT: &str = "BroScribeGenerationOptions";
 
-fn destination_summary(locale: Locale, row: &ProviderRow) -> String {
+pub(crate) fn destination_summary(locale: Locale, row: &ProviderRow) -> String {
     let name = row.origin.as_ref().map_or_else(
         || row.name.clone(),
         |origin| format!("{} ({origin})", row.name),
@@ -2244,7 +2244,7 @@ fn destination(locale: Locale, row: &ProviderRow) -> String {
     )
 }
 
-fn provider_option(locale: Locale, row: &ProviderRow) -> OptionItem {
+pub(crate) fn provider_option(locale: Locale, row: &ProviderRow) -> OptionItem {
     let location = i18n::t_in(
         locale,
         match row.location {
@@ -3750,6 +3750,7 @@ mod tests {
             has_key: None,
             origin: None,
             provider_confirmation: Some("synthetic-grant".into()),
+            custom: false,
         }
     }
 
@@ -6144,7 +6145,7 @@ mod tests {
         )
         .unwrap();
         f.app.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("agent-a", cx);
+            s.invalidate_model_lists_for_provider_if("agent-a", true, cx);
         });
         cx.run_until_parked();
         f.panel.read_with(cx, |p, cx| {
@@ -6176,7 +6177,7 @@ mod tests {
         )
         .unwrap();
         f.app.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("agent-a", cx);
+            s.invalidate_model_lists_for_provider_if("agent-a", true, cx);
         });
         f.panel.read_with(cx, |p, _| {
             assert!(p.models.previous.is_none());

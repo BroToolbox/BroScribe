@@ -52,7 +52,7 @@ pub(crate) fn run(
     let lib = ctx.library_existing(&config)?;
     // Nothing goes anywhere without consent; the run checks it again.
     let dest = broscribe_core::confirmation::admit(expect_providers, || {
-        let registry = ProviderRegistry::load(ctx.data_dir())?;
+        let registry = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
         resolve_destination_for(&config, &registry, provider)
             .map(|dest| broscribe_core::confirmation::Preview {
                 token: dest.confirmation.clone(),

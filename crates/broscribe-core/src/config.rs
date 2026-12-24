@@ -88,6 +88,11 @@ pub struct Config {
     pub import_handling: Handling,
     /// Terms passed to models that accept hotwords.
     pub hotwords: Vec<String>,
+    /// Monotonic high-water mark of allocated custom HTTP provider IDs
+    /// (`openai-http-<12 hex>`); never cleared or lowered on removal so a
+    /// clock rollback after deletion cannot reuse an older ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_custom_http_provider_id: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub dictation: DictationConfig,
     pub profile: Profile,
@@ -1098,6 +1103,12 @@ pub struct ProviderConfig {
     /// consents: such a provider never receives the list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub word_list: bool,
+    /// Optional label for an OpenAI-compatible server added by the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// True only for OpenAI-compatible HTTP providers created by `providers add`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 impl ProviderConfig {
@@ -1205,6 +1216,68 @@ impl ProviderConsent {
         crate::schema::sha256_json(value)
             .map_err(|_| Error::Internal("could not encode provider consent".into()))
     }
+}
+
+pub fn is_custom_http_provider_id(id: &str) -> bool {
+    id.strip_prefix("openai-http-")
+        .is_some_and(|h| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn custom_http_provider_ms(id: &str) -> Option<u64> {
+    is_custom_http_provider_id(id)
+        .then(|| u64::from_str_radix(&id[id.len() - 12..], 16).ok())
+        .flatten()
+}
+
+/// Allocates a chronological 48-bit millisecond custom HTTP provider ID
+/// (`openai-http-<12 hex>`) strictly greater than any existing custom ID in
+/// `existing` (protecting against system clock rollbacks) and distinct from
+/// every ID in `existing`. Fails closed instead of wrapping past the 48-bit
+/// maximum (`0xffff_ffff_ffff`).
+pub fn next_custom_http_provider_id<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    const MAX_MS: u64 = 0xffff_ffff_ffff;
+    let taken: HashSet<&'a str> = existing.into_iter().collect();
+    let now_ms = u64::try_from(crate::schema::now().timestamp_millis().max(0)).unwrap_or(u64::MAX);
+    if now_ms > MAX_MS {
+        return Err(Error::InvalidInput(
+            "custom provider ID counter exceeded its 48-bit maximum".into(),
+        ));
+    }
+    let floor_ms = match taken
+        .iter()
+        .filter_map(|id| custom_http_provider_ms(id))
+        .max()
+    {
+        Some(max_ms) => max_ms
+            .checked_add(1)
+            .filter(|&n| n <= MAX_MS)
+            .ok_or_else(|| {
+                Error::InvalidInput("custom provider ID counter exceeded its 48-bit maximum".into())
+            })?,
+        None => 0,
+    };
+    let mut ms = now_ms.max(floor_ms);
+    loop {
+        let id = format!("openai-http-{ms:012x}");
+        if !taken.contains(id.as_str()) {
+            return Ok(id);
+        }
+        ms = ms.checked_add(1).filter(|&n| n <= MAX_MS).ok_or_else(|| {
+            Error::InvalidInput("custom provider ID counter exceeded its 48-bit maximum".into())
+        })?;
+    }
+}
+
+/// Optional custom provider label (`None` when blank; one line, ≤ 80 chars).
+pub fn normalize_provider_name(name: &str) -> Result<Option<&str>> {
+    let err =
+        || Error::InvalidInput("Provider name must be one line of at most 80 characters.".into());
+    let Some(t) = Config::hotword_text(name).map_err(|_| err())? else {
+        return Ok(None);
+    };
+    (t.chars().count() <= 80).then_some(Some(t)).ok_or_else(err)
 }
 
 /// Checks that `id` is usable as a model folder name: a single path
@@ -2089,14 +2162,30 @@ impl Config {
         data_dir: &Path,
         edit: impl FnOnce(&mut Config) -> Result<T>,
     ) -> Result<(Config, T)> {
+        let (edited, value, sync_err) = Self::update_tracked(data_dir, edit)?;
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+        Ok((edited, value))
+    }
+
+    /// Like [`Config::update`], but distinguishes a post-rename directory-sync
+    /// failure (`Ok((edited, value, Some(sync_err)))`) from a failure before
+    /// `config.toml` was published (`Err`).
+    pub fn update_tracked<T>(
+        data_dir: &Path,
+        edit: impl FnOnce(&mut Config) -> Result<T>,
+    ) -> Result<(Config, T, Option<Error>)> {
         let _lock = ConfigLock::acquire(data_dir)?;
         let fresh = Self::load(data_dir)?;
         let mut edited = fresh.clone();
         let value = edit(&mut edited)?;
-        if edited != fresh {
-            edited.write_locked(data_dir)?;
-        }
-        Ok((edited, value))
+        let sync_err = if edited != fresh {
+            edited.write_locked_tracked(data_dir)?
+        } else {
+            None
+        };
+        Ok((edited, value, sync_err))
     }
 
     /// Hold the config stable during an edit that already owns the library
@@ -2187,6 +2276,19 @@ impl Config {
     /// Writes `self` as the next revision; the caller holds the config lock
     /// and has checked the file's revision.
     pub(crate) fn write_locked(&mut self, data_dir: &Path) -> Result<()> {
+        let mut next = self.clone();
+        match next.write_locked_tracked(data_dir)? {
+            Some(sync_err) => Err(sync_err),
+            None => {
+                *self = next;
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes `self` as the next revision, returning `Ok(Some(err))` when
+    /// `config.toml` was atomically renamed into place before `sync_dir` failed.
+    pub(crate) fn write_locked_tracked(&mut self, data_dir: &Path) -> Result<Option<Error>> {
         let path = Self::path(data_dir);
         let mut next = self.clone();
         next.strip_named_naming_values();
@@ -2197,9 +2299,18 @@ impl Config {
             .ok_or_else(|| Error::Internal("config revision overflow".into()))?;
         let text = toml::to_string(&next)
             .map_err(|e| Error::Internal(format!("serialising config: {e}")))?;
-        fsutil::write_atomic(&path, text.as_bytes())?;
-        *self = next;
-        Ok(())
+        let mut published = false;
+        match fsutil::write_atomic_tracked(&path, text.as_bytes(), &mut published) {
+            Ok(()) => {
+                *self = next;
+                Ok(None)
+            }
+            Err(err) if published => {
+                *self = next;
+                Ok(Some(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Effective thresholds for a speaker model, including shipped naming defaults.
@@ -3334,6 +3445,85 @@ mod tests {
             "invalid_input"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn update_tracked_reports_sync_dir_warning_after_publish_and_custom_ids_stay_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        fsutil::fail_next_dir_sync_for(Some(CONFIG_FILE));
+        let (edited, value, sync_err) = Config::update_tracked(dir.path(), |c| {
+            c.hotwords.push("published".into());
+            Ok(42_u8)
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(edited.revision(), 1);
+        assert!(
+            sync_err.is_some(),
+            "post-rename sync_dir error must surface"
+        );
+        assert_eq!(
+            Config::load(dir.path()).unwrap(),
+            edited,
+            "published config must already be readable on disk"
+        );
+
+        // Plain Config::update keeps failing on post-rename sync_dir error.
+        fsutil::fail_next_dir_sync_for(Some(CONFIG_FILE));
+        assert!(
+            Config::update(dir.path(), |c| {
+                c.hotwords.push("second".into());
+                Ok(())
+            })
+            .is_err()
+        );
+
+        // Backwards clock rollback: an existing future-dated custom ID or
+        // persisted `last_custom_http_provider_id` high-water mark (even after
+        // the provider entry is removed from `config.providers`) forces the next
+        // allocation strictly forward, and the 48-bit maximum fails closed
+        // instead of wrapping to 0.
+        let future = "openai-http-030000000000";
+        let next = next_custom_http_provider_id(["openai-http", future]).unwrap();
+        assert_eq!(next, "openai-http-030000000001");
+        assert!(next.as_str() > future);
+
+        // Persisted high-water mark stays omitted when None and keeps IDs
+        // monotonic after the entry is removed from `config.providers`.
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert!(
+            !default_toml.contains("last_custom_http_provider_id"),
+            "default config serialization must omit last_custom_http_provider_id"
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut hwm_cfg = Config {
+            last_custom_http_provider_id: Some(future.into()),
+            ..Default::default()
+        };
+        hwm_cfg.save(dir2.path()).unwrap();
+        let reloaded = Config::load(dir2.path()).unwrap();
+        assert!(reloaded.providers.is_empty());
+        assert_eq!(
+            reloaded.last_custom_http_provider_id.as_deref(),
+            Some(future)
+        );
+        let after_remove = next_custom_http_provider_id(
+            reloaded
+                .providers
+                .keys()
+                .map(String::as_str)
+                .chain(reloaded.last_custom_http_provider_id.as_deref()),
+        )
+        .unwrap();
+        assert_eq!(after_remove, "openai-http-030000000001");
+
+        // Reaching 0xffffffffffff succeeds once from 0xfffffffffffe, then fails closed.
+        assert_eq!(
+            next_custom_http_provider_id(["openai-http-fffffffffffe"]).unwrap(),
+            "openai-http-ffffffffffff"
+        );
+        let overflow = next_custom_http_provider_id(["openai-http-ffffffffffff"]).unwrap_err();
+        assert_eq!(overflow.code(), "invalid_input");
     }
 
     #[test]

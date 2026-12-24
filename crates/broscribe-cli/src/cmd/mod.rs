@@ -632,6 +632,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Decisions(a) => actions::decisions(ctx, a),
         Command::Providers { action } => match action {
             ProvidersCmd::List => providers::list(ctx),
+            ProvidersCmd::Add {
+                name,
+                base_url,
+                model,
+            } => providers::add(ctx, name.as_deref(), &base_url, &model),
+            ProvidersCmd::Remove { id } => providers::remove(ctx, &id),
             ProvidersCmd::Configure {
                 id,
                 base_url,

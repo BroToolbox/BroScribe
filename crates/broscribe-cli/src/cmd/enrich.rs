@@ -480,7 +480,7 @@ fn summary_destinations(
 ) -> Result<Preview<Vec<String>>> {
     use broscribe_models::outbound::llm_preview;
     confirmation::admit(expected, || {
-        let registry = ProviderRegistry::load(ctx.data_dir())?;
+        let registry = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
         llm_preview(config, &registry, a.provider.as_deref()).map_err(|error| {
             if expected.is_some() {
                 confirmation::changed()

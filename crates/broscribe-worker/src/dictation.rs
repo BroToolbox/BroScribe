@@ -228,7 +228,7 @@ impl Worker<'_> {
             let transform_outcome: Result<()> = (|| {
                 let (providers, _) = broscribe_pipeline::enrich::open_llm_providers_at(
                     &config,
-                    &ProviderRegistry::load(self.data_dir)?,
+                    &ProviderRegistry::load_with_config(self.data_dir, &config)?,
                     &SearchPaths::from_env(),
                     secret_store.as_ref(),
                     None,
