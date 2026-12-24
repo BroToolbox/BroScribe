@@ -44,7 +44,7 @@ use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, ReplyContext, TemplateReply,
-    check_template, complete_with_fallback, template_schema,
+    check_template, complete_or_note, template_schema,
 };
 use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope};
 use broscribe_platform::SecretStore;
@@ -430,7 +430,7 @@ fn template_published(
     } else {
         env.lib.load_meeting(meeting_id)?
     };
-    let scope = RequestScope::Transcript {
+    let scope = |from_word_list| RequestScope::Transcript {
         library: env.lib,
         snapshot: &meeting,
         job: lease.map(|lease| JobApproval {
@@ -439,6 +439,7 @@ fn template_published(
         }),
         auto,
         cancelled,
+        from_word_list,
     };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
@@ -466,9 +467,10 @@ fn template_published(
     };
     let schema = template_schema();
     let check = |v: &Value| check_template(v, &ctx);
-    let complete = |providers: &[&dyn LlmProvider], prompt: &str| {
+    let complete = |providers: &[&dyn LlmProvider], prompt: &str, listed, failed: &mut _| {
         go_on()?;
-        complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
+        let scope = scope(listed);
+        complete_or_note(providers, prompt, &schema, timeout, &scope, failed, check)
             .map_err(|e| go_on().err().unwrap_or(e))
     };
 
@@ -482,7 +484,7 @@ fn template_published(
     let mut issues = Vec::new();
     let out = if chunks.len() == 1 {
         let prompt = frame.document_prompt(&chunks[0].text, &chunks[0].notes, None);
-        complete(providers, &prompt)?
+        complete(providers, &prompt, false, &mut attempts)?
     } else {
         map_reduce(
             providers,
@@ -777,4 +779,4 @@ pub(crate) fn queue_auto_templates_bound(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

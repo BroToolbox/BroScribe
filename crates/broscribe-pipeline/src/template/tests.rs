@@ -113,6 +113,16 @@ fn md(markdown: &str) -> Value {
     json!({ "markdown": markdown })
 }
 
+/// [`run_template`] that succeeds.
+pub(crate) fn run(
+    env: &Env<'_>,
+    providers: &[&dyn LlmProvider],
+    meeting_id: &MeetingId,
+    template: &Template,
+) -> TemplateOutcome {
+    run_template(env, providers, meeting_id, template, None, DEFAULT_TIMEOUT).unwrap()
+}
+
 /// One template run without a job or interruption.
 fn run_template(
     env: &Env<'_>,
@@ -817,6 +827,24 @@ fn notes_made_with_the_word_list_never_reach_a_provider_without_it() {
         assert_eq!(sent.len(), if listed { 3 } else { 1 });
         let told = sent.iter().any(|prompt| prompt.contains("Zylophor"));
         assert_eq!(told, !listed);
+        // Every call is reported, and the one that was refused.
+        let calls = |id: &str| out.attempts.iter().filter(|a| a.provider == id).count();
+        assert_eq!(
+            (calls("first"), calls("second")),
+            (4, if listed { 4 } else { 1 })
+        );
+        // `second` has nothing left to say either: both reasons are told.
+        if listed {
+            for _ in 0..2 {
+                first.push_reply(md("- Zylophor was discussed"));
+            }
+            let why = run_template(&env, &providers, &id, &template, None, DEFAULT_TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            for id in ["first", "second"] {
+                assert!(why.contains(&format!("{id}: no scripted reply")), "{why}");
+            }
+        }
     }
 }
 

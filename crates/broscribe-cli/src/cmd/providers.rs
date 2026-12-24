@@ -319,6 +319,7 @@ pub(super) fn enable(
     id: &str,
     accept: bool,
     expected_origin: Option<&str>,
+    expected_consent: Option<&str>,
 ) -> Result<()> {
     let reg = registry(ctx)?;
     let entry = reg.require(id)?;
@@ -335,6 +336,11 @@ pub(super) fn enable(
         ));
     }
     let mut consent = entry.consent_text();
+    if expected_consent.is_some_and(|shown| shown != consent) {
+        return Err(Error::ConsentRequired(
+            "what the provider receives changed; review its consent again".into(),
+        ));
+    }
     if let Some(origin) = &consent_origin {
         consent.push_str(&format!(" Server: {origin}."));
     }

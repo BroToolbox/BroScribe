@@ -191,7 +191,7 @@ pub struct OutboundProvider {
     search: Option<String>,
     llm: Option<Vec<String>>,
     requested_model: Option<String>,
-    word_list: bool,
+    word_list: AtomicBool,
 }
 
 impl OutboundProvider {
@@ -217,14 +217,16 @@ impl OutboundProvider {
                 .then(|| config.profile.text_embedding.trim().to_owned()),
             llm: matches!(selection, Selection::LlmProfile).then(|| config.profile.llm.clone()),
             requested_model: requested_model.map(str::to_owned),
-            word_list: accepts_word_list(config, &entry.id) && !config.hotwords.is_empty(),
+            word_list: AtomicBool::new(
+                accepts_word_list(config, &entry.id) && !config.hotwords.is_empty(),
+            ),
         })
     }
 
-    /// Whether its requests may carry the Word list: the consent it was
-    /// opened with named it, and there was one.
+    /// Whether its requests carry the Word list: the consent it was opened
+    /// with named it, there was one, and no request found that withdrawn.
     pub(crate) fn word_list(&self) -> bool {
-        self.word_list
+        self.word_list.load(Ordering::SeqCst)
     }
 
     fn check(
@@ -309,7 +311,9 @@ fn word_list(lib: &Library, config: &Config) -> String {
         let line = word.replace(['<', '>'], " ");
         let line = line.trim();
         let size = line.chars().count() + usize::from(!words.is_empty());
-        if line.is_empty() || size > room || forgotten.held_in(word) {
+        // Without the brackets it can read as a name that it was not before.
+        let forgotten = |text: &str| forgotten.held_in(text);
+        if line.is_empty() || size > room || forgotten(word) || line != word && forgotten(line) {
             continue;
         }
         room -= size;
@@ -384,6 +388,8 @@ pub enum RequestScope<'a> {
         job: Option<JobApproval<'a>>,
         auto: AutoApproval<'a>,
         cancelled: Option<&'a AtomicBool>,
+        /// The prompt holds notes a provider made with the Word list.
+        from_word_list: bool,
     },
     Translation {
         library: &'a Library,
@@ -421,6 +427,20 @@ impl RequestScope<'_> {
             | Self::Windows { cancelled, .. }
             | Self::Dictation { cancelled } => *cancelled,
             Self::Direct => None,
+        }
+    }
+
+    /// Notes made with the Word list go only to a provider that may have
+    /// the list.
+    pub(crate) fn check_notes(&self, word_list: bool) -> Result<()> {
+        match self {
+            Self::Transcript {
+                from_word_list: true,
+                ..
+            } if !word_list => Err(Error::Unsupported(
+                "the notes were made with the Word list, which it may not have".into(),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -642,11 +662,17 @@ fn approve(
                         return Err(broscribe_core::publication::stale_transcript());
                     }
                 }
-                let config = check_destination(*auto, *job)?;
-                Ok(config
-                    .zip(provider)
-                    .filter(|(now, p)| p.word_list && accepts_word_list(now, &p.entry.id))
-                    .map_or_else(String::new, |(now, _)| word_list(tx.library(), &now)))
+                let Some((now, provider)) = check_destination(*auto, *job)?.zip(provider) else {
+                    return Ok(String::new());
+                };
+                let named = provider.word_list() && accepts_word_list(&now, &provider.entry.id);
+                provider.word_list.store(named, Ordering::SeqCst);
+                scope.check_notes(named)?;
+                Ok(if named {
+                    word_list(tx.library(), &now)
+                } else {
+                    String::new()
+                })
             });
             ending = checked.map_err(|error| match error {
                 Error::ConsentRequired(_) => denied(PROVIDER_APPROVAL_CHANGED),
@@ -854,6 +880,7 @@ pub(crate) mod tests {
                 job: None,
                 auto: AutoApproval::Summary(Source::Import),
                 cancelled: None,
+                from_word_list: false,
             };
             let schema = serde_json::json!({"type": "object"});
             let timeout = std::time::Duration::from_secs(5);
@@ -922,6 +949,12 @@ pub(crate) mod tests {
         // Nor does one with nothing but angle brackets.
         let full = "d".repeat(4_000);
         assert_eq!(list(&[&full, "<>"]), full);
+        // Nor one that reads as a name of an older version's record once the
+        // brackets are gone.
+        let old = library.root().join(broscribe_core::ops::FORGOTTEN_DIR);
+        let digest = broscribe_core::schema::sha256_hex("jean-luc silva".as_bytes());
+        std::fs::write(old.join(&digest[..16]), now().to_rfc3339()).unwrap();
+        assert_eq!(list(&["Acorn", "Jean-Luc<Silva>"]), "Acorn");
     }
 
     #[test]
@@ -952,6 +985,7 @@ pub(crate) mod tests {
                 job: None,
                 auto: AutoApproval::Manual,
                 cancelled: None,
+                from_word_list: false,
             },
             || -> Result<()> { panic!("stale transcript reached transport") },
         )

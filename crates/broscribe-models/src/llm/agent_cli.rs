@@ -1021,6 +1021,7 @@ printf '{"summary":"ok"}' > "$of"
                     job: None,
                     auto: crate::outbound::AutoApproval::Manual,
                     cancelled: None,
+                    from_word_list: false,
                 };
                 provider
                     .complete_scoped(SECRET, &schema(), Duration::from_secs(20), &scope)

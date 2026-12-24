@@ -2061,6 +2061,11 @@ fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
     }
     for text in [
         &format!("Bea{}Invented", " ".repeat(190)),
+        &format!("Bea{}Invented", "-".repeat(90)),
+        &format!("Bea{}Invented", "-".repeat(190)),
+        // Too much to compare: as if it held one.
+        &"x ".repeat(101),
+        &"-".repeat(4_000),
         "@bea_acorn",
         "Juniper (@Bea_Acorn)!",
         "Mary Ann Sample",
@@ -2084,6 +2089,7 @@ fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
         "Invented Labs",
         "Ana",
         "@bea",
+        &format!("Bea{}Sample", "-".repeat(90)),
     ] {
         assert!(!holds(text), "{text}");
     }

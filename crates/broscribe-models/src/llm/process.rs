@@ -749,6 +749,7 @@ mod tests {
             job: None,
             auto: AutoApproval::Manual,
             cancelled: None,
+            from_word_list: false,
         };
         let approval = PromptApproval {
             provider: Some(&provider),

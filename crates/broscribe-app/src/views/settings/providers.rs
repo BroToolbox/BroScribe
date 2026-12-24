@@ -451,6 +451,8 @@ pub struct ProvidersView {
     /// The provider whose consent text is shown, awaiting an explicit answer.
     consent_for: Option<String>,
     consent_origin: Option<String>,
+    /// The registry's text as the open question shows it.
+    consent_text: Option<String>,
     /// The commands running, by provider.
     running: BTreeMap<String, Vec<ProviderOp>>,
     /// The last outcome of each control, by provider.
@@ -594,6 +596,7 @@ impl ProvidersView {
             last_state_snapshot,
             consent_for: None,
             consent_origin: None,
+            consent_text: None,
             running: BTreeMap::new(),
             results: BTreeMap::new(),
             _state_observer,
@@ -1255,6 +1258,7 @@ impl ProvidersView {
         self.request_consent(id.clone(), cx);
         let consent_origin = effective_origin(provider, self.state.read(cx).config());
         self.consent_origin = consent_origin.clone();
+        self.consent_text = provider.consent_text.clone();
         let provider = provider.clone();
         let cancel = cx.weak_entity();
         let accept = cancel.clone();
@@ -1695,7 +1699,8 @@ impl ProvidersView {
             if let Some(key) = key
                 && result.is_ok()
             {
-                let set_key_args = provider_args(VERB_SET_KEY, &id, expected_origin.as_deref());
+                let set_key_args =
+                    provider_args(VERB_SET_KEY, &id, expected_origin.as_deref(), None);
                 result = cli
                     .run_with_stdin(
                         set_key_args,
@@ -1805,11 +1810,10 @@ impl ProvidersView {
         // A new action on the consent control: its last outcome goes, so
         // the dialog never sits above an older line with its own words.
         self.results.remove(&(id.clone(), ProviderControl::Consent));
-        self.consent_origin = self
-            .rows
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| effective_origin(row, self.state.read(cx).config()));
+        let row = self.rows.iter().find(|row| row.id == id);
+        self.consent_origin =
+            row.and_then(|row| effective_origin(row, self.state.read(cx).config()));
+        self.consent_text = row.and_then(|row| row.consent_text.clone());
         self.consent_for = Some(id);
         cx.notify();
     }
@@ -1827,7 +1831,7 @@ impl ProvidersView {
             return;
         }
         self.consent_for = None;
-        if self.registry_consent(&id).is_none() {
+        let Some(consent) = self.consent_text.take() else {
             self.tell(
                 id,
                 ProviderControl::Consent,
@@ -1835,7 +1839,7 @@ impl ProvidersView {
             );
             cx.notify();
             return;
-        }
+        };
         let origin = self.consent_origin.take();
         if origin.is_none() && self.rows.iter().any(|row| row.id == id && row.http) {
             self.tell(
@@ -1848,7 +1852,7 @@ impl ProvidersView {
             cx.notify();
             return;
         }
-        let command = provider_args(VERB_ENABLE, &id, origin.as_deref());
+        let command = provider_args(VERB_ENABLE, &id, origin.as_deref(), Some(&consent));
         self.run_command(ProviderOp::Enable, id, command, cx);
     }
 
@@ -1861,19 +1865,11 @@ impl ProvidersView {
         self.run(ProviderOp::Test, id, cx);
     }
 
-    /// The registry consent text shown before enabling `id`, if the list has it.
-    fn registry_consent(&self, id: &str) -> Option<&str> {
-        self.rows
-            .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.consent_text.as_deref())
-    }
-
     /// Runs `providers <verb> <id>`. Refused while a conflicting command of
     /// the same provider runs ([`ProviderOp::may_start`]); other providers
     /// stay usable.
     fn run(&mut self, op: ProviderOp, id: String, cx: &mut Context<Self>) {
-        let command = provider_args(op.verb(), &id, None);
+        let command = provider_args(op.verb(), &id, None, None);
         self.run_command(op, id, command, cx);
     }
 
@@ -2139,11 +2135,16 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
     )
 }
 
-/// `providers <verb> <id>`; enabling states the human's acceptance.
-fn provider_args(verb: &str, id: &str, origin: Option<&str>) -> Vec<OsString> {
+/// `providers <verb> <id>`; enabling states which text the human accepted.
+fn provider_args(
+    verb: &str,
+    id: &str,
+    origin: Option<&str>,
+    accepted: Option<&str>,
+) -> Vec<OsString> {
     let mut options = Vec::new();
-    if verb == VERB_ENABLE {
-        options.push("--accept");
+    if let Some(text) = accepted {
+        options.extend(["--accept", "--expect-consent", text]);
     }
     if let Some(origin) = origin {
         options.extend(["--expect-origin", origin]);
@@ -3881,19 +3882,28 @@ pub(crate) mod tests {
 
         // Only an accepted enable states acceptance.
         assert_eq!(
-            provider_args("enable", "agent", None),
-            args(["providers", "enable", "agent", "--accept"])
+            provider_args("enable", "agent", None, Some("Terms.")),
+            args([
+                "providers",
+                "enable",
+                "agent",
+                "--accept",
+                "--expect-consent",
+                "Terms."
+            ])
         );
         assert_eq!(
-            provider_args("disable", "agent", None),
+            provider_args("disable", "agent", None, None),
             args(["providers", "disable", "agent"])
         );
         assert_eq!(
-            provider_args("enable", "--", Some("https://example.test")),
+            provider_args("enable", "--", Some("https://example.test"), Some("Terms.")),
             args([
                 "providers",
                 "enable",
                 "--accept",
+                "--expect-consent",
+                "Terms.",
                 "--expect-origin",
                 "https://example.test",
                 "--",
@@ -4584,6 +4594,10 @@ pub(crate) mod tests {
         window
             .update(cx, |this, _, cx| {
                 this.request_consent(AGENT.into(), cx);
+                // The registry changes while the question is open. The human
+                // answers what it shows, and the command line compares.
+                let row = this.rows.iter_mut().find(|row| row.id == AGENT);
+                row.unwrap().consent_text = Some("Other terms.".into());
                 this.accept_consent(AGENT.into(), cx);
                 assert_eq!(this.running(AGENT), [ProviderOp::Enable]);
             })
@@ -4591,8 +4605,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let log = args_log(dir.path());
         assert_eq!(
-            log.matches(&format!("--json providers enable {AGENT} --accept\n"))
-                .count(),
+            log.matches(&format!(
+                "--json providers enable {AGENT} --accept --expect-consent Synthetic registry terms.\n"
+            ))
+            .count(),
             1,
             "{log}"
         );

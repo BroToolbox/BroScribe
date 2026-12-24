@@ -3846,30 +3846,30 @@ impl SettingsView {
         }
         let state = self.state.clone();
         let system = self.deps.system.clone();
-        // What each question is about: the model, its name and its licence.
-        let unverified: Vec<(String, Option<String>, String)> = {
-            let catalog = state.read(cx).model_catalog().read(cx);
+        // What the question is about, and the name and licence it shows of
+        // each model.
+        let (asked, unverified): (_, Vec<(Option<String>, String)>) = {
+            let app = state.read(cx);
+            let catalog = app.model_catalog().read(cx);
             let mut rows = required_profile_models(catalog.list()).unwrap_or_default();
             rows.retain(|row| !row.installed());
             // Nothing to ask about a set that can't be downloaded.
             if rows.iter().any(|row| !row.platform_supported) {
                 rows.clear();
             }
-            rows.into_iter()
-                .filter(|row| !row.license_verified)
-                .map(|row| {
-                    let name = catalog.list().registry_name(&row.id).map(str::to_owned);
-                    (row.id.clone(), name, row.license.clone())
-                })
-                .collect()
+            let asked = setup::AskedModels::new(&app.config().profile, &rows);
+            rows.retain(|row| !row.license_verified);
+            let shown = rows.into_iter().map(|row| {
+                let name = catalog.list().registry_name(&row.id).map(str::to_owned);
+                (name, row.license.clone())
+            });
+            (asked, shown.collect())
         };
-        let accepted: Vec<_> = (unverified.iter())
-            .map(|(id, _, license)| (id.clone(), license.clone()))
-            .collect();
+        let asked = (!unverified.is_empty()).then_some(asked);
         let start = move |cx: &mut App| {
             let downloads = state.read(cx).model_downloads().clone();
             downloads.update(cx, |downloads, cx| {
-                downloads.start_speech_profile(state.clone(), &accepted, system.clone(), cx)
+                downloads.start_speech_profile(state.clone(), asked.as_ref(), system.clone(), cx)
             });
         };
         if unverified.is_empty() {
@@ -3882,7 +3882,7 @@ impl SettingsView {
             move |cx| {
                 let warnings: Vec<_> = unverified
                     .iter()
-                    .map(|(_, name, license)| {
+                    .map(|(name, license)| {
                         let name = model_label(i18n::locale(cx), name.as_deref());
                         i18n::fmt(
                             Key::SettingsModelsLicenseWarning,
@@ -7579,6 +7579,8 @@ mod tests {
         // The list changes while the question about Clover's licence is open:
         // another licence, another profile, a set without Clover, no set.
         let current = Config::default().profile.speech_profile_fingerprint();
+        let mut verified = three_missing_models(&current, "C-2", true);
+        verified["models"][2]["license_verified"] = true.into();
         let mut without_clover = three_missing_models(&current, "C-1", true);
         without_clover["profile_models"] = serde_json::json!(["beech"]);
         let unknown = serde_json::json!({
@@ -7591,12 +7593,16 @@ mod tests {
                 "Couldn't download Clover. The model or its license changed",
             ),
             (
-                three_missing_models("another profile", "C-1", true),
-                "Couldn't download Acorn. The model or its license changed",
-            ),
-            (
                 without_clover,
                 "Couldn't download Beech. The model or its license changed",
+            ),
+            (
+                verified,
+                "Couldn't download Clover. The model or its license changed",
+            ),
+            (
+                three_missing_models("another profile", "C-1", true),
+                "Couldn't download Acorn. The model or its license changed",
             ),
             (
                 unknown,
@@ -7618,6 +7624,26 @@ mod tests {
         click(vcx, "transcription-download-all", Role::Button);
         click(vcx, "license-accept", Role::Button);
         refused(vcx, "Not enough free space. 1.5 GB needed, 900 MB free");
+        // The profile changes with its list, and still needs Clover.
+        page.list(vcx, "C-1", true);
+        click(vcx, "transcription-download-all", Role::Button);
+        page.state.update(vcx, |state, cx| {
+            let mut config = state.config().clone();
+            config.profile.asr = "dogwood".into();
+            state.set_config(config, cx);
+        });
+        let asr = page
+            .state
+            .read_with(vcx, |state, _| state.config().profile.clone());
+        page.show(
+            vcx,
+            three_missing_models(&asr.speech_profile_fingerprint(), "C-1", true),
+        );
+        click(vcx, "license-accept", Role::Button);
+        refused(
+            vcx,
+            "Couldn't download Acorn. The model or its license changed",
+        );
     }
 
     #[gpui::test]
@@ -7633,9 +7659,13 @@ mod tests {
             vcx.update(|_, cx| {
                 let downloads = state.read(cx).model_downloads().clone();
                 downloads.update(cx, |downloads, cx| {
-                    let accepted = [("clover".to_owned(), "C-1".to_owned())];
+                    let app = state.read(cx);
+                    let list = app.model_catalog().read(cx).list();
+                    let missing = required_profile_models(list).unwrap();
+                    let asked = setup::AskedModels::new(&app.config().profile, &missing);
                     let system = Arc::new(broscribe_platform::fakes::FakeSystemInfo::default());
-                    assert!(downloads.start_speech_profile(state.clone(), &accepted, system, cx));
+                    let state = state.clone();
+                    assert!(downloads.start_speech_profile(state, Some(&asked), system, cx));
                 });
             });
             while !page.pulled("acorn") {
@@ -7826,7 +7856,8 @@ mod tests {
         click(visual, "provider-enable-embed", Role::Button);
         click(visual, "provider-terms-accept", Role::Button);
         assert!(args_log(root).contains(
-            "providers enable embed --accept --expect-origin https://embedding.example.test"
+            "providers enable embed --accept --expect-consent Embedding terms. \
+             --expect-origin https://embedding.example.test"
         ));
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);

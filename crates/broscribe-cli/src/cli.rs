@@ -1481,6 +1481,10 @@ pub(crate) enum ProvidersCmd {
         /// Require the origin displayed in the consent dialog.
         #[arg(long, requires = "accept")]
         expect_origin: Option<String>,
+        /// Require the consent text displayed in the consent dialog, as
+        /// `providers list` gives it.
+        #[arg(long, value_name = "TEXT", requires = "accept")]
+        expect_consent: Option<String>,
     },
     /// Disable a provider and withdraw its consent.
     Disable { id: String },

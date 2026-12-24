@@ -5098,6 +5098,9 @@ fn run_keys(name: &str) -> [String; 2] {
     [name, &names::normalize_name(name)].map(names::run_key)
 }
 
+/// Words and signs of a text that is compared with the forgotten names.
+const MAX_COMPARED_PARTS: usize = 100;
+
 /// The names and aliases of everyone who was forgotten in a library, as the
 /// digests that name their tombstones.
 pub struct ForgottenNames(HashSet<std::ffi::OsString>);
@@ -5109,7 +5112,8 @@ impl ForgottenNames {
     }
 
     /// Whether `text` holds one of them as whole words, whatever stands
-    /// between and around the words.
+    /// between and around the words. One with more than
+    /// [`MAX_COMPARED_PARTS`] counts as holding one: nobody compares it.
     pub fn held_in(&self, text: &str) -> bool {
         if self.0.is_empty() {
             return false;
@@ -5119,17 +5123,20 @@ impl ForgottenNames {
                 .any(|key| self.0.contains(std::ffi::OsStr::new(&key_digest(&key))))
         };
         // Older tombstones know "Bea Invented Jr." and "@bea" only by their
-        // signs. A name has a limit; the space between its words has none.
+        // signs. A name has so many letters at most; what stands between
+        // them has no limit.
         let parts = names::name_parts(text);
-        parts.iter().enumerate().any(|(i, first)| {
-            let mut size = 0;
-            (parts[i..].iter())
-                .take_while(|part| {
-                    size += text[(*part).clone()].chars().count();
-                    size <= names::NAME_MAX_CHARS
-                })
-                .any(|last| forgotten(&text[first.start..last.end]))
-        })
+        let letters = |part: &str| part.chars().filter(|c| c.is_alphanumeric()).count();
+        parts.len() > MAX_COMPARED_PARTS
+            || parts.iter().enumerate().any(|(i, first)| {
+                let mut size = 0;
+                (parts[i..].iter())
+                    .take_while(|part| {
+                        size += letters(&text[(*part).clone()]);
+                        size <= names::NAME_MAX_CHARS
+                    })
+                    .any(|last| forgotten(&text[first.start..last.end]))
+            })
     }
 }
 

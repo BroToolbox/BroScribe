@@ -9401,6 +9401,35 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
     };
     let request = enable("text_embedding");
     assert!(!request.contains("Juniper"), "{request}");
+    // Nor does the text of Search count for the chat provider that replaced
+    // it while the question was open.
+    let shown = f.json(&["providers", "list"])["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acorn-http")
+        .unwrap()["consent_text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let search = shown.split(" Summaries and templates").next().unwrap();
+    let accept = |text: &str| {
+        let text = format!("--expect-consent={text}");
+        let args = [
+            "--json",
+            "providers",
+            "enable",
+            "acorn-http",
+            "--accept",
+            &text,
+        ];
+        let (code, out, _) = f.run(&args);
+        let config = Config::load(&f.data_dir()).unwrap();
+        let listed = config.provider("acorn-http").unwrap().word_list;
+        (code, out.contains("consent_required"), listed)
+    };
+    assert_eq!(accept(search), (1, true, false));
+    assert_eq!(accept(&shown), (0, false, true));
     assert!(
         enable("llm").contains("Juniper"),
         "the text for chat names it"

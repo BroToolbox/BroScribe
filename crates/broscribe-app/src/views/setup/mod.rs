@@ -483,6 +483,26 @@ enum DownloadStatus {
     Failed(DownloadFailure),
 }
 
+/// What a speech profile lacked when the user was asked about licences.
+#[derive(Clone)]
+pub(crate) struct AskedModels {
+    profile: String,
+    missing: Vec<(String, String, bool)>,
+}
+
+impl AskedModels {
+    pub(crate) fn new(profile: &broscribe_core::config::Profile, missing: &[&ModelRow]) -> Self {
+        Self {
+            profile: profile.speech_profile_fingerprint(),
+            missing: missing.iter().map(|row| Self::model(row)).collect(),
+        }
+    }
+
+    fn model(row: &ModelRow) -> (String, String, bool) {
+        (row.id.clone(), row.license.clone(), row.license_verified)
+    }
+}
+
 /// Lives in AppState so setup, the main window and Settings can outlive each other.
 #[derive(Default)]
 pub(crate) struct ModelDownloads {
@@ -713,8 +733,11 @@ impl ModelDownloads {
 
     fn set_status(&mut self, status: DownloadStatus, cx: &mut Context<Self>) {
         if self.status != status {
-            let refused = matches!(status, DownloadStatus::Failed(_));
-            if !self.running() && (refused || matches!(status, DownloadStatus::Running { .. })) {
+            let starts = matches!(
+                status,
+                DownloadStatus::Running { .. } | DownloadStatus::Failed(_)
+            );
+            if !self.running() && starts {
                 self.started_at = Some(broscribe_core::schema::now());
             }
             self.expires_at = matches!(status, DownloadStatus::Done(_) | DownloadStatus::Cancelled)
@@ -781,13 +804,14 @@ impl ModelDownloads {
     }
 
     /// Downloads what the active speech profile lacks, for Setup and Settings
-    /// alike. `accepted`: each model whose unverified licence the user just
-    /// accepted, with that licence. What stands in the way is shown as the
-    /// download's failure, before the first model.
+    /// alike. `asked`: what the user saw when they accepted the unverified
+    /// licences in it; anything else now is not what they accepted. What
+    /// stands in the way is shown as the download's failure, before the first
+    /// model.
     pub(crate) fn start_speech_profile(
         &mut self,
         state: Entity<AppState>,
-        accepted: &[(String, String)],
+        asked: Option<&AskedModels>,
         system: Arc<dyn SystemInfo>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -803,13 +827,14 @@ impl ModelDownloads {
             Err(error) => (Vec::new(), Some(DownloadFailure::Profile(error))),
         };
         let missing: Vec<_> = rows.iter().filter(|row| !row.installed()).collect();
-        // Whatever the user was asked about is still in the set.
+        let fingerprint = profile.speech_profile_fingerprint();
         let current = catalog.list_matches_profile(profile)
-            && (accepted.iter()).all(|(id, _)| missing.iter().any(|row| row.id == *id));
+            && asked.is_none_or(|a| a.profile == fingerprint && a.missing.len() == missing.len());
         let refused = unknown.or_else(|| {
             missing.iter().find_map(|row| {
-                let accepted = row.license_verified
-                    || (accepted.iter()).any(|(id, text)| *id == row.id && *text == row.license);
+                let accepted = asked.map_or(row.license_verified, |asked| {
+                    asked.missing.contains(&AskedModels::model(row))
+                });
                 let code = match row.platform_supported {
                     false => "unsupported",
                     true if !current || !accepted => "models_changed",
@@ -830,9 +855,7 @@ impl ModelDownloads {
                 refuse(first.as_deref(), "disk_low", why)
             })
         };
-        let purpose = DownloadPurpose::SpeechProfile {
-            fingerprint: profile.speech_profile_fingerprint(),
-        };
+        let purpose = DownloadPurpose::SpeechProfile { fingerprint };
         let models = (rows.iter())
             .map(|row| DownloadModel {
                 accepted_license: (!row.license_verified).then(|| row.license.clone()),
@@ -898,13 +921,16 @@ impl ModelDownloads {
             for model in models.into_iter().filter(|row| !row.installed) {
                 // The set belongs to the profile it was started for. Another
                 // program can have saved another one.
-                let dir = data_dir.clone();
-                let saved = (cx.background_executor())
-                    .spawn(async move { Config::load_effective(&dir) })
-                    .await;
-                let left = matches!((&purpose, saved),
-                    (DownloadPurpose::SpeechProfile { fingerprint }, Ok((now, _)))
-                        if now.profile.speech_profile_fingerprint() != *fingerprint);
+                let mut left = false;
+                if let DownloadPurpose::SpeechProfile { fingerprint } = &purpose {
+                    let dir = data_dir.clone();
+                    left = (cx.background_executor())
+                        .spawn(async move { Config::load_effective(&dir) })
+                        .await
+                        .is_ok_and(|(now, _)| {
+                            now.profile.speech_profile_fingerprint() != *fingerprint
+                        });
+                }
                 if left || stop.load(Ordering::SeqCst) {
                     end = DownloadStatus::Cancelled;
                     break;
@@ -4707,7 +4733,7 @@ impl SetupAssistant {
         }
         let (state, system) = (self.state.clone(), self.deps.system.clone());
         self.download(cx).clone().update(cx, |downloads, cx| {
-            downloads.start_speech_profile(state, &[], system, cx)
+            downloads.start_speech_profile(state, None, system, cx)
         })
     }
 
@@ -4720,10 +4746,7 @@ impl SetupAssistant {
             return false;
         }
         let state = self.state.clone();
-        self.download(cx).clone().update(cx, |downloads, cx| {
-            let purpose = DownloadPurpose::LinuxOcr;
-            downloads.start(state, purpose, vec![model], None, || None, cx)
-        })
+        (self.download(cx).clone()).update(cx, |downloads, cx| downloads.retry_linux_ocr(state, cx))
     }
 
     fn low_disk(&self, needed: u64) -> bool {
@@ -7850,7 +7873,7 @@ mod tests {
         cx.run_until_parked();
         let log = args_log(dir.path());
         assert_eq!(
-            log.matches(&format!("--json providers enable {AGENT} --accept\n"))
+            log.matches(&format!("--json providers enable {AGENT} --accept "))
                 .count(),
             1,
             "{log}"

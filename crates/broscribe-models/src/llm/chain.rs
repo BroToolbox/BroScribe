@@ -55,7 +55,32 @@ pub fn complete_with_fallback<T>(
     scope: &RequestScope<'_>,
     check: impl Fn(&Value) -> Verdict<T>,
 ) -> Result<ChainOutput<T>> {
-    complete_chain(providers, prompt, schema, timeout, None, scope, check)
+    let mut failed = Vec::new();
+    complete_or_note(
+        providers,
+        prompt,
+        schema,
+        timeout,
+        scope,
+        &mut failed,
+        check,
+    )
+}
+
+/// [`complete_with_fallback`] that leaves the calls in `failed` when no
+/// provider gave a usable reply.
+pub fn complete_or_note<T>(
+    providers: &[&dyn LlmProvider],
+    prompt: &str,
+    schema: &Value,
+    timeout: Duration,
+    scope: &RequestScope<'_>,
+    failed: &mut Vec<Attempt>,
+    check: impl Fn(&Value) -> Verdict<T>,
+) -> Result<ChainOutput<T>> {
+    complete_chain(
+        providers, prompt, schema, timeout, None, scope, failed, check,
+    )
 }
 
 /// Applies one absolute deadline to all provider calls and retries in the stage.
@@ -75,10 +100,12 @@ pub fn complete_with_fallback_until<T>(
         timeout,
         Some(deadline),
         scope,
+        &mut Vec::new(),
         check,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_chain<T>(
     providers: &[&dyn LlmProvider],
     prompt: &str,
@@ -86,6 +113,7 @@ fn complete_chain<T>(
     timeout: Duration,
     deadline: Option<Instant>,
     scope: &RequestScope<'_>,
+    failed: &mut Vec<Attempt>,
     check: impl Fn(&Value) -> Verdict<T>,
 ) -> Result<ChainOutput<T>> {
     if providers.is_empty() {
@@ -163,6 +191,7 @@ fn complete_chain<T>(
         .iter()
         .map(|a| format!("{}: {}", a.provider, a.outcome))
         .collect();
+    failed.extend(attempts);
     Err(Error::Inference(format!(
         "no provider produced a usable reply ({})",
         summary.join("; ")

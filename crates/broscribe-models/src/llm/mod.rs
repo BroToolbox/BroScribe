@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::execution::ExecutionContext;
 
 pub use agent_cli::{AgentCliProvider, check_consent};
-pub use chain::{Attempt, ChainOutput, Verdict, complete_with_fallback};
+pub use chain::{Attempt, ChainOutput, Verdict, complete_or_note, complete_with_fallback};
 pub use detect::{Availability, Detection, SearchPaths, detect};
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeLlm;
@@ -64,8 +64,8 @@ pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     /// Model requested for this provider's calls, if any (`None`: the CLI's default).
     fn model(&self) -> Option<&str>;
-    /// Whether its requests may carry the Word list, so that its replies can
-    /// hold what only that list says.
+    /// Whether its last request may have carried the Word list, so that the
+    /// reply can hold what only that list says.
     fn word_list(&self) -> bool {
         false
     }
@@ -82,6 +82,7 @@ pub trait LlmProvider: Send + Sync {
         scope: &RequestScope<'_>,
     ) -> Result<Completion> {
         scope.check_cancelled()?;
+        scope.check_notes(self.word_list())?;
         let reply = self.complete_json(prompt, schema, timeout);
         scope.check_cancelled()?;
         reply
