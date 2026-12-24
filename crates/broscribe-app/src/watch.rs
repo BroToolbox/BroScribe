@@ -249,7 +249,11 @@ impl AppState {
         // Queue one wake-up while any accumulated changes await the main thread.
         let (wake, mut woken) = mpsc::unbounded::<()>();
 
-        let callback = |classify: Box<dyn Fn(&mut Changes, &[PathBuf]) + Send>| -> ChangeCallback {
+        fn make_callback(
+            pending: &Pending,
+            wake: &mpsc::UnboundedSender<()>,
+            classify: impl Fn(&mut Changes, &[PathBuf]) + Send + 'static,
+        ) -> ChangeCallback {
             let sink = pending.clone();
             let wake = wake.clone();
             Box::new(move |batch: Vec<PathBuf>| {
@@ -260,14 +264,16 @@ impl AppState {
                     let _ = wake.unbounded_send(());
                 }
             })
-        };
+        }
 
         let mut handles = Vec::new();
         {
             let paths = LibraryPaths::new(&root);
             handles.push(watcher.watch(
                 &root,
-                callback(Box::new(move |changes, batch| paths.add_to(changes, batch))),
+                make_callback(&pending, &wake, move |changes, batch| {
+                    paths.add_to(changes, batch)
+                }),
             )?);
         }
 
@@ -276,9 +282,9 @@ impl AppState {
             let data_paths = DataDirPaths::new(&data_dir);
             match watcher.watch(
                 &data_dir,
-                callback(Box::new(move |changes, batch| {
+                make_callback(&pending, &wake, move |changes, batch| {
                     data_paths.add_to(changes, batch)
-                })),
+                }),
             ) {
                 Ok(handle) => {
                     handles.push(handle);
@@ -297,9 +303,9 @@ impl AppState {
             let cleanup_paths = DataDirPaths::cleanup_only(&dir);
             if let Ok(handle) = watcher.watch(
                 &dir,
-                callback(Box::new(move |changes, batch| {
+                make_callback(&pending, &wake, move |changes, batch| {
                     cleanup_paths.add_to(changes, batch)
-                })),
+                }),
             ) {
                 handles.push(handle);
             }

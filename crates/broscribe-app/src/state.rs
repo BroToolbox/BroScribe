@@ -2329,7 +2329,7 @@ impl AppState {
                     fraction: progress.fraction,
                     failure_attempt: progress.failure_attempt.clone(),
                     message: progress.message.clone(),
-                    retention_stop: progress.retention_stop.clone(),
+                    retention_stop: progress.retention_stop.as_deref().cloned(),
                 },
                 JobSource::Daemon,
             )

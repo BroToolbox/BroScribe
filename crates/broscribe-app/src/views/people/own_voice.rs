@@ -63,18 +63,18 @@ fn meeting_voices(meeting: &Meeting) -> MeetingVoices {
     }
 }
 
+type CachedMeetingOptions = (
+    crate::i18n::Locale,
+    chrono::NaiveDate,
+    std::sync::Arc<[crate::ui::select::OptionItem]>,
+);
+
 pub(super) struct VoiceFromMeeting {
     person: PersonId,
     meetings: Option<Vec<ActionMeeting>>,
     /// Cached localized picker options for `meetings`, keyed by `(Locale, local date)`
     /// so re-renders never reformat dates while midnight rollovers invalidate "Today"/"Yesterday".
-    meeting_options: std::cell::RefCell<
-        Option<(
-            crate::i18n::Locale,
-            chrono::NaiveDate,
-            std::sync::Arc<[crate::ui::select::OptionItem]>,
-        )>,
-    >,
+    meeting_options: std::cell::RefCell<Option<CachedMeetingOptions>>,
     selected: Option<MeetingVoices>,
     meeting_id: Option<MeetingId>,
     choice: Option<usize>,

@@ -1239,7 +1239,7 @@ pub struct JobProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_stop: Option<broscribe_core::retention::StopReason>,
+    pub retention_stop: Option<Box<broscribe_core::retention::StopReason>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
