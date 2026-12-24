@@ -789,8 +789,9 @@ fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Re
 
 /// `library disk-usage`: the library's bytes by kind and the models folder,
 /// each with the free space of its own volume. Separate volumes are never
-/// summed into one free-space figure.
-pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
+/// summed into one free-space figure. `meetings` adds the ten whose audio
+/// takes the most space.
+pub(super) fn disk_usage(ctx: &mut Ctx<'_>, meetings: bool) -> Result<()> {
     let config = ctx.config()?;
     let (path, _) = ctx.library_path(&config);
     let models = broscribe_models::ModelStore::new(ctx.data_dir())
@@ -822,21 +823,34 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
     // Unknown counts as separate: never one denominator for two volumes.
     let models_same_volume = broscribe_platform::same_volume(&path, &models).unwrap_or(false);
     let library_total_bytes = breakdown.library_total_bytes();
+    let largest = if meetings {
+        broscribe_core::index::Index::largest_meetings_at(
+            &path,
+            &breakdown.meeting_audio,
+            &broscribe_platform::release_layout::is_reparse,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut report = json!({
+        "library": path,
+        "library_bytes": breakdown.all_bytes,
+        "free_bytes": free_bytes,
+        "audio_bytes": breakdown.audio_bytes,
+        "transcripts_bytes": breakdown.transcripts_bytes,
+        "other_bytes": breakdown.other_bytes(),
+        "library_total_bytes": library_total_bytes,
+        "library_free_bytes": free_bytes,
+        "models": models,
+        "models_bytes": models_bytes,
+        "models_free_bytes": models_free_bytes,
+        "models_same_volume": models_same_volume,
+    });
+    if meetings {
+        report["largest_meetings"] = json!(largest);
+    }
     ctx.emit(
-        json!({
-            "library": path,
-            "library_bytes": breakdown.all_bytes,
-            "free_bytes": free_bytes,
-            "audio_bytes": breakdown.audio_bytes,
-            "transcripts_bytes": breakdown.transcripts_bytes,
-            "other_bytes": breakdown.other_bytes(),
-            "library_total_bytes": library_total_bytes,
-            "library_free_bytes": free_bytes,
-            "models": models,
-            "models_bytes": models_bytes,
-            "models_free_bytes": models_free_bytes,
-            "models_same_volume": models_same_volume,
-        }),
+        report,
         |out| {
             writeln!(
                 out,
@@ -846,13 +860,24 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
                 breakdown.other_bytes(),
             )?;
             if models_same_volume {
-                writeln!(out, "{models_bytes} bytes of models on the same disk.")
+                writeln!(out, "{models_bytes} bytes of models on the same disk.")?;
             } else {
                 writeln!(
                     out,
                     "{models_bytes} bytes of models on another disk, {models_free_bytes} bytes free there."
-                )
+                )?;
             }
+            for meeting in &largest {
+                writeln!(
+                    out,
+                    "{} bytes of audio: {}  {}  {}",
+                    meeting.audio_bytes,
+                    meeting.id,
+                    meeting.started_at.format("%Y-%m-%d"),
+                    super::read::plain_title(meeting.title.as_deref()),
+                )?;
+            }
+            Ok(())
         },
     )
 }
@@ -1154,6 +1179,9 @@ mod tests {
         write("2026/03/m-0000aa/meeting.json", 200);
         write("2026/03/m-0000aa/transcript.md", 30);
         write(".index/index.sqlite", 400);
+        // Only a text: it takes no room for audio.
+        write("2026/03/m-0000bb/meeting.json", 0);
+        write("2026/04/m-0000cc/tracks/system.flac", 2000);
         // People records and non-month folders under a year are not transcripts.
         write("people/p-000001/person.md", 50);
         write("people/p-000001/voiceprints.json", 60);
@@ -1163,12 +1191,20 @@ mod tests {
         let models = root.join("models");
         let never = &mut || Ok(());
         let breakdown = library_breakdown(&root, &models, never).unwrap();
-        assert_eq!(breakdown.all_bytes, 6769);
-        assert_eq!(breakdown.audio_bytes, 1010);
+        assert_eq!(breakdown.all_bytes, 8769);
+        assert_eq!(breakdown.audio_bytes, 3010);
+        // A meeting counts the audio of its subfolders.
+        let mut by_meeting = breakdown.meeting_audio.clone();
+        by_meeting.sort();
+        assert_eq!(
+            by_meeting,
+            [("2026/03/m-0000aa", 1010), ("2026/04/m-0000cc", 2000)]
+                .map(|(dir, bytes)| (dir.into(), bytes))
+        );
         assert_eq!(breakdown.transcripts_bytes, 630);
         assert_eq!(breakdown.nested_models_bytes, 5000);
         assert!(breakdown.models_nested);
-        assert_eq!(breakdown.library_total_bytes(), 1769);
+        assert_eq!(breakdown.library_total_bytes(), 3769);
         assert_eq!(breakdown.other_bytes(), 129);
         assert_eq!(
             breakdown.audio_bytes + breakdown.transcripts_bytes + breakdown.other_bytes(),

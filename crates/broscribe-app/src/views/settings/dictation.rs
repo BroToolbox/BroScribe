@@ -868,6 +868,29 @@ impl SettingsView {
             }))
     }
 
+    /// A dictation switch with its title and note, shown as `on`. The ids come
+    /// from `id`; the notice belongs to the card.
+    fn dictation_switch_row(
+        &self,
+        id: &'static str,
+        control: &'static str,
+        (title, note): (Key, SharedString),
+        (on, disabled): (bool, bool),
+        apply: impl Fn(&mut DictationConfig, bool) + Send + Sync + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let switch = Switch::new(format!("{id}-switch"));
+        switch_setting(
+            format!("{id}-title"),
+            format!("{id}-state"),
+            i18n::t(title, cx),
+            (format!("{id}-note"), note),
+            on,
+            self.dictation_switch(switch, control, on, disabled, apply, cx),
+            cx,
+        )
+    }
+
     fn render_dictation_sound(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let config = self.state.read(cx).config().dictation.clone();
@@ -956,23 +979,15 @@ impl SettingsView {
                 },
                 cx,
             )))
-            .child(settings_card_row(true, cx).child(switch_setting(
-                "settings-dictation-mute-title",
-                "settings-dictation-mute-state",
-                i18n::t_in(locale, Key::SettingsDictationMuteTitle),
+            .child(settings_card_row(true, cx).child(self.dictation_switch_row(
+                "settings-dictation-mute",
+                SOUND,
                 (
-                    "settings-dictation-mute-note",
-                    i18n::t_in(locale, Key::SettingsDictationMuteNote),
+                    Key::SettingsDictationMuteTitle,
+                    i18n::t_in(locale, Key::SettingsDictationMuteNote).into(),
                 ),
-                config.mute_system,
-                self.dictation_switch(
-                    Switch::new("settings-dictation-mute-switch"),
-                    SOUND,
-                    config.mute_system,
-                    false,
-                    |c, on| c.mute_system = on,
-                    cx,
-                ),
+                (config.mute_system, false),
+                |c, on| c.mute_system = on,
                 cx,
             )));
         settings_section(
@@ -1154,25 +1169,19 @@ impl SettingsView {
     fn render_dictation_text(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let config = self.state.read(cx).config().dictation.clone();
-        let card = settings_card(cx).child(settings_card_row(false, cx).child(switch_setting(
-            "settings-dictation-hesitations-title",
-            "settings-dictation-hesitations-state",
-            i18n::t_in(locale, Key::SettingsDictationHesitationsTitle),
-            (
-                "settings-dictation-hesitations-note",
-                i18n::t_in(locale, Key::SettingsDictationHesitationsNote),
-            ),
-            config.remove_hesitations,
-            self.dictation_switch(
-                Switch::new("settings-dictation-hesitations-switch"),
+        let card = settings_card(cx).child(settings_card_row(false, cx).child(
+            self.dictation_switch_row(
+                "settings-dictation-hesitations",
                 TEXT,
-                config.remove_hesitations,
-                false,
+                (
+                    Key::SettingsDictationHesitationsTitle,
+                    i18n::t_in(locale, Key::SettingsDictationHesitationsNote).into(),
+                ),
+                (config.remove_hesitations, false),
                 |c, on| c.remove_hesitations = on,
                 cx,
             ),
-            cx,
-        )));
+        ));
         settings_section(
             "settings-dictation-text-heading",
             i18n::t_in(locale, Key::SettingsDictationTextHeading),
@@ -1243,61 +1252,37 @@ impl SettingsView {
                     cx,
                 )),
             )
-            .child(settings_card_row(true, cx).child(switch_setting(
-                "settings-dictation-keep-clipboard-title",
-                "settings-dictation-keep-clipboard-state",
-                i18n::t_in(locale, Key::SettingsDictationKeepClipboardTitle),
+            .child(settings_card_row(true, cx).child(self.dictation_switch_row(
+                "settings-dictation-keep-clipboard",
+                OUTPUT,
                 (
-                    "settings-dictation-keep-clipboard-note",
+                    Key::SettingsDictationKeepClipboardTitle,
                     only_when_pasting(Key::SettingsDictationKeepClipboardNote),
                 ),
-                config.keep_clipboard,
-                self.dictation_switch(
-                    Switch::new("settings-dictation-keep-clipboard-switch"),
-                    OUTPUT,
-                    config.keep_clipboard,
-                    !paste,
-                    |c, on| c.keep_clipboard = on,
-                    cx,
-                ),
+                (config.keep_clipboard, !paste),
+                |c, on| c.keep_clipboard = on,
                 cx,
             )))
-            .child(settings_card_row(true, cx).child(switch_setting(
-                "settings-dictation-space-title",
-                "settings-dictation-space-state",
-                i18n::t_in(locale, Key::SettingsDictationSpaceTitle),
+            .child(settings_card_row(true, cx).child(self.dictation_switch_row(
+                "settings-dictation-space",
+                OUTPUT,
                 (
-                    "settings-dictation-space-note",
+                    Key::SettingsDictationSpaceTitle,
                     only_when_pasting(Key::SettingsDictationSpaceNote),
                 ),
-                config.trailing_space,
-                self.dictation_switch(
-                    Switch::new("settings-dictation-space-switch"),
-                    OUTPUT,
-                    config.trailing_space,
-                    !paste,
-                    |c, on| c.trailing_space = on,
-                    cx,
-                ),
+                (config.trailing_space, !paste),
+                |c, on| c.trailing_space = on,
                 cx,
             )))
-            .child(settings_card_row(true, cx).child(switch_setting(
-                "settings-dictation-enter-title",
-                "settings-dictation-enter-state",
-                i18n::t_in(locale, Key::SettingsDictationEnterTitle),
+            .child(settings_card_row(true, cx).child(self.dictation_switch_row(
+                "settings-dictation-enter",
+                OUTPUT,
                 (
-                    "settings-dictation-enter-note",
+                    Key::SettingsDictationEnterTitle,
                     only_when_pasting(Key::SettingsDictationEnterNote),
                 ),
-                config.press_enter && paste,
-                self.dictation_switch(
-                    Switch::new("settings-dictation-enter-switch"),
-                    OUTPUT,
-                    config.press_enter && paste,
-                    !paste,
-                    |c, on| c.press_enter = on,
-                    cx,
-                ),
+                (config.press_enter && paste, !paste),
+                |c, on| c.press_enter = on,
                 cx,
             )));
         settings_section(

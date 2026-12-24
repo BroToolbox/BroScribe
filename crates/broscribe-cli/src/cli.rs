@@ -559,7 +559,11 @@ pub(crate) enum LibraryCmd {
     /// List tags and their meeting counts and apps used in the library.
     Filters,
     /// Measure library size and free space on its disk.
-    DiskUsage,
+    DiskUsage {
+        /// Also name the ten meetings whose audio takes the most space.
+        #[arg(long)]
+        meetings: bool,
+    },
     /// Read-only integrity check: index repairs pending, unfinished
     /// deletions and discards, unpublished meeting folders, unusable voice
     /// samples and unreadable files. Identifiers and counts only, never
@@ -1378,11 +1382,6 @@ pub(crate) enum AppCmd {
     },
     /// Show BroScribe in the macOS menu bar.
     StatusItem {
-        #[arg(value_enum)]
-        state: SwitchArg,
-    },
-    /// Show recording controls in compact mode.
-    PanelCompact {
         #[arg(value_enum)]
         state: SwitchArg,
     },
@@ -3517,7 +3516,8 @@ pub(crate) struct SetupArgs {
     /// Model profile.
     #[arg(long)]
     pub profile: Option<String>,
-    /// Recognition hint words, one per line.
+    /// Recognition hint words, one per line, without control characters such
+    /// as tabs.
     #[arg(long, value_name = "FILE")]
     pub words_file: Option<PathBuf>,
     /// Contacts to seed people from (CSV or vCard; names and e-mails only).

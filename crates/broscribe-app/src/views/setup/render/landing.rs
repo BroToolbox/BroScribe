@@ -410,6 +410,7 @@ impl SetupAssistant {
         };
         let config = self.state.read(cx).config();
         kit::inset_box(id, cx)
+            .max_w_full()
             .role(Role::Group)
             .aria_label(title)
             .child(crate::ui::heading(format!("{id}-title"), title))

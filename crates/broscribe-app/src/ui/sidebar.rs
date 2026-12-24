@@ -18,10 +18,12 @@ use crate::ui::brand;
 use crate::ui::chrome;
 use crate::ui::icons;
 use crate::ui::kit::{self, Button, InSet as _, SetSize as _};
+use crate::ui::select::Picker;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{MainWindow, heading, text_line};
 use crate::views::activity::{ActivitySummary, summary as activity_summary, summary_text_in};
 use crate::views::import_sheet::ImportRuns;
+use crate::views::settings;
 use crate::views::setup;
 
 pub(super) const SIDEBAR_FULL_WIDTH: Rems = rems(14.5);
@@ -896,6 +898,23 @@ pub(super) fn render_settings_sidebar(
         toggle_button,
         cx,
     );
+    let search = (!rail).then(|| {
+        let label = i18n::t_in(locale, Key::SettingsSearch);
+        // The picker fills its parent, so its height comes from here.
+        div().flex_none().w_full().child(
+            Picker::shared(
+                "settings-search",
+                label,
+                settings::search_options(locale),
+                "",
+                cx,
+                |this: &mut MainWindow, result, window, cx| {
+                    this.open_settings_result(result, window, cx)
+                },
+            )
+            .placeholder(label),
+        )
+    });
     let list_focused = props.list_focus.is_focused(window);
     let on_select_key = props.on_select_page.clone();
     let list_scroll = props.list_scroll.clone();
@@ -1073,6 +1092,7 @@ pub(super) fn render_settings_sidebar(
         .pb(kit::SPACE_2)
         .when(!mac_sidebar_drag, |el| el.pt(kit::SPACE_2))
         .child(brand_header)
+        .children(search)
         .child(pages_owner)
         .child(section_divider("settings-sidebar-footer-divider", None, cx))
         .child(back_button)

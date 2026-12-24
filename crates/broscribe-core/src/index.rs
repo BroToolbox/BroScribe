@@ -73,10 +73,10 @@ pub use page::{
 };
 pub use schema::INDEX_SCHEMA_VERSION;
 pub use search::{
-    ActionMeeting, CatalogCursor, CatalogPage, MeetingHit, MeetingOrder, MeetingParticipant,
-    MeetingRowDetails, MetadataMatch, PendingWindow, PersonMeetingCandidate, PersonRelation,
-    PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode, SearchQuery,
-    SharedMeeting, fts_query,
+    ActionMeeting, CatalogCursor, CatalogPage, MeetingAudioUse, MeetingHit, MeetingOrder,
+    MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindow, PersonMeetingCandidate,
+    PersonRelation, PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode,
+    SearchQuery, SharedMeeting, fts_query,
 };
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
@@ -2364,8 +2364,13 @@ pub(crate) fn clear_pending(lib_root: &Path, items: &BTreeSet<IndexItem>) -> Res
 
 /// `dir` relative to the library root, with `/` separators.
 fn rel_dir(lib: &Library, dir: &Path) -> String {
-    let rel = dir.strip_prefix(lib.root()).unwrap_or(dir);
-    rel.components()
+    slashed(dir.strip_prefix(lib.root()).unwrap_or(dir))
+}
+
+/// A path under the library root as the index stores it.
+fn slashed(relative: &Path) -> String {
+    relative
+        .components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")

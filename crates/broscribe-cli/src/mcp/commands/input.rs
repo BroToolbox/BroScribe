@@ -23,7 +23,6 @@ pub(super) fn session(id: String) -> SessionArg {
 pub(super) enum AppSetting {
     OpenAtLogin,
     StatusItem,
-    PanelCompact,
     HideControlsFromScreenSharing,
     LiveIdentity,
     UncalibratedMeSuggestions,
@@ -44,9 +43,6 @@ impl AppSetting {
             },
             Self::StatusItem => Command::App {
                 action: AppCmd::StatusItem { state },
-            },
-            Self::PanelCompact => Command::App {
-                action: AppCmd::PanelCompact { state },
             },
             Self::HideControlsFromScreenSharing => Command::App {
                 action: AppCmd::HideControlsFromScreenSharing { state },

@@ -2546,11 +2546,10 @@ impl MeetingView {
     /// The result of Replace all, with an offer to help the next transcription.
     pub(super) fn replace_status(&self, cx: &Context<Self>) -> Option<Div> {
         let status = self.edit_line(&EditTarget::Replace, "meeting-replace-status", cx)?;
-        // Setup reads a line that starts with "#" as a comment.
         let word = self.replaced_word().filter(|word| {
             let folded = word.to_lowercase();
             let saved = &self.state.read(cx).config().hotwords;
-            !word.starts_with('#') && !saved.iter().any(|w| w.trim().to_lowercase() == folded)
+            !saved.iter().any(|w| w.trim().to_lowercase() == folded)
         });
         Some(
             div()
@@ -2591,18 +2590,13 @@ impl MeetingView {
     }
 
     fn add_replaced_word(&mut self, word: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(save) = crate::views::setup::save_word_list(&self.state, &word, cx) else {
-            return;
-        };
+        let save = crate::views::settings::add_words(&self.state, vec![word.clone()], cx);
         self.detail_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |this, cx| {
-                crate::ui::reload_config(&this.state, cx);
                 let notice = match result {
-                    Ok(saved) if saved["words_added"] == 1 => {
-                        Notice::Done(Key::SettingsSpeechWordSaved)
-                    }
+                    Ok(1) => Notice::Done(Key::SettingsSpeechWordSaved),
                     // It was already there, and the offer goes.
                     Ok(_) => return,
                     Err(_) => Notice::Failure(Key::SettingsSpeechWordSaveFailed),

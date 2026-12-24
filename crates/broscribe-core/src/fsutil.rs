@@ -631,7 +631,7 @@ pub fn directory_bytes(path: &Path) -> std::io::Result<u64> {
 
 /// Library files by kind, from one walk that skips links reported by `skip_link`
 /// (avoiding cycles; may traverse nested directories on the same filesystem).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LibraryBreakdown {
     /// Every file under the library root (the pre-breakdown `library_bytes`).
     pub all_bytes: u64,
@@ -643,6 +643,9 @@ pub struct LibraryBreakdown {
     pub nested_models_bytes: u64,
     /// The models folder is inside the library: the walk counted it.
     pub models_nested: bool,
+    /// Each folder in a month folder that holds audio, from the library root,
+    /// with its bytes. A recording kept outside the library counts nothing.
+    pub meeting_audio: Vec<(PathBuf, u64)>,
 }
 
 impl LibraryBreakdown {
@@ -708,8 +711,9 @@ pub fn library_breakdown(
         } else {
             BreakdownArea::Root
         },
+        None,
     )];
-    while let Some((dir, area)) = dirs.pop() {
+    while let Some((dir, area, meeting)) = dirs.pop() {
         cancelled()?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -758,7 +762,16 @@ pub fn library_breakdown(
                         | BreakdownArea::Other => area,
                     }
                 };
-                dirs.push((path, child));
+                let mut meeting = meeting;
+                if meeting.is_none()
+                    && area == BreakdownArea::Meetings
+                    && child == BreakdownArea::Meetings
+                {
+                    meeting = Some(out.meeting_audio.len());
+                    let relative = path.strip_prefix(&root).unwrap_or(&path);
+                    out.meeting_audio.push((relative.to_owned(), 0));
+                }
+                dirs.push((path, child, meeting));
                 continue;
             }
             if !meta.is_file() {
@@ -779,6 +792,10 @@ pub fn library_breakdown(
             {
                 &mut out.transcripts_bytes
             } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                if let Some(ix) = meeting {
+                    let (_, audio) = &mut out.meeting_audio[ix];
+                    *audio = audio.saturating_add(bytes);
+                }
                 &mut out.audio_bytes
             } else {
                 continue;
@@ -786,6 +803,7 @@ pub fn library_breakdown(
             *slot = slot.saturating_add(bytes);
         }
     }
+    out.meeting_audio.retain(|(_, audio)| *audio > 0);
     Ok(out)
 }
 

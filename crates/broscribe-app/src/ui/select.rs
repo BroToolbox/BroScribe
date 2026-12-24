@@ -156,6 +156,14 @@ impl Options {
             .filter(|item| item.matches(&folded))
             .cloned()
             .collect();
+        // Enter takes the first row: the title that was typed, then the code,
+        // then the titles that contain it, before what only the other words of
+        // a row match.
+        self.shown.sort_by_cached_key(|item| {
+            let label = folded_name(&item.label);
+            let coded = !code.is_empty() && item.value.eq_ignore_ascii_case(code);
+            (label != folded, !coded, !label.contains(&folded))
+        });
         if self.language_codes
             && let Some(canonical) = canonical_language_code(code)
             && !self
@@ -859,6 +867,47 @@ mod tests {
         visual.simulate_keystrokes("enter");
         assert_eq!(view.read_with(visual, |view, _| view.0.clone()), "yue-Hant");
         assert_eq!(inspect(visual).1.as_deref(), Some("yue-Hant"));
+    }
+
+    /// "lt" is also in "Malti · Maltese", which comes later in the list.
+    #[gpui::test]
+    fn a_typed_code_comes_before_a_title_that_contains_it(cx: &mut gpui::TestAppContext) {
+        use crate::i18n::Locale;
+        use gpui::Render;
+        struct Probe(String);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                Picker::new(
+                    "test-translate",
+                    "Translate dictation",
+                    language_options(&[], "", Locale::EnUs),
+                    &self.0,
+                    cx,
+                    |this, value, _, cx| {
+                        this.0 = value.to_owned();
+                        cx.notify();
+                    },
+                )
+            }
+        }
+        cx.update(crate::ui::theme::init);
+        let (view, visual) = cx.add_window_view(|_, _| Probe(String::new()));
+        visual.simulate_click(
+            gpui::point(gpui::px(40.), gpui::px(12.)),
+            Default::default(),
+        );
+        visual.simulate_input("lt");
+        visual.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(visual, |view, _| view.0.clone()), "lt");
+
+        for locale in Locale::ALL {
+            let all = language_options(&[], "", locale);
+            let mut options = Options::new(all, false, "Language".into(), locale);
+            for (code, _) in LANGUAGE_NAMES {
+                options.search(&code.to_uppercase());
+                assert_eq!(options.shown[0].value, *code, "{locale:?}");
+            }
+        }
     }
 
     /// Round 15 (K6): the toolkit's dropdown list gave its rows no names

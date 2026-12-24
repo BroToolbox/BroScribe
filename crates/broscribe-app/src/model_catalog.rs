@@ -911,7 +911,8 @@ pub(crate) struct ModelCatalog {
     /// any `ModelCatalog` method (prevents GPUI double-update panics).
     state: WeakEntity<AppState>,
 
-    list: ModelsList,
+    /// Shared, so a page draws from it without copying the catalogue.
+    list: Rc<ModelsList>,
     loading: bool,
     loaded: bool,
     error: Option<CliError>,
@@ -956,7 +957,7 @@ impl ModelCatalog {
             model_downloads,
             activity,
             state,
-            list: ModelsList::default(),
+            list: Rc::default(),
             loading: false,
             loaded: false,
             error: None,
@@ -988,6 +989,10 @@ impl ModelCatalog {
 
     pub(crate) fn list(&self) -> &ModelsList {
         &self.list
+    }
+
+    pub(crate) fn shared_list(&self) -> Rc<ModelsList> {
+        Rc::clone(&self.list)
     }
 
     pub(crate) fn loading(&self) -> bool {
@@ -1247,14 +1252,14 @@ impl ModelCatalog {
                             if snapshot_changed {
                                 this.invalidate_doctor(cx);
                             }
-                            this.list = next;
+                            this.list = Rc::new(next);
                             this.list_profile_seq = started_profile_seq;
                             this.error = None;
                             this.revision = this.revision.wrapping_add(1);
                             this.reconcile_asr_test_after_refresh(cx);
                             let snapshot = this.list.clone();
                             for tx in ready {
-                                let _ = tx.send(Ok(snapshot.clone()));
+                                let _ = tx.send(Ok(ModelsList::clone(&snapshot)));
                             }
                         }
                         Err(e) => {
@@ -1464,7 +1469,11 @@ impl ModelCatalog {
         self.pulls.insert(id.clone(), state.clone());
         if state == PullState::Done {
             self.invalidate_doctor(cx);
-            if let Some(row) = self.list.rows.iter_mut().find(|row| row.id == id) {
+            if let Some(row) = Rc::make_mut(&mut self.list)
+                .rows
+                .iter_mut()
+                .find(|row| row.id == id)
+            {
                 row.state = INSTALLED.into();
                 row.has_model_files = true;
             }
@@ -1715,7 +1724,11 @@ impl ModelCatalog {
                 this.removing = None;
                 let message = match result {
                     Ok(value) => {
-                        if let Some(row) = this.list.rows.iter_mut().find(|row| row.id == id) {
+                        if let Some(row) = Rc::make_mut(&mut this.list)
+                            .rows
+                            .iter_mut()
+                            .find(|row| row.id == id)
+                        {
                             row.state = MISSING.into();
                             row.has_model_files = false;
                         }
@@ -1918,7 +1931,7 @@ impl ModelCatalog {
 
     #[cfg(test)]
     pub(crate) fn set_list_for_tests(&mut self, list: ModelsList, cx: &mut Context<Self>) {
-        self.list = list;
+        self.list = Rc::new(list);
         self.loaded = true;
         self.loading = false;
         self.error = None;
@@ -1937,7 +1950,7 @@ impl ModelCatalog {
 
     #[cfg(test)]
     pub(crate) fn clear_for_tests(&mut self, cx: &mut Context<Self>) {
-        self.list = ModelsList::default();
+        self.list = Rc::default();
         self.loaded = false;
         self.loading = false;
         self.error = None;
@@ -1946,7 +1959,7 @@ impl ModelCatalog {
 
     #[cfg(test)]
     pub(crate) fn list_mut_for_tests(&mut self) -> &mut ModelsList {
-        &mut self.list
+        Rc::make_mut(&mut self.list)
     }
 
     #[cfg(test)]

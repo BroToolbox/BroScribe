@@ -85,17 +85,6 @@ pub(super) fn status_item(ctx: &mut Ctx<'_>, state: SwitchArg) -> Result<()> {
     )
 }
 
-pub(super) fn panel_compact(ctx: &mut Ctx<'_>, state: SwitchArg) -> Result<()> {
-    switch(
-        ctx,
-        state,
-        "compact",
-        "Compact recording controls",
-        |c| c.panel.compact,
-        |c, on| c.panel.compact = on,
-    )
-}
-
 pub(super) fn hide_controls_from_screen_sharing(ctx: &mut Ctx<'_>, state: SwitchArg) -> Result<()> {
     switch(
         ctx,

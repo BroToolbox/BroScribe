@@ -6,50 +6,8 @@ use broscribe_platform::{HostPlatform, SettingsPane, SystemSettingsOpener as _};
 use crate::i18n::{self, Key, Locale};
 use crate::ui::select::{OptionItem, Picker};
 
-use super::render::{
-    settings_card, settings_card_row, settings_group, settings_section, switch_setting,
-};
+use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
-
-#[derive(Clone, Copy)]
-enum NotificationToggle {
-    MeetingStartedAsk,
-    TranscriptReady,
-    VoicesWaiting,
-    SummaryReady,
-    ActionsDueToday,
-    LongRecordingReminder,
-    Sound,
-    ShowMeetingTitle,
-}
-
-impl NotificationToggle {
-    fn get(self, settings: &NotificationsSettings) -> bool {
-        match self {
-            Self::MeetingStartedAsk => settings.meeting_started_ask,
-            Self::TranscriptReady => settings.transcript_ready,
-            Self::VoicesWaiting => settings.voices_waiting,
-            Self::SummaryReady => settings.summary_ready,
-            Self::ActionsDueToday => settings.actions_due_today,
-            Self::LongRecordingReminder => settings.long_recording_reminder,
-            Self::Sound => settings.sound,
-            Self::ShowMeetingTitle => settings.show_meeting_title,
-        }
-    }
-
-    fn set(self, settings: &mut NotificationsSettings, on: bool) {
-        match self {
-            Self::MeetingStartedAsk => settings.meeting_started_ask = on,
-            Self::TranscriptReady => settings.transcript_ready = on,
-            Self::VoicesWaiting => settings.voices_waiting = on,
-            Self::SummaryReady => settings.summary_ready = on,
-            Self::ActionsDueToday => settings.actions_due_today = on,
-            Self::LongRecordingReminder => settings.long_recording_reminder = on,
-            Self::Sound => settings.sound = on,
-            Self::ShowMeetingTitle => settings.show_meeting_title = on,
-        }
-    }
-}
 
 fn system_notifications_title(locale: Locale, host: HostPlatform) -> &'static str {
     let key = match host {
@@ -60,36 +18,26 @@ fn system_notifications_title(locale: Locale, host: HostPlatform) -> &'static st
     i18n::t_in(locale, key)
 }
 
-fn notification_switch_row(
-    divided: bool,
-    setting_row: Div,
-    notice: Option<Stateful<Div>>,
-    cx: &App,
-) -> Div {
-    settings_card_row(divided, cx).child(
-        kit::stack()
-            .items_stretch()
-            .child(setting_row)
-            .children(notice),
-    )
-}
-
 impl SettingsView {
-    fn notification_switch(
+    /// One switch of `[notifications]`: `field` is both what it shows and what
+    /// it saves.
+    fn notification_row(
         &self,
-        switch: Switch,
-        saving: bool,
-        checked: bool,
-        apply: impl Fn(&mut SettingsView, bool, &mut Context<Self>) + 'static,
+        divided: bool,
+        id: &'static str,
+        text: [Key; 2],
+        field: fn(&mut NotificationsSettings) -> &mut bool,
         cx: &Context<Self>,
-    ) -> Switch {
-        switch
-            .when(self.use_vertical_fields(cx), |s| s.large())
-            .checked(checked)
-            .disabled(saving)
-            .on_change(cx.listener(move |this, value: &bool, _, cx| {
-                apply(this, *value, cx);
-            }))
+    ) -> Div {
+        let mut shown = self.state.read(cx).config().notifications.clone();
+        settings_card_row(divided, cx).child(self.config_switch_row(
+            ["-title", "-state", "-note", "-switch"].map(|part| format!("{id}{part}")),
+            id,
+            text,
+            *field(&mut shown),
+            move |config, on| *field(&mut config.notifications) = on,
+            cx,
+        ))
     }
 
     pub(super) fn append_notifications_pane(
@@ -100,176 +48,59 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let settings = self.state.read(cx).config().notifications.clone();
 
-        let meeting_started_on = NotificationToggle::MeetingStartedAsk.get(&settings);
-        let transcript_ready_on = NotificationToggle::TranscriptReady.get(&settings);
-        let voices_waiting_on = NotificationToggle::VoicesWaiting.get(&settings);
-        let summary_ready_on = NotificationToggle::SummaryReady.get(&settings);
-        let actions_due_on = NotificationToggle::ActionsDueToday.get(&settings);
-        let long_recording_on = NotificationToggle::LongRecordingReminder.get(&settings);
-        let sound_on = NotificationToggle::Sound.get(&settings);
-        let show_title_on = NotificationToggle::ShowMeetingTitle.get(&settings);
-
         let when_card = settings_card(cx)
             .child(
                 settings_card_row(false, cx)
                     .child(self.render_calendar_lead_row(locale, &settings, cx)),
             )
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-meeting-started-title",
-                    "notif-meeting-started-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsMeetingStartedTitle),
-                    (
-                        "notif-meeting-started-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsMeetingStartedNote),
-                    ),
-                    meeting_started_on,
-                    self.notification_switch(
-                        Switch::new("notif-meeting-started-switch"),
-                        self.saving.contains("notif-meeting-started"),
-                        meeting_started_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-meeting-started",
-                                move |c| {
-                                    NotificationToggle::MeetingStartedAsk
-                                        .set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-meeting-started", cx),
+                "notif-meeting-started",
+                [
+                    Key::SettingsNotificationsMeetingStartedTitle,
+                    Key::SettingsNotificationsMeetingStartedNote,
+                ],
+                |n| &mut n.meeting_started_ask,
                 cx,
             ))
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-transcript-ready-title",
-                    "notif-transcript-ready-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsTranscriptReadyTitle),
-                    (
-                        "notif-transcript-ready-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsTranscriptReadyNote),
-                    ),
-                    transcript_ready_on,
-                    self.notification_switch(
-                        Switch::new("notif-transcript-ready-switch"),
-                        self.saving.contains("notif-transcript-ready"),
-                        transcript_ready_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-transcript-ready",
-                                move |c| {
-                                    NotificationToggle::TranscriptReady
-                                        .set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-transcript-ready", cx),
+                "notif-transcript-ready",
+                [
+                    Key::SettingsNotificationsTranscriptReadyTitle,
+                    Key::SettingsNotificationsTranscriptReadyNote,
+                ],
+                |n| &mut n.transcript_ready,
                 cx,
             ))
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-voices-waiting-title",
-                    "notif-voices-waiting-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsVoicesWaitingTitle),
-                    (
-                        "notif-voices-waiting-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsVoicesWaitingNote),
-                    ),
-                    voices_waiting_on,
-                    self.notification_switch(
-                        Switch::new("notif-voices-waiting-switch"),
-                        self.saving.contains("notif-voices-waiting"),
-                        voices_waiting_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-voices-waiting",
-                                move |c| {
-                                    NotificationToggle::VoicesWaiting.set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-voices-waiting", cx),
+                "notif-voices-waiting",
+                [
+                    Key::SettingsNotificationsVoicesWaitingTitle,
+                    Key::SettingsNotificationsVoicesWaitingNote,
+                ],
+                |n| &mut n.voices_waiting,
                 cx,
             ))
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-summary-ready-title",
-                    "notif-summary-ready-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsSummaryReadyTitle),
-                    (
-                        "notif-summary-ready-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsSummaryReadyNote),
-                    ),
-                    summary_ready_on,
-                    self.notification_switch(
-                        Switch::new("notif-summary-ready-switch"),
-                        self.saving.contains("notif-summary-ready"),
-                        summary_ready_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-summary-ready",
-                                move |c| {
-                                    NotificationToggle::SummaryReady.set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-summary-ready", cx),
+                "notif-summary-ready",
+                [
+                    Key::SettingsNotificationsSummaryReadyTitle,
+                    Key::SettingsNotificationsSummaryReadyNote,
+                ],
+                |n| &mut n.summary_ready,
                 cx,
             ))
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-actions-due-title",
-                    "notif-actions-due-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsActionsDueTitle),
-                    (
-                        "notif-actions-due-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsActionsDueNote),
-                    ),
-                    actions_due_on,
-                    self.notification_switch(
-                        Switch::new("notif-actions-due-switch"),
-                        self.saving.contains("notif-actions-due"),
-                        actions_due_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-actions-due",
-                                move |c| {
-                                    NotificationToggle::ActionsDueToday
-                                        .set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-actions-due", cx),
+                "notif-actions-due",
+                [
+                    Key::SettingsNotificationsActionsDueTitle,
+                    Key::SettingsNotificationsActionsDueNote,
+                ],
+                |n| &mut n.actions_due_today,
                 cx,
             ));
 
@@ -291,100 +122,37 @@ impl SettingsView {
             cx,
         );
         let recording_card = settings_card(cx)
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 false,
-                switch_setting(
-                    "notif-long-recording-title",
-                    "notif-long-recording-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsLongRecordingTitle),
-                    (
-                        "notif-long-recording-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsLongRecordingNote),
-                    ),
-                    long_recording_on,
-                    self.notification_switch(
-                        Switch::new("notif-long-recording-switch"),
-                        self.saving.contains("notif-long-recording"),
-                        long_recording_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-long-recording",
-                                move |c| {
-                                    NotificationToggle::LongRecordingReminder
-                                        .set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-long-recording", cx),
+                "notif-long-recording",
+                [
+                    Key::SettingsNotificationsLongRecordingTitle,
+                    Key::SettingsNotificationsLongRecordingNote,
+                ],
+                |n| &mut n.long_recording_reminder,
                 cx,
             ))
             .child(settings_card_row(true, cx).child(low_disk_row));
 
         let appearance_card = settings_card(cx)
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 false,
-                switch_setting(
-                    "notif-sound-title",
-                    "notif-sound-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsSoundTitle),
-                    (
-                        "notif-sound-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsSoundNote),
-                    ),
-                    sound_on,
-                    self.notification_switch(
-                        Switch::new("notif-sound-switch"),
-                        self.saving.contains("notif-sound"),
-                        sound_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-sound",
-                                move |c| NotificationToggle::Sound.set(&mut c.notifications, on),
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-sound", cx),
+                "notif-sound",
+                [
+                    Key::SettingsNotificationsSoundTitle,
+                    Key::SettingsNotificationsSoundNote,
+                ],
+                |n| &mut n.sound,
                 cx,
             ))
-            .child(notification_switch_row(
+            .child(self.notification_row(
                 true,
-                switch_setting(
-                    "notif-show-title-title",
-                    "notif-show-title-state",
-                    i18n::t_in(locale, Key::SettingsNotificationsShowTitleTitle),
-                    (
-                        "notif-show-title-note",
-                        i18n::t_in(locale, Key::SettingsNotificationsShowTitleNote),
-                    ),
-                    show_title_on,
-                    self.notification_switch(
-                        Switch::new("notif-show-title-switch"),
-                        self.saving.contains("notif-show-title"),
-                        show_title_on,
-                        |this, on, cx| {
-                            this.apply_setting(
-                                "notif-show-title",
-                                move |c| {
-                                    NotificationToggle::ShowMeetingTitle
-                                        .set(&mut c.notifications, on)
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                self.setting_notice("notif-show-title", cx),
+                "notif-show-title",
+                [
+                    Key::SettingsNotificationsShowTitleTitle,
+                    Key::SettingsNotificationsShowTitleNote,
+                ],
+                |n| &mut n.show_meeting_title,
                 cx,
             ));
 
