@@ -25,7 +25,7 @@ use crate::activity::{VadConfig, energy_vad, frame_energies, frame_len};
 use crate::aec::{AEC_MIN_ERLE_DB, measured_erle_from_energies, run_aec_aligned};
 use crate::align::{AlignConfig, AlignedReference, Alignment, estimate_alignment};
 use crate::fft::Correlator;
-use crate::gate::{GateConfig, apply_gate, apply_gate_copy, gate_decisions_with_energies};
+use crate::gate::{GateConfig, apply_gate, gate_decisions_with_energies};
 use crate::setup::Setup;
 
 /// Echo handling for the mic track; also the audio-check recommendation.
@@ -298,14 +298,8 @@ pub fn process_echo<'a>(
     }
     report.applied = EchoHandling::ResidueGating;
     report.gated_fraction = decisions.gated_fraction();
-    // Avoid an extra full-track copy when gating the borrowed mic directly.
-    let gated = match gate_input {
-        Cow::Borrowed(src) => apply_gate_copy(src, &decisions.gated, rate, &cfg.gate),
-        Cow::Owned(mut owned) => {
-            apply_gate(&mut owned, &decisions.gated, rate, &cfg.gate);
-            owned
-        }
-    };
+    let mut gated = gate_input.into_owned();
+    apply_gate(&mut gated, &decisions.gated, rate, &cfg.gate);
     Ok(EchoResult {
         mic: Cow::Owned(gated),
         report,
@@ -455,6 +449,9 @@ fn window_carries_echo(
         .is_some_and(|peak| peak >= min_peak)
 }
 
+/// One worker's correlator and its mic and reference windows.
+type WindowBuffers = (Correlator, Vec<f32>, Vec<f32>);
+
 /// Whether selected captured mic frames carry the system's sound at a
 /// causal lag. Only the mic is masked: common mask edges and whitening
 /// must not turn unrelated narrow-band signals into echo evidence.
@@ -488,33 +485,20 @@ fn frames_carry_echo(
             (end.saturating_sub(window), end)
         })
         .collect();
+    let carries = |&(start, end): &(usize, usize), (correlator, m, r): &mut WindowBuffers| {
+        window_carries_echo(
+            mic, reference, frames, frame, start, end, min_lag, max_lag, lead_lag, min_peak,
+            try_direct, correlator, m, r,
+        )
+    };
     // Check the first window inline: on real echo tracks it returns `true`
     // immediately without spawning worker threads.
-    let mut correlator = Correlator::new();
-    let (mut m, mut r) = (Vec::with_capacity(window), Vec::with_capacity(window));
-    if let Some(&(start, end)) = spans.first()
-        && window_carries_echo(
-            mic,
-            reference,
-            frames,
-            frame,
-            start,
-            end,
-            min_lag,
-            max_lag,
-            lead_lag,
-            min_peak,
-            try_direct,
-            &mut correlator,
-            &mut m,
-            &mut r,
-        )
-    {
-        return true;
-    }
-    let rest = &spans[1..];
-    if rest.is_empty() {
+    let mut buffers = WindowBuffers::default();
+    let Some((first, rest)) = spans.split_first() else {
         return false;
+    };
+    if carries(first, &mut buffers) {
+        return true;
     }
     let workers = if rest.len() >= 2 {
         std::thread::available_parallelism()
@@ -525,56 +509,19 @@ fn frames_carry_echo(
         1
     };
     if workers <= 1 {
-        return rest.iter().any(|&(start, end)| {
-            window_carries_echo(
-                mic,
-                reference,
-                frames,
-                frame,
-                start,
-                end,
-                min_lag,
-                max_lag,
-                lead_lag,
-                min_peak,
-                try_direct,
-                &mut correlator,
-                &mut m,
-                &mut r,
-            )
-        });
+        return rest.iter().any(|span| carries(span, &mut buffers));
     }
     let found = AtomicBool::new(false);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..workers {
-            let found = &found;
-            let next_idx = &next_idx;
-            s.spawn(move || {
-                let mut local_corr = Correlator::new();
-                let mut local_m = Vec::with_capacity(window);
-                let mut local_r = Vec::with_capacity(window);
+            s.spawn(|| {
+                let mut buffers = WindowBuffers::default();
                 while !found.load(Ordering::Relaxed) {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(start, end)) = rest.get(idx) else {
+                    let Some(span) = rest.get(next_idx.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    if window_carries_echo(
-                        mic,
-                        reference,
-                        frames,
-                        frame,
-                        start,
-                        end,
-                        min_lag,
-                        max_lag,
-                        lead_lag,
-                        min_peak,
-                        try_direct,
-                        &mut local_corr,
-                        &mut local_m,
-                        &mut local_r,
-                    ) {
+                    if carries(span, &mut buffers) {
                         found.store(true, Ordering::Relaxed);
                         break;
                     }

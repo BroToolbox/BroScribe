@@ -2,6 +2,7 @@
 //! span is one vote, even if caption ids or display names change.
 use crate::captions::{folded_name, normalize_name};
 use crate::{CaptionEvent, RosterMember};
+use broscribe_core::intervals::IntervalIndex;
 use broscribe_core::schema::{
     Assignment, Participant, Person, Speaker, Strength, Voiceprint, VoiceprintKind,
     VoiceprintOrigin, VoiceprintSource, now, voiceprint_id,
@@ -70,22 +71,14 @@ impl CaptionAligner {
         // all captions instead of re-tokenizing O(C × S) times.
         let span_words: Vec<std::cell::OnceCell<HashSet<String>>> =
             vec![std::cell::OnceCell::new(); spans.len()];
-        // Index finite spans by `start_s` with a prefix-max `end_s` so each
-        // caption only inspects time-overlapping spans in O(log S + matches)
-        // instead of scanning all S spans.
-        let mut by_start: Vec<(f64, f64, usize)> = spans
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.start_s.is_finite() && s.end_s.is_finite())
-            .map(|(idx, s)| (s.start_s, s.end_s, idx))
-            .collect();
-        by_start.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut prefix_max_end: Vec<f64> = Vec::with_capacity(by_start.len());
-        let mut running_max = f64::NEG_INFINITY;
-        for &(_, end_s, _) in &by_start {
-            running_max = running_max.max(end_s);
-            prefix_max_end.push(running_max);
-        }
+        let index = IntervalIndex::new(
+            spans
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.start_s.is_finite() && s.end_s.is_finite())
+                .map(|(idx, s)| (s.start_s, s.end_s, idx))
+                .collect(),
+        );
 
         for caption in self.latest.values() {
             let words = content_words(&caption.text);
@@ -94,17 +87,10 @@ impl CaptionAligner {
             }
             let min_end = caption.start_s - 2.0;
             let max_start = caption.end_s + 2.0;
-            // All spans at index >= upper have start_s > max_start.
-            let upper = by_start.partition_point(|&(start_s, _, _)| start_s <= max_start);
-            // All spans at index < lower have end_s < min_end (since prefix_max_end is monotonic).
-            let lower = prefix_max_end[..upper].partition_point(|&max_end| max_end < min_end);
 
             let mut best: Option<(&AsrSpan, f64, f64)> = None;
             let mut tied_other_speaker = false;
-            for &(_, end_s, span_idx) in &by_start[lower..upper] {
-                if end_s < min_end {
-                    continue;
-                }
+            for &(_, _, span_idx) in index.touching(min_end, max_start) {
                 let span = &spans[span_idx];
                 if !eligible(caption.is_self, span.track, setup) {
                     continue;

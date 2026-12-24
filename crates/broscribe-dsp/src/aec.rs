@@ -5,7 +5,7 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::DspError;
 use crate::activity::{frame_energies, frame_len, mean_square};
-use crate::align::{AlignedReference, Alignment};
+use crate::align::AlignedReference;
 
 /// Acceptance bar for full AEC (plan §12.9): echo return loss enhancement on
 /// far-end-only speech. Below it the chain falls back to residue gating and
@@ -293,41 +293,6 @@ fn run_aec_chunk(
         }
     }
     Ok(())
-}
-
-/// Runs AEC3 continuously in 10 ms frames over `mic` with `reference` (the
-/// aligned system track, same rate, same timeline) as the far end. Returns
-/// the echo-cancelled mic track (same length).
-///
-/// `stream_delay_ms` is the render → capture delay hint; after
-/// [`crate::align_reference`] it is the lead used there.
-pub fn run_aec(
-    mic: &[f32],
-    reference: &[f32],
-    rate: u32,
-    stream_delay_ms: i32,
-) -> Result<Vec<f32>, DspError> {
-    if !(8_000..=384_000).contains(&rate) || !rate.is_multiple_of(100) {
-        return Err(DspError::UnsupportedRate(rate));
-    }
-    let aligned = AlignedReference::new(reference, mic.len(), rate, &Alignment::zero(), 0.0);
-    let n = StreamConfig::new(rate, 1).num_frames();
-    let n_frames = mic.len().div_ceil(n);
-    let mut out = vec![0.0f32; mic.len()];
-    run_aec_chunk(
-        mic,
-        &aligned,
-        rate,
-        stream_delay_ms,
-        false,
-        0,
-        0,
-        n_frames,
-        &mut out,
-        None,
-        None,
-    )?;
-    Ok(out)
 }
 
 /// Output of [`run_aec_aligned`]: echo-cancelled mic track plus the 10 ms
@@ -691,6 +656,7 @@ pub(crate) fn measured_erle_from_energies(
 mod tests {
     use super::*;
     use crate::activity::{VadConfig, energy_vad};
+    use crate::align::Alignment;
     use crate::align::{AlignConfig, estimate_alignment};
 
     #[test]

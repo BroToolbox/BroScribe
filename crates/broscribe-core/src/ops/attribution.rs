@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::{EditBusy, editable_meeting, person_names, resolve_or_new_person, save_and_index};
 use crate::index::{Index, meeting_window_revision};
+use crate::intervals::IntervalIndex;
 use crate::live_identity::{self, LiveAction};
 use crate::publication::TranscriptRevision;
 use crate::queue::{self, Queue};
@@ -25,7 +26,7 @@ use crate::schema::{
     self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
     Voiceprint, hex, sha256_hex,
 };
-use crate::{Error, MeetingId, PersonId, Result, SpeakerId, WriteTx, learning};
+use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
 
 pub use crate::schema::SegmentFingerprint;
 
@@ -371,9 +372,13 @@ pub fn set_utterance_people(
                     .recording
                     .as_ref()
                     .is_some_and(|r| r.state == schema::RecordingState::Available)
-                && clean_line_ranges(&meeting, &SegmentFingerprint::from(e))
-                    .next()
-                    .is_some();
+                && clean_line_ranges(
+                    &meeting,
+                    &SegmentFingerprint::from(e),
+                    meeting.segments.iter(),
+                )
+                .next()
+                .is_some();
             unchanged.push(k);
             kept.push(UtterancePerson {
                 at: if renew { at } else { e.at },
@@ -482,11 +487,13 @@ fn matching_line<'a>(
 
 /// The audio for a manually attributed line may teach a voice only when the
 /// canonical segment has a single diarized speaker and no overlapping voice.
+/// `near` holds at least the segments that overlap the line, or all of them.
 fn clean_line_speaker<'a>(
     meeting: &'a Meeting,
     fingerprint: &SegmentFingerprint,
+    mut near: impl Iterator<Item = &'a schema::Segment> + Clone,
 ) -> Option<&'a Speaker> {
-    let target = meeting.segments.iter().find(|segment| {
+    let target = near.clone().find(|segment| {
         segment.track == fingerprint.track
             && segment.start.to_bits() == fingerprint.start.to_bits()
             && segment.end.to_bits() == fingerprint.end.to_bits()
@@ -495,7 +502,7 @@ fn clean_line_speaker<'a>(
     let speaker = meeting.speaker(target.speaker?)?;
     (speaker.track == target.track
         && target.speech_overlap.is_empty()
-        && meeting.segments.iter().all(|other| {
+        && near.all(|other| {
             other.track != target.track
                 || other.speaker == target.speaker
                 || other.end.min(target.end) - other.start.max(target.start)
@@ -504,16 +511,32 @@ fn clean_line_speaker<'a>(
     .then_some(speaker)
 }
 
-fn clean_line_ranges(
-    meeting: &Meeting,
+fn clean_line_ranges<'a>(
+    meeting: &'a Meeting,
     fingerprint: &SegmentFingerprint,
+    near: impl Iterator<Item = &'a schema::Segment> + Clone,
 ) -> impl Iterator<Item = (f64, f64)> {
     let (start, end) = (fingerprint.start, fingerprint.end);
-    clean_line_speaker(meeting, fingerprint)
+    clean_line_speaker(meeting, fingerprint, near)
         .into_iter()
         .flat_map(|speaker| &speaker.clean_speech)
         .map(move |&[from, to]| (start.max(from), end.min(to)))
         .filter(|(from, to)| to - from >= MIN_CLEAN_S)
+}
+
+/// Whether [`clean_line_ranges`] finds any for `line`; `index` holds the
+/// segments of `meeting`.
+fn has_clean_range(
+    meeting: &Meeting,
+    index: &IntervalIndex<usize>,
+    line: &UtterancePerson,
+) -> bool {
+    let near = index
+        .touching(line.start, line.end)
+        .map(|&(_, _, i)| &meeting.segments[i]);
+    clean_line_ranges(meeting, &line.into(), near)
+        .next()
+        .is_some()
 }
 
 impl From<&UtterancePerson> for SegmentFingerprint {
@@ -559,7 +582,7 @@ impl LineConfirmationInput {
         {
             return Vec::new();
         }
-        clean_line_ranges(meeting, &fingerprint).collect()
+        clean_line_ranges(meeting, &fingerprint, meeting.segments.iter()).collect()
     }
 }
 
@@ -579,121 +602,6 @@ pub(super) fn queue_line_confirmations<'a>(
         queue.enqueue_confirmation(tx, &request.key, request.input, &request.revision)?;
     }
     Ok(true)
-}
-
-type SpeakerSpan = (f64, f64, Option<SpeakerId>);
-
-struct TrackSpeakerIntervals {
-    entries: Vec<SpeakerSpan>,
-    prefix_max_end: Vec<f64>,
-    has_nan_start: bool,
-}
-
-/// Per-meeting segment lookup for batch line-confirmation checks: indexes
-/// segments by `(track, start_bits, end_bits)` and per-track sorted intervals
-/// with prefix-max-end bounds so each line resolves in O(log S + k) instead of
-/// O(S) full-transcript scans.
-struct SegmentLookup<'a> {
-    meeting: &'a Meeting,
-    by_span: HashMap<(&'a str, u64, u64), Vec<usize>>,
-    by_track: HashMap<&'a str, TrackSpeakerIntervals>,
-}
-
-impl<'a> SegmentLookup<'a> {
-    fn new(meeting: &'a Meeting) -> Self {
-        let mut by_span: HashMap<(&'a str, u64, u64), Vec<usize>> =
-            HashMap::with_capacity(meeting.segments.len());
-        let mut raw_track: HashMap<&'a str, Vec<SpeakerSpan>> = HashMap::new();
-        for (i, seg) in meeting.segments.iter().enumerate() {
-            by_span
-                .entry((seg.track.as_str(), seg.start.to_bits(), seg.end.to_bits()))
-                .or_default()
-                .push(i);
-            raw_track.entry(seg.track.as_str()).or_default().push((
-                seg.start,
-                seg.end,
-                seg.speaker,
-            ));
-        }
-        let mut by_track = HashMap::with_capacity(raw_track.len());
-        for (track, mut entries) in raw_track {
-            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut prefix_max_end = Vec::with_capacity(entries.len());
-            let mut max_end = f64::NEG_INFINITY;
-            let mut has_nan_start = false;
-            for &(start, end, _) in &entries {
-                if start.is_nan() {
-                    has_nan_start = true;
-                }
-                if end.is_nan() {
-                    max_end = f64::INFINITY;
-                } else if end > max_end {
-                    max_end = end;
-                }
-                prefix_max_end.push(max_end);
-            }
-            by_track.insert(
-                track,
-                TrackSpeakerIntervals {
-                    entries,
-                    prefix_max_end,
-                    has_nan_start,
-                },
-            );
-        }
-        Self {
-            meeting,
-            by_span,
-            by_track,
-        }
-    }
-
-    fn clean_line_speaker(&self, line: &UtterancePerson) -> Option<&'a Speaker> {
-        let candidates = self.by_span.get(&(
-            line.track.as_str(),
-            line.start.to_bits(),
-            line.end.to_bits(),
-        ))?;
-        let target = candidates
-            .iter()
-            .map(|&i| &self.meeting.segments[i])
-            .find(|segment| sha256_hex(segment.text.as_bytes()) == line.text_sha256)?;
-        let speaker = self.meeting.speaker(target.speaker?)?;
-        if speaker.track != target.track || !target.speech_overlap.is_empty() {
-            return None;
-        }
-        let Some(TrackSpeakerIntervals {
-            entries,
-            prefix_max_end,
-            has_nan_start,
-        }) = self.by_track.get(target.track.as_str())
-        else {
-            return Some(speaker);
-        };
-        let clean = if !*has_nan_start && target.start.is_finite() && target.end.is_finite() {
-            let hi = entries.partition_point(|&(start, _, _)| start < target.end);
-            let lo = prefix_max_end[..hi].partition_point(|&m| m <= target.start);
-            entries[lo..hi].iter().all(|&(start, end, other_speaker)| {
-                other_speaker == target.speaker
-                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
-            })
-        } else {
-            entries.iter().all(|&(start, end, other_speaker)| {
-                other_speaker == target.speaker
-                    || end.min(target.end) - start.max(target.start) <= live_identity::ROUNDING_S
-            })
-        };
-        clean.then_some(speaker)
-    }
-
-    fn has_clean_range(&self, line: &UtterancePerson) -> bool {
-        self.clean_line_speaker(line).is_some_and(|speaker| {
-            speaker
-                .clean_speech
-                .iter()
-                .any(|&[from, to]| line.end.min(to) - line.start.max(from) >= MIN_CLEAN_S)
-        })
-    }
 }
 
 pub(super) fn line_confirmation_requests<'a>(
@@ -716,11 +624,11 @@ pub(super) fn line_confirmation_requests<'a>(
     if eligible.is_empty() {
         return Ok(Vec::new());
     }
-    let lookup = SegmentLookup::new(meeting);
+    let index = IntervalIndex::of_segments(&meeting.segments);
     let mut by_owner = BTreeMap::<_, Vec<_>>::new();
     for line in eligible
         .into_iter()
-        .filter(|line| lookup.has_clean_range(line))
+        .filter(|line| has_clean_range(meeting, &index, line))
     {
         by_owner
             .entry((line.person_id.clone(), line.track.clone()))
@@ -770,7 +678,7 @@ pub(super) fn line_sample_supported_at(
     else {
         return false;
     };
-    clean_line_speaker(meeting, fingerprint).is_some_and(|speaker| {
+    clean_line_speaker(meeting, fingerprint, meeting.segments.iter()).is_some_and(|speaker| {
         let rounding = live_identity::ROUNDING_S;
         print.source.audio_ranges().all(|[start, end]| {
             speaker.clean_speech.iter().any(|&[from, to]| {
@@ -1175,7 +1083,7 @@ mod nan_interval_tests {
     use crate::{MeetingId, PersonId, SpeakerId};
 
     #[test]
-    fn segment_lookup_handles_negative_nan_segment_start() {
+    fn a_negative_nan_segment_start_hides_no_overlap() {
         let mut meeting = Meeting::new(
             MeetingId::parse("m-a00002").unwrap(),
             Source::Recording,
@@ -1219,7 +1127,7 @@ mod nan_interval_tests {
                 speech_overlap: Vec::new(),
             },
         ];
-        let lookup = SegmentLookup::new(&meeting);
+        meeting.speakers[0].clean_speech = vec![[2.0, 4.0]];
         let line = UtterancePerson {
             track: "t0".into(),
             start: 2.0,
@@ -1229,9 +1137,14 @@ mod nan_interval_tests {
             live_decision: None,
             at: meeting.created_at,
         };
-        // Segment 2 overlaps segment 1 with a different speaker, so even with
-        // `-f64::NAN` present in the track index, `clean_line_speaker` must
-        // fall back to linear scan and detect the overlap (returning `None`).
-        assert!(lookup.clean_line_speaker(&line).is_none());
+        let clean = |meeting: &Meeting| {
+            let index = IntervalIndex::of_segments(&meeting.segments);
+            has_clean_range(meeting, &index, &line)
+        };
+        // Someone else talks from the middle of the line on, and the damaged
+        // start of segment 0 does not hide that.
+        assert!(!clean(&meeting));
+        meeting.segments.pop();
+        assert!(clean(&meeting));
     }
 }

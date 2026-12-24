@@ -28,8 +28,8 @@ pub mod setup;
 pub mod synth;
 
 pub use activity::{VadConfig, energy_vad, frame_energies, frame_len};
-pub use aec::{AEC_MIN_ERLE_DB, erle_db, run_aec};
-pub use align::{AlignConfig, Alignment, WindowLag, align_reference, estimate_alignment};
+pub use aec::{AEC_MIN_ERLE_DB, erle_db};
+pub use align::{AlignConfig, Alignment, WindowLag, estimate_alignment};
 pub use audio_check::{
     AudioCheckReport, AudioCheckThresholds, TestSignalSpec, analyze_audio_check, test_signal,
 };
@@ -37,8 +37,8 @@ pub use duplicates::{
     DuplicateConfig, MicDecision, MicSegment, SystemSegment, classify_mic_segments,
 };
 pub use echo::{EchoConfig, EchoHandling, EchoReport, EchoResult, process_echo};
-pub use fft::{Correlation, convolve, gcc_phat};
-pub use gate::{GateConfig, GateOutput, residue_gate};
+pub use fft::{Correlation, gcc_phat};
+pub use gate::GateConfig;
 pub use setup::{
     DeviceDescriptor, Setup, SetupDetection, SetupInput, SetupRule, SetupRules, Transport,
 };

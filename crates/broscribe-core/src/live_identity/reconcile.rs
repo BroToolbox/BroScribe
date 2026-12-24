@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{LiveAction, LiveAttribution, LiveOutcome, ROUNDING_S, refresh_review_notes};
+use crate::intervals::IntervalIndex;
 use crate::ops::{SegmentFingerprint, segment_fingerprint};
 use crate::schema::{Meeting, UtterancePerson};
 use crate::{Error, Library, PersonId, Result};
@@ -87,78 +88,22 @@ pub(crate) fn reconcile(
     let claims =
         |r: &LiveAttribution| (active(r) || r.outcome == LiveOutcome::Forgotten) && mapped(r);
     let span = |r: &LiveAttribution| (r.from_s.unwrap_or(0.0), r.to_s.unwrap_or(0.0));
-    // Index segments per track by start time with prefix-max-end bounds so each
-    // record finds overlapping segments in O(log S + k) instead of O(S).
-    struct TrackIntervals {
-        entries: Vec<(f64, f64, usize)>,
-        prefix_max_end: Vec<f64>,
-        has_nan_start: bool,
-    }
-    let mut by_track: HashMap<&str, Vec<(f64, f64, usize)>> = HashMap::new();
-    for (i, s) in meeting.segments.iter().enumerate() {
-        by_track
-            .entry(s.track.as_str())
-            .or_default()
-            .push((s.start, s.end, i));
-    }
-    let mut track_index: HashMap<&str, TrackIntervals> = HashMap::with_capacity(by_track.len());
-    for (track, mut entries) in by_track {
-        entries.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        let mut prefix_max_end = Vec::with_capacity(entries.len());
-        let mut max_end = f64::NEG_INFINITY;
-        let mut has_nan_start = false;
-        for &(start, end, _) in &entries {
-            if start.is_nan() {
-                has_nan_start = true;
-            }
-            if end.is_nan() {
-                max_end = f64::INFINITY;
-            } else if end > max_end {
-                max_end = end;
-            }
-            prefix_max_end.push(max_end);
-        }
-        track_index.insert(
-            track,
-            TrackIntervals {
-                entries,
-                prefix_max_end,
-                has_nan_start,
-            },
-        );
-    }
     // Final segments each claiming record overlaps by more than rounding.
+    let index = IntervalIndex::of_segments(&meeting.segments);
     let overlapping: Vec<Vec<usize>> = records
         .iter()
         .map(|r| {
             if !claims(r) {
                 return Vec::new();
             }
-            let r_span = span(r);
-            let Some(TrackIntervals {
-                entries,
-                prefix_max_end,
-                has_nan_start,
-            }) = track_index.get(r.range.track.as_str())
-            else {
-                return Vec::new();
-            };
-            let mut hits = Vec::new();
-            if !*has_nan_start && r_span.0.is_finite() && r_span.1.is_finite() {
-                let hi = entries.partition_point(|&(start, _, _)| start < r_span.1);
-                let lo = prefix_max_end[..hi].partition_point(|&m| m <= r_span.0);
-                for &(start, end, i) in &entries[lo..hi] {
-                    if overlap((start, end), r_span) > ROUNDING_S {
-                        hits.push(i);
-                    }
-                }
-            } else {
-                for &(start, end, i) in entries {
-                    if overlap((start, end), r_span) > ROUNDING_S {
-                        hits.push(i);
-                    }
-                }
-            }
+            let mut hits: Vec<usize> = index
+                .touching(span(r).0, span(r).1)
+                .map(|&(_, _, i)| i)
+                .filter(|&i| {
+                    let s = &meeting.segments[i];
+                    s.track == r.range.track && overlap((s.start, s.end), span(r)) > ROUNDING_S
+                })
+                .collect();
             hits.sort_unstable();
             hits
         })
