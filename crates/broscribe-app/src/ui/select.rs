@@ -348,7 +348,7 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
             move |builder| {
                 if let Some(row) = builder.ancestor_node(gpui::Role::ListItem) {
                     row.set_label(name.to_string());
-                    if let Some(description) = description {
+                    if let Some(description) = &description {
                         row.set_description(description.to_string());
                     }
                     // From 0, as AccessKit counts (see `kit::InSet`).

@@ -201,21 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_setup_icons_are_bundled() {
-        for path in [
-            "icons/audio-lines.svg",
-            "icons/list-checks.svg",
-            "icons/terminal.svg",
-            "icons/shield.svg",
-            "icons/download.svg",
-            "icons/clock.svg",
-            "icons/lock.svg",
-        ] {
-            assert!(Assets.load(path).unwrap().is_some(), "{path}");
-        }
-    }
-
-    #[test]
     fn all_app_icon_references_resolve() {
         use std::collections::{BTreeMap, BTreeSet};
         use std::path::Path;

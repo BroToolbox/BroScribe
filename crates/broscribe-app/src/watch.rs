@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use broscribe_core::Result;
-use broscribe_platform::watch::{LibraryChange, LibraryChangeFilter};
+use broscribe_platform::watch::{ChangeCallback, LibraryChange, LibraryChangeFilter};
 use broscribe_platform::{LibraryWatcher, WatchHandle};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -249,39 +249,36 @@ impl AppState {
         // Queue one wake-up while any accumulated changes await the main thread.
         let (wake, mut woken) = mpsc::unbounded::<()>();
 
+        let callback = |classify: Box<dyn Fn(&mut Changes, &[PathBuf]) + Send>| -> ChangeCallback {
+            let sink = pending.clone();
+            let wake = wake.clone();
+            Box::new(move |batch: Vec<PathBuf>| {
+                let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                let was_empty = changes.is_empty();
+                classify(&mut changes, &batch);
+                if was_empty && !changes.is_empty() {
+                    let _ = wake.unbounded_send(());
+                }
+            })
+        };
+
         let mut handles = Vec::new();
         {
             let paths = LibraryPaths::new(&root);
-            let sink = pending.clone();
-            let wake = wake.clone();
             handles.push(watcher.watch(
                 &root,
-                Box::new(move |batch: Vec<PathBuf>| {
-                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                    let was_empty = changes.is_empty();
-                    paths.add_to(&mut changes, &batch);
-                    if was_empty && !changes.is_empty() {
-                        let _ = wake.unbounded_send(());
-                    }
-                }),
+                callback(Box::new(move |changes, batch| paths.add_to(changes, batch))),
             )?);
         }
 
         let mut data_dir_watched = false;
         if data_dir.is_dir() {
             let data_paths = DataDirPaths::new(&data_dir);
-            let sink = pending.clone();
-            let wake = wake.clone();
             match watcher.watch(
                 &data_dir,
-                Box::new(move |batch: Vec<PathBuf>| {
-                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                    let was_empty = changes.is_empty();
-                    data_paths.add_to(&mut changes, &batch);
-                    if was_empty && !changes.is_empty() {
-                        let _ = wake.unbounded_send(());
-                    }
-                }),
+                callback(Box::new(move |changes, batch| {
+                    data_paths.add_to(changes, batch)
+                })),
             ) {
                 Ok(handle) => {
                     handles.push(handle);
@@ -298,18 +295,11 @@ impl AppState {
 
         if let Some(dir) = cleanup_dir.filter(|dir| dir.is_dir() && !same_dir(dir, &data_dir)) {
             let cleanup_paths = DataDirPaths::cleanup_only(&dir);
-            let sink = pending.clone();
-            let wake = wake.clone();
             if let Ok(handle) = watcher.watch(
                 &dir,
-                Box::new(move |batch: Vec<PathBuf>| {
-                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                    let was_empty = changes.is_empty();
-                    cleanup_paths.add_to(&mut changes, &batch);
-                    if was_empty && !changes.is_empty() {
-                        let _ = wake.unbounded_send(());
-                    }
-                }),
+                callback(Box::new(move |changes, batch| {
+                    cleanup_paths.add_to(changes, batch)
+                })),
             ) {
                 handles.push(handle);
             }

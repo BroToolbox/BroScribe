@@ -29,12 +29,6 @@ use crate::daemon::{DaemonClient, DaemonEvent};
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::state::AppState;
 
-/// Implemented by state that belongs to the app, such as download progress
-/// received over a child process's pipes.
-pub trait ActivityProvider {
-    fn activity_items(&self) -> Vec<ActivityItem>;
-}
-
 type DownloadAction = Rc<dyn Fn(&mut App) -> bool>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

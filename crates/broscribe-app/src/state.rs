@@ -36,7 +36,7 @@ use crate::generation::{
     NotificationSink, Outcome, WatchedJob, finished_result,
 };
 use crate::i18n;
-use crate::jobs::activity::{ActivityFeed, ActivityProvider};
+use crate::jobs::activity::ActivityFeed;
 use crate::jobs::{
     self, ApplyOutcome, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN,
     JobSource, JobsStatus, MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg,
@@ -1515,6 +1515,33 @@ impl AppState {
         self.jobs.recent_failures.len() != before
     }
 
+    fn retire_and_clear_dismissed(
+        &mut self,
+        job_id: &str,
+        feed_sup: Option<&str>,
+        cached_q: Option<&str>,
+        pending_dis: Option<&str>,
+        read_start_seq: u64,
+    ) -> bool {
+        let mut changed = self.retire_superseded_failure_history(
+            job_id,
+            feed_sup,
+            cached_q,
+            pending_dis,
+            None,
+            Some(read_start_seq),
+            true,
+        );
+        if self.dismissed_job_failures.remove(job_id).is_some() {
+            self.dismissed_failures_revision = self.dismissed_failures_revision.wrapping_add(1);
+            changed = true;
+        }
+        if self.dismissed_failure_watermark.remove(job_id).is_some() {
+            changed = true;
+        }
+        changed
+    }
+
     /// Case (b) disk-authoritative queue snapshot reconciliation.
     /// Mutates ONLY `AppState` fields (never calls `cx.notify()`, never touches
     /// `self.activity`); returns whether visible state changed so the caller
@@ -1564,23 +1591,13 @@ impl AppState {
             if let Some(item) = items_by_id.get(job_id.as_str()) {
                 // Branch 1: `snapshot.items` explicitly contains `job_id`.
                 if item.state != ActivityState::Failed {
-                    changed |= self.retire_superseded_failure_history(
+                    changed |= self.retire_and_clear_dismissed(
                         &job_id,
                         feed_sup,
                         cached_q,
                         pending_dis,
-                        None,
-                        Some(read_start_seq),
-                        true,
+                        read_start_seq,
                     );
-                    if self.dismissed_job_failures.remove(&job_id).is_some() {
-                        self.dismissed_failures_revision =
-                            self.dismissed_failures_revision.wrapping_add(1);
-                        changed = true;
-                    }
-                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
-                        changed = true;
-                    }
                 } else {
                     self.jobs.clear_retired_untokened(&job_id);
                     let new_attempt = item.failure_attempt.as_deref();
@@ -1708,23 +1725,13 @@ impl AppState {
                                 == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
                     });
                 if disappeared_from_disk {
-                    changed |= self.retire_superseded_failure_history(
+                    changed |= self.retire_and_clear_dismissed(
                         &job_id,
                         feed_sup,
                         cached_q,
                         pending_dis,
-                        None,
-                        Some(read_start_seq),
-                        true,
+                        read_start_seq,
                     );
-                    if self.dismissed_job_failures.remove(&job_id).is_some() {
-                        self.dismissed_failures_revision =
-                            self.dismissed_failures_revision.wrapping_add(1);
-                        changed = true;
-                    }
-                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
-                        changed = true;
-                    }
                 }
             }
         }
