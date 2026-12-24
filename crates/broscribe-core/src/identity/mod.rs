@@ -64,10 +64,12 @@ pub(crate) fn vector_with_norm(v: Vec<f32>) -> Option<(Vec<f32>, f64)> {
     (na_sum != 0.0).then(|| (v, na_sum.sqrt()))
 }
 
-/// Cosine similarity using precomputed `f64` L2 norms from [`vector_with_norm`].
+/// Cosine similarity using precomputed `f64` L2 norms from [`norm_sq_f64`] or
+/// [`vector_with_norm`]. Bit-identical to [`cosine`] for all inputs, including
+/// zero, empty and mismatched-length vectors.
 #[inline]
 pub(crate) fn cosine_with_norms(a: &[f32], na: f64, b: &[f32], nb: f64) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
+    if a.len() != b.len() || a.is_empty() || na == 0.0 || nb == 0.0 {
         return 0.0;
     }
     (dot_f64(a, b) / (na * nb)) as f32

@@ -933,6 +933,13 @@ impl PeopleView {
             .status
             .as_ref()
             .filter(|status| status.job_id == request.job_id);
+        if current.is_none()
+            && state
+                .recheck_request()
+                .is_none_or(|active| active.job_id != request.job_id)
+        {
+            return None;
+        }
         let since = Some(request.generation);
         let failure = state
             .recheck_error_in(locale)

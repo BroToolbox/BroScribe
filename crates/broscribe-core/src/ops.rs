@@ -671,6 +671,10 @@ struct ConfirmedOrigin {
 #[derive(Clone, Debug, Default)]
 pub struct PeopleSamples {
     people: Vec<PersonSamples>,
+    /// Precomputed `f64` L2 norms parallel to each person's confirmed samples.
+    confirmed_norms: Vec<Vec<f64>>,
+    /// Precomputed `f64` L2 norms parallel to each person's weak samples.
+    weak_norms: Vec<Vec<f64>>,
     /// Per person, parallel to weak samples: source meeting for Auto/Captions.
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
     confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
@@ -694,29 +698,41 @@ impl PeopleSamples {
                 confirmed: Vec::new(),
                 weak: Vec::new(),
             };
+            let mut confirmed_norms = Vec::new();
+            let mut weak_norms = Vec::new();
             let mut confirmed_origin = Vec::new();
             let mut weak_meeting = Vec::new();
             let mut weak_auto_meeting = Vec::new();
-            for (sample, source) in person.confirmed.iter().zip(&self.confirmed_origin[i]) {
+            for ((sample, &norm), source) in person
+                .confirmed
+                .iter()
+                .zip(&self.confirmed_norms[i])
+                .zip(&self.confirmed_origin[i])
+            {
                 if source.meeting.as_ref() != Some(meeting) {
                     samples.confirmed.push(sample.clone());
+                    confirmed_norms.push(norm);
                     confirmed_origin.push(source.clone());
                 }
             }
-            for ((sample, source), automatic) in person
+            for (((sample, &norm), source), automatic) in person
                 .weak
                 .iter()
+                .zip(&self.weak_norms[i])
                 .zip(&self.weak_meeting[i])
                 .zip(&self.weak_auto_meeting[i])
             {
                 if source.as_ref() != Some(meeting) {
                     samples.weak.push(sample.clone());
+                    weak_norms.push(norm);
                     weak_meeting.push(source.clone());
                     weak_auto_meeting.push(automatic.clone());
                 }
             }
             if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
                 out.people.push(samples);
+                out.confirmed_norms.push(confirmed_norms);
+                out.weak_norms.push(weak_norms);
                 out.confirmed_origin.push(confirmed_origin);
                 out.weak_meeting.push(weak_meeting);
                 out.weak_auto_meeting.push(weak_auto_meeting);
@@ -786,6 +802,8 @@ impl PeopleSamples {
             .enumerate()
             .map(move |(i, person)| FilteredPersonSamples {
                 person,
+                confirmed_norms: &self.confirmed_norms[i],
+                weak_norms: &self.weak_norms[i],
                 confirmed_origin: &self.confirmed_origin[i],
                 weak_meeting: &self.weak_meeting[i],
                 weak_auto_meeting: &self.weak_auto_meeting[i],
@@ -803,6 +821,8 @@ enum SampleFilter<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct FilteredPersonSamples<'a> {
     person: &'a PersonSamples,
+    confirmed_norms: &'a [f64],
+    weak_norms: &'a [f64],
     confirmed_origin: &'a [ConfirmedOrigin],
     weak_meeting: &'a [Option<MeetingId>],
     weak_auto_meeting: &'a [Option<MeetingId>],
@@ -814,11 +834,12 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
         &self.person.person_id
     }
 
-    fn confirmed(&self) -> impl Iterator<Item = &[f32]> {
+    fn confirmed(&self) -> impl Iterator<Item = (&[f32], f64)> {
         let filter = self.filter;
         self.person
             .confirmed
             .iter()
+            .zip(self.confirmed_norms)
             .zip(self.confirmed_origin)
             .filter(move |(_, source)| match filter {
                 SampleFilter::ForMeeting(meeting) => {
@@ -829,10 +850,10 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
                     .as_ref()
                     .is_none_or(|id| !excluded.contains(id)),
             })
-            .map(|(vector, _)| vector.as_slice())
+            .map(|((vector, &norm), _)| (vector.as_slice(), norm))
     }
 
-    fn weak(&self) -> impl Iterator<Item = &[f32]> {
+    fn weak(&self) -> impl Iterator<Item = (&[f32], f64)> {
         let filter = self.filter;
         let origins = match filter {
             SampleFilter::ForMeeting(_) => self.weak_auto_meeting,
@@ -841,6 +862,7 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
         self.person
             .weak
             .iter()
+            .zip(self.weak_norms)
             .zip(origins)
             .filter(move |(_, source)| match filter {
                 SampleFilter::ForMeeting(meeting) => source.as_ref() != Some(meeting),
@@ -848,7 +870,7 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
                     source.as_ref().is_none_or(|id| !excluded.contains(id))
                 }
             })
-            .map(|(vector, _)| vector.as_slice())
+            .map(|((vector, &norm), _)| (vector.as_slice(), norm))
     }
 }
 
@@ -1115,6 +1137,8 @@ fn load_person_samples_inner(
             confirmed: Vec::new(),
             weak: Vec::new(),
         };
+        let mut confirmed_norms = Vec::new();
+        let mut weak_norms = Vec::new();
         let mut auto_meeting = Vec::new();
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
@@ -1133,9 +1157,11 @@ fn load_person_samples_inner(
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
                 continue;
             };
+            let norm = identity::norm_sq_f64(&v).sqrt();
             match vp.strength {
                 Strength::Confirmed => {
                     samples.confirmed.push(v);
+                    confirmed_norms.push(norm);
                     confirmed_origin.push(ConfirmedOrigin {
                         meeting: vp.source.meeting_id.clone(),
                         from_line: vp.source.line.is_some(),
@@ -1143,6 +1169,7 @@ fn load_person_samples_inner(
                 }
                 Strength::Weak => {
                     samples.weak.push(v);
+                    weak_norms.push(norm);
                     weak_meeting.push(vp.source.meeting_id.clone());
                     auto_meeting.push(
                         matches!(
@@ -1159,6 +1186,8 @@ fn load_person_samples_inner(
         }
         if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
             out.people.push(samples);
+            out.confirmed_norms.push(confirmed_norms);
+            out.weak_norms.push(weak_norms);
             out.weak_auto_meeting.push(auto_meeting);
             out.confirmed_origin.push(confirmed_origin);
             out.weak_meeting.push(weak_meeting);

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::{cosine, mean_normalized, weighted_mean_normalized};
+use super::{cosine, cosine_with_norms, mean_normalized, norm_sq_f64, weighted_mean_normalized};
 use crate::config::Thresholds;
 use crate::ids::{PersonId, SpeakerId};
 use crate::schema::Assignment;
@@ -28,13 +28,14 @@ pub struct PersonSamples {
     pub weak: Vec<Vec<f32>>,
 }
 
-/// Borrowed view of one person's confirmed and weak embedding pools, allowing
+/// Borrowed view of one person's confirmed and weak embedding pools (each
+/// paired with its precomputed `f64` L2 norm from [`norm_sq_f64`]), allowing
 /// callers (such as meeting-filtered scoring in `ops`) to score without cloning
-/// the underlying vectors.
+/// vectors or recomputing sample norms.
 pub(crate) trait SamplePoolEntry {
     fn person_id(&self) -> &PersonId;
-    fn confirmed(&self) -> impl Iterator<Item = &[f32]>;
-    fn weak(&self) -> impl Iterator<Item = &[f32]>;
+    fn confirmed(&self) -> impl Iterator<Item = (&[f32], f64)>;
+    fn weak(&self) -> impl Iterator<Item = (&[f32], f64)>;
 }
 
 impl SamplePoolEntry for &PersonSamples {
@@ -42,12 +43,16 @@ impl SamplePoolEntry for &PersonSamples {
         &self.person_id
     }
 
-    fn confirmed(&self) -> impl Iterator<Item = &[f32]> {
-        self.confirmed.iter().map(Vec::as_slice)
+    fn confirmed(&self) -> impl Iterator<Item = (&[f32], f64)> {
+        self.confirmed
+            .iter()
+            .map(|v| (v.as_slice(), norm_sq_f64(v).sqrt()))
     }
 
-    fn weak(&self) -> impl Iterator<Item = &[f32]> {
-        self.weak.iter().map(Vec::as_slice)
+    fn weak(&self) -> impl Iterator<Item = (&[f32], f64)> {
+        self.weak
+            .iter()
+            .map(|v| (v.as_slice(), norm_sq_f64(v).sqrt()))
     }
 }
 
@@ -58,7 +63,12 @@ impl SamplePoolEntry for &PersonSamples {
 /// infinite vector) are ignored. `None` when the person has no usable
 /// sample.
 pub fn score(centroid: &[f32], person: &PersonSamples) -> Option<f32> {
-    score_pool(centroid, &person, Pool::Ordinary)
+    score_pool(
+        centroid,
+        norm_sq_f64(centroid).sqrt(),
+        &person,
+        Pool::Ordinary,
+    )
 }
 
 /// Which of a person's samples [`score_pool`] reads.
@@ -75,7 +85,8 @@ enum Pool {
 /// insertion, no allocation and no sort of every score.
 fn top_cosines<'a>(
     centroid: &[f32],
-    samples: impl IntoIterator<Item = &'a [f32]>,
+    centroid_norm: f64,
+    samples: impl IntoIterator<Item = (&'a [f32], f64)>,
     k: usize,
 ) -> ([f32; TOP_K], usize) {
     let k = k.min(TOP_K);
@@ -84,8 +95,8 @@ fn top_cosines<'a>(
     if k == 0 {
         return (best, 0);
     }
-    for v in samples {
-        let c = cosine(centroid, v);
+    for (v, norm) in samples {
+        let c = cosine_with_norms(centroid, centroid_norm, v, norm);
         if !c.is_finite() {
             continue;
         }
@@ -106,10 +117,15 @@ fn top_cosines<'a>(
     (best, n)
 }
 
-fn score_pool<P: SamplePoolEntry>(centroid: &[f32], person: &P, pool: Pool) -> Option<f32> {
-    let (confirmed, nc) = top_cosines(centroid, person.confirmed(), TOP_K);
+fn score_pool<P: SamplePoolEntry>(
+    centroid: &[f32],
+    centroid_norm: f64,
+    person: &P,
+    pool: Pool,
+) -> Option<f32> {
+    let (confirmed, nc) = top_cosines(centroid, centroid_norm, person.confirmed(), TOP_K);
     let (weak, nw) = match pool {
-        Pool::Ordinary => top_cosines(centroid, person.weak(), TOP_K - nc),
+        Pool::Ordinary => top_cosines(centroid, centroid_norm, person.weak(), TOP_K - nc),
         Pool::Confirmed => ([0.0; TOP_K], 0),
     };
     if nc == 0 && nw == 0 {
@@ -212,13 +228,14 @@ where
     if !centroid.iter().all(|x| x.is_finite()) {
         return Vec::new();
     }
+    let centroid_norm = norm_sq_f64(centroid).sqrt();
     let margin = thresholds.and_then(|t| t.margin).unwrap_or(0.0);
     let boost = (0.5 * margin.max(0.0)).min(0.03);
     let mut ranked: Vec<Ranked> = people
         .into_iter()
         .filter(|p| !rejected.contains(p.person_id()))
         .filter_map(|p| {
-            let raw = score_pool(centroid, &p, pool)?;
+            let raw = score_pool(centroid, centroid_norm, &p, pool)?;
             let person_id = p.person_id();
             let on_roster = roster.is_some_and(|r| r.contains(person_id));
             Some(Ranked {
@@ -1262,5 +1279,50 @@ mod tests {
         assert_eq!(cap_samples(&samples, 3), vec![0, 2, 3]);
         assert_eq!(cap_samples(&samples, 2).len(), 2);
         assert!(!cap_samples(&samples, 2).contains(&1));
+    }
+
+    #[test]
+    fn precomputed_norm_scoring_matches_cosine_at_zero_subnormal_and_boundaries() {
+        let zero = vec![0.0f32, 0.0];
+        let a = vec![1.0f32, 3.0];
+        let b = vec![-0.128_916_58f32, 0.991_655_47];
+        let tiny = vec![1e-40f32, 2e-40];
+        let huge = vec![1e38f32, -1e38];
+        let mismatch = vec![1.0f32, 0.0, 0.0];
+
+        // Zero vectors still score 0.0 and stay in rankings, matching `cosine`.
+        let p_zero = PersonSamples {
+            person_id: pid("a1a1a1"),
+            confirmed: vec![zero.clone()],
+            weak: Vec::new(),
+        };
+        let p_boundary = PersonSamples {
+            person_id: pid("b2b2b2"),
+            confirmed: vec![b.clone(), mismatch.clone()],
+            weak: vec![tiny.clone()],
+        };
+        let p_huge = PersonSamples {
+            person_id: pid("c3c3c3"),
+            confirmed: vec![huge.clone()],
+            weak: Vec::new(),
+        };
+
+        assert_eq!(score(&zero, &p_boundary), Some(0.0));
+        assert_eq!(score(&a, &p_zero), Some(0.0));
+        assert_eq!(score(&[], &p_boundary), Some(0.0));
+        assert_eq!(score(&a, &p_boundary).unwrap().to_bits(), {
+            let c1 = cosine(&a, &b);
+            let c2 = cosine(&a, &mismatch);
+            let w1 = cosine(&a, &tiny);
+            ((c1 + c2 + WEAK_WEIGHT * w1) / (2.0 + WEAK_WEIGHT)).to_bits()
+        });
+        assert_eq!(
+            score(&huge, &p_huge).unwrap().to_bits(),
+            cosine(&huge, &huge).to_bits()
+        );
+        // Ranking a zero centroid still returns all people with score 0.0.
+        let ranked = rank(&zero, &[p_boundary, p_zero, p_huge], &[], None, None);
+        assert_eq!(ranked.len(), 3);
+        assert!(ranked.iter().all(|r| r.score == 0.0));
     }
 }

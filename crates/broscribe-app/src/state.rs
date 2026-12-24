@@ -1095,9 +1095,11 @@ impl AppState {
             return;
         }
         let old_profile = self.config.profile.clone();
+        let speaker_model_changed =
+            self.config.profile.speaker_embedding != config.profile.speaker_embedding;
         let review_changed = self.config.review_min_speech_s() != config.review_min_speech_s()
             || self.config.identity_checks != config.identity_checks
-            || self.config.profile.speaker_embedding != config.profile.speaker_embedding
+            || speaker_model_changed
             || self
                 .config
                 .thresholds(&self.config.profile.speaker_embedding)
@@ -1132,8 +1134,25 @@ impl AppState {
         if retention_changed {
             self.refresh_activity(cx);
         }
-        if language_changed {
-            // The recheck keeps dated meeting labels from the background read.
+        if speaker_model_changed {
+            let old_jobs = [
+                broscribe_core::learning::profile_job_id(
+                    &self.library,
+                    &old_profile.speaker_embedding,
+                ),
+                broscribe_core::learning::job_id(&old_profile.speaker_embedding),
+            ];
+            if self.recheck_request.as_ref().is_none_or(|request| {
+                request.source_meeting.is_some() || old_jobs.contains(&request.job_id)
+            }) {
+                self.recheck_request = None;
+                self.recheck.value = Recheck::default();
+                self.recheck.error = None;
+            }
+        }
+        if language_changed || speaker_model_changed {
+            // The recheck keeps dated meeting labels from the background read
+            // and follows the active speaker embedding model.
             self.refresh_recheck(cx);
         }
         if review_changed {
@@ -1898,10 +1917,11 @@ impl AppState {
     /// The running recheck's own progress text (counts), when its worker
     /// reported one.
     pub fn recheck_progress(&self) -> Option<&str> {
+        let id = self.recheck.value.status.as_ref()?.job_id.as_str();
         self.jobs
             .active
             .iter()
-            .find(|j| j.kind.as_deref() == Some(REIDENTIFY_KIND))
+            .find(|j| j.kind.as_deref() == Some(REIDENTIFY_KIND) && j.job_id == id)
             .and_then(|j| j.message.as_deref())
     }
 
