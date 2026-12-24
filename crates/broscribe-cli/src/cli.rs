@@ -490,6 +490,9 @@ pub(crate) enum Command {
         /// Only preview reads the meeting without handing anything to another app.
         #[arg(value_enum,default_value_t = FollowUpAction::Preview)]
         action: FollowUpAction,
+        /// Address the mail and invitation drafts to the other participants.
+        #[arg(long)]
+        to_participants: bool,
     },
     /// List or update action items, or create and delete manual ones.
     #[command(args_conflicts_with_subcommands = true)]
@@ -1141,6 +1144,27 @@ impl From<ActionSourceArg> for broscribe_core::index::ActionSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DueArg {
+    Today,
+    Overdue,
+    Week,
+    None,
+}
+
+impl DueArg {
+    pub fn on(self, today: chrono::NaiveDate) -> broscribe_core::index::Due {
+        use broscribe_core::index::{Due, week_end};
+        match self {
+            Self::Today => Due::Between(today, today),
+            Self::Overdue => Due::OverdueOn(today),
+            Self::Week => Due::Between(today, week_end(today)),
+            Self::None => Due::Unset,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ActionsArgs {
     /// Show only manually created actions or only actions from summaries.
@@ -1152,6 +1176,9 @@ pub(crate) struct ActionsArgs {
     /// Only actions with this status.
     #[arg(long, value_enum)]
     pub status: Option<ActionStatusArg>,
+    /// Due today, open and overdue, due from today to Sunday, or no due date.
+    #[arg(long, value_enum)]
+    pub due: Option<DueArg>,
     /// Meeting start or standalone action creation since 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
     #[arg(long)]
     pub since: Option<String>,
@@ -1192,8 +1219,11 @@ pub(crate) enum ActionsCmd {
         due: Option<chrono::NaiveDate>,
         #[arg(long)]
         meeting: Option<broscribe_core::MeetingId>,
-        /// Read text, owner, due and meeting_id as JSON from stdin.
-        #[arg(long, conflicts_with_all = ["text", "owner", "due", "meeting"])]
+        /// Start of the transcript line it comes from, to open the meeting there.
+        #[arg(long = "at-seconds", value_name = "SECONDS", requires = "meeting")]
+        at_seconds: Option<f64>,
+        /// Read text, owner, due, meeting_id and at_s as JSON from stdin.
+        #[arg(long, conflicts_with_all = ["text", "owner", "due", "meeting", "at_seconds"])]
         spec_stdin: bool,
     },
     /// Edit a manual action or correct a summary action's owner or due date.

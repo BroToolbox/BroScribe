@@ -2342,6 +2342,92 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
     assert_eq!(changed[1]["action"]["status"], "done");
 }
 
+/// The first page's day decides what is due today, also after midnight.
+#[test]
+fn a_due_filter_keeps_its_day_across_pages_on_both_front_ends() {
+    let f = Fixture::with_meetings(1);
+    let noon = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+        .unwrap()
+        .to_utc();
+    let day = noon.with_timezone(&chrono::Local).date_naive().to_string();
+    for text in ["Book the room", "Draft the agenda"] {
+        f.cli_ok(&["actions", "add", "--text", text, "--due", &day]);
+    }
+    f.cli_ok(&["actions", "add", "--text", "No date"]);
+    f.set_now(noon);
+    let first = f.cli_ok(&["actions", "--due", "today", "--page-size", "1"]);
+    f.set_now(noon + chrono::Duration::days(1));
+    let next = f
+        .mcp(vec![(
+            "list_action_items",
+            json!({"due":"today", "page_size":1, "cursor":first["next_cursor"]}),
+        )])
+        .remove(0);
+    let texts: std::collections::BTreeSet<_> = [&first, &next]
+        .map(|page| page["actions"][0]["text"].as_str().unwrap())
+        .into();
+    assert_eq!(texts, ["Book the room", "Draft the agenda"].into());
+    assert_eq!(next["next_cursor"], Value::Null);
+}
+
+/// Both lists tell the time of an action from a line, also at the very start,
+/// and nothing for one without a line.
+#[test]
+fn an_action_from_a_transcript_line_keeps_its_place_on_both_front_ends() {
+    let f = Fixture::with_meetings(1);
+    let id = f.ids[0].as_str();
+    let lib = Library::open_existing(f.lib()).unwrap();
+    lib.write(|tx| {
+        tx.update_meeting(&f.ids[0], |meeting| {
+            let mut second = meeting.segments[0].clone();
+            (second.id, second.start, second.end) = (9001, 5880.2, 5884.);
+            meeting.segments[0].start = 0.;
+            meeting.segments.push(second);
+            Ok(())
+        })
+    })
+    .unwrap();
+    let add = [
+        "actions",
+        "add",
+        "--text",
+        "Send the quote",
+        "--meeting",
+        id,
+    ];
+    let spec = |at_s: f64| json!({"text":"Send the quote", "meeting_id":id, "at_s":at_s});
+    let real = f.cli_ok(&[&add[..], &["--at-seconds", "5880.2"]].concat());
+    let zero = f.mcp(vec![("add_action_item", spec(0.))]).remove(0);
+    let none = f.cli_ok(&add);
+    let args = ["actions", "--source", "manual"];
+    let listed = [
+        f.cli_ok(&args),
+        f.mcp(vec![("list_action_items", json!({"source":"manual"}))])
+            .remove(0),
+    ];
+    for list in &listed {
+        for (added, at) in [
+            (&real, json!(5880.2)),
+            (&zero, json!(0.)),
+            (&none, json!(null)),
+        ] {
+            let mut actions = rows(list, "actions").iter();
+            let row = actions.find(|row| row["action_id"] == added["action"]["id"]);
+            assert_eq!(row.unwrap()["at_s"], at, "{list}");
+        }
+    }
+    assert!(f.cli_text(&args).contains("[manual]"));
+    let refused = f.cli_error(&[&add[..], &["--at-seconds", "99999"]].concat());
+    assert_eq!(refused, "invalid_input");
+    assert_eq!(
+        f.mcp_error("add_action_item", spec(99999.)),
+        "invalid_input"
+    );
+    // Nobody here has an address, and the command says so.
+    let said = f.cli_text(&["follow-up", id, "--to-participants"]);
+    assert!(said.contains("No participant has an address"), "{said}");
+}
+
 #[test]
 fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
     let f = Fixture::with_meetings(3);

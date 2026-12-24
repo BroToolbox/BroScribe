@@ -65,7 +65,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde::{Deserialize, Serialize};
 
 pub use enrichment::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, GeneratedHit, GeneratedKind,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Due, GeneratedHit,
+    GeneratedKind, week_end,
 };
 pub use page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, INVALID_CURSOR, IndexRevision, MAX_CURSOR_LEN,
@@ -97,30 +98,6 @@ pub const PENDING_REPAIR: &str = "pending.json";
 
 /// How long a connection waits for a SQLite lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(crate) enum ManualActionDelta<'a> {
-    Create {
-        expected_before_count: usize,
-        before_digest: &'a str,
-        after_digest: &'a str,
-        after: &'a ManualAction,
-    },
-    Update {
-        expected_before_count: usize,
-        before_digest: &'a str,
-        after_digest: &'a str,
-        before_revision: &'a str,
-        text_changed: bool,
-        after: &'a ManualAction,
-    },
-    Delete {
-        expected_before_count: usize,
-        before_digest: &'a str,
-        after_digest: &'a str,
-        before_revision: &'a str,
-        id: &'a str,
-    },
-}
 
 /// A connection to the library's index.
 pub struct Index {
@@ -620,185 +597,8 @@ impl Index {
 
     pub(crate) fn replace_manual_actions(&mut self, items: &[ManualAction]) -> Result<()> {
         let t = self.write_tx()?;
-        t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
-            .map_err(db)?;
         write_manual_actions(&t, items)?;
         schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
-        schema::bump_revision(&t)?;
-        t.commit().map_err(db)
-    }
-
-    /// Applies a single-item manual-action delta incrementally when the index is
-    /// proven current (no prior pending repair or backfill, matching row count,
-    /// collection digest and target revision), falling back to a full replacement
-    /// otherwise.
-    pub(crate) fn apply_manual_action_delta(
-        &mut self,
-        can_apply_delta: bool,
-        delta: ManualActionDelta<'_>,
-        all_items: &[ManualAction],
-    ) -> Result<()> {
-        if !can_apply_delta {
-            return self.replace_manual_actions(all_items);
-        }
-        let t = self.write_tx()?;
-        let current_count: i64 = t
-            .query_row("SELECT count(*) FROM manual_actions", [], |r| r.get(0))
-            .map_err(db)?;
-        let stored_digest: Option<String> = t
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                [schema::MANUAL_ACTIONS_DIGEST],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        let (expected_before, before_digest, after_digest) = match delta {
-            ManualActionDelta::Create {
-                expected_before_count,
-                before_digest,
-                after_digest,
-                ..
-            }
-            | ManualActionDelta::Update {
-                expected_before_count,
-                before_digest,
-                after_digest,
-                ..
-            }
-            | ManualActionDelta::Delete {
-                expected_before_count,
-                before_digest,
-                after_digest,
-                ..
-            } => (
-                i64::try_from(expected_before_count).unwrap_or(-1),
-                before_digest,
-                after_digest,
-            ),
-        };
-        let digest_matches = stored_digest.as_deref() == Some(before_digest)
-            || (stored_digest.is_none() && expected_before == 0 && current_count == 0);
-        let mut incremental_ok = !schema::has_mark(&t, schema::MANUAL_ACTIONS_BACKFILL)?
-            && current_count == expected_before
-            && digest_matches;
-        if incremental_ok {
-            match delta {
-                ManualActionDelta::Create { after, .. } => {
-                    t.prepare_cached(
-                        "INSERT INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    )
-                    .map_err(db)?
-                    .execute(params![
-                        after.id,
-                        after.text,
-                        after.owner_person_id.as_ref().map(PersonId::as_str),
-                        after.due.map(|d| d.to_string()),
-                        after.meeting_id.as_ref().map(MeetingId::as_str),
-                        enum_str(&after.status)?,
-                        after.status_updated_at.map(|at| at.to_rfc3339()),
-                        after.created_at.to_rfc3339(),
-                        schema::start_key(&after.created_at),
-                        after.revision(),
-                    ])
-                    .map_err(db)?;
-                    t.prepare_cached(
-                        "INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)",
-                    )
-                    .map_err(db)?
-                    .execute([&after.id, &after.text])
-                    .map_err(db)?;
-                }
-                ManualActionDelta::Update {
-                    before_revision,
-                    text_changed,
-                    after,
-                    ..
-                } => {
-                    let stored_rev: Option<String> = t
-                        .query_row(
-                            "SELECT revision FROM manual_actions WHERE action_id = ?1",
-                            [&after.id],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(db)?;
-                    if stored_rev.as_deref() == Some(before_revision) {
-                        t.prepare_cached(
-                            "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
-                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                        )
-                        .map_err(db)?
-                        .execute(params![
-                            after.id,
-                            after.text,
-                            after.owner_person_id.as_ref().map(PersonId::as_str),
-                            after.due.map(|d| d.to_string()),
-                            after.meeting_id.as_ref().map(MeetingId::as_str),
-                            enum_str(&after.status)?,
-                            after.status_updated_at.map(|at| at.to_rfc3339()),
-                            after.created_at.to_rfc3339(),
-                            schema::start_key(&after.created_at),
-                            after.revision(),
-                        ])
-                        .map_err(db)?;
-                        if text_changed {
-                            t.prepare_cached("DELETE FROM manual_actions_fts WHERE action_id = ?1")
-                                .map_err(db)?
-                                .execute([&after.id])
-                                .map_err(db)?;
-                            t.prepare_cached(
-                                "INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)",
-                            )
-                            .map_err(db)?
-                            .execute([&after.id, &after.text])
-                            .map_err(db)?;
-                        }
-                    } else {
-                        incremental_ok = false;
-                    }
-                }
-                ManualActionDelta::Delete {
-                    before_revision,
-                    id,
-                    ..
-                } => {
-                    let stored_rev: Option<String> = t
-                        .query_row(
-                            "SELECT revision FROM manual_actions WHERE action_id = ?1",
-                            [id],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(db)?;
-                    if stored_rev.as_deref() == Some(before_revision) {
-                        t.prepare_cached("DELETE FROM manual_actions WHERE action_id = ?1")
-                            .map_err(db)?
-                            .execute([id])
-                            .map_err(db)?;
-                        t.prepare_cached("DELETE FROM manual_actions_fts WHERE action_id = ?1")
-                            .map_err(db)?
-                            .execute([id])
-                            .map_err(db)?;
-                    } else {
-                        incremental_ok = false;
-                    }
-                }
-            }
-        }
-        if incremental_ok {
-            t.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-                params![schema::MANUAL_ACTIONS_DIGEST, after_digest],
-            )
-            .map_err(db)?;
-        } else {
-            t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
-                .map_err(db)?;
-            write_manual_actions(&t, all_items)?;
-            schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
-        }
         schema::bump_revision(&t)?;
         t.commit().map_err(db)
     }
@@ -2056,16 +1856,32 @@ fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
     }
 }
 
+/// Writes only what differs: a revision covers every column of its row.
 fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()> {
-    let mut insert = conn.prepare(
-        "INSERT INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
+    let mut stored: HashMap<String, (String, String)> = conn
+        .prepare("SELECT action_id, revision, text FROM manual_actions")
+        .map_err(db)?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+        .map_err(db)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)?;
+    let mut write = conn.prepare(
+        "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
     ).map_err(db)?;
-    let mut words = conn
+    let mut add_words = conn
         .prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")
         .map_err(db)?;
+    let mut drop_words = conn
+        .prepare("DELETE FROM manual_actions_fts WHERE action_id = ?1")
+        .map_err(db)?;
     for a in items {
-        insert
+        let revision = a.revision();
+        let before = stored.remove(&a.id);
+        if before.as_ref().is_some_and(|(old, _)| *old == revision) {
+            continue;
+        }
+        write
             .execute(params![
                 a.id,
                 a.text,
@@ -2076,17 +1892,21 @@ fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()>
                 a.status_updated_at.map(|at| at.to_rfc3339()),
                 a.created_at.to_rfc3339(),
                 schema::start_key(&a.created_at),
-                a.revision()
+                revision
             ])
             .map_err(db)?;
-        words.execute([&a.id, &a.text]).map_err(db)?;
+        if before.as_ref().is_none_or(|(_, text)| *text != a.text) {
+            if before.is_some() {
+                drop_words.execute([&a.id]).map_err(db)?;
+            }
+            add_words.execute([&a.id, &a.text]).map_err(db)?;
+        }
     }
-    let digest = manual_actions::collection_digest(items);
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-        params![schema::MANUAL_ACTIONS_DIGEST, digest],
-    )
-    .map_err(db)?;
+    for id in stored.keys() {
+        conn.execute("DELETE FROM manual_actions WHERE action_id = ?1", [id])
+            .map_err(db)?;
+        drop_words.execute([id]).map_err(db)?;
+    }
     Ok(())
 }
 

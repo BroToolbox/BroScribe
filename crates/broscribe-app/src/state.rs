@@ -43,6 +43,7 @@ use crate::jobs::{
     WorkerState,
 };
 use crate::learning::{Recheck, read_recheck_in};
+use crate::views::actions::data::{Place, Source};
 use crate::views::generate::{
     GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, ReceiversAnswer,
     list_providers, read_summary_receivers,
@@ -332,12 +333,23 @@ pub(crate) fn verified_daemon_library(
     verify_library_paths(open, reported)
 }
 
+/// The words of a transcript line and the second it starts at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpokenLine {
+    pub text: String,
+    pub start: f64,
+}
+
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppEvent {
     OpenMeetingLine {
         id: MeetingId,
         segment: u32,
+    },
+    OpenMeetingTime {
+        id: MeetingId,
+        at: f64,
     },
     ConfirmRetriedDeletion {
         id: MeetingId,
@@ -359,7 +371,11 @@ pub enum AppEvent {
     SetupFinished,
     OpenSettings(Option<SettingsPage>),
     OpenSummarySettings(SummarySettingsSection),
-    NewMeetingAction(MeetingId),
+    /// A new action for a meeting, from one of its transcript lines or not.
+    NewMeetingAction {
+        meeting: MeetingId,
+        line: Option<SpokenLine>,
+    },
     OpenTodayActions {
         due_today: bool,
     },
@@ -2802,6 +2818,31 @@ impl AppState {
     ) {
         self.open_meeting(id.clone(), cx);
         cx.emit(AppEvent::OpenMeetingLine { id, segment });
+    }
+
+    /// Opens the meeting an action or decision comes from, at its line or
+    /// time, unless the user goes elsewhere while that is looked up.
+    pub(crate) fn open_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        let (from, library) = (self.route().clone(), self.library().clone());
+        let job = cx.background_spawn(async move { (source.place(&library), source) });
+        cx.spawn(async move |this, cx| {
+            let (place, source) = job.await;
+            let id = source.meeting().clone();
+            let _ = this.update(cx, |this, cx| {
+                if *this.route() != from {
+                    return;
+                }
+                match place {
+                    Some(Place::Line(line)) => this.open_meeting_at_line(id, line, cx),
+                    Some(Place::Time(at)) => {
+                        this.open_meeting(id.clone(), cx);
+                        cx.emit(AppEvent::OpenMeetingTime { id, at });
+                    }
+                    None => this.open_meeting(id, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens a result whose highlighted excerpt is owned by another surface.

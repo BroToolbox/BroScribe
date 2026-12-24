@@ -604,7 +604,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
         },
         Command::Templates { action } => templates::run(ctx, action),
-        Command::FollowUp { meeting, action } => follow_up::run(ctx, &meeting, action),
+        Command::FollowUp {
+            meeting,
+            action,
+            to_participants,
+        } => follow_up::run(ctx, &meeting, action, to_participants),
         Command::Export(mut a) => {
             if a.spec_stdin {
                 let spec = ctx.input_json::<ExportSpec>("export")?;

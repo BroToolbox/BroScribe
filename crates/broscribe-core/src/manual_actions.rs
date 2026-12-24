@@ -2,16 +2,18 @@
 //! Only the library writer replaces actions.json. Its owners are stored as
 //! selected, so undoing a profile merge restores the original assignments.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::index::{Index, IndexItem};
-use crate::schema::{self, ActionStatus, ProcessingStatus};
+use crate::index::{ActionItem, ActionSource, Index, IndexItem};
+use crate::schema::{self, ActionStatus, Meeting, ProcessingStatus, Segment};
 use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, lifecycle, ops, paths};
 
 const VERSION: u32 = 1;
+/// The most characters an action's text has.
+pub const MAX_TEXT: usize = 4096;
 
 /// Summary IDs are local to a meeting. Manual IDs are library-wide, even when linked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +49,7 @@ struct File<T> {
     items: T,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualAction {
     pub id: String,
@@ -55,6 +57,10 @@ pub struct ManualAction {
     pub owner_person_id: Option<PersonId>,
     pub due: Option<NaiveDate>,
     pub meeting_id: Option<MeetingId>,
+    /// The second of the meeting its transcript line starts at. Not written
+    /// without one: a build from before this field refuses the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_s: Option<f64>,
     pub status: ActionStatus,
     pub created_at: DateTime<FixedOffset>,
     pub updated_at: DateTime<FixedOffset>,
@@ -64,6 +70,14 @@ pub struct ManualAction {
 impl ManualAction {
     pub fn revision(&self) -> String {
         schema::sha256_hex(&serde_json::to_vec(self).expect("serializable action"))
+    }
+
+    /// Another meeting, or none, no longer holds the line.
+    pub(crate) fn link(&mut self, meeting: Option<MeetingId>) {
+        if self.meeting_id != meeting {
+            self.meeting_id = meeting;
+            self.at_s = None;
+        }
     }
 
     pub(crate) fn touch(&mut self) {
@@ -116,6 +130,8 @@ pub struct Create {
     pub owner: Option<PersonId>,
     pub due: Option<NaiveDate>,
     pub meeting_id: Option<MeetingId>,
+    /// The start of the transcript line it comes from, in seconds.
+    pub at_s: Option<f64>,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -134,7 +150,7 @@ pub struct Edit {
 fn text(value: &str) -> Result<&str> {
     let value = value.trim();
     if value.is_empty()
-        || value.chars().count() > 4096
+        || value.chars().count() > MAX_TEXT
         || value.chars().any(crate::names::is_name_control)
     {
         return Err(Error::InvalidInput(
@@ -144,7 +160,41 @@ fn text(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&MeetingId>) -> Result<()> {
+/// Whole milliseconds, which a file gives back unchanged. The last digit of
+/// a longer number can differ after a read, and with it the revision.
+fn millis(seconds: f64) -> f64 {
+    (seconds * 1000.).round() / 1000.
+}
+
+/// The transcript lines that start at `at`; one with its text removed is not
+/// shown. Two speakers can start together, and only the time is saved, so more
+/// than one names none of them.
+pub fn lines_from(meeting: &Meeting, at: f64) -> impl Iterator<Item = &Segment> {
+    let lines = meeting.segments.iter();
+    lines.filter(move |line| millis(line.start) == millis(at) && !line.text.trim().is_empty())
+}
+
+/// Adds the times of manual actions, which the index does not hold, to a
+/// list. Without a readable file they stay unknown.
+pub fn add_times(lib: &Library, items: &mut [ActionItem]) {
+    if items.iter().all(|item| item.source != ActionSource::Manual) {
+        return;
+    }
+    let saved = load(lib).unwrap_or_default().into_iter();
+    let times: HashMap<_, _> = saved.map(|action| (action.id, action.at_s)).collect();
+    for item in items {
+        if item.source == ActionSource::Manual {
+            item.at_s = times.get(&item.action_id).copied().flatten();
+        }
+    }
+}
+
+/// Gives back the linked meeting, read once.
+fn check_links(
+    lib: &Library,
+    owner: Option<&PersonId>,
+    meeting: Option<&MeetingId>,
+) -> Result<Option<Meeting>> {
     if let Some(owner) = owner {
         lib.load_person(owner)?;
         if ops::pending_person_merge(lib)?.is_some_and(|p| &p.source == owner)
@@ -159,15 +209,15 @@ fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&Meeting
             ));
         }
     }
-    if let Some(id) = meeting {
-        check_deletion(lib, id)?;
-        if lib.load_meeting(id)?.processing.status == ProcessingStatus::Provisional {
-            return Err(Error::InvalidInput(
-                "Wait for the meeting to finish processing.".into(),
-            ));
-        }
+    let Some(id) = meeting else { return Ok(None) };
+    check_deletion(lib, id)?;
+    let meeting = lib.load_meeting_without_words(id)?;
+    if meeting.processing.status == ProcessingStatus::Provisional {
+        return Err(Error::InvalidInput(
+            "Wait for the meeting to finish processing.".into(),
+        ));
     }
-    Ok(())
+    Ok(Some(meeting))
 }
 
 pub(crate) fn before_owner_change(tx: &WriteTx<'_>) -> Result<bool> {
@@ -219,11 +269,6 @@ pub fn load(lib: &Library) -> Result<Vec<ManualAction>> {
 }
 
 pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
-    let _ = save_marking(tx, items)?;
-    Ok(())
-}
-
-fn save_marking(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<bool> {
     let path = tx.root().join(paths::ACTIONS_JSON);
     let bytes = fsutil::json_bytes(
         &path,
@@ -232,18 +277,16 @@ fn save_marking(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<bool> {
             items,
         },
     )?;
-    let fresh_mark = tx.index_changed(IndexItem::ManualActions)?;
+    tx.index_changed(IndexItem::ManualActions)?;
     let mut published = false;
     match fsutil::write_atomic_tracked_with_mode(&path, &bytes, Some(0o600), &mut published) {
         Err(_) if published => Err(ops::action_sync_uncertain()),
-        Err(e) => Err(e),
-        Ok(()) => Ok(fresh_mark),
+        result => result,
     }
 }
 
 fn resolve_items(lib: &Library, items: &[ManualAction]) -> Result<Vec<ManualAction>> {
-    let mut owner_cache: std::collections::HashMap<PersonId, Option<PersonId>> =
-        std::collections::HashMap::new();
+    let mut owner_cache: HashMap<PersonId, Option<PersonId>> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut resolved = item.clone();
@@ -266,115 +309,14 @@ pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
     resolve_items(lib, &items)
 }
 
-enum PublishDelta<'a> {
-    Create {
-        before_count: usize,
-    },
-    Update {
-        before_count: usize,
-        index: usize,
-        before_revision: &'a str,
-        text_changed: bool,
-    },
-    Delete {
-        before_count: usize,
-        before_revision: &'a str,
-        id: &'a str,
-    },
-}
-
-pub(crate) fn collection_digest(items: &[ManualAction]) -> String {
-    let entries: Vec<(&str, String)> = items
-        .iter()
-        .map(|a| (a.id.as_str(), a.revision()))
-        .collect();
-    collection_digest_entries(entries)
-}
-
-fn collection_digest_entries(mut entries: Vec<(&str, String)>) -> String {
-    use sha2::{Digest as _, Sha256};
-    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let mut h = Sha256::new();
-    for (id, rev) in entries {
-        h.update((id.len() as u64).to_le_bytes());
-        h.update(id.as_bytes());
-        h.update((rev.len() as u64).to_le_bytes());
-        h.update(rev.as_bytes());
-    }
-    schema::hex(&h.finalize())
-}
-
-fn publish_delta(
-    tx: &WriteTx<'_>,
-    index: &mut Index,
-    items: &[ManualAction],
-    kind: PublishDelta<'_>,
-) -> Result<()> {
+fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Result<()> {
     // Resolve every owner before replacing the file (memoized per distinct
     // owner ID). A bad redirect must never turn an apparently failed create
     // into a duplicate on retry.
     let rows = resolve_items(tx.library(), items)?;
-    let after_entries: Vec<(&str, String)> =
-        rows.iter().map(|a| (a.id.as_str(), a.revision())).collect();
-    let before_digest = match kind {
-        PublishDelta::Create { .. } => {
-            collection_digest_entries(after_entries[..after_entries.len() - 1].to_vec())
-        }
-        PublishDelta::Update {
-            index: pos,
-            before_revision,
-            ..
-        } => {
-            let mut entries = after_entries.clone();
-            entries[pos].1 = before_revision.to_owned();
-            collection_digest_entries(entries)
-        }
-        PublishDelta::Delete {
-            before_revision,
-            id,
-            ..
-        } => {
-            let mut entries = after_entries.clone();
-            entries.push((id, before_revision.to_owned()));
-            collection_digest_entries(entries)
-        }
-    };
-    let after_digest = collection_digest_entries(after_entries);
-    let fresh_mark = save_marking(tx, items)?;
-    let delta = match kind {
-        PublishDelta::Create { before_count } => crate::index::ManualActionDelta::Create {
-            expected_before_count: before_count,
-            before_digest: &before_digest,
-            after_digest: &after_digest,
-            after: rows.last().expect("inserted action"),
-        },
-        PublishDelta::Update {
-            before_count,
-            index: pos,
-            before_revision,
-            text_changed,
-        } => crate::index::ManualActionDelta::Update {
-            expected_before_count: before_count,
-            before_digest: &before_digest,
-            after_digest: &after_digest,
-            before_revision,
-            text_changed,
-            after: &rows[pos],
-        },
-        PublishDelta::Delete {
-            before_count,
-            before_revision,
-            id,
-        } => crate::index::ManualActionDelta::Delete {
-            expected_before_count: before_count,
-            before_digest: &before_digest,
-            after_digest: &after_digest,
-            before_revision,
-            id,
-        },
-    };
+    save(tx, items)?;
     index
-        .apply_manual_action_delta(fresh_mark, delta, &rows)
+        .replace_manual_actions(&rows)
         .map_err(ops::action_saved_index_pending)?;
     tx.index_synced(&IndexItem::ManualActions);
     Ok(())
@@ -396,7 +338,13 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
     let lib = tx.library();
     let mut items = load(lib)?;
     let value = text(&spec.text)?;
-    check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    let meeting = check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    let at_s = spec.at_s.map(millis);
+    if at_s.is_some_and(|at| meeting.is_none_or(|m| lines_from(&m, at).next().is_none())) {
+        return Err(Error::InvalidInput(
+            "Choose a meeting and the start of one of its transcript lines.".into(),
+        ));
+    }
     let id = loop {
         let id = format!("ma-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);
         if !items.iter().any(|a| a.id == id) {
@@ -409,15 +357,15 @@ pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<M
         text: value.into(),
         owner_person_id: spec.owner,
         meeting_id: spec.meeting_id,
+        at_s,
         due: spec.due,
         status: ActionStatus::Open,
         created_at: now,
         updated_at: now,
         status_updated_at: None,
     };
-    let before_count = items.len();
     items.push(action.clone());
-    publish_delta(tx, index, &items, PublishDelta::Create { before_count })?;
+    publish(tx, index, &items)?;
     Ok(action)
 }
 
@@ -444,10 +392,8 @@ pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Re
     }
     let lib = tx.library();
     let mut items = load(lib)?;
-    let before_count = items.len();
     let i = position(&items, id)?;
-    let before_resolved = items[i].check(lib, spec.expected.as_deref())?;
-    let before_rev = before_resolved.revision();
+    items[i].check(lib, spec.expected.as_deref())?;
     let item = &mut items[i];
     check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
     let before = item.clone();
@@ -461,22 +407,11 @@ pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Re
         item.due = spec.due;
     }
     if spec.clear_meeting || spec.meeting_id.is_some() {
-        item.meeting_id = spec.meeting_id;
+        item.link(spec.meeting_id);
     }
     if *item != before {
-        let text_changed = item.text != before.text;
         item.touch();
-        publish_delta(
-            tx,
-            index,
-            &items,
-            PublishDelta::Update {
-                before_count,
-                index: i,
-                before_revision: &before_rev,
-                text_changed,
-            },
-        )?;
+        publish(tx, index, &items)?;
     }
     items[i].resolved(lib)
 }
@@ -513,26 +448,14 @@ fn change_status(
 ) -> Result<ManualAction> {
     let lib = tx.library();
     let mut items = load(lib)?;
-    let before_count = items.len();
     let i = position(&items, id)?;
-    let before_resolved = items[i].check(lib, expected)?;
-    let before_rev = before_resolved.revision();
+    items[i].check(lib, expected)?;
     let item = &mut items[i];
     if item.status != status {
         item.status = status;
         item.touch();
         item.status_updated_at = updated;
-        publish_delta(
-            tx,
-            index,
-            &items,
-            PublishDelta::Update {
-                before_count,
-                index: i,
-                before_revision: &before_rev,
-                text_changed: false,
-            },
-        )?;
+        publish(tx, index, &items)?;
     }
     items[i].resolved(lib)
 }
@@ -544,21 +467,10 @@ pub fn delete(
     expected: &str,
 ) -> Result<ManualAction> {
     let mut items = load(tx.library())?;
-    let before_count = items.len();
     let i = position(&items, id)?;
     let removed = items[i].check(tx.library(), Some(expected))?;
-    let before_rev = removed.revision();
     items.remove(i);
-    publish_delta(
-        tx,
-        index,
-        &items,
-        PublishDelta::Delete {
-            before_count,
-            before_revision: &before_rev,
-            id,
-        },
-    )?;
+    publish(tx, index, &items)?;
     Ok(removed)
 }
 
@@ -758,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_manual_action_delta_handles_status_edit_delete_and_stale_fallback() {
+    fn a_change_writes_its_own_row_and_words_and_repairs_a_stale_row() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let a1 = ops::with_index(&lib, |tx, index| {
@@ -784,7 +696,7 @@ mod tests {
         })
         .unwrap();
 
-        // Status toggle updates status incrementally while keeping FTS intact.
+        // A status change keeps the words searchable.
         let done = ops::with_index(&lib, |tx, index| {
             set_status(tx, index, &a1.id, ActionStatus::Done, None)
         })
@@ -834,7 +746,7 @@ mod tests {
         );
         drop(ro);
 
-        // Simulate stale SQLite row (wrong revision) so delta falls back to full sync.
+        // A row left at another revision does not outlive its action.
         rusqlite::Connection::open(Index::path(lib.root()))
             .unwrap()
             .execute(
@@ -901,8 +813,7 @@ mod tests {
         // Restore the backup on disk (same item count = 2, A unchanged, B reverted).
         std::fs::write(&actions_path, backup).unwrap();
 
-        // Now update unchanged action A: collection digest mismatch must trigger
-        // full sync so sibling B and its FTS row are repaired instead of staying stale.
+        // A change to action A must also repair sibling B and its words.
         ops::with_index(&lib, |tx, index| {
             set_status(tx, index, &a1.id, ActionStatus::Done, None)
         })
@@ -926,5 +837,90 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_line_link_needs_a_line_and_goes_away_with_its_meeting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let mut meeting = schema::tests::sample_meeting();
+        let line = |id, start, end| Segment {
+            id,
+            track: "mic".into(),
+            speaker: None,
+            start,
+            end,
+            text: format!("Synthetic line {id}."),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        };
+        // Two speakers start together at 4 s.
+        meeting.segments = vec![line(1, 1.14, 6.), line(2, 4., 8.), line(3, 4., 5.)];
+        let starts = |at| {
+            let lines = lines_from(&meeting, at);
+            lines.map(|line| line.id).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(1.1400000000000001), [1]);
+        assert_eq!(starts(4.), [2, 3]);
+        assert!(starts(2.).is_empty() && starts(f64::NAN).is_empty());
+        let mut removed = meeting.clone();
+        removed.segments[2].text = " ".into();
+        let left = lines_from(&removed, 4.).map(|line| line.id);
+        assert_eq!(left.collect::<Vec<_>>(), [2]);
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let add = |meeting_id: Option<&MeetingId>, at_s| {
+            ops::with_index(&lib, |tx, index| {
+                let spec = Create {
+                    text: "Send the quote".into(),
+                    meeting_id: meeting_id.cloned(),
+                    at_s,
+                    ..Default::default()
+                };
+                create(tx, index, spec)
+            })
+        };
+        for (meeting_id, at) in [(None, 4.), (Some(&meeting.id), 2.)] {
+            let error = add(meeting_id, Some(at)).unwrap_err();
+            assert_eq!(error.code(), "invalid_input");
+        }
+        // The number is written so that reading the file gives it back: the
+        // listed revision still fits.
+        let added = add(Some(&meeting.id), Some(1.1400000000000001)).unwrap();
+        let ro = Index::open_for_actions(&lib).unwrap();
+        let mut listed = ro.list_actions(&ActionQuery::default()).unwrap();
+        assert_eq!(listed[0].at_s, None, "the index does not know it");
+        add_times(&lib, &mut listed);
+        assert_eq!(listed[0].at_s, Some(1.14));
+        assert_eq!(listed[0].revision, Some(added.revision()));
+        assert_eq!(get(&lib, &added.id).unwrap(), added);
+        drop(ro);
+        let (id, revision) = (&added.id, listed[0].revision.as_deref());
+        ops::with_index(&lib, |tx, index| {
+            set_status(tx, index, id, ActionStatus::Done, revision)
+        })
+        .unwrap();
+        // Without a line the file stays readable for builds before the field.
+        let plain = add(Some(&meeting.id), None).unwrap();
+        assert!(serde_json::to_value(&plain).unwrap().get("at_s").is_none());
+
+        let action = add(Some(&meeting.id), Some(4.)).unwrap();
+        let change =
+            |spec| ops::with_index(&lib, |tx, index| edit(tx, index, &action.id, spec)).unwrap();
+        let kept = change(Edit {
+            text: Some("Send the new quote".into()),
+            meeting_id: Some(meeting.id.clone()),
+            ..Default::default()
+        });
+        assert_eq!(kept.at_s, Some(4.));
+        let unlinked = change(Edit {
+            clear_meeting: true,
+            ..Default::default()
+        });
+        assert_eq!((unlinked.meeting_id, unlinked.at_s), (None, None));
     }
 }

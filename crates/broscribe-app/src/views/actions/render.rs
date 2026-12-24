@@ -13,7 +13,6 @@ use gpui::{
 };
 
 use super::data::Sort;
-use super::filter_picker::FilterPicker;
 use super::{ActionsView, Due, Filters, Pane, Row, Status, data, key_id};
 use crate::i18n::{self, Key, PluralKey};
 use crate::ui::brand::brand;
@@ -213,25 +212,21 @@ impl ActionsView {
                                     false,
                                     cx,
                                 ))
-                                .child(FilterPicker {
-                                    id: "actions-owner-filter",
-                                    label: t(Key::ActionsOwner),
-                                    placeholder: t(Key::ActionsEveryone),
-                                    options: catalog.map(|c| c.owners.clone()).unwrap_or_default(),
-                                    selected: self
-                                        .filters
-                                        .owner
-                                        .as_ref()
-                                        .map_or("", PersonId::as_str)
-                                        .into(),
-                                    clearable: true,
-                                    disabled: false,
-                                    view: cx.weak_entity(),
-                                    choose: |this, value, cx| {
-                                        this.filters.owner = PersonId::parse(value).ok();
-                                        this.filter_changed(false, cx);
-                                    },
-                                }),
+                                .child(
+                                    Picker::shared(
+                                        "actions-owner-filter",
+                                        t(Key::ActionsOwner),
+                                        catalog.map(|c| c.owners.clone()).unwrap_or_default(),
+                                        self.filters.owner.as_ref().map_or("", PersonId::as_str),
+                                        cx,
+                                        |this, value, _, cx| {
+                                            this.filters.owner = PersonId::parse(value).ok();
+                                            this.filter_changed(false, cx);
+                                        },
+                                    )
+                                    .clearable(t(Key::ActionsEveryone))
+                                    .fit_content(),
+                                ),
                         )
                         .child(
                             row()
@@ -279,20 +274,22 @@ impl ActionsView {
                         )
                     })
                     .when(!actions, |bar| {
-                        bar.child(FilterPicker {
-                            id: "actions-topic-filter",
-                            label: t(Key::ActionsTopic),
-                            placeholder: t(Key::ActionsTopic),
-                            options: catalog.map(|c| c.topics.clone()).unwrap_or_default(),
-                            selected: self.filters.topic.clone().unwrap_or_default(),
-                            clearable: true,
-                            disabled: false,
-                            view: cx.weak_entity(),
-                            choose: |this, value, cx| {
-                                this.filters.topic = (!value.is_empty()).then(|| value.to_owned());
-                                this.filter_changed(false, cx);
-                            },
-                        })
+                        bar.child(
+                            Picker::shared(
+                                "actions-topic-filter",
+                                t(Key::ActionsTopic),
+                                catalog.map(|c| c.topics.clone()).unwrap_or_default(),
+                                self.filters.topic.clone().unwrap_or_default(),
+                                cx,
+                                |this, value, _, cx| {
+                                    this.filters.topic =
+                                        (!value.is_empty()).then(|| value.to_owned());
+                                    this.filter_changed(false, cx);
+                                },
+                            )
+                            .clearable(t(Key::ActionsTopic))
+                            .fit_content(),
+                        )
                     })
                     .child(kit::design_button(
                         "actions-more-filters",
@@ -324,25 +321,22 @@ impl ActionsView {
             .when(self.advanced, |bar| {
                 bar.child(
                     row()
-                        .child(FilterPicker {
-                            id: "actions-meeting-filter",
-                            label: t(Key::NavMeeting),
-                            placeholder: t(Key::NavMeeting),
-                            options: catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
-                            selected: self
-                                .filters
-                                .meeting
-                                .as_ref()
-                                .map_or("", |id| id.as_str())
-                                .into(),
-                            clearable: true,
-                            disabled: false,
-                            view: cx.weak_entity(),
-                            choose: |this, value, cx| {
-                                this.filters.meeting = broscribe_core::MeetingId::parse(value).ok();
-                                this.filter_changed(false, cx);
-                            },
-                        })
+                        .child(
+                            Picker::shared(
+                                "actions-meeting-filter",
+                                t(Key::NavMeeting),
+                                catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
+                                self.filters.meeting.as_ref().map_or("", |id| id.as_str()),
+                                cx,
+                                |this, value, _, cx| {
+                                    this.filters.meeting =
+                                        broscribe_core::MeetingId::parse(value).ok();
+                                    this.filter_changed(false, cx);
+                                },
+                            )
+                            .clearable(t(Key::NavMeeting))
+                            .fit_content(),
+                        )
                         .child(
                             div()
                                 .id("actions-date-filter")
@@ -510,7 +504,7 @@ impl ActionsView {
                             "actions-retry",
                             i18n::t(Key::CommonTryAgain, cx),
                             cx,
-                            |this, _, cx| this.read(true, false, cx),
+                            |this, _, cx| this.read(false, cx),
                         )
                         .into_any_element(),
                     ),
@@ -785,7 +779,7 @@ impl ActionsView {
                         .disabled(busy)
                         .on_click(move |window, cx| {
                             let _ = editor.update(cx, |this, cx| {
-                                this.begin(Some(edit.clone()), None, window, cx)
+                                this.begin(Some(edit.clone()), None, None, window, cx)
                             });
                         }),
                     )

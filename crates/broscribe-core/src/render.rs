@@ -27,6 +27,11 @@ impl PeopleLookup {
         self.people.get(id)
     }
 
+    /// The loaded profiles, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &Person> {
+        self.people.values()
+    }
+
     /// The person's name; "Me" for the self person without a name.
     pub fn display_name(&self, id: &PersonId) -> Option<&str> {
         let p = self.people.get(id)?;
@@ -758,7 +763,11 @@ fn participants(
         }
         out.push(FmParticipant {
             name,
-            email: p.email.clone(),
+            // The row holds only the address of an invitation.
+            email: p.email.clone().or_else(|| {
+                let person = people.get(p.person_id.as_ref()?)?;
+                person.emails.first().cloned()
+            }),
             talk_share: None,
         });
     }

@@ -321,7 +321,6 @@ fn seed_journals(data_dir: &Path) {
         participants: vec![journal::Participant {
             person_ref: secret("person-ref"),
             name: Some(secret("journal-participant")),
-            email: Some(format!("{MARK}-journal@example.invalid")),
             evidence: vec![secret("evidence")],
             removed: false,
         }],

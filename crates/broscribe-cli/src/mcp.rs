@@ -572,6 +572,7 @@ struct ActionItemsParams {
     owner: Option<String>,
     #[serde(default)]
     status: Option<ActionStatusParam>,
+    due: Option<crate::cli::DueArg>,
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
@@ -616,6 +617,13 @@ struct ActionStatusParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MeetingParams {
     meeting_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FollowUpParams {
+    meeting_id: String,
+    #[serde(default)]
+    to_participants: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -764,6 +772,8 @@ struct AddActionParams {
     owner: Option<String>,
     due: Option<String>,
     meeting_id: Option<String>,
+    /// Start of its transcript line.
+    at_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1349,19 +1359,19 @@ impl Server {
     async fn preview_follow_up(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingParams>,
+        Parameters(p): Parameters<FollowUpParams>,
     ) -> CallToolResult {
+        use broscribe_core::follow_up::FollowUp;
         let now = self.now();
         reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
-                Ok(serde_json::json!(
-                    broscribe_core::follow_up::FollowUp::from_meeting(
-                        &meeting,
-                        &lib.people_lookup_for_meeting(&meeting)?,
-                        now,
-                    )?
-                ))
+                let people = lib.people_lookup_for_meeting(&meeting)?;
+                let mut draft = FollowUp::from_meeting(&meeting, &people, now)?;
+                if p.to_participants {
+                    draft.address_to(FollowUp::participant_addresses(&lib, &meeting)?);
+                }
+                Ok(serde_json::json!(draft))
             })
             .await,
         )
@@ -1437,6 +1447,7 @@ impl Server {
                         source: p.source.map(Into::into),
                         owner: p.owner.as_deref(),
                         status: p.status.map(Into::into),
+                        due: p.due,
                         since: p.since.as_deref(),
                         until: p.until.as_deref(),
                         meeting: p.meeting_id.as_deref(),
@@ -1446,7 +1457,7 @@ impl Server {
                     at,
                 )?;
                 let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(true);
-                let (_, value) = query::action_list(&index, &q, page.as_ref())?;
+                let (_, value) = query::action_list(&lib, &index, &q, page.as_ref())?;
                 Ok(value)
             })
             .await,
@@ -2039,6 +2050,7 @@ impl Server {
                         .transpose()?,
                     due: action_due(p.due.as_deref())?,
                     meeting_id: p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                    at_s: p.at_s,
                 };
                 let item = ops::with_index_checked(
                     &lib,

@@ -1,6 +1,6 @@
-//! `actions [--source manual|summary] [--owner me|<person>] [--status s] [--since] [--until]
-//! [--meeting] [--query | --query-stdin] [--limit N | --page-size N
-//! [--cursor C]]`,
+//! `actions [--source manual|summary] [--owner me|<person>] [--status s]
+//! [--due today|overdue|week|none] [--since] [--until] [--meeting]
+//! [--query | --query-stdin] [--limit N | --page-size N [--cursor C]]`,
 //! `actions add|set|set-status|delete` and
 //! `decisions [--topic t] [--since] [--until] [--meeting]
 //! [--query | --query-stdin]` (plan M2 §2, §10.4). No default limit, unlike
@@ -84,6 +84,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
             source: a.source.map(Into::into),
             owner: a.owner.as_deref(),
             status: a.status.map(status_of),
+            due: a.due,
             since: a.since.as_deref(),
             until: a.until.as_deref(),
             meeting: a.meeting.as_deref(),
@@ -96,7 +97,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     )?;
     q.prefix = a.typing.prefix;
     let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(ctx.json);
-    let (items, value) = action_list(&index, &q, page.as_ref())?;
+    let (items, value) = action_list(&lib, &index, &q, page.as_ref())?;
     let next = value["next_cursor"].as_str().map(str::to_owned);
     ctx.emit(value, |out| {
         if items.is_empty() {
@@ -119,7 +120,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
                 i.started_at.format("%Y-%m-%d"),
                 match i.source {
                     ActionSource::Manual => "manual".to_owned(),
-                    ActionSource::Summary => format_hms(i.at_s),
+                    ActionSource::Summary => i.at_s.map(format_hms).unwrap_or_default(),
                 },
                 i.text,
                 i.owner
@@ -155,6 +156,7 @@ pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
             owner,
             due,
             meeting,
+            at_seconds,
             spec_stdin,
         } => {
             let spec = if spec_stdin {
@@ -165,6 +167,7 @@ pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
                     owner,
                     due,
                     meeting_id: meeting,
+                    at_s: at_seconds,
                 }
             };
             let item = ops::with_index_checked(&lib, check, |tx, index| {

@@ -226,8 +226,6 @@ pub struct Participant {
     pub person_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
     pub evidence: Vec<String>,
     pub removed: bool,
 }
@@ -2167,7 +2165,6 @@ impl JournalWriter {
             self.manifest.participants.push(Participant {
                 person_ref: person_ref.into(),
                 name: confirm.then(|| name.to_owned()),
-                email: None,
                 evidence: vec!["user".into()],
                 removed: !confirm,
             });

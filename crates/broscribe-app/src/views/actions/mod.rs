@@ -1,12 +1,12 @@
 //! The Actions route owns cross-meeting reads, selection and status Undo.
 
-pub(super) mod data;
+pub(crate) mod data;
 mod editor;
-mod filter_picker;
 mod render;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use broscribe_core::schema::ActionStatus;
@@ -19,9 +19,9 @@ use gpui::{
     ListAlignment, ListState, Subscription, Task, Window,
 };
 
-use self::data::{Due, Edit, Filters, Key, Results, Source, Status};
+use self::data::{Catalog, Due, Edit, Filters, Key, Results, Source, Status};
 use crate::i18n::{self, Key as CopyKey, PluralKey};
-use crate::state::{AppEvent, AppState, Route, SummarySettingsSection};
+use crate::state::{AppEvent, AppState, Route, SpokenLine, SummarySettingsSection};
 use crate::ui::{MainWindow, kit};
 use editor::Editor;
 
@@ -68,11 +68,12 @@ impl Surface {
     pub(crate) fn begin(
         &self,
         meeting: Option<MeetingId>,
+        line: Option<SpokenLine>,
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
         self.view
-            .update(cx, |view, cx| view.begin(None, meeting, window, cx));
+            .update(cx, |view, cx| view.begin(None, meeting, line, window, cx));
     }
 
     pub(crate) fn show_today(
@@ -111,7 +112,7 @@ impl Surface {
     pub(crate) fn follow_day(&self, cx: &mut Context<MainWindow>) {
         self.view.update(cx, |view, cx| {
             if view.active {
-                view.read(true, false, cx);
+                view.read(false, cx);
             }
         });
     }
@@ -245,7 +246,8 @@ struct ActionsView {
     outcome: Option<(kit::StatusKind, CopyKey)>,
     reveal_after_edit: bool,
     edit_pane: Option<Pane>,
-    source: Option<Task<()>>,
+    /// Kept while other filters arrive: it is checked at every read.
+    catalog: Option<Arc<Catalog>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -294,7 +296,7 @@ impl ActionsView {
                 }
                 this.results_revision = None;
                 if this.active {
-                    this.read(true, false, cx);
+                    this.read(false, cx);
                 }
             }),
             cx.observe(&state, |this, state, cx| {
@@ -302,7 +304,7 @@ impl ActionsView {
                 if revisions != this.revisions {
                     this.revisions = revisions;
                     if this.active {
-                        this.read(true, false, cx);
+                        this.read(false, cx);
                     }
                 }
                 // The empty page names who receives summaries, which can
@@ -315,7 +317,7 @@ impl ActionsView {
             }),
             cx.subscribe(&words, |this, _, event, cx| match event {
                 InputEvent::Change => this.words_changed(true, cx),
-                InputEvent::PressEnter { .. } if this.read.is_some() => this.read(false, false, cx),
+                InputEvent::PressEnter { .. } if this.read.is_some() => this.read(false, cx),
                 _ => {}
             }),
             cx.subscribe(&dates, |this, dates, _: &DateFieldEvent, cx| {
@@ -361,7 +363,7 @@ impl ActionsView {
             outcome: None,
             reveal_after_edit: false,
             edit_pane: None,
-            source: None,
+            catalog: None,
             _subscriptions: subscriptions,
         };
         // A list that takes focus shows its selected row: Enter and Space
@@ -414,7 +416,7 @@ impl ActionsView {
         }
         self.active = active;
         if active {
-            self.read(true, false, cx);
+            self.read(false, cx);
             if !keep_focus {
                 if let Some(pane) = self.resume_focus.take() {
                     self.pane = pane;
@@ -425,7 +427,6 @@ impl ActionsView {
             }
         } else {
             self.read = None;
-            self.source = None;
         }
     }
 
@@ -447,7 +448,7 @@ impl ActionsView {
             pane.list.scroll_to(gpui::ListOffset::default());
         }
         if self.active {
-            self.read(false, debounce, cx);
+            self.read(debounce, cx);
         }
         cx.notify();
     }
@@ -487,18 +488,14 @@ impl ActionsView {
         self.set_filters(filters, window, cx);
     }
 
-    fn read(&mut self, refresh: bool, debounce: bool, cx: &mut Context<Self>) {
+    fn read(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.read_error = None;
         let library = self.state.read(cx).library().clone();
         let filters = self.filters.clone();
         let revision = self.revisions;
         let pending = Some((kit::StatusKind::Attention, CopyKey::ActionsSavedPending));
         let check_repair = *self.last_write_notice() == pending;
-        let catalog = if refresh || check_repair || self.results_revision != Some(revision) {
-            None
-        } else {
-            self.results.as_ref().map(|results| results.catalog.clone())
-        };
+        let catalog = self.catalog.clone();
         let executor = cx.background_executor().clone();
         let locale = self.locale;
         self.read = Some(cx.spawn(async move |weak, cx| {
@@ -531,6 +528,7 @@ impl ActionsView {
                         if results.catalog.is_empty() {
                             (this.state).update(cx, |state, cx| state.ask_summary_receivers(cx));
                         }
+                        this.catalog = Some(results.catalog.clone());
                         this.results = Some(results);
                         this.results_revision = Some(revision);
                         this.rebuild();
@@ -677,23 +675,14 @@ impl ActionsView {
     fn row_source(&self, row: &Row) -> Option<Source> {
         let results = self.results.as_ref()?;
         match *row {
-            Row::Action(i) => {
-                let item = &results.actions[i];
-                Some(Source {
-                    meeting: item.meeting_id.clone()?,
-                    action: true,
-                    id: item.action_id.clone(),
-                    at: item.at_s,
-                    stale: item.revision.is_some() || item.stale || item.enrichment_stale,
-                })
-            }
+            Row::Action(i) => Source::action(&results.actions[i]),
             Row::Decision(i) => {
                 let item = &results.decisions[i];
                 Some(Source {
                     meeting: item.meeting_id.clone(),
                     action: false,
                     id: item.decision_id.clone(),
-                    at: item.at_s,
+                    at: Some(item.at_s),
                     stale: item.enrichment_stale,
                 })
             }
@@ -711,24 +700,9 @@ impl ActionsView {
         } else {
             Selection::Decision(source.meeting.clone(), source.id.clone())
         });
-        let library = self.state.read(cx).library().clone();
-        let job = cx.background_spawn(async move {
-            let line = source.segment(&library);
-            (source.meeting, line)
-        });
-        self.source = Some(cx.spawn(async move |weak, cx| {
-            let (meeting, line) = job.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.source = None;
-                if this.active && matches!(this.state.read(cx).route(), Route::Actions) {
-                    this.resume_focus = Some(pane);
-                    this.state.update(cx, |state, cx| match line {
-                        Some(line) => state.open_meeting_at_line(meeting, line, cx),
-                        None => state.open_meeting(meeting, cx),
-                    });
-                }
-            });
-        }));
+        self.resume_focus = Some(pane);
+        self.state
+            .update(cx, |state, cx| state.open_source(source, cx));
     }
 
     fn toggle(&mut self, index: usize, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,7 +818,7 @@ impl ActionsView {
             (kit::StatusKind::Attention, key)
         } else {
             if self.active {
-                self.read(true, false, cx);
+                self.read(false, cx);
             }
             (kit::StatusKind::Failed, data::failure_key(error))
         });

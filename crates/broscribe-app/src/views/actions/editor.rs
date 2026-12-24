@@ -3,10 +3,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use broscribe_core::index::{ActionItem, ActionSource};
+use broscribe_core::index::{ActionItem, ActionSource, week_end};
 use broscribe_core::manual_actions::{self, Create};
 use broscribe_core::{MeetingId, PersonId, ops};
 use chrono::{Days, Local, NaiveDate};
+use gpui::component::ActiveTheme as _;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -15,11 +16,13 @@ use gpui::{
 };
 use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
-use super::filter_picker::FilterPicker;
 use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
+use crate::state::SpokenLine;
 use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
 use crate::ui::select::{OptionItem, Picker};
+use crate::ui::type_scale::{TextRole, TextRoleExt as _};
+use crate::ui::{Spoken as _, format};
 use crate::ui::{kit, text_line};
 
 pub(super) struct Editor {
@@ -31,6 +34,8 @@ pub(super) struct Editor {
     unlinked_owner: bool,
     default_owner: bool,
     meeting: Option<MeetingId>,
+    /// Start of the transcript line a new action comes from.
+    at_s: Option<f64>,
     // Keep an explicit relative choice until submit. Without one, or with
     // Choose a date, the day in `date` stays fixed across a local day change.
     pub(super) preset: Option<Key>,
@@ -62,7 +67,7 @@ impl Editor {
         let text = self.text.read(cx).value().trim().to_owned();
         if self.manual()
             && (text.is_empty()
-                || text.chars().count() > 4096
+                || text.chars().count() > manual_actions::MAX_TEXT
                 || text.chars().any(broscribe_core::names::is_name_control))
         {
             return Err(Key::ActionsTextRequired);
@@ -83,6 +88,7 @@ impl Editor {
             text,
             owner: self.owner.clone(),
             meeting_id: self.meeting.clone(),
+            at_s: self.at_s,
             due,
         })
     }
@@ -96,7 +102,7 @@ fn deadline(preset: Option<Key>, fixed: Option<NaiveDate>, today: NaiveDate) -> 
 }
 
 fn presets(today: NaiveDate) -> [(Key, Option<NaiveDate>); 5] {
-    let sunday = data::week_end(today);
+    let sunday = week_end(today);
     [
         (Key::FormatToday, Some(today)),
         (Key::FormatTomorrow, today.succ_opt()),
@@ -128,6 +134,7 @@ impl ActionsView {
         &mut self,
         shown: Option<ActionItem>,
         meeting: Option<MeetingId>,
+        line: Option<SpokenLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -146,10 +153,9 @@ impl ActionsView {
         let previous_outcome = self.outcome.take();
         let text =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::ActionsWhat, cx)));
-        if let Some(item) = &shown {
-            text.update(cx, |input, cx| {
-                input.set_value(item.text.clone(), window, cx)
-            });
+        let words = shown.as_ref().map(|item| &item.text);
+        if let Some(words) = words.or(line.as_ref().map(|line| &line.text)) {
+            text.update(cx, |input, cx| input.set_value(words.clone(), window, cx));
         }
         let input = cx.subscribe_in(&text, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.submit(window, cx),
@@ -207,6 +213,7 @@ impl ActionsView {
                 .as_ref()
                 .is_some_and(|item| item.owner.is_some() && item.owner_person_id.is_none()),
             default_owner: shown.is_none(),
+            at_s: line.map(|line| line.start),
             meeting: meeting.or_else(|| shown.as_ref().and_then(|item| item.meeting_id.clone())),
             shown,
             date,
@@ -469,24 +476,26 @@ impl ActionsView {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_2)
-                    .child(FilterPicker {
-                        id: "action-edit-owner",
-                        label: owner,
-                        placeholder: t(Key::ActionsNoOwner),
-                        options: owners,
-                        selected: chosen.into(),
-                        clearable: true,
-                        disabled: busy || catalog.is_none(),
-                        view: cx.weak_entity(),
-                        choose: |this, value, cx| {
-                            if let Some(editor) = &mut this.editor {
-                                editor.owner = PersonId::parse(value).ok();
-                                editor.default_owner = false;
-                                editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
-                                cx.notify();
-                            }
-                        },
-                    })
+                    .child(
+                        Picker::shared(
+                            "action-edit-owner",
+                            owner,
+                            owners,
+                            chosen,
+                            cx,
+                            |this, value, _, cx| {
+                                if let Some(editor) = &mut this.editor {
+                                    editor.owner = PersonId::parse(value).ok();
+                                    editor.default_owner = false;
+                                    editor.unlinked_owner = value == key_id(Key::ActionsNoOwner);
+                                    cx.notify();
+                                }
+                            },
+                        )
+                        .clearable(t(Key::ActionsNoOwner))
+                        .fit_content()
+                        .disabled(busy || catalog.is_none()),
+                    )
                     .child(
                         div().w(rems(12.)).max_w_full().child(
                             Picker::new(
@@ -544,52 +553,81 @@ impl ActionsView {
                         }
                     })
                     .when(editor.manual(), |row| {
-                        row.child(FilterPicker {
-                            id: "action-edit-meeting",
-                            label: t(Key::NavMeeting),
-                            placeholder: t(Key::ActionsNoMeeting),
-                            options: catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
-                            selected: editor.meeting.as_ref().map_or("", MeetingId::as_str).into(),
-                            clearable: true,
-                            disabled: busy || catalog.is_none(),
-                            view: cx.weak_entity(),
-                            choose: |this, value, cx| {
-                                if let Some(editor) = &mut this.editor {
-                                    editor.meeting = MeetingId::parse(value).ok();
-                                    cx.notify();
-                                }
-                            },
-                        })
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        kit::design_button(
-                            "action-cancel",
-                            t(Key::CommonCancel),
-                            kit::ActionStyle {
-                                variant: kit::ActionVariant::Ghost,
-                                ..Default::default()
-                            },
-                            cx,
-                            Self::cancel_editor,
+                        row.child(
+                            Picker::shared(
+                                "action-edit-meeting",
+                                t(Key::NavMeeting),
+                                catalog.map(|c| c.meetings.clone()).unwrap_or_default(),
+                                editor.meeting.as_ref().map_or("", MeetingId::as_str),
+                                cx,
+                                |this, value, _, cx| {
+                                    if let Some(editor) = &mut this.editor {
+                                        let next = MeetingId::parse(value).ok();
+                                        if editor.meeting != next {
+                                            editor.meeting = next;
+                                            editor.at_s = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )
+                            .clearable(t(Key::ActionsNoMeeting))
+                            .fit_content()
+                            .disabled(busy || catalog.is_none()),
                         )
-                        .disabled(busy),
-                    )
-                    .child(kit::design_button(
-                        "action-save",
-                        t(if editing {
-                            Key::ActionsSave
-                        } else {
-                            Key::ActionsAdd
-                        }),
-                        kit::ActionStyle {
-                            variant: kit::ActionVariant::Primary,
-                            disabled_reason: reason.map(|key| t(key).into()),
-                            ..Default::default()
-                        },
-                        cx,
-                        Self::submit,
-                    )),
+                    })
+                    .when_some(editor.at_s, |row, at| {
+                        let time = format::format_clock(at);
+                        let spoken = format::spoken_position_in(self.locale, at);
+                        row.child(
+                            div()
+                                .id("action-edit-line")
+                                .spoken(
+                                    Role::Label,
+                                    i18n::fmt(Key::ActionsFromLine, &[("time", &spoken)], cx),
+                                )
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::fmt(Key::ActionsFromLine, &[("time", &time)], cx)),
+                        )
+                    })
+                    // One child, so that they wrap together.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .ml_auto()
+                            .child(
+                                kit::design_button(
+                                    "action-cancel",
+                                    t(Key::CommonCancel),
+                                    kit::ActionStyle {
+                                        variant: kit::ActionVariant::Ghost,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                    Self::cancel_editor,
+                                )
+                                .disabled(busy),
+                            )
+                            .child(kit::design_button(
+                                "action-save",
+                                t(if editing {
+                                    Key::ActionsSave
+                                } else {
+                                    Key::ActionsAdd
+                                }),
+                                kit::ActionStyle {
+                                    variant: kit::ActionVariant::Primary,
+                                    disabled_reason: reason.map(|key| t(key).into()),
+                                    ..Default::default()
+                                },
+                                cx,
+                                Self::submit,
+                            )),
+                    ),
             )
     }
 }

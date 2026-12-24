@@ -10,17 +10,30 @@ use serde_json::json;
 use super::meeting_id;
 use crate::{Ctx, cli::FollowUpAction};
 
-pub(super) fn run(ctx: &mut Ctx<'_>, meeting: &str, action: FollowUpAction) -> Result<()> {
+pub(super) fn run(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    action: FollowUpAction,
+    to_participants: bool,
+) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let meeting = lib.load_meeting_without_words(&meeting_id(meeting)?)?;
-    let draft = FollowUp::from_meeting(
-        &meeting,
-        &lib.people_lookup_for_meeting(&meeting)?,
-        ctx.deps.clock.now(),
-    )?;
+    let people = lib.people_lookup_for_meeting(&meeting)?;
+    let mut draft = FollowUp::from_meeting(&meeting, &people, ctx.deps.clock.now())?;
+    if to_participants {
+        draft.address_to(FollowUp::participant_addresses(&lib, &meeting)?);
+    }
+    let unaddressed = to_participants && draft.mail.to.is_empty();
+    let no_address = "No participant has an address from an invitation or a known profile.";
     let stale_warning = "Summary out of date. Generate it again to include the summary and tasks.";
     if action == FollowUpAction::Preview {
         return ctx.emit(json!(draft), |out| {
+            if !draft.mail.to.is_empty() {
+                writeln!(out, "To: {}", draft.mail.to.join(", "))?;
+            }
+            if unaddressed {
+                writeln!(out, "{no_address}")?;
+            }
             writeln!(out, "{}", draft.mail.subject)?;
             if draft.summary_stale {
                 writeln!(out, "{stale_warning}")?;
@@ -58,6 +71,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, meeting: &str, action: FollowUpAction) -> R
             |out| {
                 if draft.summary_stale {
                     writeln!(out, "{stale_warning}")?;
+                }
+                if unaddressed {
+                    writeln!(out, "{no_address}")?;
                 }
                 writeln!(out, "Opened draft.")
             },

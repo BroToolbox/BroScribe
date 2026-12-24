@@ -2666,6 +2666,25 @@ impl MeetingView {
         cx.notify();
     }
 
+    /// Opens the action form with this line's words and its place.
+    pub(super) fn new_line_action(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(data) = &self.data else { return };
+        let Some(line) = data.lines.get(ix) else {
+            return;
+        };
+        // A turn too long for the form leaves its text to the user.
+        let words = Some(line.text.trim())
+            .filter(|words| words.chars().count() <= broscribe_core::manual_actions::MAX_TEXT);
+        let event = crate::state::AppEvent::NewMeetingAction {
+            meeting: data.meeting.id.clone(),
+            line: Some(crate::state::SpokenLine {
+                text: words.unwrap_or_default().to_owned(),
+                start: line.start,
+            }),
+        };
+        self.state.update(cx, |_, cx| cx.emit(event));
+    }
+
     fn copy_line(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref()
             && let Some(line) = data.lines.get(ix)
@@ -3113,6 +3132,8 @@ impl MeetingView {
             && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
         let can_merge = self.can_merge_lines(data, ix);
         let line_edited = line.edited;
+        let can_add_action =
+            self.busy.is_none() && data.meeting.processing.status != ProcessingStatus::Provisional;
         let speaker = line.speaker;
         let name_label = speaker.map(|speaker| {
             if data.speakers.iter().any(|row| {
@@ -3261,6 +3282,15 @@ impl MeetingView {
                             })
                     })
                     .separator()
+                    .when(can_add_action, |menu| {
+                        menu.item(
+                            command(
+                                i18n::t_in(locale, Key::MeetingLineAction).into(),
+                                |this, ix, _, cx| this.new_line_action(ix, cx),
+                            )
+                            .icon(crate::ui::icons::ADD),
+                        )
+                    })
                     .when(has_speakers, |menu| {
                         menu.item(
                             command(speaker_filter.into(), |this, ix, window, cx| {

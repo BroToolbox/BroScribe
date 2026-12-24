@@ -628,7 +628,10 @@ impl MeetingView {
             move |this, _, cx| {
                 if this.busy.is_none() {
                     this.state.update(cx, |_, cx| {
-                        cx.emit(crate::state::AppEvent::NewMeetingAction(id.clone()))
+                        cx.emit(crate::state::AppEvent::NewMeetingAction {
+                            meeting: id.clone(),
+                            line: None,
+                        })
                     });
                 }
             },
