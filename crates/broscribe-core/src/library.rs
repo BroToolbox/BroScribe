@@ -42,6 +42,8 @@ thread_local! {
     pub(crate) static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The same, but the writer dies there instead of returning.
     pub(crate) static CRASH_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: runs once right after writing `meeting.md` and before writing/skipping templates.
+    static AFTER_MEETING_MD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static PERSON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -844,6 +846,43 @@ impl Library {
     /// save the returned [`Meeting`] back to disk.
     pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
         self.find_meeting_without_segments(id).map(|(_, m)| m)
+    }
+
+    /// Regular-file version of `dir/meeting.json` reached inside the library
+    /// root without following symlinks.
+    pub fn meeting_json_version(&self, dir: &Path) -> Option<crate::cleanup::FileVersion> {
+        crate::cleanup::StoreRoot::open(&self.root)
+            .ok()
+            .flatten()
+            .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
+    }
+
+    /// Like [`Self::find_meeting_without_segments`], also returning the
+    /// `meeting.json` [`crate::cleanup::FileVersion`] when the same regular
+    /// file inside the library root bracketed the read.
+    pub fn find_meeting_without_segments_versioned(
+        &self,
+        id: &MeetingId,
+    ) -> Result<(PathBuf, Option<crate::cleanup::FileVersion>, Meeting)> {
+        let root = crate::cleanup::StoreRoot::open(&self.root).ok().flatten();
+        let version_of = |dir: &Path| {
+            root.as_ref()
+                .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
+        };
+        let version = std::cell::Cell::new(None);
+        self.find_meeting_with(
+            id,
+            |d| {
+                let before = version_of(d);
+                let loaded = self.load_meeting_candidate_without_segments(d)?;
+                if loaded.as_ref().is_some_and(|m| m.id == *id) {
+                    let after = version_of(d);
+                    version.set(before.filter(|v| after == Some(*v)));
+                }
+                Ok(loaded)
+            },
+            |d, m| (d, version.get(), m),
+        )
     }
 
     /// Like [`Self::load_meeting_without_segments`], also returning the
@@ -2470,6 +2509,10 @@ impl WriteTx<'_> {
                 return Err(Error::Internal("failpoint after meeting.json".into()));
             }
             fsutil::write_atomic(&md_path, md.as_bytes())?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_MEETING_MD.with(|cell| cell.borrow_mut().take()) {
+                hook();
+            }
             if !to_write.is_empty() {
                 let mut templates_dir_ready = false;
                 let window_rev = crate::index::meeting_window_revision(meeting);
@@ -2486,6 +2529,8 @@ impl WriteTx<'_> {
                     if keep_conflict
                         && preflight.recorded
                         && preflight.mark.as_ref() == Some(&new_mark)
+                        && preflight.version.is_some()
+                        && store.file_version(&path) == preflight.version
                     {
                         continue;
                     }
@@ -3437,6 +3482,89 @@ mod tests {
             store.current_mark(&owner, &alpha, ledger::Kind::Record),
             Some(ledger::Mark::FullFile { .. })
         ));
+    }
+
+    #[test]
+    fn late_external_edit_or_delete_of_unchanged_template_is_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let data = tmp.path().join("data");
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        let mut m = sample_meeting();
+        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
+            "template_id": "alpha",
+            "template_name": "alpha",
+            "instructions_sha256": "",
+            "provider": "synthetic",
+            "created_at": m.started_at,
+            "markdown": "Alpha body",
+        }))
+        .unwrap();
+        m.template_results = vec![tpl];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
+        let store = ledger::Store::library(&root);
+        let owner = ledger::Owner::Meeting(m.id.clone());
+        let original_bytes = fs::read(&alpha).unwrap();
+        let original_mark = store
+            .current_mark(&owner, &alpha, ledger::Kind::Record)
+            .unwrap();
+
+        // 1. External edit between preflight and skip must preserve the edited bytes,
+        // emit a kept-output notice (Left::Changed), and keep the prior ledger mark.
+        let edited_bytes = b"# alpha\n\nHand-edited late!\n";
+        let alpha_for_edit = alpha.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::write(&alpha_for_edit, edited_bytes).unwrap();
+            }));
+        });
+        m.tags.push("late-edit".into());
+        let mut kept = Vec::new();
+        lib.write(|tx| tx.save_meeting_keeping_templates(&m, Some(&mut kept)))
+            .unwrap();
+        assert_eq!(fs::read(&alpha).unwrap(), edited_bytes);
+        assert!(
+            kept.iter()
+                .any(|item| item.path == alpha && item.reason == crate::cleanup::Left::Changed),
+            "late external edit of an unchanged template must report Left::Changed, got {kept:?}"
+        );
+        let ledger = store.read(&owner).unwrap().unwrap();
+        let entry = ledger
+            .entries
+            .iter()
+            .find(|e| store.resolve(e) == alpha)
+            .unwrap();
+        assert_eq!(entry.mark, original_mark);
+
+        // Restore original bytes so preflight verifies unchanged again.
+        fs::write(&alpha, &original_bytes).unwrap();
+
+        // 2. External deletion between preflight and skip must recreate the template file
+        // instead of silently skipping.
+        let alpha_for_delete = alpha.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&alpha_for_delete).unwrap();
+            }));
+        });
+        m.tags.push("late-delete".into());
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert!(
+            alpha.is_file(),
+            "late external deletion of an unchanged template must recreate the file"
+        );
+        assert_eq!(fs::read(&alpha).unwrap(), original_bytes);
+        assert_eq!(
+            store.current_mark(&owner, &alpha, ledger::Kind::Record),
+            Some(original_mark)
+        );
     }
 
     #[cfg(unix)]

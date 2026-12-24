@@ -99,9 +99,9 @@ use broscribe_core::schema::{
     ActionStatus, Assignment, Enrichment, GroupOrigin, Meeting, ProcessingStatus, RecordingState,
     ReviewNote, ReviewSource,
 };
-use broscribe_core::transcript::{
-    self, TranscriptFilter, TranscriptLine, line_fingerprints, merge_lines,
-};
+#[cfg(test)]
+use broscribe_core::transcript::line_fingerprints;
+use broscribe_core::transcript::{self, TranscriptFilter, TranscriptLine, merge_lines};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 use broscribe_platform::PlayerState;
 use broscribe_platform::player::{
@@ -1208,6 +1208,7 @@ pub struct MeetingData {
     /// scanning every line and allocating a `HashSet` on each paint.
     transcript_speaker_keys: Vec<(String, usize)>,
     segment_indices: HashMap<u32, usize>,
+    duplicate_segment_ids: std::collections::HashSet<u32>,
     pub speakers: Vec<SpeakerRow>,
     speakers_without_evidence: Vec<SpeakerRow>,
     voice_review: Result<ops::MeetingVoiceReview, std::sync::Arc<Error>>,
@@ -1263,6 +1264,7 @@ impl MeetingData {
     }
 
     /// Fingerprints for `segment_ids` resolved through `segment_indices`.
+    #[cfg(test)]
     pub(super) fn line_fingerprints(
         &self,
         segment_ids: &[u32],
@@ -1273,6 +1275,55 @@ impl MeetingData {
                 .map(|idx| ops::segment_fingerprint(&self.meeting.segments[idx]))
                 .collect()
         })
+    }
+
+    /// Unique segment positions for `segment_ids` (all present, none repeated
+    /// in `segment_ids` or duplicated in `meeting.segments`), for mutations.
+    pub(super) fn unique_line_segment_indices(&self, segment_ids: &[u32]) -> Option<Vec<usize>> {
+        let mut seen = std::collections::BTreeSet::new();
+        segment_ids
+            .iter()
+            .map(|id| {
+                if !seen.insert(*id) || self.duplicate_segment_ids.contains(id) {
+                    return None;
+                }
+                self.segment_indices
+                    .get(id)
+                    .copied()
+                    .filter(|&idx| idx < self.meeting.segments.len())
+            })
+            .collect()
+    }
+
+    /// Fingerprints for `segment_ids` only when every ID resolves uniquely.
+    pub(super) fn unique_line_fingerprints(
+        &self,
+        segment_ids: &[u32],
+    ) -> Option<Vec<ops::SegmentFingerprint>> {
+        self.unique_line_segment_indices(segment_ids)
+            .map(|indices| {
+                indices
+                    .into_iter()
+                    .map(|idx| ops::segment_fingerprint(&self.meeting.segments[idx]))
+                    .collect()
+            })
+    }
+
+    /// Whether every ID in `segment_ids` resolves uniquely and matches the
+    /// corresponding fingerprint in this loaded meeting snapshot.
+    pub(super) fn unique_line_fingerprints_match(
+        &self,
+        segment_ids: &[u32],
+        fingerprints: &[ops::SegmentFingerprint],
+    ) -> bool {
+        segment_ids.len() == fingerprints.len()
+            && self
+                .unique_line_segment_indices(segment_ids)
+                .is_some_and(|indices| {
+                    indices.into_iter().zip(fingerprints).all(|(idx, fp)| {
+                        ops::segment_fingerprint(&self.meeting.segments[idx]) == *fp
+                    })
+                })
     }
 
     /// Whether every ID in `segment_ids` matches the corresponding fingerprint
@@ -1441,6 +1492,9 @@ pub(crate) fn load_meeting_data(
 pub(crate) fn meeting_json_version_if_regular(
     dir: &Path,
 ) -> Option<broscribe_core::cleanup::FileVersion> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
     let path = dir.join(broscribe_core::paths::MEETING_JSON);
     if !matches!(broscribe_core::cleanup::regular_file(&path), Ok(true)) {
         return None;
@@ -1567,8 +1621,16 @@ fn load_meeting_data_inner(
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
     let mut segment_indices = HashMap::with_capacity(meeting.segments.len());
+    let mut duplicate_segment_ids = std::collections::HashSet::new();
     for (i, s) in meeting.segments.iter().enumerate() {
-        segment_indices.entry(s.id).or_insert(i);
+        match segment_indices.entry(s.id) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                duplicate_segment_ids.insert(s.id);
+            }
+        }
     }
     let participants = participant_chips(&meeting, &people);
     let enrichment_stale = ops::enrichment_is_stale(&meeting);
@@ -1591,6 +1653,7 @@ fn load_meeting_data_inner(
         folded_line_texts,
         transcript_speaker_keys,
         segment_indices,
+        duplicate_segment_ids,
         speakers,
         speakers_without_evidence,
         voice_review: Ok(ops::MeetingVoiceReview::default()),
@@ -7191,7 +7254,7 @@ impl MeetingView {
         let Some(line) = data.lines.get(ix) else {
             return;
         };
-        let Some(fingerprints) = data.line_fingerprints(&line.segment_ids) else {
+        let Some(fingerprints) = data.unique_line_fingerprints(&line.segment_ids) else {
             return;
         };
         let target = NamingTarget::Line {
@@ -7575,7 +7638,7 @@ impl MeetingView {
         let segment_ids = line.segment_ids.clone();
         let Some((fingerprints, fence)) = self.data.as_ref().and_then(|d| {
             Some((
-                d.line_fingerprints(&segment_ids)?,
+                d.unique_line_fingerprints(&segment_ids)?,
                 SpeakerFence::of(&d.meeting),
             ))
         }) else {
@@ -19304,5 +19367,182 @@ mod lane_tests {
         assert_eq!(row(visual), Some(1));
         visual.simulate_keystrokes("down");
         assert_eq!(row(visual), Some(2));
+    }
+
+    #[gpui::test]
+    fn duplicate_segment_id_line_refuses_save_and_restore_without_rewriting_other_speaker(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, _app, lib, s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let mk = |id, speaker, start, end, text: &str, orig: Option<&str>| Segment {
+                    id,
+                    track: "system".into(),
+                    start,
+                    end,
+                    text: text.into(),
+                    original_text: orig.map(str::to_owned),
+                    speaker: Some(speaker),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                };
+                meeting.segments = vec![
+                    mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
+                    mk(7, s2, 3.0, 4.0, "Bravo", Some("Original Bravo")),
+                    mk(8, s2, 4.0, 5.0, "tail", None),
+                ];
+            });
+
+        // Second displayed line is S2 "Bravo tail" with segment_ids [7, 8].
+        meeting.read_with(visual, |view, _| {
+            let data = view.data.as_ref().unwrap();
+            assert_eq!(data.lines.len(), 2);
+            assert_eq!(data.lines[0].text, "Alpha");
+            assert_eq!(data.lines[1].text, "Bravo tail");
+            assert_eq!(data.lines[1].segment_ids, vec![7, 8]);
+            // Reads keep first-match semantics.
+            assert_eq!(data.line_segment_indices(&[7]), Some(vec![0]));
+        });
+
+        // Attempt to edit and save the second displayed line ("Bravo tail" -> "Charlie tail").
+        let mut opened_for_edit = false;
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(1, window, cx);
+            opened_for_edit = view.line_edit.is_some();
+            if opened_for_edit {
+                let textarea = view.text_edit_textarea();
+                textarea.update(cx, |state, cx| {
+                    state.set_value("Charlie tail", window, cx);
+                });
+                view.submit_transcript_text_edit(window, cx);
+            }
+        });
+        visual.run_until_parked();
+        assert!(
+            !opened_for_edit,
+            "duplicate-ID line must be refused when preparing a text edit"
+        );
+        let after_save = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(after_save.segments[0].text, "Alpha");
+        assert_eq!(
+            after_save.segments[0].original_text.as_deref(),
+            Some("Original Alpha")
+        );
+        assert_eq!(after_save.segments[1].text, "Bravo");
+        assert_eq!(
+            after_save.segments[1].original_text.as_deref(),
+            Some("Original Bravo")
+        );
+        assert_eq!(after_save.segments[2].text, "tail");
+
+        // Attempt to restore the second displayed line.
+        meeting.update_in(visual, |view, window, cx| {
+            view.restore_transcript_line_text(1, window, cx);
+        });
+        visual.run_until_parked();
+        let after_restore = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(after_restore.segments[0].text, "Alpha");
+        assert_eq!(
+            after_restore.segments[0].original_text.as_deref(),
+            Some("Original Alpha")
+        );
+        assert_eq!(after_restore.segments[1].text, "Bravo");
+        assert_eq!(
+            after_restore.segments[1].original_text.as_deref(),
+            Some("Original Bravo")
+        );
+        assert_eq!(after_restore.segments[2].text, "tail");
+
+        // Split and merge preparation also refuse the duplicate-ID line.
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_split_edit(1, window, cx);
+            assert!(view.line_edit.is_none());
+            view.preview_merge(0, window, cx);
+            assert!(view.pending_merge.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn mid_edit_duplicate_segment_id_refuses_save_and_preserves_draft(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, _app, lib, s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let mk = |id, speaker, start, end, text: &str| Segment {
+                    id,
+                    track: "system".into(),
+                    start,
+                    end,
+                    text: text.into(),
+                    original_text: None,
+                    speaker: Some(speaker),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                };
+                meeting.segments = vec![mk(7, s1, 1.0, 2.0, "Alpha"), mk(8, s2, 3.0, 4.0, "Bravo")];
+            });
+
+        // Open line 0 ("Alpha") while IDs are unique and type a draft.
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.text_edit_textarea();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Edited Alpha draft", window, cx);
+            });
+        });
+
+        // Introduce a duplicate segment ID 7 on disk before saving.
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&s.meeting)?;
+            m.segments.push(Segment {
+                id: 7,
+                track: "system".into(),
+                start: 5.0,
+                end: 6.0,
+                text: "Shadow".into(),
+                original_text: None,
+                speaker: Some(s2),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        // Save must be refused under the write lock while preserving the user's draft.
+        meeting.update_in(visual, |view, window, cx| {
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+
+        let saved = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(saved.segments[0].text, "Alpha");
+        assert_eq!(saved.segments[2].text, "Shadow");
+        meeting.read_with(visual, |view, cx| {
+            let edit = view
+                .line_edit
+                .as_ref()
+                .and_then(|e| e.text())
+                .expect("refused save must keep the editor open with the user's draft");
+            assert_eq!(
+                edit.textarea.read(cx).value().as_str(),
+                "Edited Alpha draft"
+            );
+            assert!(
+                matches!(
+                    view.edit_status.get(&EditTarget::Line(vec![7])),
+                    Some(Notice::FailedWithCause(
+                        Some(Key::MeetingFailureSaveText),
+                        _
+                    ))
+                ),
+                "expected save failure notice, got {:?}",
+                view.edit_status.get(&EditTarget::Line(vec![7]))
+            );
+        });
     }
 }

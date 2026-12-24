@@ -623,3 +623,160 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
         Some(SpeakerId::new(1).unwrap())
     );
 }
+
+#[test]
+fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
+    use crate::SpeakerId;
+    use crate::ops::{
+        MergeKeep, SplitSpeakerTarget, line_restore_fingerprints, plan_line_merge, plan_line_split,
+        plan_line_text_edits, segment_fingerprint,
+    };
+    use crate::schema::{Meeting, ProcessingStatus, Segment, Source, Speaker, now};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = crate::Library::open(dir.path()).unwrap();
+    let s1 = SpeakerId::new(1).unwrap();
+    let s2 = SpeakerId::new(2).unwrap();
+    let mut m = Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, now());
+    m.processing.status = ProcessingStatus::Done;
+    m.speakers.push(Speaker::new(s1, "system"));
+    m.speakers.push(Speaker::new(s2, "system"));
+    let mk = |id, speaker, start, end, text: &str, orig: Option<&str>| Segment {
+        id,
+        track: "system".into(),
+        start,
+        end,
+        text: text.into(),
+        original_text: orig.map(str::to_owned),
+        speaker: Some(speaker),
+        words: Vec::new(),
+        speech_overlap: Vec::new(),
+    };
+    // Three-segment duplicate-ID fixture: S1 ID 7 "Alpha", S2 ID 7 "Bravo", S2 ID 8 "tail".
+    m.segments = vec![
+        mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
+        mk(7, s2, 3.0, 4.0, "Bravo", Some("Original Bravo")),
+        mk(8, s2, 4.0, 5.0, "tail", None),
+    ];
+
+    // Reads still keep first-match semantics.
+    assert_eq!(
+        line_fingerprints(&m, &[7]),
+        Some(vec![segment_fingerprint(&m.segments[0])])
+    );
+
+    // Every mutation planner must reject the ambiguous duplicate segment ID.
+    assert!(
+        plan_line_text_edits(&m, &[7, 8], "Charlie tail").is_err(),
+        "plan_line_text_edits must reject ambiguous duplicate segment ID 7"
+    );
+    assert!(
+        plan_line_split(&m, &[7, 8], 1, SplitSpeakerTarget::NewSpeaker).is_err(),
+        "plan_line_split must reject ambiguous duplicate segment ID 7"
+    );
+    assert!(
+        plan_line_merge(&m, &[7], MergeKeep::First).is_err(),
+        "plan_line_merge must reject ambiguous duplicate segment ID 7"
+    );
+    let restore = line_restore_fingerprints(&m, &[7, 8]);
+    assert!(
+        !restore.contains(&segment_fingerprint(&m.segments[0])),
+        "line_restore_fingerprints must not collect another speaker's duplicate-ID segment"
+    );
+
+    // Emptied attachment carrying a duplicate ID must also be rejected.
+    let mut attached = m.clone();
+    attached.segments = vec![
+        mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
+        mk(8, s2, 3.0, 4.0, "Bravo", None),
+        mk(7, s2, 4.0, 5.0, "", Some("Emptied Bravo")),
+    ];
+    let restore_attached = line_restore_fingerprints(&attached, &[8]);
+    assert!(
+        !restore_attached.contains(&segment_fingerprint(&attached.segments[0])),
+        "restore attachment with duplicate ID must not collect S1's segment"
+    );
+    assert!(
+        crate::ops::plan_line_restore_fingerprints(&m, &[7, 8]).is_err(),
+        "plan_line_restore_fingerprints must reject duplicate target ID 7"
+    );
+    assert!(
+        crate::ops::plan_line_restore_fingerprints(&attached, &[8]).is_err(),
+        "plan_line_restore_fingerprints must reject duplicate-ID emptied attachment"
+    );
+
+    // Locked mutation ops also reject duplicate target segment IDs on the fresh snapshot.
+    crate::ops::with_index(&lib, |tx, idx| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        idx.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let fp0 = segment_fingerprint(&m.segments[0]);
+    let fp1 = segment_fingerprint(&m.segments[1]);
+    let fp2 = segment_fingerprint(&m.segments[2]);
+    let edit_err = crate::ops::with_index(&lib, |tx, idx| {
+        crate::ops::edit_transcript_text(
+            tx,
+            idx,
+            &m.id,
+            &[crate::ops::SegmentTextEdit {
+                fingerprint: fp0.clone(),
+                text: "Mutated Alpha".into(),
+            }],
+            None,
+            None,
+        )
+    });
+    assert!(
+        edit_err.is_err(),
+        "edit_transcript_text must reject duplicate ID 7"
+    );
+    let restore_err = crate::ops::with_index(&lib, |tx, idx| {
+        crate::ops::restore_transcript_text(tx, idx, &m.id, std::slice::from_ref(&fp0), None, None)
+    });
+    assert!(
+        restore_err.is_err(),
+        "restore_transcript_text must reject duplicate ID 7"
+    );
+    let split_err = crate::ops::with_index(&lib, |tx, idx| {
+        let spec = crate::ops::SplitSegmentSpec {
+            split_segment: None,
+            trailing_fingerprints: vec![fp1.clone(), fp2.clone()],
+            target: SplitSpeakerTarget::NewSpeaker,
+            fence: None,
+        };
+        crate::ops::split_transcript_line(tx, idx, &m.id, &spec, "synthetic-model")
+    });
+    assert!(
+        split_err.is_err(),
+        "split_transcript_line must reject duplicate ID 7"
+    );
+    let merge_err = crate::ops::with_index(&lib, |tx, idx| {
+        let spec = crate::ops::MergeLinesSpec {
+            first: vec![fp0.clone()],
+            second: vec![fp1.clone(), fp2.clone()],
+            keep: MergeKeep::First,
+            first_person: None,
+            second_person: None,
+            speaker_revisions: Default::default(),
+            fence: None,
+        };
+        crate::ops::merge_transcript_lines(
+            tx,
+            idx,
+            &m.id,
+            &spec,
+            "synthetic-model",
+            &crate::config::LiveConfig::default(),
+        )
+    });
+    assert!(
+        merge_err.is_err(),
+        "merge_transcript_lines must reject duplicate ID 7"
+    );
+    let unchanged = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(unchanged.segments[0].text, "Alpha");
+    assert_eq!(unchanged.segments[1].text, "Bravo");
+    assert_eq!(unchanged.segments[2].text, "tail");
+}

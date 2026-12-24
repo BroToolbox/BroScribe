@@ -47,7 +47,7 @@ pub(crate) fn realign(
     activity_mode: UiSpeakerNaming,
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
-    let (changes, changed, _, kept) = realign_in_memory(
+    let (changes, changed, kept) = realign_in_memory(
         tx,
         index,
         &mut meeting,
@@ -64,7 +64,7 @@ pub(crate) fn realign(
 }
 
 /// Runs [`realign`] directly on `meeting` without reloading, saving, or
-/// indexing it. Returns `(speaker_changes, meeting_changed, wrote_prints, kept)`.
+/// indexing it. Returns `(speaker_changes, meeting_changed, kept)`.
 pub(crate) fn realign_in_memory(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -72,7 +72,7 @@ pub(crate) fn realign_in_memory(
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
     activity_mode: UiSpeakerNaming,
-) -> Result<(usize, bool, bool, Option<PathBuf>)> {
+) -> Result<(usize, bool, Option<PathBuf>)> {
     let participants = meeting.participants.clone();
     let before_speakers = meeting.speakers.clone();
     let before = speaker_states(meeting);
@@ -89,10 +89,9 @@ pub(crate) fn realign_in_memory(
         activity_mode,
         &mut writes,
     )?;
-    let wrote_prints = !writes.prints.is_empty();
     crate::record::write_caption_names(tx, index, &people, &writes)?;
     if !named {
-        return Ok((0, false, wrote_prints, kept));
+        return Ok((0, false, kept));
     }
     let changes = speaker_changes(meeting, before);
     // A caption link to an already correctly named speaker changes no
@@ -101,10 +100,10 @@ pub(crate) fn realign_in_memory(
         && meeting.participants == participants
         && meeting.speakers == before_speakers
     {
-        return Ok((0, false, wrote_prints, kept));
+        return Ok((0, false, kept));
     }
     ops::sync_weak_samples(tx, meeting, &changes)?;
-    Ok((changes.len(), true, wrote_prints, kept))
+    Ok((changes.len(), true, kept))
 }
 
 /// Names `meeting`'s speakers from verified saved captions in

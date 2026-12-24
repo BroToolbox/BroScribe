@@ -1085,18 +1085,6 @@ pub(crate) fn render_template_file_as_with_revisions(
     out
 }
 
-#[cfg(test)]
-pub(crate) fn render_template_file_as(
-    meeting: &Meeting,
-    result: &TemplateResult,
-    people: &PeopleLookup,
-    style: NameStyle,
-) -> String {
-    let window_rev = crate::index::meeting_window_revision(meeting);
-    let attr_rev = crate::ops::attribution_revision(meeting);
-    render_template_file_as_with_revisions(meeting, result, people, style, &window_rev, &attr_rev)
-}
-
 /// `## Summary`, `## Decisions` and `## Actions`, each only when non-empty.
 fn render_enrichment(out: &mut String, meeting: &Meeting, people: &PeopleLookup) {
     let Some(e) = meeting.enrichment.as_ref() else {
@@ -1821,7 +1809,16 @@ mod name_safety_tests {
             template_result_md(&m, r, &people),
             format!("## Lead\n\n{SHOWN} **owns** it.")
         );
-        let file = render_template_file_as(&m, r, &people, NameStyle::Markdown);
+        let window_rev = crate::index::meeting_window_revision(&m);
+        let attr_rev = crate::ops::attribution_revision(&m);
+        let file = render_template_file_as_with_revisions(
+            &m,
+            r,
+            &people,
+            NameStyle::Markdown,
+            &window_rev,
+            &attr_rev,
+        );
         assert_eq!(headings(&file), [r"# Notes \# Forged", "## Lead"]);
     }
 

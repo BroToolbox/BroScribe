@@ -57,6 +57,10 @@ impl FileVersion {
     pub fn from_file(file: &File) -> io::Result<Self> {
         native::stamp(file).map(Self)
     }
+
+    pub(super) fn from_stamp(stamp: Stamp) -> Self {
+        Self(stamp)
+    }
 }
 
 impl Stamp {

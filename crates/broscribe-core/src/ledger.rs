@@ -1069,6 +1069,7 @@ impl Store {
             return Ok(TemplatePreflight {
                 mark: None,
                 recorded: false,
+                version: None,
             });
         }
         if awaiting_repair {
@@ -1091,15 +1092,19 @@ impl Store {
             return Ok(TemplatePreflight {
                 mark: Some(mark),
                 recorded: false,
+                version: None,
             });
         }
-        if entry.mark.is_full_content()
-            && matches!(check_with_root(root, self, entry), Check::Matches)
-        {
-            return Ok(TemplatePreflight {
-                mark: Some(entry.mark.clone()),
-                recorded: true,
-            });
+        if entry.mark.is_full_content() {
+            let before = root.file_version(path);
+            if matches!(check_with_root(root, self, entry), Check::Matches) {
+                let after = root.file_version(path);
+                return Ok(TemplatePreflight {
+                    mark: Some(entry.mark.clone()),
+                    recorded: true,
+                    version: before.filter(|v| after == Some(*v)),
+                });
+            }
         }
         Err(write_conflict(path))
     }
@@ -1803,6 +1808,7 @@ pub fn capture_mark(dir: &Path) -> Result<Mark> {
 pub(crate) struct TemplatePreflight {
     pub(crate) mark: Option<Mark>,
     pub(crate) recorded: bool,
+    pub(crate) version: Option<crate::cleanup::FileVersion>,
 }
 
 /// How `entry` of `store` compares with what is there now.

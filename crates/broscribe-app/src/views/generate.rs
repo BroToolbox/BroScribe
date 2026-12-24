@@ -724,7 +724,7 @@ const RECONCILE_TICKS: u32 = 5;
 #[derive(Clone)]
 struct CheckedMeeting {
     dir: std::path::PathBuf,
-    version: Option<broscribe_core::cleanup::FileVersion>,
+    version: broscribe_core::cleanup::FileVersion,
     result_created: Option<DateTime<FixedOffset>>,
 }
 
@@ -1173,7 +1173,7 @@ impl GeneratePanel {
     ) {
         self.checked_meeting = dir.zip(version).map(|(dir, version)| CheckedMeeting {
             dir: dir.to_path_buf(),
-            version: Some(version),
+            version,
             result_created,
         });
     }
@@ -1887,36 +1887,20 @@ impl GeneratePanel {
                 JobRead::Pending(pending) => {
                     let bound = expected.is_some()
                         && pending.generation_run.as_deref() == expected.as_deref();
-                    let version_of = crate::views::meeting::meeting_json_version_if_regular;
                     if bound
                         && let Some(cached) = &cached
-                        && cached.version.is_some()
-                        && version_of(&cached.dir) == cached.version
+                        && lib.meeting_json_version(&cached.dir) == Some(cached.version)
                     {
-                        (cached.result_created, None)
-                    } else if let Some(cached) = &cached
-                        && let Some(ver_before) = version_of(&cached.dir)
-                        && let Ok(loaded) = lib.load_meeting_without_segments_at(&cached.dir)
-                        && loaded.id == meeting
-                    {
-                        let created = target.result_created(&loaded);
-                        let ver_after = version_of(&cached.dir);
-                        (
-                            created,
-                            Some(CheckedMeeting {
-                                dir: cached.dir.clone(),
-                                version: (ver_after == Some(ver_before)).then_some(ver_before),
-                                result_created: created,
-                            }),
-                        )
+                        (cached.result_created, Some(cached.clone()))
                     } else {
-                        let (dir, loaded) = lib.find_meeting_without_segments(&meeting)?;
+                        let (dir, version, loaded) =
+                            lib.find_meeting_without_segments_versioned(&meeting)?;
                         let created = target.result_created(&loaded);
                         (
                             created,
-                            Some(CheckedMeeting {
+                            version.map(|version| CheckedMeeting {
                                 dir,
-                                version: None,
+                                version,
                                 result_created: created,
                             }),
                         )
@@ -1933,8 +1917,8 @@ impl GeneratePanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.checking = false;
-                if let Ok((_, _, Some(checked))) = &result {
-                    this.checked_meeting = Some(checked.clone());
+                if let Ok((JobRead::Pending(_), _, next_cache)) = &result {
+                    this.checked_meeting = next_cache.clone();
                 }
                 if this.run == run && this.phase.job() == Some(&job) {
                     this.apply_job_read(
@@ -6366,11 +6350,13 @@ mod tests {
                 "bound run token expected"
             );
         });
+        #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
         for _ in 0..(3 * RECONCILE_TICKS) {
             cx.executor().advance_clock(GENERATION_TICK);
             cx.run_until_parked();
         }
+        #[cfg(debug_assertions)]
         assert_eq!(
             broscribe_core::library::meeting_reads(),
             0,
@@ -6453,6 +6439,88 @@ mod tests {
                 p.phase(),
                 &Phase::Idle,
                 "unreadable meeting must not mask Superseded"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn pending_poll_revalidates_changed_meeting_and_skips_symlinked_directory(
+        cx: &mut TestAppContext,
+    ) {
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        enqueue_job(&f.lib, &f.s.meeting);
+        generate(&f, cx);
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
+        });
+
+        // 1. An unrelated edit to meeting.json while the job stays pending forces one
+        // revalidation read, keeps Phase::Queued, and caches the new FileVersion so
+        // subsequent unchanged polls avoid rereading.
+        f.lib
+            .write(|tx| {
+                let mut m = tx.load_meeting(&f.s.meeting)?;
+                m.title = Some("Edited while pending".into());
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        for _ in 0..RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        f.panel.read_with(cx, |p, _| {
+            assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
+        });
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        for _ in 0..(2 * RECONCILE_TICKS) {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "revalidated pending meeting must cache its bracketed FileVersion"
+        );
+
+        // 2. Replace the cached meeting folder with a symlink to a backup holding the
+        // same ID with a newer result timestamp: normal ID discovery skips symlinked
+        // directories, so the panel must never follow the symlink and declare Phase::Done.
+        let meeting_dir = f.lib.meeting_dir(&f.s.meeting).unwrap();
+        let backup_dir = f.dir.path().join("backup-meeting");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let mut forged = f.lib.load_meeting(&f.s.meeting).unwrap();
+        forged.enrichment = Some(
+            serde_json::from_value(json!({
+                "provider": "agent-a",
+                "created_at": "2026-11-16T00:00:00Z",
+                "summary": "Forged backup summary."
+            }))
+            .unwrap(),
+        );
+        std::fs::write(
+            backup_dir.join(broscribe_core::paths::MEETING_JSON),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&meeting_dir).unwrap();
+        std::os::unix::fs::symlink(&backup_dir, &meeting_dir).unwrap();
+
+        for _ in 0..RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
+        f.panel.read_with(cx, |p, _| {
+            assert_ne!(
+                p.phase(),
+                &Phase::Done,
+                "pending poll must never follow a symlinked meeting directory"
             );
         });
     }

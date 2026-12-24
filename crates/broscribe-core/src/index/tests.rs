@@ -2463,8 +2463,20 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
     let mut conn =
         Connection::open_with_flags(Index::path(lib.root()), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
+    schema::register_has_text(&conn).unwrap();
     let version = migrate_if_writable(&mut conn, 13).unwrap();
     assert_eq!(version, 13);
+    let has_text_val = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(has_text_val("SELECT has_text(NULL)"), 0);
+    assert_eq!(
+        conn.query_row("SELECT has_text(?1)", ["\u{00A0}\u{2003}\t \n"], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+    assert_eq!(has_text_val("SELECT has_text('  hello  ')"), 1);
     let index = Index {
         conn,
         lib_root: lib.root().to_owned(),
