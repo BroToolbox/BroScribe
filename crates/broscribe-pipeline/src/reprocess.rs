@@ -71,7 +71,7 @@ use crate::Recognition;
 use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
 use crate::audio::{CheckedFiles, TrackSource, decode_meeting_track, meeting_tracks};
 use crate::enrich::remap_speakers;
-use crate::finish::finish_meeting;
+use crate::finish::finish_meeting_in_memory;
 use crate::import::ImportModels;
 use crate::recognition::JobProgress;
 use crate::record::{ME_EVIDENCE_PASSES, me_evidence_changed};
@@ -720,7 +720,7 @@ fn reprocess_published(
     let sources = meeting_tracks(&meeting);
     let kind_changed = || Error::InvalidInput("Import kind changed during reprocessing".into());
     let read_current = |tx: &WriteTx<'_>| {
-        let current = tx.library().load_meeting(meeting_id)?;
+        let current = tx.load_meeting(meeting_id)?;
         if current.import_kind != meeting.import_kind {
             return Err(kind_changed());
         }
@@ -1040,27 +1040,28 @@ fn reprocess_published(
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &old, &before, &after);
-            // Identity resolution below; groups come last.
+            // Identity resolution below; groups come last. All phases mutate
+            // `cur` in memory so `meeting.json` and the SQLite index are
+            // written once at the end of the transaction.
             cur.processing.status = ProcessingStatus::Done;
-            cur.updated_at = broscribe_core::schema::now();
-            let revision = TranscriptRevision::capture(&cur)?;
-            broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
-            tx.save_meeting(&cur)?;
             let mut index = Index::open(tx.root())?;
-            let finished = finish_meeting(tx, &mut index, meeting_id, &model, thresholds.as_ref())?;
+            let people = ops::load_person_samples(tx.library(), &model)?;
+            let finished =
+                finish_meeting_in_memory(tx, &mut cur, &model, thresholds.as_ref(), Some(&people))?;
             // Saved captions name speakers after resolution, as on recording,
             // aligned with this publish's groups folded.
-            let (_, kept_captions) = crate::caption_replay::realign(
-                tx,
-                &mut index,
-                meeting_id,
-                &caption_embeddings,
-                &plan.provisional,
-                env.config.readers.speaker_activity_mode(),
-            )?;
+            let (_, _, wrote_caption_prints, kept_captions) =
+                crate::caption_replay::realign_in_memory(
+                    tx,
+                    &mut index,
+                    &mut cur,
+                    &caption_embeddings,
+                    &plan.provisional,
+                    env.config.readers.speaker_activity_mode(),
+                )?;
             // Groups last: with every name known, a caption-proven speaker
             // never ends up hidden under someone else.
-            let mut done = tx.library().load_meeting(meeting_id)?;
+            let mut done = cur;
             let identity_before = done.clone();
             ops::guard_automatic_names(&mut done);
             ops::reconcile_live_speakers(tx.library(), &mut done, &env.config.live)?;
@@ -1077,12 +1078,18 @@ fn reprocess_published(
             ops::drop_member_auto_samples(tx, &done, &members)?;
             // A kept speaker never stays named as someone a member rejected.
             if !done.speaker_groups.is_empty() {
-                let people = ops::load_person_samples(tx.library(), &model)?;
+                let reloaded;
+                let people = if wrote_caption_prints {
+                    reloaded = ops::load_person_samples(tx.library(), &model)?;
+                    &reloaded
+                } else {
+                    &people
+                };
                 let roster = done.roster_person_ids(finished.invitees);
                 ops::resolve_rejected_kept(
                     &mut done,
                     &model,
-                    &people,
+                    people,
                     thresholds.as_ref(),
                     Some(&roster),
                 )?;
@@ -1106,12 +1113,12 @@ fn reprocess_published(
             let mut stale = stale;
             if done != identity_before {
                 stale |= ops::mark_generated_stale(&mut done);
-                done.updated_at = broscribe_core::schema::now();
-                tx.save_meeting(&done)?;
-                index.upsert_meeting(tx, &done)?;
             }
+            done.updated_at = broscribe_core::schema::now();
             let revision = TranscriptRevision::capture(&done)?;
             broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
+            tx.save_meeting(&done)?;
+            index.upsert_meeting(tx, &done)?;
             let revision = committed_publication(&old, &done, revision)?;
             let counts = (
                 done.segments.len(),
@@ -4260,5 +4267,109 @@ mod tests {
         });
         assert_eq!(request(&id).unwrap_err().code(), "invalid_input");
         assert!(none_queued());
+    }
+
+    #[test]
+    fn full_reprocess_commit_reads_and_saves_meeting_once() {
+        // Case 1: saved captions active (realign runs) without grouping.
+        let mut fx = Fixture::new();
+        let (id, _, second) = split_import(&fx);
+        let initial_segments = fx.lib.load_meeting(&id).unwrap().segments.len();
+        confirm(&fx, &id, second, "Ana Invented");
+        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
+            caption_id: "synthetic-caption".into(),
+            revision: 1,
+            speaker_name: "Bob Example".into(),
+            is_self: false,
+            text: "alpha beta gamma delta".into(),
+            observed_s: 8.5,
+            start_s: 5.5,
+            end_s: 8.5,
+        });
+        crate::caption_replay::tests::write_saved_captions(
+            &fx,
+            &id,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        );
+        grouping(&mut fx);
+
+        let run_measured = |fx: &Fixture, id: &MeetingId| {
+            let env = fx.env();
+            let input = ReprocessJobInput {
+                meeting_id: id.clone(),
+                profile: None,
+                speech_profile: Some(SpeechProfile::from(&env.config.profile)),
+                search_confirmation: None,
+                asr_only: false,
+                language: None,
+                interactive: true,
+            };
+            let job = reserve(&env, &input).unwrap();
+            let mut models = split_models();
+            let mut commit_reads = (0usize, 0usize);
+            crate::enrich::claim_and_run(
+                &env,
+                &job,
+                None,
+                REPROCESS_KIND,
+                "test reprocess",
+                &AtomicBool::new(false),
+                |lease| {
+                    let mut checked = CheckedFiles::default();
+                    let out = reprocess_published(
+                        &env,
+                        (&mut models).into(),
+                        id,
+                        ReprocessOptions::default(),
+                        lease,
+                        "",
+                        None,
+                        &|| broscribe_core::library::reset_read_counters(),
+                        &mut checked,
+                    )?;
+                    commit_reads = (
+                        broscribe_core::library::meeting_reads(),
+                        broscribe_core::library::transcript_reads().0,
+                    );
+                    Ok(out)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            commit_reads
+        };
+
+        // 1 full load in `read_current` + 1 metadata-only `meeting_dir` in caption
+        // replay + 1 `save_dir` inside the single `tx.save_meeting` (down from 8+
+        // reads and 3-4 saves across finish, caption replay, and grouping).
+        assert_eq!(
+            run_measured(&fx, &id),
+            (3, 2 * initial_segments),
+            "commit with captions must run a single read_current + single save_meeting"
+        );
+        let m = fx.lib.load_meeting(&id).unwrap();
+        let bob = fx.lib.find_person_by_name("Bob Example").unwrap().unwrap();
+        let ana = fx.lib.find_person_by_name("Ana Invented").unwrap().unwrap();
+        assert_eq!(
+            m.speaker(raw_at(&m, 7.0)).unwrap().person_id.as_ref(),
+            Some(&bob.id)
+        );
+        assert_eq!(
+            m.speaker(raw_at(&m, 12.0)).unwrap().person_id.as_ref(),
+            Some(&ana.id)
+        );
+
+        // Case 2: auto-groups form during commit (exercises single save + reused PeopleSamples).
+        let mut fx2 = Fixture::new();
+        let (id2, _, _) = split_import(&fx2);
+        let segs2 = fx2.lib.load_meeting(&id2).unwrap().segments.len();
+        grouping(&mut fx2);
+        assert_eq!(
+            run_measured(&fx2, &id2),
+            (3, 2 * segs2),
+            "commit with auto-grouping must run a single read_current + single save_meeting"
+        );
+        let m2 = fx2.lib.load_meeting(&id2).unwrap();
+        assert_eq!(m2.speaker_groups.len(), 1);
     }
 }

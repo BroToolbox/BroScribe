@@ -37,6 +37,7 @@ use crate::record::CaptionWrites;
 /// stored yet: captions align with them folded (one voice, one naming) and
 /// their members are not frozen. Returns the number of speakers whose
 /// assignment the captions changed and the path of any unproven captions.
+#[cfg(test)]
 pub(crate) fn realign(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -46,9 +47,35 @@ pub(crate) fn realign(
     activity_mode: UiSpeakerNaming,
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
+    let (changes, changed, _, kept) = realign_in_memory(
+        tx,
+        index,
+        &mut meeting,
+        embeddings,
+        provisional,
+        activity_mode,
+    )?;
+    if changed {
+        meeting.updated_at = broscribe_core::schema::now();
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)?;
+    }
+    Ok((changes, kept))
+}
+
+/// Runs [`realign`] directly on `meeting` without reloading, saving, or
+/// indexing it. Returns `(speaker_changes, meeting_changed, wrote_prints, kept)`.
+pub(crate) fn realign_in_memory(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+    embeddings: &RangeEmbeddings,
+    provisional: &[SpeakerGroup],
+    activity_mode: UiSpeakerNaming,
+) -> Result<(usize, bool, bool, Option<PathBuf>)> {
     let participants = meeting.participants.clone();
     let before_speakers = meeting.speakers.clone();
-    let before = speaker_states(&meeting);
+    let before = speaker_states(meeting);
     let mut people = tx.library().list_people()?;
     let mut writes = CaptionWrites::default();
     let dir = tx.library().meeting_dir(&meeting.id)?;
@@ -56,30 +83,28 @@ pub(crate) fn realign(
         tx.library(),
         &dir,
         &mut people,
-        &mut meeting,
+        meeting,
         embeddings,
         provisional,
         activity_mode,
         &mut writes,
     )?;
+    let wrote_prints = !writes.prints.is_empty();
     crate::record::write_caption_names(tx, index, &people, &writes)?;
     if !named {
-        return Ok((0, kept));
+        return Ok((0, false, wrote_prints, kept));
     }
-    let changes = speaker_changes(&meeting, before);
+    let changes = speaker_changes(meeting, before);
     // A caption link to an already correctly named speaker changes no
     // assignment but must persist, so a later rename or forget is honoured.
     if changes.is_empty()
         && meeting.participants == participants
         && meeting.speakers == before_speakers
     {
-        return Ok((0, kept));
+        return Ok((0, false, wrote_prints, kept));
     }
-    ops::sync_weak_samples(tx, &meeting, &changes)?;
-    meeting.updated_at = broscribe_core::schema::now();
-    tx.save_meeting(&meeting)?;
-    index.upsert_meeting(tx, &meeting)?;
-    Ok((changes.len(), kept))
+    ops::sync_weak_samples(tx, meeting, &changes)?;
+    Ok((changes.len(), true, wrote_prints, kept))
 }
 
 /// Names `meeting`'s speakers from verified saved captions in
