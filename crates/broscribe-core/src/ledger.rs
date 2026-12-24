@@ -1446,19 +1446,21 @@ pub fn handle_mark(path: &Path, file: &mut fs::File) -> Result<Mark> {
 /// The mark a file holding exactly `bytes` has: the mark of what this
 /// process wrote, never of whatever a path names later.
 pub fn bytes_mark(bytes: &[u8]) -> Mark {
+    use sha2::{Digest as _, Sha256};
+
     let len = bytes.len() as u64;
-    let mut marked = Vec::new();
-    marked.extend_from_slice(&len.to_le_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
     if len <= 2 * MARK_SPAN {
-        marked.extend_from_slice(bytes);
+        hasher.update(bytes);
     } else {
         let span = MARK_SPAN as usize;
-        marked.extend_from_slice(&bytes[..span]);
-        marked.extend_from_slice(&bytes[bytes.len() - span..]);
+        hasher.update(&bytes[..span]);
+        hasher.update(&bytes[bytes.len() - span..]);
     }
     Mark::File {
         len,
-        sha256: crate::schema::sha256_hex(&marked),
+        sha256: crate::schema::hex(&hasher.finalize()),
     }
 }
 
@@ -1518,42 +1520,61 @@ impl FileMarkBuilder {
     }
 
     pub fn finish(self) -> Mark {
-        let mut marked = Vec::with_capacity(8 + self.head.len() + self.tail.len());
-        marked.extend_from_slice(&self.len.to_le_bytes());
-        marked.extend_from_slice(&self.head);
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(self.len.to_le_bytes());
+        hasher.update(&self.head);
         if !self.tail.is_empty() {
-            marked.extend_from_slice(&self.tail[self.tail_pos..]);
-            marked.extend_from_slice(&self.tail[..self.tail_pos]);
+            hasher.update(&self.tail[self.tail_pos..]);
+            hasher.update(&self.tail[..self.tail_pos]);
         }
         Mark::File {
             len: self.len,
-            sha256: crate::schema::sha256_hex(&marked),
+            sha256: crate::schema::hex(&hasher.finalize()),
         }
     }
 }
 
 /// Marks the file from its open handle, with its cursor at the start.
 pub fn opened_file_mark(path: &Path, file: &mut fs::File) -> Result<Mark> {
+    use sha2::{Digest as _, Sha256};
+
     let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&len.to_le_bytes());
-    let read = |file: &mut fs::File, n: u64, bytes: &mut Vec<u8>| {
-        file.by_ref()
-            .take(n)
-            .read_to_end(bytes)
-            .map_err(|e| Error::io_at(path, e))
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    let mut hash_exact = |file: &mut fs::File, mut remaining: u64| -> Result<()> {
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file
+                .read(&mut buf[..want])
+                .map_err(|e| Error::io_at(path, e))?;
+            if n == 0 {
+                return Err(Error::io_at(
+                    path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file length changed while hashing",
+                    ),
+                ));
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        Ok(())
     };
     if len <= 2 * MARK_SPAN {
-        read(file, len, &mut bytes)?;
+        hash_exact(file, len)?;
     } else {
-        read(file, MARK_SPAN, &mut bytes)?;
+        hash_exact(file, MARK_SPAN)?;
         file.seek(SeekFrom::Start(len - MARK_SPAN))
             .map_err(|e| Error::io_at(path, e))?;
-        read(file, MARK_SPAN, &mut bytes)?;
+        hash_exact(file, MARK_SPAN)?;
     }
     Ok(Mark::File {
         len,
-        sha256: crate::schema::sha256_hex(&bytes),
+        sha256: crate::schema::hex(&hasher.finalize()),
     })
 }
 

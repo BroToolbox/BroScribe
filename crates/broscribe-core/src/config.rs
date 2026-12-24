@@ -1214,9 +1214,8 @@ impl ProviderConsent {
 
     /// Opaque confirmation input for the CLI. No URL paths or credentials.
     pub fn fingerprint(value: &impl Serialize) -> Result<String> {
-        let bytes = serde_json::to_vec(value)
-            .map_err(|_| Error::Internal("could not encode provider consent".into()))?;
-        Ok(crate::schema::sha256_hex(&bytes))
+        crate::schema::sha256_json(value)
+            .map_err(|_| Error::Internal("could not encode provider consent".into()))
     }
 }
 
