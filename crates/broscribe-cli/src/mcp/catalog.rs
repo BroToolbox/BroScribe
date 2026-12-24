@@ -322,6 +322,72 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("try_setup_transcription", System, Changes),
 ];
 
+/// Tools whose `open_world_hint` is `true` (network or remote directory access).
+const OPEN_WORLD: &[&str] = &[
+    "cache_person_photo",
+    "configure_model_profile",
+    "list_calendars",
+    "list_provider_models",
+    "pull_model",
+    "search_directory",
+    "sync_calendar_account",
+    "sync_calendars",
+    "test_provider",
+];
+
+/// Tools whose `idempotent_hint` is explicitly `true`.
+const IDEMPOTENT: &[&str] = &[
+    "dismiss_failed_job",
+    "dismiss_speaker_review",
+    "get_dictation_status",
+    "keep_identification",
+    "keep_sample_outlier",
+    "name_speaker",
+    "remove_word",
+    "reopen_identification",
+    "restore_speaker_review",
+    "set_meeting_date",
+    "set_meeting_title",
+    "tag_meeting",
+    "update_action_status",
+];
+
+/// Tools whose `idempotent_hint` is explicitly `false`.
+const NON_IDEMPOTENT: &[&str] = &[
+    "forget_person",
+    "forget_voice",
+    "reject_speaker",
+    "remove_voice_sample",
+    "unconfirm_speaker",
+];
+
+/// MCP annotations derived from [`CATALOG`] and the explicit hint lists.
+pub(crate) fn annotations(name: &str) -> Option<rmcp::model::ToolAnnotations> {
+    let &(_, _, access) = CATALOG.iter().find(|&&(tool, _, _)| tool == name)?;
+    let (read_only, destructive) = match access {
+        Reads => (
+            Some(true),
+            (name == "get_dictation_status").then_some(false),
+        ),
+        Changes => (Some(false), Some(false)),
+        Deletes => (Some(false), Some(true)),
+    };
+    let idempotent = if IDEMPOTENT.contains(&name) {
+        Some(true)
+    } else if NON_IDEMPOTENT.contains(&name) {
+        Some(false)
+    } else {
+        None
+    };
+    Some(rmcp::model::ToolAnnotations::from_raw(
+        None,
+        read_only,
+        destructive,
+        idempotent,
+        Some(OPEN_WORLD.contains(&name)),
+    ))
+}
+
 /// One catalogued tool with its definition's description and weight.
 pub(crate) struct Entry {
     pub name: &'static str,
@@ -591,6 +657,26 @@ mod tests {
             assert!(
                 entries().iter().any(|e| e.group == group),
                 "{group:?} is empty"
+            );
+        }
+        for (list_name, list) in [
+            ("OPEN_WORLD", OPEN_WORLD),
+            ("IDEMPOTENT", IDEMPOTENT),
+            ("NON_IDEMPOTENT", NON_IDEMPOTENT),
+        ] {
+            let mut seen = BTreeSet::new();
+            for &name in list {
+                assert!(
+                    catalogued.contains_key(name),
+                    "{list_name} names unknown tool {name}"
+                );
+                assert!(seen.insert(name), "{list_name} lists {name} twice");
+            }
+        }
+        for &name in IDEMPOTENT {
+            assert!(
+                !NON_IDEMPOTENT.contains(&name),
+                "{name} is in both IDEMPOTENT and NON_IDEMPOTENT"
             );
         }
     }

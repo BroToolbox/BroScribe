@@ -1281,10 +1281,7 @@ impl Server {
 
 #[tool_router(router = library_reads)]
 impl Server {
-    #[tool(
-        description = "Find meetings by title, tags, participants or dates.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Find meetings by title, tags, participants or dates.")]
     async fn search_meetings(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1322,10 +1319,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keyword, semantic or hybrid utterance search.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Keyword, semantic or hybrid utterance search.")]
     async fn search_utterances(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1335,8 +1329,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting metadata, summary text (enrichment.summary), tags, attendees, speakers, review notes and state.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Meeting metadata, summary text (enrichment.summary), tags, attendees, speakers, review notes and state."
     )]
     async fn get_meeting(
         &self,
@@ -1352,10 +1345,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Preview unsent meeting drafts and open tasks. Excludes private notes.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Preview unsent meeting drafts and open tasks. Excludes private notes.")]
     async fn preview_follow_up(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1378,8 +1368,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting summary/template jobs with job_id and run tokens for cancel_generation.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Meeting summary/template jobs with job_id and run tokens for cancel_generation."
     )]
     async fn generation_status(
         &self,
@@ -1394,10 +1383,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Ordered turns with speaker/person provenance and times.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Ordered turns with speaker/person provenance and times.")]
     async fn get_transcript(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1410,8 +1396,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Profile, edit revision, voice sample counts (no vectors) and latest meetings first.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Profile, edit revision, voice sample counts (no vectors) and latest meetings first."
     )]
     async fn get_person(
         &self,
@@ -1428,10 +1413,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Manual and summary actions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Manual and summary actions.")]
     async fn list_action_items(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1464,10 +1446,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Decisions filtered by topic, meeting, date or text.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Decisions filtered by topic, meeting, date or text.")]
     async fn list_decisions(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1494,10 +1473,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Pending, dismissed or short-voice speaker reviews across meetings.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Pending, dismissed or short-voice speaker reviews across meetings.")]
     async fn list_speaker_reviews(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1532,8 +1508,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview short voices and recordings eligible for deletion after dismissal.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Preview short voices and recordings eligible for deletion after dismissal."
     )]
     async fn preview_short_speaker_reviews(
         &self,
@@ -1550,8 +1525,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Recurring voices, possible duplicate profiles and pending merges. Merge via CLI/app.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Recurring voices, possible duplicate profiles and pending merges. Merge via CLI/app."
     )]
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
@@ -1568,8 +1542,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Closest stored voices for one meeting speaker (raw similarity, best first).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Closest stored voices for one meeting speaker (raw similarity, best first)."
     )]
     async fn speaker_voice_matches(
         &self,
@@ -1591,8 +1564,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech, without voice readings, single corrected lines and meeting-app samples).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech, without voice readings, single corrected lines and meeting-app samples)."
     )]
     async fn recheck_identifications(
         &self,
@@ -1608,8 +1580,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Speaker pairs in a meeting that may be the same voice (merges stay in CLI/app).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Speaker pairs in a meeting that may be the same voice (merges stay in CLI/app)."
     )]
     async fn speaker_duplicates(
         &self,
@@ -1629,10 +1600,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Templates and optional saved meeting results. Run via CLI/app.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Templates and optional saved meeting results. Run via CLI/app.")]
     async fn list_templates(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1662,10 +1630,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Saved template Markdown, model metadata and staleness.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved template Markdown, model metadata and staleness.")]
     async fn get_template_result(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1680,8 +1645,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search of stored template results; get_template_result has the full text.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Keyword search of stored template results; get_template_result has the full text."
     )]
     async fn search_templates(
         &self,
@@ -1693,8 +1657,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search of meeting summaries (stale: out of date), or of recording notes and bookmarks; get_meeting has the full text.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Keyword search of meeting summaries (stale: out of date), or of recording notes and bookmarks; get_meeting has the full text."
     )]
     async fn search_summaries(
         &self,
@@ -1711,8 +1674,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export a meeting with current names and stale markers (srt: transcript cues).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Export a meeting with current names and stale markers (srt: transcript cues)."
     )]
     async fn export_meeting(
         &self,
@@ -1744,8 +1706,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Provisional live turns for current or specified recording. Suggestions are not identities. Edit with attribute_live_turn.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Provisional live turns for current or specified recording. Suggestions are not identities. Edit with attribute_live_turn."
     )]
     async fn get_live_preview(
         &self,
@@ -1773,8 +1734,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Versions, library/queue/journal counts, agent health and platform capabilities; no private text, names or paths.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Versions, library/queue/journal counts, agent health and platform capabilities; no private text, names or paths."
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         reply(self.diagnostics(&ctx).await)
@@ -1784,12 +1744,7 @@ impl Server {
 #[tool_router(router = library_writes)]
 impl Server {
     #[tool(
-        description = "Edit a profile. Empty strings clear company, role or notes. Returns an undo receipt.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        description = "Edit a profile. Empty strings clear company, role or notes. Returns an undo receipt."
     )]
     async fn edit_person(
         &self,
@@ -1823,15 +1778,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keep a mismatched name, using the fields from recheck_identifications.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Keep a mismatched name, using the fields from recheck_identifications.")]
     async fn keep_identification(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1855,15 +1802,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keep a sample outlier or saved voice from recheck_identifications.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Keep a sample outlier or saved voice from recheck_identifications.")]
     async fn keep_sample_outlier(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1891,13 +1830,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reopen only one of: a kept identification (meeting_id+speaker_id), a kept outlier (sample_id) or all kept checks (all: true).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Reopen only one of: a kept identification (meeting_id+speaker_id), a kept outlier (sample_id) or all kept checks (all: true)."
     )]
     async fn reopen_identification(
         &self,
@@ -1948,15 +1881,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Preview or permanently remove a person's stored voice sample.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Preview or permanently remove a person's stored voice sample.")]
     async fn remove_voice_sample(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1965,14 +1890,7 @@ impl Server {
         reply(self.remove_sample(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Create a local profile without voice data.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Create a local profile without voice data.")]
     async fn add_person(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1999,14 +1917,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Mark a review note checked by stored position and revision.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Mark a review note checked by stored position and revision.")]
     async fn check_review_note(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2026,14 +1937,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Add a manual action. Owner is a person ID. Due is YYYY-MM-DD.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Add a manual action. Owner is a person ID. Due is YYYY-MM-DD.")]
     async fn add_action_item(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2064,12 +1968,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Edit owner/due. Summary requires meeting_id. Manual (ma-…) omits it and also accepts text, link changes and expected revision.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        description = "Edit owner/due. Summary requires meeting_id. Manual (ma-…) omits it and also accepts text, link changes and expected revision."
     )]
     async fn edit_action(
         &self,
@@ -2103,12 +2002,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview manual deletion. To delete, pass confirm: true and the preview revision as expected.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
+        description = "Preview manual deletion. To delete, pass confirm: true and the preview revision as expected."
     )]
     async fn delete_action_item(
         &self,
@@ -2130,14 +2024,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Cancel a queued or running generation job.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Cancel a queued or running generation job.")]
     async fn cancel_generation(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2167,14 +2054,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Restore the previous version of a summary or template result.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Restore the previous version of a summary or template result.")]
     async fn restore_generation(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2192,13 +2072,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently forget a person, their voiceprints, names and cached photos.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or permanently forget a person, their voiceprints, names and cached photos."
     )]
     async fn forget_person(
         &self,
@@ -2209,13 +2083,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts."
     )]
     async fn forget_voice(
         &self,
@@ -2226,13 +2094,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reject a speaker's suggested or auto-assigned person, who is not suggested again.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Reject a speaker's suggested or auto-assigned person, who is not suggested again."
     )]
     async fn reject_speaker(
         &self,
@@ -2243,13 +2105,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or remove a confirmed speaker assignment and its learned samples.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or remove a confirmed speaker assignment and its learned samples."
     )]
     async fn unconfirm_speaker(
         &self,
@@ -2259,15 +2115,7 @@ impl Server {
         reply_value(self.unconfirm(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Dismiss a speaker from the review queue without naming them.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Dismiss a speaker from the review queue without naming them.")]
     async fn dismiss_speaker_review(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2276,15 +2124,7 @@ impl Server {
         reply_value(self.set_speaker_review_dismissed(&ctx, p, true).await)
     }
 
-    #[tool(
-        description = "Restore a dismissed speaker to the review queue.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Restore a dismissed speaker to the review queue.")]
     async fn restore_speaker_review(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2294,13 +2134,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others."
     )]
     async fn name_speaker(
         &self,
@@ -2311,12 +2145,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Undo a speaker name carried over from a live recording and remove its taught voice samples.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
+        description = "Undo a speaker name carried over from a live recording and remove its taught voice samples."
     )]
     async fn undo_live_speaker_name(
         &self,
@@ -2326,15 +2155,7 @@ impl Server {
         reply_value(self.undo_live_name(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Add and remove meeting tags.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Add and remove meeting tags.")]
     async fn tag_meeting(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2355,13 +2176,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Rename a meeting (preserved against calendar/window updates; also updates an active recording).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Rename a meeting (preserved against calendar/window updates; also updates an active recording)."
     )]
     async fn set_meeting_title(
         &self,
@@ -2382,13 +2197,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept."
     )]
     async fn set_meeting_date(
         &self,
@@ -2411,15 +2220,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Set status. Omit meeting_id for manual IDs (ma-…).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Set status. Omit meeting_id for manual IDs (ma-…).")]
     async fn update_action_status(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -3946,12 +3747,18 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     Ok(out)
 }
 
-/// Keep `tools/list` compact without changing validation. Drop redundant
-/// schema metadata and empty property maps, fold string enums and inline
-/// single-use `$defs` (preserving `SessionEdit`).
+/// Keep `tools/list` compact without changing validation, and populate each
+/// tool's annotations from [`catalog`]. Drop redundant schema metadata and
+/// empty property maps, fold string enums and inline single-use `$defs`
+/// (preserving `SessionEdit`).
 fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
-    for route in router.map.values_mut() {
+    for (name, route) in &mut router.map {
         compact_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+        debug_assert!(
+            route.attr.annotations.is_none(),
+            "tool {name} must declare its access in mcp::catalog"
+        );
+        route.attr.annotations = catalog::annotations(name);
     }
     router
 }

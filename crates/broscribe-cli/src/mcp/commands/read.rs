@@ -5,19 +5,13 @@ use super::*;
 
 #[tool_router(router = command_reads, vis = "pub(in crate::mcp)")]
 impl Server {
-    #[tool(
-        description = "Background activity, progress and actions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Background activity, progress and actions.")]
     async fn list_activity(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_read(&ctx, Command::Activity { watch: false }, None)
+        self.command_read(&ctx, Command::Activity { watch: false })
             .await
     }
 
-    #[tool(
-        description = "Preview speaker re-resolution under the active voice model.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Preview speaker re-resolution under the active voice model.")]
     async fn preview_identity_reresolution(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -31,34 +25,23 @@ impl Server {
                     expect_preview: None,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Active recording session, capture health, preview and reader state.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Active recording session, capture health, preview and reader state.")]
     async fn get_recording_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Record {
                 action: RecordCmd::Status,
             },
-            None,
         )
         .await
     }
 
     #[tool(
-        description = "Dictation and worker states, metrics, enabled shortcuts and Recents count; no dictated text or audio.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Dictation and worker states, metrics, enabled shortcuts and Recents count; no dictated text or audio."
     )]
     async fn get_dictation_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
@@ -66,75 +49,55 @@ impl Server {
             Command::Dictate {
                 action: DictateCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Agent status, recordings, permissions and prompts.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Agent status, recordings, permissions and prompts.")]
     async fn get_daemon_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Daemon {
                 action: DaemonCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Pending meeting detection prompts.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Pending meeting detection prompts.")]
     async fn list_recording_prompts(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Record {
                 action: RecordCmd::Prompts,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Queued/running jobs, run tokens, progress and failures.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Queued/running jobs, run tokens, progress and failures.")]
     async fn get_queue_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Queue {
                 action: QueueCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Background speaker recheck progress and latest report.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Background speaker recheck progress and latest report.")]
     async fn get_identity_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Identity {
                 action: IdentityCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Pending live speaker name reviews with review keys.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Pending live speaker name reviews with review keys.")]
     async fn list_live_speaker_reviews(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -147,15 +110,11 @@ impl Server {
                     meeting: p.meeting_id,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Best voice sample time ranges for a speaker.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Best voice sample time ranges for a speaker.")]
     async fn get_speaker_samples(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -169,15 +128,11 @@ impl Server {
                     speaker: p.speaker_id,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "A person's voice sample provenance and ranges (no vectors).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "A person's voice sample provenance and ranges (no vectors).")]
     async fn list_person_samples(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -188,30 +143,22 @@ impl Server {
             Command::People {
                 action: Some(PeopleCmd::Samples { person: p.person }),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Meeting tags with counts and recorded app IDs.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Meeting tags with counts and recorded app IDs.")]
     async fn get_library_filters(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Library {
                 action: LibraryCmd::Filters,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Library disk use by kind, models and free space per volume.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Library disk use by kind, models and free space per volume.")]
     async fn get_library_disk_usage(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -219,30 +166,22 @@ impl Server {
             Command::Library {
                 action: LibraryCmd::DiskUsage { meetings: false },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Check index/library integrity, pending repairs and unreadable files.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Check index/library integrity, pending repairs and unreadable files.")]
     async fn check_library(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Library {
                 action: LibraryCmd::Check,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "A meeting's bookmarks and notes in time order.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "A meeting's bookmarks and notes in time order.")]
     async fn get_meeting_timeline(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -255,15 +194,11 @@ impl Server {
                     meeting: p.meeting_id,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "A meeting's review notes with stored positions and revisions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "A meeting's review notes with stored positions and revisions.")]
     async fn list_meeting_review_notes(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -278,15 +213,11 @@ impl Server {
                     expect: None,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Full CLI meeting record (folder, recording ref, published metadata).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Full CLI meeting record (folder, recording ref, published metadata).")]
     async fn show_meeting_record(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -297,21 +228,17 @@ impl Server {
             Command::Show {
                 meeting: p.meeting_id,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Find text or speaker labels in a saved transcript.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Find text or speaker labels in a saved transcript.")]
     async fn find_transcript(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<FindTranscriptInput>,
     ) -> CallToolResult {
-        self.command_read(
+        self.command_read_stdin(
             &ctx,
             Command::Transcript {
                 action: None,
@@ -327,83 +254,61 @@ impl Server {
                     translation: None,
                 },
             },
-            Some(p.query),
+            p.query,
         )
         .await
     }
 
-    #[tool(
-        description = "Build, signing, architecture and licence info.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Build, signing, architecture and licence info.")]
     async fn get_about(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::App {
                 action: AppCmd::About,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "CLI and MCP version.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "CLI and MCP version.")]
     async fn get_version(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_read(&ctx, Command::Version, None).await
+        self.command_read(&ctx, Command::Version).await
     }
 
-    #[tool(
-        description = "Maintenance mode and agent observation.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Maintenance mode and agent observation.")]
     async fn get_maintenance_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Maintenance {
                 action: MaintenanceCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Desktop app notification and Accessibility permissions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Desktop app notification and Accessibility permissions.")]
     async fn get_app_permissions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::App {
                 action: AppCmd::Permissions { request: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Agent meeting detection and app policies.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Agent meeting detection and app policies.")]
     async fn get_detection_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Detect {
                 action: DetectCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Cached upcoming events and recording policies.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Cached upcoming events and recording policies.")]
     async fn list_upcoming_calendar_events(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -419,14 +324,12 @@ impl Server {
                         .unwrap_or(broscribe_integrations::upcoming::UPCOMING_DEFAULT),
                 },
             },
-            None,
         )
         .await
     }
 
     #[tool(
-        description = "Dump a running app's redacted accessibility tree (requires Accessibility grant).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Dump a running app's redacted accessibility tree (requires Accessibility grant)."
     )]
     async fn dump_reader_structure(
         &self,
@@ -447,75 +350,55 @@ impl Server {
                     output: None,
                 }),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Microphones and the system default.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Microphones and the system default.")]
     async fn list_audio_devices(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Audio {
                 action: AudioCmd::Devices,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Microphone pin and whether it is connected.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Microphone pin and whether it is connected.")]
     async fn get_microphone_pin(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Audio {
                 action: AudioCmd::PinStatus,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Saved audio checks and the echo choice.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved audio checks and the echo choice.")]
     async fn get_audio_check_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Audio {
                 action: AudioCmd::CheckStatus,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Registered models, local installation state and active roles.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Registered models, local installation state and active roles.")]
     async fn list_models(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Models {
                 action: ModelsCmd::List,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Check installed models; optionally run synthetic live check.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Check installed models; optionally run synthetic live check.")]
     async fn check_models(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -532,15 +415,11 @@ impl Server {
                     profile: p.profile,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Estimate profile download size, disk space and memory.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Estimate profile download size, disk space and memory.")]
     async fn get_setup_model_check(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -548,15 +427,11 @@ impl Server {
                 action: Some(Box::new(SetupCmd::ModelCheck)),
                 args: SetupArgs::default(),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Count and size of kept enrollment readings.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Count and size of kept enrollment readings.")]
     async fn get_voice_enrollment_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -564,15 +439,11 @@ impl Server {
                 action: Some(Box::new(SetupCmd::VoiceStatus)),
                 args: SetupArgs::default(),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Setup completion, deferral and Accessibility status.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Setup completion, deferral and Accessibility status.")]
     async fn get_setup_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -583,15 +454,11 @@ impl Server {
                     ..Default::default()
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Voice enrollment and confirmation passages.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Voice enrollment and confirmation passages.")]
     async fn get_voice_passage(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -607,38 +474,27 @@ impl Server {
                 }))),
                 args: SetupArgs::default(),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Check configuration, library, models, enrollment and decoders.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Check configuration, library, models, enrollment and decoders.")]
     async fn get_setup_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_read(&ctx, Command::Doctor, None).await
+        self.command_read(&ctx, Command::Doctor).await
     }
 
-    #[tool(
-        description = "Registered providers, availability and consent terms.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Registered providers, availability and consent terms.")]
     async fn list_providers(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Providers {
                 action: ProvidersCmd::List,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Models from a consented provider (no meeting data sent).",
-        annotations(read_only_hint = true, open_world_hint = true)
-    )]
+    #[tool(description = "Models from a consented provider (no meeting data sent).")]
     async fn list_provider_models(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -649,15 +505,11 @@ impl Server {
             Command::Providers {
                 action: ProvidersCmd::Models { id: p.id },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Saved summary instructions and default template.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved summary instructions and default template.")]
     async fn get_summary_instructions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -667,15 +519,11 @@ impl Server {
                     action: InstructionsCmd::Show,
                 }),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "A template’s instructions and baseline.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "A template’s instructions and baseline.")]
     async fn get_template_definition(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -686,15 +534,11 @@ impl Server {
             Command::Templates {
                 action: TemplatesCmd::Show { id: p.template_id },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Calendar integration status (no credentials).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Calendar integration status (no credentials).")]
     async fn get_calendar_status(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -707,15 +551,11 @@ impl Server {
                     integration: p.integration,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Connected corporate accounts, generations and grants.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Connected corporate accounts, generations and grants.")]
     async fn list_calendar_accounts(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -728,15 +568,11 @@ impl Server {
                     integration: p.integration,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Discover calendars and catalog generation fences.",
-        annotations(read_only_hint = true, open_world_hint = true)
-    )]
+    #[tool(description = "Discover calendars and catalog generation fences.")]
     async fn list_calendars(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -750,15 +586,11 @@ impl Server {
                     account: p.account,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "State of a calendar sign-in attempt.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "State of a calendar sign-in attempt.")]
     async fn get_calendar_login_attempt(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -772,15 +604,11 @@ impl Server {
                     attempt: p.attempt,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Search connected directories by name/email with generation evidence.",
-        annotations(read_only_hint = true, open_world_hint = true)
-    )]
+    #[tool(description = "Search connected directories by name/email with generation evidence.")]
     async fn search_directory(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -796,118 +624,87 @@ impl Server {
                     account: p.account,
                 }),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "BroScribe AI tool installation status.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "BroScribe AI tool installation status.")]
     async fn get_agent_tools_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Agents {
                 action: AgentsCmd::Status,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "MCP enablement and registration state.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "MCP enablement and registration state.")]
     async fn get_mcp_status(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Mcp {
                 action: Some(McpCmd::Status),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "One desktop or recording presentation setting.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "One desktop or recording presentation setting.")]
     async fn get_app_setting(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<AppSettingInput>,
     ) -> CallToolResult {
-        self.command_read(&ctx, p.setting.command(SwitchArg::Status), None)
+        self.command_read(&ctx, p.setting.command(SwitchArg::Status))
             .await
     }
 
-    #[tool(
-        description = "Configured text size.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Configured text size.")]
     async fn get_text_size(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::TextSize { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Window theme.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Window theme.")]
     async fn get_theme(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::Theme { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "App UI language (with `stored` when unrecognized).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "App UI language (with `stored` when unrecognized).")]
     async fn get_app_language(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::AppLanguage { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Grouping thresholds for the active speaker model.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Grouping thresholds for the active speaker model.")]
     async fn get_speaker_grouping(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::SpeakerGrouping { preset: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Naming thresholds for the active speaker model.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Naming thresholds for the active speaker model.")]
     async fn get_speaker_naming(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -917,150 +714,110 @@ impl Server {
                     preset: None,
                 },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Effective library folder of this connection.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Effective library folder of this connection.")]
     async fn get_library_folder(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::LibraryFolder { path: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Configured meeting language or auto-detection choice.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Configured meeting language or auto-detection choice.")]
     async fn get_default_language(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::DefaultLanguage { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Ordered preferred languages.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Ordered preferred languages.")]
     async fn get_preferred_languages(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::PreferredLanguages { languages: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Saved recognition hint words.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved recognition hint words.")]
     async fn get_word_list(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::WordList,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Saved Settings pane and window position.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved Settings pane and window position.")]
     async fn get_window_settings(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::Window,
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "How new imports store their recordings.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "How new imports store their recordings.")]
     async fn get_import_handling(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::ImportHandling { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Recording consent reminder setting.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Recording consent reminder setting.")]
     async fn get_consent_reminder(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::ConsentReminder { value: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Notification settings.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Notification settings.")]
     async fn get_notification_settings(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::Notifications { action: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Whether calendar invitees inform name suggestions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Whether calendar invitees inform name suggestions.")]
     async fn get_calendar_settings(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
             Command::Settings {
                 action: SettingsCmd::Calendar { action: None },
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Automatic summary setting.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Automatic summary setting.")]
     async fn get_automatic_summaries(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -1071,14 +828,12 @@ impl Server {
                     expect_providers: None,
                 },
             },
-            None,
         )
         .await
     }
 
     #[tool(
-        description = "Preview media in a file, folder or inline manifest (with skipped count).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Preview media in a file, folder or inline manifest (with skipped count)."
     )]
     async fn preview_import(
         &self,
@@ -1086,15 +841,12 @@ impl Server {
         Parameters(p): Parameters<ImportInput>,
     ) -> CallToolResult {
         match p.into_args(true) {
-            Ok(args) => self.command_read(&ctx, Command::Import(args), None).await,
+            Ok(args) => self.command_read(&ctx, Command::Import(args)).await,
             Err(error) => reply::<Value>(Err(error)),
         }
     }
 
-    #[tool(
-        description = "Preview repair of the derived search index.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Preview repair of the derived search index.")]
     async fn preview_index_repair(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
@@ -1107,24 +859,19 @@ impl Server {
                     expect_preview: None,
                 },
             },
-            None,
         )
         .await
     }
 
     #[tool(
-        description = "Profiles with aliases, emails, company, role, talk time, meeting and voice sample counts.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Profiles with aliases, emails, company, role, talk time, meeting and voice sample counts."
     )]
     async fn list_people(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_read(&ctx, Command::People { action: None }, None)
+        self.command_read(&ctx, Command::People { action: None })
             .await
     }
 
-    #[tool(
-        description = "Find local profiles by name, alias, e-mail, company, role or ID.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Find local profiles by name, alias, e-mail, company, role or ID.")]
     async fn search_people(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1137,15 +884,11 @@ impl Server {
                     query: Some(p.query),
                 }),
             },
-            None,
         )
         .await
     }
 
-    #[tool(
-        description = "Library meetings with metadata and optional transcript matches.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Library meetings with metadata and optional transcript matches.")]
     async fn list_library_meetings(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1183,7 +926,6 @@ impl Server {
                     cursor: p.cursor,
                 },
             }),
-            None,
         )
         .await
     }
@@ -1200,10 +942,7 @@ struct DaemonEventsInput {
 
 #[tool_router(router = event_reads, vis = "pub(in crate::mcp)")]
 impl Server {
-    #[tool(
-        description = "Poll a bounded batch of agent events starting with current state.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Poll a bounded batch of agent events starting with current state.")]
     async fn poll_daemon_events(
         &self,
         ctx: RequestContext<RoleServer>,

@@ -273,18 +273,34 @@ impl Server {
         &self,
         ctx: &RequestContext<RoleServer>,
         command: Command,
-        input: Option<String>,
     ) -> CallToolResult {
-        reply_value(self.run_command(ctx, command, input, false).await)
+        reply_value(self.run_command(ctx, command, None, false).await)
+    }
+
+    async fn command_read_stdin(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        command: Command,
+        input: String,
+    ) -> CallToolResult {
+        reply_value(self.run_command(ctx, command, Some(input), false).await)
     }
 
     async fn command_write(
         &self,
         ctx: &RequestContext<RoleServer>,
         command: Command,
-        input: Option<String>,
     ) -> CallToolResult {
-        reply_value(self.run_command(ctx, command, input, true).await)
+        reply_value(self.run_command(ctx, command, None, true).await)
+    }
+
+    async fn command_write_stdin(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        command: Command,
+        input: String,
+    ) -> CallToolResult {
+        reply_value(self.run_command(ctx, command, Some(input), true).await)
     }
 
     async fn run_command(
