@@ -10,7 +10,7 @@
 //!   IDs and line labels, and the transcript built exactly as for
 //!   enrichment (effective speakers, line attribution, notes).
 //! - Long meetings: each part is mapped to notes kept for the template, then
-//!   reduced level by level like enrichment (`enrich::map_reduce`): span
+//!   reduced level by level like enrichment (`enrich::generate_in_parts`): span
 //!   notes of at most [`crate::enrich::REDUCE_FAN_IN`] parts at a time, then
 //!   the document with the template's instructions again. No prompt grows
 //!   with the meeting's length.
@@ -29,7 +29,7 @@
 //!   and sends nothing once they no longer list or allow it.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use broscribe_core::config::{Config, validate_instructions};
@@ -44,20 +44,21 @@ use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, ReplyContext, TemplateReply,
-    check_template, complete_or_note, template_schema,
+    check_template, template_schema,
 };
-use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope};
+use broscribe_models::outbound::AutoApproval;
 use broscribe_platform::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, bind_generation_input,
-    bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
-    claim_and_run, claim_refusal, date_line, interrupted, job_confirmation, language_line,
-    map_reduce, meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at,
-    publish, remap_to_current, require_job_confirmation, transcript_lines,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, admit_auto_job, auto_enrich_applies,
+    bind_generation_input, bind_publication, changed_since, check_cancelled,
+    check_llm_confirmation, check_request, chunk_lines, claim_and_run, claim_refusal, date_line,
+    generate_in_parts, job_confirmation, language_line, meeting_duration, meeting_speakers,
+    neutralise_tags, open_llm_providers_at, publish, remap_to_current, require_job_confirmation,
+    transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -285,23 +286,17 @@ pub fn run_template_job(
     let input = parse_job_input(input)?;
     let config = Config::load(data_dir)?;
     let registry = ProviderRegistry::load(data_dir)?;
-    let auto = if input.auto {
-        let meeting = env.lib.load_meeting(&input.meeting_id)?;
-        if !meeting.import_kind.is_meeting() {
-            return Ok(QueuedRun::Skipped(
-                "Other audio is not summarized automatically.".into(),
-            ));
-        }
-        if let Some(why) = automatic_template_refusal(&config, &registry, meeting.source, &input) {
-            env.say(format_args!(
-                "{}: automatic template {} skipped: {why}",
-                input.meeting_id, input.template_id
-            ));
-            return Ok(QueuedRun::Skipped(why));
-        }
-        AutoApproval::Template(meeting.source, &input.template_id)
-    } else {
-        AutoApproval::Manual
+    let label = format!("automatic template {}", input.template_id);
+    let auto = match admit_auto_job(
+        env,
+        &input.meeting_id,
+        input.auto,
+        &label,
+        |source| automatic_template_refusal(&config, &registry, source, &input),
+        |source| AutoApproval::Template(source, &input.template_id),
+    )? {
+        Ok(auto) => auto,
+        Err(why) => return Ok(QueuedRun::Skipped(why)),
     };
     let template = templates::get(data_dir, &input.template_id)?;
     require_job_confirmation(
@@ -419,27 +414,13 @@ fn template_published(
         validate_instructions(i)?;
     }
     let what = format!("template {} of {meeting_id}", template.id);
-    let go_on = || match cancelled {
-        Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
-        _ => Ok(()),
-    };
     let meeting = if matches!(auto, AutoApproval::Manual) {
-        env.lib.write_checked(go_on, |tx| {
-            tx.load_meeting_for_template(meeting_id, &template.id)
-        })?
+        env.lib.write_checked(
+            || check_cancelled(cancelled, &what),
+            |tx| tx.load_meeting_for_template(meeting_id, &template.id),
+        )?
     } else {
         env.lib.load_meeting(meeting_id)?
-    };
-    let scope = |from_word_list| RequestScope::Transcript {
-        library: env.lib,
-        snapshot: &meeting,
-        job: lease.map(|lease| JobApproval {
-            lease,
-            input: &lease.claimed_job().input,
-        }),
-        auto,
-        cancelled,
-        from_word_list,
     };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
@@ -458,47 +439,38 @@ fn template_published(
     };
     let language = meeting.languages.first().map(|l| l.lang.clone());
     let full = full_instructions(template, instructions);
+    let speaker_names: Vec<String> = speakers.iter().map(ToString::to_string).collect();
     let frame = Frame {
         instructions: &full,
         language: language.as_deref(),
-        speakers: &speakers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        speakers: &speaker_names,
         labels: &labels,
         day: &date_line(&meeting, &chrono::Local, false),
     };
     let schema = template_schema();
-    let check = |v: &Value| check_template(v, &ctx);
-    let complete = |providers: &[&dyn LlmProvider], prompt: &str, listed, failed: &mut _| {
-        go_on()?;
-        let scope = scope(listed);
-        complete_or_note(providers, prompt, &schema, timeout, &scope, failed, check)
-            .map_err(|e| go_on().err().unwrap_or(e))
-    };
-
     let chunks = chunk_lines(&lines, CHUNK_CHARS);
     env.say(format_args!(
         "{meeting_id}: running template {} ({} transcript part(s))",
         template.id,
         chunks.len()
     ));
-    let mut attempts = Vec::new();
-    let mut issues = Vec::new();
-    let out = if chunks.len() == 1 {
-        let prompt = frame.document_prompt(&chunks[0].text, &chunks[0].notes, None);
-        complete(providers, &prompt, false, &mut attempts)?
-    } else {
-        map_reduce(
-            providers,
-            &chunks,
-            complete,
-            |chunk, part| frame.document_prompt(&chunk.text, &chunk.notes, Some(part)),
-            |reply: &TemplateReply| reply.markdown.len(),
-            |parts, stage| Ok(frame.reduce_prompt(parts, stage)),
-            &mut attempts,
-            &mut issues,
-        )?
-    };
-    attempts.extend(out.attempts);
-    issues.extend(out.issues);
+    let out = generate_in_parts(
+        env,
+        &meeting,
+        providers,
+        &chunks,
+        &schema,
+        timeout,
+        lease,
+        cancelled,
+        &what,
+        auto,
+        |v| check_template(v, &ctx),
+        |chunk, part| frame.document_prompt(&chunk.text, &chunk.notes, part),
+        |reply: &TemplateReply| reply.markdown.len(),
+        |parts, stage| Ok(frame.reduce_prompt(parts, stage)),
+    )?;
+    let (attempts, issues) = (out.attempts, out.issues);
     let fresh = TemplateResult {
         template_id: template.id.clone(),
         template_name: template.name.clone(),
@@ -514,7 +486,7 @@ fn template_published(
         stale: false,
         markdown: out.value.markdown.trim().to_owned(),
     };
-    go_on()?;
+    check_cancelled(cancelled, &what)?;
 
     let prefix = format!("template {}", template.id);
     let (stored, stale, needs_review) = publish(env.lib, lease, |tx| {
