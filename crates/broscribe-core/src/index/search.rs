@@ -2081,10 +2081,14 @@ impl Index {
             || q.needs_names.is_some()
             || q.has_summary.is_some();
 
+        let query_dim = i64::try_from(query.len()).unwrap_or(i64::MAX);
+
         if !has_meeting_filter && q.person.is_none() {
             let mut vec_stmt = self
                 .conn
-                .prepare("SELECT text_sha256, vector FROM vec.vectors WHERE model = ?1")
+                .prepare(
+                    "SELECT text_sha256, vector FROM vec.vectors WHERE model = ?1 AND dim = ?2",
+                )
                 .map_err(db)?;
             let mut win_stmt = self
                 .conn
@@ -2094,7 +2098,9 @@ impl Index {
                      WHERE w.text_sha256 = ?1"
                 ))
                 .map_err(db)?;
-            let mut rows = vec_stmt.query([v.model.as_str()]).map_err(db)?;
+            let mut rows = vec_stmt
+                .query(params![v.model.as_str(), query_dim])
+                .map_err(db)?;
             while let Some(row) = rows.next().map_err(db)? {
                 let blob = row
                     .get_ref(1)
@@ -2144,14 +2150,16 @@ impl Index {
                          WHERE 1 = 1"
                 ));
                 s.bind(v.model.clone());
+                let dim_param = s.bind(query_dim);
                 s.person_filter(q, "w");
                 s.meeting_filters(q, voices)?;
-                s.push(
+                s.push(&format!(
                     " ORDER BY w.text_sha256
                      )
                      SELECT c.id, c.text_sha256, v.vector FROM cand c
-                     CROSS JOIN vec.vectors v ON v.model = ?1 AND v.text_sha256 = c.text_sha256",
-                );
+                     CROSS JOIN vec.vectors v
+                       ON v.model = ?1 AND v.text_sha256 = c.text_sha256 AND v.dim = ?{dim_param}"
+                ));
                 s
             };
 

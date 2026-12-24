@@ -2017,6 +2017,19 @@ async fn index_maintenance_repairs_an_index_lost_after_a_healthy_start() {
     assert_eq!(index_state(&d).await, IndexState::Current);
     assert_eq!(search(tmp.path(), "quokka"), Some(vec![id]));
     assert!(Index::health(&root).unwrap().is_current());
+
+    // Periodic maintenance also converts a legacy v1 f32 vector cache in place
+    // without touching the index's Current status.
+    use broscribe_core::index::VectorCache;
+    VectorCache::seed_v1_f32_for_test(&root, &[("m", "legacy-h1", vec![1.0, 0.0, 0.0, 0.0])]);
+    assert!(VectorCache::needs_f32_conversion(&root).unwrap());
+    d.maintain_index();
+    assert_eq!(index_state(&d).await, IndexState::Current);
+    assert!(!VectorCache::needs_f32_conversion(&root).unwrap());
+    let cache = VectorCache::open(&root).unwrap();
+    assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
+    assert_eq!(cache.count_non_f16().unwrap(), 0);
+    assert_eq!(cache.count(Some("m")).unwrap(), 1);
 }
 
 /// A rebuild that could not read one of two meetings keeps asking for a

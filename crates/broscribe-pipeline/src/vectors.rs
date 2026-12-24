@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use broscribe_core::config::{Config, ProviderConsent, SearchDestination};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::{
-    Index, PendingWindowRef, QueryVector, RebuildReport, SearchMode, SearchQuery, VectorCache,
+    Index, PendingWindowRef, QueryVector, RebuildReport, SearchMode, SearchQuery,
+    VECTOR_F32_MIGRATION_BATCH, VectorCache,
 };
 use broscribe_core::{Error, Library, MeetingId, Result};
 use broscribe_models::llm::http::api_key_secret;
@@ -293,12 +294,30 @@ impl Default for EmbeddingApproval<'_> {
     }
 }
 
+fn convert_legacy_vectors(lib: &Library, cancelled: Option<&AtomicBool>) -> Result<usize> {
+    VectorCache::convert_f32_in_turns(lib, VECTOR_F32_MIGRATION_BATCH, || {
+        cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    })
+}
+
 pub(crate) fn embed_missing_bound(
     lib: &Library,
     embedder: &dyn TextEmbedder,
     meeting: Option<&MeetingId>,
     approval: EmbeddingApproval<'_>,
 ) -> Result<VectorReport> {
+    if let Err(err) = convert_legacy_vectors(lib, approval.cancelled) {
+        if matches!(
+            err,
+            Error::Service {
+                code: "interrupted" | "cancelled",
+                ..
+            }
+        ) {
+            return Err(err);
+        }
+        tracing::warn!(code = err.code(), "converting legacy f32 vectors to f16");
+    }
     let snapshot = PendingEmbeddings::read(lib, embedder.model_key(), meeting)?;
     embed_pending(lib, embedder, snapshot, approval)
 }
@@ -792,6 +811,18 @@ fn complete_rebuild(
         index,
         ..RebuildOutcome::default()
     };
+    if let Err(err) = convert_legacy_vectors(lib, cancelled) {
+        match err {
+            Error::Service {
+                code: "interrupted" | "cancelled",
+                ..
+            } => return Err(err),
+            err => {
+                out.vectors_error = Some(err.to_string());
+                return Ok(out);
+            }
+        }
+    }
     if let Some((e, snapshot)) = embedder.zip(snapshot) {
         let approval = EmbeddingApproval {
             approval,
@@ -1768,5 +1799,68 @@ mod tests {
             .unwrap()
             .search_page(&q, &CursorRequest::after(cursor, 1))
             .unwrap();
+    }
+
+    fn seed_legacy_v1_vectors(lib: &Library, fake: &FakeTextEmbedder) {
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows(fake.model_key(), None)
+            .unwrap();
+        let owned: Vec<(String, Vec<f32>)> = pending
+            .into_iter()
+            .map(|w| (w.text_sha256, fake.vector(&w.text)))
+            .collect();
+        let entries: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| (fake.model_key(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &entries);
+    }
+
+    #[test]
+    fn embed_missing_converts_legacy_v1_vectors_in_place_without_reembedding() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        seed_legacy_v1_vectors(&lib, &fake);
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let q = query("marketing budget", SearchMode::Hybrid, &fake);
+        let before_hits = search(&lib, &q);
+        assert!(!before_hits.is_empty());
+
+        let report = embed_missing(&lib, &fake, None).unwrap();
+        assert_eq!(fake.calls(), 0, "must never re-embed or contact provider");
+        assert_eq!((report.pending, report.embedded, report.stale), (0, 0, 0));
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let cache = VectorCache::open(lib.root()).unwrap();
+        assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
+        assert_eq!(cache.count_non_f16().unwrap(), 0);
+        assert_eq!(cache.count(Some(fake.model_key())).unwrap(), 5);
+
+        let after_hits = search(&lib, &q);
+        assert_eq!(keys(&after_hits), keys(&before_hits));
+    }
+
+    #[test]
+    fn rebuild_index_converts_legacy_v1_vectors_even_without_embedder() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        seed_legacy_v1_vectors(&lib, &fake);
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let out = rebuild_index(&lib, None).unwrap();
+        assert!(out.vectors.is_none());
+        assert!(out.vectors_error.is_none());
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let cache = VectorCache::open(lib.root()).unwrap();
+        assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
+        assert_eq!(cache.count_non_f16().unwrap(), 0);
+        let hits = search(
+            &lib,
+            &query("marketing budget", SearchMode::Semantic, &fake),
+        );
+        assert!(!hits.is_empty());
     }
 }

@@ -6180,6 +6180,13 @@ fn retire_absent_discards(s: &Arc<Shared>) {
 /// state.
 fn maintain_index(s: &Arc<Shared>) {
     retire_absent_discards(s);
+    if let Err(error) = broscribe_core::index::VectorCache::convert_f32_in_turns(
+        &s.lib,
+        broscribe_core::index::VECTOR_F32_MIGRATION_BATCH,
+        || s.shutdown.is_triggered(),
+    ) {
+        tracing::warn!(code = error.code(), "converting legacy f32 vectors to f16");
+    }
     let current = broscribe_core::index::Index::health_for(&s.lib)
         .is_ok_and(|health| !health.needs_maintenance());
     let before = lock(&s.index).clone();

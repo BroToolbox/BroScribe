@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use broscribe_core::config::Config;
 use broscribe_core::confirmation::{self, Preview};
-use broscribe_core::index::{Index, IndexDatabase, IndexHealth, IndexRepairScope};
+use broscribe_core::index::{
+    Index, IndexDatabase, IndexHealth, IndexRepairScope, VECTOR_F32_MIGRATION_BATCH, VectorCache,
+};
 use broscribe_core::lifecycle;
 use broscribe_core::ops;
 use broscribe_core::queue::{PruneCriteria, PruneKeep, Queue};
@@ -1102,6 +1104,9 @@ pub(super) fn library_repair(
                         |tx, narrowed| Ok((Index::repair_pending(tx)?, narrowed)),
                     )?;
                     finished_any = true;
+                    VectorCache::convert_f32_in_turns(&lib, VECTOR_F32_MIGRATION_BATCH, || {
+                        ctx.check_request_cancelled().is_err()
+                    })?;
                     let repaired = json!({
                         "rebuilt": report.rebuilt.as_ref().map(|r| json!({
                             "meetings": r.meetings,
