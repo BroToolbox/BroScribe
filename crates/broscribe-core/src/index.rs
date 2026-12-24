@@ -134,6 +134,9 @@ pub struct Index {
     /// The vector cache is attached as schema `vec` (read-only); `None`
     /// means lazy-unattached on a read-only connection until first vector use.
     vectors: Cell<Option<bool>>,
+    /// A search on this connection could miss a text
+    /// ([`Index::generated_incomplete`]).
+    missed: Cell<bool>,
     /// The layout's version: [`INDEX_SCHEMA_VERSION`], or a migratable
     /// older one when a read-only open could not upgrade it.
     /// Queries that need a newer layout check it and return nothing below.
@@ -467,8 +470,16 @@ pub struct RepairReport {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs once inside the next step of an upgrade, with the library held.
-    static IN_BACKFILL: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once inside the next step of an upgrade, with the library held,
+    /// or inside the next search of notes, with its snapshot open.
+    static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn meanwhile() {
+    if let Some(run) = MEANWHILE.take() {
+        run();
+    }
 }
 
 impl Index {
@@ -516,6 +527,7 @@ impl Index {
             voice_words: Some(VoiceWords::default()),
             read_only: false,
             vectors: Cell::new(Some(false)),
+            missed: Cell::new(false),
             version: INDEX_SCHEMA_VERSION,
         })
     }
@@ -570,6 +582,7 @@ impl Index {
             voice_words: Some(VoiceWords::default()),
             read_only: true,
             vectors: Cell::new(None),
+            missed: Cell::new(false),
             version,
         })
     }
@@ -1325,9 +1338,7 @@ impl Index {
             return Ok(0);
         }
         #[cfg(test)]
-        if let Some(during) = IN_BACKFILL.take() {
-            during();
-        }
+        meanwhile();
         let mut index = Self::open(lib.root())?;
         let next = index.backfill_rows(limit)?;
         let listed = read_pending(lib.root())?.meetings;
@@ -1366,7 +1377,7 @@ impl Index {
     /// Every step of [`Self::backfill_meetings`], `limit` meetings each. A
     /// recording or an edit that waits for the library goes before the next.
     pub fn backfill_in_turns(lib: &Library, limit: usize) -> Result<()> {
-        while Self::health(lib.root())?.needs_meeting_backfill() {
+        while limit > 0 && Self::health(lib.root())?.needs_meeting_backfill() {
             lib.write_batch_turn(|tx| Self::backfill_meetings(tx, limit))?;
         }
         Ok(())

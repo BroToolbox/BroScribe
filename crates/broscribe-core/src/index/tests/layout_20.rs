@@ -140,13 +140,76 @@ fn notes_cleared_by_an_interrupted_save_are_not_found_and_a_retry_finishes_it() 
     })
     .unwrap();
     assert!(pending(&lib).is_current());
-    assert!(!idx.generated_incomplete().unwrap());
+    let idx = reader(&lib);
     assert!(found(&idx, "zebra").is_empty());
+    assert!(!idx.generated_incomplete().unwrap());
     let left: i64 = idx
         .conn
         .query_row("SELECT count(*) FROM enrichment_fts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// The search has its snapshot when the repair ends: the old rows are still in
+/// it, and the list no longer names the meeting.
+#[test]
+fn a_repair_during_a_search_brings_no_cleared_note_back() {
+    let (_tmp, lib) = setup();
+    let mut m = with_notes();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    m.notes_body = None;
+    m.notes.clear();
+    m.bookmarks.clear();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+
+    let idx = reader(&lib);
+    let repairs = lib.clone();
+    MEANWHILE.set(Some(Box::new(move || {
+        repairs.write(Index::repair_pending).unwrap();
+    })));
+    let page = idx.search_generated_page("zebra", 9, None).unwrap();
+    assert!(pending(&lib).is_current(), "it ended during the search");
+    assert!(page.items.is_empty(), "{:?}", page.items);
+}
+
+/// A write that begins and ends around the query leaves no trace to ask for.
+#[test]
+fn a_note_left_out_during_a_write_is_reported_after_it() {
+    let (_tmp, lib) = setup();
+    let m = with_notes();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    assert!(!idx.generated_incomplete().unwrap());
+    let (writer, id) = (lib.clone(), m.id.clone());
+    MEANWHILE.set(Some(Box::new(move || {
+        writer.write(|tx| tx.mark_meetings([&id])).unwrap();
+    })));
+    assert!(found(&idx, "zebra").is_empty());
+    lib.write(Index::repair_pending).unwrap();
+    assert!(pending(&lib).is_current());
+    assert!(idx.generated_incomplete().unwrap());
+
+    let idx = reader(&lib);
+    assert_eq!(found(&idx, "zebra").len(), 4);
+    assert!(!idx.generated_incomplete().unwrap());
+    // A person who waits can have a new name in a summary.
+    lib.write(|tx| tx.save_person(&people()[0])).unwrap();
+    assert!(idx.generated_incomplete().unwrap());
+}
+
+/// The damaged list names only the folders that are left.
+#[test]
+fn a_damaged_repair_list_brings_no_deleted_note_back() {
+    let (_tmp, lib) = setup();
+    let m = with_notes();
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    assert_eq!(found(&reader(&lib), "zebra").len(), 4);
+    fs::remove_dir_all(lib.meeting_dir(&m.id).unwrap()).unwrap();
+    fs::write(pending_path(lib.root()), b"{").unwrap();
+    assert!(found(&reader(&lib), "zebra").is_empty());
 }
 
 #[test]
@@ -185,7 +248,7 @@ fn an_upgrade_lets_a_waiting_writer_in_between_its_steps() {
     downgrade_to_v13(&lib);
     let (sent, turn) = std::sync::mpsc::channel();
     let writer = lib.clone();
-    IN_BACKFILL.set(Some(Box::new(move || {
+    MEANWHILE.set(Some(Box::new(move || {
         let gate = writer.root().join(".lock-waiters");
         let turn = std::thread::spawn(move || {
             writer.write(|_| Ok(meta_value(&writer, schema::MEETINGS_BACKFILL)))
@@ -435,6 +498,7 @@ fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
     .unwrap();
     let nothing = lib.write(|tx| Index::backfill_meetings(tx, 0)).unwrap();
     assert_eq!(nothing, 0);
+    Index::backfill_in_turns(&lib, 0).unwrap();
     let health = pending(&lib);
     assert!(health.is_current() && health.needs_meeting_backfill());
     assert_eq!(Index::repair_scope(&lib).unwrap().health.meetings.len(), 2);

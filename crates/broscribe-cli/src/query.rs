@@ -332,9 +332,8 @@ pub(crate) fn generated_hits(
 ) -> Result<(Vec<GeneratedHit>, bool)> {
     let words = text(query).ok_or_else(|| Error::InvalidInput("give words to find".into()))?;
     let index = Index::open_readonly(lib.root())?;
-    let partial = index.generated_incomplete()?;
     let hits = index.search_generated(kinds, &words, prefix, Some(limit))?;
-    Ok((hits, partial))
+    Ok((hits, index.generated_incomplete()?))
 }
 
 /// The export of `export` and `export_meeting`: `include` names sections

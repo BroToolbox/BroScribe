@@ -32,7 +32,9 @@ use super::search::{
     CatalogCursor, CatalogKey, CatalogPage, bad_row, fts_terms, open_word, parse_enum, timestamp,
     typed_fts_query,
 };
-use super::{Index, action_status_str, db, enum_str, fold, projection_json, status_source_str};
+use super::{
+    Index, PendingRepair, action_status_str, db, enum_str, fold, projection_json, status_source_str,
+};
 use crate::render::{self, PeopleLookup, VoiceWords};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
 use crate::transcript::has_text;
@@ -983,25 +985,37 @@ impl Index {
         prefix: bool,
         limit: Option<usize>,
     ) -> Result<Vec<GeneratedHit>> {
-        let rows = self.generated_rows(kinds, text, prefix, None, limit)?;
+        let before = self.unindexed()?;
+        let rows = self.read_snapshot_without_vectors(|| {
+            self.generated_rows(kinds, text, prefix, None, limit, before)
+        })?;
         Ok(rows.into_iter().map(|(hit, _)| hit).collect())
     }
 
-    /// Whether [`Self::search_generated`] can miss a text: the index is of an
-    /// older layout, or some meetings wait to be indexed. Ask before the
-    /// search: an index only gets more complete.
+    /// Whether [`Self::search_generated`] can have missed a text: the index is
+    /// of an older layout, or meetings or people wait to be indexed. Ask after
+    /// the search: what it left out counts, also when it is repaired by now.
     pub fn generated_incomplete(&self) -> Result<bool> {
+        self.unindexed()?;
+        Ok(self.missed.get())
+    }
+
+    /// What waits to be indexed, noted for [`Self::generated_incomplete`].
+    fn unindexed(&self) -> Result<PendingRepair> {
         use super::schema::{MEETINGS_BACKFILL, NOTES_VERSION, has_mark, review_rebuild_required};
         // The marks first: what an upgrade could not read is listed before
         // they go.
-        if self.version < NOTES_VERSION
+        let upgrading = self.version < NOTES_VERSION
             || review_rebuild_required(&self.conn)?
-            || has_mark(&self.conn, MEETINGS_BACKFILL)?
+            || has_mark(&self.conn, MEETINGS_BACKFILL)?;
+        let pending = super::read_pending(&self.lib_root)?;
+        if upgrading
+            || pending.rebuild
+            || !(pending.meetings.is_empty() && pending.people.is_empty())
         {
-            return Ok(true);
+            self.missed.set(true);
         }
-        let pending = Self::pending_review_state(&self.lib_root)?;
-        Ok(pending.rebuild || !pending.meetings.is_empty())
+        Ok(pending)
     }
 
     /// The transcript line at `at_s`: the last one begun by then, else the first.
@@ -1033,11 +1047,14 @@ impl Index {
     ) -> Result<CatalogPage<GeneratedHit>> {
         use GeneratedKind::*;
         let kinds = [Summary, Template, Note, Bookmark, SavedNote];
+        let before = self.unindexed()?;
         self.catalog_page(text, page_size, after, |_, after, take| {
-            self.generated_rows(&kinds, text, true, after, Some(take as usize))
+            self.generated_rows(&kinds, text, true, after, Some(take as usize), before)
         })
     }
 
+    /// Runs in the search's snapshot. `pending`: what waited before it. A
+    /// repair can end in between, and the snapshot still has the old rows.
     fn generated_rows(
         &self,
         kinds: &[GeneratedKind],
@@ -1045,13 +1062,18 @@ impl Index {
         prefix: bool,
         after: Option<&CatalogKey>,
         limit: Option<usize>,
+        mut pending: PendingRepair,
     ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
+        #[cfg(test)]
+        super::meanwhile();
+        let now = self.unindexed()?;
+        pending.rebuild |= now.rebuild;
+        pending.meetings.extend(now.meetings);
         let Some(q) = label_fts_query(text, prefix) else {
             return Ok(Vec::new());
         };
         use super::search::{ELLIPSIS, SNIPPET_TOKENS};
         let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
-        let pending = projection_json(&Self::pending_review_meetings(&self.lib_root)?)?;
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
                      SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
@@ -1066,10 +1088,15 @@ impl Index {
                      WHERE enrichment_fts MATCH ?1
                        AND f.kind IN (SELECT value FROM json_each(?2))
                        AND (f.kind IN ('summary', 'template')
-                         OR f.meeting_id NOT IN (SELECT value FROM json_each(?3)))
+                         OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
                    ), page AS MATERIALIZED (SELECT * FROM hits WHERE stale IS NOT NULL"
                 .into(),
-            params: vec![Value::Text(q), Value::Text(kinds), Value::Text(pending)],
+            params: vec![
+                Value::Text(q),
+                Value::Text(kinds),
+                Value::Text(projection_json(&pending.meetings)?),
+                Value::Integer(pending.rebuild.into()),
+            ],
         };
         match after {
             None => {}

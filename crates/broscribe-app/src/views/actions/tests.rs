@@ -1616,6 +1616,45 @@ fn summary_corrections_preserve_text_and_reject_a_changed_owner_or_deadline() {
     );
 }
 
+/// A written name has no ID that says it changed.
+#[test]
+fn an_owner_cleared_elsewhere_is_not_replaced_from_an_old_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (id, _, person) = seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&id)?;
+        let action = &mut meeting.enrichment.as_mut().unwrap().actions[0];
+        action.owner_name = Some("Sam Example".into());
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    let read = || {
+        let mut items = items(&lib).into_iter();
+        items.find(|a| a.meeting_id.as_ref() == Some(&id)).unwrap()
+    };
+    let shown = read();
+    assert_eq!(shown.owner.as_deref(), Some("Sam Example"));
+    ops::with_index(&lib, |tx, index| {
+        let edit = ops::ActionEdit {
+            clear_owner: true,
+            ..Default::default()
+        };
+        ops::edit_action(tx, index, &id, &shown.action_id, edit)
+    })
+    .unwrap();
+    let fields = broscribe_core::manual_actions::Create {
+        meeting_id: Some(id.clone()),
+        text: shown.text.clone(),
+        due: shown.due,
+        owner: Some(person),
+    };
+    let stale = data::save_fields(&lib, Some(&shown), fields, false);
+    assert_eq!(stale.unwrap_err().code(), "action_changed");
+    assert_eq!(read().owner, None);
+}
+
 /// The list names a voice in the reader's language, the writer in English.
 #[test]
 fn an_action_of_an_unnamed_voice_is_corrected_in_every_language() {

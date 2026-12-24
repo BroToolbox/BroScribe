@@ -220,11 +220,10 @@ impl Read {
             }
             Err(error) => return Err(index_error(error)),
         };
-        let incomplete = index.generated_incomplete().map_err(index_error)?;
         for _ in 0..=STALE_RESTARTS {
             match self.collect(&index, cli) {
                 Ok(mut batch) => {
-                    batch.incomplete = incomplete;
+                    batch.incomplete = index.generated_incomplete().map_err(index_error)?;
                     // An index with pending repairs can still serve matches.
                     // Check its health before calling a complete read empty.
                     if batch.is_empty() {

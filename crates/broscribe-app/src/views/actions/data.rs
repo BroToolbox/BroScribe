@@ -714,11 +714,13 @@ pub(super) fn save_fields(
 }
 
 /// The row without its words, which name a voice in the reader's language.
-/// The ID stands for the text.
+/// The ID stands for the text, and a linked owner has an ID; only a written
+/// name has nothing else.
 fn unwritten(item: &ActionItem) -> ActionItem {
+    let linked = item.owner_speaker.is_some() || item.owner_person_id.is_some();
     ActionItem {
         text: String::new(),
-        owner: None,
+        owner: item.owner.clone().filter(|_| !linked),
         ..item.clone()
     }
 }

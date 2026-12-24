@@ -2437,6 +2437,7 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
         voice_words: Some(VoiceWords::default()),
         read_only: true,
         vectors: Cell::new(Some(false)),
+        missed: Cell::new(false),
         version,
     };
     let people = index.list_people().unwrap();
