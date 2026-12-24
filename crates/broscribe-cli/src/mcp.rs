@@ -486,7 +486,7 @@ struct SearchFilters {
     /// Match all words (case/accent-insensitive); omit to list all.
     #[serde(default)]
     query: Option<String>,
-    /// Person ID, name, alias or email.
+    /// Person ID/name/alias/email.
     #[serde(default)]
     person: Option<String>,
     #[serde(default)]
@@ -503,7 +503,7 @@ struct SearchFilters {
     needs_names: Option<bool>,
     /// Filter by saved summary.
     has_summary: Option<bool>,
-    /// Start bound: `30d`, `12h`, `2w`, `YYYY-MM-DD`, or RFC 3339.
+    /// `30d`, `12h`, `2w`, `YYYY-MM-DD` or RFC 3339.
     #[serde(default)]
     since: Option<String>,
     /// End bound (date includes that day).
@@ -634,7 +634,7 @@ struct PersonParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ForgetParams {
-    /// Person ID, name, alias or email.
+    /// Person ID/name/alias/email.
     person: String,
     /// `true` to permanently delete; omit to preview.
     #[serde(default)]
@@ -660,7 +660,7 @@ struct KeepIdentificationParams {
 struct KeepSampleOutlierParams {
     /// Person ID/name/alias/email.
     person: String,
-    /// Sample ID from `recheck_identifications`.
+    /// From `recheck_identifications`.
     sample_id: String,
     /// Evidence revision.
     revision: String,
@@ -688,7 +688,7 @@ struct ReopenIdentificationParams {
 struct RemoveVoiceSampleParams {
     /// Person ID/name/alias/email.
     person: String,
-    /// Sample ID from `list_person_samples` or `recheck_identifications`.
+    /// From `list_person_samples` or `recheck_identifications`.
     sample_id: String,
     /// `true` to delete permanently; omit to preview.
     #[serde(default)]
@@ -964,13 +964,13 @@ struct ListTemplatesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TemplateResultParams {
     meeting_id: String,
-    /// Template ID from list_templates.
+    /// From list_templates.
     template_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchGeneratedParams {
-    /// Words to match (all required, case/accent-insensitive).
+    /// All words must match (case/accent-insensitive).
     query: String,
     /// Max results, 1–500 (default 20).
     #[serde(default)]
@@ -979,7 +979,7 @@ struct SearchGeneratedParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchSummariesParams {
-    /// Words to match (all required, case/accent-insensitive).
+    /// All words must match (case/accent-insensitive).
     query: String,
     /// Max results, 1–500 (default 20).
     #[serde(default)]
