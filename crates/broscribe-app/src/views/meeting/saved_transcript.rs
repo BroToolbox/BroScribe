@@ -793,6 +793,7 @@ impl MeetingView {
         Some((line, indices, fingerprints, SpeakerFence::of(&data.meeting)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_line_edit(
         &mut self,
         ix: usize,
