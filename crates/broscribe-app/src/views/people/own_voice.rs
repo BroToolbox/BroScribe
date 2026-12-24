@@ -3,6 +3,7 @@ use super::*;
 use crate::i18n::{self, Key};
 use crate::ui::kit::DialogBody as _;
 use broscribe_core::SpeakerId;
+use broscribe_core::index::ActionMeeting;
 use broscribe_core::schema::{Meeting, RecordingState};
 use gpui::component::dialog::{Dialog, DialogEntrance};
 
@@ -32,12 +33,13 @@ fn meeting_voices(meeting: &Meeting) -> MeetingVoices {
     // Paired mic analysis pools unverified speech. Room and single-track
     // analysis diarize the voices separately, including the user's voice.
     let paired_mic = meeting.paired_mic_track();
+    let clips = ops::MeetingSampleClips::new(meeting);
     let choices = ops::effective_speakers(meeting)
         .filter(|speaker| {
             speaker.named_person().is_none() && paired_mic != Some(speaker.track.as_str())
         })
         .filter_map(|speaker| {
-            let clip = ops::sample_clips(meeting, speaker.id).into_iter().next();
+            let clip = clips.sample_clips(speaker.id).into_iter().next();
             let sample = source
                 .as_ref()
                 .zip(clip.as_ref())
@@ -63,7 +65,7 @@ fn meeting_voices(meeting: &Meeting) -> MeetingVoices {
 
 pub(super) struct VoiceFromMeeting {
     person: PersonId,
-    meetings: Option<Vec<MeetingHit>>,
+    meetings: Option<Vec<ActionMeeting>>,
     /// Cached localized picker options for `meetings`, keyed by `(Locale, local date)`
     /// so re-renders never reformat dates while midnight rollovers invalidate "Today"/"Yesterday".
     meeting_options: std::cell::RefCell<
@@ -133,9 +135,9 @@ impl PeopleView {
             }
         });
         let lib = self.state.read(cx).library().clone();
-        let work = cx.background_executor().spawn(async move {
-            Index::open_readonly(lib.root())?.search_meetings(&SearchQuery::default())
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { Index::open_readonly(lib.root())?.action_meetings(true) });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |view, cx| {
@@ -365,7 +367,7 @@ impl PeopleView {
 
     fn own_voice_meetings(
         &self,
-        meetings: &[MeetingHit],
+        meetings: &[ActionMeeting],
         voice: &VoiceFromMeeting,
         cx: &Context<Self>,
     ) -> AnyElement {

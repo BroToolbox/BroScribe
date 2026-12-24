@@ -22,7 +22,7 @@ use gpui::{
 
 use self::data::{IndexProblem, LibraryRows};
 use crate::daemon::{DaemonClient, DaemonEvent, agent_error_text_in};
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::menu::UpdateMenu;
 use crate::notify::NotificationHost;
@@ -30,6 +30,8 @@ use crate::state::{AppEvent, AppState, Route};
 use crate::ui::MainWindow;
 use crate::ui::format::{LocalDay, local_day};
 use crate::ui::kit::{KitPopover, StatusKind};
+use crate::views::actions::data::meeting_title;
+use crate::views::activity::{PendingPhase, stopped_phase_in};
 use crate::views::{panel, update::UpdateNotices};
 
 const CALENDAR_LIMIT: usize = broscribe_integrations::calendar::upcoming::UPCOMING_MAX;
@@ -75,10 +77,77 @@ enum SavingPhase {
     Saved,
 }
 
-fn capture_title(locale: Locale, title: Option<&str>) -> &str {
-    title
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| i18n::t_in(locale, Key::CommonUntitledMeeting))
+impl Saving {
+    /// A recording that is not saved yet; `None` once it is being discarded.
+    fn pending(
+        session_id: &str,
+        title: &str,
+        phase: &PendingPhase,
+        conflict_paths: Option<&str>,
+        locale: Locale,
+    ) -> Option<Self> {
+        use SavingPhase as Phase;
+
+        let (phase, status, detail, conflict_paths) = match phase {
+            PendingPhase::Queued { tasks_ahead } => {
+                let status = match tasks_ahead {
+                    Some(0) => i18n::t_in(locale, Key::ActivityQueuedNext).to_owned(),
+                    Some(n) => i18n::plural_in(locale, PluralKey::ActivityQueuedAhead, *n as u64),
+                    None => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
+                };
+                (Phase::Queued, status, None, None)
+            }
+            PendingPhase::Transcribing => (
+                Phase::Transcribing,
+                i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
+                None,
+                None,
+            ),
+            PendingPhase::Retrying {
+                cause,
+                conflict_paths,
+            } => (
+                Phase::Retrying,
+                i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned(),
+                cause.clone(),
+                conflict_paths.clone(),
+            ),
+            PendingPhase::LibraryBlocked { unknown } => (
+                Phase::LibraryBlocked { unknown: *unknown },
+                i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
+                Some(panel::library_blocked_text_in(*unknown, locale).to_owned()),
+                None,
+            ),
+            PendingPhase::Failed {
+                retryable,
+                save_failed,
+                cause,
+                ..
+            } => {
+                let status = if *save_failed {
+                    i18n::t_in(locale, Key::RecordSavingFailed).to_owned()
+                } else {
+                    i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
+                };
+                (
+                    Phase::Failed { retry: *retryable },
+                    status,
+                    cause.clone(),
+                    conflict_paths.map(str::to_owned),
+                )
+            }
+            PendingPhase::Discarding { .. } => return None,
+        };
+        Some(Self {
+            id: session_id.to_owned(),
+            title: title.to_owned(),
+            phase,
+            status,
+            detail,
+            conflict_paths,
+            meeting: None,
+        })
+    }
 }
 
 impl Capture {
@@ -90,10 +159,7 @@ impl Capture {
         local_worker_job_running: bool,
         locale: Locale,
     ) -> Self {
-        use crate::i18n::PluralKey;
-        use crate::views::activity::PendingPhase;
         use SavingPhase as Phase;
-        use broscribe_ipc::StoppedRecordingState;
         use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_UNKNOWN, journal_library_issue};
 
         let model = &daemon.panel;
@@ -110,69 +176,13 @@ impl Capture {
             // superseded by cleanup/Done).
             rows.iter()
                 .filter_map(|row| {
-                    let (phase, status, detail, conflict_paths) = match &row.phase {
-                        PendingPhase::Queued { tasks_ahead } => {
-                            let status = match tasks_ahead {
-                                Some(0) => i18n::t_in(locale, Key::ActivityQueuedNext).to_owned(),
-                                Some(n) => i18n::plural_in(
-                                    locale,
-                                    PluralKey::ActivityQueuedAhead,
-                                    *n as u64,
-                                ),
-                                None => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
-                            };
-                            (Phase::Queued, status, None, None)
-                        }
-                        PendingPhase::Transcribing => (
-                            Phase::Transcribing,
-                            i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
-                            None,
-                            None,
-                        ),
-                        PendingPhase::Retrying {
-                            cause,
-                            conflict_paths,
-                        } => (
-                            Phase::Retrying,
-                            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned(),
-                            cause.clone(),
-                            conflict_paths.clone(),
-                        ),
-                        PendingPhase::LibraryBlocked { unknown } => (
-                            Phase::LibraryBlocked { unknown: *unknown },
-                            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
-                            Some(panel::library_blocked_text_in(*unknown, locale).to_owned()),
-                            None,
-                        ),
-                        PendingPhase::Failed {
-                            retryable,
-                            save_failed,
-                            cause,
-                            ..
-                        } => {
-                            let status = if *save_failed {
-                                i18n::t_in(locale, Key::RecordSavingFailed).to_owned()
-                            } else {
-                                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
-                            };
-                            (
-                                Phase::Failed { retry: *retryable },
-                                status,
-                                cause.clone(),
-                                row.conflict_paths.clone(),
-                            )
-                        }
-                        PendingPhase::Discarding { .. } => return None,
-                    };
-                    Some(Saving {
-                        id: row.session_id.clone(),
-                        title: row.title.clone(),
-                        phase,
-                        status,
-                        detail,
-                        conflict_paths,
-                        meeting: None,
-                    })
+                    Saving::pending(
+                        &row.session_id,
+                        &row.title,
+                        &row.phase,
+                        row.conflict_paths.as_deref(),
+                        locale,
+                    )
                 })
                 .collect()
         } else {
@@ -195,80 +205,31 @@ impl Capture {
                     let issue = issues_by_session
                         .get(recording.session_id.as_str())
                         .copied();
-                    let (phase, detail, conflict_paths) =
-                        match panel::save_failure(&recording.state, issue) {
-                            Some(failure) => {
-                                let error = match &recording.state {
-                                    StoppedRecordingState::Failed { error }
-                                    | StoppedRecordingState::Retrying { error, .. } => {
-                                        error.as_deref()
-                                    }
-                                    _ => None,
-                                };
-                                let phase = match failure {
-                                    panel::SaveFailure::Automatic { .. } => Phase::Retrying,
-                                    panel::SaveFailure::Manual => Phase::Failed { retry: true },
-                                    panel::SaveFailure::Repair => Phase::Failed { retry: false },
-                                    panel::SaveFailure::LibraryBlocked { unknown } => {
-                                        Phase::LibraryBlocked { unknown }
-                                    }
-                                };
-                                (
-                                    phase,
-                                    Some(panel::save_failure_text_in(failure, error, locale)),
-                                    panel::conflicting_folders(error).map(str::to_owned),
-                                )
-                            }
-                            None => (
-                                match recording.state {
-                                    StoppedRecordingState::Queued { .. } => Phase::Queued,
-                                    StoppedRecordingState::Running { .. } => Phase::Transcribing,
-                                    StoppedRecordingState::Retrying {
-                                        attempts: 0,
-                                        error: None,
-                                        ..
-                                    } => Phase::Queued,
-                                    _ => return None,
-                                },
-                                None,
-                                None,
-                            ),
-                        };
-                    let status = match phase {
-                        Phase::Retrying => {
-                            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned()
-                        }
-                        Phase::Transcribing => {
-                            i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned()
-                        }
-                        Phase::LibraryBlocked { .. } => {
-                            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned()
-                        }
-                        Phase::Failed { retry: true } => panel::stopped_summary_in(
+                    let (phase, conflict_paths) = stopped_phase_in(
+                        &recording.state,
+                        issue,
+                        job_running,
+                        capture_active,
+                        locale,
+                    );
+                    let mut saving = Saving::pending(
+                        &recording.session_id,
+                        meeting_title(recording.title.as_deref(), locale),
+                        &phase,
+                        None,
+                        locale,
+                    )?;
+                    // Without a snapshot these two use the recording panel's words.
+                    if matches!(saving.phase, Phase::Queued | Phase::Failed { retry: true }) {
+                        saving.status = panel::stopped_summary_in(
                             &recording.state,
                             job_running,
                             capture_active,
                             locale,
-                        ),
-                        Phase::Failed { retry: false } => {
-                            i18n::t_in(locale, Key::RecordSavingFailed).to_owned()
-                        }
-                        _ => panel::stopped_summary_in(
-                            &recording.state,
-                            job_running,
-                            capture_active,
-                            locale,
-                        ),
-                    };
-                    Some(Saving {
-                        id: recording.session_id.clone(),
-                        title: capture_title(locale, recording.title.as_deref()).to_owned(),
-                        phase,
-                        status,
-                        detail,
-                        conflict_paths,
-                        meeting: None,
-                    })
+                        );
+                    }
+                    saving.conflict_paths = conflict_paths;
+                    Some(saving)
                 })
                 .collect();
             let saved_sessions: HashSet<&str> = model
@@ -285,16 +246,15 @@ impl Capture {
                 {
                     continue;
                 }
-                let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
-                rows.push(Saving {
-                    id: issue.session_id.clone(),
-                    title: i18n::t_in(locale, Key::CommonUntitledMeeting).to_owned(),
-                    phase: Phase::LibraryBlocked { unknown },
-                    status: i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
-                    detail: Some(panel::library_blocked_text_in(unknown, locale).to_owned()),
-                    conflict_paths: None,
-                    meeting: None,
-                });
+                rows.extend(Saving::pending(
+                    &issue.session_id,
+                    i18n::t_in(locale, Key::CommonUntitledMeeting),
+                    &PendingPhase::LibraryBlocked {
+                        unknown: issue.code == JOURNAL_LIBRARY_UNKNOWN,
+                    },
+                    None,
+                    locale,
+                ));
             }
             rows
         };
@@ -306,7 +266,7 @@ impl Capture {
             }
             Some(Saving {
                 id: recording.session_id.clone(),
-                title: capture_title(locale, recording.title.as_deref()).to_owned(),
+                title: meeting_title(recording.title.as_deref(), locale).to_owned(),
                 phase: Phase::Saved,
                 status: i18n::t_in(locale, Key::PanelLiveSaved).to_owned(),
                 detail: None,
@@ -408,6 +368,7 @@ struct LibraryVersion {
     config: u64,
     include_review: bool,
     indexing: bool,
+    locale: i18n::Locale,
 }
 
 /// Main-window seam. State and rendering stay in the Today module.
@@ -502,7 +463,10 @@ impl TodayView {
         let mut subscriptions = vec![
             // Recompute the localized cached saving rows from the same
             // snapshots. A language change never polls or writes the agenda.
-            cx.observe_global::<i18n::ActiveLocale>(|view: &mut Self, cx| view.sync_activity(cx)),
+            cx.observe_global::<i18n::ActiveLocale>(|view: &mut Self, cx| {
+                view.sync_activity(cx);
+                view.sync_library(false, cx);
+            }),
             cx.observe(&activity, |view: &mut Self, _, cx| {
                 view.sync_activity(cx);
             }),
@@ -784,6 +748,7 @@ impl TodayView {
             config: state.config().revision(),
             include_review: count.is_some_and(|count| count > 0),
             indexing: state.index_upgrade().blocks_review(),
+            locale: i18n::locale(cx),
         };
         if let Some(prior) = &self.library_version
             && (prior.day != version.day || prior.root != version.root)
@@ -815,9 +780,9 @@ impl TodayView {
             (state.library().clone(), state.config().clone())
         };
         self.library_version = Some(version.clone());
-        let read = cx
-            .background_executor()
-            .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
+        let read = cx.background_executor().spawn(async move {
+            LibraryRows::read(&lib, &config, version.include_review, version.locale)
+        });
         self.library_read = Some(cx.spawn(async move |view, cx| {
             let result = read.await;
             let _ = view.update(cx, |view, cx| {

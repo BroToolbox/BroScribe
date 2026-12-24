@@ -1000,7 +1000,7 @@ fn people_rows(lib: &Library) -> Result<(Vec<PersonRow>, bool)> {
 }
 
 /// The person's files, voice samples and meetings.
-pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
+pub fn load_detail(lib: &Library, id: &PersonId, locale: i18n::Locale) -> Result<PersonDetail> {
     let PersonState {
         person,
         notes,
@@ -1123,6 +1123,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
     let open_actions = if index.is_some() {
         Index::open_for_actions(lib)
             .and_then(|index| {
+                let index = index.with_voice_words(crate::ui::format::voice_words_in(locale));
                 index.list_actions(&ActionQuery {
                     owner: Some(id.clone()),
                     status: Some(broscribe_core::schema::ActionStatus::Open),
@@ -2324,6 +2325,8 @@ impl PeopleView {
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this: &mut Self, window, cx| {
                 this.type_select = None;
                 this.index_contacts(cx);
+                // Its actions are written in the reader's language.
+                this.load_detail(cx);
                 for (field, key) in [
                     (&this.directory_input, Key::PeopleStateDirectoryQuery),
                     (&this.search, Key::PeopleListQuery),
@@ -3352,12 +3355,13 @@ impl PeopleView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let config = app.config().clone();
+        let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn({
             let id = id.clone();
             async move {
-                let mut detail = match load_detail(&lib, &id) {
+                let mut detail = match load_detail(&lib, &id, locale) {
                     Err(Error::NotFound(error)) => match ops::resolve_merged_person(&lib, &id)? {
-                        Some(kept) => load_detail(&lib, &kept.id)?,
+                        Some(kept) => load_detail(&lib, &kept.id, locale)?,
                         None => return Err(Error::NotFound(error)),
                     },
                     result => result?,
@@ -6249,7 +6253,7 @@ mod tests {
         lib.write(|tx| tx.save_person(&person)).unwrap();
         window
             .update(cx, |view, _, cx| {
-                view.detail = Some(load_detail(&lib, &person.id).unwrap());
+                view.detail = Some(load_detail(&lib, &person.id, i18n::Locale::EnUs).unwrap());
                 view.selected = Some(person.id);
                 view.single_detail = true;
                 cx.notify();

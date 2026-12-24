@@ -10,11 +10,15 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 19;
+pub const INDEX_SCHEMA_VERSION: u32 = 20;
 pub(super) const INDEX_V19_VERSION: u32 = 19;
 pub(super) const INDEX_V18_VERSION: u32 = 18;
 pub(super) const IMPORT_KIND_VERSION: u32 = 16;
-pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
+/// The first layout with the user's notes and bookmarks in the full text.
+pub(super) const NOTES_VERSION: u32 = 20;
+/// Mark of an upgrade whose meetings wait to be indexed again from their
+/// files; its value is the last meeting done, in ID order.
+pub(super) const MEETINGS_BACKFILL: &str = "meetings_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
 pub(super) const MANUAL_ACTIONS_DIGEST: &str = "manual_actions_digest";
@@ -27,25 +31,8 @@ pub(super) const PERSON_CRM_VERSION: u32 = 14;
 pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
 pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 
-/// The oldest layout [`migrate`] upgrades in place, step by step:
-/// - 4 → 5 added two `enrichments` columns, which every pre-5 row has at
-///   their defaults (no `requested_model`, `model_reported = 0`);
-/// - 5 → 6 added the `template_results` table. No meeting file held
-///   template results before 6, so there is nothing to backfill;
-/// - 6 → 7 added each shown speaker's `track` and unnamed `label`
-///   (`render::unnamed_speaker_label`, e.g. `Unknown (mic)`) and the
-///   meeting's `setup`. Rows written before 7 have them empty (they show
-///   `Speaker N`, as before), so this step marks the index
-///   [`rebuild_required`] until a rebuild rewrites every row;
-/// - 7 → 8 added `person_meetings`, the meetings each person is related
-///   to. Meetings indexed before 8 have no rows there, so this step marks
-///   the index [`rebuild_required`] too, and
-///   `Index::person_meeting_candidates` refuses to answer until a rebuild
-///   backfilled it;
-/// - 8 → 9 added each person's `hue`. Rows written before 9 hold 0, which
-///   reads as the hue derived from the ID: no person had a stored hue
-///   before 9, so that is the hue their file gives too, and no rebuild is
-///   needed;
+/// The oldest layout [`migrate`] upgrades in place: the one 0.1.0, the first
+/// release, wrote. Anything older needs a rebuild. Step by step:
 /// - 9 → 10 added meeting-row and Review evidence that needs to be
 ///   backfilled from meeting files. Person relations are already current.
 /// - 10 → 11 removed the stored unnamed-voice tally in favor of Review
@@ -69,7 +56,12 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 ///   replaces `actions_status` with `actions_status_due(status, due)`, and
 ///   adds `manual_actions_status_due(status, due)`; populated in place with
 ///   no rebuild needed.
-pub(super) const OLDEST_MIGRATABLE: u32 = 4;
+/// - 19 → 20 adds the user's notes and bookmarks to `enrichment_fts`, stores
+///   unnamed voices there as [`crate::render::voice_token`], gives a line of
+///   uncorrected overlapping speech to nobody, and drops `keywords` and two
+///   unread indexes. The rows need the meeting files, so it marks
+///   [`MEETINGS_BACKFILL`]; the old rows answer until then.
+pub(super) const OLDEST_MIGRATABLE: u32 = 9;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
 pub(super) fn is_migratable(v: u32) -> bool {
@@ -209,12 +201,6 @@ CREATE TABLE topics(
     topic_fold TEXT NOT NULL,
     UNIQUE(meeting_id, topic_fold)
 );
-CREATE TABLE keywords(
-    meeting_id TEXT NOT NULL,
-    keyword TEXT NOT NULL,
-    keyword_fold TEXT NOT NULL,
-    UNIQUE(meeting_id, keyword_fold)
-);
 CREATE TABLE decisions(
     meeting_id TEXT NOT NULL,
     decision_id TEXT NOT NULL,
@@ -284,7 +270,6 @@ const DATA_TABLES: &[&str] = &[
     "utterances",
     "enrichments",
     "topics",
-    "keywords",
     "decisions",
     "actions",
     "template_results",
@@ -320,10 +305,7 @@ const MEETING_INDEXES: &[(&str, &str)] = &[
     ("windows_text", "windows(text_sha256)"),
     ("utterances_meeting", "utterances(meeting_id, start_s)"),
     ("utterances_person", "utterances(person_id)"),
-    ("utterances_window", "utterances(window_id)"),
     ("enrichments_provider_model", "enrichments(provider, model)"),
-    ("topics_topic", "topics(topic_fold)"),
-    ("keywords_keyword", "keywords(keyword_fold)"),
     ("actions_status_due", "actions(status, due)"),
     ("person_meetings_meeting", "person_meetings(meeting_id)"),
 ];
@@ -525,54 +507,6 @@ pub(super) fn register_start_key(conn: &Connection) -> rusqlite::Result<()> {
 /// completeness mark: the same result as a rebuild. Runs inside the
 /// caller's write transaction.
 pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
-    if from <= 4 {
-        conn.execute_batch(
-            "ALTER TABLE enrichments ADD COLUMN requested_model TEXT;
-             ALTER TABLE enrichments ADD COLUMN model_reported INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if from <= 5 {
-        conn.execute_batch(
-            "CREATE TABLE template_results(
-                 meeting_id TEXT NOT NULL,
-                 template_id TEXT NOT NULL,
-                 template_name TEXT NOT NULL,
-                 stale INTEGER NOT NULL,
-                 revision TEXT NOT NULL,
-                 markdown TEXT NOT NULL,
-                 PRIMARY KEY(meeting_id, template_id)
-             ) WITHOUT ROWID;",
-        )?;
-    }
-    if from <= 6 {
-        conn.execute_batch(
-            "ALTER TABLE speakers ADD COLUMN track TEXT NOT NULL DEFAULT '';
-             ALTER TABLE speakers ADD COLUMN label TEXT NOT NULL DEFAULT '';
-             ALTER TABLE meetings ADD COLUMN setup TEXT;",
-        )?;
-    }
-    if from <= 7 {
-        conn.execute_batch(
-            "CREATE TABLE person_meetings(
-                 person_id TEXT NOT NULL,
-                 meeting_id TEXT NOT NULL,
-                 relation TEXT NOT NULL,
-                 PRIMARY KEY(person_id, meeting_id, relation)
-             ) WITHOUT ROWID;
-             CREATE INDEX person_meetings_meeting ON person_meetings(meeting_id);",
-        )?;
-        // The rows written before hold no labels (below 7) and no person
-        // relations (below 8): never pass them off as current. In the same
-        // transaction as the upgrade, so the mark is there exactly when the
-        // new layout is.
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('rebuild_required', ?1)",
-            [format!("layout {from} upgraded to {INDEX_SCHEMA_VERSION}")],
-        )?;
-    }
-    if from <= 8 {
-        conn.execute_batch("ALTER TABLE people ADD COLUMN hue INTEGER NOT NULL DEFAULT 0;")?;
-    }
     if from <= 9 {
         conn.execute_batch(
             "ALTER TABLE meetings ADD COLUMN has_live_review INTEGER NOT NULL DEFAULT 0;
@@ -640,11 +574,6 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
                 [],
             )?;
         }
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key,value) SELECT ?1,'1'
-             WHERE EXISTS(SELECT 1 FROM meetings WHERE source='import')",
-            [IMPORT_KIND_BACKFILL],
-        )?;
     }
     if from < INDEX_V18_VERSION {
         // `CREATE INDEX IF NOT EXISTS` keeps existing definitions, so drop
@@ -671,6 +600,19 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              SELECT 'enrichment', meeting_id, rowid FROM enrichment_fts;",
         )?;
     }
+    if from < NOTES_VERSION {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS utterances_window;
+             DROP INDEX IF EXISTS topics_topic;
+             DROP TABLE IF EXISTS keywords;
+             DELETE FROM meta WHERE key = 'import_kind_backfill';",
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) SELECT ?1, ''
+             WHERE EXISTS(SELECT 1 FROM meetings)",
+            [MEETINGS_BACKFILL],
+        )?;
+    }
     create_indexes(conn, MEETING_INDEXES)?;
     create_indexes(conn, MANUAL_ACTION_INDEXES)?;
     conn.execute(
@@ -684,14 +626,6 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
 
 /// Whether an in-place upgrade left rows written by an older layout that
 /// only [`super::Index::rebuild`] makes current.
-pub(super) fn rebuild_required(conn: &Connection) -> Result<bool> {
-    Ok(relations_rebuild_required(conn)? || review_rebuild_required(conn)?)
-}
-
-pub(super) fn relations_rebuild_required(conn: &Connection) -> Result<bool> {
-    has_mark(conn, "rebuild_required")
-}
-
 pub(super) fn review_rebuild_required(conn: &Connection) -> Result<bool> {
     has_mark(conn, "review_rebuild_required")
 }
@@ -711,12 +645,12 @@ pub(super) struct PendingBackfill {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_actions: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub import_kind: bool,
+    pub meetings: bool,
 }
 
 impl PendingBackfill {
     pub(super) fn any(self) -> bool {
-        self.people_crm || self.manual_actions || self.import_kind
+        self.people_crm || self.manual_actions || self.meetings
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -738,10 +672,10 @@ pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
     Ok(mark.is_some())
 }
 
-/// Clears the mark of [`rebuild_required`] (inside a rebuild).
+/// Clears every upgrade mark (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'import_kind_backfill')",
+        "DELETE FROM meta WHERE key IN ('review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'meetings_backfill')",
         [],
     )
     .map_err(db)?;

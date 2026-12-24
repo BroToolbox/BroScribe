@@ -123,8 +123,9 @@ impl TodayView {
             .filter(|(_, (known, guests))| 2 * known.len() > *guests)
             .map(|(_, (known, guests))| {
                 let root = self.state.read(cx).library().root().to_owned();
+                let words = crate::ui::format::voice_words_in(i18n::locale(cx));
                 let read = cx.background_spawn(async move {
-                    let index = Index::open_unmigrated(&root)?;
+                    let index = Index::open_unmigrated(&root)?.with_voice_words(words);
                     index.last_shared_meeting(&known, guests, &now.fixed_offset())
                 });
                 cx.spawn(async move |view, cx| {

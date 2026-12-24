@@ -193,7 +193,7 @@ impl Catalog {
             .filter(|item| item.source == ActionSource::Manual)
             .count();
         // New actions may belong to a meeting with no summary or actions yet.
-        let hits = index.action_meetings()?;
+        let hits = index.action_meetings(false)?;
         let mut titles = HashMap::new();
         for hit in &hits {
             *titles
@@ -263,7 +263,7 @@ pub(super) fn read_in(
 ) -> Result<Results> {
     let today = Local::now().date_naive();
     let index = match Index::open_for_actions(lib) {
-        Ok(index) => index,
+        Ok(index) => index.with_voice_words(crate::ui::format::voice_words_in(locale)),
         Err(Error::NotFound(_)) => {
             let health = Index::health(lib.root())?;
             if health.database == IndexDatabase::NotNeeded && health.is_current() {
@@ -679,7 +679,9 @@ pub(super) fn save_fields(
                 source: Some(ActionSource::Summary),
                 ..Default::default()
             })?;
-            if !current.contains(item) || !Index::health(lib.root())?.meetings_and_people_current()
+            let shown = unwritten(item);
+            if !current.iter().any(|row| unwritten(row) == shown)
+                || !Index::health(lib.root())?.meetings_and_people_current()
             {
                 return Err(changed());
             }
@@ -709,6 +711,18 @@ pub(super) fn save_fields(
         }
         Ok(())
     })
+}
+
+/// The row without its words, which name a voice in the reader's language.
+/// The ID stands for the text, and a linked owner has an ID; only a written
+/// name has nothing else.
+fn unwritten(item: &ActionItem) -> ActionItem {
+    let linked = item.owner_speaker.is_some() || item.owner_person_id.is_some();
+    ActionItem {
+        text: String::new(),
+        owner: item.owner.clone().filter(|_| !linked),
+        ..item.clone()
+    }
 }
 
 fn changed() -> Error {

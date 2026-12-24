@@ -15,9 +15,8 @@ use crate::menu::{BeginRecording, ShowRecordingControls, update_waiting};
 use crate::state::{AppEvent, SettingsPage};
 use crate::ui::kit::{self, ActionStyle, ActionVariant, Face, StatusKind};
 use crate::ui::{format, timer_line};
-use crate::views::today::{
-    AgentStartStatus, RecordingCommand, SavingPhase, TodayView, capture_title,
-};
+use crate::views::actions::data::meeting_title;
+use crate::views::today::{AgentStartStatus, RecordingCommand, SavingPhase, TodayView};
 
 impl TodayView {
     pub(super) fn start_button(
@@ -130,7 +129,7 @@ impl TodayView {
                     cx,
                 ));
             }
-            let mut detail = capture_title(locale, live.title.as_deref()).to_owned();
+            let mut detail = meeting_title(live.title.as_deref(), locale).to_owned();
             if let Some(pending) = &live.auto_stop.pending {
                 detail.push_str(" · ");
                 detail.push_str(&crate::views::panel::auto_stop_reason_in(

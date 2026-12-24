@@ -1361,6 +1361,32 @@ fn retired_speaker_model_in_config_migrates_before_reidentify_check() {
     assert_eq!(lab.state(&m, 1), (Assignment::Auto, Some(ana)));
 }
 
+#[test]
+fn a_waiting_writer_gets_its_turn_between_two_publications() {
+    let lab = Lab::new(MODEL, usual());
+    let [a, b, c] = [(); 3].map(|()| lab.meeting(&[e(0)]));
+    lab.name(&a, 1, "Ana Invented");
+    let lib = lab.lib().clone();
+    let (turn_for, turn) = std::sync::mpsc::channel();
+    super::BEFORE_PLANNED_PUBLISH.set(Some(Box::new(move |_| {
+        let root = lib.root().to_owned();
+        let writer = std::thread::spawn(move || {
+            let named = |id| lib.load_meeting(id).unwrap().speakers[0].assignment;
+            lib.write(|_| Ok([named(&b), named(&c)]))
+        });
+        broscribe_platform::fakes::wait_for_queued_writer(&root);
+        turn_for.send(writer).unwrap();
+    })));
+    lab.request(Some(&a));
+    let out = lab.run(10);
+    assert_eq!(out.changed.len(), 2);
+    let [b, c] = turn.recv().unwrap().join().unwrap().unwrap();
+    assert!(
+        b != c,
+        "one of the two was published before the writer's turn"
+    );
+}
+
 /// Holding the cleanup fence around `reidentify`'s final live idle check and
 /// publication excludes concurrent lease-free retry claims during the actual
 /// `Visit::Planned` publication path, and an already-claimed retry job causes

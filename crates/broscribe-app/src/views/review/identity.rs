@@ -4,6 +4,7 @@ mod render;
 use std::collections::{HashMap, HashSet};
 
 use crate::ui::kit::Checkbox;
+use broscribe_core::index::Index;
 use broscribe_core::ops::{
     IdentifyBatch, IdentityGroup, IdentityOccurrence, MergePeople, PersonDuplicate,
     PersonMergePreview, PersonPair,
@@ -60,13 +61,22 @@ impl Group {
             })
     }
 
-    pub(super) fn validate(&self, lib: &Library, config: &Config, locale: Locale) -> Result<()> {
-        let queue = ops::configured_review_queue(lib, config)?;
-        if queue
-            .groups?
-            .iter()
-            .any(|group| self.matches(group.occurrences.iter()))
-        {
+    pub(super) fn validate(
+        &self,
+        lib: &Library,
+        index: &Index,
+        config: &Config,
+        locale: Locale,
+    ) -> Result<()> {
+        let model = &config.profile.speaker_embedding;
+        if ops::any_review_group(
+            &mut ops::ReviewFiles::new(lib),
+            index,
+            self.members.iter().map(|(shown, _)| &shown.meeting_id),
+            model,
+            config.thresholds(model).as_ref(),
+            |group| self.matches(group.occurrences.iter()),
+        )? {
             Ok(())
         } else {
             Err(broscribe_core::Error::Service {
@@ -535,7 +545,7 @@ impl ReviewView {
                 }
                 ops::record_review_edit(tx, index, &model, |tx, index| match write {
                     Write::Identify(batch, group) => {
-                        group.validate(tx.library(), &config, locale)?;
+                        group.validate(tx.library(), index, &config, locale)?;
                         ops::identify_batch(tx, index, &batch, &model, thresholds).map(|result| {
                             let learning = result.named.last().map(|named| named.learning.clone());
                             let named_meetings: Vec<_> = result

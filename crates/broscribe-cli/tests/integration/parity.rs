@@ -14,7 +14,7 @@ use broscribe_cli::{AgentEnv, Deps, WallClock, run_isolated, run_with_input};
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
-    Action, ActionStatus, Centroid, Decision, Enrichment, Meeting, ProcessingStatus, Segment,
+    Action, ActionStatus, Centroid, Decision, Enrichment, Meeting, Note, ProcessingStatus, Segment,
     Source, Speaker, StatusSource, TemplateResult, Track, TrackRole, enrichment_item_id,
 };
 use broscribe_core::{Library, MeetingId, SpeakerId};
@@ -2031,6 +2031,67 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     assert!(text.lines().any(|l| l == template), "{text}");
 }
 
+/// Recording notes and bookmarks: the same rows on both sides, with their place.
+/// Saved Notes only where they are asked for by name, never in an MCP search.
+#[test]
+fn notes_are_found_the_same_on_cli_and_mcp() {
+    let f = Fixture::new_small();
+    let lib = Library::open_existing(f.lib()).unwrap();
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(&f.ids[0])?;
+        m.notes.push(Note {
+            at_s: 1.5,
+            text: "Zebra supplier".into(),
+        });
+        m.notes_body = Some("A private zebra".into());
+        tx.save_meeting(&m)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let in_notes = json!({ "query": "zebra", "in": "note" });
+    let own = f.mcp(vec![
+        ("search_summaries", in_notes.clone()),
+        ("search_summaries", json!({ "query": "zebra" })),
+        ("search_templates", json!({ "query": "zebra" })),
+        (
+            "search_utterances",
+            json!({ "query": "zebra", "mode": "keyword" }),
+        ),
+        ("search_meetings", json!({ "query": "zebra" })),
+    ]);
+    for other in &own[1..4] {
+        assert!(rows(other, "results").is_empty(), "{other}");
+    }
+    assert!(!json!(own).to_string().contains("private"), "{own:?}");
+    let notes = ["search", "zebra", "--in", "note"];
+    for (args, words, at_s) in [
+        (notes, "**Zebra** supplier", json!(1.5)),
+        (
+            ["search", "zebra", "--in", "saved-note"],
+            "A private **zebra**",
+            Value::Null,
+        ),
+    ] {
+        let found = f.cli_ok(&args);
+        let hits = rows(&found, "results");
+        assert_eq!(hits.len(), 1, "{found}");
+        assert_eq!(
+            (&hits[0]["snippet"], &hits[0]["at_s"]),
+            (&json!(words), &at_s)
+        );
+        assert!(found.get("backfill_pending").is_none());
+    }
+    assert_eq!(f.cli_ok(&notes)["results"], own[0]["results"]);
+
+    // A meeting that waits for a repair can hold more, or less.
+    lib.write(|tx| tx.mark_meetings([&f.ids[0]])).unwrap();
+    let reply = f.mcp(vec![("search_summaries", in_notes)]).remove(0);
+    for found in [f.cli_ok(&notes), reply] {
+        assert!(rows(&found, "results").is_empty(), "{found}");
+        assert_eq!(found["backfill_pending"], true);
+    }
+}
+
 #[test]
 fn an_imported_meetings_date_changes_the_same_on_cli_and_mcp() {
     let f = Fixture::new_small();
@@ -2666,11 +2727,11 @@ fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
     assert_eq!(rows(&cli_hit, "people").len(), 1);
     assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
     assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");
-    // A People read only refreshes profiles. The imported meetings in this
-    // fixture still need their kind read from the canonical files.
+    // A People read only refreshes profiles. The meetings still wait to be
+    // indexed again from their files.
     let check = f.cli_ok(&["library", "check"]);
     assert_eq!(check["index"]["profile_backfill"], false);
-    assert_eq!(check["index"]["import_kind_backfill"], true);
+    assert_eq!(check["index"]["meetings_backfill"], true);
     assert_eq!(check["clean"], false);
     f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
     assert_eq!(f.cli_ok(&["library", "check"])["clean"], json!(true));

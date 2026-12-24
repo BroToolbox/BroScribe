@@ -23,14 +23,16 @@
 //! weak samples never feed back into the rest of the run.
 //!
 //! [`plan`] (the dry run) plans every meeting and writes nothing;
-//! [`re_resolve`] plans and publishes each meeting in its own short write,
-//! recording the changes first ([`RERESOLVE_IN_FLIGHT`]) so a publication a
+//! [`re_resolve`] plans and publishes each meeting it changes in a short
+//! write, which visits the unchanged ones before it, recording the changes
+//! first ([`RERESOLVE_IN_FLIGHT`]) so a publication a
 //! crash cut short is repaired by the next run even though the meeting then
 //! looks unchanged ([`repair_publication`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use broscribe_core::activity::CleanupReceipt;
 use broscribe_core::config::{Config, Thresholds, UiSpeakerNaming};
@@ -39,7 +41,7 @@ use broscribe_core::learning::{InFlight, evidence_fingerprint};
 use broscribe_core::library::MeetingLookup;
 use broscribe_core::ops::SpeakerState;
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
+use broscribe_core::queue::{ActiveJobSnapshot, CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
 use broscribe_core::schema::{Assignment, Meeting, Person, ProcessingStatus};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, ops};
 use broscribe_readers::alignment::RangeEmbeddings;
@@ -273,6 +275,13 @@ fn normalize_new_people<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs in every write of a sweep, once it has read the queue.
+    static ON_EVIDENCE_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The voice evidence of one model, held in memory between short writes.
 pub(crate) struct Evidence {
     model: String,
@@ -297,6 +306,8 @@ impl Evidence {
     /// promotion, forget…) since it was read or this run last wrote.
     /// Returns whether it was reloaded.
     pub(crate) fn check(&mut self, lib: &Library) -> Result<bool> {
+        #[cfg(test)]
+        ON_EVIDENCE_CHECK.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
         if evidence_fingerprint(lib)? == self.expected {
             return Ok(false);
         }
@@ -465,47 +476,27 @@ impl<'a> Meetings<'a> {
     }
 }
 
+/// How long one write goes on visiting meetings that need no change: others
+/// can write soon, and unchanged sweeps take few locks.
+pub(crate) const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
+
 /// Under the caller's library write: reads meeting `id` as stored now
 /// (found through the pass's `meetings`), checks it is `done` and idle
-/// (ignoring [`IGNORED_BUSY`] jobs), refreshes `evidence` when someone else
-/// changed it ([`Evidence::check`]) and plans it ([`plan_meeting`]).
+/// (ignoring [`IGNORED_BUSY`] jobs) and plans it ([`plan_meeting`]). The
+/// caller read `active_jobs` and checked `evidence` ([`Evidence::check`]) in
+/// this same write, which has changed nothing since; before it publishes the
+/// plan it asks the queue again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
     tx: &WriteTx<'_>,
     meetings: &Meetings<'_>,
     id: &MeetingId,
-    evidence: &mut Evidence,
+    evidence: &Evidence,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
-) -> Result<Visit> {
-    visit_with_active_jobs(
-        tx,
-        meetings,
-        id,
-        evidence,
-        thresholds,
-        live,
-        activity_mode,
-        kept_captions,
-        None,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn visit_with_active_jobs(
-    tx: &WriteTx<'_>,
-    meetings: &Meetings<'_>,
-    id: &MeetingId,
-    evidence: &mut Evidence,
-    thresholds: Option<&Thresholds>,
-    live: &broscribe_core::config::LiveConfig,
-    activity_mode: UiSpeakerNaming,
-    kept_captions: &mut Option<PathBuf>,
-    active_jobs: Option<&broscribe_core::queue::ActiveJobSnapshot>,
-    evidence_checked: bool,
+    active_jobs: &ActiveJobSnapshot,
 ) -> Result<Visit> {
     let lib = tx.library();
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
@@ -517,17 +508,10 @@ pub(crate) fn visit_with_active_jobs(
     if meeting.processing.status != ProcessingStatus::Done {
         return Ok(Visit::Skipped);
     }
-    let idle = match active_jobs {
-        Some(snapshot) => snapshot.check_meeting_idle_except(&meeting, IGNORED_BUSY),
-        None => Queue::open(lib.root())?.check_meeting_idle_except(&meeting, IGNORED_BUSY),
-    };
-    match idle {
+    match active_jobs.check_meeting_idle_except(&meeting, IGNORED_BUSY) {
         Ok(()) => {}
         Err(Error::LibraryBusy(_)) => return Ok(Visit::Busy),
         Err(e) => return Err(e),
-    }
-    if !evidence_checked {
-        evidence.check(lib)?;
     }
     let invitees = lib.invitees_for_suggestions();
     let mut vp_cache = HashMap::new();
@@ -902,8 +886,8 @@ fn plan_meetings(
     Ok(out)
 }
 
-/// Re-resolves every `done` meeting in meeting ID order, each planned and
-/// published in its own short library write ([`visit`], [`publish`]): what
+/// Re-resolves every `done` meeting in meeting ID order, in short library
+/// writes that each change at most one ([`visit`], [`publish`]): what
 /// `identity re-resolve` (without `--dry-run`) and calibration run. Each
 /// publication's changes are recorded first ([`RERESOLVE_IN_FLIGHT`]); a
 /// publication an earlier run left unfinished is repaired before anything
@@ -1063,90 +1047,123 @@ fn re_resolve_remaining(
     let mut evidence = Evidence::load(lib, model)?;
     let mut bindings = CaptionBindings::new();
     let meetings = Meetings::list(lib)?;
-    for (id, approved) in targets {
-        let done = lib.write(|tx| {
+    let mut targets = targets.into_iter().peekable();
+    while targets.peek().is_some() {
+        lib.write_batch_turn(|tx| {
             let lib = tx.library().clone();
-            let mut kept = None;
-            let visit = visit(
-                tx,
-                &meetings,
-                &id,
-                &mut evidence,
-                thresholds,
-                live,
-                activity_mode,
-                &mut kept,
-            )?;
-            kept_captions.extend(kept);
-            if let Some(approved) = &approved {
-                bindings.retain(|_, bound| {
-                    lib.load_person(&bound.profile.id)
-                        .as_ref()
-                        .is_ok_and(|p| *p == bound.profile)
-                });
-                let unchanged = match &visit {
-                    Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
-                    // Report the job or the folder that prevents this write.
-                    Visit::Busy | Visit::Unreadable(_) => true,
-                    _ => false,
-                };
-                if !unchanged {
-                    return Ok(Some(MeetingPlan::preview_changed(id.clone())));
-                }
-            }
-            match visit {
-                Visit::Skipped | Visit::Unchanged => Ok(None),
-                Visit::Busy => Ok(Some(MeetingPlan::busy(id.clone()))),
-                Visit::Unreadable(e) => Err(e),
-                Visit::Planned(plan) => {
-                    let mut summary = plan.summary();
-                    // Recorded before any file is written (see
-                    // `repair_interrupted`).
-                    let checkpoint = in_flight_path(lib.root());
-                    if checkpoint
-                        .try_exists()
-                        .map_err(|e| Error::io_at(&checkpoint, e))?
-                    {
-                        // Another command may have crashed after admission.
-                        // Leave its durable checkpoint for the next recovery.
-                        return Err(Error::LibraryBusy(
-                            "an interrupted speaker recheck needs recovery".into(),
-                        ));
-                    }
-                    fsutil::write_json_atomic(
-                        &checkpoint,
-                        &InFlight {
-                            meeting_id: id.clone(),
-                            source: false,
-                            changes: plan.changes.clone(),
-                            search_confirmation: search_confirmation.map(str::to_owned),
-                            search_revision: Some(plan.window_revision()),
-                            publication: Some(plan.publication()?),
-                        },
-                    )?;
-                    let mut index = Index::open(tx.root())?;
-                    let created = approved.is_some().then(|| plan.captions.created.clone());
-                    publish(tx, &mut index, *plan, search_confirmation)?;
-                    if let Some(created) = created {
-                        bind_created_people(
-                            &mut bindings,
-                            &id,
-                            created.iter().map(|p| lib.load_person(&p.id)),
-                        )?;
-                    }
-                    summary.search_publication =
-                        crate::vectors::indexed_publication(tx, &index, &id)?;
-                    summary.retention_publication = Some(match &summary.search_publication {
-                        Some(revision) => revision.clone(),
-                        None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+            // One read of the queue and of the voice evidence serves the
+            // meetings that need no change; a job can still be claimed.
+            let active_jobs = Queue::open(lib.root())?.active_jobs()?;
+            evidence.check(&lib)?;
+            let started = Instant::now();
+            while started.elapsed() < MAX_FAST_BATCH_TIME
+                && let Some((id, approved)) = targets.next()
+            {
+                let mut kept = None;
+                let visit = visit(
+                    tx,
+                    &meetings,
+                    &id,
+                    &evidence,
+                    thresholds,
+                    live,
+                    activity_mode,
+                    &mut kept,
+                    &active_jobs,
+                )?;
+                if let Some(approved) = &approved {
+                    bindings.retain(|_, bound| {
+                        lib.load_person(&bound.profile.id)
+                            .as_ref()
+                            .is_ok_and(|p| *p == bound.profile)
                     });
-                    remove_in_flight(&checkpoint)?;
-                    evidence.own_write(&lib)?;
-                    Ok(Some(summary))
+                    let unchanged = match &visit {
+                        Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
+                        // Report the job or the folder that prevents this write.
+                        Visit::Busy | Visit::Unreadable(_) => true,
+                        _ => false,
+                    };
+                    if !unchanged {
+                        out.push(MeetingPlan::preview_changed(id));
+                        continue;
+                    }
+                }
+                let planned = matches!(visit, Visit::Planned(_));
+                match visit {
+                    Visit::Skipped | Visit::Unchanged => {}
+                    Visit::Busy => out.push(MeetingPlan::busy(id)),
+                    Visit::Unreadable(e) => return Err(e),
+                    Visit::Planned(plan) => {
+                        // No job can be claimed from this check to the end of
+                        // the publication.
+                        let done = broscribe_core::cleanup::fenced(lib.root(), || {
+                            match Queue::open(lib.root())?
+                                .check_meeting_idle_except(plan.base(), IGNORED_BUSY)
+                            {
+                                Ok(()) => {}
+                                Err(Error::LibraryBusy(_)) => {
+                                    kept = None;
+                                    return Ok(MeetingPlan::busy(id.clone()));
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            let mut summary = plan.summary();
+                            // Recorded before any file is written (see
+                            // `repair_interrupted`).
+                            let checkpoint = in_flight_path(lib.root());
+                            if checkpoint
+                                .try_exists()
+                                .map_err(|e| Error::io_at(&checkpoint, e))?
+                            {
+                                // Another command may have crashed after admission.
+                                // Leave its durable checkpoint for the next recovery.
+                                return Err(Error::LibraryBusy(
+                                    "an interrupted speaker recheck needs recovery".into(),
+                                ));
+                            }
+                            fsutil::write_json_atomic(
+                                &checkpoint,
+                                &InFlight {
+                                    meeting_id: id.clone(),
+                                    source: false,
+                                    changes: plan.changes.clone(),
+                                    search_confirmation: search_confirmation.map(str::to_owned),
+                                    search_revision: Some(plan.window_revision()),
+                                    publication: Some(plan.publication()?),
+                                },
+                            )?;
+                            let mut index = Index::open(tx.root())?;
+                            let created = approved.is_some().then(|| plan.captions.created.clone());
+                            publish(tx, &mut index, *plan, search_confirmation)?;
+                            if let Some(created) = created {
+                                bind_created_people(
+                                    &mut bindings,
+                                    &id,
+                                    created.iter().map(|p| lib.load_person(&p.id)),
+                                )?;
+                            }
+                            summary.search_publication =
+                                crate::vectors::indexed_publication(tx, &index, &id)?;
+                            summary.retention_publication =
+                                Some(match &summary.search_publication {
+                                    Some(revision) => revision.clone(),
+                                    None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                                });
+                            remove_in_flight(&checkpoint)?;
+                            evidence.own_write(&lib)?;
+                            Ok(summary)
+                        })?;
+                        out.push(done);
+                    }
+                }
+                kept_captions.extend(kept);
+                if planned {
+                    // The queue and the evidence are no longer those read.
+                    break;
                 }
             }
+            Ok(())
         })?;
-        out.extend(done);
     }
     CleanupReceipt::publish_saved_captions(lib, &kept_captions);
     // The recovered row, when present, stays first.
@@ -1156,8 +1173,12 @@ fn re_resolve_remaining(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, mpsc};
 
     use broscribe_core::config::Thresholds;
     use broscribe_core::index::Index;
@@ -1180,6 +1201,103 @@ mod tests {
             merge: None,
             auto_merge: None,
         }
+    }
+
+    /// What each write of a sweep does once it read the queue, until dropped.
+    struct OnWrite;
+
+    impl OnWrite {
+        fn set(hook: impl FnMut() + 'static) -> Self {
+            super::ON_EVIDENCE_CHECK.set(Some(Box::new(hook)));
+            Self
+        }
+    }
+
+    impl Drop for OnWrite {
+        fn drop(&mut self) {
+            super::ON_EVIDENCE_CHECK.set(None);
+        }
+    }
+
+    /// `n` meetings. With `stale`, no sample supports their automatic name.
+    fn sweep(n: u32, stale: bool) -> Fixture {
+        let fx = Fixture::new();
+        crate::testutil::add_other_meetings(&fx.lib, n);
+        let ana = Person::new(fx.lib.new_person_id(), "Ana Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&ana)?;
+                for id in fx.lib.list_meeting_ids()?.into_iter().filter(|_| stale) {
+                    let mut meeting = tx.load_meeting(&id)?;
+                    meeting.speakers[0].assignment = Assignment::Auto;
+                    meeting.speakers[0].person_id = Some(ana.id.clone());
+                    tx.save_meeting(&meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        fx
+    }
+
+    #[test]
+    fn meetings_that_need_no_change_share_one_check_of_the_voice_evidence() {
+        let fx = sweep(12, false);
+        let writes = Rc::new(Cell::new(0));
+        let count = writes.clone();
+        let _hook = OnWrite::set(move || count.set(count.get() + 1));
+        let plans = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert!(plans.is_empty());
+        // A slow machine may need more than one write.
+        assert!((1..12).contains(&writes.get()), "{}", writes.get());
+    }
+
+    #[test]
+    fn a_job_claimed_during_the_sweep_keeps_its_meeting() {
+        use broscribe_core::queue::Queue;
+        let fx = sweep(1, true);
+        let id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let input = serde_json::json!({ "meeting_id": &id });
+        let job = fx
+            .lib
+            .write(|tx| queue.enqueue(tx, "reprocess", id.as_str(), input))
+            .unwrap();
+        // It failed and waits for its retry: no job works on the meeting.
+        let claim = move |lib: &broscribe_core::Library| {
+            let probe = broscribe_platform::fakes::FakeProcessProbe::new(std::process::id());
+            queue.claim(lib, &job, &probe).unwrap().unwrap()
+        };
+        let lease = claim(&fx.lib);
+        lease.fail(&fx.lib, "synthetic failure").unwrap();
+        lease.release(&fx.lib).unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let (lib, mut retry) = (fx.lib.clone(), None);
+        let _hook = OnWrite::set(move || {
+            retry.get_or_insert_with(|| claim(&lib));
+        });
+        let real = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert_eq!(ReresolveCounts::total(&real).skipped_busy, 1);
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn a_waiting_writer_gets_its_turn_between_two_writes() {
+        let fx = sweep(3, true);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (lib, count) = (fx.lib.clone(), writes.clone());
+        let (turn_for, turn) = mpsc::channel();
+        let _hook = OnWrite::set(move || {
+            if count.fetch_add(1, SeqCst) == 0 {
+                let (lib, seen, root) = (lib.clone(), count.clone(), lib.root().to_owned());
+                let writer = std::thread::spawn(move || lib.write(|_| Ok(seen.load(SeqCst))));
+                broscribe_platform::fakes::wait_for_queued_writer(&root);
+                turn_for.send(writer).unwrap();
+            }
+        });
+        let changed = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        assert_eq!(changed.len(), 3);
+        assert_eq!(turn.recv().unwrap().join().unwrap().unwrap(), 1);
+        assert_eq!(writes.load(SeqCst), 3);
     }
 
     /// Every folder (`None`) and file (its bytes) under `root`.

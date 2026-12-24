@@ -976,6 +976,7 @@ pub struct FinishedCleanup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Claim {
     Work,
+    DueWork,
     RecoverMove,
     RecoverDueMove,
 }
@@ -1776,6 +1777,17 @@ impl Queue {
         self.claim_when_free(lib, id, probe, Claim::Work, None)
     }
 
+    /// [`Self::claim`] for a job chosen a while ago: refused while it waits
+    /// out [`default_retry_delay`], as after a run that failed meanwhile.
+    pub fn claim_due(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<LeaseHandle>> {
+        self.claim_when_free(lib, id, probe, Claim::DueWork, None)
+    }
+
     /// Claims the reserved generation, refusing a replacement under the same ID.
     pub fn claim_generation(
         &self,
@@ -1895,7 +1907,7 @@ impl Queue {
                 return Ok(None);
             }
             let at = self.lease_now();
-            let move_recovery = purpose != Claim::Work;
+            let move_recovery = matches!(purpose, Claim::RecoverMove | Claim::RecoverDueMove);
             if move_recovery
                 && (!job.can_recover_move()
                     || (purpose == Claim::RecoverDueMove && job.not_before.is_some_and(|t| at < t))
@@ -1933,7 +1945,12 @@ impl Queue {
             if move_recovery {
                 // Consume the old deadline. Only a still-blocked Move sets a new one.
                 job.not_before = None;
-            } else if !job.is_claimable_at(at) {
+            } else if !job.is_claimable_at(at)
+                || (purpose == Claim::DueWork
+                    && job
+                        .due_at(at, &default_retry_delay)
+                        .is_none_or(|due| at < due))
+            {
                 return Ok(None);
             }
             if job.profile.is_none() {

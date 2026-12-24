@@ -27,7 +27,7 @@ use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_core::queue::{
     JobId, MANIFEST_KIND, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND, kind_label,
 };
-use broscribe_ipc::protocol::JournalIssue;
+use broscribe_ipc::protocol::{JournalIssue, StoppedRecordingState};
 use broscribe_ipc::recording_words;
 
 use super::ActivityController;
@@ -1877,6 +1877,64 @@ pub(crate) enum PendingPhase {
     Discarding {
         blocked: bool,
     },
+}
+
+/// The phase of a stopped recording in the agent's own `state`, for lists that
+/// have no Activity snapshot yet, and the folders its error names. The list
+/// decides whether the agent may be read and which rows it leaves out.
+pub(crate) fn stopped_phase_in(
+    state: &StoppedRecordingState,
+    issue: Option<&JournalIssue>,
+    job_running: bool,
+    capture_active: bool,
+    locale: Locale,
+) -> (PendingPhase, Option<String>) {
+    use crate::views::panel::{SaveFailure, save_failure, save_failure_text_in};
+
+    let error = match state {
+        StoppedRecordingState::Failed { error } | StoppedRecordingState::Retrying { error, .. } => {
+            error.as_deref()
+        }
+        _ => None,
+    };
+    let conflict_paths = recording_words::conflicting_folders(error).map(str::to_owned);
+    let phase = match save_failure(state, issue) {
+        Some(SaveFailure::LibraryBlocked { unknown }) => PendingPhase::LibraryBlocked { unknown },
+        Some(SaveFailure::Repair) => PendingPhase::Failed {
+            retryable: false,
+            save_failed: true,
+            cause: Some(save_failure_text_in(SaveFailure::Repair, error, locale)),
+            missing_model_id: None,
+        },
+        Some(failure @ SaveFailure::Automatic { .. }) => PendingPhase::Retrying {
+            cause: Some(save_failure_text_in(failure, error, locale)),
+            conflict_paths: conflict_paths.clone(),
+        },
+        Some(SaveFailure::Manual) => PendingPhase::Failed {
+            retryable: true,
+            save_failed: conflict_paths.is_some()
+                || activity::final_save_recovery(error).is_some()
+                || recording_words::recording_save_conflict(error).is_some(),
+            cause: Some(save_failure_text_in(SaveFailure::Manual, error, locale)),
+            missing_model_id: error
+                .and_then(activity::model_missing_id)
+                .map(str::to_owned),
+        },
+        None => match state {
+            StoppedRecordingState::Queued { ahead } => PendingPhase::Queued {
+                tasks_ahead: stopped_tasks_ahead(*ahead, None, job_running, capture_active),
+            },
+            StoppedRecordingState::Running { .. } => PendingPhase::Transcribing,
+            StoppedRecordingState::Discarding { inspection_error } => PendingPhase::Discarding {
+                blocked: inspection_error.is_some(),
+            },
+            // Only the placeholder before its job exists is no failure.
+            StoppedRecordingState::Retrying { .. } | StoppedRecordingState::Failed { .. } => {
+                PendingPhase::Queued { tasks_ahead: None }
+            }
+        },
+    };
+    (phase, conflict_paths)
 }
 
 /// Shared E12 read model for a pending stopped recording consumed by Meetings

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::i18n::{Locale, apply_locale};
+    use crate::i18n::{self, Locale, apply_locale};
 
     #[gpui::test]
     fn search_results_clear_the_scrollbar_at_both_text_sizes(cx: &mut TestAppContext) {
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_summary_and_a_template_result_are_found_and_open_their_own_section(
+    fn summaries_results_and_notes_are_found_in_their_words_and_open_their_place(
         cx: &mut TestAppContext,
     ) {
         use crate::views::meeting::MeetingTab;
@@ -461,24 +461,31 @@ mod tests {
                     }))
                     .unwrap(),
                 ];
+                meeting.notes_body = Some("Private: renewal needs a call".into());
                 tx.save_meeting(&meeting)?;
                 index.upsert_meeting(tx, &meeting)
             })
             .unwrap();
         });
         let (main, visual) = split_shell(&state, cx);
-        for (template, keys, tab, words) in [
+        for (item, keys, tab, words) in [
             (
-                "",
-                "home enter",
+                "summary:",
+                "home down enter",
                 MeetingTab::Overview,
                 "The launch moves: renewal risk",
             ),
             (
-                "risks",
+                "template:risks",
                 "end enter",
                 MeetingTab::Templates,
                 "Risks Renewal of the lease",
+            ),
+            (
+                "saved_note:",
+                "home enter",
+                MeetingTab::Notes,
+                "Private: renewal needs a call",
             ),
         ] {
             state.update(visual, |state, cx| {
@@ -486,18 +493,18 @@ mod tests {
                 state.navigate(Route::Search { query }, cx);
             });
             visual.run_until_parked();
-            let row = format!("search-generated-{id}-{template}");
+            let row = format!("search-generated-{id}-{item}");
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
                     tree.read(tree.find("search-generated")),
-                    ("Heading", "In summaries and templates (2)")
+                    ("Heading", "In summaries, templates and notes (3)")
                 );
                 let (role, name) = tree.read(tree.find(&row));
                 assert_eq!(role, "ListBoxOption");
                 assert!(name.contains("Synthetic planning"), "{name}");
                 assert!(name.ends_with(words), "{name}");
-                assert_eq!(name.contains("Out of date"), template.is_empty(), "{name}");
+                assert_eq!(name.contains("Out of date"), item == "summary:", "{name}");
             });
             visual.simulate_keystrokes(keys);
             visual.run_until_parked();
@@ -506,13 +513,16 @@ mod tests {
                 let meeting = main.read(cx).meeting_view().unwrap().read(cx);
                 assert_eq!(meeting.tab(), tab);
             });
+            if tab == MeetingTab::Notes {
+                continue;
+            }
             // Its section is open and holds the focus: Enter closes it.
             let last = words.split_whitespace().last().unwrap();
             for shown in [true, false] {
                 visual.update(|window, cx| {
                     let tree = a11y_tree::draw_and_read(window, cx);
                     let found = tree.nodes.iter().any(|node| node.name.ends_with(last));
-                    assert_eq!(found, shown, "{template:?}");
+                    assert_eq!(found, shown, "{item:?}");
                 });
                 visual.simulate_keystrokes("enter");
                 let keystroke = gpui::Keystroke::parse("enter").unwrap();
@@ -520,6 +530,115 @@ mod tests {
                 visual.run_until_parked();
             }
         }
+    }
+
+    #[gpui::test]
+    fn a_bookmark_opens_its_line_and_voices_follow_the_language(cx: &mut TestAppContext) {
+        use crate::state::AppEvent;
+        use broscribe_core::schema::{Bookmark, Segment, Speaker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let id = split_meeting(&state, "Synthetic planning", cx);
+        state.read_with(cx, |state, _| {
+            broscribe_core::ops::with_index(state.library(), |tx, index| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let voice = broscribe_core::SpeakerId::new(3).unwrap();
+                meeting.speakers.push(Speaker::new(voice, "system"));
+                for line in 0..3 {
+                    meeting.segments.push(Segment {
+                        original_text: None,
+                        id: line,
+                        start: f64::from(line) * 10.,
+                        end: f64::from(line) * 10. + 5.,
+                        text: "Synthetic words".into(),
+                        track: "system".into(),
+                        speaker: Some(voice),
+                        words: vec![],
+                        speech_overlap: vec![],
+                    });
+                }
+                meeting.bookmarks.push(Bookmark {
+                    at_s: 12.,
+                    label: Some("Renewal price".into()),
+                });
+                meeting.enrichment = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
+                        "summary": "{{S3}} spoke"
+                    }))
+                    .unwrap(),
+                );
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+        });
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _opened = cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&state, move |_, event: &AppEvent, _| {
+                if let AppEvent::OpenMeetingLine { id, segment } = event {
+                    *opened.borrow_mut() = Some((id.clone(), *segment));
+                }
+            })
+        });
+        let (_main, visual) = split_shell(&state, cx);
+        // The words of any language find the voice; it is written in the reader's.
+        let row = format!("search-generated-{id}-summary:");
+        let query = "voz 3".to_owned();
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Search { query }, cx)
+        });
+        visual.run_until_parked();
+        for (locale, words) in [
+            (Locale::EnUs, "Voice 3 spoke"),
+            (Locale::PtBr, "Voz 3 spoke"),
+        ] {
+            state.update(visual, |state, cx| {
+                let mut config = state.config().clone();
+                config.app.language = broscribe_core::config::AppLanguage::Fixed(locale);
+                state.set_config(config, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let (_, name) = tree.read(tree.find(&row));
+                assert!(name.ends_with(words), "{name}");
+            });
+        }
+        let query = "renewal".to_owned();
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Search { query }, cx)
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let (_, name) = tree.read(tree.find(&format!("search-generated-{id}-bookmark:0 12")));
+            assert!(name.starts_with("Marcador, Synthetic planning"), "{name}");
+            assert!(name.contains("12 segundos"), "{name}");
+        });
+        visual.simulate_keystrokes("home enter");
+        visual.run_until_parked();
+        assert_eq!(*opened.borrow(), Some((id.clone(), 1)));
+
+        // A meeting that waits to be indexed: matches stay, with a word of care.
+        let library = state.read_with(visual, |state, _| state.library().clone());
+        library.write(|tx| tx.mark_meetings([&id])).unwrap();
+        let query = "spoke".to_owned();
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Search { query }, cx)
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all(&row).len(), 1);
+            let (_, notice) = tree.read(tree.find("search-incomplete"));
+            assert_eq!(
+                notice,
+                i18n::t_in(Locale::PtBr, i18n::Key::SearchIncomplete)
+            );
+        });
     }
 
     #[gpui::test]
@@ -587,7 +706,7 @@ mod tests {
                 state.navigate(Route::Search { query }, cx);
             });
             visual.run_until_parked();
-            let row = format!("search-generated-{id}-");
+            let row = format!("search-generated-{id}-summary:");
             let named = |visual: &mut gpui::VisualTestContext| {
                 visual.update(|window, cx| {
                     let tree = a11y_tree::draw_and_read(window, cx);

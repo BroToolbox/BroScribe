@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use broscribe_core::index::{GeneratedHit, MeetingHit, PersonSearchHit};
+use broscribe_core::index::{GeneratedHit, GeneratedKind, MeetingHit, PersonSearchHit};
 use broscribe_core::{MeetingId, PersonId};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
     ListState, Subscription, Task, Window,
 };
 
-use crate::i18n::Key;
+use crate::i18n::{self, Key};
 use crate::state::{AppState, Route};
 pub(crate) use crate::ui::chrome::search::Surface;
 use crate::views::library::pages::SearchCause;
@@ -30,7 +30,7 @@ pub(crate) enum SearchEvent {
     FocusToolbar,
     Clear,
     OpenTag(String),
-    /// A summary (Overview) or a template result (Templates).
+    /// A summary (Overview), a template result (Templates), or a note.
     OpenGenerated(MeetingId, MeetingTab),
 }
 
@@ -48,8 +48,8 @@ enum ResultKey {
     Meeting(MeetingId),
     Person(PersonId),
     Tag(String),
-    /// The meeting's summary, or its result of this template.
-    Generated(MeetingId, Option<String>),
+    /// A summary, template result, note or bookmark, by its [`GeneratedHit::key`].
+    Generated(MeetingId, String),
     Moment(MeetingId, u32),
 }
 
@@ -94,6 +94,12 @@ impl Results {
             self.line_by_id.insert(line, items.len());
             items.push(moment);
         }
+    }
+
+    fn generated(&self, meeting: &MeetingId, key: &str) -> &GeneratedHit {
+        let mut hits = self.generated.iter();
+        hits.find(|hit| hit.meeting_id == *meeting && hit.key == key)
+            .expect("projected text")
     }
 
     fn moment(&self, meeting: &MeetingId, segment: u32) -> &Moment {
@@ -150,7 +156,7 @@ impl Results {
             rows.extend(self.generated.iter().map(|hit| {
                 Row::Result(ResultKey::Generated(
                     hit.meeting_id.clone(),
-                    hit.template_id.clone(),
+                    hit.key.clone(),
                 ))
             }));
         }
@@ -213,6 +219,7 @@ pub(crate) struct SearchView {
     mode: Option<MatchMode>,
     error: Option<(Load, IndexFailure)>,
     transcript_error: Option<SearchCause>,
+    incomplete: bool,
     cursors: Cursors,
     /// Pages of every list but Moments presented.
     depth: usize,
@@ -228,7 +235,7 @@ pub(crate) struct SearchView {
     list: ListState,
     results_height: Option<gpui::Pixels>,
     focus_results: bool,
-    _observe: Subscription,
+    _observe: [Subscription; 2],
     _shown: Subscription,
 }
 
@@ -270,6 +277,13 @@ impl SearchView {
                 view.read(Load::Refresh, window, cx);
             }
         });
+        // The index writes voices without a name in the reader's language.
+        let language = cx.observe_global_in::<i18n::ActiveLocale>(window, |view, window, cx| {
+            view.dirty = true;
+            if view.visible && !view.query.is_empty() {
+                view.read(Load::Refresh, window, cx);
+            }
+        });
         let focus = cx.focus_handle();
         // The results list takes focus showing its selected result: Enter
         // acts on it, which must not happen out of view (round 14, council
@@ -293,6 +307,7 @@ impl SearchView {
             mode: None,
             error: None,
             transcript_error: None,
+            incomplete: false,
             cursors: Cursors::default(),
             depth: 0,
             moment_pages: 0,
@@ -305,7 +320,7 @@ impl SearchView {
             list,
             results_height: None,
             focus_results: false,
-            _observe: observe,
+            _observe: [observe, language],
             _shown: shown,
         }
     }
@@ -319,6 +334,7 @@ impl SearchView {
             self.mode = None;
             self.error = None;
             self.transcript_error = None;
+            self.incomplete = false;
             self.focus_results = false;
             self.cursors = Cursors::default();
             self.depth = 0;
@@ -443,6 +459,7 @@ impl SearchView {
             listed_pages: self.depth,
             listed_moments: shown,
             keywords_only: state.keywords_only(cx),
+            locale: i18n::locale(cx),
             cancel: cancel.clone(),
         };
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -470,6 +487,7 @@ impl SearchView {
                         if batch.replace || batch.mode.is_some() {
                             view.mode = batch.mode.take();
                         }
+                        view.incomplete = batch.incomplete || (!batch.replace && view.incomplete);
                         view.depth = depth;
                         if !skip_moments || batch.replace {
                             view.transcript_error = batch.transcript_error.take();
@@ -665,10 +683,18 @@ impl SearchView {
             }
             ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
             ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
-            ResultKey::Generated(id, template) => {
-                let tab = match template {
-                    Some(_) => MeetingTab::Templates,
-                    None => MeetingTab::Overview,
+            ResultKey::Generated(id, key) => {
+                let hit = self.results.generated(&id, &key);
+                let tab = match (hit.kind, hit.segment_id) {
+                    (GeneratedKind::Note | GeneratedKind::Bookmark, Some(line)) => {
+                        return self.state.update(cx, |state, cx| {
+                            state.open_meeting_at_line(id, line, cx);
+                        });
+                    }
+                    (GeneratedKind::Summary, _) => MeetingTab::Overview,
+                    (GeneratedKind::Template, _) => MeetingTab::Templates,
+                    (GeneratedKind::SavedNote, _) => MeetingTab::Notes,
+                    _ => MeetingTab::Transcript,
                 };
                 cx.emit(SearchEvent::OpenGenerated(id, tab));
             }
@@ -898,5 +924,40 @@ mod tests {
         assert_eq!(read(&view, &fake, cx, refresh), (0, vec![(0, 100)]));
         let retry = read(&view, &fake, cx, SearchView::retry);
         assert_eq!(retry, (100, vec![(0, 100)]));
+    }
+
+    /// The next page of lines does not bring the note that the first left out.
+    #[gpui::test]
+    fn loading_more_keeps_the_notice_until_a_refresh_finds_the_note(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        let library = view.read_with(cx, |view, cx| view.state.read(cx).library().clone());
+        library
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&MeetingId::parse("m-00000a").unwrap())?;
+                meeting.notes_body = Some("Ask about the orbit".into());
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        let shown = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (view.incomplete, view.results.generated.len())
+            })
+        };
+        assert_eq!(read(&view, &fake, cx, refresh).0, 50);
+        assert_eq!(shown(cx), (true, 0));
+        library
+            .write(broscribe_core::index::Index::repair_pending)
+            .unwrap();
+        let more = read(&view, &fake, cx, |view, window, cx| {
+            view.load_more(window, cx)
+        });
+        assert_eq!(more, (100, vec![(50, 50)]));
+        assert_eq!(shown(cx), (true, 0));
+        assert_eq!(read(&view, &fake, cx, refresh).0, 100);
+        assert_eq!(shown(cx), (false, 1));
     }
 }

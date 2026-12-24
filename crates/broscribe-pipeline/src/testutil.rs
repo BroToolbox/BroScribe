@@ -189,6 +189,25 @@ impl Fixture {
     }
 }
 
+/// Saves `n` finished meetings that are nobody's import or recording.
+pub fn add_other_meetings(lib: &Library, n: u32) {
+    use broscribe_core::schema::{Centroid, Meeting, ProcessingStatus, Source, Speaker, now};
+    lib.write(|tx| {
+        for i in 0..n {
+            let id = broscribe_core::MeetingId::parse(&format!("m-0f{i:04x}"))?;
+            let mut meeting = Meeting::new(id, Source::Import, now());
+            meeting.processing.status = ProcessingStatus::Done;
+            let mut speaker = Speaker::new(broscribe_core::SpeakerId::new(1).unwrap(), "t0");
+            speaker.centroid = Some(Centroid::new("fake", &[1.0, 0.0], 1));
+            meeting.speakers.push(speaker);
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Inspect the real files at a fault boundary, before pipeline cleanup
 /// clears the queue. An additional writer needs a cleanup classifier.
 pub fn assert_job_artifacts_listed(dir: &Path) {

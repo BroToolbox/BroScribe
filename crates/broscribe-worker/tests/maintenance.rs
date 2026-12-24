@@ -130,6 +130,46 @@ fn published_translation_worker_repairs_with_unreadable_provider_settings() {
 }
 
 #[test]
+fn a_batch_runs_in_one_worker_until_its_last_job() {
+    use broscribe_core::Library;
+    use broscribe_core::queue::{CONFIRM_KIND, Queue};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let lib = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .with_cleanup_profile(&data);
+    let queue = Queue::open(lib.root()).unwrap();
+    // Requests for another voice model: skipped, so no model is needed.
+    let ids = ["S1", "S2"].map(|speaker| {
+        let input = serde_json::json!({
+            "meeting_id": "m-0000a1", "speaker_id": speaker,
+            "person_id": "p-0000a1", "model": "synthetic",
+        });
+        lib.write(|tx| queue.enqueue(tx, CONFIRM_KIND, speaker, input))
+            .unwrap()
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe-worker"))
+        .arg("--library")
+        .arg(lib.root())
+        .args(["run-one", ids[0].as_str()])
+        .env(broscribe_ipc::BATCH_JOBS_ENV, ids[1].as_str())
+        .env("BROSCRIBE_DATA_DIR", &data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The agent keeps the pipe open while the batch may go on.
+    let _open = child.stdin.take();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let events = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(events.matches("\"job_done\"").count(), 2, "{events}");
+    assert!(queue.list(CONFIRM_KIND).unwrap().is_empty());
+}
+
+#[test]
 fn independently_admitted_live_child_keeps_profile_fenced_after_parent_crashes() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");

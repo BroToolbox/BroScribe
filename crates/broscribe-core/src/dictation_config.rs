@@ -207,10 +207,6 @@ fn validate_history_max(history_max: u16) -> Result<()> {
 }
 
 impl DictationConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-
     pub fn translation_target(&self) -> Option<&str> {
         match &self.translate {
             DictationTranslateMode::Off => None,
@@ -506,7 +502,7 @@ mod tests {
     fn dictation_config_round_trips_and_legacy_omits_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::load(dir.path()).unwrap();
-        assert!(config.dictation.is_default());
+        assert_eq!(config.dictation, DictationConfig::default());
         config.save(dir.path()).unwrap();
         assert!(
             !std::fs::read_to_string(Config::path(dir.path()))
@@ -541,7 +537,7 @@ mod tests {
         let legacy: Config =
             toml::from_str(&std::fs::read_to_string(&custom_toml).unwrap()).unwrap();
         assert_eq!(legacy.hotwords, ["BroScribe"]);
-        assert!(legacy.dictation.is_default());
+        assert_eq!(legacy.dictation, DictationConfig::default());
     }
 
     #[test]

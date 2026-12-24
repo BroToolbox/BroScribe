@@ -320,18 +320,20 @@ pub(crate) fn template_result_view(
     }))
 }
 
-/// Summaries or template results matching every word (keyword only), for
-/// `search --in summary|template`, `search_summaries` and
-/// `search_templates`. Words are required: there is no listing of every one.
+/// The texts of `kinds` matching every word (keyword only), for `search --in`,
+/// `search_summaries` and `search_templates`, and whether the index can miss
+/// some. Words are required: there is no listing of every one.
 pub(crate) fn generated_hits(
     lib: &Library,
-    kind: GeneratedKind,
+    kinds: &[GeneratedKind],
     query: Option<&str>,
     prefix: bool,
     limit: usize,
-) -> Result<Vec<GeneratedHit>> {
+) -> Result<(Vec<GeneratedHit>, bool)> {
     let words = text(query).ok_or_else(|| Error::InvalidInput("give words to find".into()))?;
-    Index::open_readonly(lib.root())?.search_generated(&[kind], &words, prefix, Some(limit))
+    let index = Index::open_readonly(lib.root())?;
+    let hits = index.search_generated(kinds, &words, prefix, Some(limit))?;
+    Ok((hits, index.generated_incomplete()?))
 }
 
 /// The export of `export` and `export_meeting`: `include` names sections

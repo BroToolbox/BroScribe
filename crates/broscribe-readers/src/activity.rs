@@ -6,9 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use broscribe_core::config::UiSpeakerNaming;
-use broscribe_core::names::{
-    clean_ui_speaker_name, fold_search_text, folded_name, has_self_tag, normalize_name,
-};
+use broscribe_core::names::{clean_ui_speaker_name, fold_search_text, folded_name, has_self_tag};
 use broscribe_core::schema::{
     Assignment, AutoNameSource, Participant, Person, Speaker, Suggestion, Voiceprint,
     VoiceprintKind,
@@ -1159,28 +1157,6 @@ pub fn match_person_deterministic<'a>(
         }
     }
     unique(by_local)
-}
-
-/// New name-only person created for an unknown UI activity speaker, flagged
-/// with `needs_review` until confirmed.
-pub struct ActivityPerson {
-    pub person: Person,
-    pub participant: Participant,
-    pub needs_review: bool,
-}
-
-pub fn new_activity_person(id: PersonId, name: &str) -> ActivityPerson {
-    let name = normalize_name(name);
-    ActivityPerson {
-        person: Person::new(id.clone(), name.clone()),
-        participant: Participant {
-            name: Some(name),
-            person_id: Some(id),
-            evidence: vec!["ui_activity".into()],
-            ..Participant::default()
-        },
-        needs_review: true,
-    }
 }
 
 /// Applies an [`ActivityNaming`] to `speaker` according to the user's
