@@ -3695,23 +3695,18 @@ impl gpui::RenderOnce for UpdateBanner {
 
 #[cfg(test)]
 mod tests {
-    use crate::daemon::{DaemonClient, EventStream, Transport};
+    use crate::daemon::DaemonClient;
     use crate::notify::{NotificationEvent, NotificationHost};
     use crate::views::person_picker::fixtures;
-    use broscribe_ipc::{Call, IpcError, RecordingState};
+    use broscribe_ipc::{Call, RecordingState};
     use broscribe_platform::fakes::FakeNotifier;
     use broscribe_platform::system::NotificationDelivery;
 
-    struct NoticeTestAgent;
-    impl Transport for NoticeTestAgent {
-        fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-            unreachable!("detached")
-        }
-
-        fn call(&self, call: Call) -> Result<Value, IpcError> {
+    fn notice_test_agent() -> Arc<crate::test_support::FakeTransport> {
+        crate::test_support::FakeTransport::with_handler(|call| {
             assert!(matches!(call, Call::RecordStart(_)));
             Ok(Value::Null)
-        }
+        })
     }
 
     fn synthetic_recording() -> RecordingState {
@@ -3757,7 +3752,7 @@ mod tests {
         Entity<UpdateView>,
         Entity<UpdateNotices>,
     ) {
-        let daemon = DaemonClient::detached(Arc::new(NoticeTestAgent), cx);
+        let daemon = DaemonClient::detached(notice_test_agent(), cx);
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         (
             daemon,
@@ -4332,7 +4327,7 @@ mod tests {
         let notifier = FakeNotifier::default();
         let opened = Rc::new(Cell::new(0));
         let (_host, _events) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(NoticeTestAgent), cx);
+            let daemon = DaemonClient::detached(notice_test_agent(), cx);
             let host =
                 NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx);
             let opened = opened.clone();

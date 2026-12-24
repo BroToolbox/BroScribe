@@ -13,10 +13,7 @@ use broscribe_models::{
 };
 use broscribe_pipeline::worker::wav_16k_bytes;
 use broscribe_platform::DecoderChain;
-use broscribe_platform::fakes::{
-    FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-    FakeTrustStore,
-};
+use broscribe_platform::fakes::FakePaths;
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 
 /// Writes two synthetic voices (200 Hz, then 440 Hz) as 16-bit PCM mono WAV
@@ -54,28 +51,9 @@ pub fn fake_models() -> FakeModelProvider {
 pub fn deps(root: &Path, models: Box<dyn ModelProvider>) -> Deps {
     Deps {
         paths: Box::new(FakePaths::new(root.join("root"))),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                root.join("root").join("install"),
-                "synthetic-test-target",
-            )),
-            std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
         models,
         decoder: DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]),
-        process: Box::new(FakeProcessProbe::new(std::process::id())),
-        mic: Box::new(FakeMicCapture::new(16_000)),
-        secrets: std::sync::Arc::new(FakeSecretStore::default()),
-        browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-        autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-        agents: broscribe_cli::AgentEnv::isolated(root),
-        execution: broscribe_models::ExecutionContext::new(
-            std::sync::Arc::new(FakeProcessTreeControl::default()),
-            std::sync::Arc::new(FakeTrustStore::default()),
-        ),
-        clock: broscribe_cli::system_clock(),
-        daemon_stop_wait: None,
+        ..Deps::fake(root)
     }
 }
 

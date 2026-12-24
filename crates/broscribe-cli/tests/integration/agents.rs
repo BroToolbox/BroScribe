@@ -10,17 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broscribe_cli::{AgentEnv, Deps, run_isolated as run, run_with_input};
-use broscribe_models::fakes::FakeModelProvider;
 use broscribe_models::llm::SearchPaths;
-use broscribe_platform::DecoderChain;
 use broscribe_platform::about::{
     FakeAboutReader, InspectedInstallation, LocationNote, Packaging, PlatformAboutReader,
     SealState, SignatureFacts, SignatureKind, collect_about,
 };
-use broscribe_platform::fakes::{
-    FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-    FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-};
+use broscribe_platform::fakes::FakeProcessProbe;
 use serde_json::{Value, json};
 
 const MARKER: &str = "<!-- broscribe-skill: managed -->";
@@ -91,23 +86,7 @@ impl Fixture {
             broscribe_platform::fakes::write_script(&path, script);
         }
         let deps = Deps {
-            clock: broscribe_cli::system_clock(),
-            paths: Box::new(FakePaths::new(&root)),
-            updates: broscribe_cli::UpdateDeps::with_transport(
-                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: std::sync::Arc::new(FakeSecretStore::default()),
-            browser: std::sync::Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
             agents: AgentEnv {
                 cli: bin.join("broscribe"),
                 home: Some(root.join("home")),
@@ -120,13 +99,7 @@ impl Fixture {
                 links: broscribe_platform_native::NativePlatform::dir_link(),
                 handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
             },
-            // The fake agent CLIs run through synthetic process-tree
-            // control; no trust roots, so nothing reaches HTTPS.
-            execution: broscribe_models::ExecutionContext::new(
-                std::sync::Arc::new(FakeProcessTreeControl::default()),
-                std::sync::Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..Deps::fake(&root)
         };
         Self {
             _tmp: tmp,

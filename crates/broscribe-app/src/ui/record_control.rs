@@ -1560,38 +1560,37 @@ impl Render for RecordBanners {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use broscribe_core::{Library, config::Config};
     use broscribe_ipc::{IpcError, RecordingState, StoppedRecording};
     use broscribe_platform::fakes::FakePaths;
     use gpui::{TestAppContext, VisualTestContext, px};
-    use serde_json::{Value, json};
-
-    use crate::daemon::{EventStream, Transport};
+    use serde_json::json;
 
     #[test]
     fn elapsed_time_uses_fixed_width_digits() {
         crate::ui::type_scale::tests::assert_tabular(&mut elapsed_label("11:18"));
     }
 
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<Call>>);
-
-    impl Transport for Recorder {
-        fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-            unreachable!("detached fake")
-        }
-
-        fn call(&self, call: Call) -> Result<Value, IpcError> {
-            let is_start = matches!(call, Call::RecordStart(_));
-            self.0.lock().unwrap().push(call);
-            if is_start {
+    fn busy_start_transport() -> Arc<crate::test_support::FakeTransport> {
+        crate::test_support::FakeTransport::with_handler(|call| {
+            if matches!(call, Call::RecordStart(_)) {
                 Err(IpcError::new("busy", "Synthetic recording is busy."))
             } else {
                 Ok(json!({}))
             }
-        }
+        })
+    }
+
+    fn mic_privacy_start_transport() -> Arc<crate::test_support::FakeTransport> {
+        crate::test_support::FakeTransport::with_handler(|call| {
+            if matches!(call, Call::RecordStart(_)) {
+                Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
+            } else {
+                Ok(json!({}))
+            }
+        })
     }
 
     fn recording(id: &str, status: &str) -> RecordingState {
@@ -1616,7 +1615,7 @@ mod tests {
                 cx,
             )
         });
-        let transport = Arc::new(Recorder::default());
+        let transport = busy_start_transport();
         let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
         let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
         state.update(cx, |state, cx| {
@@ -1715,7 +1714,7 @@ mod tests {
             control.request(Call::RecordStart(Default::default()), None, cx);
             assert!(!control.pending);
         });
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.calls().is_empty());
         set_update(cx, false);
         control.update(cx, |control, cx| {
             control.request(Call::RecordStart(Default::default()), None, cx);
@@ -1724,7 +1723,7 @@ mod tests {
         });
         inspect(cx, "sidebar-record-start", "Starting recording…");
         cx.run_until_parked();
-        assert_eq!(transport.0.lock().unwrap().len(), 1);
+        assert_eq!(transport.calls().len(), 1);
         assert!(control.read_with(cx, |control, _| {
             control
                 .failure
@@ -1880,7 +1879,7 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        assert!(matches!(&transport.0.lock().unwrap()[..], [
+        assert!(matches!(&transport.calls()[..], [
             Call::RecordStart(_),
             Call::RecordPause { session_id: a },
             Call::RecordResume { session_id: b },
@@ -1966,22 +1965,6 @@ mod tests {
 
     #[gpui::test]
     fn record_control_and_banners_relabel_live_on_locale_change(cx: &mut TestAppContext) {
-        struct FailingPause;
-
-        impl Transport for FailingPause {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached fake")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                if matches!(call, Call::RecordPause { .. }) {
-                    Err(IpcError::new("failed", ""))
-                } else {
-                    Ok(json!({}))
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
@@ -1994,7 +1977,18 @@ mod tests {
                 cx,
             )
         });
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(FailingPause), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                crate::test_support::FakeTransport::with_handler(|call| {
+                    if matches!(call, Call::RecordPause { .. }) {
+                        Err(IpcError::new("failed", ""))
+                    } else {
+                        Ok(json!({}))
+                    }
+                }),
+                cx,
+            )
+        });
         let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
         state.update(cx, |state, cx| {
             state.attach_daemon(daemon.clone(), cx);
@@ -2107,22 +2101,6 @@ mod tests {
 
     #[gpui::test]
     fn record_control_start_refusal_localizes_and_relabels_live(cx: &mut TestAppContext) {
-        struct FailingStart;
-
-        impl Transport for FailingStart {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached fake")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                if matches!(call, Call::RecordStart(_)) {
-                    Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
-                } else {
-                    Ok(json!({}))
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
@@ -2136,7 +2114,7 @@ mod tests {
             )
         });
         let daemon = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(FailingStart), cx);
+            let daemon = DaemonClient::detached(mic_privacy_start_transport(), cx);
             daemon.update(cx, |daemon, cx| {
                 daemon.connected = true;
                 cx.notify();
@@ -2204,21 +2182,6 @@ mod tests {
     fn sidebar_and_banners_place_agent_and_start_failure_exclusively_with_shared_focus(
         cx: &mut TestAppContext,
     ) {
-        struct RefusalTransport;
-        impl Transport for RefusalTransport {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached fake")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                if matches!(call, Call::RecordStart(_)) {
-                    Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
-                } else {
-                    Ok(json!({}))
-                }
-            }
-        }
-
         struct Host {
             control: Entity<RecordControl>,
             slot: Entity<SidebarRecordSlot>,
@@ -2248,7 +2211,7 @@ mod tests {
                 cx,
             )
         });
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(RefusalTransport), cx));
+        let daemon = cx.update(|cx| DaemonClient::detached(mic_privacy_start_transport(), cx));
         let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
         state.update(cx, |state, cx| {
             state.attach_daemon(daemon.clone(), cx);
@@ -2411,7 +2374,7 @@ mod tests {
                 cx,
             )
         });
-        let transport = Arc::new(Recorder::default());
+        let transport = busy_start_transport();
         let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
         let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
         state.update(cx, |state, cx| {
@@ -2494,7 +2457,7 @@ mod tests {
             gpui::Modifiers::none(),
         );
         visual.run_until_parked();
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.calls().is_empty());
 
         // Held mouse-down on identify-record-stop across
         // a notified session replacement and pause transition must not fire on mouse-up.
@@ -2522,7 +2485,7 @@ mod tests {
             visual.simulate_mouse_up(after, gpui::MouseButton::Left, gpui::Modifiers::none());
             visual.run_until_parked();
             assert!(
-                transport.0.lock().unwrap().is_empty(),
+                transport.calls().is_empty(),
                 "held {stop_id} fired across session replacement"
             );
 
@@ -2547,7 +2510,7 @@ mod tests {
             );
             visual.run_until_parked();
             assert!(
-                transport.0.lock().unwrap().is_empty(),
+                transport.calls().is_empty(),
                 "held {stop_id} fired across pause transition"
             );
         }
@@ -2569,7 +2532,7 @@ mod tests {
         );
         visual.run_until_parked();
         assert!(matches!(
-            &transport.0.lock().unwrap()[..],
+            &transport.calls()[..],
             [Call::RecordStop { session_id }] if session_id == "synthetic-c"
         ));
 

@@ -2111,26 +2111,9 @@ mod tests {
 
     #[gpui::test]
     fn recording_retry_requires_the_matching_agents_failed_session(cx: &mut gpui::TestAppContext) {
-        use std::sync::Arc;
-
         use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_ipc::{
-            Call, DaemonState, IpcError, JournalIssue, StoppedRecording, StoppedRecordingState,
-        };
-        use serde_json::{Value, json};
-
-        use crate::daemon::{EventStream, Transport};
-
-        struct Detached;
-        impl Transport for Detached {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("the detached client does not subscribe")
-            }
-
-            fn call(&self, _: Call) -> Result<Value, IpcError> {
-                Err(IpcError::new("offline", "Synthetic agent is offline"))
-            }
-        }
+        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
+        use serde_json::json;
 
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
@@ -2155,7 +2138,12 @@ mod tests {
             })
             .unwrap();
 
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(Detached), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                crate::test_support::FakeTransport::err("offline", "Synthetic agent is offline"),
+                cx,
+            )
+        });
         let feed = cx.new(|_| ActivityFeed::default());
         feed.update(cx, |feed, cx| {
             feed.observe_daemon(&daemon, library.clone(), cx);

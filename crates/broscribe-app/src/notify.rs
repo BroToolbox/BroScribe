@@ -1421,16 +1421,6 @@ fn claim_caption_tip(data_dir: &Path) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
-    struct NoCalls;
-    impl crate::daemon::Transport for NoCalls {
-        fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-            unreachable!("detached client")
-        }
-        fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
-            panic!("posting never calls the agent")
-        }
-    }
-
     #[gpui::test]
     fn redacted_agent_snapshot_retires_the_pending_post_but_keeps_calendar_actions(
         cx: &mut gpui::TestAppContext,
@@ -1438,7 +1428,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoCalls), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx)
+        });
         let host = cx.update(|cx| {
             NotificationHost::attach(
                 daemon.clone(),
@@ -1526,7 +1518,7 @@ mod tests {
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         let (host, daemon) = cx.update(|cx| {
             i18n::apply_locale(Locale::PtBr, cx);
-            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let daemon = DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx);
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(notifier.clone()),
@@ -1614,7 +1606,7 @@ mod tests {
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let host = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let daemon = DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx);
             NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx)
         });
         let first = crate::i18n::Key::NoticeMenuRefusalRecordingChanged;
@@ -1640,13 +1632,11 @@ mod tests {
     fn only_ask_fallbacks_present_controls_and_terminal_notices_keep_their_destination(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct Routing;
-        impl crate::daemon::Transport for Routing {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached")
-            }
-            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
-                match call {
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        let (host, daemon) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(
+                crate::test_support::FakeTransport::with_handler(|call| match call {
                     Call::NotificationAction {
                         notification_id,
                         action,
@@ -1654,13 +1644,9 @@ mod tests {
                         Ok(serde_json::json!({"recording_session":"synthetic"}))
                     }
                     _ => panic!("unexpected request"),
-                }
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let notifier = broscribe_platform::fakes::FakeNotifier::default();
-        let (host, daemon) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(Routing), cx);
+                }),
+                cx,
+            );
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(notifier.clone()),
@@ -1745,7 +1731,7 @@ mod tests {
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (host, daemon) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let daemon = DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx);
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(notifier.clone()),
@@ -1796,20 +1782,11 @@ mod tests {
     fn clicking_delivered_informational_notices_dismisses_without_fallback(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached client")
-            }
-            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
-                panic!("informational clicks never call the agent")
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (host, daemon) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let daemon = DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx);
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(notifier.clone()),
@@ -2044,24 +2021,6 @@ mod tests {
         use broscribe_platform::fakes::FakeNotifier;
         use std::{cell::RefCell, rc::Rc};
 
-        struct Offline;
-        impl crate::daemon::Transport for Offline {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached")
-            }
-            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
-                match call {
-                    Call::NotificationAction {
-                        notification_id, ..
-                    } => Err(IpcError::new(
-                        "offline",
-                        format!("notification {notification_id}"),
-                    )),
-                    other => panic!("unexpected call {other:?}"),
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let (app, library, synthetic) = fixtures::state(cx, dir.path());
         let id = synthetic.meeting.to_string();
@@ -2069,7 +2028,18 @@ mod tests {
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let opened = Rc::new(RefCell::new(Vec::new()));
         let (host, daemon) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(Offline), cx);
+            let daemon = DaemonClient::detached(
+                crate::test_support::FakeTransport::with_handler(|call| match call {
+                    Call::NotificationAction {
+                        notification_id, ..
+                    } => Err(IpcError::new(
+                        "offline",
+                        format!("notification {notification_id}"),
+                    )),
+                    other => panic!("unexpected call {other:?}"),
+                }),
+                cx,
+            );
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(notifier.clone()),
@@ -2153,23 +2123,17 @@ mod tests {
     #[gpui::test]
     fn a_browser_call_card_ends_with_the_next_one_or_a_recording(cx: &mut gpui::TestAppContext) {
         // The client reads the live text of a recording it sees start, and nothing else.
-        struct Offline;
-        impl crate::daemon::Transport for Offline {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached")
-            }
-            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
-                match call {
-                    Call::RecordLive { .. } => Err(IpcError::new("offline", "synthetic")),
-                    other => panic!("unexpected call {other:?}"),
-                }
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Denied);
         let (host, daemon) = cx.update(|cx| {
-            let daemon = DaemonClient::detached(Arc::new(Offline), cx);
+            let daemon = DaemonClient::detached(
+                crate::test_support::FakeTransport::with_handler(|call| match call {
+                    Call::RecordLive { .. } => Err(IpcError::new("offline", "synthetic")),
+                    other => panic!("unexpected call {other:?}"),
+                }),
+                cx,
+            );
             let notifier = Box::new(notifier.clone());
             let host = NotificationHost::attach(daemon.clone(), notifier, dir.path().into(), cx);
             (host, daemon)

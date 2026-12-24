@@ -8401,27 +8401,13 @@ mod tests {
 
     #[gpui::test]
     fn r18_recording_menu_cannot_stop_a_replacement_session(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{Call, RecordingState};
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let announcer = Arc::new(broscribe_platform::fakes::FakeAnnouncer::new());
         let daemon = cx.update(|cx| {
             install_announcer(announcer.clone(), cx);
@@ -8485,7 +8471,7 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "old menu stopped the replacement recording"
         );
         let tree = visual.update(a11y_tree::draw_and_read);
@@ -8506,7 +8492,7 @@ mod tests {
         stop_command(visual);
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
-        assert!(matches!(agent.0.lock().unwrap().as_slice(),
+        assert!(matches!(agent.calls().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-b"));
     }
 
@@ -8594,27 +8580,13 @@ mod tests {
 
     #[gpui::test]
     fn r19_in_window_settings_survives_a_recording_change(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::RecordingState;
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
@@ -8664,27 +8636,13 @@ mod tests {
 
     #[gpui::test]
     fn focused_identify_keeps_recording_activity_and_main_menu_reachable(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{Call, RecordingState};
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
@@ -8815,7 +8773,7 @@ mod tests {
         visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "a held stop reached the replacement recording"
         );
 
@@ -8829,13 +8787,13 @@ mod tests {
         visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "a held stop survived the change to paused controls"
         );
 
         kit::dialog_gate::click(visual, "identify-record-stop", Role::Button);
         assert!(matches!(
-            agent.0.lock().unwrap().as_slice(),
+            agent.calls().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-next"
         ));
 
@@ -11873,28 +11831,19 @@ mod tests {
 
     #[gpui::test]
     fn r101_low_disk_banner_scrolls_by_keyboard_at_largest(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, DiskHealth, DiskLevel, IpcError, RecordingState};
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{DiskHealth, DiskLevel, RecordingState};
         use broscribe_platform::fakes::FakeStatusIconPlace;
-        use serde_json::{Value, json};
-
-        struct DetachedAgent;
-        impl Transport for DetachedAgent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, _: Call) -> Result<Value, IpcError> {
-                Ok(json!({}))
-            }
-        }
+        use serde_json::json;
 
         let _place = FakeStatusIconPlace::new(StatusIconPlace::MenuBar);
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         split_meeting(&state, "Synthetic planning", cx);
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(DetachedAgent), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(crate::test_support::FakeTransport::ok(json!({})), cx)
+        });
         daemon.update(cx, |daemon, cx| {
             let mut recording = serde_json::from_value::<RecordingState>(json!({
                 "session_id": "synthetic-disk",

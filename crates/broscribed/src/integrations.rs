@@ -1310,6 +1310,29 @@ mod tests {
             }
         };
     }
+    macro_rules! no_native_calendar {
+        () => {
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                no_system_calendar()
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+        };
+    }
     fn no_system_calendar<T>() -> broscribe_integrations::Result<T> {
         Err(broscribe_integrations::IntegrationError::Service(
             "synthetic accounts have no system calendar".into(),
@@ -1668,25 +1691,7 @@ mod tests {
                     .into(),
             )
         }
-        fn native_calendar(
-            &self,
-            _: CalendarProvider,
-            _: SystemCalendarAction,
-        ) -> broscribe_integrations::Result<IntegrationStatus> {
-            no_system_calendar()
-        }
-        fn native_generation(
-            &self,
-            _: CalendarProvider,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
-        fn calendar_generation(
-            &self,
-            _: IntegrationId,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
+        no_native_calendar!();
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
             panic!("sync maintenance never asks for the Google snapshot authority")
         }
@@ -1908,25 +1913,7 @@ mod tests {
             lock(&self.synced).push(id);
             Ok(0)
         }
-        fn native_calendar(
-            &self,
-            _: CalendarProvider,
-            _: SystemCalendarAction,
-        ) -> broscribe_integrations::Result<IntegrationStatus> {
-            no_system_calendar()
-        }
-        fn native_generation(
-            &self,
-            _: CalendarProvider,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
-        fn calendar_generation(
-            &self,
-            _: IntegrationId,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
+        no_native_calendar!();
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
             panic!("sync maintenance never asks for the Google snapshot authority")
         }
@@ -2216,25 +2203,7 @@ mod tests {
             lock(&self.state).last_sync = Some(to - chrono::Duration::days(30));
             Ok(0)
         }
-        fn native_calendar(
-            &self,
-            _: CalendarProvider,
-            _: SystemCalendarAction,
-        ) -> broscribe_integrations::Result<IntegrationStatus> {
-            no_system_calendar()
-        }
-        fn native_generation(
-            &self,
-            _: CalendarProvider,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
-        fn calendar_generation(
-            &self,
-            _: IntegrationId,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
+        no_native_calendar!();
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
             panic!("sync maintenance never asks for the Google snapshot authority")
         }
@@ -4666,25 +4635,7 @@ mod tests {
         ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             Err((self.0)().into())
         }
-        fn native_calendar(
-            &self,
-            _: CalendarProvider,
-            _: SystemCalendarAction,
-        ) -> broscribe_integrations::Result<IntegrationStatus> {
-            no_system_calendar()
-        }
-        fn native_generation(
-            &self,
-            _: CalendarProvider,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
-        fn calendar_generation(
-            &self,
-            _: IntegrationId,
-        ) -> broscribe_integrations::Result<Option<u64>> {
-            no_system_calendar()
-        }
+        no_native_calendar!();
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
             panic!("sync maintenance never asks for the Google snapshot authority")
         }
@@ -4907,25 +4858,7 @@ mod tests {
             {
                 Ok(0)
             }
-            fn native_calendar(
-                &self,
-                _: CalendarProvider,
-                _: SystemCalendarAction,
-            ) -> broscribe_integrations::Result<IntegrationStatus> {
-                no_system_calendar()
-            }
-            fn native_generation(
-                &self,
-                _: CalendarProvider,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
-            fn calendar_generation(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
+            no_native_calendar!();
             fn google_authority(
                 &self,
             ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
@@ -5187,25 +5120,7 @@ mod tests {
                     denial_stamp: Some(stamp),
                 })
             }
-            fn native_calendar(
-                &self,
-                _: CalendarProvider,
-                _: SystemCalendarAction,
-            ) -> broscribe_integrations::Result<IntegrationStatus> {
-                no_system_calendar()
-            }
-            fn native_generation(
-                &self,
-                _: CalendarProvider,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
-            fn calendar_generation(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
+            no_native_calendar!();
             fn google_authority(
                 &self,
             ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
@@ -5319,25 +5234,7 @@ mod tests {
                 *lock(&self.last_sync) = Some(*lock(&self.clock));
                 Ok(3)
             }
-            fn native_calendar(
-                &self,
-                _: CalendarProvider,
-                _: SystemCalendarAction,
-            ) -> broscribe_integrations::Result<IntegrationStatus> {
-                no_system_calendar()
-            }
-            fn native_generation(
-                &self,
-                _: CalendarProvider,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
-            fn calendar_generation(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
+            no_native_calendar!();
             fn google_authority(
                 &self,
             ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
@@ -5437,25 +5334,7 @@ mod tests {
                 *lock(&self.google_attempts) += 1;
                 Err((self.google_error)().into())
             }
-            fn native_calendar(
-                &self,
-                _: CalendarProvider,
-                _: SystemCalendarAction,
-            ) -> broscribe_integrations::Result<IntegrationStatus> {
-                no_system_calendar()
-            }
-            fn native_generation(
-                &self,
-                _: CalendarProvider,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
-            fn calendar_generation(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<Option<u64>> {
-                no_system_calendar()
-            }
+            no_native_calendar!();
             fn google_authority(
                 &self,
             ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {

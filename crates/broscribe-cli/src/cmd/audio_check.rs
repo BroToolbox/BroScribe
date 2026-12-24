@@ -428,37 +428,12 @@ mod tests {
         root: &std::path::Path,
         mic: Box<dyn MicCapture>,
     ) -> (crate::Deps, broscribe_platform::ResolvedPaths) {
-        use broscribe_platform::fakes::{
-            FakeAutostart, FakeBrowserLauncher, FakePaths, FakeProcessProbe,
-            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
         let deps = crate::Deps {
-            clock: crate::system_clock(),
-            paths: Box::new(FakePaths::new(root)),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
             decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
                 broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
             )]),
-            process: Box::new(FakeProcessProbe::new(std::process::id())),
             mic,
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(root),
-            // The audio check starts no model process and makes no request.
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..crate::Deps::fake(root)
         };
         let mut paths =
             broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();

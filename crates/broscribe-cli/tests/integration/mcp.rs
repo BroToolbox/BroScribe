@@ -13,11 +13,8 @@ use broscribe_core::schema::{
     enrichment_item_id,
 };
 use broscribe_core::{Library, MeetingId, SpeakerId};
-use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
-use broscribe_platform::fakes::{
-    FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
-};
+use broscribe_platform::fakes::{FakeMicCapture, FakeProcessProbe};
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ReadResourceRequestParams, ResourceContents,
@@ -29,15 +26,6 @@ type Client = RunningService<RoleClient, ()>;
 
 fn deps(data_dir: &Path) -> Deps {
     Deps {
-        paths: Box::new(FakePaths::new(data_dir)),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                std::path::Path::new(&data_dir).join("install"),
-                "synthetic-test-target",
-            )),
-            std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
-        models: Box::new(FakeModelProvider::default()),
         decoder: DecoderChain::new(vec![Box::new(
             broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
         )]),
@@ -47,18 +35,7 @@ fn deps(data_dir: &Path) -> Deps {
             chunks: 20,
             ..FakeMicCapture::new(16_000)
         }),
-        secrets: std::sync::Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-        browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-        autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-        agents: broscribe_cli::AgentEnv::isolated(data_dir),
-        // Synthetic containment; no roots, so only loopback HTTP works.
-        execution: broscribe_models::ExecutionContext::new(
-            std::sync::Arc::new(FakeProcessTreeControl::default()),
-            std::sync::Arc::new(FakeTrustStore::default()),
-        ),
-        clock: broscribe_cli::system_clock(),
-        daemon_stop_wait: None,
+        ..Deps::fake(data_dir)
     }
 }
 

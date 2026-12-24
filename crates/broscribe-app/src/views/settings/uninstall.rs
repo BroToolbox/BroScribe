@@ -960,14 +960,8 @@ mod tests {
 
     #[test]
     fn real_cli_uninstall_dry_run_emits_localized_ids_for_every_step() {
-        use broscribe_cli::{AgentEnv, Deps, UpdateDeps, run, system_clock};
-        use broscribe_models::{ExecutionContext, fakes::FakeModelProvider};
-        use broscribe_platform::fakes::{
-            FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
-            FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
-        use broscribe_platform::{DecoderChain, update::FakeUpdatePlatform};
-        use broscribe_updates::FakeTransport;
+        use broscribe_cli::{AgentEnv, Deps, run};
+        use broscribe_platform::fakes::FakeProcessProbe;
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -982,26 +976,9 @@ mod tests {
             ..Default::default()
         });
         let deps = Deps {
-            clock: system_clock(),
-            paths: Box::new(FakePaths::new(&root)),
-            updates: UpdateDeps::with_transport(
-                Arc::new(FakeUpdatePlatform::new(install, "synthetic-test-target")),
-                Arc::new(FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::new(Vec::new()),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
             agents,
-            execution: ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..Deps::fake(&root)
         };
         let mut out = Vec::new();
         let mut err = Vec::new();

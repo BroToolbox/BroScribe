@@ -4234,34 +4234,9 @@ mod tests {
     }
 
     pub(super) fn deps(root: &Path) -> Deps {
-        use broscribe_platform::fakes::{
-            FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
         Deps {
-            paths: Box::new(FakePaths::new(root)),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
-            decoder: broscribe_platform::DecoderChain::default(),
-            process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(root),
-            execution: ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            clock: crate::system_clock(),
-            daemon_stop_wait: None,
+            process: Box::new(broscribe_platform::fakes::FakeProcessProbe::new(1)),
+            ..Deps::fake(root)
         }
     }
 

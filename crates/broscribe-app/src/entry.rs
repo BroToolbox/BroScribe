@@ -1352,9 +1352,8 @@ fn observe_shell_window_close(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{EventStream, Transport};
     use broscribe_core::{Library, config::Config, maintenance::ModeLease};
-    use broscribe_ipc::{Call, Event, IpcError};
+    use broscribe_ipc::{Call, Event};
     use broscribe_platform::{
         HostPlatform,
         fakes::{FakeMicCapture, FakeNotifier, FakePaths, FakeStatusIconPlace, FakeSystemInfo},
@@ -1362,7 +1361,6 @@ mod tests {
     };
     use gpui::TestAppContext;
     use serde_json::{Value, json};
-    use std::sync::Mutex;
     use std::time::Duration;
 
     #[gpui::test]
@@ -1403,24 +1401,14 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Agent(Mutex<Vec<Call>>);
-
-    impl Transport for Agent {
-        fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-            unreachable!("detached client")
-        }
-
-        fn call(&self, call: Call) -> Result<Value, IpcError> {
-            self.0.lock().unwrap().push(call);
-            Ok(json!({ "accepted": true }))
-        }
+    fn shell_agent() -> Arc<crate::test_support::FakeTransport> {
+        crate::test_support::FakeTransport::ok(json!({ "accepted": true }))
     }
 
     fn shell_fixture(
         cx: &mut TestAppContext,
         dir: &std::path::Path,
-        transport: Arc<Agent>,
+        transport: Arc<crate::test_support::FakeTransport>,
         notifier: FakeNotifier,
     ) -> Rc<RefCell<Option<Shell>>> {
         cx.update(|cx| {
@@ -1473,12 +1461,7 @@ mod tests {
         use broscribe_core::{PersonId, schema::Person};
 
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         let person = Person::new(PersonId::random(), "Aster Example");
         let main = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
@@ -1564,12 +1547,7 @@ mod tests {
     #[gpui::test]
     fn r65_app_summary_draft_blocks_library_switch_and_quit(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let current = slot.as_mut().unwrap();
@@ -1633,7 +1611,7 @@ mod tests {
     #[gpui::test]
     fn r65_app_quit_checks_recording_drafts_before_asking_to_stop(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let agent = Arc::new(Agent::default());
+        let agent = shell_agent();
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
         let panel = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
@@ -1692,7 +1670,7 @@ mod tests {
                 .update(tree)
                 .contains("Discard unsaved recording edits?")
         );
-        assert!(agent.0.lock().unwrap().is_empty());
+        assert!(agent.calls().is_empty());
         cx.update(|cx| {
             let shell = shell.borrow();
             let shell = shell.as_ref().unwrap();
@@ -1714,7 +1692,7 @@ mod tests {
         impl gpui::Global for QuitRequests {}
 
         let dir = tempfile::tempdir().unwrap();
-        let agent = Arc::new(Agent::default());
+        let agent = shell_agent();
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -1925,7 +1903,7 @@ mod tests {
         if cancel {
             assert!(!saved.open_at_login());
         }
-        let calls = agent.0.lock().unwrap();
+        let calls = agent.calls();
         let mut stops = calls.iter().filter_map(|call| match call {
             Call::RecordStop { session_id } => Some(session_id.as_str()),
             _ => None,
@@ -1971,7 +1949,7 @@ mod tests {
         let announcer = Arc::new(FakeAnnouncer::new());
         cx.update(|cx| ui::install_announcer(announcer.clone(), cx));
         let dir = tempfile::tempdir().unwrap();
-        let agent = Arc::new(Agent::default());
+        let agent = shell_agent();
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
         let reason = crate::i18n::Key::NoticeMenuRefusalStatusChanged;
         let panel = cx.update(|cx| {
@@ -2016,7 +1994,7 @@ mod tests {
         assert!(announcer.take().iter().any(|(words, priority)| {
             words == &expected && *priority == AnnouncementPriority::High
         }));
-        assert!(agent.0.lock().unwrap().is_empty());
+        assert!(agent.calls().is_empty());
     }
 
     #[gpui::test]
@@ -2024,12 +2002,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         let (main, panel) = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
@@ -2067,12 +2040,7 @@ mod tests {
     #[gpui::test]
     fn r21_stale_tray_menu_raises_background_main(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         let (main, other) = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
@@ -2122,12 +2090,7 @@ mod tests {
     #[gpui::test]
     fn only_a_login_launch_without_a_tray_shows_the_main_window_unfocused(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         let slot = shell.borrow();
         let Shell { state, deps, .. } = slot.as_ref().unwrap();
         state.update(cx, |state, cx| state.navigate(Route::people(), cx));
@@ -2197,7 +2160,7 @@ mod tests {
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
             for _ in 0..2 {
-                let agent = Arc::new(Agent::default());
+                let agent = shell_agent();
                 let shell = shell_fixture(cx, dir.path(), agent.clone(), notifier.clone());
                 cx.update(|cx| {
                     observe_shell_window_close(&shell, host, cx);
@@ -2215,7 +2178,7 @@ mod tests {
                     .unwrap();
                 cx.run_until_parked();
                 assert!(shell.borrow().as_ref().unwrap().window.is_none());
-                assert!(agent.0.lock().unwrap().is_empty());
+                assert!(agent.calls().is_empty());
                 // The close observer owns a strong reference for the life of the app.
                 shell.borrow_mut().take();
             }
@@ -2258,7 +2221,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-            let shell = shell_fixture(cx, dir.path(), Arc::new(Agent::default()), notifier.clone());
+            let shell = shell_fixture(cx, dir.path(), shell_agent(), notifier.clone());
             cx.update(|cx| {
                 observe_shell_window_close(&shell, host, cx);
                 let slot = shell.borrow();
@@ -2333,7 +2296,7 @@ mod tests {
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
             for _ in 0..2 {
-                let agent = Arc::new(Agent::default());
+                let agent = shell_agent();
                 let shell = shell_fixture(cx, dir.path(), agent.clone(), notifier.clone());
                 cx.update(|cx| {
                     ui::remember_status_icon_place(place, cx);
@@ -2365,7 +2328,7 @@ mod tests {
                         .daemon
                         .read_with(cx, |daemon, _| daemon.panel.recording.is_some())
                 );
-                assert!(agent.0.lock().unwrap().iter().all(|call| !matches!(
+                assert!(agent.calls().iter().all(|call| !matches!(
                     call,
                     Call::RecordStop { .. } | Call::RecordDiscard { .. }
                 )));
@@ -2393,7 +2356,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-        let agent = Arc::new(Agent::default());
+        let agent = shell_agent();
         let shell = shell_fixture(cx, dir.path(), agent, notifier.clone());
         cx.update(|cx| {
             crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
@@ -2426,7 +2389,7 @@ mod tests {
     #[gpui::test]
     fn r20_a_cold_taskbar_start_uses_the_connected_idle_agent(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let transport = Arc::new(Agent::default());
+        let transport = shell_agent();
         let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
         cx.update(|cx| {
             let mut slot = shell.borrow_mut();
@@ -2441,9 +2404,7 @@ mod tests {
         cx.run_until_parked();
         assert!(
             transport
-                .0
-                .lock()
-                .unwrap()
+                .calls()
                 .iter()
                 .any(|call| matches!(call, Call::RecordStart(_))),
             "a Start recording task published by an earlier process must work at cold launch",
@@ -2454,7 +2415,7 @@ mod tests {
     fn r19_a_forwarded_taskbar_stop_cannot_target_a_replacement(cx: &mut TestAppContext) {
         use broscribe_platform::fakes::FakeJumpList;
         let dir = tempfile::tempdir().unwrap();
-        let transport = Arc::new(Agent::default());
+        let transport = shell_agent();
         let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
         let daemon = shell.borrow().as_ref().unwrap().daemon.clone();
         let jump_list = FakeJumpList::default();
@@ -2511,14 +2472,12 @@ mod tests {
         forward(old, cx);
         assert!(
             transport
-                .0
-                .lock()
-                .unwrap()
+                .calls()
                 .iter()
                 .all(|call| !matches!(call, Call::RecordStop { .. }))
         );
         forward(latest(), cx);
-        assert!(transport.0.lock().unwrap().contains(&Call::RecordStop {
+        assert!(transport.calls().contains(&Call::RecordStop {
             session_id: "synthetic-b".into()
         }));
     }
@@ -2526,7 +2485,7 @@ mod tests {
     #[gpui::test]
     fn shell_open_preserves_route_and_menu_recording_keeps_focus(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let transport = Arc::new(Agent::default());
+        let transport = shell_agent();
         let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
         let shell = cx.update(|cx| {
             let (state, daemon) = {
@@ -2614,7 +2573,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), active);
-        let calls = transport.0.lock().unwrap();
+        let calls = transport.calls();
         let recording_calls: Vec<_> = calls
             .iter()
             .filter(|call| matches!(call, Call::RecordStart(_) | Call::RecordStop { .. }))
@@ -2654,12 +2613,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let shell = shell_fixture(
-            cx,
-            dir.path(),
-            Arc::new(Agent::default()),
-            FakeNotifier::default(),
-        );
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
         let seed = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();

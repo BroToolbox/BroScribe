@@ -239,9 +239,6 @@ mod tests {
     use crate::cli::Cli;
     use broscribe_core::schema::{self, Meeting, Segment, Source};
     use broscribe_core::{Library, MeetingId};
-    use broscribe_models::fakes::FakeModelProvider;
-    use broscribe_platform::DecoderChain;
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeProcessProbe, FakeSecretStore};
     use broscribe_platform::paths::resolve_paths_from;
     use clap::Parser;
     use std::ffi::OsString;
@@ -303,31 +300,7 @@ mod tests {
     #[test]
     fn bench_excerpt_json_and_worker_protocol_through_cli() {
         let temp = tempfile::tempdir().unwrap();
-        let deps = Deps {
-            paths: Box::new(FakePaths::new(temp.path())),
-            updates: crate::UpdateDeps::with_transport(
-                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    std::path::Path::new(&temp.path()).join("install"),
-                    "synthetic-test-target",
-                )),
-                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
-            process: Box::new(FakeProcessProbe::new(std::process::id())),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: std::sync::Arc::new(FakeSecretStore::default()),
-            browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(temp.path()),
-            execution: broscribe_models::ExecutionContext::new(
-                std::sync::Arc::new(broscribe_platform::fakes::FakeProcessTreeControl::default()),
-                std::sync::Arc::new(broscribe_platform::fakes::FakeTrustStore::default()),
-            ),
-            clock: crate::WallClock::System,
-            daemon_stop_wait: None,
-        };
+        let deps = Deps::fake(temp.path());
         let paths = resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
         let lib = Library::open(&paths.default_library_dir).unwrap();
         let mut meeting = Meeting::new(

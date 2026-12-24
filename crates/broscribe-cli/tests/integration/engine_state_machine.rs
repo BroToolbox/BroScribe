@@ -40,7 +40,6 @@ use broscribe_pipeline::retention::{self, Locations, RecordingOutcome, Retention
 use broscribe_pipeline::worker::{WorkerOptions, wav_16k_bytes, work_queue};
 use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
 use broscribe_platform::fakes::{
-    FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
     FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
@@ -282,32 +281,12 @@ fn isolated_cli_deps(home_root: &Path) -> Deps {
         ..Default::default()
     });
     Deps {
-        clock: broscribe_cli::system_clock(),
-        paths: Box::new(FakePaths::new(home_root)),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                install,
-                "synthetic-test-target",
-            )),
-            Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
-        models: Box::new(FakeModelProvider::default()),
         decoder: DecoderChain::new(vec![
             Box::new(FakeEncodedDecoder),
             Box::new(SymphoniaDecoder::new()),
         ]),
-        process: Box::new(FakeProcessProbe::new(std::process::id())),
-        mic: Box::new(FakeMicCapture::new(16_000)),
-        secrets: Arc::new(FakeSecretStore::default()),
-        browser: Arc::new(FakeBrowserLauncher::default()),
-        agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-        autostart: Box::new(FakeAutostart::default()),
         agents,
-        execution: ExecutionContext::new(
-            Arc::new(FakeProcessTreeControl::default()),
-            Arc::new(FakeTrustStore::default()),
-        ),
-        daemon_stop_wait: None,
+        ..Deps::fake(home_root)
     }
 }
 
