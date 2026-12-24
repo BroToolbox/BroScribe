@@ -1302,7 +1302,7 @@ impl Server {
     ) -> CallToolResult {
         let now = self.now();
         let cancel = Cancel::of(&ctx);
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, config| {
                 let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
                 let mut q = search_query(&p, None, page.is_some(), at)?;
@@ -1321,7 +1321,9 @@ impl Server {
                             .into_iter()
                             .map(row)
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(json!({ "results": results }))
+                        let mut out = serde_json::Map::new();
+                        out.insert("results".into(), Value::Array(results));
+                        Ok(Value::Object(out))
                     }
                     Some(page) => {
                         query::page_value("results", index.search_meetings_page(&q, &page)?, row)
@@ -1433,7 +1435,7 @@ impl Server {
         Parameters(p): Parameters<ActionItemsParams>,
     ) -> CallToolResult {
         let now = self.now();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
                 let q = query::action_query(
@@ -1466,7 +1468,7 @@ impl Server {
         Parameters(p): Parameters<DecisionsParams>,
     ) -> CallToolResult {
         let now = self.now();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let q = query::decision_query(
                     &DecisionFilters {
@@ -1494,7 +1496,7 @@ impl Server {
     ) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
         let can_upgrade = self.mode == broscribe_core::maintenance::Mode::Normal;
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, config| {
                 if p.dismissed && p.too_short {
                     return Err(Error::InvalidInput("Choose dismissed or too_short.".into()));
@@ -1528,7 +1530,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, config| {
                 Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
                 crate::to_value(&ops::preview_short_reviews(&lib, &config)?)
@@ -1620,7 +1622,7 @@ impl Server {
         Parameters(p): Parameters<ListTemplatesParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, config| {
                 let meeting = p
                     .meeting_id
@@ -1649,7 +1651,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TemplateResultParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 query::template_result_view(&lib, &meeting_id(&p.meeting_id)?, &p.template_id)
             })
@@ -1694,7 +1696,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ExportParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let doc = query::export_doc_with_notes_options(
                     &lib,
@@ -1727,7 +1729,7 @@ impl Server {
         Parameters(p): Parameters<LivePreviewParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated(&ctx, move |lib, _| {
                 let (mut client, state) = agent_on_library(&data_dir, lib.root())?;
                 let session_id = p
@@ -1764,7 +1766,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<EditPersonParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = broscribe_core::PersonId::parse(&p.person_id)?;
                 let spec = ops::PersonEditSpec {
@@ -1797,7 +1799,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<KeepIdentificationParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = ops::IdentityCheckDecision {
                     meeting_id: meeting_id(&p.meeting_id)?,
@@ -1821,7 +1823,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<KeepSampleOutlierParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let decision = lib.write(|tx| {
                     cancel.check()?;
@@ -1850,7 +1852,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ReopenIdentificationParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
                 let has_meeting_pair = p.meeting_id.is_some() || p.speaker_id.is_some();
                 let has_sample = p.sample_id.is_some();
@@ -1900,7 +1902,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<RemoveVoiceSampleParams>,
     ) -> CallToolResult {
-        reply(self.remove_sample(&ctx, p).await)
+        reply_value(self.remove_sample(&ctx, p).await)
     }
 
     #[tool(description = "Create a local profile without voice data.")]
@@ -1909,7 +1911,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<AddPersonParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let spec = ops::NewPersonSpec {
                     name: p.name,
@@ -1936,7 +1938,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<CheckReviewNoteParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 ops::with_index_checked(
@@ -1956,7 +1958,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<AddActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let spec = manual_actions::Create {
                     text: p.text,
@@ -1988,7 +1990,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<EditActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let key = ActionKey::new(
                     p.meeting_id.as_deref().map(meeting_id).transpose()?,
@@ -2022,7 +2024,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<DeleteActionParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let item = actions::delete(
                     &lib,
@@ -2044,7 +2046,7 @@ impl Server {
         Parameters(p): Parameters<CancelGenerationParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
                 let id = JobId::parse(&p.job_id)?;
@@ -2073,7 +2075,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<RestoreGenerationParams>,
     ) -> CallToolResult {
-        reply(self.gated_write(&ctx, move |lib, _, cancel| {
+        reply_value(self.gated_write(&ctx, move |lib, _, cancel| {
             let id = meeting_id(&p.meeting_id)?;
             let expected = chrono::DateTime::parse_from_rfc3339(&p.expected)
                 .map_err(|_| Error::InvalidInput("expected result creation time in RFC 3339 form".into()))?;
@@ -2174,7 +2176,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TagParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let tags = ops::with_index_checked(
@@ -2197,7 +2199,7 @@ impl Server {
         Parameters(p): Parameters<TitleParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let title = crate::query::checked_title(&p.title)?;
@@ -2218,7 +2220,7 @@ impl Server {
         Parameters(p): Parameters<DateParams>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let start = crate::args::parse_start(&p.date)?;
@@ -2239,7 +2241,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ActionStatusParams>,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let key = ActionKey::new(
                     p.meeting_id.as_deref().map(meeting_id).transpose()?,
@@ -2295,7 +2297,7 @@ impl Server {
         kinds: &'static [GeneratedKind],
         p: SearchGeneratedParams,
     ) -> CallToolResult {
-        reply(
+        reply_value(
             self.gated(ctx, move |lib, _| {
                 let limit = limit(p.limit)?;
                 let (hits, partial) =
@@ -2842,18 +2844,18 @@ impl ServerHandler for Server {
         let routed = self.tool_router.has_route(&name);
         let access = self
             .gated_local(&context, move |_, config| {
-                Ok(!routed || catalog::selection(&config).enabled.contains(name.as_str()))
+                Ok(!routed || catalog::is_enabled(&config, &name))
             })
             .await;
         match access {
-            Err(error) => return Ok(reply::<Value>(Err(error)).into()),
+            Err(error) => return Ok(reply_value(Err(error)).into()),
             Ok(false) => return Err(protocol_error(&tool_not_enabled(&request.name))),
             Ok(true) => {}
         }
         if !maintenance_tool(&request)
             && let Err(error) = self.require_normal()
         {
-            return Ok(reply::<Value>(Err(error)).into());
+            return Ok(reply_value(Err(error)).into());
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(call).await
@@ -2883,11 +2885,9 @@ impl ServerHandler for Server {
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: self
-                .tool_router
-                .list_all()
-                .into_iter()
-                .filter(|tool| served.contains(tool.name.as_ref()))
+            tools: served
+                .iter()
+                .filter_map(|name| self.tool_router.get(name).cloned())
                 .collect(),
             meta: None,
             next_cursor: None,
@@ -2897,9 +2897,10 @@ impl ServerHandler for Server {
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        served_tools(&self.data_dir)
+        crate::shared_config_cache()
+            .load_effective(&self.data_dir)
             .ok()
-            .filter(|served| served.contains(name))
+            .filter(|config| catalog::is_served(config, name))
             .and_then(|_| self.tool_router.get(name).cloned())
     }
 
@@ -2943,10 +2944,15 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
         let data_dir = self.data_dir.clone();
-        let served = blocking(move || served_tools(&data_dir))
-            .await
-            .map_err(|e| protocol_error(&e))?;
-        let templates = if RESOURCE_TOOLS.iter().all(|tool| served.contains(tool)) {
+        let allowed = blocking(move || {
+            let config = crate::shared_config_cache().load_effective(&data_dir)?;
+            Ok(RESOURCE_TOOLS
+                .iter()
+                .all(|tool| catalog::is_served(&config, tool)))
+        })
+        .await
+        .map_err(|e| protocol_error(&e))?;
+        let templates = if allowed {
             vec![
                 ResourceTemplate::new(URI_TEMPLATE, "meeting-transcript")
                     .with_title("Meeting transcript")
@@ -2970,8 +2976,10 @@ impl ServerHandler for Server {
         let read_uri = uri.clone();
         match self
             .gated_local(&context, move |lib, config| {
-                let enabled = catalog::selection(&config).enabled;
-                if let Some(tool) = RESOURCE_TOOLS.iter().find(|t| !enabled.contains(*t)) {
+                if let Some(tool) = RESOURCE_TOOLS
+                    .iter()
+                    .find(|t| !catalog::is_enabled(&config, t))
+                {
                     return Err(tool_not_enabled(tool));
                 }
                 read_transcript_resource(&lib, &read_uri)
@@ -3167,11 +3175,6 @@ fn served_tools_snapshot(data_dir: &Path) -> Result<ServedToolsSnapshot> {
     let bytes = Config::read_optional_bytes(&path).map_err(|e| Error::io_at(&path, e))?;
     let config = Config::parse_bytes(&path, bytes.as_deref())?;
     Ok((bytes, catalog::served(&config)))
-}
-
-/// The tools this server lists and accepts now (none while MCP is off).
-fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
-    served_tools_snapshot(data_dir).map(|(_, served)| served)
 }
 
 /// Re-reads `[mcp]` every [`TOOLS_POLL`] while the session's transport is
@@ -3448,7 +3451,9 @@ fn generation_status(lib: &Library, id: &MeetingId) -> Result<Value> {
             }));
         }
     }
-    Ok(json!({ "meeting_id": id, "jobs": jobs }))
+    let mut out = json!({ "meeting_id": id });
+    out["jobs"] = Value::Array(jobs);
+    Ok(out)
 }
 
 fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
@@ -3484,7 +3489,7 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         .zip(&review_notes)
         .map(|(position, note)| position.map(|_| ops::review_note_revision(note)))
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "meeting_id": m.id,
         "title": m.title,
         "started_at": m.started_at,
@@ -3496,7 +3501,6 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "languages": m.languages,
         "language_effective": m.language_effective,
         "participants": m.participants,
-        "speakers": speakers,
         "speaker_groups": m.speaker_groups,
         "not_same": m.not_same,
         "recording": m.recording.as_ref().map(|r| json!({ "state": r.state, "handling": r.handling })),
@@ -3508,7 +3512,9 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "review_note_revisions": review_note_revisions,
         "enrichment": query::enrichment_view(m, people),
         "transcript_uri": transcript_uri(&m.id),
-    }))
+    });
+    out["speakers"] = Value::Array(speakers);
+    Ok(out)
 }
 
 /// Bounded cache of recently paginated transcripts in this MCP process,

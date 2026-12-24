@@ -645,7 +645,7 @@ impl Server {
     ) -> CallToolResult {
         let data_dir = self.data_dir.clone();
         let cancel = Cancel::of(&ctx);
-        reply(
+        reply_value(
             until_cancelled(
                 &ctx,
                 self.gated(&ctx, move |lib, _| {
@@ -693,7 +693,9 @@ impl Server {
                             Err(error) => return Err(Error::io("reading agent events", error)),
                         }
                     }
-                    Ok(json!({ "events": events }))
+                    let mut out = serde_json::Map::new();
+                    out.insert("events".into(), Value::Array(events));
+                    Ok(Value::Object(out))
                 }),
             )
             .await,
