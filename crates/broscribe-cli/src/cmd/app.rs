@@ -114,16 +114,6 @@ pub(super) fn uncalibrated_me_suggestions(ctx: &mut Ctx<'_>, state: SwitchArg) -
     )
 }
 
-fn size_name(size: ReadingSize) -> &'static str {
-    match size {
-        ReadingSize::Small => "small",
-        ReadingSize::Standard => "standard",
-        ReadingSize::Large => "large",
-        ReadingSize::Larger => "larger",
-        ReadingSize::Largest => "largest",
-    }
-}
-
 /// `app reading-size [small|standard|large|larger|largest]`: sets the
 /// reading size, or reports it with the available steps.
 pub(super) fn reading_size(ctx: &mut Ctx<'_>, size: Option<ReadingSizeArg>) -> Result<()> {
@@ -138,9 +128,12 @@ pub(super) fn reading_size(ctx: &mut Ctx<'_>, size: Option<ReadingSizeArg>) -> R
         }),
     )?;
     let size = config.appearance.reading_size;
-    let steps: Vec<&str> = ReadingSize::ALL.into_iter().map(size_name).collect();
+    let steps: Vec<&str> = ReadingSize::ALL
+        .into_iter()
+        .map(ReadingSize::as_str)
+        .collect();
     let value = json!({
-        "reading_size": size_name(size),
+        "reading_size": size.as_str(),
         "scale": size.scale(),
         "steps": steps,
         "changed": changed,
@@ -150,8 +143,8 @@ pub(super) fn reading_size(ctx: &mut Ctx<'_>, size: Option<ReadingSizeArg>) -> R
         writeln!(
             out,
             "Reading size: {} ({}% of standard)",
-            size_name(size),
-            (size.scale() * 100.0).round()
+            size.as_str(),
+            size.scale() * 100.0
         )
     })
 }
@@ -358,9 +351,10 @@ mod tests {
         for size in ReadingSize::ALL {
             assert_eq!(
                 serde_json::to_value(size).unwrap(),
-                size_name(size),
+                size.as_str(),
                 "the CLI name is the stored name"
             );
         }
+        assert_eq!(format!("{}%", ReadingSize::Small.scale() * 100.0), "87.5%");
     }
 }

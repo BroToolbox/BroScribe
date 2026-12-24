@@ -952,12 +952,16 @@ pub(super) fn update_config(
 ) -> Result<(Config, bool)> {
     match apply {
         None => Ok((ctx.config()?, false)),
-        Some(apply) => Config::update(ctx.data_dir(), |config| {
-            ctx.check_request_cancelled()?;
-            let before = config.clone();
-            apply(config)?;
-            Ok(*config != before)
-        }),
+        Some(apply) => {
+            let (saved, before_rev) = Config::update(ctx.data_dir(), |config| {
+                ctx.check_request_cancelled()?;
+                let before_rev = config.revision();
+                apply(config)?;
+                Ok(before_rev)
+            })?;
+            let changed = saved.revision() != before_rev;
+            Ok((saved, changed))
+        }
     }
 }
 
