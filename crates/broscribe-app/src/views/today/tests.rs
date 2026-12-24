@@ -2016,14 +2016,14 @@ mod cases {
         });
         let occurrence = "a".repeat(64);
         let mut linked = Meeting::new(
-            library.new_meeting_id().unwrap(),
+            MeetingId::parse("m-2018a1").unwrap(),
             Source::Recording,
             local_noon.fixed_offset(),
         );
         linked.title = Some("Synthetic briefing".into());
         linked.calendar_occurrence = Some(occurrence.clone());
         let mut other = Meeting::new(
-            library.new_meeting_id().unwrap(),
+            MeetingId::parse("m-2018b2").unwrap(),
             Source::Recording,
             local_noon.fixed_offset(),
         );

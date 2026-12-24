@@ -16,9 +16,13 @@ path = "src/main.rs"
 test = false
 
 [features]
-# Test-only `AgentEnv::isolated` constructor; enabled only through
-# dev-dependencies and never active in shipping binaries.
-test-support = ["broscribe-platform/test-support", "broscribe-models/test-support"]
+# Test-only `AgentEnv::isolated` and `Deps::fake` constructors; enabled only
+# through dev-dependencies and never active in shipping binaries.
+test-support = [
+    "broscribe-platform/test-support",
+    "broscribe-models/test-support",
+    "broscribe-updates/test-support",
+]
 
 [dependencies]
 broscribe-core.workspace = true

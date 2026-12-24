@@ -93,32 +93,6 @@ impl Deps {
             FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
             FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
         };
-        use broscribe_updates::{BodySink, Cancel, FetchOutcome, FetchRequest, Transport};
-
-        struct EmptyUpdateTransport;
-        impl Transport for EmptyUpdateTransport {
-            fn fetch_with(
-                &self,
-                request: &FetchRequest<'_>,
-                _sink: &mut dyn BodySink,
-                _cancel: &Cancel,
-            ) -> Result<FetchOutcome> {
-                if request.url == broscribe_core::config::RELEASE_FEED {
-                    return Err(Error::NotFound(
-                        "the latest release has no update envelope".into(),
-                    ));
-                }
-                if request.url == broscribe_core::config::NIGHTLY_RELEASE_FEED {
-                    return Err(Error::NotFound(
-                        "the nightly pre-release has no update envelope".into(),
-                    ));
-                }
-                Err(Error::Service {
-                    code: broscribe_updates::codes::TRANSFER_FAILED,
-                    message: "the server answered 404".into(),
-                })
-            }
-        }
 
         Self {
             paths: Box::new(FakePaths::new(root)),
@@ -140,7 +114,7 @@ impl Deps {
                     root.join("install"),
                     "synthetic-test-target",
                 )),
-                std::sync::Arc::new(EmptyUpdateTransport),
+                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
             ),
             clock: system_clock(),
             daemon_stop_wait: None,

@@ -203,6 +203,35 @@ fn a_failed_local_deletion_still_revokes_and_reports_both() {
     assert!(!state.pending_secrets.is_empty());
 }
 
+/// Accepts one connection on `listener` within `timeout` and drops it without
+/// a reply so the caller observes a transport disconnect without racing on a
+/// freed port.
+fn accept_and_drop_once(
+    listener: &std::net::TcpListener,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                drop(stream);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("no revocation peer connected within {timeout:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("accept failed: {e}")),
+        }
+    }
+}
+
 #[test]
 fn revocation_replies_and_transport_failures_have_stable_outcomes() {
     let requested = RevocationOutcome::RevocationRequested;
@@ -237,7 +266,7 @@ fn revocation_replies_and_transport_failures_have_stable_outcomes() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let closed = format!("http://{}/revoke", listener.local_addr().unwrap());
     let drop_peer = std::thread::spawn(move || {
-        let _ = listener.accept();
+        accept_and_drop_once(&listener, std::time::Duration::from_secs(5))
     });
     let server = Server::new(|_| reply(200, json!({})));
     let tmp = tempfile::tempdir().unwrap();
@@ -250,11 +279,16 @@ fn revocation_replies_and_transport_failures_have_stable_outcomes() {
         },
     );
     let done = i.logout_and_revoke(IntegrationId::Google).unwrap();
-    drop_peer.join().unwrap();
     assert_eq!(done.local, Ok(()));
     assert_eq!(done.remote_revocation, failed("transient"));
     assert_eq!(google_state(tmp.path()).status, AccountStatus::SignedOut);
     assert!(server.requests.lock().unwrap().is_empty());
+    drop_peer.join().unwrap().unwrap();
+
+    // Counter-check: the bounded accept helper times out cleanly if nobody connects.
+    let idle = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let err = accept_and_drop_once(&idle, std::time::Duration::from_millis(20)).unwrap_err();
+    assert!(err.contains("no revocation peer connected"), "{err}");
 }
 
 #[test]
