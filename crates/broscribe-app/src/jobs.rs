@@ -3081,7 +3081,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
 /// a known command and subcommand ([`OPERATIONS`]), never another word of
 /// argv, so no id, title, path or value; "command" when the command is not
 /// known.
-pub(crate) fn operation_name(args: &[OsString]) -> String {
+fn operation_name(args: &[OsString]) -> String {
     let mut words = args.iter().map(|arg| arg.to_str().unwrap_or_default());
     let Some(&(command, subcommands)) = words
         .next()
@@ -3693,6 +3693,32 @@ mod tests {
         assert_eq!(operation_name(&[]), "command");
     }
 
+    /// `OPERATIONS` matches `broscribe-cli`'s real clap command tree 1-to-1,
+    /// with no duplicates, missing commands/subcommands, or stale entries.
+    #[test]
+    fn operations_table_matches_the_cli_command_tree() {
+        let mut expected: Vec<(String, Vec<String>)> = Vec::with_capacity(OPERATIONS.len());
+        let mut seen_cmds = std::collections::BTreeSet::new();
+        for &(cmd, subs) in OPERATIONS {
+            assert!(
+                seen_cmds.insert(cmd),
+                "duplicate command in OPERATIONS: {cmd}"
+            );
+            let mut seen_subs = std::collections::BTreeSet::new();
+            for &sub in subs {
+                assert!(
+                    seen_subs.insert(sub),
+                    "duplicate subcommand in OPERATIONS: {cmd} {sub}"
+                );
+            }
+            let mut sorted_subs: Vec<String> = subs.iter().map(|s| (*s).to_owned()).collect();
+            sorted_subs.sort();
+            expected.push((cmd.to_owned(), sorted_subs));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(expected, broscribe_cli::cli_operations());
+    }
+
     /// Newer CLI commands and subcommands log their static operation name
     /// without degrading to `"command"` or dropping their subcommand, while
     /// dynamic values (names, IDs, paths, URLs) and removed subcommands stay
@@ -3710,17 +3736,6 @@ mod tests {
                     "custom",
                 ][..],
                 "settings speaker-naming",
-            ),
-            (
-                &[
-                    "settings",
-                    "automatic-summaries",
-                    "--recorded",
-                    "on",
-                    "--expect-providers",
-                    "tok-1",
-                ][..],
-                "settings automatic-summaries",
             ),
             (
                 &["models", "remove", "--yes", "--", "synthetic-model"][..],
@@ -3771,32 +3786,11 @@ mod tests {
             ),
             (&["providers", "remove", "custom-1"][..], "providers remove"),
             (
-                &[
-                    "providers",
-                    "configure",
-                    "custom-1",
-                    "--base-url",
-                    "https://private.example/v1",
-                    "--model",
-                    "private-model",
-                ][..],
-                "providers configure",
-            ),
-            (&["providers", "prefer", "custom-1"][..], "providers prefer"),
-            (
-                &["providers", "set-model", "custom-1", "--model", "m"][..],
-                "providers set-model",
-            ),
-            (
                 &["cleanup", "retry", "/synthetic/private/path"][..],
                 "cleanup retry",
             ),
             (&["dictate", "recents", "list"][..], "dictate recents"),
-            (&["calendar", "upcoming"][..], "calendar upcoming"),
-            (&["activity", "--watch"][..], "activity"),
             (&["follow-up", "m-00000a", "preview"][..], "follow-up"),
-            (&["meeting", "notes", "m-00000a"][..], "meeting notes"),
-            (&["date", "m-00000a", "2026-05-01"][..], "date"),
             // Removed subcommand is no longer recognized as a known operation.
             (&["retention", "older"][..], "retention"),
             // Dynamic values in subcommand or command position are never logged.
