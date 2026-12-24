@@ -956,14 +956,16 @@ impl RecordingPanel {
         use broscribe_ipc::protocol::RecordingMarkKind;
         let locale = i18n::locale(cx);
         let muted = cx.theme().muted_foreground;
-        let marks: Vec<_> = self
-            .model(cx)
+        let model = self.model(cx);
+        let session = model.active_session().unwrap_or_default();
+        let kept_from = model.kept_from_s();
+        let mut marks = model
             .recording
             .iter()
-            .flat_map(|recording| recording.marks.iter())
+            .flat_map(|recording| &recording.marks)
             .filter(|mark| mark.kind == RecordingMarkKind::Bookmark)
-            .map(|mark| (mark.number, mark.at_s, mark.text.clone()))
-            .collect();
+            .peekable();
+        let empty = marks.peek().is_none();
         let title = i18n::t_in(locale, Key::LiveBookmarks);
         div()
             .id("live-bookmarks")
@@ -976,7 +978,7 @@ impl RecordingPanel {
                     .text_role(TextRole::Caption)
                     .font_weight(gpui::FontWeight::SEMIBOLD),
             )
-            .when(marks.is_empty(), |el| {
+            .when(empty, |el| {
                 el.child(
                     text_line(
                         "live-bookmarks-empty",
@@ -988,7 +990,7 @@ impl RecordingPanel {
                     .whitespace_normal(),
                 )
             })
-            .when(!marks.is_empty(), |el| {
+            .when(!empty, |el| {
                 el.child(
                     div()
                         .id("live-bookmark-list")
@@ -996,33 +998,38 @@ impl RecordingPanel {
                         .aria_label(title)
                         .flex()
                         .flex_col()
+                        .items_start()
                         .gap(SPACE_1)
-                        .children(marks.into_iter().map(|(number, at_s, text)| {
-                            let label = if text.trim().is_empty() {
-                                i18n::t_in(locale, Key::MeetingLineBookmark).to_owned()
+                        .children(marks.map(|mark| {
+                            let number = mark.number;
+                            let gone = mark.at_s < kept_from;
+                            let session = session.to_owned();
+                            let label = if mark.text.trim().is_empty() {
+                                i18n::t_in(locale, Key::MeetingLineBookmark)
                             } else {
-                                text
+                                &mark.text
                             };
-                            let spoken = i18n::fmt_in(
-                                locale,
-                                Key::PanelLiveMarkText,
-                                &[
-                                    ("kind", i18n::t_in(locale, Key::MeetingLineBookmark)),
-                                    ("position", &spoken_position_in(locale, at_s)),
-                                    ("text", &label),
-                                ],
-                            );
+                            let button = kit::text_action(
+                                ("live-bookmark", number as usize),
+                                format!("{} · {label}", format_clock(mark.at_s)),
+                                cx,
+                                move |this, window, cx| {
+                                    if this.model(cx).active_session() == Some(&session) {
+                                        this.show_live_mark(number, window, cx)
+                                    }
+                                },
+                            )
+                            .accessibility_label(spoken_mark_in(locale, mark))
+                            .tooltip(i18n::t_in(locale, Key::MeetingVoiceShowTranscript));
+                            let reason = i18n::t_in(locale, Key::LiveBookmarkGone);
                             div()
-                                .id(("live-bookmark", number as usize))
+                                .id(("live-bookmark-row", number as usize))
+                                .max_w_full()
                                 .role(Role::ListItem)
-                                .aria_label(SharedString::from(spoken))
-                                .flex()
-                                .gap(SPACE_2)
-                                .text_role(TextRole::Caption)
-                                .child(div().flex_none().text_color(muted).child(
-                                    crate::ui::type_scale::tabular(div().child(format_clock(at_s))),
+                                .child(kit::focus_target(
+                                    kit::disable_with_reason(button, gone, reason, cx)
+                                        .debug_selector(move || format!("live-bookmark-{number}")),
                                 ))
-                                .child(div().min_w_0().whitespace_normal().child(label))
                         })),
                 )
             })

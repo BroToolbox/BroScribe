@@ -8,8 +8,8 @@ use crate::i18n::Key;
 use crate::menu::*;
 use crate::views::library::ImportRecordings;
 use crate::views::meeting::{
-    EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine, RemoveMeetingTag,
-    SplitTranscriptLine,
+    BookmarkTranscriptLine, EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine,
+    RemoveMeetingTag, SplitTranscriptLine,
 };
 
 pub(super) const STARTUP_ERROR: &str = "BroScribeStartupError";
@@ -164,6 +164,7 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         (Key::ShortcutsMeetingNameLine, NameTranscriptLine, Some("n"), Some("Transcript")),
         (Key::ShortcutsLabelEditLineText, EditTranscriptLine, Some("e"), Some("Transcript && !Input")),
         (Key::ShortcutsLabelSplitLine, SplitTranscriptLine, Some("s"), Some("Transcript && !Input")),
+        (Key::ShortcutsLabelAddBookmark, BookmarkTranscriptLine, Some("b"), Some("Transcript && !Input")),
     );
     group!(Key::ShortcutsGroupMeetingTags;
         (Key::ShortcutsLabelRemoveFocusedTag, RemoveMeetingTag, Some("backspace"), Some("MeetingTag")),

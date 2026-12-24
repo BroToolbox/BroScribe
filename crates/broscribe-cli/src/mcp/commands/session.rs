@@ -68,6 +68,13 @@ enum SessionEdit {
         /// `notes_revision` from `show_meeting_record`.
         revision: Option<String>,
     },
+    Bookmark {
+        meeting: String,
+        at_s: f64,
+        label: Option<String>,
+        #[serde(default)]
+        remove: bool,
+    },
     EditTranscriptText {
         meeting: String,
         edits: Vec<TranscriptTextEditEntry>,

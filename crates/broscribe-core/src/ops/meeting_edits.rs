@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::index::Index;
 use crate::retention::{delete_after, legacy_storage_status};
 use crate::schema::{
-    Action, ActionOwner, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
+    Action, ActionOwner, Bookmark, Meeting, RetentionOverride, ReviewNote, ReviewSource, Source,
 };
 use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 
@@ -264,6 +264,106 @@ pub fn edit_action(
         super::save_action_and_index(tx, index, &mut meeting)?;
     }
     Ok(action)
+}
+
+/// Zero without its sign, and any other time as it is.
+fn positive_zero(at_s: f64) -> f64 {
+    if at_s == 0.0 { 0.0 } else { at_s }
+}
+
+/// This time saved in `meeting.json` and read again: its last bit can move.
+fn json_roundtrip(at_s: f64) -> f64 {
+    let text = serde_json::to_string(&at_s).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(at_s)
+}
+
+/// The time to save for a new bookmark, one that the file gives back as it is.
+/// One trip settles it, but some below a microsecond need a few steps more.
+pub(super) fn stable_time(at_s: f64) -> f64 {
+    let mut at_s = json_roundtrip(positive_zero(at_s));
+    while at_s > 0.0 && json_roundtrip(at_s) != at_s {
+        at_s = at_s.next_down();
+    }
+    at_s
+}
+
+/// A bookmark with a typed label, saved on one line and only when it has words.
+pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
+    let words = label.unwrap_or_default();
+    let words = words.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    let label = (!words.is_empty()).then(|| words.join(" "));
+    let at_s = positive_zero(at_s);
+    Bookmark { at_s, label }
+}
+
+/// The bookmark with this typed label at exactly this time, else the only one
+/// in the same millisecond, which is what `meeting timeline` prints.
+fn find_bookmark(marks: &[Bookmark], mark: &Bookmark) -> Option<usize> {
+    let ms = |at_s: f64| (at_s * 1000.0).round();
+    let mut near = (0..marks.len()).filter(|&i| {
+        mark.at_s >= 0.0
+            && ms(marks[i].at_s) == ms(mark.at_s)
+            && bookmark(0.0, marks[i].label.as_deref()).label == mark.label
+    });
+    let exact = near.clone().find(|&i| marks[i].at_s == mark.at_s);
+    exact.or(near.next().filter(|_| near.next().is_none()))
+}
+
+/// Adds this bookmark to a finished meeting or, with `remove`, takes it away.
+/// Until the meeting is finished, the recording journal is the only source.
+/// Results stay current: the next one reads the bookmarks as they are.
+/// Returns the bookmark, how many there are like it, itself included, and
+/// what failed after the save. Undo is the opposite call with that number as
+/// `copies`: it takes this very bookmark, and only while the number is right.
+pub fn edit_bookmark(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &MeetingId,
+    mark: &Bookmark,
+    remove: bool,
+    copies: Option<usize>,
+) -> Result<(Bookmark, usize, Vec<&'static str>)> {
+    let changed = || Error::Service {
+        code: "bookmark_changed",
+        message: "There is no such bookmark, or there is more than one.".into(),
+    };
+    let mut meeting = match super::processed_meeting(tx, id, "changing its bookmarks") {
+        Err(Error::NotFound(_)) if copies.is_some() => return Err(changed()),
+        meeting => meeting?,
+    };
+    let marks = &mut meeting.bookmarks;
+    let found = match copies {
+        None if remove => Some(find_bookmark(marks, mark).ok_or_else(changed)?),
+        _ => None,
+    };
+    let mut mark = found.map_or(mark, |at| &marks[at]).clone();
+    mark.at_s = match copies {
+        None if !remove => stable_time(mark.at_s),
+        _ => positive_zero(mark.at_s),
+    };
+    let same = |b: &Bookmark| b.at_s == mark.at_s && b.label == mark.label;
+    let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
+    // Another tool can save a time that moves: Undo cannot tell which it was.
+    let moves = || json_roundtrip(mark.at_s) != mark.at_s;
+    if copies.is_some_and(|copies| copies != like || moves()) {
+        return Err(changed());
+    }
+    if remove {
+        let at = found.or_else(|| marks.iter().position(same));
+        marks.remove(at.ok_or_else(changed)?);
+    } else {
+        let ends = meeting.segments.iter().map(|s| s.end);
+        if !(0.0..=ends.fold(meeting.duration_s, f64::max)).contains(&mark.at_s) {
+            return Err(Error::InvalidInput(
+                "The bookmark must be within the recording.".into(),
+            ));
+        }
+        let at = marks.partition_point(|b| b.at_s <= mark.at_s);
+        marks.insert(at, mark.clone());
+    }
+    let warnings = super::publish_and_index(tx, index, &mut meeting)?;
+    Ok((mark, like, warnings))
 }
 
 /// Largest Saved Notes body, in bytes.

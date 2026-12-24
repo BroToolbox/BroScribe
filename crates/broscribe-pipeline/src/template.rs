@@ -18,7 +18,7 @@
 //!   `queue::template_job_key`): synchronous runs and `--queue` requests
 //!   exclude each other exactly as enrichment does.
 //! - The commit re-reads the meeting under the lock: a transcript,
-//!   attribution, notes, bookmarks or grouping change during inference
+//!   attribution, notes or grouping change during inference
 //!   stores the result stale; speaker references follow concurrent
 //!   reprocessing; people forgotten meanwhile lose their labels.
 //! - Per-run instructions come from the job input only (default none; an

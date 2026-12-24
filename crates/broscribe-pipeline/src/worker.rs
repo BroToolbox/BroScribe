@@ -9148,7 +9148,7 @@ mod follow_up_tests {
     }
 
     #[test]
-    fn stale_legacy_centroid_request_surfaces_for_review_after_a_bookmark() {
+    fn stale_legacy_centroid_request_surfaces_for_review_after_a_note() {
         let (fx, id, _) = three_turns_with_confirmed_first();
         let speaker = SpeakerId::new(2).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
@@ -9165,9 +9165,9 @@ mod follow_up_tests {
                 });
                 let job =
                     queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)?;
-                meeting.bookmarks.push(schema::Bookmark {
+                meeting.notes.push(schema::Note {
                     at_s: 2.0,
-                    label: None,
+                    text: "A later synthetic note".into(),
                 });
                 tx.save_meeting(&meeting)?;
                 Ok(job)

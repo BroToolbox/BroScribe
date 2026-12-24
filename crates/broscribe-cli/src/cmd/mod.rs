@@ -196,6 +196,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 out,
             } => timeline::meeting_clip(ctx, &meeting, &from, &to, &out),
             MeetingCmd::Timeline { meeting } => timeline::timeline(ctx, &meeting),
+            MeetingCmd::Bookmark {
+                meeting,
+                at,
+                label,
+                remove,
+            } => timeline::bookmark(ctx, &meeting, &at, label.as_deref(), remove),
         },
         Command::Show { meeting } => read::show(ctx, &meeting),
         Command::Transcript { action, args } => match action {

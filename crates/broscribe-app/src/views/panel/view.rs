@@ -41,6 +41,25 @@ fn mark_label_in(locale: Locale, kind: broscribe_ipc::protocol::RecordingMarkKin
     )
 }
 
+/// "Bookmark at 2 seconds", with its text when it has one.
+fn spoken_mark_in(locale: Locale, mark: &broscribe_ipc::protocol::RecordingMark) -> String {
+    let kind = mark_label_in(locale, mark.kind);
+    let position = spoken_position_in(locale, mark.at_s);
+    if mark.text.trim().is_empty() {
+        let key = Key::PanelLiveMarkAt;
+        return i18n::fmt_in(locale, key, &[("kind", kind), ("position", &position)]);
+    }
+    i18n::fmt_in(
+        locale,
+        Key::PanelLiveMarkText,
+        &[
+            ("kind", kind),
+            ("position", &position),
+            ("text", &mark.text),
+        ],
+    )
+}
+
 fn speaker_input_in(locale: Locale, shown: &ShownTurn) -> String {
     i18n::fmt_in(
         locale,
@@ -977,12 +996,8 @@ impl RecordingPanel {
         if self.live_naming.is_none()
             && let Some(followed) = self.naming_followed.take()
         {
-            let top = self.transcript.logical_scroll_top();
-            self.transcript.set_follow_mode(FollowMode::Tail);
-            if !followed {
-                // The user was reading earlier lines: the view stays, and
-                // follows again once they scroll back to the bottom.
-                self.transcript.scroll_to(top);
+            if followed {
+                self.transcript.set_follow_mode(FollowMode::Tail);
             }
             changed = true;
         }
@@ -1033,6 +1048,20 @@ impl RecordingPanel {
         self.transcript_view.update(cx, |_, cx| cx.notify());
     }
 
+    /// Leaves the view where it is, to follow again once the user is back at
+    /// the end in any way. A list that may follow does so as soon as nothing is
+    /// below the view, so a bookmark shown there waits for the next line. Not
+    /// while a naming picker holds the view.
+    pub(super) fn follow_from_end(&self) {
+        let list = &self.transcript;
+        let below = list.max_offset_for_scrollbar() + list.scroll_px_offset_for_scrollbar();
+        if self.live_naming.is_none() && !list.is_following_tail() && below.y > px(1.) {
+            let top = list.logical_scroll_top();
+            list.set_follow_mode(FollowMode::Tail);
+            list.scroll_to(top);
+        }
+    }
+
     fn show_latest(&mut self, cx: &mut Context<Self>) {
         self.reveal_transcript_selection = false;
         self.transcript.set_follow_mode(FollowMode::Tail);
@@ -1052,6 +1081,22 @@ impl RecordingPanel {
         // viewport once the list has laid out and measured its rows.
         self.reveal_transcript_selection = true;
         cx.notify();
+    }
+
+    /// Shows a bookmark's line and stays there, even at the end, until the
+    /// user scrolls or goes to the latest line.
+    fn show_live_mark(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let key = RowKey::Mark(number);
+        let Some(index) = self.transcript_rows.iter().position(|row| row.key == key) else {
+            return;
+        };
+        self.naming_followed = None;
+        self.cancel_live_naming(window, cx);
+        self.transcript.set_follow_mode(FollowMode::Normal);
+        self.transcript_selected = Some(key);
+        self.live_revision += 1;
+        self.reveal_transcript_row(index, cx);
+        self.transcript_focus.focus(window, cx);
     }
 
     pub(super) fn transcript_key_down(
@@ -1139,7 +1184,7 @@ impl RecordingPanel {
         };
         self.transcript_selected = Some(self.transcript_rows[destination].key.clone());
         self.live_revision += 1;
-        if key == "end" {
+        if key == "end" || (key == "down" && destination == last) {
             self.show_latest(cx);
         } else {
             self.reveal_transcript_row(destination, cx);

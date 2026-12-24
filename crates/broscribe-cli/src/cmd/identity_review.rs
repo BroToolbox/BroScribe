@@ -1,5 +1,6 @@
 use broscribe_core::{
-    Error, Library, Result, config::Config, ops, publication::TranscriptRevision,
+    Error, Library, MeetingId, Result, config::Config, ops, publication::TranscriptRevision,
+    schema::Bookmark,
 };
 use serde_json::json;
 
@@ -163,6 +164,13 @@ enum SessionCommand {
         body: Option<String>,
         revision: Option<String>,
     },
+    Bookmark {
+        meeting: broscribe_core::MeetingId,
+        at_s: f64,
+        label: Option<String>,
+        #[serde(default)]
+        remove: bool,
+    },
     EditTranscriptText {
         meeting: broscribe_core::MeetingId,
         #[serde(default)]
@@ -289,10 +297,18 @@ enum SessionCommand {
 const CLI_UNDO_LIMIT: usize = 20;
 const MCP_UNDO_LIMIT: usize = 64;
 
+#[derive(Clone)]
+pub(crate) enum Edit {
+    Review(Box<ops::ReviewEdit>),
+    /// The meeting, how many bookmarks were like this one, and whether the
+    /// edit removed it.
+    Bookmark(MeetingId, Bookmark, usize, bool),
+}
+
 #[derive(Default)]
 pub(crate) struct EditHistory {
-    undo: Vec<ops::ReviewEdit>,
-    redo: Vec<ops::ReviewEdit>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl EditHistory {
@@ -360,6 +376,13 @@ fn apply_session_command(
     undo_limit: usize,
 ) -> Result<serde_json::Value> {
     ctx.check_request_cancelled()?;
+    // A bookmark edit leaves the agent nothing to do.
+    let bookmark = match &command {
+        SessionCommand::Bookmark { .. } => true,
+        SessionCommand::Undo => matches!(history.undo.last(), Some(Edit::Bookmark(..))),
+        SessionCommand::Redo => matches!(history.redo.last(), Some(Edit::Bookmark(..))),
+        _ => false,
+    };
     let (result, publication, warning) = session_command(
         lib,
         config,
@@ -370,7 +393,7 @@ fn apply_session_command(
         || ctx.check_request_cancelled(),
     )?;
     super::retain_publications(ctx, lib, publication.as_slice());
-    if let Err(e) = super::kick_agent(ctx) {
+    if !bookmark && let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!("note: the agent could not be notified: {e}"));
     }
     let mut reply = json!({ "result": result, "can_undo": !history.undo.is_empty(), "can_redo": !history.redo.is_empty() });
@@ -384,8 +407,8 @@ fn session_command(
     lib: &Library,
     config: &Config,
     command: SessionCommand,
-    undo: &mut Vec<ops::ReviewEdit>,
-    redo: &mut Vec<ops::ReviewEdit>,
+    undo: &mut Vec<Edit>,
+    redo: &mut Vec<Edit>,
     undo_limit: usize,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<(
@@ -399,19 +422,53 @@ fn session_command(
         let mut edit = from
             .pop()
             .ok_or_else(|| Error::NotFound("identity edit".into()))?;
-        match edit.replay_checked(lib, redoing, check) {
+        let replayed = match &mut edit {
+            Edit::Review(edit) => edit
+                .replay_checked(lib, redoing, check)
+                .map(|warning| warning.map(|(code, _)| code)),
+            Edit::Bookmark(meeting, mark, copies, removed) => {
+                ops::with_index_checked(lib, check, |tx, index| {
+                    let remove = *removed == redoing;
+                    ops::edit_bookmark(tx, index, meeting, mark, remove, Some(*copies))
+                })
+                .map(|(_, _, warnings)| warnings.first().copied())
+            }
+        };
+        match replayed {
             Ok(warning) => {
                 to.push(edit);
                 let result = if redoing { "redone" } else { "undone" };
-                return Ok((json!(result), None, warning.map(|(code, _)| code)));
+                return Ok((json!(result), None, warning));
             }
             Err(e) => {
-                if e.code() != "identity_edit_changed" {
+                if !matches!(e.code(), "identity_edit_changed" | "bookmark_changed") {
                     from.push(edit);
                 }
                 return Err(e);
             }
         }
+    }
+    let mut remember = |edit| {
+        if undo.len() == undo_limit {
+            undo.remove(0);
+        }
+        undo.push(edit);
+        redo.clear();
+    };
+    if let SessionCommand::Bookmark {
+        meeting,
+        at_s,
+        label,
+        remove,
+    } = command
+    {
+        let mark = ops::bookmark(at_s, label.as_deref());
+        let (mark, copies, warnings) = ops::with_index_checked(lib, check, |tx, index| {
+            ops::edit_bookmark(tx, index, &meeting, &mark, remove, None)
+        })?;
+        let result = json!({ "meeting_id": meeting, "bookmark": mark, "removed": remove, "followup_warnings": warnings });
+        remember(Edit::Bookmark(meeting, mark, copies, remove));
+        return Ok((result, None, None));
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
@@ -770,7 +827,7 @@ fn session_command(
                     let fence = current_fence(tx, &meeting, fence)?;
                     json!(ops::mark_not_same(tx, index, &meeting, a, b, &fence)?)
                 }
-                SessionCommand::Undo | SessionCommand::Redo => {
+                SessionCommand::Bookmark { .. } | SessionCommand::Undo | SessionCommand::Redo => {
                     unreachable!("handled before the write")
                 }
             };
@@ -794,11 +851,7 @@ fn session_command(
         })
     })?;
     if let Some(edit) = edit {
-        if undo.len() == undo_limit {
-            undo.remove(0);
-        }
-        undo.push(edit);
-        redo.clear();
+        remember(Edit::Review(Box::new(edit)));
     }
     Ok((result.0, result.1, None))
 }
@@ -875,8 +928,8 @@ mod tests {
     }
 
     #[test]
-    fn deleted_merge_target_does_not_block_another_meetings_history() {
-        for redo in [false, true] {
+    fn deleted_target_does_not_block_another_meetings_history() {
+        for (redo, bookmark) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let lib = Library::open(dir.path()).unwrap();
             let config = Config::default();
@@ -918,32 +971,32 @@ mod tests {
                 )
             };
             let rename = json!({"action":"rename", "meeting":a.id, "title":"Updated"});
-            let merge = json!({"action":"merge_transcript_lines", "meeting":b.id,
-                "into":[ops::segment_fingerprint(&b.segments[0])],
-                "from":[ops::segment_fingerprint(&b.segments[1])]});
+            let (edit, stale) = if bookmark {
+                let mark = json!({"action":"bookmark", "meeting":b.id, "at_s":1});
+                (mark, "bookmark_changed")
+            } else {
+                let merge = json!({"action":"merge_transcript_lines", "meeting":b.id,
+                    "into":[ops::segment_fingerprint(&b.segments[0])],
+                    "from":[ops::segment_fingerprint(&b.segments[1])]});
+                (merge, "identity_edit_changed")
+            };
             if redo {
-                apply(merge).unwrap();
+                apply(edit).unwrap();
                 apply(rename).unwrap();
                 apply(json!({"action":"undo"})).unwrap();
                 apply(json!({"action":"undo"})).unwrap();
             } else {
                 apply(rename).unwrap();
-                apply(merge).unwrap();
+                apply(edit).unwrap();
             }
 
             let step = json!({"action": if redo { "redo" } else { "undo" }});
             let path = lib.meeting_dir(&b.id).unwrap();
             // An unreadable record is retryable. A deleted one is obsolete.
             std::fs::write(path.join("meeting.json"), b"{").unwrap();
-            assert_ne!(
-                apply(step.clone()).unwrap_err().code(),
-                "identity_edit_changed"
-            );
+            assert_ne!(apply(step.clone()).unwrap_err().code(), stale);
             std::fs::remove_dir_all(path).unwrap();
-            assert_eq!(
-                apply(step.clone()).unwrap_err().code(),
-                "identity_edit_changed"
-            );
+            assert_eq!(apply(step.clone()).unwrap_err().code(), stale);
             apply(step).unwrap();
             assert_eq!(
                 lib.load_meeting(&a.id).unwrap().title.as_deref(),

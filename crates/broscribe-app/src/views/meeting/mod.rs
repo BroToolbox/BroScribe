@@ -56,7 +56,8 @@ pub(crate) use header::RemoveMeetingTag;
 
 gpui::actions!(meeting_tabs, [NextMeetingTab, PreviousMeetingTab]);
 pub(crate) use saved_transcript::{
-    EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine, SplitTranscriptLine,
+    BookmarkTranscriptLine, EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine,
+    SplitTranscriptLine,
 };
 
 pub(crate) fn render(view: Option<&Entity<MeetingView>>) -> gpui::AnyElement {
@@ -984,6 +985,7 @@ pub(crate) enum MeetingEditKind {
     SplitLine,
     MergeLines,
     Notes,
+    Bookmark,
     KeepRecording,
     StopKeeping,
 }
@@ -1012,6 +1014,7 @@ impl MeetingEditKind {
             Self::SplitLine => Key::MeetingEditSplitLine,
             Self::MergeLines => Key::MeetingMergeTitle,
             Self::Notes => Key::MeetingNotesTitle,
+            Self::Bookmark => Key::MeetingLineBookmark,
             Self::KeepRecording => Key::MeetingEditKeepRecording,
             Self::StopKeeping => Key::MeetingEditStopKeeping,
         }
@@ -2775,6 +2778,7 @@ enum EditTarget {
     Title,
     Date,
     Notes,
+    Bookmarks,
     Merge,
     Replace,
     Tags,
@@ -3136,6 +3140,7 @@ pub struct MeetingView {
     translation: translation::Reading,
     follow_up_open: bool,
     created_reminders: Vec<follow_up::CreatedReminder>,
+    bookmark_dialog: Option<gpui::component::dialog::DialogId>,
     notes: document::Notes,
     rail_scroll: ScrollHandle,
     rail_focus: gpui::FocusHandle,
@@ -3514,6 +3519,7 @@ impl MeetingView {
             translation: translation::Reading::default(),
             follow_up_open: false,
             created_reminders: Vec::new(),
+            bookmark_dialog: None,
             notes: document::Notes::new(window, cx),
             rail_scroll: ScrollHandle::new(),
             rail_focus: cx.focus_handle(),
@@ -3598,6 +3604,7 @@ impl MeetingView {
 
     pub(crate) fn dialog_open(&self) -> bool {
         self.follow_up_open
+            || self.bookmark_dialog.is_some()
             || self.export.is_some()
             || self.delete.is_some()
             || self.recording_options_open
@@ -14516,6 +14523,7 @@ mod tests {
             "Merge with next line",
             "Split line…",
             "Create action…",
+            "Add bookmark",
             "Show only lines by Ana Silva",
             "Copy line",
         ];
@@ -17254,6 +17262,246 @@ mod lane_tests {
     }
 
     #[gpui::test]
+    fn a_line_is_bookmarked_with_a_label_and_the_bookmark_removed(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Bookmark;
+        use gpui::component::dialog::{Cancel, Confirm};
+        use saved_transcript::Entry;
+        let mark = |at_s: f64, label: &str| Bookmark {
+            at_s,
+            label: Some(label.into()),
+        };
+        let (meeting, visual, app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.bookmarks = vec![mark(10., "First"), mark(40., "After the last line")];
+        });
+        // A Mac has no key for the line menu, so the line has its own.
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::MacOs, cx);
+            cx.bind_keys(keys);
+        });
+        let lib = app.read_with(visual, |state, _| state.library().clone());
+        let id = meeting.read_with(visual, |view, _| view.meeting_id.clone());
+        let saved = || lib.load_meeting(&id).unwrap().bookmarks;
+        let open = |visual: &mut VisualTestContext| {
+            meeting.update_in(visual, |view, window, cx| {
+                view.set_tab(MeetingTab::Transcript, cx);
+                view.select_transcript_row(1, window, cx);
+            });
+            draw(visual);
+            visual.simulate_keystrokes("b");
+            draw(visual);
+        };
+        let asking = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.has_active_dialog(cx))
+        };
+        open(visual);
+        let required = ["Label (optional)", "Cancel", "Add bookmark"];
+        kit::assert_tab_region(visual, "Bookmark dialog", "bookmark-body", &required);
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(saved().len(), 2);
+
+        // After a refused save the text stays, with the reason beside it.
+        // Leaving takes the reason off the line.
+        let status = |visual: &mut VisualTestContext, status| {
+            lib.write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.processing.status = status;
+                    Ok(())
+                })
+            })
+            .unwrap();
+            visual.run_until_parked();
+        };
+        open(visual);
+        visual.simulate_input("Second");
+        status(visual, ProcessingStatus::Provisional);
+        visual.simulate_keystrokes("enter");
+        assert!(asking(visual));
+        assert!(meeting.read_with(visual, |view, _| view.dialog_open()));
+        let refused = visual.update(draw_and_read);
+        assert!(!refused.all("bookmark-status").is_empty());
+        assert!(refused.all("line-edit-status-1").is_empty());
+        assert_eq!(saved().len(), 2);
+        visual.simulate_keystrokes("escape");
+        assert!(!asking(visual));
+        assert!(meeting.read_with(visual, |view, _| view.edit_status.is_empty()));
+        status(visual, ProcessingStatus::Done);
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+
+        // While it saves, the dialog can be neither left nor opened again.
+        open(visual);
+        visual.simulate_input("Second");
+        visual.update(|window, cx| {
+            window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
+            window.dispatch_action(Box::new(Cancel), cx);
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            assert!(view.busy.is_some());
+            assert!(view.dialog_open() && window.has_active_dialog(cx));
+        });
+        assert!(!asking(visual));
+        assert!(!meeting.read_with(visual, |view, _| view.dialog_open()));
+        meeting.update_in(visual, |view, window, _| {
+            assert_eq!(view.focused_transcript_row(window), Some(1));
+        });
+        let all = [
+            mark(10., "First"),
+            mark(10., "Second"),
+            mark(40., "After the last line"),
+        ];
+        assert_eq!(saved(), all);
+
+        // Only the first line's speaker is shown, and there is no recording.
+        meeting.update_in(visual, |view, window, cx| {
+            let line = &view.data.as_ref().unwrap().lines[0];
+            let speaker = saved_transcript::line_speaker_key(line);
+            view.set_transcript_speaker(&speaker, window, cx);
+            assert!(matches!(view.playable(), Playable::Nothing));
+        });
+        for (index, button) in [(1, "marker-show-1"), (2, "marker-show-2")] {
+            meeting.update_in(visual, |view, window, cx| {
+                view.set_tab(MeetingTab::Overview, cx);
+                view.focus_about(about::Section::Timeline, window, cx);
+            });
+            kit::dialog_gate::click(visual, button, gpui::Role::Button);
+            meeting.update_in(visual, |view, window, _| {
+                assert!(view.transcript_visible());
+                let row = view.transcript_cursor.unwrap();
+                assert_eq!(view.transcript_entries[row], Entry::Marker(index));
+                assert!(view.transcript_rows[row].is_focused(window));
+            });
+        }
+
+        kit::dialog_gate::click(visual, "marker-remove-1", gpui::Role::Button);
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[0].clone(), all[2].clone()]);
+        let tree = visual.update(draw_and_read);
+        assert_eq!(tree.read(tree.find("bookmarks-status")).1, "Saved.");
+        for left in [&all[..], &[all[0].clone(), all[2].clone()][..]] {
+            meeting.update_in(visual, |view, window, cx| {
+                view.replay_edit(false, window, cx)
+            });
+            visual.run_until_parked();
+            assert_eq!(saved(), left);
+        }
+
+        // B does nothing where the line menu has no entry for it.
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_transcript_speaker("", window, cx);
+            view.open_transcript_text_edit(0, window, cx);
+            view.select_transcript_row(1, window, cx);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("b");
+        assert!(!asking(visual));
+        meeting.update_in(visual, |view, window, cx| {
+            view.cancel_transcript_text_edit(window, cx)
+        });
+        visual.run_until_parked();
+
+        // Saved, but the index refused it: a warning, for the Undo too.
+        crate::test_support::reject_meeting_index_updates(&lib);
+        let undo = meeting.read_with(visual, |view, _| view.undo_edits.len());
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
+        kit::dialog_gate::click(visual, "marker-remove-0", gpui::Role::Button);
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(view.undo_edits.len(), undo + 1);
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Done(Key::MeetingVoiceIndexFailed));
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[0].clone(), all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert_eq!((view.undo_edits.len(), view.redo_edits.len()), (undo, 1));
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Done(Key::MeetingVoiceIndexFailed));
+        });
+
+        // Taken away elsewhere meanwhile: Redo says so and changes nothing.
+        lib.write(|tx| {
+            tx.update_meeting(&id, |m| {
+                m.bookmarks.remove(0);
+                Ok(())
+            })
+        })
+        .unwrap();
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(true, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(saved(), [all[2].clone()]);
+        meeting.read_with(visual, |view, _| {
+            assert!(view.redo_edits.is_empty());
+            let notice = &view.edit_status[&EditTarget::Bookmarks];
+            assert_eq!(notice, &Notice::Failure(Key::MeetingFailureRedoStale));
+        });
+    }
+
+    #[gpui::test]
+    fn an_unfinished_meeting_shows_its_bookmarks_but_does_not_change_them(cx: &mut TestAppContext) {
+        let (meeting, visual, _app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.processing.status = ProcessingStatus::Provisional;
+            m.bookmarks = vec![broscribe_core::schema::Bookmark {
+                at_s: 10.,
+                label: None,
+            }];
+        });
+        visual.update(|_, cx| {
+            let keys =
+                crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+            cx.bind_keys(keys);
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.focus_about(about::Section::Timeline, window, cx);
+        });
+        let tree = visual.update(draw_and_read);
+        let remove = &tree.nodes[tree.find("marker-remove-0")];
+        assert_eq!(
+            remove.description,
+            "Wait for this meeting to finish processing."
+        );
+        meeting.update_in(visual, |view, window, cx| {
+            view.select_transcript_row(1, window, cx);
+        });
+        draw(visual);
+        visual.simulate_keystrokes("b");
+        draw(visual);
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn a_long_bookmark_wraps_in_the_list_and_in_the_transcript(cx: &mut TestAppContext) {
+        let long = "A long synthetic label ".repeat(20);
+        let (meeting, visual, _app, _dir) = fixture::open_edited_in_shell(cx, |m, _| {
+            m.bookmarks = ["Short", &long, "Short"]
+                .map(|label| ops::bookmark(1., Some(label)))
+                .into();
+        });
+        meeting.update_in(visual, |view, window, cx| {
+            view.focus_about(about::Section::Timeline, window, cx);
+        });
+        draw(visual);
+        let tops = ["about-marker-0", "about-marker-1", "about-marker-2"]
+            .map(|id| visual.debug_bounds(id).unwrap().top());
+        assert!(tops[2] - tops[1] > (tops[1] - tops[0]) * 2., "{tops:?}");
+        meeting.update(visual, |view, cx| view.set_tab(MeetingTab::Transcript, cx));
+        draw(visual);
+        let rows = meeting.read_with(visual, |view, _| {
+            let first = view.transcript_item(0);
+            [first, first + 1].map(|ix| view.transcript_list.bounds_for_item(ix).unwrap())
+        });
+        assert!(rows[1].size.height > rows[0].size.height, "{rows:?}");
+    }
+
+    #[gpui::test]
     fn playable_notes_start_at_the_same_left_edge_at_largest(cx: &mut TestAppContext) {
         use broscribe_core::schema::{Bookmark, Note};
         let dir = tempfile::tempdir().unwrap();
@@ -17301,10 +17549,16 @@ mod lane_tests {
             visual.debug_bounds("about-marker-0").unwrap().left(),
             visual.debug_bounds("about-marker-1").unwrap().left()
         );
-        visual.simulate_keystrokes("tab");
-        assert!(focused(visual, "overview-marker-0"));
-        visual.simulate_keystrokes("tab");
-        assert!(focused(visual, "overview-marker-1"));
+        for stop in [
+            "overview-marker-0",
+            "marker-show-0",
+            "marker-remove-0",
+            "overview-marker-1",
+            "marker-show-1",
+        ] {
+            visual.simulate_keystrokes("tab");
+            assert!(focused(visual, stop), "{stop}");
+        }
     }
 
     #[gpui::test]

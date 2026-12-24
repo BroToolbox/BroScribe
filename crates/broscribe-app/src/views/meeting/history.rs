@@ -3,7 +3,7 @@
 use super::*;
 use crate::views::speaker_review::{DismissalTimes, group_dismissal_times};
 use broscribe_core::lifecycle::{MeetingTitle, journal_root, restore_meeting_title_checked};
-use broscribe_core::schema::{Action, Recording, RetentionOverride, UtterancePerson};
+use broscribe_core::schema::{Action, Bookmark, Recording, RetentionOverride, UtterancePerson};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,8 @@ enum Operation {
     Fields(FieldEdit),
     Identity(Box<ops::ReviewEdit>),
     RecordingKeep(Box<Recording>),
+    /// How many were like it, and whether the edit removed it.
+    Bookmark(Bookmark, usize, bool),
 }
 
 #[derive(Clone)]
@@ -360,6 +362,22 @@ impl MeetingView {
         Some(receipt)
     }
 
+    pub(super) fn remember_bookmark(
+        &mut self,
+        target: EditTarget,
+        mark: Bookmark,
+        copies: usize,
+        removed: bool,
+    ) {
+        let step = Step::new(
+            target,
+            MeetingEditKind::Bookmark,
+            Operation::Bookmark(mark, copies, removed),
+        );
+        self.undo_edits.push(step);
+        self.redo_edits.clear();
+    }
+
     pub(super) fn remember_recording_keep(&mut self, kind: MeetingEditKind, recording: Recording) {
         self.undo_edits.push(Step::new(
             EditTarget::Recording,
@@ -423,6 +441,7 @@ impl MeetingView {
             window,
             cx,
             move |lib| {
+                let mut warnings = Vec::new();
                 let result = match &mut step.operation {
                     Operation::Fields(edit) => edit
                         .apply(lib, &data_dir, &id)
@@ -430,11 +449,18 @@ impl MeetingView {
                     Operation::Identity(edit) => edit
                         .replay_with_followup(lib, redo)
                         .map(|vector_err| (None, vector_err)),
+                    Operation::Bookmark(mark, like, removed) => {
+                        ops::with_index(lib, |tx, index| {
+                            let (remove, copies) = (*removed == redo, Some(*like));
+                            warnings = ops::edit_bookmark(tx, index, &id, mark, remove, copies)?.2;
+                            Ok((None, None))
+                        })
+                    }
                     Operation::RecordingKeep(_) => {
                         unreachable!("recording history uses its checked write")
                     }
                 };
-                Ok((step, result))
+                Ok((step, result, warnings))
             },
             move |view, result, _, cx| {
                 let (from, to) = if redo {
@@ -442,7 +468,7 @@ impl MeetingView {
                 } else {
                     (&mut view.undo_edits, &mut view.redo_edits)
                 };
-                let (mut step, result) = match result {
+                let (mut step, result, warnings) = match result {
                     Ok(result) => result,
                     Err(error) => {
                         return Notice::FailedWithCause(None, MeetingCause::from_core(&error));
@@ -485,13 +511,13 @@ impl MeetingView {
                         } else if let Some(date) = date {
                             date_notice(&date, base)
                         } else {
-                            Notice::Done(base)
+                            Notice::Done(saved_transcript::unfinished(&warnings).unwrap_or(base))
                         }
                     }
                     Err(error)
                         if matches!(
                             error.code(),
-                            "meeting_edit_changed" | "identity_edit_changed"
+                            "meeting_edit_changed" | "identity_edit_changed" | "bookmark_changed"
                         ) =>
                     {
                         replay_stale(redo)
