@@ -79,6 +79,7 @@ mod privacy;
 mod recording;
 mod render;
 mod render_maintenance;
+mod search;
 mod speaker_grouping;
 mod speaker_naming;
 mod speech_and_voices;
@@ -87,6 +88,7 @@ mod storage;
 mod summaries;
 mod uninstall;
 use general::LoginError;
+pub(crate) use search::{search_options, search_result};
 use speaker_grouping::SpeakerGroupingEditor;
 use speaker_naming::SpeakerNamingEditor;
 #[cfg(test)]
@@ -157,6 +159,15 @@ pub(crate) fn try_update_config_result<T: Send + 'static>(
         state.update(cx, |s, cx| s.apply_saved_config(config, cx));
         Ok(value)
     })
+}
+
+/// Adds `words` to the word list by the config's own rules; how many were new.
+pub(crate) fn add_words(
+    state: &Entity<AppState>,
+    words: Vec<String>,
+    cx: &mut App,
+) -> Task<std::result::Result<usize, setup::SetupCause>> {
+    try_update_config_cause(state, move |config| config.add_hotwords(&words), cx)
 }
 
 const PREFERRED_LANGUAGES_CONTROL: &str = "preferred-languages";
@@ -1388,6 +1399,7 @@ enum SettingNotice {
     Failed(Key),
     Failure(Key, setup::SetupCause),
     ReadingsDeleted(u64),
+    WordsAdded(u64),
 }
 
 impl SettingNotice {
@@ -1411,6 +1423,10 @@ impl SettingNotice {
             Self::ReadingsDeleted(0) => i18n::t_in(locale, Key::SettingsModelsNoReading).into(),
             Self::ReadingsDeleted(n) => {
                 i18n::plural_in(locale, i18n::PluralKey::SettingsModelsReadingsDeleted, *n)
+            }
+            Self::WordsAdded(0) => i18n::t_in(locale, Key::SettingsSpeechWordKnown).into(),
+            Self::WordsAdded(n) => {
+                i18n::plural_in(locale, i18n::PluralKey::SettingsSpeechWordsAdded, *n)
             }
         }
     }
@@ -1547,6 +1563,8 @@ pub(crate) enum SettingsPageFollowUp {
     WordList,
     YourVoice,
     CheckUpdates,
+    /// The heading with this id, or the page's own, from a search in Settings.
+    Heading(Option<&'static str>),
 }
 
 #[derive(Default)]
@@ -1620,12 +1638,10 @@ pub struct SettingsView {
     /// Not a tab stop: the start of the page's content, so the next tab stop
     /// after it is the page's first control (ACC-07).
     pane_focus: FocusHandle,
-    /// Move focus from `pane_focus` to the first control once the page is
-    /// drawn.
-    first_control_pending: bool,
+    /// The focus of the heading that a search went to.
+    heading_focus: FocusHandle,
     your_voice_focus: FocusHandle,
-    your_voice_pending: bool,
-    your_voice_visit: u64,
+    landing: Option<search::Landing>,
     updates: Option<Entity<UpdateView>>,
     updates_observer: Option<Subscription>,
     uninstall: uninstall::RemovalDialog,
@@ -1634,6 +1650,7 @@ pub struct SettingsView {
     about_facts: Option<broscribe_core::Result<broscribe_platform::about::AboutFacts>>,
     about_generation: u64,
     about_licence_counts_open: bool,
+    largest_meetings_open: bool,
     about_licences_focus: FocusHandle,
     about_licences_anchor: gpui::ScrollAnchor,
     tray_place: broscribe_platform::StatusIconPlace,
@@ -1668,7 +1685,7 @@ pub struct SettingsView {
     notifications_permission: Option<&'static str>,
     accessibility_trusted: Option<bool>,
     calendar_lead_last: u8,
-    words: Entity<InputState>,
+    words: Entity<TextareaState>,
     setup: Option<Entity<SetupAssistant>>,
     /// The assistant is cancelling its work before it closes.
     integrations: Entity<crate::views::integrations::IntegrationsView>,
@@ -1730,10 +1747,13 @@ impl SettingsView {
         let calendar_lead_last = config.notifications.calendar_lead_minutes.unwrap_or(1);
         let initial_locale = crate::i18n::locale(cx);
         let words = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::t_in(
-                initial_locale,
-                crate::i18n::Key::SettingsSpeechWordPlaceholder,
-            ))
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder(crate::i18n::t_in(
+                    initial_locale,
+                    crate::i18n::Key::SettingsSpeechWordPlaceholder,
+                ))
         });
         let settings = cx.weak_entity();
         let assistant_closed = crate::ui::setup_window::on_closed(cx, move |cx| {
@@ -1819,7 +1839,8 @@ impl SettingsView {
                 }
             }),
             cx.subscribe_in(&words, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                // Shift+Enter adds a line.
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     this.save_words(window, cx);
                 }
             }),
@@ -1963,10 +1984,9 @@ impl SettingsView {
             page_scroll,
             maintenance: maintenance::Maintenance::new(cx),
             pane_focus: cx.focus_handle().tab_stop(false),
-            first_control_pending: false,
+            heading_focus: cx.focus_handle().tab_stop(false),
             your_voice_focus: cx.focus_handle().tab_stop(false),
-            your_voice_pending: false,
-            your_voice_visit: 0,
+            landing: None,
             updates: None,
             updates_observer: None,
             uninstall: uninstall::RemovalDialog::default(),
@@ -1975,6 +1995,7 @@ impl SettingsView {
             about_facts: None,
             about_generation: 0,
             about_licence_counts_open: false,
+            largest_meetings_open: false,
             about_licences_focus: cx.focus_handle().tab_stop(false),
             tray_place: crate::ui::status_icon_place(cx),
             library_switch: LibrarySwitch::Idle,
@@ -2412,9 +2433,7 @@ impl SettingsView {
     /// window opens, and when another window opens it at a page. Moving
     /// through the page list keeps focus in the list.
     pub(crate) fn focus_first_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane_focus.focus(window, cx);
-        self.first_control_pending = true;
-        cx.notify();
+        self.land(None, self.pane_focus.clone(), true, window, cx);
     }
 
     pub(crate) fn has_blocking_guard_or_dialog(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -2510,8 +2529,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.your_voice_pending = false;
-        self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
+        self.landing = None;
         match page {
             SettingsPage::SpeechAndVoices => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
@@ -2529,6 +2547,7 @@ impl SettingsView {
                 self.retention.invalidate();
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
                 self.disk_use = None;
+                self.largest_meetings_open = false;
             }
             SettingsPage::AiTools => {
                 self.agents.update(cx, |view, cx| view.reset_subview(cx));
@@ -2641,6 +2660,7 @@ impl SettingsView {
             SettingsPageFollowUp::YourVoice => {
                 self.focus_your_voice(window, cx);
             }
+            SettingsPageFollowUp::Heading(id) => self.focus_heading(id, window, cx),
             SettingsPageFollowUp::CheckUpdates => {
                 if focus_content {
                     self.focus_first_control(window, cx);
@@ -2722,14 +2742,12 @@ impl SettingsView {
     }
 
     pub(crate) fn focus_your_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.first_control_pending = false;
-        self.your_voice_focus.focus(window, cx);
-        self.your_voice_pending = true;
-        cx.notify();
+        let focus = self.your_voice_focus.clone();
+        self.land(Some("settings-your-voice"), focus, true, window, cx);
     }
 
     pub(crate) fn has_pending_focus_target(&self) -> bool {
-        self.your_voice_pending || self.first_control_pending
+        self.landing.is_some()
     }
 
     #[cfg(test)]
@@ -2790,7 +2808,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.first_control_pending = false;
+        self.landing = None;
         let (index, item) = summary_section_target(section);
         let focus = self.summary_section_focus[index].clone();
         let scroll = self.page_scroll.clone();
@@ -2802,14 +2820,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn focus_word_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_word_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.words.read(cx).focus_handle(cx);
-        let scroll = self.page_scroll.clone();
-        window.on_next_frame(move |window, cx| {
-            scroll.scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
-            focus.focus(window, cx);
-            window.refresh();
-        });
+        self.land(Some("settings-word-list"), focus, false, window, cx);
     }
 
     pub(crate) fn check_for_updates_from_menu(&self, cx: &mut Context<Self>) {
@@ -3134,35 +3147,37 @@ impl SettingsView {
     }
 
     fn save_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.words.read(cx).value().to_string();
+        // A pasted list separates its words in any of these ways, and the
+        // config takes no control character inside one.
+        let words: Vec<String> = text
+            .split(|c: char| matches!(c, ',' | ';' | '\u{2028}' | '\u{2029}') || c.is_control())
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if words.is_empty() {
+            let notice = SettingNotice::Failed(Key::SettingsSpeechWordEmpty);
+            self.report_setting("word-list", notice, cx);
+            return;
+        }
         if !self.begin_save("word-list", cx) {
             return;
         }
-        let text = self.words.read(cx).value().to_string();
-        let Some(task) = setup::save_word_list(&self.state, &text, cx) else {
-            self.saving.remove("word-list");
-            self.setting_notices.insert(
-                "word-list",
-                SettingNotice::Failed(Key::SettingsSpeechWordEmpty),
-            );
-            cx.notify();
-            return;
-        };
+        let task = add_words(&self.state, words, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving.remove("word-list");
                 this.setting_notices.remove("word-list");
                 match result {
-                    Ok(_) => {
+                    Ok(added) => {
                         if this.words.read(cx).value().as_ref() == text {
                             this.words
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
                         }
-                        reload_config(&this.state, cx).detach();
-                        this.setting_notices.insert(
-                            "word-list",
-                            SettingNotice::Done(Key::SettingsSpeechWordSaved),
-                        );
+                        this.setting_notices
+                            .insert("word-list", SettingNotice::WordsAdded(added as u64));
                     }
                     Err(cause) => {
                         this.setting_notices.insert(
@@ -3273,6 +3288,21 @@ impl SettingsView {
                 true
             },
         );
+    }
+
+    /// Shows `route` in the main window once Settings may close.
+    fn leave_to(
+        &mut self,
+        route: crate::state::Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::ui::settings_window::leave_to_route(route.clone(), window, cx) {
+            self.state.update(cx, |state, cx| {
+                state.navigate(route, cx);
+                cx.emit(crate::state::AppEvent::OpenMainWindow);
+            });
+        }
     }
 
     fn measure_disk_use(&mut self, cx: &mut Context<Self>) {
@@ -3919,10 +3949,6 @@ impl SettingsView {
         );
     }
 
-    fn set_live_identity(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.apply_setting("live-identity", move |c| c.live.identity = Some(on), cx);
-    }
-
     fn set_speaker_activity(
         &mut self,
         mode: broscribe_core::config::UiSpeakerNaming,
@@ -3931,14 +3957,6 @@ impl SettingsView {
         self.apply_setting(
             "speaker-activity",
             move |c| c.readers.speaker_activity = Some(mode),
-            cx,
-        );
-    }
-
-    fn set_visual_fallback(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.apply_setting(
-            "visual-fallback",
-            move |c| c.readers.visual_fallback = Some(on),
             cx,
         );
     }
@@ -4642,7 +4660,8 @@ fn measure_disk_use_snapshot(
     if is_cancelled() {
         return None;
     }
-    let models = breakdown
+    let library = breakdown.as_ref();
+    let models = library
         .filter(|b| b.models_nested)
         .map(|b| b.nested_models_bytes)
         .or_else(|| {
@@ -4662,10 +4681,17 @@ fn measure_disk_use_snapshot(
     let models_free = system.free_disk_bytes(models_root).ok();
     let models_same_volume = broscribe_platform::same_volume(root, models_root);
     Some(storage::DiskUseSnapshot {
-        library_total: breakdown.map(|b| b.library_total_bytes()),
-        audio: breakdown.map(|b| b.audio_bytes),
-        transcripts: breakdown.map(|b| b.transcripts_bytes),
-        other: breakdown.map(|b| b.other_bytes()),
+        library_total: library.map(|b| b.library_total_bytes()),
+        audio: library.map(|b| b.audio_bytes),
+        transcripts: library.map(|b| b.transcripts_bytes),
+        other: library.map(|b| b.other_bytes()),
+        largest_meetings: library
+            .and_then(|b| {
+                let is_link = &broscribe_platform::release_layout::is_reparse;
+                broscribe_core::index::Index::largest_meetings_at(root, &b.meeting_audio, is_link)
+                    .ok()
+            })
+            .unwrap_or_default(),
         library_free,
         models,
         models_free,
@@ -5250,6 +5276,7 @@ impl SpeechAndVoicesCard {
         Self::Search,
     ];
 
+    #[cfg(test)]
     pub(super) fn scroll_index(self) -> usize {
         // The page header precedes the cards.
         1 + Self::ORDER.iter().position(|card| *card == self).unwrap()
@@ -13959,28 +13986,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 }
             ]
         });
-        let data_for_cli = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
         let list_for_cli = listing.clone();
         let cli = TestCli::fake(move |req, _| {
             let joined = req.full_joined();
             if joined.contains("models list") {
                 return Ok(list_for_cli.clone());
-            }
-            if joined.contains("--words-file")
-                && let Some(pos) = req.args.iter().position(|a| a == "--words-file")
-                && let Some(path) = req.args.get(pos + 1)
-            {
-                let text = std::fs::read_to_string(path).unwrap();
-                Config::update(&data_for_cli, |c| {
-                    for w in text.lines().map(str::trim).filter(|w| !w.is_empty()) {
-                        if !c.hotwords.iter().any(|existing| existing == w) {
-                            c.hotwords.push(w.to_owned());
-                        }
-                    }
-                    Ok(())
-                })
-                .unwrap();
-                return Ok(serde_json::json!({"ok": true}));
             }
             Ok(serde_json::json!({}))
         });
@@ -14020,9 +14030,37 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 tree.read(tree.find("settings-word-count")).1,
                 "1 word saved"
             );
-            assert_eq!(tree.read(tree.find("status-word-list")).1, "Word added.");
+            assert_eq!(tree.read(tree.find("status-word-list")).1, "1 word added.");
             assert_eq!(view.read(cx).words.read(cx).value(), "");
+        });
 
+        // A pasted list is one word per item, and none is taken for a comment.
+        for (pasted, saved) in [
+            (
+                "Acorn Labs\nKite, Quill;Juniper\u{2028}#ops\tInfra",
+                "5 words added.",
+            ),
+            ("Kite, #OPS", "Already in the word list."),
+        ] {
+            visual.update(|window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.into()));
+                let words = view.read(cx).words.clone();
+                words.focus_handle(cx).focus(window, cx);
+            });
+            visual.simulate_keystrokes("secondary-v enter");
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let data_dir = &state.read(cx).paths().data_dir;
+                assert_eq!(
+                    Config::load(data_dir).unwrap().hotwords,
+                    ["Juniper", "Acorn Labs", "Kite", "Quill", "#ops", "Infra"]
+                );
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("status-word-list")).1, saved);
+            });
+        }
+
+        visual.update(|window, cx| {
             crate::i18n::apply_locale(crate::i18n::Locale::PtBr, cx);
             window.refresh();
         });

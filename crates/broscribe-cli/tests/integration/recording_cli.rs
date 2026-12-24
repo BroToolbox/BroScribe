@@ -4708,6 +4708,10 @@ fn calendar_policy_sends_explicit_choices_and_default_clears() {
         event_id: event.clone(),
         policy,
     };
+    let series = |policy| Call::CalendarPolicySeries {
+        event_id: event.clone(),
+        policy,
+    };
     let saved = serde_json::json!({"event_id": event, "effective_policy": null});
     let server = fake_agent(
         &deps,
@@ -4721,12 +4725,22 @@ fn calendar_policy_sends_explicit_choices_and_default_clears() {
                 },
                 Ok(saved.clone()),
             ),
+            (series(Some(Choice::Ask)), Ok(saved.clone())),
+            (series(Some(Choice::Never)), Ok(saved.clone())),
+            (series(None), Ok(saved.clone())),
         ],
     );
     for word in ["auto", "ask", "never", "default"] {
         let (code, value) = command(&deps, &["calendar", "policy", &event, word]);
         assert_eq!(code, 0, "{word}: {value}");
         assert_eq!(value, saved);
+    }
+    let whole = |word| command(&deps, &["calendar", "policy", &event, word, "--series"]);
+    let (code, value) = whole("auto");
+    assert_ne!(code, 0, "{value}");
+    assert_eq!(value["error"]["code"], "invalid_input");
+    for word in ["ask", "never", "default"] {
+        assert_eq!(whole(word), (0, saved.clone()), "{word}");
     }
     server.join().unwrap();
 }

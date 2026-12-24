@@ -4,6 +4,7 @@
 mod default_nodes;
 mod dictation_policy;
 mod mic_watch;
+mod pipewire_error;
 
 #[cfg(target_os = "linux")]
 pub mod about;

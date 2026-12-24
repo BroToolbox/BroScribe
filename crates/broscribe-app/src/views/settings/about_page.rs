@@ -4,12 +4,12 @@
 use broscribe_platform::about::{
     AboutDocumentKind, AboutFacts, BuildInfoState, LicenceInventoryState,
 };
-use gpui::{FontWeight, px};
+use gpui::px;
 
-use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::i18n::{self, Key, Locale};
 use crate::views::about::{
-    agent_protocol_in, build_text_in, license_count_in, localized_architecture, localized_mismatch,
-    localized_packaging, localized_translation, open_doc_button,
+    agent_protocol_in, build_fact_rows, licence_lines, license_count_in, mismatch_lines,
+    open_doc_button,
 };
 
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
@@ -186,114 +186,45 @@ impl SettingsView {
         facts: &AboutFacts,
         cx: &mut Context<Self>,
     ) -> Div {
-        let architecture = &facts.architecture;
-        let arch_text = localized_architecture(locale, &architecture.os, &architecture.arch);
-        let translation_text = localized_translation(locale, architecture.translated);
-        let installation_text = localized_packaging(locale, facts.packaging, &facts.location_notes);
+        let facts_card = settings_card(cx).id("about-build-card").children(
+            build_fact_rows(locale, facts, cx)
+                .into_iter()
+                .enumerate()
+                .map(|(ix, fact)| settings_card_row(ix > 0, cx).child(fact)),
+        );
 
-        let facts_card = settings_card(cx)
-            .id("about-build-card")
-            .child(settings_card_row(false, cx).child(kit::fact_row(
-                "about-architecture",
-                i18n::t_in(locale, Key::SettingsAboutArchLabel),
-                arch_text,
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::fact_row(
-                "about-translation",
-                i18n::t_in(locale, Key::SettingsAboutTranslationLabel),
-                translation_text,
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::fact_row(
-                "about-build",
-                i18n::t_in(locale, Key::SettingsAboutBuildLabel),
-                build_text_in(locale, &facts.build),
-                cx,
-            )))
-            .child(settings_card_row(true, cx).child(kit::fact_row(
-                "about-installation",
-                i18n::t_in(locale, Key::SettingsAboutInstallationLabel),
-                installation_text,
-                cx,
-            )));
-
-        let mismatches = facts.mismatches();
         let mut licences_card = settings_group(cx)
             .id("about-third-party-licences")
             .anchor_scroll(Some(self.about_licences_anchor.clone()))
-            .track_focus(&self.about_licences_focus);
-        match &facts.licences {
-            LicenceInventoryState::Present(inventory) => {
-                licences_card = licences_card
-                    .child(
-                        text_line(
-                            "about-licences",
-                            Role::Status,
-                            i18n::plural_in(
-                                locale,
-                                PluralKey::AboutLicensesComponents,
-                                inventory.components as u64,
-                            ),
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(!inventory.complete, |card| {
-                        card.child(kit::status_line(
-                            "about-licences-incomplete",
-                            StatusKind::Failed,
-                            i18n::plural_in(
-                                locale,
-                                PluralKey::AboutLicensesIncomplete,
-                                inventory.unresolved as u64,
-                            ),
-                            cx,
+            .track_focus(&self.about_licences_focus)
+            .children(licence_lines(locale, &facts.licences, cx));
+        if let LicenceInventoryState::Present(inventory) = &facts.licences {
+            licences_card = licences_card.child(
+                kit::stack()
+                    .items_stretch()
+                    .gap(kit::SPACE_1)
+                    .child(kit::focus_target(kit::disclosure(
+                        "about-licence-toggle",
+                        i18n::t_in(locale, Key::SettingsAboutLicenseCountsToggle),
+                        self.about_licence_counts_open,
+                        cx,
+                        |this, _, cx| {
+                            this.about_licence_counts_open = !this.about_licence_counts_open;
+                            cx.notify();
+                        },
+                    )))
+                    .when(self.about_licence_counts_open, |list| {
+                        list.children(inventory.by_licence.iter().enumerate().map(
+                            |(i, (licence, count))| {
+                                muted(
+                                    format!("about-licence-{i}"),
+                                    license_count_in(locale, licence, *count),
+                                    cx,
+                                )
+                            },
                         ))
-                    })
-                    .child(
-                        kit::stack()
-                            .items_stretch()
-                            .gap(kit::SPACE_1)
-                            .child(kit::focus_target(kit::disclosure(
-                                "about-licence-toggle",
-                                i18n::t_in(locale, Key::SettingsAboutLicenseCountsToggle),
-                                self.about_licence_counts_open,
-                                cx,
-                                |this, _, cx| {
-                                    this.about_licence_counts_open =
-                                        !this.about_licence_counts_open;
-                                    cx.notify();
-                                },
-                            )))
-                            .when(self.about_licence_counts_open, |list| {
-                                list.children(inventory.by_licence.iter().enumerate().map(
-                                    |(i, (licence, count))| {
-                                        muted(
-                                            format!("about-licence-{i}"),
-                                            license_count_in(locale, licence, *count),
-                                            cx,
-                                        )
-                                    },
-                                ))
-                            }),
-                    );
-            }
-            LicenceInventoryState::Missing => {
-                licences_card = licences_card.child(kit::status_line(
-                    "about-licences-missing",
-                    StatusKind::Failed,
-                    i18n::t_in(locale, Key::SettingsAboutLicensesMissing),
-                    cx,
-                ));
-            }
-            LicenceInventoryState::Invalid { .. } => {
-                licences_card = licences_card.child(kit::status_line(
-                    "about-licences-invalid",
-                    StatusKind::Failed,
-                    i18n::t_in(locale, Key::AboutLicensesInvalid),
-                    cx,
-                ));
-            }
+                    }),
+            );
         }
         licences_card = licences_card.child(
             row().children(
@@ -311,14 +242,7 @@ impl SettingsView {
             .items_stretch()
             .gap(kit::SPACE_4)
             .child(facts_card)
-            .children(mismatches.iter().enumerate().map(|(i, mismatch)| {
-                kit::status_line(
-                    format!("about-mismatch-{i}"),
-                    StatusKind::Failed,
-                    localized_mismatch(locale, mismatch),
-                    cx,
-                )
-            }))
+            .children(mismatch_lines(locale, facts, cx))
             .child(licences_card)
     }
 }

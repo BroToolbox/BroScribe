@@ -418,7 +418,7 @@ fn filters_use_index_semantics_and_only_their_own_list() {
 }
 
 #[test]
-fn word_filters_share_options_until_the_catalog_is_refreshed() {
+fn word_filters_share_options_until_the_library_changes() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path()).unwrap();
     let (first, _, person) = seed(&lib, 0);
@@ -443,12 +443,77 @@ fn word_filters_share_options_until_the_catalog_is_refreshed() {
         Ok(())
     })
     .unwrap();
-    let refreshed = data::read(&lib, &filter, None).unwrap().catalog;
+    let refreshed = data::read(&lib, &filter, Some(original)).unwrap().catalog;
     assert!(refreshed.owners[0].matches("cartographer"));
     assert!(!refreshed.owners[0].matches("navigator"));
     assert!(refreshed.meetings.iter().any(|option| {
         option.value == first.as_str() && option.label.as_ref() == "Renamed trial"
     }));
+}
+
+#[gpui::test]
+fn coming_back_to_actions_reads_the_library_again_only_after_a_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, ..) = seed(&lib, 0);
+    let (view, visual) = mount(state(cx, dir.path(), lib.clone()), cx);
+    let catalog = |visual: &mut VisualTestContext| {
+        view.read_with(visual, |view, _| {
+            view.results.as_ref().unwrap().catalog.clone()
+        })
+    };
+    let come_back = |visual: &mut VisualTestContext| {
+        view.update_in(visual, |view, window, cx| {
+            view.show(false, false, window, cx);
+            view.show(true, false, window, cx);
+        });
+        visual.run_until_parked();
+        catalog(visual)
+    };
+    let shown = catalog(visual);
+    assert!(Arc::ptr_eq(&shown, &come_back(visual)));
+    // Another page opens Actions with its filters.
+    view.update_in(visual, |view, window, cx| {
+        let filters = Filters {
+            due: Due::Today,
+            ..Default::default()
+        };
+        view.arrive(filters, false, window, cx);
+        assert!(view.results.is_none(), "the rows before go at once");
+    });
+    visual.run_until_parked();
+    assert!(Arc::ptr_eq(&shown, &catalog(visual)));
+    // The file watcher did not report this change.
+    ops::with_index(&lib, |tx, index| {
+        ops::set_title(tx, index, &first, "Renamed trial")
+    })
+    .unwrap();
+    let changed = come_back(visual);
+    assert!(
+        changed
+            .meetings
+            .iter()
+            .any(|option| option.label.as_ref() == "Renamed trial")
+    );
+}
+
+/// The labels of two meetings with one title say Today and Yesterday.
+#[test]
+fn the_catalog_is_read_again_on_another_local_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    seed(&lib, 0);
+    let read = |catalog| {
+        let read = data::read(&lib, &Filters::default(), catalog);
+        read.unwrap().catalog
+    };
+    let mut catalog = read(None);
+    let version = &mut Arc::get_mut(&mut catalog).unwrap().version;
+    let day = &mut version.as_mut().unwrap().2.0;
+    *day = day.pred_opt().unwrap();
+    let today = read(Some(catalog.clone()));
+    assert!(!Arc::ptr_eq(&catalog, &today));
+    assert!(Arc::ptr_eq(&today, &read(Some(today.clone()))));
 }
 
 #[test]
@@ -665,19 +730,19 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
         meeting,
         action: true,
         id: "action-1".into(),
-        at: 8.,
+        at: Some(8.),
         stale: false,
     };
-    assert_eq!(source.segment(&lib), Some(17));
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
     source.stale = true;
-    assert_eq!(source.segment(&lib), None);
+    assert_eq!(source.place(&lib), None);
     source.stale = false;
-    source.at = 5.;
-    assert_eq!(source.segment(&lib), None);
+    source.at = Some(5.);
+    assert_eq!(source.place(&lib), None);
     source.id = "decision-1".into();
     source.action = false;
-    source.at = 8.;
-    assert_eq!(source.segment(&lib), Some(17));
+    source.at = Some(8.);
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
 
     ops::with_index(&lib, |tx, index| {
         let mut meeting = tx.load_meeting(&source.meeting)?;
@@ -685,16 +750,18 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
         let mut overlap = meeting.segments[0].clone();
         overlap.id = 18;
         overlap.track = "system".into();
+        // It starts just where the decision points to.
+        overlap.start = 8.;
         meeting.segments.push(overlap);
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)
     })
     .unwrap();
-    assert_eq!(source.segment(&lib), None, "overlapping lines");
+    assert_eq!(source.place(&lib), None, "overlapping lines");
     source.action = true;
     source.id = "action-1".into();
-    source.at = 5.;
-    assert_eq!(source.segment(&lib), None, "timestamp in a gap");
+    source.at = Some(5.);
+    assert_eq!(source.place(&lib), None, "timestamp in a gap");
 }
 
 fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity<AppState> {
@@ -1482,10 +1549,105 @@ fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
     assert_eq!(saved[0].meeting_id, Some(meeting));
     assert_eq!(
         saved[0].due,
-        Some(data::week_end(chrono::Local::now().date_naive()))
+        Some(broscribe_core::index::week_end(
+            chrono::Local::now().date_naive()
+        ))
     );
     assert_eq!(saved[0].text, "Review the map");
     assert!(view.read_with(visual, |v, _| v.editor.is_none()));
+}
+
+#[gpui::test]
+fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, ..) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (main, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1280., 900.);
+    let view = main.read_with(visual, |main, _| main.actions_surface().view().clone());
+    app.update(visual, |s, cx| s.open_meeting(meeting.clone(), cx));
+    visual.run_until_parked();
+    app.update(visual, |_, cx| {
+        cx.emit(AppEvent::NewMeetingAction {
+            meeting: meeting.clone(),
+            line: Some(SpokenLine {
+                text: "A synthetic source line.".into(),
+                start: 6.,
+            }),
+        })
+    });
+    visual.run_until_parked();
+    let tree = visual.update(draw_and_read);
+    assert!(tree.read(tree.find("action-edit-line")).1.contains("6 s"));
+    // Cancel and Add stay on one row at every width.
+    for width in (640..1280).step_by(20) {
+        crate::ui::kit::resize(visual, width as f32, 900.);
+        let rows = visual.update(|window, cx| {
+            draw_and_read(window, cx);
+            let nodes = gpui::base::test_support::snapshots(window);
+            ["action-cancel", "action-save"].map(|name| {
+                let button = nodes
+                    .iter()
+                    .find(|node| node.path().last().is_some_and(|id| id.to_string() == name));
+                button.unwrap().bounds().center().y
+            })
+        });
+        assert_eq!(rows[0], rows[1], "at {width} px");
+    }
+    click(visual, "action-save", gpui::Role::Button);
+    let saved = broscribe_core::manual_actions::load(&lib)
+        .unwrap()
+        .remove(0);
+    assert_eq!(saved.text, "A synthetic source line.");
+    assert_eq!((&saved.meeting_id, saved.at_s), (&Some(meeting), Some(6.)));
+    let source = view.read_with(visual, |view, _| {
+        let actions = &view.results.as_ref().unwrap().actions;
+        let row = actions.iter().position(|item| item.action_id == saved.id);
+        view.row_source(&Row::Action(row.unwrap())).unwrap()
+    });
+    assert_eq!(source.place(&lib), Some(data::Place::Line(17)));
+    // Once the line is gone, or another speaker's starts with it, only the
+    // time is known.
+    for change in [
+        |lines: &mut Vec<Segment>| {
+            let mut other = lines[0].clone();
+            (other.id, other.track) = (18, "system".into());
+            lines.insert(0, other);
+        },
+        |lines: &mut Vec<Segment>| {
+            lines.truncate(1);
+            lines[0].start = 4.;
+        },
+    ] {
+        lib.write(|tx| {
+            tx.update_meeting(source.meeting(), |meeting| {
+                change(&mut meeting.segments);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(source.place(&lib), Some(data::Place::Time(6.)));
+    }
+    let tab = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        main.read_with(visual, |main, cx| {
+            main.meeting_view().unwrap().read(cx).tab()
+        })
+    };
+    app.update(visual, |s, cx| s.open_source(source.clone(), cx));
+    assert_eq!(tab(visual), crate::views::meeting::MeetingTab::Transcript);
+    // Going elsewhere first wins over the answer.
+    app.update(visual, |s, cx| {
+        s.open_source(source, cx);
+        s.navigate(Route::Today, cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_with(visual, |s, _| s.route().clone()),
+        Route::Today
+    );
 }
 
 #[gpui::test]
@@ -1649,6 +1811,7 @@ fn an_owner_cleared_elsewhere_is_not_replaced_from_an_old_row() {
         text: shown.text.clone(),
         due: shown.due,
         owner: Some(person),
+        ..Default::default()
     };
     let stale = data::save_fields(&lib, Some(&shown), fields, false);
     assert_eq!(stale.unwrap_err().code(), "action_changed");
@@ -1709,6 +1872,7 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
     use crate::ui::kit::dialog_gate::click;
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, ..) = seed(&lib, 0);
     let today = chrono::Local::now().date_naive();
     for due in [Some(today), today.succ_opt()] {
         data::save_fields(
@@ -1717,6 +1881,9 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
             broscribe_core::manual_actions::Create {
                 text: format!("Task {}", due.unwrap()),
                 due,
+                // From the line the meeting has at 6 s.
+                meeting_id: Some(meeting.clone()),
+                at_s: Some(6.),
                 ..Default::default()
             },
             false,
@@ -1724,7 +1891,17 @@ fn today_shows_unassigned_deadlines_and_routes_to_the_same_open_items(cx: &mut T
         .unwrap();
     }
     let app = state(cx, dir.path(), lib.clone());
-    let (view, visual) = mount_in_shell(app.clone(), cx);
+    let (main, visual) = crate::ui::u56_tests::root_shell(&app, cx);
+    crate::ui::kit::resize(visual, 1280., 900.);
+    let view = main.read_with(visual, |main, _| main.actions_surface().view().clone());
+    app.update(visual, |s, cx| s.navigate(Route::Today, cx));
+    visual.run_until_parked();
+    click(visual, "today-action-meeting-0", gpui::Role::Button);
+    main.read_with(visual, |main, cx| {
+        assert_eq!(app.read(cx).route(), &Route::meeting(meeting.clone()));
+        let tab = main.meeting_view().unwrap().read(cx).tab();
+        assert_eq!(tab, crate::views::meeting::MeetingTab::Transcript);
+    });
     app.update(visual, |s, cx| s.navigate(Route::Today, cx));
     visual.run_until_parked();
     click(visual, "today-action-done-0", gpui::Role::CheckBox);
@@ -1982,7 +2159,7 @@ fn an_exact_due_date_is_chosen_cleared_and_kept_from_the_keyboard(cx: &mut TestA
     start_from(visual, CopyKey::ActionsThisWeek);
     keys(visual, &["enter", "down", "down", "down", "enter"]);
     keys(visual, &["right", "right", "right", "right", "enter"]);
-    let thursday = data::week_end(today) + chrono::Days::new(4);
+    let thursday = broscribe_core::index::week_end(today) + chrono::Days::new(4);
     assert!(!calendar_open(visual));
     click(visual, "action-save", gpui::Role::Button);
     let saved = items(&lib).pop().unwrap();
@@ -2203,8 +2380,11 @@ fn a_profile_completes_its_actions_and_opens_their_meeting_and_the_filtered_list
     assert_eq!(open(), 2);
     assert!(crate::ui::kit::tab_to(visual, "Synthetic trial"));
     press(visual, "enter");
-    app.read_with(visual, |s, _| {
-        assert_eq!(s.route(), &Route::meeting(first.clone()))
+    shell.read_with(visual, |shell, cx| {
+        assert_eq!(app.read(cx).route(), &Route::meeting(first.clone()));
+        // At the line the action points to, not on the summary.
+        let tab = shell.meeting_view().unwrap().read(cx).tab();
+        assert_eq!(tab, crate::views::meeting::MeetingTab::Transcript);
     });
     app.update(visual, |s, cx| s.navigate(profile, cx));
     visual.run_until_parked();

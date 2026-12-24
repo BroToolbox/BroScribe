@@ -19,7 +19,7 @@ use broscribe_core::schema::{
     Track, TrackRole,
 };
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
-use broscribe_core::{cleanup, index::Index, ops};
+use broscribe_core::{cleanup, fold, index::Index, ops};
 use broscribe_dsp::{
     DuplicateConfig, EchoConfig, EchoHandling, EchoReport, MicDecision, MicSegment, Setup,
     SystemSegment,
@@ -1376,10 +1376,8 @@ fn publish_pass(
                 .name
                 .clone()
                 .or_else(|| known.map(|p| p.name.clone())),
-            email: participant
-                .email
-                .clone()
-                .or_else(|| known.and_then(|p| p.emails.first().cloned())),
+            // Only a calendar gives a row an address; theirs is in the profile.
+            email: None,
             person_id: Some(person_id),
             is_self: known.is_some_and(|p| p.is_self),
             evidence: vec!["user".into()],
@@ -1496,6 +1494,70 @@ fn publish_pass(
             } else {
                 participant.is_self = false;
                 participant.person_id = None;
+                participant.email = None;
+            }
+        }
+        // The calendar snapshot still has the address of someone forgotten
+        // since the start, whose name can be linked to a namesake now, also on
+        // a row that has another name of that namesake.
+        let people = tx.people_lookup()?;
+        let invited = calendar.map_or(&[][..], |events| &events[0].attendees);
+        // A damaged list waits in Activity, but the recording is saved.
+        let leaving = ops::people_leaving(tx.library()).unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "The pending removal list couldn't be read. Saving the recording without it."
+            );
+            Default::default()
+        });
+        for participant in &mut meeting.participants {
+            if participant.person_id.is_none() && participant.email.is_none() {
+                continue;
+            }
+            // Without its mark nobody knows, and the recording is saved.
+            let forgotten = |address, name| {
+                let since = meeting.started_at;
+                ops::person_forgotten_since(tx.library(), &leaving, since, address, name)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(
+                            code = error.code(),
+                            "A forget mark couldn't be read. Saving the recording without the address or link it may be about."
+                        );
+                        true
+                    })
+            };
+            let address = participant.email.as_deref();
+            let same = |email: &String| address.is_some_and(|a| fold(email) == fold(a));
+            let linked = participant.person_id.as_ref().and_then(|id| people.get(id));
+            let by_name = !linked.is_some_and(|person| person.emails.iter().any(same));
+            let own_name = participant.name.as_deref().filter(|_| by_name);
+            let guests = invited
+                .iter()
+                .filter(|a| a.email.as_ref().is_some_and(same));
+            let names = guests.map(|a| a.name.as_deref().filter(|_| by_name));
+            let mut address_gone = false;
+            if address.is_some() {
+                for name in names
+                    .chain([own_name])
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    address_gone |= forgotten(address, name);
+                }
+            }
+            // Unless the user chose that person, or is that person.
+            let only = |kinds: &[&str]| {
+                let mut evidence = participant.evidence.iter();
+                evidence.all(|e| kinds.contains(&e.as_str()))
+            };
+            let link_gone = by_name
+                && !participant.is_self
+                && (address_gone && only(&["calendar"])
+                    || only(&["calendar", "roster"]) && forgotten(None, own_name));
+            if address_gone {
+                participant.email = None;
+            }
+            if link_gone {
+                participant.person_id = None;
             }
         }
         // The user's latest title for the session, read under the lock that
@@ -1514,7 +1576,6 @@ fn publish_pass(
         // at start, so a tag removed while inference ran stays removed (in
         // `tags_removed`, which later passes keep). Only tags of the
         // session are touched; tags set on the meeting itself stay.
-        let fold = |t: &str| t.trim().to_lowercase();
         for tag in &manifest.meta.tags {
             if !current_journal
                 .meta
@@ -3030,6 +3091,11 @@ fn link_calendar_attendees(meeting: &mut Meeting, people: &[schema::Person], rem
         {
             let merged = meeting.participants.remove(i);
             let target = &mut meeting.participants[if at > i { at - 1 } else { at }];
+            target.is_self |= merged.is_self;
+            // From here on the row has the address the calendar gave, or none.
+            if target.email.is_none() || !target.evidence.iter().any(|e| e == "calendar") {
+                target.email = merged.email;
+            }
             for evidence in merged.evidence {
                 if !target.evidence.contains(&evidence) {
                     target.evidence.push(evidence);
@@ -3444,6 +3510,7 @@ mod tests {
             google: Some(GOOGLE_AUTHORITY),
             remote: None,
             ical_uid: Some("synthetic-occurrence".into()),
+            series_id: None,
             occurrence_id: Some(at.to_rfc3339()),
             attendees: vec![broscribe_integrations::Attendee {
                 name: Some("Casey Example".into()),
@@ -3763,6 +3830,7 @@ mod tests {
             google: None,
             remote: None,
             ical_uid: None,
+            series_id: None,
             occurrence_id: None,
         }
     }
@@ -4749,6 +4817,372 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_row_holds_the_address_of_an_invitation_or_none() {
+        let mut ada = Person::new(broscribe_core::PersonId::parse("p-a1a1a1").unwrap(), "Ada");
+        ada.emails = vec!["ada@home.invalid".into(), "ada@work.invalid".into()];
+        let row = |evidence: &str, email: Option<&str>| schema::Participant {
+            name: Some("Ada".into()),
+            email: email.map(Into::into),
+            person_id: (evidence != "calendar").then(|| ada.id.clone()),
+            evidence: vec![evidence.into()],
+            ..Default::default()
+        };
+        let joined = |rows: Vec<schema::Participant>| {
+            let id = broscribe_core::MeetingId::parse("m-a1a1a1").unwrap();
+            let mut meeting = Meeting::new(id, schema::Source::Recording, schema::now());
+            meeting.participants = rows;
+            link_calendar_attendees(&mut meeting, std::slice::from_ref(&ada), &[]);
+            assert_eq!(meeting.participants.len(), 1, "{:?}", meeting.participants);
+            meeting.participants.remove(0)
+        };
+        let work = || row("calendar", Some("ada@work.invalid"));
+        let home = row("calendar", Some("ada@home.invalid"));
+        for evidence in ["user", "roster"] {
+            let app = || row(evidence, Some("ada@home.invalid"));
+            let first = joined(vec![app(), work(), home.clone()]);
+            assert_eq!(first.email.as_deref(), Some("ada@work.invalid"));
+            // The calendar gave a name only.
+            assert_eq!(joined(vec![app(), row("calendar", None)]).email, None);
+        }
+    }
+
+    #[test]
+    fn a_row_joined_by_the_users_own_invitation_is_the_users() {
+        // Invited at an address that is not in the profile.
+        let ada = Person::new(broscribe_core::PersonId::parse("p-a1a1a1").unwrap(), "Ada");
+        let id = broscribe_core::MeetingId::parse("m-a1a1a1").unwrap();
+        let mut meeting = Meeting::new(id, schema::Source::Recording, schema::now());
+        meeting.participants = vec![
+            schema::Participant {
+                person_id: Some(ada.id.clone()),
+                evidence: vec!["user".into()],
+                ..Default::default()
+            },
+            schema::Participant {
+                name: Some("Ada".into()),
+                email: Some("ada@work.invalid".into()),
+                is_self: true,
+                evidence: vec!["calendar".into()],
+                ..Default::default()
+            },
+        ];
+        link_calendar_attendees(&mut meeting, std::slice::from_ref(&ada), &[]);
+        assert_eq!(meeting.participants.len(), 1);
+        assert!(meeting.participants[0].is_self);
+    }
+
+    #[test]
+    fn record_copies_no_address_of_a_profile_into_the_meeting() {
+        let mut fixture = Fixture::new();
+        let mut casey = Person::new(fixture.lib.new_person_id(), "Casey Example");
+        casey.emails = vec!["casey@example.invalid".into()];
+        fixture.lib.write(|tx| tx.save_person(&casey)).unwrap();
+        let meeting = record_with_snapshot(
+            &mut fixture,
+            meta(None, false),
+            &[&casey.id],
+            &[],
+            &NoQuery,
+            |at| {
+                let named = vec![attendee("Casey Example", None)];
+                vec![google_event(
+                    "Synthetic planning",
+                    at,
+                    Some(GOOGLE_AUTHORITY),
+                    named,
+                )]
+            },
+        );
+        let [row] = &meeting.participants[..] else {
+            panic!("one person: {:?}", meeting.participants)
+        };
+        assert_eq!(row.person_id.as_ref(), Some(&casey.id));
+        assert_eq!(
+            (row.email.as_deref(), &row.evidence[..]),
+            (None, &["user".into(), "calendar".into()][..])
+        );
+        // The rendered record shows the one the profile has now.
+        let dir = fixture.lib.meeting_dir(&meeting.id).unwrap();
+        let shown = std::fs::read_to_string(dir.join("meeting.md")).unwrap();
+        assert!(shown.contains("casey@example.invalid"), "{shown}");
+    }
+
+    /// The addresses a finished recording keeps: the same in the meeting, the
+    /// index and the Follow-up drafts.
+    fn kept_addresses(lib: &Library, meeting: &Meeting) -> Vec<String> {
+        let rows = meeting.participants.iter();
+        let kept: Vec<String> = rows.filter_map(|p| p.email.clone()).collect();
+        let index = Index::open_readonly(lib.root()).unwrap();
+        for domain in ["one.invalid", "two.invalid", "three.invalid"] {
+            let query = broscribe_core::index::SearchQuery {
+                text: Some(domain.into()),
+                ..Default::default()
+            };
+            let found = index.search_meetings(&query).unwrap().len();
+            let expected = kept.iter().filter(|a| a.ends_with(domain)).count();
+            assert_eq!(found, expected, "{domain}");
+        }
+        let offered = broscribe_core::follow_up::FollowUp::participant_addresses(lib, meeting);
+        assert_eq!(offered.unwrap(), kept);
+        kept
+    }
+
+    fn save_people(lib: &Library, people: &[&Person]) {
+        ops::with_index(lib, |tx, index| {
+            for person in people {
+                tx.save_person(person)?;
+                index.upsert_person(tx, person)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The calendar snapshot of the session still has both addresses.
+    #[test]
+    fn record_final_pass_never_brings_back_the_address_of_a_forgotten_guest() {
+        for voice_only in [true, false] {
+            let mut fixture = Fixture::new();
+            let mut sam = Person::new(fixture.lib.new_person_id(), "Sam Example");
+            sam.emails = vec!["sam@one.invalid".into()];
+            // Known only by a typed name.
+            let kim = Person::new(fixture.lib.new_person_id(), "Kim Example");
+            let lib = fixture.lib.clone();
+            save_people(&lib, &[&sam, &kim]);
+            let meeting =
+                record_with_snapshot(&mut fixture, meta(None, false), &[], &[], &NoQuery, |at| {
+                    ops::with_index(&lib, |tx, index| {
+                        for person in [&sam, &kim] {
+                            if voice_only {
+                                ops::forget_voice(tx, index, person.id.as_str())?;
+                            } else {
+                                ops::forget_person(tx, index, person.id.as_str())?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    let guests = vec![
+                        attendee("Sam Example", Some("sam@one.invalid")),
+                        attendee("Kim Example", Some("kim@two.invalid")),
+                        attendee("Riley Example", Some("riley@three.invalid")),
+                    ];
+                    let google = Some(GOOGLE_AUTHORITY);
+                    vec![google_event("Synthetic planning", at, google, guests)]
+                });
+            let all = ["sam@one.invalid", "kim@two.invalid", "riley@three.invalid"];
+            let expected = if voice_only { &all[..] } else { &all[2..] };
+            assert_eq!(kept_addresses(&lib, &meeting), expected);
+        }
+    }
+
+    #[test]
+    fn record_final_pass_gives_no_namesake_the_invitation_of_a_forgotten_person() {
+        // The namesake can also be there under another name. The app can also
+        // list the forgotten person, invited with an address or not.
+        let address = Some("kim@two.invalid");
+        for (roster, address) in [
+            (None, address),
+            (Some("Kim B"), address),
+            (Some("Kim Example"), address),
+            (Some("Kim Example"), None),
+        ] {
+            let mut fixture = Fixture::new();
+            let lib = fixture.lib.clone();
+            // Neither profile has an address: the invitation is linked by name.
+            let mut kims = ["p-000001", "p-000002"]
+                .map(|id| Person::new(broscribe_core::PersonId::parse(id).unwrap(), "Kim Example"));
+            kims[1].aliases.push("Kim B".into());
+            save_people(&lib, &[&kims[0], &kims[1]]);
+            let prepare = |dir: &std::path::Path, at| {
+                let guests = vec![attendee("Kim Example", address)];
+                let google = Some(GOOGLE_AUTHORITY);
+                let events = vec![google_event("Synthetic planning", at, google, guests)];
+                let calendar = broscribe_integrations::CalendarCache { events };
+                let path = dir.join("calendar.json");
+                broscribe_core::fsutil::write_json_atomic(&path, &calendar).unwrap();
+                prove(&path);
+                let member = |name: &str| broscribe_readers::RosterMember {
+                    name: name.into(),
+                    email: None,
+                    is_self: false,
+                };
+                let roster = broscribe_readers::RosterEvent {
+                    observed_s: 1.0,
+                    members: roster.map(member).into_iter().collect(),
+                };
+                let path = dir.join("roster.json");
+                broscribe_core::fsutil::write_json_atomic(&path, &roster).unwrap();
+                prove(&path);
+            };
+            let read = |id: &MeetingId| {
+                let meeting = lib.load_meeting(id).unwrap();
+                let kept = kept_addresses(&lib, &meeting);
+                let rows = meeting.participants.into_iter();
+                let rows: Vec<_> = rows.map(|p| (p.name.unwrap(), p.person_id)).collect();
+                (rows, kept)
+            };
+            let there = roster.filter(|name| *name == "Kim B");
+            let there = there.map(|name| (name.to_owned(), Some(kims[1].id.clone())));
+            let guest = |id: Option<&Person>| ("Kim Example".to_owned(), id.map(|p| p.id.clone()));
+            let invited = Vec::from_iter(address.map(String::from));
+            let id = record_passes(&mut fixture, prepare, |_, id| {
+                let mut rows = Vec::from_iter(there.clone());
+                rows.push(guest(Some(&kims[0])));
+                assert_eq!(read(id), (rows, invited));
+                ops::with_index(&lib, |tx, index| {
+                    ops::forget_person(tx, index, kims[0].id.as_str())
+                })
+                .unwrap();
+            });
+            let rows = vec![there.unwrap_or_else(|| guest(None))];
+            assert_eq!(read(&id), (rows, vec![]), "{roster:?} {address:?}");
+        }
+    }
+
+    #[test]
+    fn record_saves_the_recording_when_a_forget_mark_cannot_be_read() {
+        let mut fixture = Fixture::new();
+        let lib = fixture.lib.clone();
+        let kim = Person::new(lib.new_person_id(), "Kim Example");
+        save_people(&lib, &[&kim]);
+        let prepare = |dir: &std::path::Path, at| {
+            let guests = vec![attendee("Lee Example", Some("lee@two.invalid"))];
+            let google = Some(GOOGLE_AUTHORITY);
+            let events = vec![google_event("Synthetic planning", at, google, guests)];
+            let calendar = broscribe_integrations::CalendarCache { events };
+            let path = dir.join("calendar.json");
+            broscribe_core::fsutil::write_json_atomic(&path, &calendar).unwrap();
+            prove(&path);
+            let member = |name: &str| broscribe_readers::RosterMember {
+                name: name.into(),
+                email: None,
+                is_self: false,
+            };
+            let roster = broscribe_readers::RosterEvent {
+                observed_s: 1.0,
+                members: vec![member("Kim Example"), member("Riley Example")],
+            };
+            let path = dir.join("roster.json");
+            broscribe_core::fsutil::write_json_atomic(&path, &roster).unwrap();
+            prove(&path);
+        };
+        let rows = |id: &MeetingId| {
+            let rows = lib.load_meeting(id).unwrap().participants.into_iter();
+            rows.map(|p| (p.name.unwrap(), p.person_id, p.email))
+                .collect::<Vec<_>>()
+        };
+        let row = |name: &str, person: Option<&Person>, email: Option<&str>| {
+            let person = person.map(|p| p.id.clone());
+            (name.to_owned(), person, email.map(String::from))
+        };
+        let id = record_passes(&mut fixture, prepare, |_, id| {
+            let before = [
+                row("Kim Example", Some(&kim), None),
+                row("Riley Example", None, None),
+                row("Lee Example", None, Some("lee@two.invalid")),
+            ];
+            assert_eq!(rows(id), before);
+            for name in ["kim example", "riley example", "lee example"] {
+                let mark = &schema::sha256_hex(name.as_bytes())[..16];
+                let mark = lib.root().join(ops::FORGOTTEN_DIR).join(mark);
+                std::fs::create_dir_all(mark).unwrap();
+            }
+        });
+        let after = ["Kim Example", "Riley Example", "Lee Example"];
+        assert_eq!(rows(&id), after.map(|name| row(name, None, None)));
+    }
+
+    /// [`NoQuery`] until the check before the final commit, when this runs.
+    struct BeforeCommit<F>(std::sync::atomic::AtomicU32, F);
+    impl<F: Fn() + Send + Sync> CalendarAuthority for BeforeCommit<F> {
+        fn active_generation(&self, provider: CalendarProvider) -> Result<Option<u64>> {
+            NoQuery.active_generation(provider)
+        }
+        fn remote_authority(
+            &self,
+            account: &broscribe_core::calendar::AccountRef,
+        ) -> Result<Option<broscribe_core::calendar::AccountAuthority>> {
+            NoQuery.remote_authority(account)
+        }
+        fn google_authority(
+            &self,
+        ) -> Result<Option<broscribe_core::calendar::GoogleCalendarStamp>> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                self.1();
+            }
+            NoQuery.google_authority()
+        }
+    }
+
+    /// Their marks do not name an address that left the profile before.
+    #[test]
+    fn record_drops_the_invitation_of_a_person_who_goes_while_it_runs() {
+        let mut fixture = Fixture::new();
+        let lib = fixture.lib.clone();
+        let mut sam = Person::new(fixture.lib.new_person_id(), "Sam Example");
+        sam.emails = vec!["sam@one.invalid".into()];
+        save_people(&lib, &[&sam]);
+        let gone = BeforeCommit(Default::default(), || {
+            let mut sam = sam.clone();
+            sam.emails.clear();
+            save_people(&lib, &[&sam]);
+            ops::with_index(&lib, |tx, index| {
+                ops::forget_person(tx, index, sam.id.as_str())
+            })
+            .unwrap();
+        });
+        let meeting =
+            record_with_snapshot(&mut fixture, meta(None, false), &[], &[], &gone, |at| {
+                let guests = vec![attendee("S. at work", Some("sam@one.invalid"))];
+                let google = Some(GOOGLE_AUTHORITY);
+                vec![google_event("Synthetic planning", at, google, guests)]
+            });
+        assert_eq!(
+            gone.0.into_inner(),
+            2,
+            "once before the analysis, once after"
+        );
+        assert!(lib.list_people().unwrap().is_empty());
+        assert_eq!(kept_addresses(&lib, &meeting), [""; 0]);
+    }
+
+    /// The profile it was merged into had no address when the pass began.
+    #[test]
+    fn record_keeps_the_invitation_of_a_person_merged_while_it_runs() {
+        let mut fixture = Fixture::new();
+        let lib = fixture.lib.clone();
+        let mut kims = ["p-000001", "p-000002", "p-000003"]
+            .map(|id| Person::new(broscribe_core::PersonId::parse(id).unwrap(), "Kim Example"));
+        kims[0].emails = vec!["kim@two.invalid".into()];
+        let [source, keep, namesake] = &kims;
+        save_people(&lib, &[source, keep, namesake]);
+        let merged = BeforeCommit(Default::default(), || {
+            let pair = ops::PersonPair::new(source.id.clone(), keep.id.clone());
+            let request = ops::MergePeople {
+                source: source.id.clone(),
+                keep: keep.id.clone(),
+                revision: ops::preview_person_merge(&lib, &pair, "synthetic")
+                    .unwrap()
+                    .revision,
+            };
+            ops::with_index(&lib, |tx, index| {
+                ops::merge_people(tx, index, &request, "synthetic", None)?;
+                ops::forget_person(tx, index, namesake.id.as_str())
+            })
+            .unwrap();
+        });
+        let meeting =
+            record_with_snapshot(&mut fixture, meta(None, false), &[], &[], &merged, |at| {
+                let guests = vec![attendee("Kim Example", Some("kim@two.invalid"))];
+                let google = Some(GOOGLE_AUTHORITY);
+                vec![google_event("Synthetic planning", at, google, guests)]
+            });
+        assert_eq!(meeting.participants[0].person_id.as_ref(), Some(&keep.id));
+        assert_eq!(kept_addresses(&lib, &meeting), ["kim@two.invalid"]);
     }
 
     #[test]
@@ -5868,10 +6302,38 @@ mod tests {
         );
     }
 
-    /// A provisional pass, then `between`, then the final pass of a session
-    /// whose journal captions (no roster) name the system voice "Alex
-    /// Example"; returns the meeting both passes published.
+    /// [`record_passes`] of a session whose journal captions (no roster) name
+    /// the system voice "Alex Example".
     fn record_caption_passes(fixture: &mut Fixture, between: impl FnOnce(&Fixture)) -> MeetingId {
+        let captions = |dir: &std::path::Path, _| {
+            let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
+                caption_id: "synthetic-caption".into(),
+                revision: 1,
+                speaker_name: "Alex Example".into(),
+                is_self: false,
+                text: "alpha beta gamma delta epsilon".into(),
+                observed_s: 1.9,
+                start_s: 0.0,
+                end_s: 2.0,
+            });
+            std::fs::write(
+                dir.join("captions.jsonl"),
+                format!("{}\n", serde_json::to_string(&event).unwrap()),
+            )
+            .unwrap();
+            prove(&dir.join("captions.jsonl"));
+        };
+        record_passes(fixture, captions, |fixture, _| between(fixture))
+    }
+
+    /// A provisional pass, then `between`, then the final pass of a session
+    /// with the files `prepare` writes, given its folder and start; returns
+    /// the meeting both passes published.
+    fn record_passes(
+        fixture: &mut Fixture,
+        prepare: impl FnOnce(&std::path::Path, chrono::DateTime<chrono::Utc>),
+        between: impl FnOnce(&Fixture, &MeetingId),
+    ) -> MeetingId {
         fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
         let mut writer = writer(fixture);
         let audio = speech(2.0, -18.0, 6);
@@ -5879,22 +6341,7 @@ mod tests {
             writer.append(track, 0, &audio).unwrap();
         }
         let dir = writer.dir().to_owned();
-        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
-            revision: 1,
-            speaker_name: "Alex Example".into(),
-            is_self: false,
-            text: "alpha beta gamma delta epsilon".into(),
-            observed_s: 1.9,
-            start_s: 0.0,
-            end_s: 2.0,
-        });
-        std::fs::write(
-            dir.join("captions.jsonl"),
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        )
-        .unwrap();
-        prove(&dir.join("captions.jsonl"));
+        prepare(&dir, writer.manifest().started_at);
         let cutoff = writer.cutoff();
         let input = RecordInput {
             session_id: "synthetic-session".into(),
@@ -5920,7 +6367,7 @@ mod tests {
         )
         .unwrap();
         lease.release(&fixture.lib).unwrap();
-        between(fixture);
+        between(fixture, &provisional);
         writer.finish(2_000_000_000, "user").unwrap();
         let input = RecordInput {
             cutoff: None,

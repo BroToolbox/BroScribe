@@ -671,6 +671,10 @@ struct ConfirmedOrigin {
 #[derive(Clone, Debug, Default)]
 pub struct PeopleSamples {
     people: Vec<PersonSamples>,
+    /// Precomputed `f64` L2 norms parallel to each person's confirmed samples.
+    confirmed_norms: Vec<Vec<f64>>,
+    /// Precomputed `f64` L2 norms parallel to each person's weak samples.
+    weak_norms: Vec<Vec<f64>>,
     /// Per person, parallel to weak samples: source meeting for Auto/Captions.
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
     confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
@@ -694,29 +698,41 @@ impl PeopleSamples {
                 confirmed: Vec::new(),
                 weak: Vec::new(),
             };
+            let mut confirmed_norms = Vec::new();
+            let mut weak_norms = Vec::new();
             let mut confirmed_origin = Vec::new();
             let mut weak_meeting = Vec::new();
             let mut weak_auto_meeting = Vec::new();
-            for (sample, source) in person.confirmed.iter().zip(&self.confirmed_origin[i]) {
+            for ((sample, &norm), source) in person
+                .confirmed
+                .iter()
+                .zip(&self.confirmed_norms[i])
+                .zip(&self.confirmed_origin[i])
+            {
                 if source.meeting.as_ref() != Some(meeting) {
                     samples.confirmed.push(sample.clone());
+                    confirmed_norms.push(norm);
                     confirmed_origin.push(source.clone());
                 }
             }
-            for ((sample, source), automatic) in person
+            for (((sample, &norm), source), automatic) in person
                 .weak
                 .iter()
+                .zip(&self.weak_norms[i])
                 .zip(&self.weak_meeting[i])
                 .zip(&self.weak_auto_meeting[i])
             {
                 if source.as_ref() != Some(meeting) {
                     samples.weak.push(sample.clone());
+                    weak_norms.push(norm);
                     weak_meeting.push(source.clone());
                     weak_auto_meeting.push(automatic.clone());
                 }
             }
             if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
                 out.people.push(samples);
+                out.confirmed_norms.push(confirmed_norms);
+                out.weak_norms.push(weak_norms);
                 out.confirmed_origin.push(confirmed_origin);
                 out.weak_meeting.push(weak_meeting);
                 out.weak_auto_meeting.push(weak_auto_meeting);
@@ -786,6 +802,8 @@ impl PeopleSamples {
             .enumerate()
             .map(move |(i, person)| FilteredPersonSamples {
                 person,
+                confirmed_norms: &self.confirmed_norms[i],
+                weak_norms: &self.weak_norms[i],
                 confirmed_origin: &self.confirmed_origin[i],
                 weak_meeting: &self.weak_meeting[i],
                 weak_auto_meeting: &self.weak_auto_meeting[i],
@@ -803,6 +821,8 @@ enum SampleFilter<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct FilteredPersonSamples<'a> {
     person: &'a PersonSamples,
+    confirmed_norms: &'a [f64],
+    weak_norms: &'a [f64],
     confirmed_origin: &'a [ConfirmedOrigin],
     weak_meeting: &'a [Option<MeetingId>],
     weak_auto_meeting: &'a [Option<MeetingId>],
@@ -814,11 +834,12 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
         &self.person.person_id
     }
 
-    fn confirmed(&self) -> impl Iterator<Item = &[f32]> {
+    fn confirmed(&self) -> impl Iterator<Item = (&[f32], f64)> {
         let filter = self.filter;
         self.person
             .confirmed
             .iter()
+            .zip(self.confirmed_norms)
             .zip(self.confirmed_origin)
             .filter(move |(_, source)| match filter {
                 SampleFilter::ForMeeting(meeting) => {
@@ -829,10 +850,10 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
                     .as_ref()
                     .is_none_or(|id| !excluded.contains(id)),
             })
-            .map(|(vector, _)| vector.as_slice())
+            .map(|((vector, &norm), _)| (vector.as_slice(), norm))
     }
 
-    fn weak(&self) -> impl Iterator<Item = &[f32]> {
+    fn weak(&self) -> impl Iterator<Item = (&[f32], f64)> {
         let filter = self.filter;
         let origins = match filter {
             SampleFilter::ForMeeting(_) => self.weak_auto_meeting,
@@ -841,6 +862,7 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
         self.person
             .weak
             .iter()
+            .zip(self.weak_norms)
             .zip(origins)
             .filter(move |(_, source)| match filter {
                 SampleFilter::ForMeeting(meeting) => source.as_ref() != Some(meeting),
@@ -848,7 +870,7 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
                     source.as_ref().is_none_or(|id| !excluded.contains(id))
                 }
             })
-            .map(|(vector, _)| vector.as_slice())
+            .map(|((vector, &norm), _)| (vector.as_slice(), norm))
     }
 }
 
@@ -1115,6 +1137,8 @@ fn load_person_samples_inner(
             confirmed: Vec::new(),
             weak: Vec::new(),
         };
+        let mut confirmed_norms = Vec::new();
+        let mut weak_norms = Vec::new();
         let mut auto_meeting = Vec::new();
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
@@ -1133,9 +1157,11 @@ fn load_person_samples_inner(
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
                 continue;
             };
+            let norm = identity::norm_sq_f64(&v).sqrt();
             match vp.strength {
                 Strength::Confirmed => {
                     samples.confirmed.push(v);
+                    confirmed_norms.push(norm);
                     confirmed_origin.push(ConfirmedOrigin {
                         meeting: vp.source.meeting_id.clone(),
                         from_line: vp.source.line.is_some(),
@@ -1143,6 +1169,7 @@ fn load_person_samples_inner(
                 }
                 Strength::Weak => {
                     samples.weak.push(v);
+                    weak_norms.push(norm);
                     weak_meeting.push(vp.source.meeting_id.clone());
                     auto_meeting.push(
                         matches!(
@@ -1159,6 +1186,8 @@ fn load_person_samples_inner(
         }
         if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
             out.people.push(samples);
+            out.confirmed_norms.push(confirmed_norms);
+            out.weak_norms.push(weak_norms);
             out.weak_auto_meeting.push(auto_meeting);
             out.confirmed_origin.push(confirmed_origin);
             out.weak_meeting.push(weak_meeting);
@@ -5029,6 +5058,13 @@ fn forget_subject(
 /// [`Library::list_people`] skips it.
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
+/// Ends every mark but the ID's when only a voice was forgotten, which says
+/// nothing about an address.
+const VOICE_ONLY: &str = "voice";
+/// After [`VOICE_ONLY`]: when a person known by that key was forgotten, from
+/// the mark this one replaced.
+const PERSON_BEFORE: &str = "person:";
+
 pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
     root.join(FORGOTTEN_DIR).join(key_digest(key))
 }
@@ -5093,12 +5129,41 @@ fn pending_scrub(root: &Path, id: &PersonId) -> Result<(BTreeSet<String>, bool)>
 /// When a person known by `key` (ID, e-mail, name, alias or `self`; folded)
 /// was last forgotten; `None` when never (or the tombstone is unreadable).
 pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<FixedOffset>>> {
-    let path = tombstone_path(lib.root(), key);
-    match fs::read_to_string(&path) {
-        Ok(s) => Ok(DateTime::parse_from_rfc3339(s.split_whitespace().next().unwrap_or("")).ok()),
+    let mark = read_mark(&tombstone_path(lib.root(), key))?;
+    Ok(mark.as_deref().and_then(mark_time))
+}
+
+fn read_mark(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(mark) => Ok(Some(mark)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io_at(&path, e)),
+        Err(e) => Err(Error::io_at(path, e)),
     }
+}
+
+fn mark_time(mark: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(mark.split_whitespace().next()?).ok()
+}
+
+/// When the mark at `path` says a person was forgotten, not only a voice. An
+/// old mark from before `since` is not told apart.
+fn person_forgotten_at(
+    lib: &Library,
+    path: &Path,
+    since: Option<DateTime<FixedOffset>>,
+) -> Result<Option<DateTime<FixedOffset>>> {
+    let Some(mark) = read_mark(path)? else {
+        return Ok(None);
+    };
+    let mut tokens = mark.split_whitespace();
+    if let Some(at) = tokens.find_map(|token| token.strip_prefix(PERSON_BEFORE)) {
+        return Ok(mark_time(at));
+    }
+    let at = mark_time(&mark);
+    let mut tokens = mark.split_whitespace();
+    let voice =
+        tokens.any(|token| token == VOICE_ONLY) || at >= since && is_old_voice_mark(lib, &mark)?;
+    Ok(at.filter(|_| !voice))
 }
 
 /// When a person whose name or alias reads as `name` under caption
@@ -5106,16 +5171,84 @@ pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<Fixed
 /// accents) was last forgotten.
 pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime<FixedOffset>>> {
     let mut latest = None;
-    // The literal and normalised keys also match tombstones that predate
-    // the folded name keys.
-    for key in [
-        fold(name),
-        fold(&names::normalize_name(name)),
-        names::folded_name(name),
-    ] {
+    for key in name_keys(name) {
         latest = latest.max(forgotten_since(lib, &key)?);
     }
     Ok(latest)
+}
+
+/// The literal and normalised keys also match tombstones that predate the
+/// folded name keys.
+fn name_keys(name: &str) -> [String; 3] {
+    [
+        fold(name),
+        fold(&names::normalize_name(name)),
+        names::folded_name(name),
+    ]
+}
+
+/// The people an unfinished Forget person is removing, each with the marks it
+/// may not have written yet. An error when nothing says who that person is.
+pub fn people_leaving(lib: &Library) -> Result<BTreeMap<PersonId, BTreeSet<String>>> {
+    let mut leaving = BTreeMap::new();
+    for entry in crate::cleanup::pending_entries(lib.root())? {
+        if let crate::cleanup::Target::Person(id) = entry.target {
+            let digests = pending_scrub(lib.root(), &id)?.0;
+            let person = match lib.load_person(&id) {
+                Ok(person) => Some(person),
+                Err(_) if !digests.is_empty() => None,
+                // A started removal writes every mark before the profile goes.
+                Err(Error::NotFound(_)) if !entry.untouched => None,
+                Err(error) => return Err(error),
+            };
+            let mut keys = HintKeys::new(&id, person.as_ref());
+            keys.digests = digests;
+            leaving.insert(id, keys.tombstone_digests());
+        }
+    }
+    Ok(leaving)
+}
+
+/// Whether the person with this `address`, or this `name`, was forgotten after
+/// `since` or is one of the [`people_leaving`]. Forgetting only a voice does
+/// not count.
+pub fn person_forgotten_since(
+    lib: &Library,
+    leaving: &BTreeMap<PersonId, BTreeSet<String>>,
+    since: DateTime<FixedOffset>,
+    address: Option<&str>,
+    name: Option<&str>,
+) -> Result<bool> {
+    let names = name.map(name_keys).into_iter().flatten();
+    let keys: BTreeSet<_> = address.map(fold).into_iter().chain(names).collect();
+    for key in keys {
+        let (path, since) = (tombstone_path(lib.root(), &key), Some(since));
+        if leaving
+            .values()
+            .any(|marks| marks.contains(&key_digest(&key)))
+            || person_forgotten_at(lib, &path, since)? >= since
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `mark`, from a version that did not write [`VOICE_ONLY`], is from
+/// forgetting only a voice: the profile it was for is still here.
+fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
+    // All marks of one forget have its time and nonce.
+    fn forget(mark: &str) -> impl Iterator<Item = &str> {
+        let tokens = mark.split_whitespace();
+        tokens.take_while(|token| !token.starts_with(SCRUB_PENDING))
+    }
+    for person in lib.list_people()? {
+        let own = read_mark(&tombstone_path(lib.root(), person.id.as_str()))?;
+        if own.is_some_and(|own| forget(&own).eq(forget(mark))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Writes the person ID's tombstone before removing the profile and
@@ -5142,18 +5275,17 @@ fn prepare_tombstone(root: &Path, keys: &HintKeys) -> Result<String> {
 }
 
 /// Finish the other tombstones using the saved digests even when the profile
-/// was removed by an earlier attempt.
-fn write_tombstones(root: &Path, keys: &HintKeys, at: &str) -> Result<()> {
+/// was removed by an earlier attempt. `notes` ends the mark of a digest.
+fn write_tombstones(
+    root: &Path,
+    keys: &HintKeys,
+    at: &str,
+    notes: &BTreeMap<String, String>,
+) -> Result<()> {
     let dir = root.join(FORGOTTEN_DIR);
-    let id_digest = key_digest(&keys.id);
-    let line = format!("{at}\n");
-    for digest in keys.tombstone_digests() {
-        if digest != id_digest {
-            fsutil::write_atomic(&dir.join(digest), line.as_bytes())?;
-        }
-    }
-    if keys.is_self {
-        fsutil::write_atomic(&tombstone_path(root, "self"), line.as_bytes())?;
+    for digest in keys.other_marks() {
+        let note = notes.get(&digest).map_or("", String::as_str);
+        fsutil::write_atomic(&dir.join(digest), format!("{at}{note}\n").as_bytes())?;
     }
     Ok(())
 }
@@ -5237,6 +5369,9 @@ struct ForgetPlan {
     models: BTreeSet<String>,
     voiceprints: bool,
     folder: bool,
+    /// What still identifies the person, from the profile and an earlier
+    /// attempt's tombstone, for the plan and every record rewrite.
+    keys: HintKeys,
 }
 
 fn plan_forget(
@@ -5300,6 +5435,14 @@ fn plan_forget(
     {
         removal.doubt(&profile, Doubt::RestoreProfile);
     }
+    let mut keys = HintKeys::new(id, person);
+    match pending_scrub(lib.root(), id) {
+        Ok((digests, was_self)) => {
+            keys.digests = digests;
+            keys.is_self |= was_self;
+        }
+        Err(error) => removal.failed(&error, &lib.root().join(FORGOTTEN_DIR)),
+    }
     let meeting_dirs = lib.list_meeting_dirs()?;
     let scan_one = |meeting_dir: &Path| -> std::result::Result<Option<Meeting>, Error> {
         // Validate every segment and word in full while discarding segment heap
@@ -5307,10 +5450,10 @@ fn plan_forget(
         // in full when `load_full` is true.
         let m = lib.load_meeting_without_segments_at(meeting_dir)?;
         let has_anonymise_reference = anonymise
-            && (m
-                .live_attributions
-                .iter()
-                .any(|a| a.person_id.as_ref() == Some(id))
+            && (m.participants.iter().any(|p| keys.address_in(p))
+                || m.live_attributions
+                    .iter()
+                    .any(|a| a.person_id.as_ref() == Some(id))
                 || m.review_notes
                     .iter()
                     .any(|note| note.source == schema::ReviewSource::SpeakerIdentity)
@@ -5417,6 +5560,7 @@ fn plan_forget(
         models,
         voiceprints: had_voiceprints,
         folder: had_folder,
+        keys,
     })
 }
 
@@ -5442,6 +5586,7 @@ fn forget(
                 models,
                 voiceprints,
                 folder,
+                keys,
             } = plan;
             let actions = removal.forget_action_ids.clone();
             (
@@ -5454,34 +5599,34 @@ fn forget(
                     voiceprints,
                     folder,
                     actions,
+                    keys,
                 ),
             )
         });
-        let (meetings, earlier, copies, models, voiceprints, folder, actions) = rest.into_plan();
-        // Fence the identity while its profile can still supply names and
-        // aliases. Keep the same keys until every record rewrite finishes.
-        let mut keys = HintKeys::new(id, person);
-        let removal = removal.map(|mut removal| {
-            if removal.is_proven() {
-                match pending_scrub(&root, id) {
-                    Ok((digests, was_self)) => {
-                        keys.digests = digests;
-                        keys.is_self |= was_self;
-                    }
-                    Err(error) => removal.failed(&error, &root.join(FORGOTTEN_DIR)),
-                }
-            }
-            removal
-        });
+        let (meetings, earlier, copies, models, voiceprints, folder, actions, keys) =
+            rest.into_plan();
         let mut out = None;
         let prepare = |tx: &mut WriteTx<'_>| {
             if anonymise {
                 tx.person_dir_leaving(id)?;
             }
-            prepare_tombstone(&root, &keys)
+            let mut notes = BTreeMap::new();
+            if !anonymise {
+                // Before the ID's mark changes: it tells an old mark of this
+                // voice from the mark of a person.
+                for digest in keys.other_marks() {
+                    let path = root.join(FORGOTTEN_DIR).join(&digest);
+                    let person = person_forgotten_at(&lib, &path, None)?
+                        .map_or_else(String::new, |at| {
+                            format!(" {PERSON_BEFORE}{}", at.to_rfc3339())
+                        });
+                    notes.insert(digest, format!(" {VOICE_ONLY}{person}"));
+                }
+            }
+            Ok((prepare_tombstone(&root, &keys)?, notes))
         };
-        let record = |tx: &mut WriteTx<'_>, at: String| {
-            write_tombstones(&root, &keys, &at)?;
+        let record = |tx: &mut WriteTx<'_>, (at, notes): (String, BTreeMap<_, _>)| {
+            write_tombstones(&root, &keys, &at, &notes)?;
             if !actions.is_empty() {
                 let mut items = crate::manual_actions::load(&lib)?;
                 for item in &mut items {
@@ -5646,9 +5791,14 @@ fn forget_records(
             }
         }
         if anonymise {
+            // The name stays as the calendar or meeting app gave it.
             for p in &mut meeting.participants {
-                if p.person_id.as_ref() == Some(id) {
+                let linked = p.person_id.as_ref() == Some(id);
+                if linked {
                     p.person_id = None;
+                }
+                if linked || keys.address_in(p) {
+                    p.email = None;
                 }
             }
             // Their line corrections and line labels go; generated content
@@ -6932,6 +7082,14 @@ impl HintKeys {
             .collect()
     }
 
+    /// Every tombstone of a forget but the ID's.
+    fn other_marks(&self) -> BTreeSet<String> {
+        let mut marks = self.tombstone_digests();
+        marks.extend(self.is_self.then(|| key_digest("self")));
+        marks.remove(&key_digest(&self.id));
+        marks
+    }
+
     /// The [`SCRUB_PENDING`] list of these keys, with no identity text.
     fn scrub_list(&self) -> String {
         let mut items: Vec<String> = self.tombstone_digests().into_iter().collect();
@@ -6963,6 +7121,12 @@ impl HintKeys {
             return self.known(n, &self.names);
         }
         self.known(&key, &self.emails) || self.known(&key, &self.names)
+    }
+
+    /// Whether `row` has one of the person's addresses, whoever it is linked to.
+    fn address_in(&self, row: &schema::Participant) -> bool {
+        let address = row.email.as_deref();
+        address.is_some_and(|address| self.known(address, &self.emails))
     }
 
     fn entry_matches(&self, entry: &serde_json::Map<String, Value>) -> bool {

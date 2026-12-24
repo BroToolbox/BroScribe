@@ -2653,35 +2653,30 @@ impl ProvidersView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (enabled, active, none_selected) = self.default_summary_selection(config);
-        let enabled_owned: Vec<ProviderRow> = enabled.into_iter().cloned().collect();
-        let active_owned: Option<ProviderRow> = active.cloned();
         let vertical = matches!(
             config.appearance.reading_size,
             broscribe_core::config::ReadingSize::Larger
                 | broscribe_core::config::ReadingSize::Largest
         );
 
-        let card = if enabled_owned.is_empty() {
+        let card = if enabled.is_empty() {
             settings_card(cx).child(settings_card_row(false, cx).child(muted(
                 "provider-default-empty",
                 i18n::t_in(locale, Key::SettingsProvidersDefaultEmpty),
                 cx,
             )))
         } else {
-            let provider_options: Vec<OptionItem> = enabled_owned
+            let provider_options: Vec<OptionItem> = enabled
                 .iter()
                 .map(|r| OptionItem::new(&r.id, r.name.clone()))
                 .collect();
-            let selected_provider = active_owned
-                .as_ref()
-                .map_or("", |r| r.id.as_str())
-                .to_owned();
-            let any_configuring = enabled_owned.iter().any(|r| self.is_configuring(&r.id));
-            let any_provider_busy = enabled_owned
+            let selected_provider = active.map_or("", |r| r.id.as_str()).to_owned();
+            let any_configuring = enabled.iter().any(|r| self.is_configuring(&r.id));
+            let any_provider_busy = enabled
                 .iter()
                 .any(|r| self.is_provider_busy_for_model(&r.id, cx));
             let model_saving = self.model_saving.is_some();
-            let active_id = active_owned.as_ref().map(|r| r.id.clone());
+            let active_id = active.map(|r| r.id.clone());
 
             let provider_row = settings_card_row(false, cx)
                 .gap(kit::SPACE_1)
@@ -2738,7 +2733,7 @@ impl ProvidersView {
                     ))
                 });
 
-            let model_row = if let Some(provider) = active_owned {
+            let model_row = if let Some(provider) = active {
                 let key = model_cache_key(&provider.id, config);
                 let (revision, cache_revision, list) = {
                     let state = self.state.read(cx);
@@ -2953,7 +2948,7 @@ impl ProvidersView {
                         |this, _, cx| this.refresh_default_models(cx),
                     ));
                 } else if let Some(l) = &list {
-                    if let Some(model) = resolved_last_run_model(config, &provider, l) {
+                    if let Some(model) = resolved_last_run_model(config, provider, l) {
                         row_el = row_el.child(muted(
                             "provider-default-last-run",
                             i18n::fmt_in(

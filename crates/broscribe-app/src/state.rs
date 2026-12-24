@@ -43,6 +43,7 @@ use crate::jobs::{
     WorkerState,
 };
 use crate::learning::{Recheck, read_recheck_in};
+use crate::views::actions::data::{Place, Source};
 use crate::views::generate::{
     GenerationSelection, ModelCacheKey, ModelList, ModelLists, ProviderLookup, ReceiversAnswer,
     list_providers, read_summary_receivers,
@@ -332,12 +333,23 @@ pub(crate) fn verified_daemon_library(
     verify_library_paths(open, reported)
 }
 
+/// The words of a transcript line and the second it starts at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpokenLine {
+    pub text: String,
+    pub start: f64,
+}
+
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppEvent {
     OpenMeetingLine {
         id: MeetingId,
         segment: u32,
+    },
+    OpenMeetingTime {
+        id: MeetingId,
+        at: f64,
     },
     ConfirmRetriedDeletion {
         id: MeetingId,
@@ -359,7 +371,11 @@ pub enum AppEvent {
     SetupFinished,
     OpenSettings(Option<SettingsPage>),
     OpenSummarySettings(SummarySettingsSection),
-    NewMeetingAction(MeetingId),
+    /// A new action for a meeting, from one of its transcript lines or not.
+    NewMeetingAction {
+        meeting: MeetingId,
+        line: Option<SpokenLine>,
+    },
     OpenTodayActions {
         due_today: bool,
     },
@@ -1095,9 +1111,11 @@ impl AppState {
             return;
         }
         let old_profile = self.config.profile.clone();
+        let speaker_model_changed =
+            self.config.profile.speaker_embedding != config.profile.speaker_embedding;
         let review_changed = self.config.review_min_speech_s() != config.review_min_speech_s()
             || self.config.identity_checks != config.identity_checks
-            || self.config.profile.speaker_embedding != config.profile.speaker_embedding
+            || speaker_model_changed
             || self
                 .config
                 .thresholds(&self.config.profile.speaker_embedding)
@@ -1132,8 +1150,25 @@ impl AppState {
         if retention_changed {
             self.refresh_activity(cx);
         }
-        if language_changed {
-            // The recheck keeps dated meeting labels from the background read.
+        if speaker_model_changed {
+            let old_jobs = [
+                broscribe_core::learning::profile_job_id(
+                    &self.library,
+                    &old_profile.speaker_embedding,
+                ),
+                broscribe_core::learning::job_id(&old_profile.speaker_embedding),
+            ];
+            if self.recheck_request.as_ref().is_none_or(|request| {
+                request.source_meeting.is_some() || old_jobs.contains(&request.job_id)
+            }) {
+                self.recheck_request = None;
+                self.recheck.value = Recheck::default();
+                self.recheck.error = None;
+            }
+        }
+        if language_changed || speaker_model_changed {
+            // The recheck keeps dated meeting labels from the background read
+            // and follows the active speaker embedding model.
             self.refresh_recheck(cx);
         }
         if review_changed {
@@ -1898,10 +1933,11 @@ impl AppState {
     /// The running recheck's own progress text (counts), when its worker
     /// reported one.
     pub fn recheck_progress(&self) -> Option<&str> {
+        let id = self.recheck.value.status.as_ref()?.job_id.as_str();
         self.jobs
             .active
             .iter()
-            .find(|j| j.kind.as_deref() == Some(REIDENTIFY_KIND))
+            .find(|j| j.kind.as_deref() == Some(REIDENTIFY_KIND) && j.job_id == id)
             .and_then(|j| j.message.as_deref())
     }
 
@@ -2782,6 +2818,31 @@ impl AppState {
     ) {
         self.open_meeting(id.clone(), cx);
         cx.emit(AppEvent::OpenMeetingLine { id, segment });
+    }
+
+    /// Opens the meeting an action or decision comes from, at its line or
+    /// time, unless the user goes elsewhere while that is looked up.
+    pub(crate) fn open_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        let (from, library) = (self.route().clone(), self.library().clone());
+        let job = cx.background_spawn(async move { (source.place(&library), source) });
+        cx.spawn(async move |this, cx| {
+            let (place, source) = job.await;
+            let id = source.meeting().clone();
+            let _ = this.update(cx, |this, cx| {
+                if *this.route() != from {
+                    return;
+                }
+                match place {
+                    Some(Place::Line(line)) => this.open_meeting_at_line(id, line, cx),
+                    Some(Place::Time(at)) => {
+                        this.open_meeting(id.clone(), cx);
+                        cx.emit(AppEvent::OpenMeetingTime { id, at });
+                    }
+                    None => this.open_meeting(id, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens a result whose highlighted excerpt is owned by another surface.

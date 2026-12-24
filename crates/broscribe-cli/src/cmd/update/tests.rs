@@ -4640,6 +4640,26 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             })
             .unwrap();
         drop(index);
+        // Forgetting leaves marks of the ID, the name and the address, and the
+        // file of its lock.
+        let mut gone = person.clone();
+        gone.id = broscribe_core::PersonId::parse("p-456def").unwrap();
+        gone.emails = vec!["synthetic@example.invalid".into()];
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.save_person(&gone)?;
+            index.upsert_person(tx, &gone)?;
+            let action = broscribe_core::manual_actions::Create {
+                text: "Synthetic action".into(),
+                owner: Some(gone.id.clone()),
+                due: None,
+                meeting_id: None,
+                at_s: None,
+            };
+            broscribe_core::manual_actions::create(tx, index, action)?;
+            broscribe_core::ops::forget_voice(tx, index, gone.id.as_str())?;
+            broscribe_core::ops::forget_person(tx, index, gone.id.as_str())
+        })
+        .unwrap();
         drop(broscribe_core::index::VectorCache::open(lib.root()).unwrap());
         let mut markdown_only = meeting.clone();
         markdown_only.id = broscribe_core::MeetingId::parse("m-000002").unwrap();

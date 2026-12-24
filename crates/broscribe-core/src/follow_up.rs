@@ -55,10 +55,38 @@ pub struct FollowUp {
     pub mail: EmailDraft,
     pub invite: CalendarInviteDraft,
     pub tasks: Vec<TaskDraft>,
+    /// The action each task comes from, in the same order. Never sent out:
+    /// two actions can look the same.
+    #[serde(skip)]
+    pub task_ids: Vec<String>,
     pub summary_stale: bool,
 }
 
 impl FollowUp {
+    /// The addresses to offer for the drafts, read from the library now: the
+    /// preview and the handoff both ask here.
+    pub fn participant_addresses(
+        lib: &crate::Library,
+        meeting: &crate::schema::Meeting,
+    ) -> Result<Vec<String>> {
+        let leaving = crate::ops::people_leaving(lib)?;
+        let forgotten = |address: &str, name: Option<&str>| {
+            let since = meeting.started_at;
+            crate::ops::person_forgotten_since(lib, &leaving, since, Some(address), name)
+                .unwrap_or(true)
+        };
+        let leaving = |id: &crate::PersonId| leaving.contains_key(id);
+        let people = lib.list_people()?.into_iter().filter(|p| !leaving(&p.id));
+        let people = crate::render::PeopleLookup::new(people);
+        Ok(offered_addresses(meeting, &people, leaving, forgotten))
+    }
+
+    /// Drafts start without recipients. Call this only when the user asks.
+    pub fn address_to(&mut self, addresses: Vec<String>) {
+        self.invite.attendees.clone_from(&addresses);
+        self.mail.to = addresses;
+    }
+
     pub fn from_meeting(
         meeting: &crate::schema::Meeting,
         people: &crate::render::PeopleLookup,
@@ -101,19 +129,22 @@ impl FollowUp {
         let title = title.replace(char::is_control, " ");
         let summary_stale = crate::ops::enrichment_is_stale(meeting);
         let mut body = String::new();
-        let mut tasks = Vec::new();
+        let (mut task_ids, mut tasks) = (Vec::new(), Vec::new());
         if let Some(e) = meeting.enrichment.as_ref().filter(|_| !summary_stale) {
             body = text(e, &e.summary);
-            tasks.extend(
-                e.actions
-                    .iter()
-                    .filter(|a| a.status == crate::schema::ActionStatus::Open && !a.stale)
-                    .map(|a| TaskDraft {
+            (task_ids, tasks) = e
+                .actions
+                .iter()
+                .filter(|a| a.status == crate::schema::ActionStatus::Open && !a.stale)
+                .map(|a| {
+                    let task = TaskDraft {
                         title: text(e, &a.text),
                         owner: owner(e, a).filter(|s| !s.is_empty()),
                         due: a.due.map(|date| date.to_string()),
-                    }),
-            );
+                    };
+                    (a.id.clone(), task)
+                })
+                .unzip();
         }
         let invite = CalendarInviteDraft {
             uid: format!("{}-{}", meeting.id, now.timestamp_micros()),
@@ -133,9 +164,106 @@ impl FollowUp {
             mail,
             invite,
             tasks,
+            task_ids,
             summary_stale,
         }
     }
+}
+
+/// One address for each person at the meeting except the user: the one the
+/// calendar invited, else the first of the live profile of someone the user
+/// chose or whose voice they confirmed. A name never offers an address, but it
+/// can withhold one: a guest's who was forgotten by name, and a profile's while
+/// a guest nobody knows was invited under that name.
+fn offered_addresses(
+    meeting: &crate::schema::Meeting,
+    people: &crate::render::PeopleLookup,
+    leaving: impl Fn(&crate::PersonId) -> bool,
+    forgotten: impl Fn(&str, Option<&str>) -> bool,
+) -> Vec<String> {
+    use crate::fold;
+    use crate::names::folded_name;
+    use crate::schema::{Assignment, Participant, Person};
+    use std::collections::HashSet;
+    let rows = &meeting.participants;
+    let has = |person: &Person, address: &str| person.emails.iter().any(|e| fold(e) == address);
+    // An address belongs to the one live profile that has it, else to the
+    // person its row is linked to, else to a guest.
+    let holder = |row: &Participant| {
+        let address = fold(row.email.as_deref()?);
+        let mut holders = people.iter().filter(|person| has(person, &address));
+        holders.next().filter(|_| holders.next().is_none())
+    };
+    let linked = |row: &Participant| people.get(row.person_id.as_ref()?);
+    // The user's profiles and addresses.
+    let own: Vec<_> = rows.iter().filter(|row| row.is_self).collect();
+    let own_ids: HashSet<_> = (own.iter())
+        .flat_map(|row| [row.person_id.as_ref(), holder(row).map(|person| &person.id)])
+        .flatten()
+        .chain(people.iter().filter(|p| p.is_self).map(|p| &p.id))
+        .collect();
+    let own_addresses: HashSet<_> = (people.iter())
+        .filter(|person| own_ids.contains(&person.id))
+        .flat_map(|person| &person.emails)
+        .chain(own.iter().filter_map(|row| row.email.as_ref()))
+        .map(|address| fold(address))
+        .collect();
+
+    let calendar = |row: &&Participant| row.evidence.iter().any(|e| e == "calendar");
+    // Whoever has that address too: it goes with the person of the row.
+    let staying = |row: &&Participant| !row.person_id.as_ref().is_some_and(&leaving);
+    let invited = rows.iter().filter(calendar).filter(staying);
+    let invited = invited.filter_map(|row| {
+        let person = holder(row).or_else(|| linked(row));
+        // A link to a profile that is gone is a forget under way.
+        let known = person.is_some() || row.person_id.is_none();
+        let name = row.name.as_deref().filter(|_| person.is_none());
+        known.then_some((person, row.email.as_deref()?, name))
+    });
+    let invited: Vec<_> = invited.collect();
+    let guests: Vec<_> = (invited.iter())
+        .filter_map(|(_, _, name)| name.map(folded_name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    // By the user: while recording, or in an import by an address of theirs.
+    let chosen = rows.iter().filter_map(|row| {
+        let person = linked(row)?;
+        let address = row.email.as_deref().filter(|_| row.evidence.is_empty());
+        let imported = address.is_some_and(|address| has(person, &fold(address)));
+        (imported || row.evidence.iter().any(|e| e == "user")).then_some(person)
+    });
+    let voices = meeting.speakers.iter();
+    let voices = voices.filter(|speaker| speaker.assignment == Assignment::Confirmed);
+    let certain = chosen
+        .chain(voices.filter_map(|speaker| people.get(speaker.person_id.as_ref()?)))
+        .filter(|person| {
+            let mut names = std::iter::once(&person.name).chain(&person.aliases);
+            !names.any(|name| guests.contains(&folded_name(name)))
+        })
+        .flat_map(|person| {
+            person
+                .emails
+                .iter()
+                .map(move |e| (Some(person), &**e, None))
+        });
+
+    let mut offered: Vec<(Option<&Person>, &str)> = Vec::new();
+    for (person, address, name) in invited.iter().copied().chain(certain) {
+        let (address, key) = (address.trim(), fold(address));
+        // The first one of a person is the one.
+        let taken = offered.iter().any(|(other, address)| {
+            let theirs = |person: &Person| {
+                other.is_some_and(|other| other.id == person.id) || has(person, &fold(address))
+            };
+            fold(address) == key || person.is_some_and(theirs)
+        });
+        let users = person.is_some_and(|p| own_ids.contains(&p.id)) || own_addresses.contains(&key);
+        if !taken && !users && check_address(address).is_ok() && !forgotten(&key, name) {
+            offered.push((person, address));
+        }
+    }
+    let addresses = offered.into_iter().map(|(_, address)| address.to_owned());
+    addresses.collect()
 }
 
 impl EmailDraft {
@@ -629,5 +757,170 @@ mod tests {
             .code(),
             "invalid_input"
         );
+    }
+
+    use crate::schema::{Assignment, Meeting, Participant, Person};
+    const ADA: &str = "p-a1a1a1";
+    const SAM: &str = "p-b2b2b2";
+    const BO: &str = "p-d4d4d4";
+    const ME: &str = "p-e5e5e5";
+    const NONE: [&str; 0] = [];
+
+    fn row(evidence: &str, id: &str, name: &str, email: &str) -> Participant {
+        Participant {
+            name: Some(name.into()),
+            email: (!email.is_empty()).then(|| email.into()),
+            is_self: false,
+            person_id: crate::PersonId::parse(id).ok(),
+            evidence: vec![evidence.into()],
+        }
+    }
+
+    /// What is offered for a meeting with these rows and confirmed voices.
+    fn offered(rows: &[Participant], voices: &[&str]) -> Vec<String> {
+        let person = |id: &str, name: &str, emails: &[&str]| Person {
+            emails: emails.iter().map(|&email| email.into()).collect(),
+            aliases: vec![format!("{} at work", &name[..2]), "(Guest)".into()],
+            is_self: id == ME,
+            ..Person::new(crate::PersonId::parse(id).unwrap(), name)
+        };
+        let people = crate::render::PeopleLookup::new([
+            person(ADA, "Ada Example", &["ada@home.test", "ada@work.test"]),
+            person(SAM, "Sam Example", &["sam@one.test"]),
+            person("p-c3c3c3", "Sam Example", &["sam@two.test"]),
+            person(BO, "Bo Example", &["not an address", "bo@new.test"]),
+            person(ME, "Me Example", &["me@work.test", "me@home.test"]),
+        ]);
+        let mut meeting: Meeting = crate::schema::tests::sample_meeting();
+        meeting.participants = rows.to_vec();
+        let voice = meeting.speakers[0].clone();
+        let confirmed = voices.iter().map(|id| {
+            let mut voice = voice.clone();
+            voice.person_id = crate::PersonId::parse(id).ok();
+            voice.assignment = Assignment::Confirmed;
+            voice
+        });
+        meeting.speakers = confirmed.collect();
+        let forgotten = |address: &str, name: Option<&str>| {
+            address == "gone@example.test" || name == Some("Gone Example")
+        };
+        offered_addresses(&meeting, &people, |_| false, forgotten)
+    }
+
+    #[test]
+    fn one_address_is_offered_for_each_person_and_never_by_name_alone() {
+        // The invitation decides, whichever row of the person comes first. A
+        // merge can leave two invitations of one person.
+        let captions = row("captions", ADA, "Ada Example", "");
+        let invited = row("calendar", ADA, "Ada Example", "ada@work.test");
+        let second = row("calendar", ADA, "Ada Example", "ada@home.test");
+        for rows in [
+            vec![captions.clone(), invited.clone()],
+            vec![invited, captions, second],
+        ] {
+            assert_eq!(offered(&rows, &[ADA]), ["ada@work.test"], "{rows:?}");
+        }
+        // Someone the user chose has the address of today's profile. An
+        // earlier version copied theirs into the row, and Ada has it now.
+        let chosen = row("user", BO, "Bo Example", "ada@work.test");
+        assert_eq!(offered(&[chosen], &[]), ["bo@new.test"]);
+        // An import by an address of theirs, not by a name.
+        let imported = |email: &str| {
+            let evidence = vec![];
+            let row = row("", ADA, "Ada Example", email);
+            offered(&[Participant { evidence, ..row }], &[])
+        };
+        assert_eq!(imported("Ada@work.test"), ["ada@home.test"]);
+        assert_eq!(imported(""), NONE);
+        assert_eq!(imported("bo@new.test"), NONE);
+        // A name may be the other Sam's. A guest without an invitation, and
+        // a person whose profile is gone, have no address to offer.
+        for unknown in [
+            row("roster", ADA, "Ada Example", "ada@work.test"),
+            row("roster", SAM, "Sam Example", ""),
+            row("captions", SAM, "Sam Example", ""),
+            row("roster", "", "Guest Example", "guest@meeting.test"),
+            row("calendar", "p-f6f6f6", "Eve Example", "eve@example.test"),
+            row("calendar", "", "Eve Example", "eve@x.test\r\nBcc: y@x.test"),
+        ] {
+            let row = std::slice::from_ref(&unknown);
+            assert_eq!(offered(row, &[]), NONE, "{unknown:?}");
+        }
+        // The user confirmed that Sam's voice, listed as a participant or not.
+        let sam = row("roster", SAM, "Sam Example", "");
+        assert_eq!(offered(&[], &[SAM]), ["sam@one.test"]);
+        assert_eq!(offered(&[sam], &[SAM]), ["sam@one.test"]);
+    }
+
+    #[test]
+    fn a_name_withholds_an_address_but_never_offers_one() {
+        // Forgotten by name: the profile had no address.
+        let gone = row("calendar", "", "Gone Example", "work@example.test");
+        assert_eq!(offered(&[gone], &[]), NONE);
+        // The guest invited as Ada, or under her alias, is probably her.
+        for name in ["ADA Example", "Ad at work"] {
+            let guest = row("calendar", "", name, "ada@third.test");
+            let chosen = row("user", ADA, "Ada Example", "");
+            for (rows, voices) in [
+                (vec![guest.clone()], &[ADA][..]),
+                (vec![chosen, guest], &[]),
+            ] {
+                assert_eq!(offered(&rows, voices), ["ada@third.test"], "{rows:?}");
+            }
+        }
+        // The other Sam has a profile, so these are two people.
+        let other = row("calendar", "", "Sam Example", "sam@two.test");
+        let both = ["sam@two.test", "sam@one.test"];
+        assert_eq!(offered(&[other], &[SAM]), both);
+        // This is no name.
+        let nameless = row("calendar", "", "(Guest)", "guest@example.test");
+        let both = ["guest@example.test", "sam@one.test"];
+        assert_eq!(offered(&[nameless], &[SAM]), both);
+    }
+
+    #[test]
+    fn two_invitations_of_one_profile_are_one_person() {
+        // Each under another name, and neither row is linked.
+        let work = row("calendar", "", "Ada at work", "ada@work.test");
+        let home = row("calendar", "", "A. Example", " ADA@home.test");
+        assert_eq!(offered(&[work, home], &[]), ["ada@work.test"]);
+    }
+
+    #[test]
+    fn a_forgotten_address_is_withheld_whoever_its_row_is_linked_to() {
+        let wrong = row("calendar", SAM, "Sam Example", "Gone@example.test");
+        assert_eq!(offered(&[wrong], &[]), NONE);
+    }
+
+    #[test]
+    fn no_address_of_the_user_is_offered() {
+        // In their profile, or on a row marked as theirs.
+        let mine = row("calendar", "", "Someone", "Me@home.test");
+        let old = row("calendar", ME, "Me Example", "me@old.test");
+        assert_eq!(offered(&[mine, old], &[]), NONE);
+        let me = |row: Participant| Participant {
+            is_self: true,
+            ..row
+        };
+        let marked = me(row("calendar", "", "Me Example", "me@third.test"));
+        let again = row("calendar", "", "Someone", "me@third.test");
+        let linked = me(row("roster", BO, "Bo Example", ""));
+        assert_eq!(offered(&[marked, again, linked], &[BO]), NONE);
+        // The profile that has the address of a marked row is theirs too.
+        let work = me(row("calendar", "", "Someone", "ada@work.test"));
+        let home = row("calendar", "", "Ada Example", "ada@home.test");
+        assert_eq!(offered(&[work, home], &[ADA]), NONE);
+    }
+
+    #[test]
+    fn drafts_start_without_the_offered_addresses() {
+        let meeting = crate::schema::tests::sample_meeting();
+        let people = crate::render::PeopleLookup::new([]);
+        let mut draft = FollowUp::from_meeting(&meeting, &people, Utc::now()).unwrap();
+        assert!(draft.mail.to.is_empty() && draft.invite.attendees.is_empty());
+        let invited = row("calendar", "", "Eve Example", "eve@example.test");
+        draft.address_to(offered(&[invited], &[]));
+        assert_eq!(draft.mail.to, ["eve@example.test"]);
+        assert!(draft.mail.render_eml().is_ok() && draft.invite.render_ics().is_ok());
     }
 }

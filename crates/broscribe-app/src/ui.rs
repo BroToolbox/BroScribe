@@ -104,6 +104,7 @@ use crate::views::library::{LibraryEvent, LibraryPlace, LibraryView};
 use crate::views::meeting::{MeetingView, MeetingWriteResult};
 use crate::views::people::PeopleView;
 use crate::views::review::{ReviewTab, ReviewView};
+use crate::views::settings::{self, SettingsPageFollowUp};
 use crate::views::setup::{self, SetupDeps};
 
 /// How often an open window checks whether the local day changed.
@@ -541,13 +542,14 @@ impl MainWindow {
                 &state,
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
-                    if let crate::state::AppEvent::NewMeetingAction(id) = event
-                        && this.state.read(cx).route() == &Route::meeting(id.clone())
+                    if let crate::state::AppEvent::NewMeetingAction { meeting, line } = event
+                        && this.state.read(cx).route() == &Route::meeting(meeting.clone())
                     {
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                         this.sync_route(window, cx);
-                        this.actions.begin(Some(id.clone()), window, cx);
+                        this.actions
+                            .begin(Some(meeting.clone()), line.clone(), window, cx);
                     }
                     if let crate::state::AppEvent::OpenTodayActions { due_today } = event
                         && matches!(this.state.read(cx).route(), Route::Today)
@@ -639,6 +641,16 @@ impl MainWindow {
                             meeting.update(cx, |view, cx| {
                                 view.open_library_match(*segment, &snippet, true, window, cx)
                             });
+                        }
+                    }
+                    if let crate::state::AppEvent::OpenMeetingTime { id, at } = event {
+                        this.sync_sidebar_targets(cx);
+                        this.sync_route(window, cx);
+                        if let Some((shown, meeting)) = &this.meeting
+                            && shown == id
+                        {
+                            meeting
+                                .update(cx, |view, cx| view.open_transcript_time(*at, window, cx));
                         }
                     }
                     if let crate::state::AppEvent::PreviewPeopleMerge(pair) = event {
@@ -982,7 +994,6 @@ impl MainWindow {
         self.navigate_history(forward, window, cx);
     }
 
-    #[cfg(test)]
     pub(crate) fn scroll_settings_sidebar_to(&self, page: SettingsPage) {
         self.settings_list_scroll
             .scroll_to_item(sidebar::settings_sidebar_child_index(page));
@@ -1133,11 +1144,38 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.show_settings_page(page, focus_content, SettingsPageFollowUp::None, window, cx)
+    }
+
+    /// Shows what a search in Settings found: a page, or a section of one.
+    pub(crate) fn open_settings_result(
+        &mut self,
+        result: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((page, heading)) = settings::search_result(result) else {
+            return;
+        };
+        let heading = SettingsPageFollowUp::Heading(heading);
+        if self.show_settings_page(page, true, heading, window, cx) {
+            self.scroll_settings_sidebar_to(page);
+        }
+    }
+
+    fn show_settings_page(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        follow_up: SettingsPageFollowUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(settings) = self.settings.clone() else {
             return false;
         };
         let switched = settings.update(cx, |view, cx| {
-            view.request_page(page, focus_content, window, cx)
+            view.request_page_with_follow_up(page, focus_content, follow_up, window, cx)
         });
         let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
         if self.sidebar_open_narrow && ((focus_content && switched) || (!switched && has_dialog)) {
@@ -2205,6 +2243,13 @@ impl MainWindow {
             || self.identify_navigation
     }
 
+    #[cfg(test)]
+    pub(crate) fn show_sidebar_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open_narrow {
+            self.toggle_sidebar(window, cx);
+        }
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_pane_layout(window, cx);
         let narrow = self.sidebar_narrow;
@@ -2950,7 +2995,7 @@ impl MainWindow {
                             ..Default::default()
                         },
                         cx,
-                        |this, window, cx| this.actions.begin(None, window, cx),
+                        |this, window, cx| this.actions.begin(None, None, window, cx),
                     )
                     .track_focus(&self.actions.new_action_focus(cx)),
                 )
@@ -15064,6 +15109,233 @@ mod tests {
             )]
         );
         assert!(draw(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn switching_speaker_model_clears_previous_recheck_and_keeps_explicit_older_forget(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::MeetingId;
+        use broscribe_core::learning::{self, AffectedMeeting};
+
+        let SpeakersTab {
+            _dir,
+            lib,
+            s,
+            model,
+            state,
+            window,
+            shell,
+            meeting,
+            ..
+        } = speakers_tab(cx);
+        let named = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    let keep = |nodes: Vec<(String, Role, String)>, prefix: &str| {
+                        nodes
+                            .into_iter()
+                            .filter(|(id, _, _)| id.starts_with(prefix))
+                            .collect::<Vec<_>>()
+                    };
+                    let tab = meeting.update(cx, |view, cx| {
+                        spoken_log::while_building(|| Render::render(view, window, cx)).1
+                    });
+                    let review = shell.read(cx).review_view().cloned().map(|review| {
+                        review.update(cx, |view, cx| {
+                            spoken_log::while_building(|| Render::render(view, window, cx)).1
+                        })
+                    });
+                    (
+                        keep(tab, "speaker-recheck"),
+                        review.map(|nodes| keep(nodes, "review-recheck")),
+                    )
+                })
+                .unwrap()
+        };
+        let switch_model = |next_model: &str, cx: &mut TestAppContext| {
+            state.update(cx, |st, cx| {
+                let mut config = st.config().clone();
+                config.profile.speaker_embedding = next_model.into();
+                st.set_config(config, cx);
+            });
+        };
+
+        // 1. Model A finishes a recheck requested from this meeting; both
+        //    Speakers tab and Review show its counts.
+        let req_a = lib
+            .write(|tx| learning::request(tx, &model, Some(&s.meeting)))
+            .unwrap();
+        finish_recheck(
+            &lib,
+            &req_a.job_id,
+            vec![AffectedMeeting {
+                meeting_id: MeetingId::random(),
+                source: false,
+                newly_named: 2,
+                replaced: 0,
+                demoted: 0,
+                suggested: 0,
+                cleared: 0,
+                changes: Vec::new(),
+            }],
+        );
+        state.update(cx, |st, cx| {
+            st.recheck_requested(req_a.clone(), cx);
+            st.navigate(Route::Review, cx);
+        });
+        cx.run_until_parked();
+        let (tab_a, review_a) = named(cx);
+        assert!(!tab_a.is_empty(), "Speakers tab shows model A recheck");
+        assert!(
+            !review_a.as_ref().expect("Review is open").is_empty(),
+            "Review shows model A recheck"
+        );
+
+        // 2. Start a read for A, then immediately switch A -> B (no B job)
+        //    via config-only update before the A read finishes.
+        state.update(cx, |st, cx| st.refresh_recheck(cx));
+        switch_model("synthetic-model-b", cx);
+        // Old model's cached status is cleared synchronously before the B read lands.
+        state.read_with(cx, |st, _| {
+            assert!(st.recheck().status.is_none());
+            assert!(st.recheck_request().is_none());
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert!(
+                st.recheck().status.is_none(),
+                "delayed model A read must not publish after switching to model B"
+            );
+        });
+        let (tab_b, review_b) = named(cx);
+        assert!(
+            tab_b.is_empty(),
+            "Speakers tab must not keep A's report or get stuck checking: {tab_b:?}"
+        );
+        assert!(
+            review_b.expect("Review is open").is_empty(),
+            "Review must not show A's report after switching to B"
+        );
+
+        // 3. Active-model forget (source_meeting: None) under model B must not
+        //    pin Review to model B once the user switches B -> C (no C job).
+        let req_b = lib
+            .write(|tx| learning::request(tx, "synthetic-model-b", None))
+            .unwrap();
+        finish_recheck(
+            &lib,
+            &req_b.job_id,
+            vec![AffectedMeeting {
+                meeting_id: MeetingId::random(),
+                source: false,
+                newly_named: 1,
+                replaced: 0,
+                demoted: 0,
+                suggested: 0,
+                cleared: 0,
+                changes: Vec::new(),
+            }],
+        );
+        state.update(cx, |st, cx| st.recheck_requested(req_b.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-model-b")
+        );
+        switch_model("synthetic-model-c", cx);
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert!(
+                st.recheck().status.is_none(),
+                "active-model forget for B must not survive switch to C"
+            );
+        });
+
+        // 4. Switching C -> B (which HAS a report) loads B's report, and
+        //    recheck_progress follows only the loaded job's active worker.
+        authorize_daemon_for_tests_app(&state, cx);
+        let send_progress = |job_id: &str, message: &str, cx: &mut TestAppContext| {
+            state.update(cx, |st, cx| {
+                st.daemon_progress(
+                    &broscribe_ipc::JobProgress {
+                        job_id: job_id.into(),
+                        kind: broscribe_core::learning::REIDENTIFY_KIND.into(),
+                        meeting_id: None,
+                        phase: "started".into(),
+                        fraction: None,
+                        failure_attempt: None,
+                        message: Some(message.into()),
+                    },
+                    cx,
+                );
+            });
+        };
+        send_progress(req_a.job_id.as_str(), "Checking A", cx);
+        state.read_with(cx, |st, _| {
+            assert_eq!(
+                st.recheck_progress(),
+                None,
+                "active worker for A must not report progress while C has no status"
+            );
+        });
+        switch_model("synthetic-model-b", cx);
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-model-b")
+        );
+        state.read_with(cx, |st, _| {
+            assert_eq!(
+                st.recheck_progress(),
+                None,
+                "active worker for A must be ignored while B's status is shown"
+            );
+        });
+        send_progress(req_b.job_id.as_str(), "Checking B", cx);
+        state.read_with(cx, |st, _| {
+            assert_eq!(st.recheck_progress(), Some("Checking B"));
+        });
+
+        // 5. An explicit older-model forget request (targeting model X != B)
+        //    must be preserved across a switch B -> C.
+        let req_x = lib
+            .write(|tx| learning::request(tx, "synthetic-older-x", None))
+            .unwrap();
+        finish_recheck(&lib, &req_x.job_id, Vec::new());
+        state.update(cx, |st, cx| st.recheck_requested(req_x.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-older-x")
+        );
+        switch_model("synthetic-model-c", cx);
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert_eq!(st.recheck_request(), Some(&req_x));
+            assert_eq!(
+                st.recheck().status.as_ref().map(|s| s.model.as_str()),
+                Some("synthetic-older-x")
+            );
+        });
     }
 
     /// Any other job's Activity announcement is its name and step, live, with its

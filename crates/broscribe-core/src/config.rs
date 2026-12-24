@@ -154,9 +154,6 @@ pub struct Config {
     /// App behaviour (`[app]`).
     #[serde(skip_serializing_if = "is_default")]
     pub app: AppConfig,
-    /// Recording controls presentation (`[panel]`).
-    #[serde(skip_serializing_if = "PanelConfig::is_unset")]
-    pub panel: PanelConfig,
     /// What runs alongside a recording's live transcript (`[live]`).
     #[serde(skip_serializing_if = "is_default")]
     pub live: LiveConfig,
@@ -512,19 +509,6 @@ impl<'de> Deserialize<'de> for AppLanguage {
             );
             Ok(Self::Unknown(raw))
         }
-    }
-}
-
-/// `[panel]`: recording controls presentation.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PanelConfig {
-    pub compact: bool,
-}
-
-impl PanelConfig {
-    fn is_unset(&self) -> bool {
-        !self.compact
     }
 }
 
@@ -2141,6 +2125,18 @@ impl Config {
         self.hotwords.len() != count
     }
 
+    /// Adds recognition hints that aren't listed yet, without regard to case;
+    /// how many were new.
+    pub fn add_hotwords(&mut self, words: &[String]) -> Result<usize> {
+        let folded = |word: &String| word.trim().to_lowercase();
+        let mut listed: HashSet<String> = self.hotwords.iter().map(folded).collect();
+        let mut new = Self::normalize_hotwords(words)?;
+        new.retain(|word| listed.insert(folded(word)));
+        let added = new.len();
+        self.hotwords.append(&mut new);
+        Ok(added)
+    }
+
     /// Checks what [`Config::load`] would refuse, so no write leaves an
     /// unreadable file.
     fn validate(&self, path: &Path) -> Result<()> {
@@ -3615,6 +3611,21 @@ mod tests {
         assert!(cleared.update_skips.is_empty());
         let cleared_text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
         assert!(!cleared_text.contains("[update_skips]"), "{cleared_text}");
+    }
+
+    /// `[panel] compact` was saved up to 0.6.0 and never read by the app.
+    #[test]
+    fn a_file_with_the_retired_panel_table_loads_and_the_next_save_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Config::path(dir.path());
+        std::fs::write(&path, "revision = 3\n[panel]\ncompact = true\n").unwrap();
+        let (config, ()) = Config::update(dir.path(), |config| {
+            config.app.open_at_login = Some(false);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(config.revision(), 4);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("panel"));
     }
 }
 

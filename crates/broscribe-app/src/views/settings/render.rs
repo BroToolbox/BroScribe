@@ -98,11 +98,6 @@ impl SettingsView {
             .map(|(_, kind, text)| (*kind, text.text_in(locale)));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
         let on_models_page = self.window_page == SettingsPage::SpeechModels;
-        let visible_asr_cards = if on_models_page {
-            self.visible_speech_card_ids(cx)
-        } else {
-            Vec::new()
-        };
         let active_pulls: Vec<(String, String, PullState)> = catalog
             .pulls()
             .iter()
@@ -121,10 +116,10 @@ impl SettingsView {
                     {
                         return None;
                     }
-                    if visible_asr_cards.iter().any(|visible| visible == id) {
-                        return None;
-                    }
                     if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
+                        if on_models_page && self.shows_speech_card(row, cx) {
+                            return None;
+                        }
                         let is_speech_or_helper = row.roles.iter().any(|r| {
                             matches!(
                                 r.as_str(),
@@ -509,15 +504,14 @@ impl SettingsView {
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
-        let (error, loading, loaded, doctor_running, doctor, list) = {
+        let (error, loading, loaded, doctor_running, list) = {
             let catalog = self.state.read(cx).model_catalog().read(cx);
             (
                 catalog.error().map(|error| error.user_text_in(locale)),
                 catalog.loading(),
                 catalog.loaded(),
                 catalog.doctor_running(),
-                catalog.doctor().cloned(),
-                catalog.list().clone(),
+                catalog.shared_list(),
             )
         };
         let mut roles: Vec<String> = crate::model_catalog::HELPER_MODEL_ROLE_ORDER
@@ -629,7 +623,7 @@ impl SettingsView {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_doctor(cx))),
             ),
         );
-        match &doctor {
+        match self.state.read(cx).model_catalog().read(cx).doctor() {
             Some(Ok(v)) => {
                 let ok = v["ok"].as_bool().unwrap_or(false);
                 el = el.child(if ok {
@@ -1456,10 +1450,10 @@ pub(super) fn switch_with_words(
 }
 
 pub(super) fn switch_setting(
-    label_id: &'static str,
-    state_id: &'static str,
+    label_id: impl Into<ElementId>,
+    state_id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    note: (&'static str, impl Into<SharedString>),
+    note: (impl Into<ElementId>, impl Into<SharedString>),
     enabled: impl Into<Option<bool>>,
     control: Switch,
     cx: &App,
@@ -1571,7 +1565,7 @@ pub(super) fn settings_section(
             kit::stack()
                 .items_stretch()
                 .gap(kit::SPACE_HALF)
-                .child(heading(heading_id, title))
+                .child(super::search::section_heading(heading_id, title, cx))
                 .when_some(subtitle, |el, (id, text)| el.child(muted(id, text, cx))),
         )
         .child(card)
@@ -1635,13 +1629,50 @@ pub(super) fn settings_landmark_in(locale: crate::i18n::Locale) -> Stateful<Div>
 }
 
 impl SettingsView {
+    /// A switch that saves one field of the config file as soon as it changes,
+    /// with its Saving state and its failure. `ids` name the title, the state,
+    /// the note and the switch; `change` names the save.
+    pub(super) fn config_switch_row<Id: Into<ElementId>>(
+        &self,
+        ids: [Id; 4],
+        change: &'static str,
+        [title, note]: [Key; 2],
+        on: bool,
+        set: impl Fn(&mut Config, bool) + Copy + Send + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let [title_id, state_id, note_id, switch_id] = ids;
+        let control = Switch::new(switch_id)
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains(change))
+            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.apply_setting(change, move |config| set(config, on), cx);
+            }));
+        switch_setting(
+            title_id,
+            state_id,
+            i18n::t(title, cx),
+            (note_id, i18n::t(note, cx)),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice(change, cx))
+    }
+
     fn render_page_header(&self, page: SettingsPage, cx: &App) -> Div {
         let locale = crate::i18n::locale(cx);
         kit::stack()
             .gap(kit::SPACE_1)
             .flex_none()
             .items_stretch()
-            .child(title("settings-page-title", page.title_in(locale)).aria_level(2))
+            .child(super::search::landing_heading(
+                "settings-page-title",
+                title("settings-page-title", page.title_in(locale)).aria_level(2),
+                cx,
+            ))
             .child(
                 muted("settings-page-description", pane_intro_in(locale, page), cx)
                     .text_role(TextRole::Body),
@@ -1796,44 +1827,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.your_voice_pending) {
-            let anchor = self.your_voice_focus.clone();
-            let scroll = self.page_scroll.clone();
-            let visit = self.your_voice_visit;
-            let view = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let still_your_voice = view
-                    .read_with(cx, |this, _| {
-                        this.active
-                            && this.window_page == SettingsPage::SpeechAndVoices
-                            && this.your_voice_visit == visit
-                    })
-                    .unwrap_or(false);
-                if !still_your_voice {
-                    return;
-                }
-                scroll.scroll_to_top_of_item(SpeechAndVoicesCard::YourVoice.scroll_index());
-                if anchor.is_focused(window) {
-                    window.focus_next(cx);
-                    if !anchor.contains_focused(window, cx) {
-                        anchor.focus(window, cx);
-                    }
-                }
-                window.refresh();
-            });
-        }
-        if std::mem::take(&mut self.first_control_pending) {
-            // This frame draws the page; the next one starts with focus on
-            // its first control, unless something else took focus meanwhile.
-            let anchor = self.pane_focus.clone();
-            window.on_next_frame(move |window, cx| {
-                if anchor.is_focused(window) {
-                    window.focus_next(cx);
-                    if !anchor.contains_focused(window, cx) {
-                        anchor.focus(window, cx);
-                    }
-                }
-            });
+        if let Some(landing) = self.landing.take() {
+            self.arrive_when_drawn(landing, window, cx);
         }
         let page = self.window_page;
         if page == SettingsPage::Storage

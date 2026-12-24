@@ -443,7 +443,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Library { action } => match action {
             LibraryCmd::Switch { path, timeout } => settings::switch_library(ctx, &path, timeout),
             LibraryCmd::Filters => read::filters(ctx),
-            LibraryCmd::DiskUsage => settings::disk_usage(ctx),
+            LibraryCmd::DiskUsage { meetings } => settings::disk_usage(ctx, meetings),
             LibraryCmd::Check => doctor::library_check(ctx),
             LibraryCmd::Repair {
                 only,
@@ -498,7 +498,6 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
             AppCmd::OpenAtLogin { state } => app::open_at_login(ctx, state),
             AppCmd::StatusItem { state } => app::status_item(ctx, state),
-            AppCmd::PanelCompact { state } => app::panel_compact(ctx, state),
             AppCmd::HideControlsFromScreenSharing { state } => {
                 app::hide_controls_from_screen_sharing(ctx, state)
             }
@@ -605,7 +604,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
         },
         Command::Templates { action } => templates::run(ctx, action),
-        Command::FollowUp { meeting, action } => follow_up::run(ctx, &meeting, action),
+        Command::FollowUp {
+            meeting,
+            action,
+            to_participants,
+        } => follow_up::run(ctx, &meeting, action, to_participants),
         Command::Export(mut a) => {
             if a.spec_stdin {
                 let spec = ctx.input_json::<ExportSpec>("export")?;

@@ -563,7 +563,7 @@ fn filtered_contacts_open_assigned_actions_and_return_to_the_same_row(cx: &mut T
                     text: format!("Check gallery {number}"),
                     owner: Some(person.id.clone()),
                     due: chrono::NaiveDate::from_ymd_opt(2000, 1, 1),
-                    meeting_id: None,
+                    ..Default::default()
                 },
             )?;
         }
@@ -1482,6 +1482,178 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
         });
         state.update(&mut visual, |state, cx| state.navigate(Route::people(), cx));
     }
+}
+
+#[gpui::test]
+fn switching_speaker_model_hides_active_forget_recheck_and_keeps_older_model_forget(
+    cx: &mut TestAppContext,
+) {
+    use broscribe_core::learning::{AffectedMeeting, LearningReport, ReidentifyInput};
+    use broscribe_core::queue::{JOB_JSON, JobState, Queue};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Amira Fiction");
+    save_people(&lib, &[&person]);
+    let meeting = meeting_for(&lib, &person, 1);
+    let state = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let (lib, data_dir, model_a) = state.read_with(cx, |state, _| {
+        (
+            state.library().clone(),
+            state.paths().data_dir.clone(),
+            state.config().profile.speaker_embedding.clone(),
+        )
+    });
+    let (people, window) = mounted(&state, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1050.)));
+
+    let finish_job = |request: &broscribe_core::learning::LearningRequest| {
+        let queue = Queue::open(lib.root()).unwrap();
+        let mut job = queue.get(&request.job_id).unwrap();
+        let mut input = ReidentifyInput::of(&job).unwrap();
+        input.processed = request.generation;
+        input.report = Some(LearningReport {
+            generation: input.processed,
+            newly_named: 1,
+            meetings: vec![AffectedMeeting {
+                meeting_id: meeting.id.clone(),
+                source: false,
+                newly_named: 1,
+                replaced: 0,
+                demoted: 0,
+                suggested: 0,
+                cleared: 0,
+                changes: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        job.state = JobState::Done;
+        job.input = input.to_value().unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &queue.job_dir(&request.job_id).join(JOB_JSON),
+            &job,
+        )
+        .unwrap();
+    };
+    let switch_model = |next_model: &str, visual: &mut VisualTestContext| {
+        state.update(visual, |state, cx| {
+            let mut config = state.config().clone();
+            config.profile.speaker_embedding = next_model.into();
+            state.set_config(config, cx);
+        });
+    };
+
+    // (a) Active-model A forget completes, then switching A -> B (no B job)
+    //     hides the panel immediately and after pending reads settle; switching
+    //     back to A shows A's completed result again.
+    select(&people, &person, &mut visual);
+    lib.write(|tx| broscribe_core::learning::request(tx, &model_a, None))
+        .unwrap();
+    let forgotten = forget_in(
+        &lib,
+        &data_dir,
+        &person.id,
+        ForgetKind::Voice,
+        i18n::Locale::EnUs,
+    )
+    .unwrap();
+    let req_a = forgotten
+        .outcome
+        .learning
+        .iter()
+        .find(|r| r.job_id == broscribe_core::learning::profile_job_id(&lib, &model_a))
+        .unwrap()
+        .clone();
+    people.update(&mut visual, |view, cx| {
+        view.finish_forget(
+            &person.id,
+            person_label(&person),
+            ForgetKind::Voice,
+            Ok(forgotten),
+            cx,
+        );
+    });
+    finish_job(&req_a);
+    state.update(&mut visual, |state, cx| state.refresh_recheck(cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(tree.all("people-recheck").len(), 1);
+        assert_eq!(tree.all("people-recheck-open-0").len(), 1);
+    });
+
+    switch_model("synthetic-model-b", &mut visual);
+    visual.update(|window, cx| {
+        assert!(
+            draw_and_read(window, cx).all("people-recheck").is_empty(),
+            "active-model forget panel must hide immediately on model switch"
+        );
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(
+            draw_and_read(window, cx).all("people-recheck").is_empty(),
+            "active-model forget panel must not fall back to checking after reads settle"
+        );
+    });
+
+    switch_model(&model_a, &mut visual);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(tree.all("people-recheck").len(), 1);
+        assert_eq!(tree.all("people-recheck-open-0").len(), 1);
+    });
+
+    // (b) Explicit older-model X forget while B is active survives B -> C.
+    std::fs::remove_dir_all(Queue::open(lib.root()).unwrap().job_dir(&req_a.job_id)).unwrap();
+    switch_model("synthetic-model-b", &mut visual);
+    visual.run_until_parked();
+    select(&people, &person, &mut visual);
+    lib.write(|tx| broscribe_core::learning::request(tx, "synthetic-previous-model", None))
+        .unwrap();
+    let forgotten_x = forget_in(
+        &lib,
+        &data_dir,
+        &person.id,
+        ForgetKind::Voice,
+        i18n::Locale::EnUs,
+    )
+    .unwrap();
+    let req_x = forgotten_x
+        .outcome
+        .learning
+        .iter()
+        .find(|r| {
+            r.job_id == broscribe_core::learning::profile_job_id(&lib, "synthetic-previous-model")
+        })
+        .unwrap()
+        .clone();
+    assert_eq!(forgotten_x.outcome.learning.len(), 1);
+    people.update(&mut visual, |view, cx| {
+        view.finish_forget(
+            &person.id,
+            person_label(&person),
+            ForgetKind::Voice,
+            Ok(forgotten_x),
+            cx,
+        );
+    });
+    finish_job(&req_x);
+    state.update(&mut visual, |state, cx| state.refresh_recheck(cx));
+    visual.run_until_parked();
+    switch_model("synthetic-model-c", &mut visual);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.all("people-recheck").len(),
+            1,
+            "explicit older-model forget must stay visible across B -> C"
+        );
+        assert_eq!(tree.all("people-recheck-open-0").len(), 1);
+    });
 }
 
 #[gpui::test]

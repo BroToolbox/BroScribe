@@ -389,40 +389,29 @@ fn settings_preferences_and_window_state_have_json_parity() {
 }
 
 #[test]
-fn macos_status_item_and_compact_panel_preferences_round_trip_with_json() {
+fn macos_status_item_preference_round_trips_with_json() {
     let dir = tempfile::tempdir().unwrap();
     let deps = fixture(dir.path());
     assert_eq!(
         command(&deps, &["app", "status-item", "status"]).1["show_status_item"],
         true
     );
-    assert_eq!(
-        command(&deps, &["app", "panel-compact", "status"]).1["compact"],
-        false
-    );
 
     let (_, item, _) = command(&deps, &["app", "status-item", "off"]);
-    let (_, panel, _) = command(&deps, &["app", "panel-compact", "on"]);
     assert_eq!(item["show_status_item"], false);
-    assert_eq!(panel["compact"], true);
-    assert!(panel["revision"].as_u64() > item["revision"].as_u64());
     let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let saved = Config::load(&data).unwrap();
-    assert!(!saved.show_status_item() && saved.panel.compact);
+    assert!(!saved.show_status_item());
 
     assert_eq!(
-        command(&deps, &["app", "panel-compact", "on"]).1["changed"],
+        command(&deps, &["app", "status-item", "off"]).1["changed"],
         false
     );
     assert_eq!(
         command(&deps, &["app", "status-item", "on"]).1["show_status_item"],
         true
-    );
-    assert_eq!(
-        command(&deps, &["app", "panel-compact", "off"]).1["compact"],
-        false
     );
 }
 

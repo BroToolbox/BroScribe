@@ -5,7 +5,7 @@ use gpui::rems;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::model_catalog::HotwordNote;
-use crate::ui::kit::Input;
+use crate::ui::kit::Textarea;
 
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
@@ -206,9 +206,10 @@ impl SettingsView {
                 kit::stack()
                     .items_stretch()
                     .gap(kit::SPACE_HALF)
-                    .child(heading(
+                    .child(super::search::section_heading(
                         "settings-your-voice",
                         i18n::t_in(locale, Key::SettingsSpeechYourVoiceHeading),
+                        cx,
                     ))
                     .child(muted(
                         "settings-your-voice-note",
@@ -313,7 +314,7 @@ impl SettingsView {
                     .gap(kit::CONTROL_GAP)
                     .child(
                         div().flex_1().min_w(rems(12.)).child(
-                            Input::new(&self.words)
+                            Textarea::new(&self.words)
                                 .aria_label(i18n::t_in(locale, Key::SettingsSpeechWordPlaceholder))
                                 .disabled(saving),
                         ),

@@ -31,7 +31,7 @@ pub use fake_clock::FakeClock;
 pub use glob::glob_match;
 pub use machine::{
     Answer, DetectEvent, DetectState, DetectionMachine, EndReason, OpenDetection, PolicyChoice,
-    Rearm, same_occurrence,
+    PolicySample, Rearm, same_occurrence,
 };
 pub use observe::{Sighting, TitleState, observe};
 pub use rules::{AppRule, DetectRules, HelperRule, Policy, PolicyOverrides, Timing};

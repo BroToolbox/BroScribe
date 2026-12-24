@@ -18,6 +18,22 @@ pub(super) enum SpeechModelFilter {
     Recommended,
 }
 
+impl SpeechModelFilter {
+    fn shows(self, row: &ModelRow, langs: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Downloaded => row.installed(),
+            Self::Recommended => row.platform_supported && is_recommended(row, langs),
+        }
+    }
+}
+
+/// The speech models that can have a card: those this computer runs, and the
+/// one in use.
+fn is_speech_card(row: &ModelRow, active_asr: &str) -> bool {
+    row.has_role(ROLE_ASR) && (row.platform_supported || row.id == active_asr)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum SpeechCardFocusKind {
     Use,
@@ -243,33 +259,10 @@ impl SettingsView {
         self.state.read(cx).config().effective_preferred_languages()
     }
 
-    /// Returns the IDs of ASR cards currently visible under the active filter.
-    pub(super) fn visible_speech_card_ids(&self, cx: &App) -> Vec<String> {
-        let state = self.state.read(cx);
-        let active_asr = state.config().profile.asr.as_str();
-        let langs = self.configured_speech_languages(cx);
-        let filter = self.models.filter;
-        let catalog = state.model_catalog().read(cx);
-        let candidates: Vec<&ModelRow> = catalog
-            .list()
-            .rows
-            .iter()
-            .filter(|row| {
-                row.has_role(ROLE_ASR) && (row.platform_supported || row.id == active_asr)
-            })
-            .collect();
-        let ranked = rank_speech_models(&candidates, &langs);
-        ranked
-            .into_iter()
-            .filter(|row| match filter {
-                SpeechModelFilter::All => true,
-                SpeechModelFilter::Downloaded => row.installed(),
-                SpeechModelFilter::Recommended => {
-                    row.platform_supported && is_recommended(row, &langs)
-                }
-            })
-            .map(|row| row.id.clone())
-            .collect()
+    /// Whether the active filter shows a speech model card for `row`.
+    pub(super) fn shows_speech_card(&self, row: &ModelRow, cx: &App) -> bool {
+        is_speech_card(row, &self.state.read(cx).config().profile.asr)
+            && (self.models.filter).shows(row, &self.configured_speech_languages(cx))
     }
 
     /// Speech Models card UI inside `SpeechModelsCard::SpeechModels`.
@@ -281,7 +274,7 @@ impl SettingsView {
         let langs = self.configured_speech_languages(cx);
         let filter = self.models.filter;
         let catalog = state.model_catalog().read(cx);
-        let list = catalog.list().clone();
+        let list = catalog.shared_list();
         let loaded = catalog.loaded();
         let loading = catalog.loading();
         let error = catalog.error().is_some();
@@ -300,21 +293,13 @@ impl SettingsView {
         let candidates: Vec<&ModelRow> = list
             .rows
             .iter()
-            .filter(|row| {
-                row.has_role(ROLE_ASR) && (row.platform_supported || row.id == active_asr)
-            })
+            .filter(|row| is_speech_card(row, &active_asr))
             .collect();
         let ranked = rank_speech_models(&candidates, &langs);
         let recommended_id = recommended_speech_model(&ranked, &langs).map(str::to_owned);
         let visible_rows: Vec<&ModelRow> = ranked
             .into_iter()
-            .filter(|row| match filter {
-                SpeechModelFilter::All => true,
-                SpeechModelFilter::Downloaded => row.installed(),
-                SpeechModelFilter::Recommended => {
-                    row.platform_supported && is_recommended(row, &langs)
-                }
-            })
+            .filter(|row| filter.shows(row, &langs))
             .collect();
         let visible_ids: Vec<&str> = visible_rows.iter().map(|r| r.id.as_str()).collect();
 

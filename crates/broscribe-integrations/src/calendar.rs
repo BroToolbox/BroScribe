@@ -43,6 +43,9 @@ pub struct CalendarEvent {
     pub google: Option<crate::GoogleCalendarStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ical_uid: Option<String>,
+    /// What Microsoft calls the whole series: its `ical_uid` differs for each occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
     /// Canonical UTC RFC 3339 original occurrence start, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence_id: Option<String>,
@@ -222,6 +225,7 @@ impl CalendarEvent {
             remote: None,
             google: None,
             ical_uid: event.ical_uid,
+            series_id: None,
             occurrence_id: Some(DateTime::from_timestamp(event.original_start_s, 0)?.to_rfc3339()),
         })
     }
@@ -301,6 +305,7 @@ impl CalendarEvent {
                 if p.name.is_none() {
                     p.name = attendee.name;
                 }
+                p.is_self |= attendee.is_self;
             } else {
                 let idx = meeting.participants.len();
                 if let Some(email) = attendee.email.as_deref() {
@@ -471,6 +476,7 @@ mod tests {
                 selection_generation: 1,
             }),
             ical_uid: None,
+            series_id: None,
             occurrence_id: None,
         }
     }
@@ -618,6 +624,24 @@ mod tests {
         event.apply_to(&mut meeting);
         assert_eq!(meeting.title.as_deref(), Some("Synthetic planning"));
         assert_eq!(meeting.title_source, Some(TitleSource::Calendar));
+    }
+    #[test]
+    fn an_invitation_of_the_user_marks_the_row_it_joins() {
+        use broscribe_core::{MeetingId, schema};
+        let now = Utc::now();
+        let id = MeetingId::parse("m-abc123").unwrap();
+        let mut meeting = schema::Meeting::new(id, schema::Source::Import, now.fixed_offset());
+        let mut event = event("synthetic", now, "https://meet.google.com/fake");
+        event.attendees[0].is_self = true;
+        meeting.participants.push(schema::Participant {
+            name: event.attendees[0].name.clone(),
+            email: event.attendees[0].email.clone(),
+            evidence: vec!["roster".into()],
+            ..Default::default()
+        });
+        event.apply_to(&mut meeting);
+        assert_eq!(meeting.participants.len(), event.attendees.len());
+        assert!(meeting.participants[0].is_self);
     }
     #[test]
     fn cache_retains_only_thirty_days() {

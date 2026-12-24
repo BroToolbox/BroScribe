@@ -4,15 +4,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use broscribe_core::index::{
-    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
-    PersonSummary,
+    self, ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
+    IndexRevision, PersonSummary,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
 use broscribe_core::{Error, MeetingId, PersonId, Result, ops};
-use chrono::{DateTime, Datelike as _, Days, FixedOffset, Local, NaiveDate, TimeZone as _};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone as _};
 
 use crate::i18n::{self, Key as CopyKey, Locale};
+use crate::ui::format::{LocalDay, local_day};
 use crate::ui::select::OptionItem;
 use broscribe_core::manual_actions::{self, Create};
 
@@ -62,17 +63,13 @@ impl Due {
         (Self::None, CopyKey::ActionsNoDue),
     ];
 
-    fn matches(self, item: &ActionItem, today: NaiveDate) -> bool {
+    fn query(self, today: NaiveDate) -> Option<index::Due> {
         match self {
-            Self::Any => true,
-            Self::Today => item.due == Some(today),
-            Self::Overdue => {
-                item.status == ActionStatus::Open && item.due.is_some_and(|date| date < today)
-            }
-            Self::Week => item
-                .due
-                .is_some_and(|date| (today..=week_end(today)).contains(&date)),
-            Self::None => item.due.is_none(),
+            Self::Any => None,
+            Self::Today => Some(index::Due::Between(today, today)),
+            Self::Overdue => Some(index::Due::OverdueOn(today)),
+            Self::Week => Some(index::Due::Between(today, index::week_end(today))),
+            Self::None => Some(index::Due::Unset),
         }
     }
 }
@@ -107,10 +104,6 @@ fn day_start(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
         .map(|date| date.fixed_offset())
 }
 
-pub(super) fn week_end(today: NaiveDate) -> NaiveDate {
-    today + Days::new(6 - u64::from(today.weekday().num_days_from_monday()))
-}
-
 pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
     title
         .filter(|title| !title.trim().is_empty())
@@ -118,9 +111,13 @@ pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &s
 }
 
 /// Unfiltered data supplies stable filter options, even after a choice
-/// returns no rows. Refresh it when the library changes, not on every keystroke.
+/// returns no rows. Refresh it when the library changes, not on every keystroke
+/// or visit.
 #[derive(Default)]
 pub(super) struct Catalog {
+    /// The index state, language and local day it was read in: labels say
+    /// Today, and local times.
+    pub(super) version: Option<(IndexRevision, Locale, LocalDay)>,
     actions: Vec<Arc<ActionItem>>,
     decisions: Vec<Arc<DecisionItem>>,
     pub manual_actions: usize,
@@ -224,6 +221,7 @@ impl Catalog {
             .map(|topic| OptionItem::new(topic.clone(), topic))
             .collect();
         Ok(Self {
+            version: None,
             actions: actions.into_iter().map(Arc::new).collect(),
             decisions: decisions.into_iter().map(Arc::new).collect(),
             manual_actions,
@@ -283,9 +281,13 @@ pub(super) fn read_in(
         Err(error) => return Err(error),
     };
     index.read_snapshot_without_vectors(|| {
-        let catalog = match catalog {
+        let version = Some((index.read_revision()?, locale, local_day()));
+        let catalog = match catalog.filter(|catalog| catalog.version == version) {
             Some(catalog) => catalog,
-            None => Arc::new(Catalog::read(&index, locale)?),
+            None => Arc::new(Catalog {
+                version,
+                ..Catalog::read(&index, locale)?
+            }),
         };
         let (since, until) = filter.dates.map_or((None, None), |(start, end)| {
             (day_start(start), end.succ_opt().and_then(day_start))
@@ -293,11 +295,13 @@ pub(super) fn read_in(
         let text = (!filter.words.trim().is_empty()).then(|| filter.words.trim().to_owned());
         let meeting = &filter.meeting;
         let shared = filter.dates.is_some() || meeting.is_some() || text.is_some();
-        let mut actions = if shared || filter.owner.is_some() {
+        let due = filter.due.query(today);
+        let mut actions = if shared || filter.owner.is_some() || due.is_some() {
             index
                 .list_actions(&ActionQuery {
                     owner: filter.owner.clone(),
                     status: filter.status.query(),
+                    due,
                     since,
                     until,
                     meeting: meeting.clone(),
@@ -321,7 +325,6 @@ pub(super) fn read_in(
                 .cloned()
                 .collect()
         };
-        actions.retain(|item| filter.due.matches(item, today));
         let rank = |item: &ActionItem| match item.status {
             ActionStatus::Open => 0,
             ActionStatus::Done => 1,
@@ -396,7 +399,7 @@ pub(in crate::views) struct StatusVersion {
     status: ActionStatus,
     source: StatusSource,
     updated: Option<DateTime<FixedOffset>>,
-    at: f64,
+    at: Option<f64>,
 }
 
 impl From<&ActionItem> for StatusVersion {
@@ -416,7 +419,7 @@ impl From<&Action> for StatusVersion {
             status: action.status,
             source: action.status_source,
             updated: action.status_updated_at,
-            at: action.at_s,
+            at: Some(action.at_s),
         }
     }
 }
@@ -572,32 +575,66 @@ pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     })
 }
 
+/// Where a meeting page opens for an action or decision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    Line(u32),
+    /// The transcript at this second, where no single line is known.
+    Time(f64),
+}
+
 #[derive(Clone)]
-pub(super) struct Source {
-    pub meeting: MeetingId,
-    pub action: bool,
-    pub id: String,
-    pub at: f64,
-    pub stale: bool,
+pub(crate) struct Source {
+    pub(super) meeting: MeetingId,
+    pub(super) action: bool,
+    pub(super) id: String,
+    /// `None` for a manual action: its file knows.
+    pub(super) at: Option<f64>,
+    pub(super) stale: bool,
 }
 
 impl Source {
-    pub(super) fn segment(&self, lib: &Library) -> Option<u32> {
-        if self.stale || !self.at.is_finite() || self.at < 0. {
+    pub(in crate::views) fn action(item: &ActionItem) -> Option<Self> {
+        Some(Self {
+            meeting: item.meeting_id.clone()?,
+            action: true,
+            id: item.action_id.clone(),
+            at: item.at_s,
+            stale: item.stale || item.enrichment_stale,
+        })
+    }
+
+    pub(crate) fn meeting(&self) -> &MeetingId {
+        &self.meeting
+    }
+
+    /// `None` opens the meeting itself.
+    pub(crate) fn place(&self, lib: &Library) -> Option<Place> {
+        if self.stale || self.at.is_some_and(|at| !at.is_finite() || at < 0.) {
             return None;
         }
         let meeting = lib.load_meeting_without_words(&self.meeting).ok()?;
+        let Some(at) = self.at else {
+            let action = manual_actions::get(lib, &self.id).ok()?;
+            let linked = action.meeting_id.as_ref() == Some(&self.meeting);
+            let at = action.at_s.filter(|_| linked)?;
+            let mut lines = manual_actions::lines_from(&meeting, at);
+            return Some(match (lines.next(), lines.next()) {
+                (Some(line), None) => Place::Line(line.id),
+                _ => Place::Time(at),
+            });
+        };
         let enrichment = meeting.enrichment.as_ref().filter(|e| !e.stale)?;
         let current = if self.action {
             enrichment
                 .actions
                 .iter()
-                .any(|item| item.id == self.id && item.at_s == self.at && !item.stale)
+                .any(|item| item.id == self.id && item.at_s == at && !item.stale)
         } else {
             enrichment
                 .decisions
                 .iter()
-                .any(|item| item.id == self.id && item.at_s == self.at)
+                .any(|item| item.id == self.id && item.at_s == at)
         };
         if !current {
             return None;
@@ -606,9 +643,9 @@ impl Source {
         let mut covering = meeting
             .segments
             .iter()
-            .filter(|line| line.start <= self.at && self.at < line.end);
+            .filter(|line| line.start <= at && at < line.end && !line.text.trim().is_empty());
         let line = covering.next()?;
-        covering.next().is_none().then_some(line.id)
+        covering.next().is_none().then_some(Place::Line(line.id))
     }
 }
 

@@ -11,8 +11,6 @@
 //! - `CalendarCache::detection_event_id` returns `Some(id)` iff there is a
 //!   unique stable occurrence matching `(app, at)` and no conflicting copy
 //!   with the same `(ical_uid, occurrence_id)` disagrees on `app`, `start`, or `end`.
-//! - `UpcomingEvent::allows_policy` accepts every explicit choice, above or
-//!   below the app policy, exactly when the event has a stable ID.
 //! - A stored choice round-trips with its `explicit_override` flag; a legacy
 //!   bare-string file reads as not explicit; `clear_event_policy` removes it.
 //! - `CalendarCache::upcoming` returns at most `limit` future positive-duration
@@ -26,8 +24,7 @@ use broscribe_core::{PersonId, calendar::EventRecordingPolicy, schema::Person};
 use broscribe_integrations::{
     Attendee, CalendarCache, CalendarEvent, IntegrationId,
     upcoming::{
-        AttendeeMatcher, EventPolicyChoice, UpcomingEvent, clear_event_policy, event_policy,
-        set_event_policy,
+        AttendeeMatcher, EventPolicyChoice, clear_event_policy, event_policy, set_event_policy,
     },
 };
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
@@ -85,6 +82,7 @@ fn make_event(
         remote: None,
         google: None,
         ical_uid,
+        series_id: None,
         occurrence_id,
     }
 }
@@ -302,53 +300,6 @@ proptest! {
         );
         clear_event_policy(tmp.path(), &id).unwrap();
         prop_assert_eq!(event_policy(tmp.path(), &id).unwrap(), None);
-    }
-}
-
-#[test]
-fn prop_allows_policy_accepts_explicit_choices_both_ways_with_a_stable_id() {
-    let now = base_utc();
-    let policies = [
-        EventRecordingPolicy::Auto,
-        EventRecordingPolicy::Ask,
-        EventRecordingPolicy::Never,
-    ];
-    let app_policies = [
-        None,
-        Some(EventRecordingPolicy::Auto),
-        Some(EventRecordingPolicy::Ask),
-        Some(EventRecordingPolicy::Never),
-    ];
-    for app_policy in app_policies {
-        for event_id in [Some("a".repeat(64)), None] {
-            for choice in policies {
-                let event = UpcomingEvent {
-                    conflicting_start: false,
-                    details_omitted: false,
-                    event_id: event_id.clone(),
-                    other_event_ids: Vec::new(),
-                    title: Some("Synthetic".into()),
-                    start: now,
-                    end: now + TimeDelta::minutes(30),
-                    join_links: Vec::new(),
-                    app: Some("teams".into()),
-                    meeting_app_detected: false,
-                    attendees: Vec::new(),
-                    policy: app_policy,
-                    app_policy,
-                    policy_overridden: false,
-                    explicit_override: false,
-                    policy_applies: true,
-                    effective_policy: app_policy,
-                    policy_label: String::new(),
-                };
-                assert_eq!(
-                    event.allows_policy(choice),
-                    event_id.is_some(),
-                    "app_policy={app_policy:?}, choice={choice:?}, event_id={event_id:?}"
-                );
-            }
-        }
     }
 }
 

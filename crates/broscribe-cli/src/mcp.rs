@@ -486,7 +486,7 @@ struct SearchFilters {
     /// Match all words (case/accent-insensitive); omit to list all.
     #[serde(default)]
     query: Option<String>,
-    /// Person ID, name, alias or email.
+    /// Person ID/name/alias/email.
     #[serde(default)]
     person: Option<String>,
     #[serde(default)]
@@ -503,7 +503,7 @@ struct SearchFilters {
     needs_names: Option<bool>,
     /// Filter by saved summary.
     has_summary: Option<bool>,
-    /// Start bound: `30d`, `12h`, `2w`, `YYYY-MM-DD`, or RFC 3339.
+    /// `30d`, `12h`, `2w`, `YYYY-MM-DD` or RFC 3339.
     #[serde(default)]
     since: Option<String>,
     /// End bound (date includes that day).
@@ -572,6 +572,7 @@ struct ActionItemsParams {
     owner: Option<String>,
     #[serde(default)]
     status: Option<ActionStatusParam>,
+    due: Option<crate::cli::DueArg>,
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
@@ -619,6 +620,13 @@ struct MeetingParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct FollowUpParams {
+    meeting_id: String,
+    #[serde(default)]
+    to_participants: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct PersonParams {
     /// Person ID, name or email.
     person: String,
@@ -626,7 +634,7 @@ struct PersonParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ForgetParams {
-    /// Person ID, name, alias or email.
+    /// Person ID/name/alias/email.
     person: String,
     /// `true` to permanently delete; omit to preview.
     #[serde(default)]
@@ -652,7 +660,7 @@ struct KeepIdentificationParams {
 struct KeepSampleOutlierParams {
     /// Person ID/name/alias/email.
     person: String,
-    /// Sample ID from `recheck_identifications`.
+    /// From `recheck_identifications`.
     sample_id: String,
     /// Evidence revision.
     revision: String,
@@ -680,7 +688,7 @@ struct ReopenIdentificationParams {
 struct RemoveVoiceSampleParams {
     /// Person ID/name/alias/email.
     person: String,
-    /// Sample ID from `list_person_samples` or `recheck_identifications`.
+    /// From `list_person_samples` or `recheck_identifications`.
     sample_id: String,
     /// `true` to delete permanently; omit to preview.
     #[serde(default)]
@@ -764,6 +772,8 @@ struct AddActionParams {
     owner: Option<String>,
     due: Option<String>,
     meeting_id: Option<String>,
+    /// Start of its transcript line.
+    at_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -954,13 +964,13 @@ struct ListTemplatesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TemplateResultParams {
     meeting_id: String,
-    /// Template ID from list_templates.
+    /// From list_templates.
     template_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchGeneratedParams {
-    /// Words to match (all required, case/accent-insensitive).
+    /// All words must match (case/accent-insensitive).
     query: String,
     /// Max results, 1–500 (default 20).
     #[serde(default)]
@@ -969,7 +979,7 @@ struct SearchGeneratedParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchSummariesParams {
-    /// Words to match (all required, case/accent-insensitive).
+    /// All words must match (case/accent-insensitive).
     query: String,
     /// Max results, 1–500 (default 20).
     #[serde(default)]
@@ -1349,19 +1359,19 @@ impl Server {
     async fn preview_follow_up(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingParams>,
+        Parameters(p): Parameters<FollowUpParams>,
     ) -> CallToolResult {
+        use broscribe_core::follow_up::FollowUp;
         let now = self.now();
         reply_value(
             self.gated_local(&ctx, move |lib, _| {
                 let meeting = lib.load_meeting_without_words(&meeting_id(&p.meeting_id)?)?;
-                Ok(serde_json::json!(
-                    broscribe_core::follow_up::FollowUp::from_meeting(
-                        &meeting,
-                        &lib.people_lookup_for_meeting(&meeting)?,
-                        now,
-                    )?
-                ))
+                let people = lib.people_lookup_for_meeting(&meeting)?;
+                let mut draft = FollowUp::from_meeting(&meeting, &people, now)?;
+                if p.to_participants {
+                    draft.address_to(FollowUp::participant_addresses(&lib, &meeting)?);
+                }
+                Ok(serde_json::json!(draft))
             })
             .await,
         )
@@ -1437,6 +1447,7 @@ impl Server {
                         source: p.source.map(Into::into),
                         owner: p.owner.as_deref(),
                         status: p.status.map(Into::into),
+                        due: p.due,
                         since: p.since.as_deref(),
                         until: p.until.as_deref(),
                         meeting: p.meeting_id.as_deref(),
@@ -1446,7 +1457,7 @@ impl Server {
                     at,
                 )?;
                 let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(true);
-                let (_, value) = query::action_list(&index, &q, page.as_ref())?;
+                let (_, value) = query::action_list(&lib, &index, &q, page.as_ref())?;
                 Ok(value)
             })
             .await,
@@ -2039,6 +2050,7 @@ impl Server {
                         .transpose()?,
                     due: action_due(p.due.as_deref())?,
                     meeting_id: p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                    at_s: p.at_s,
                 };
                 let item = ops::with_index_checked(
                     &lib,

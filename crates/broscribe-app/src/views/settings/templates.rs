@@ -1485,7 +1485,7 @@ impl Render for TemplatesSettings {
                     |this, _, cx| this.load(cx),
                 ));
             }
-            Some(Ok(list)) => list.clone(),
+            Some(Ok(list)) => list,
         };
         let mut card = settings_card(cx);
         if list.is_empty() {

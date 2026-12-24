@@ -3529,13 +3529,15 @@ impl Render for IntegrationsView {
                 kit::stack()
                     .items_stretch()
                     .gap(kit::SPACE_1)
-                    .child(
+                    .child(super::search::landing_heading(
+                        "calendars-heading",
                         title(
                             "calendars-heading",
                             i18n::t(Key::SettingsPageCalendarsTitle, cx),
                         )
                         .aria_level(2),
-                    )
+                        cx,
+                    ))
                     .child(
                         text_line(
                             "calendars-intro",

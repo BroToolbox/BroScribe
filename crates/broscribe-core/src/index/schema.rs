@@ -21,7 +21,6 @@ pub(super) const NOTES_VERSION: u32 = 20;
 pub(super) const MEETINGS_BACKFILL: &str = "meetings_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
-pub(super) const MANUAL_ACTIONS_DIGEST: &str = "manual_actions_digest";
 pub(super) const PRECISE_START_VERSION: u32 = 12;
 /// The first layout with Review placement evidence that accounts for visible conflicts.
 pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;
@@ -753,8 +752,6 @@ pub(super) fn clear(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM manual_actions_fts", [])
         .map_err(db)?;
     conn.execute("DELETE FROM manual_actions", []).map_err(db)?;
-    conn.execute("DELETE FROM meta WHERE key = ?1", [MANUAL_ACTIONS_DIGEST])
-        .map_err(db)?;
     for table in DATA_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])
             .map_err(db)?;

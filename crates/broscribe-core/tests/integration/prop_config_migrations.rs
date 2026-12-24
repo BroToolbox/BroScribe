@@ -24,8 +24,8 @@ use broscribe_core::{
         AppConfig, AppLanguage, AppearanceConfig, AudioCheckChoice, AudioConfig,
         AudioSetupOverride, AutoEnrich, CONFIG_STALE, Config, DetectConfig, EnrichmentConfig,
         ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, McpToolsConfig,
-        McpToolsPreset, PanelConfig, Profile, ProviderConfig, ReadingSize, Retention,
-        SetupProgress, SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
+        McpToolsPreset, Profile, ProviderConfig, ReadingSize, Retention, SetupProgress,
+        SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
         TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings, valid_preferred_language_tag,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
@@ -137,7 +137,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
         proptest::option::of(any::<bool>()),
         proptest::option::of(any::<bool>()),
         any::<bool>(),
-        any::<bool>(),
         proptest::option::of(any::<bool>()),
         any::<bool>(),
         valid_thresholds_strategy(),
@@ -187,7 +186,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 open_at_login,
                 show_status_item,
                 hide_controls,
-                panel_compact,
                 live_identity,
                 allow_uncal_me,
                 custom_thresholds,
@@ -268,9 +266,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 show_status_item,
                 hide_controls_from_screen_sharing: hide_controls,
                 language: app_language,
-            };
-            cfg.panel = PanelConfig {
-                compact: panel_compact,
             };
             cfg.live = LiveConfig {
                 identity: live_identity,

@@ -3107,6 +3107,7 @@ pub struct MeetingView {
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
     pending_generated: Option<MeetingTab>,
+    pending_time: Option<f64>,
     find_input: Entity<InputState>,
     find_open: bool,
     find_hits: Vec<usize>,
@@ -3134,7 +3135,7 @@ pub struct MeetingView {
     enrichment_scroll: ScrollHandle,
     translation: translation::Reading,
     follow_up_open: bool,
-    completed_reminders: Vec<broscribe_core::follow_up::TaskDraft>,
+    created_reminders: Vec<follow_up::CreatedReminder>,
     notes: document::Notes,
     rail_scroll: ScrollHandle,
     rail_focus: gpui::FocusHandle,
@@ -3485,6 +3486,7 @@ impl MeetingView {
             pending_library_match: None,
             pending_library_command: None,
             pending_generated: None,
+            pending_time: None,
             find_input,
             find_open: false,
             find_hits: Vec::new(),
@@ -3511,7 +3513,7 @@ impl MeetingView {
             enrichment_scroll: ScrollHandle::new(),
             translation: translation::Reading::default(),
             follow_up_open: false,
-            completed_reminders: Vec::new(),
+            created_reminders: Vec::new(),
             notes: document::Notes::new(window, cx),
             rail_scroll: ScrollHandle::new(),
             rail_focus: cx.focus_handle(),
@@ -4592,6 +4594,9 @@ impl MeetingView {
         if first_load && self.detail_focus.is_focused(window) {
             self.detail_focus().focus(window, cx);
         }
+        if let Some(at) = self.pending_time.take() {
+            self.open_transcript_time(at, window, cx);
+        }
         if let Some(start) = self.playback.pending_start
             && let Playable::File(path) = self.playable()
         {
@@ -4670,6 +4675,34 @@ impl MeetingView {
         }
         self.set_tab(tab, cx);
         self.focus_tab(tab, window, cx);
+    }
+
+    /// Shows the transcript at a time without choosing a line for it.
+    pub(crate) fn open_transcript_time(
+        &mut self,
+        at: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(MeetingTab::Transcript, cx);
+        let Some(data) = &self.data else {
+            self.pending_time = Some(at);
+            return;
+        };
+        let index = line_at(&data.lines, at).unwrap_or(0);
+        if !self.playback.loaded && !self.playback.preparing {
+            // The arrow keys start from the paused position.
+            self.set_position(at, false, window, cx);
+        }
+        self.following_transcript = false;
+        if let Some(row) = self.unhidden_row(index, window, cx) {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: self.transcript_item(row),
+                offset_in_item: px(0.),
+            });
+        }
+        self.detail_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn reveal_library_match(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -14408,6 +14441,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_time_opens_the_transcript_there_without_choosing_a_line(cx: &mut TestAppContext) {
+        let (view, visual, ..) = open_edited_rooted(cx, |_, _| {});
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            view.open_transcript_time(11., window, cx);
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.playback.position_s, 11.);
+            assert_eq!(view.playback.current_line, Some(1));
+            assert_eq!(view.transcript_cursor, None);
+            assert_eq!(view.focused_transcript_row(window), None);
+            // While the meeting is still being read, the time waits.
+            let data = view.data.take();
+            view.open_transcript_time(5., window, cx);
+            assert_eq!(view.pending_time, Some(5.));
+            view.data = data;
+        });
+    }
+
+    #[gpui::test]
+    fn a_turn_too_long_for_an_action_leaves_its_text_empty(cx: &mut TestAppContext) {
+        use broscribe_core::manual_actions::MAX_TEXT;
+        let (view, visual, app, ..) = open_edited_rooted(cx, |m, _| {
+            m.segments[0].text = "a".repeat(MAX_TEXT);
+            m.segments[1].text = "a".repeat(MAX_TEXT + 1);
+        });
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _events = visual.update(|_, cx| {
+            cx.subscribe(&app, move |_, event: &crate::state::AppEvent, _| {
+                if let crate::state::AppEvent::NewMeetingAction { line, .. } = event {
+                    events.borrow_mut().push(line.clone().unwrap());
+                }
+            })
+        });
+        for ix in 0..2 {
+            view.update(visual, |view, cx| view.new_line_action(ix, cx));
+        }
+        let lines = seen.borrow();
+        assert_eq!(lines[0].text.len(), MAX_TEXT);
+        assert!(lines[1].text.is_empty() && lines[1].start > lines[0].start);
+    }
+
+    #[gpui::test]
     fn saved_transcript_menu_copy_and_scope_share_the_selected_line(cx: &mut TestAppContext) {
         use gpui::component::input::Copy;
         let (handle, _, _, _, _dir) = open_edited(cx, header_meeting);
@@ -14439,6 +14515,7 @@ mod tests {
             "Edit text…",
             "Merge with next line",
             "Split line…",
+            "Create action…",
             "Show only lines by Ana Silva",
             "Copy line",
         ];
@@ -18358,7 +18435,7 @@ mod lane_tests {
             "Call ACRON.",
             "Acrons wait for Acron.",
         ];
-        let (meeting, visual, _app, lib, s, dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
             for (segment, text) in meeting.segments.iter_mut().zip(said) {
                 segment.text = text.into();
             }
@@ -18411,10 +18488,22 @@ mod lane_tests {
         });
         assert_eq!(counted(visual), (0, 1));
 
-        // The new word reaches the Word list, and never a command line. Only
-        // an addition is announced.
-        for (added, said) in [(0, "Replaced 3 matches."), (1, "Word added.")] {
-            fixture::reply(dir.path(), json!({ "words_added": added }));
+        // The new word reaches the Word list. Only an addition is announced.
+        let data = app.read_with(visual, |state, _| state.paths().data_dir.clone());
+        for (words, said) in [
+            (&["acorn"][..], "Replaced 3 matches."),
+            (&[], "Word added."),
+        ] {
+            // Another window added it meanwhile, then took it out again.
+            let (config, ()) = Config::update(&data, |config| {
+                config.hotwords = words.iter().map(|&word| word.to_owned()).collect();
+                Ok(())
+            })
+            .unwrap();
+            if words.is_empty() {
+                app.update(visual, |state, cx| state.set_config(config, cx));
+                visual.run_until_parked();
+            }
             fixture::click_meeting_control(visual, "replace-add-word");
             visual.run_until_parked();
             meeting.read_with(visual, |view, cx| {
@@ -18422,12 +18511,7 @@ mod lane_tests {
                 assert_eq!(view.notice_text(notice, cx), said);
             });
         }
-        let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
-        assert!(
-            args.contains("setup --non-interactive --words-file"),
-            "{args}"
-        );
-        assert!(!args.contains("Acorn"), "{args}");
+        assert_eq!(Config::load(&data).unwrap().hotwords, ["Acorn"]);
 
         meeting.update_in(visual, |view, window, cx| {
             view.replay_edit(false, window, cx)

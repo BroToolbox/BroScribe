@@ -1,18 +1,23 @@
 //! One-Hz platform polling, independent of inference and UI availability.
 use crate::{
     Daemon,
-    daemon::{AutoStart, lock},
+    calendar::{call_policy, detection_policy, read_calendars},
+    daemon::{AutoStart, Shared, blocking, lock},
+    integrations::CalendarRead,
 };
 use broscribe_core::config::ConfigCache;
 use broscribe_detect::Policy::Off;
 use broscribe_detect::PolicyChoice::{Cap, IncompleteCalendar, Override};
 use broscribe_detect::{DetectEvent, Detector};
-use broscribe_ipc::{NoticeKind, NotificationRequest, RecordStartParams};
+use broscribe_ipc::{IpcError, NoticeKind, NotificationRequest, RecordStartParams};
 use broscribe_platform_native::NativePlatform;
 use std::{
     cell::OnceCell,
     sync::{Arc, atomic::Ordering},
 };
+
+/// The answer to a changed rule, and what it changed about open detections.
+pub(crate) type Reclassified = Result<(serde_json::Value, Vec<DetectEvent>), IpcError>;
 
 impl Daemon {
     /// Install the platform-backed detector before serving; tests may omit it.
@@ -39,19 +44,18 @@ impl Daemon {
         Ok(())
     }
 
-    /// `detect.reload`: applies the user's rules and policies, then starts,
-    /// asks about or withdraws the detections a changed policy reclassified.
-    pub(crate) async fn reload_detection(
+    /// Applies a changed app rule ([`reload`]) or calendar choice, then starts, asks about
+    /// or withdraws the detections it reclassified.
+    pub(crate) async fn reclassify(
         &self,
-    ) -> Result<serde_json::Value, broscribe_ipc::IpcError> {
+        change: impl FnOnce(&Shared) -> Reclassified + Send + 'static,
+    ) -> Result<serde_json::Value, IpcError> {
         let s = Arc::clone(&self.shared);
-        let (status, events) = tokio::task::spawn_blocking(move || reload(&s))
-            .await
-            .map_err(|e| broscribe_ipc::IpcError::new("internal", format!("task failed: {e}")))??;
+        let (reply, events) = blocking(move || change(&s)).await?;
         for event in events {
             self.on_detection(event).await;
         }
-        Ok(status)
+        Ok(reply)
     }
 
     /// Acts on a start, prompt or withdrawal. While recording, a detected
@@ -107,8 +111,9 @@ pub(crate) fn poll(
         detector.set_watched(watched);
         let cache = OnceCell::new();
         // A failed poll leaves the candidates to `auto_stop_poll_failed`.
-        let events = detector.poll_with_event_policy(|app, at| {
-            crate::calendar::detection_policy(s, &cache, app, at.wall.into())
+        let events = detector.poll_with_event_policy(|app, at, known| {
+            let read = cache.get_or_init(|| read_calendars(s));
+            call_policy(s, read.as_ref(), app, known, at.wall.into())
         })?;
         // Silent when unsure: no readable config, or not every calendar read.
         static CONFIG: ConfigCache = ConfigCache::new();
@@ -120,7 +125,7 @@ pub(crate) fn poll(
         let call = detector
             .browser_call(s.is_recording(), on)
             .filter(|(app, _)| {
-                let (choice, _) = crate::calendar::detection_policy(s, &cache, app, now);
+                let (choice, _) = detection_policy(s, &cache, app, now);
                 !matches!(choice, Cap(Off) | Override(Off) | IncompleteCalendar)
             });
         let notice = call.and_then(|(app, browser)| {
@@ -162,6 +167,22 @@ fn browser_call_notice(app: String, browser: String) -> NotificationRequest {
         actions: Vec::new(),
         meeting_id: None,
     }
+}
+
+/// Judges the open calls that `judged` picks by the calendar and the choices of now, as a
+/// changed app rule is. `answers`: whether the user just set the meeting of this call to Record
+/// automatically. The caller holds the session lock and read the calendar before it.
+pub(crate) fn rejudge(
+    s: &Shared,
+    detector: &mut Detector,
+    read: Option<&CalendarRead>,
+    judged: impl Fn(&str) -> bool,
+    answers: impl Fn(&str, &[String]) -> bool,
+) -> Vec<DetectEvent> {
+    let now = detector.reading().wall.into();
+    detector.resample(judged, answers, |app, call| {
+        call_policy(s, read, app, Some(call), now)
+    })
 }
 
 fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
@@ -297,9 +318,7 @@ pub(crate) fn status(
 /// load leave the current ones (the built-in rules at start-up). The
 /// session lock is held throughout, as admission holds it, so the running
 /// recording's app is known and left alone.
-pub(crate) fn reload(
-    shared: &crate::daemon::Shared,
-) -> Result<(serde_json::Value, Vec<DetectEvent>), broscribe_ipc::IpcError> {
+pub(crate) fn reload(shared: &crate::daemon::Shared) -> Reclassified {
     let settings = load_settings(&shared.cfg.data_dir);
     if let Some(problem) = settings.problem() {
         tracing::warn!("detection settings: {problem}");

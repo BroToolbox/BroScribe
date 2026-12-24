@@ -1724,6 +1724,243 @@ fn a_forget_names_what_keeps_its_own_meeting_unfinished() {
     assert_eq!(indexed(&lib), BTreeSet::new());
 }
 
+/// Also from a guest row that was never linked to them, and after an attempt
+/// that stopped once the profile was gone.
+#[test]
+fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
+    use crate::follow_up::FollowUp;
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails = vec!["ana@example.com".into()];
+    let guest = |name: &str, email: &str, id: Option<&str>| Participant {
+        name: Some(name.into()),
+        email: Some(email.into()),
+        is_self: false,
+        person_id: id.map(pid),
+        evidence: vec!["calendar".into()],
+    };
+    let mut linked = meeting(MA, 1, vec![]);
+    linked.participants = vec![
+        guest("Ana Example", "ana@work.example", Some(ANA)),
+        guest("Bia Example", "bia@example.com", None),
+    ];
+    let mut unlinked = meeting(MB, 2, vec![]);
+    // The second is linked to somebody else by a name they share.
+    unlinked.participants = vec![
+        guest("A. Example", "Ana@example.com", None),
+        guest("Ana Example", "ana@example.com", Some(CAI)),
+    ];
+    for stopped in [false, true] {
+        let (_tmp, lib) = setup(
+            vec![
+                (ana.clone(), vec![basis(0)]),
+                (Person::new(pid(CAI), "Ana Example"), vec![]),
+            ],
+            vec![linked.clone(), unlinked.clone()],
+        );
+        let offered = |id: &str| {
+            let meeting = lib.load_meeting(&mid(id)).unwrap();
+            FollowUp::participant_addresses(&lib, &meeting).unwrap()
+        };
+        let both = ["ana@work.example", "bia@example.com"];
+        assert_eq!(offered(MA), both);
+        // Forgetting only the voice says nothing about an address.
+        with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
+        assert_eq!(offered(MA), both);
+        assert_eq!(offered(MB), ["Ana@example.com"]);
+        let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+        if stopped {
+            // At the mark of the ID: the others are still from the voice.
+            let id: &'static str = Box::leak(key_digest(ANA).into_boxed_str());
+            fsutil::FAIL_DIR_SYNC_FOR.set(Some(id));
+            forget().unwrap_err();
+            // Someone else has the address of the invitation linked to her.
+            let mut cai = lib.load_person(&pid(CAI)).unwrap();
+            cai.emails = vec!["ana@work.example".into()];
+            lib.write(|tx| tx.save_person(&cai)).unwrap();
+            let address = tombstone_path(lib.root(), "ana@example.com");
+            assert!(fs::read_to_string(address).unwrap().contains(VOICE_ONLY));
+            let leaving = people_leaving(&lib).unwrap();
+            let since = linked.started_at;
+            let gone = |address| person_forgotten_since(&lib, &leaving, since, Some(address), None);
+            assert!(gone("Ana@example.com").unwrap() && !gone("bia@example.com").unwrap());
+            assert_eq!(offered(MA), ["bia@example.com"]);
+            assert!(offered(MB).is_empty());
+
+            stop_after("meeting.json");
+            forget().unwrap_err();
+            // The profile is still there, and so is the address in this row.
+            assert!(lib.load_person(&pid(ANA)).is_ok());
+            assert!(offered(MB).is_empty());
+        }
+        let list = lib.root().join(crate::cleanup::PENDING_FILE);
+        let pending = stopped.then(|| fs::read(&list).unwrap());
+        forget().unwrap();
+        assert_eq!(offered(MA), ["bia@example.com"], "stopped {stopped}");
+        if let Some(pending) = pending {
+            // All is done but taking it off the list.
+            fs::write(&list, pending).unwrap();
+            assert!(people_leaving(&lib).unwrap().contains_key(&pid(ANA)));
+            assert_eq!(offered(MA), ["bia@example.com"]);
+        }
+        for id in [MA, MB] {
+            let row = lib.load_meeting(&mid(id)).unwrap().participants.remove(0);
+            assert_eq!(
+                (row.email, row.person_id),
+                (None, None),
+                "stopped {stopped}"
+            );
+            assert!(row.name.is_some(), "the calendar's name stays");
+        }
+        let namesake = lib.load_meeting(&mid(MB)).unwrap().participants.remove(1);
+        assert_eq!((namesake.email, namesake.person_id), (None, Some(pid(CAI))));
+        // An earlier version left the address: it is not offered either.
+        lib.write(|tx| {
+            tx.update_meeting(&mid(MB), |m| {
+                m.participants[0].email = Some("Ana@example.com".into());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(offered(MB).is_empty());
+    }
+}
+
+/// Leaves only the time in every mark, as the first versions wrote them.
+fn as_old_marks(lib: &Library) {
+    for entry in fs::read_dir(lib.root().join(FORGOTTEN_DIR)).unwrap() {
+        let path = entry.unwrap().path();
+        let mark = fs::read_to_string(&path).unwrap();
+        fs::write(&path, mark.split_whitespace().next().unwrap()).unwrap();
+    }
+}
+
+/// Typing a name on a voice makes a profile without an address, and leaves the
+/// invited guest of that name unlinked.
+#[test]
+fn a_guest_forgotten_by_name_is_not_offered() {
+    guest_forgotten_by_name("Ana Example", Person::new(pid(CAI), "Ana Example"));
+    // The user's own marks have one of this name too.
+    let mut me = Person::new(pid(CAI), "Cai Example");
+    me.is_self = true;
+    guest_forgotten_by_name("Self", me);
+}
+
+fn guest_forgotten_by_name(name: &str, namesake: Person) {
+    use crate::follow_up::FollowUp;
+    let mut invited = meeting(MA, 1, vec![]);
+    invited.participants = vec![Participant {
+        name: Some(name.into()),
+        email: Some("ana@work.example".into()),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    }];
+    let ana = Person::new(pid(ANA), name);
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (namesake, vec![])], vec![invited]);
+    let offered = || {
+        let meeting = lib.load_meeting(&mid(MA)).unwrap();
+        FollowUp::participant_addresses(&lib, &meeting).unwrap()
+    };
+    let forget_voice_of =
+        |id: &str| with_index(&lib, |tx, index| forget_voice(tx, index, id)).unwrap();
+    // Also when an earlier version forgot the voice, and again after that.
+    for _ in 0..2 {
+        forget_voice_of(ANA);
+        assert_eq!(offered(), ["ana@work.example"]);
+        as_old_marks(&lib);
+        assert_eq!(offered(), ["ana@work.example"]);
+    }
+    with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    as_old_marks(&lib);
+    assert!(offered().is_empty());
+    // The voice of a namesake later does not bring the address back.
+    for _ in 0..2 {
+        forget_voice_of(CAI);
+        assert!(offered().is_empty());
+    }
+}
+
+/// Nothing says whose address it is: the profile waits for repair, and the
+/// marks of the voice are settled.
+#[test]
+fn an_unreadable_person_to_forget_leaves_no_address_to_offer() {
+    use crate::follow_up::FollowUp;
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails = vec!["ana@example.com".into()];
+    let mut invited = meeting(MA, 1, vec![]);
+    invited.participants = vec![Participant {
+        email: Some("ana@example.com".into()),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    }];
+    let (_tmp, lib) = setup(vec![(ana, vec![])], vec![invited]);
+    let offered = || {
+        let meeting = lib.load_meeting(&mid(MA)).unwrap();
+        FollowUp::participant_addresses(&lib, &meeting)
+    };
+    with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
+    assert_eq!(offered().unwrap(), ["ana@example.com"]);
+    let (profile, saved) = break_profile(&lib, ANA);
+    let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
+    forget().unwrap_err();
+    offered().unwrap_err();
+    // Also when it was moved out instead of repaired.
+    fs::remove_file(&profile).unwrap();
+    offered().unwrap_err();
+    fs::write(&profile, saved).unwrap();
+    assert!(offered().unwrap().is_empty());
+    forget().unwrap();
+    assert!(offered().unwrap().is_empty());
+}
+
+/// The clock went back between the two forgets.
+#[test]
+fn a_person_forgotten_later_than_a_voice_stays_forgotten() {
+    let (_tmp, lib) = setup(vec![], vec![]);
+    let path = tombstone_path(lib.root(), "guest@example.com");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mark = "2026-11-01T09:00:00+00:00 00 voice person:2026-11-01T11:00:00+00:00";
+    fs::write(path, mark).unwrap();
+    let forgotten = |since: &str| {
+        let since = DateTime::parse_from_rfc3339(since).unwrap();
+        let address = Some("guest@example.com");
+        person_forgotten_since(&lib, &BTreeMap::new(), since, address, None).unwrap()
+    };
+    assert!(forgotten("2026-11-01T10:00:00+00:00"));
+    assert!(!forgotten("2026-11-01T12:00:00+00:00"));
+}
+
+/// The merge removes the profile that the marks of the voice were for.
+#[test]
+fn a_voice_forgotten_before_a_merge_hides_no_address() {
+    use crate::follow_up::FollowUp;
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails = vec!["ana@work.example".into()];
+    let mut invited = meeting(MA, 1, vec![]);
+    invited.participants = vec![Participant {
+        name: Some("Ana Example".into()),
+        email: Some("ana@work.example".into()),
+        person_id: Some(pid(ANA)),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    }];
+    let bia = Person::new(pid(BIA), "Bia Example");
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (bia, vec![])], vec![invited]);
+    with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    })
+    .unwrap();
+    let meeting = lib.load_meeting(&mid(MA)).unwrap();
+    let offered = FollowUp::participant_addresses(&lib, &meeting).unwrap();
+    assert_eq!(offered, ["ana@work.example"]);
+}
+
 #[test]
 fn a_forget_removes_nothing_before_a_repair_list_it_cannot_read() {
     let ana = Person::new(pid(ANA), "Ana Example");

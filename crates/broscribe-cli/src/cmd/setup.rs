@@ -624,28 +624,17 @@ fn seed_people(
     Ok((created, updated))
 }
 
-/// The words of a words file: one per line; blank lines and `#` comments skipped.
+/// The words of a words file: one per line; blank lines and `#` comments
+/// skipped, a control character in a word refused.
 fn read_word_list(path: &Path) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
-    Ok(text
+    let words: Vec<String> = text
         .lines()
         .map(str::trim)
-        .filter(|w| !w.is_empty() && !w.starts_with('#'))
+        .filter(|w| !w.starts_with('#'))
         .map(str::to_owned)
-        .collect())
-}
-
-/// Adds the `words` not already in `into` (case-insensitive); returns how many.
-fn merge_words(into: &mut Vec<String>, words: &[String]) -> usize {
-    let mut seen: std::collections::HashSet<String> = into.iter().map(|x| fold(x)).collect();
-    let mut added = 0;
-    for w in words {
-        if seen.insert(fold(w)) {
-            into.push(w.clone());
-            added += 1;
-        }
-    }
-    added
+        .collect();
+    Config::normalize_hotwords(&words)
 }
 
 /// `--enroll-me <meeting|file> --range a-b`: embeds the range outside the
@@ -1069,7 +1058,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             }
             // 7. Words.
             if let Some(words) = &words {
-                words_added = merge_words(&mut c.hotwords, words);
+                words_added = c.add_hotwords(words)?;
                 mark(c, "words");
             }
             Ok(())

@@ -1157,7 +1157,7 @@ impl broscribed::integrations::IntegrationMaintenance for CalendarTicks {
                 events: self.1.lock().unwrap().clone(),
             },
             incomplete: false,
-            copies: Vec::new(),
+            ..Default::default()
         })
     }
     fn reload(&self) -> std::result::Result<(), IpcError> {
@@ -1316,6 +1316,7 @@ async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed
                     remote: None,
                     google: (id == IntegrationId::Google).then_some(GOOGLE_STAMP),
                     ical_uid: None,
+                    series_id: None,
                     occurrence_id: None,
                 }],
             },
@@ -1407,6 +1408,7 @@ async fn recording_snapshot_revokes_only_the_target_account_and_keeps_native_goo
         remote,
         google: (integration == IntegrationId::Google).then_some(GOOGLE_STAMP),
         ical_uid: None,
+        series_id: None,
         occurrence_id: None,
     };
     for (id, integration) in [

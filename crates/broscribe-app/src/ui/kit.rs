@@ -30,7 +30,7 @@ mod actions;
 mod controls;
 mod date_field;
 #[cfg(test)]
-mod focus_harness;
+pub(crate) mod focus_harness;
 #[cfg(test)]
 mod focus_probe_tests;
 mod focus_ring;

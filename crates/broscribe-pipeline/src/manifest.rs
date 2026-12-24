@@ -600,8 +600,8 @@ pub fn fold(s: &str) -> String {
 }
 
 /// Matches a hint, participant or `people[]` entry to a known person: by
-/// e-mail (case-insensitive) when both sides have one, otherwise by
-/// case-folded name or alias.
+/// e-mail (case-insensitive), else by case-folded name or alias unless both
+/// sides have an e-mail.
 pub fn match_person<'p>(
     people: &'p [Person],
     name: Option<&str>,
@@ -609,12 +609,14 @@ pub fn match_person<'p>(
 ) -> Option<&'p Person> {
     let email = email.map(fold).filter(|e| !e.is_empty());
     let name = name.map(fold).filter(|n| !n.is_empty());
-    people.iter().find(|p| match (&email, p.emails.is_empty()) {
-        (Some(e), false) => p.emails.iter().any(|pe| fold(pe) == *e),
-        _ => name
-            .as_ref()
-            .is_some_and(|n| fold(&p.name) == *n || p.aliases.iter().any(|a| fold(a) == *n)),
-    })
+    let has = |p: &&Person| p.emails.iter().any(|e| Some(fold(e)) == email);
+    let named = |p: &&Person| {
+        let mut names = std::iter::once(&p.name).chain(&p.aliases);
+        (email.is_none() || p.emails.is_empty()) && names.any(|n| Some(fold(n)) == name)
+    };
+    // Over all profiles: the owner of the address can come after a namesake.
+    let owner = people.iter().find(has);
+    owner.or_else(|| people.iter().find(named))
 }
 
 /// Whether a hint, participant or `people[]` entry is the user, by the name
@@ -814,6 +816,18 @@ mod tests {
             id(match_person(&people, Some("bru"), Some("b@example.com"))),
             Some("p-000002".into())
         );
+        // The owner of the address comes after a namesake without one.
+        let mut owner = people[0].clone();
+        owner.id = PersonId::parse("p-f0f0f0").unwrap();
+        let mut namesake = people[0].clone();
+        namesake.emails.clear();
+        let sams = [namesake, owner];
+        let matched = match_person(
+            &sams,
+            Some(&sams[0].name),
+            sams[1].emails.first().map(|e| &**e),
+        );
+        assert_eq!(matched.map(|p| &p.id), Some(&sams[1].id));
         assert_eq!(id(match_person(&people, Some("Nobody"), None)), None);
     }
 

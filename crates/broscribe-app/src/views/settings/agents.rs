@@ -976,6 +976,67 @@ pub struct AgentsView {
     tools_back_focus: Option<FocusHandle>,
 }
 
+/// What is installed in one place: its name, its state and, when known, its
+/// path. A link also carries the Link badge.
+fn installed_row(
+    ix: usize,
+    title: &str,
+    (tone, state): (BadgeTone, &'static str),
+    link: bool,
+    path: &str,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let locale = i18n::locale(cx);
+    let badges = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(kit::CONTROL_GAP)
+        .when(link, |badges| {
+            let words = i18n::t_in(locale, Key::SettingsAiToolsBadgeLink);
+            badges.child(kit::badge(BadgeTone::Quiet, words, cx))
+        })
+        .child(kit::badge(tone, state, cx));
+    settings_card_row(ix != 0, cx)
+        .id(("agents-installed-state", ix))
+        .spoken(
+            Role::Group,
+            i18n::fmt_in(
+                locale,
+                Key::SettingsAiToolsRowSpoken,
+                &[("name", title), ("status", state)],
+            ),
+        )
+        .gap(kit::SPACE_1)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(kit::CONTROL_GAP)
+                .child(text_line(
+                    ("agents-installed-name", ix),
+                    Role::Label,
+                    title.to_owned(),
+                ))
+                .child(badges),
+        )
+        .when(!path.is_empty(), |row| {
+            row.child(
+                div()
+                    .id(("agents-installed-path", ix))
+                    .spoken(Role::Label, path.to_owned())
+                    .text_role(TextRole::Mono)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(gpui::base::SelectableText::new(
+                        ("agents-installed-path-text", ix),
+                        path.to_owned(),
+                    )),
+            )
+        })
+}
+
 impl AgentsView {
     /// Creates an AI tools view bound to `state`. Call [`AgentsView::reload`] when shown.
     pub fn new(state: Entity<AppState>) -> Self {
@@ -1340,6 +1401,11 @@ impl AgentsView {
             });
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub(super) fn choose_tools_for_test(&mut self) {
+        self.subview = AiToolsSubview::ChooseTools;
     }
 
     fn open_tools_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1851,164 +1917,52 @@ impl AgentsView {
         let mut row_ix = 0usize;
 
         if let Some(shared) = status.skills.iter().find(|s| s.target == TARGET_AGENTS) {
-            let title = i18n::t_in(locale, Key::SettingsAiToolsDetailsSharedFolder);
-            let (tone, badge_label) = self.skill_target_badge(locale, shared, true);
-            let spoken = i18n::fmt_in(
-                locale,
-                Key::SettingsAiToolsRowSpoken,
-                &[("name", title), ("status", badge_label)],
-            );
-            let mut row = settings_card_row(row_ix != 0, cx)
-                .id(("agents-installed-state", row_ix))
-                .spoken(Role::Group, spoken)
-                .gap(kit::SPACE_1)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(kit::CONTROL_GAP)
-                        .child(text_line(
-                            ("agents-installed-name", row_ix),
-                            Role::Label,
-                            title,
-                        ))
-                        .child(kit::badge(tone, badge_label, cx)),
-                );
-            if !shared.path.is_empty() {
-                row = row.child(
-                    div()
-                        .id(("agents-installed-path", row_ix))
-                        .spoken(Role::Label, shared.path.clone())
-                        .text_role(TextRole::Mono)
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(gpui::base::SelectableText::new(
-                            ("agents-installed-path-text", row_ix),
-                            shared.path.clone(),
-                        )),
-                );
-            }
-            list = list.child(row);
+            list = list.child(installed_row(
+                row_ix,
+                i18n::t_in(locale, Key::SettingsAiToolsDetailsSharedFolder),
+                self.skill_target_badge(locale, shared, true),
+                false,
+                &shared.path,
+                cx,
+            ));
             row_ix += 1;
         }
 
         for (agent_id, detected, kind) in collect_details_agents(status) {
-            let title = agent_display_name(status, agent_id).into_owned();
-            let (tone, badge_label, path) = match kind {
-                DetailsRowKind::OwnSkill(skill) => {
-                    let (tone, badge_label) = self.skill_target_badge(locale, skill, detected);
-                    (tone, badge_label, skill.path.as_str())
-                }
+            let (badge, path) = match kind {
+                DetailsRowKind::OwnSkill(skill) => (
+                    self.skill_target_badge(locale, skill, detected),
+                    skill.path.as_str(),
+                ),
                 DetailsRowKind::CanonicalReader { canonical_state } => {
-                    let (tone, badge_label) = self.canonical_reader_badge(locale, canonical_state);
-                    (tone, badge_label, "")
+                    (self.canonical_reader_badge(locale, canonical_state), "")
                 }
             };
-            let spoken = i18n::fmt_in(
-                locale,
-                Key::SettingsAiToolsRowSpoken,
-                &[("name", &title), ("status", badge_label)],
-            );
-            let mut row = settings_card_row(row_ix != 0, cx)
-                .id(("agents-installed-state", row_ix))
-                .spoken(Role::Group, spoken)
-                .gap(kit::SPACE_1)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(kit::CONTROL_GAP)
-                        .child(text_line(
-                            ("agents-installed-name", row_ix),
-                            Role::Label,
-                            title,
-                        ))
-                        .child(kit::badge(tone, badge_label, cx)),
-                );
-            if !path.is_empty() {
-                row = row.child(
-                    div()
-                        .id(("agents-installed-path", row_ix))
-                        .spoken(Role::Label, path.to_owned())
-                        .text_role(TextRole::Mono)
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(gpui::base::SelectableText::new(
-                            ("agents-installed-path-text", row_ix),
-                            path.to_owned(),
-                        )),
-                );
-            }
-            list = list.child(row);
+            list = list.child(installed_row(
+                row_ix,
+                &agent_display_name(status, agent_id),
+                badge,
+                false,
+                path,
+                cx,
+            ));
             row_ix += 1;
         }
 
         if status.link_state != LINK_UNSUPPORTED && !status.link_path.is_empty() {
-            let title = i18n::t_in(locale, Key::SettingsAiToolsItemTerminalCommand);
-            let (tone, state_label) = match status.link_state.as_str() {
-                LINK_OURS => (
-                    BadgeTone::Strong,
-                    i18n::t_in(locale, Key::SettingsAiToolsBadgeInstalled),
-                ),
-                LINK_OTHER => (
-                    BadgeTone::Attention,
-                    i18n::t_in(locale, Key::SettingsAiToolsBadgeNameInUse),
-                ),
-                _ => (
-                    BadgeTone::Neutral,
-                    i18n::t_in(locale, Key::SettingsAiToolsBadgeNotInstalled),
-                ),
+            let (tone, state) = match status.link_state.as_str() {
+                LINK_OURS => (BadgeTone::Strong, Key::SettingsAiToolsBadgeInstalled),
+                LINK_OTHER => (BadgeTone::Attention, Key::SettingsAiToolsBadgeNameInUse),
+                _ => (BadgeTone::Neutral, Key::SettingsAiToolsBadgeNotInstalled),
             };
-            let spoken = i18n::fmt_in(
-                locale,
-                Key::SettingsAiToolsRowSpoken,
-                &[("name", title), ("status", state_label)],
-            );
-            list = list.child(
-                settings_card_row(row_ix != 0, cx)
-                    .id(("agents-installed-state", row_ix))
-                    .spoken(Role::Group, spoken)
-                    .gap(kit::SPACE_1)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(kit::CONTROL_GAP)
-                            .child(text_line(
-                                ("agents-installed-name", row_ix),
-                                Role::Label,
-                                title,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(kit::CONTROL_GAP)
-                                    .child(kit::badge(
-                                        BadgeTone::Quiet,
-                                        i18n::t_in(locale, Key::SettingsAiToolsBadgeLink),
-                                        cx,
-                                    ))
-                                    .child(kit::badge(tone, state_label, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("agents-installed-path", row_ix))
-                            .spoken(Role::Label, status.link_path.clone())
-                            .text_role(TextRole::Mono)
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(gpui::base::SelectableText::new(
-                                ("agents-installed-path-text", row_ix),
-                                status.link_path.clone(),
-                            )),
-                    ),
-            );
+            list = list.child(installed_row(
+                row_ix,
+                i18n::t_in(locale, Key::SettingsAiToolsItemTerminalCommand),
+                (tone, i18n::t_in(locale, state)),
+                true,
+                &status.link_path,
+                cx,
+            ));
         }
 
         details = details.child(settings_card(cx).w_full().min_w_0().child(list));
@@ -2545,8 +2499,6 @@ impl AgentsView {
             let cli_path = self.cli_path(cx);
             let command_text = mcp_command(&cli_path, NativePlatform::host_platform());
             let json_text = mcp_json(&cli_path);
-            let copied_cmd = self.copied == Some(CopiedKind::Command);
-            let copied_json = self.copied == Some(CopiedKind::Json);
 
             card = card.child(
                 settings_card_row(true, cx)
@@ -2564,8 +2516,11 @@ impl AgentsView {
                         },
                     )))
                     .when(self.other_open, |row| {
-                        let copy_cmd_value = command_text.clone();
-                        let copy_json_value = json_text.clone();
+                        let spoken_command = i18n::fmt_in(
+                            locale,
+                            Key::SettingsAiToolsOtherCommandA11y,
+                            &[("command", &command_text)],
+                        );
                         row.child(
                             kit::stack()
                                 .id("mcp-other-body")
@@ -2579,112 +2534,23 @@ impl AgentsView {
                                     i18n::t_in(locale, Key::SettingsAiToolsOtherCommandNote),
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(kit::CONTROL_GAP)
-                                        .child(
-                                            div()
-                                                .id("mcp-other-command-box")
-                                                .spoken(
-                                                    Role::Label,
-                                                    i18n::fmt_in(
-                                                        locale,
-                                                        Key::SettingsAiToolsOtherCommandA11y,
-                                                        &[("command", &command_text)],
-                                                    ),
-                                                )
-                                                .text_role(TextRole::Mono)
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .flex_1()
-                                                .min_w(rems(12.))
-                                                .child(gpui::base::SelectableText::new(
-                                                    "mcp-other-command",
-                                                    command_text.clone(),
-                                                )),
-                                        )
-                                        .child(kit::focus_target(
-                                            Button::new("mcp-copy-command")
-                                                .debug_selector(|| "mcp-copy-command".into())
-                                                .label(if copied_cmd {
-                                                    i18n::t_in(
-                                                        locale,
-                                                        Key::SettingsAiToolsOtherCopied,
-                                                    )
-                                                } else {
-                                                    i18n::t_in(
-                                                        locale,
-                                                        Key::SettingsAiToolsOtherCopy,
-                                                    )
-                                                })
-                                                .outline()
-                                                .small()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            copy_cmd_value.clone(),
-                                                        ),
-                                                    );
-                                                    this.copied = Some(CopiedKind::Command);
-                                                    cx.notify();
-                                                })),
-                                        )),
-                                )
+                                .child(self.copy_box(
+                                    CopiedKind::Command,
+                                    command_text,
+                                    spoken_command,
+                                    cx,
+                                ))
                                 .child(muted(
                                     "mcp-other-json-note",
                                     i18n::t_in(locale, Key::SettingsAiToolsOtherJsonNote),
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap(kit::CONTROL_GAP)
-                                        .child(
-                                            div()
-                                                .id("mcp-other-json-box")
-                                                .spoken(Role::Label, json_text.clone())
-                                                .text_role(TextRole::Mono)
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .flex_1()
-                                                .min_w(rems(12.))
-                                                .child(gpui::base::SelectableText::new(
-                                                    "mcp-other-json",
-                                                    json_text.clone(),
-                                                )),
-                                        )
-                                        .child(kit::focus_target(
-                                            Button::new("mcp-copy-json")
-                                                .debug_selector(|| "mcp-copy-json".into())
-                                                .label(if copied_json {
-                                                    i18n::t_in(
-                                                        locale,
-                                                        Key::SettingsAiToolsOtherCopied,
-                                                    )
-                                                } else {
-                                                    i18n::t_in(
-                                                        locale,
-                                                        Key::SettingsAiToolsOtherCopyJson,
-                                                    )
-                                                })
-                                                .outline()
-                                                .small()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            copy_json_value.clone(),
-                                                        ),
-                                                    );
-                                                    this.copied = Some(CopiedKind::Json);
-                                                    cx.notify();
-                                                })),
-                                        )),
-                                ),
+                                .child(self.copy_box(
+                                    CopiedKind::Json,
+                                    json_text.clone(),
+                                    json_text,
+                                    cx,
+                                )),
                         )
                     }),
             );
@@ -2700,6 +2566,63 @@ impl AgentsView {
             card,
             cx,
         )
+    }
+
+    /// Text for another app's settings, beside its Copy button.
+    fn copy_box(
+        &self,
+        kind: CopiedKind,
+        text: String,
+        spoken: String,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (id, copy_id, copy) = match kind {
+            CopiedKind::Command => (
+                "mcp-other-command",
+                "mcp-copy-command",
+                Key::SettingsAiToolsOtherCopy,
+            ),
+            CopiedKind::Json => (
+                "mcp-other-json",
+                "mcp-copy-json",
+                Key::SettingsAiToolsOtherCopyJson,
+            ),
+        };
+        let label = if self.copied == Some(kind) {
+            Key::SettingsAiToolsOtherCopied
+        } else {
+            copy
+        };
+        let copied_text = text.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .when(kind == CopiedKind::Command, |row| row.items_center())
+            .justify_between()
+            .gap(kit::CONTROL_GAP)
+            .child(
+                div()
+                    .id(format!("{id}-box"))
+                    .spoken(Role::Label, spoken)
+                    .text_role(TextRole::Mono)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .flex_1()
+                    .min_w(rems(12.))
+                    .child(gpui::base::SelectableText::new(id, text)),
+            )
+            .child(kit::focus_target(
+                Button::new(copy_id)
+                    .debug_selector(move || copy_id.into())
+                    .label(i18n::t(label, cx))
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied_text.clone()));
+                        this.copied = Some(kind);
+                        cx.notify();
+                    })),
+            ))
     }
 
     fn render_choose_tools(

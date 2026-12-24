@@ -6,7 +6,7 @@ use broscribe_platform::{HostPlatform, SystemSettingsOpener as _};
 
 use crate::i18n::{self, Key};
 
-use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
+use super::render::{settings_card, settings_card_row, settings_section};
 use super::*;
 
 impl SettingsView {
@@ -29,82 +29,62 @@ impl SettingsView {
     }
 
     pub(super) fn render_consent_reminder(&self, cx: &Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
-        let enabled = self.state.read(cx).config().consent_reminder;
-        let control = Switch::new("consent-reminder")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(self.saving.contains("consent-reminder"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                let enabled = *checked;
-                this.apply_setting(
-                    "consent-reminder",
-                    move |config| config.consent_reminder = enabled,
-                    cx,
-                );
-            }));
-        switch_setting(
-            "consent-reminder-label",
-            "consent-reminder-state",
-            i18n::t_in(locale, Key::SettingsRecordingConsentTitle),
-            (
+        self.config_switch_row(
+            [
+                "consent-reminder-label",
+                "consent-reminder-state",
                 "consent-reminder-help",
-                i18n::t_in(locale, Key::SettingsRecordingConsentNote),
-            ),
-            enabled,
-            control,
+                "consent-reminder",
+            ],
+            "consent-reminder",
+            [
+                Key::SettingsRecordingConsentTitle,
+                Key::SettingsRecordingConsentNote,
+            ],
+            self.state.read(cx).config().consent_reminder,
+            |config, on| config.consent_reminder = on,
             cx,
         )
-        .children(self.setting_notice("consent-reminder", cx))
     }
 
     /// `[detect] browser_calls`, read by the recording agent.
     fn render_browser_calls(&self, cx: &Context<Self>) -> Div {
-        let on = self.state.read(cx).config().detect.browser_calls_enabled();
-        let control = Switch::new("browser-calls")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(on)
-            .disabled(self.saving.contains("browser-calls"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                let on = Some(*checked);
-                this.apply_setting("browser-calls", move |c| c.detect.browser_calls = on, cx);
-            }));
-        let note = i18n::t(Key::SettingsRecordingBrowserCallsNote, cx);
-        let setting = switch_setting(
-            "browser-calls-label",
-            "browser-calls-state",
-            i18n::t(Key::SettingsRecordingBrowserCallsTitle, cx),
-            ("browser-calls-help", note),
-            on,
-            control,
+        settings_card_row(false, cx).child(self.config_switch_row(
+            [
+                "browser-calls-label",
+                "browser-calls-state",
+                "browser-calls-help",
+                "browser-calls",
+            ],
+            "browser-calls",
+            [
+                Key::SettingsRecordingBrowserCallsTitle,
+                Key::SettingsRecordingBrowserCallsNote,
+            ],
+            self.state.read(cx).config().detect.browser_calls_enabled(),
+            |config, on| config.detect.browser_calls = Some(on),
             cx,
-        );
-        settings_card_row(false, cx)
-            .child(setting.children(self.setting_notice("browser-calls", cx)))
+        ))
     }
 
     /// `[live] identity`, read by the recording agent while it records.
     pub(super) fn render_live_identity(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
-        let on = self.state.read(cx).config().live_identity_enabled();
-        let control = Switch::new("live-identity")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(on)
-            .disabled(self.saving.contains("live-identity"))
-            .on_change(cx.listener(|this, checked, _, cx| this.set_live_identity(*checked, cx)));
-        switch_setting(
-            "settings-live-identity-title",
-            "settings-live-identity-state",
-            i18n::t_in(locale, Key::SettingsRecordingLiveIdentityTitle),
-            (
+        self.config_switch_row(
+            [
+                "settings-live-identity-title",
+                "settings-live-identity-state",
                 "settings-live-identity-note",
-                i18n::t_in(locale, Key::SettingsRecordingLiveIdentityNote),
-            ),
-            on,
-            control,
+                "live-identity",
+            ],
+            "live-identity",
+            [
+                Key::SettingsRecordingLiveIdentityTitle,
+                Key::SettingsRecordingLiveIdentityNote,
+            ],
+            self.state.read(cx).config().live_identity_enabled(),
+            |config, on| config.live.identity = Some(on),
             cx,
         )
-        .children(self.setting_notice("live-identity", cx))
     }
 
     /// `[readers] speaker_activity` (`auto` | `suggest` | `off`).
@@ -165,7 +145,6 @@ impl SettingsView {
 
     /// `[readers] visual_fallback` (`true` | `false`).
     pub(super) fn render_visual_fallback(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
         let on = self
             .state
             .read(cx)
@@ -178,24 +157,19 @@ impl SettingsView {
             HostPlatform::Windows => Key::SettingsRecordingVisualFallbackNoteWindows,
             HostPlatform::Linux => Key::SettingsRecordingVisualFallbackNoteLinux,
         };
-        let control = Switch::new("visual-fallback")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(on)
-            .disabled(self.saving.contains("visual-fallback"))
-            .on_change(cx.listener(|this, checked, _, cx| this.set_visual_fallback(*checked, cx)));
-        switch_setting(
-            "settings-visual-fallback-title",
-            "settings-visual-fallback-state",
-            i18n::t_in(locale, Key::SettingsRecordingVisualFallbackTitle),
-            (
+        self.config_switch_row(
+            [
+                "settings-visual-fallback-title",
+                "settings-visual-fallback-state",
                 "settings-visual-fallback-note",
-                i18n::t_in(locale, note_key),
-            ),
+                "visual-fallback",
+            ],
+            "visual-fallback",
+            [Key::SettingsRecordingVisualFallbackTitle, note_key],
             on,
-            control,
+            |config, on| config.readers.visual_fallback = Some(on),
             cx,
         )
-        .children(self.setting_notice("visual-fallback", cx))
         .when(host == HostPlatform::Linux, |el| {
             el.child(self.render_linux_ocr_install(cx))
         })
@@ -355,7 +329,11 @@ impl SettingsView {
                 |el| el.w_full().min_w_0().flex_none(),
                 |el| el.flex_grow(1.).flex_basis(gpui::rems(15.)).min_w_0(),
             )
-            .child(crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label))
+            .child(super::search::landing_heading(
+                "settings-mic-title",
+                crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label),
+                cx,
+            ))
             .child(muted(
                 "settings-mic-note",
                 i18n::t_in(locale, Key::SettingsRecordingMicNote),
@@ -573,9 +551,10 @@ impl SettingsView {
                 kit::stack()
                     .items_stretch()
                     .gap(kit::SPACE_HALF)
-                    .child(heading(
+                    .child(super::search::section_heading(
                         "recording-meeting-apps",
                         i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
+                        cx,
                     ))
                     .child(muted(
                         "recording-meeting-apps-help",

@@ -2546,11 +2546,10 @@ impl MeetingView {
     /// The result of Replace all, with an offer to help the next transcription.
     pub(super) fn replace_status(&self, cx: &Context<Self>) -> Option<Div> {
         let status = self.edit_line(&EditTarget::Replace, "meeting-replace-status", cx)?;
-        // Setup reads a line that starts with "#" as a comment.
         let word = self.replaced_word().filter(|word| {
             let folded = word.to_lowercase();
             let saved = &self.state.read(cx).config().hotwords;
-            !word.starts_with('#') && !saved.iter().any(|w| w.trim().to_lowercase() == folded)
+            !saved.iter().any(|w| w.trim().to_lowercase() == folded)
         });
         Some(
             div()
@@ -2591,18 +2590,13 @@ impl MeetingView {
     }
 
     fn add_replaced_word(&mut self, word: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(save) = crate::views::setup::save_word_list(&self.state, &word, cx) else {
-            return;
-        };
+        let save = crate::views::settings::add_words(&self.state, vec![word.clone()], cx);
         self.detail_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |this, cx| {
-                crate::ui::reload_config(&this.state, cx);
                 let notice = match result {
-                    Ok(saved) if saved["words_added"] == 1 => {
-                        Notice::Done(Key::SettingsSpeechWordSaved)
-                    }
+                    Ok(1) => Notice::Done(Key::SettingsSpeechWordSaved),
                     // It was already there, and the offer goes.
                     Ok(_) => return,
                     Err(_) => Notice::Failure(Key::SettingsSpeechWordSaveFailed),
@@ -2670,6 +2664,25 @@ impl MeetingView {
             self.select_entry(ix, window, cx);
         }
         cx.notify();
+    }
+
+    /// Opens the action form with this line's words and its place.
+    pub(super) fn new_line_action(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(data) = &self.data else { return };
+        let Some(line) = data.lines.get(ix) else {
+            return;
+        };
+        // A turn too long for the form leaves its text to the user.
+        let words = Some(line.text.trim())
+            .filter(|words| words.chars().count() <= broscribe_core::manual_actions::MAX_TEXT);
+        let event = crate::state::AppEvent::NewMeetingAction {
+            meeting: data.meeting.id.clone(),
+            line: Some(crate::state::SpokenLine {
+                text: words.unwrap_or_default().to_owned(),
+                start: line.start,
+            }),
+        };
+        self.state.update(cx, |_, cx| cx.emit(event));
     }
 
     fn copy_line(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -3119,6 +3132,8 @@ impl MeetingView {
             && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
         let can_merge = self.can_merge_lines(data, ix);
         let line_edited = line.edited;
+        let can_add_action =
+            self.busy.is_none() && data.meeting.processing.status != ProcessingStatus::Provisional;
         let speaker = line.speaker;
         let name_label = speaker.map(|speaker| {
             if data.speakers.iter().any(|row| {
@@ -3267,6 +3282,15 @@ impl MeetingView {
                             })
                     })
                     .separator()
+                    .when(can_add_action, |menu| {
+                        menu.item(
+                            command(
+                                i18n::t_in(locale, Key::MeetingLineAction).into(),
+                                |this, ix, _, cx| this.new_line_action(ix, cx),
+                            )
+                            .icon(crate::ui::icons::ADD),
+                        )
+                    })
                     .when(has_speakers, |menu| {
                         menu.item(
                             command(speaker_filter.into(), |this, ix, window, cx| {

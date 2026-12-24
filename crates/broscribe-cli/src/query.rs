@@ -158,6 +158,7 @@ pub(crate) struct ActionFilters<'a> {
     /// `me`, or a person ID, name, alias or e-mail.
     pub owner: Option<&'a str>,
     pub status: Option<ActionStatus>,
+    pub due: Option<crate::cli::DueArg>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
     pub meeting: Option<&'a str>,
@@ -452,6 +453,9 @@ pub(crate) fn action_query(
             .map(|o| crate::cmd::actions::owner_id(lib, o))
             .transpose()?,
         status: f.status,
+        due: f
+            .due
+            .map(|due| due.on(at.with_timezone(&Local).date_naive())),
         since: bound(f.since, false, at)?,
         until: bound(f.until, true, at)?,
         meeting: meeting(f.meeting)?,
@@ -463,11 +467,12 @@ pub(crate) fn action_query(
 
 /// The count is library-wide, even when the action rows are filtered or paged.
 pub(crate) fn action_list(
+    lib: &Library,
     index: &Index,
     query: &ActionQuery,
     page: Option<&CursorRequest>,
 ) -> Result<(Vec<ActionItem>, Value)> {
-    let (items, mut value) = index.read_snapshot_without_vectors(|| {
+    let (mut items, mut value) = index.read_snapshot_without_vectors(|| {
         let mut value =
             json!({ "meetings_without_summary": index.count_meetings_without_summary()? });
         let items = if let Some(request) = page {
@@ -482,6 +487,7 @@ pub(crate) fn action_list(
         };
         Ok((items, value))
     })?;
+    broscribe_core::manual_actions::add_times(lib, &mut items);
     value["actions"] = crate::to_value(&items)?;
     Ok((items, value))
 }

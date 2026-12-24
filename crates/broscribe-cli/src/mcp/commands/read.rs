@@ -215,8 +215,9 @@ impl Server {
     async fn get_library_disk_usage(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.command_read(
             &ctx,
+            // Without `meetings`: an assistant gets totals, no titles.
             Command::Library {
-                action: LibraryCmd::DiskUsage,
+                action: LibraryCmd::DiskUsage { meetings: false },
             },
             None,
         )

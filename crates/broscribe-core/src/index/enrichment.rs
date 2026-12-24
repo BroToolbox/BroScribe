@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::{DateTime, Datelike as _, Days, FixedOffset, NaiveDate};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,21 @@ pub enum ActionSource {
     Manual,
 }
 
+/// Which due dates [`ActionQuery`] keeps, in local days.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Due {
+    /// From the first day to the last, both included.
+    Between(NaiveDate, NaiveDate),
+    /// Open and due before this day.
+    OverdueOn(NaiveDate),
+    Unset,
+}
+
+/// The Sunday that ends the week of `day`.
+pub fn week_end(day: NaiveDate) -> NaiveDate {
+    day + Days::new(6 - u64::from(day.weekday().num_days_from_monday()))
+}
+
 /// Filters of [`Index::list_actions`].
 #[derive(Clone, Debug, Default)]
 pub struct ActionQuery {
@@ -108,6 +123,7 @@ pub struct ActionQuery {
     /// or the provider's owner name is their name or an alias.
     pub owner: Option<PersonId>,
     pub status: Option<ActionStatus>,
+    pub due: Option<Due>,
     /// Meeting start (or standalone creation) at or after this time.
     pub since: Option<DateTime<FixedOffset>>,
     /// Meeting start (or standalone creation) before this time.
@@ -155,7 +171,9 @@ pub struct ActionItem {
     /// owner name; `None` without an owner.
     pub owner: Option<String>,
     pub due: Option<NaiveDate>,
-    pub at_s: f64,
+    /// `None` for a manual action: the index does not hold its time
+    /// ([`crate::manual_actions::add_times`]).
+    pub at_s: Option<f64>,
     pub status: ActionStatus,
     pub status_source: StatusSource,
     pub status_updated_at: Option<DateTime<FixedOffset>>,
@@ -828,7 +846,7 @@ type ActionRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    f64,
+    Option<f64>,
     String,
     String,
     Option<String>,
@@ -888,7 +906,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
         sql.push(&format!(
             " UNION ALL
             SELECT coalesce(m.id,''), m.title, coalesce(m.started_at,x.created_at),
-                   x.action_id, x.text, NULL, {}, x.due, 0.0, x.status, 'user',
+                   x.action_id, x.text, NULL, {}, x.due, NULL, x.status, 'user',
                    x.status_updated_at, 0, 0, coalesce(m.started_unix,x.created_key), 0,
                    x.owner_person_id, x.revision
             FROM manual_actions x
@@ -917,6 +935,18 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
     if let Some(status) = &q.status {
         let n = sql.bind(enum_str(status)?);
         sql.push(&format!(" AND m.status = ?{n}"));
+    }
+    match q.due {
+        Some(Due::Between(first, last)) => {
+            let (first, last) = (sql.bind(first.to_string()), sql.bind(last.to_string()));
+            sql.push(&format!(" AND m.due BETWEEN ?{first} AND ?{last}"));
+        }
+        Some(Due::OverdueOn(day)) => {
+            let n = sql.bind(day.to_string());
+            sql.push(&format!(" AND m.status = 'open' AND m.due < ?{n}"));
+        }
+        Some(Due::Unset) => sql.push(" AND m.due IS NULL"),
+        None => {}
     }
     sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
     Ok(Some(sql))
@@ -1195,19 +1225,10 @@ impl Index {
         first: NaiveDate,
         last: NaiveDate,
     ) -> Result<Vec<ActionItem>> {
-        self.read_snapshot_without_vectors(|| {
-            let query = ActionQuery {
-                status: Some(ActionStatus::Open),
-                ..Default::default()
-            };
-            let Some(mut sql) = action_sql(&query, self.version, self.dated_meetings())? else {
-                return Ok(Vec::new());
-            };
-            let (first, last) = (sql.bind(first.to_string()), sql.bind(last.to_string()));
-            sql.push(&format!(
-                " AND m.due BETWEEN ?{first} AND ?{last} ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id"
-            ));
-            self.action_items(&sql)
+        self.list_actions(&ActionQuery {
+            status: Some(ActionStatus::Open),
+            due: Some(Due::Between(first, last)),
+            ..Default::default()
         })
     }
 
@@ -1269,6 +1290,7 @@ impl Index {
                 fp.text("owner", q.owner.as_ref().map(PersonId::as_str));
                 let status = q.status.as_ref().map(enum_str).transpose()?;
                 fp.text("status", status.as_deref());
+                fp.text("due", q.due.map(|due| format!("{due:?}")).as_deref());
                 fp.date("since", q.since.as_ref());
                 fp.date("until", q.until.as_ref());
                 fp.text("meeting", q.meeting.as_ref().map(MeetingId::as_str));

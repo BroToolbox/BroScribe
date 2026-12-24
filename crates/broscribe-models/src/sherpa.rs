@@ -159,7 +159,7 @@ impl SherpaProvider {
             segmentation: so::OfflineSpeakerSegmentationModelConfig {
                 pyannote: so::OfflineSpeakerSegmentationPyannoteModelConfig {
                     model: Some(model_path(entry, &root, SEGMENTATION)?),
-                    ..Default::default()
+                    window_shift_ratio: diarization_window_shift_ratio(entry)?,
                 },
                 num_threads,
                 debug: false,
@@ -385,6 +385,19 @@ pub(crate) fn diarization_clustering_threshold(
         return Ok(threshold as f32);
     }
     f32_param(diar_entry, "threshold", 1.0)
+}
+
+fn diarization_window_shift_ratio(entry: &ModelEntry) -> Result<f32> {
+    let Some(ratio) = entry.param_f64("window_shift_ratio")? else {
+        return Ok(0.1);
+    };
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 || (ratio as f32) <= 0.0 {
+        return Err(Error::InvalidInput(format!(
+            "model {}: parameter `window_shift_ratio` must be in (0, 1]",
+            entry.id
+        )));
+    }
+    Ok(ratio as f32)
 }
 
 fn f32_param(entry: &ModelEntry, key: &str, default: f32) -> Result<f32> {
@@ -908,6 +921,135 @@ mod tests {
                 "bad={bad}"
             );
         }
+    }
+
+    #[test]
+    fn load_diarizer_reads_and_validates_window_shift_ratio_from_registry() {
+        use crate::store::{InstalledFile, SourceHash, VerifiedMarker};
+
+        let reg = Registry::builtin().unwrap();
+        let diar = reg.require("pyannote-segmentation-3.0").unwrap();
+        assert_eq!(diar.param_f64("window_shift_ratio").unwrap(), Some(0.1));
+        assert_eq!(diarization_window_shift_ratio(diar).unwrap(), 0.1);
+
+        // Omitting the param falls back to 0.1; valid values in (0, 1] pass.
+        let mut custom = diar.clone();
+        custom.params.remove("window_shift_ratio");
+        assert_eq!(diarization_window_shift_ratio(&custom).unwrap(), 0.1);
+        for good in [0.1, 0.2, 0.25, 1.0] {
+            custom
+                .params
+                .insert("window_shift_ratio".into(), toml::Value::Float(good));
+            assert_eq!(
+                diarization_window_shift_ratio(&custom).unwrap(),
+                good as f32
+            );
+        }
+        for bad in [
+            0.0,
+            -0.1,
+            1e-50,
+            1.0 + 1e-12,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            custom
+                .params
+                .insert("window_shift_ratio".into(), toml::Value::Float(bad));
+            assert_eq!(
+                diarization_window_shift_ratio(&custom).unwrap_err().code(),
+                "invalid_input",
+                "bad={bad}"
+            );
+        }
+        custom.params.insert(
+            "window_shift_ratio".into(),
+            toml::Value::String("0.2".into()),
+        );
+        assert_eq!(
+            diarization_window_shift_ratio(&custom).unwrap_err().code(),
+            "invalid_input"
+        );
+
+        // Prove `load_diarizer` actually reads and rejects invalid
+        // `window_shift_ratio` before calling sherpa-onnx.
+        let data = tempfile::tempdir().unwrap();
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        std::fs::write(
+            data.path().join(crate::registry::USER_REGISTRY_FILE),
+            format!(
+                r#"
+[[model]]
+id = "synthetic-diar"
+roles = ["diarization"]
+runtime = "onnx"
+license = "MIT"
+license_verified = true
+
+[model.params]
+segmentation = "model.onnx"
+window_shift_ratio = 0.0
+
+[[model.files]]
+url = "https://example.invalid/model.onnx"
+sha256 = "{empty_sha}"
+bytes = 0
+archive = false
+
+[[model]]
+id = "synthetic-emb"
+roles = ["speaker_embedding"]
+runtime = "onnx"
+license = "MIT"
+license_verified = true
+
+[model.params]
+model = "emb.onnx"
+
+[[model.files]]
+url = "https://example.invalid/emb.onnx"
+sha256 = "{empty_sha}"
+bytes = 0
+archive = false
+"#
+            ),
+        )
+        .unwrap();
+        let store = ModelStore::new(data.path());
+        for (id, file) in [
+            ("synthetic-diar", "model.onnx"),
+            ("synthetic-emb", "emb.onnx"),
+        ] {
+            let dir = store.model_dir(id).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), b"").unwrap();
+            store
+                .mark_verified(&VerifiedMarker {
+                    id: id.into(),
+                    sources: vec![SourceHash {
+                        file: file.into(),
+                        sha256: empty_sha.into(),
+                    }],
+                    files: vec![InstalledFile {
+                        path: file.into(),
+                        bytes: 0,
+                        sha256: empty_sha.into(),
+                    }],
+                    params: Default::default(),
+                })
+                .unwrap();
+        }
+        let provider = SherpaProvider::from_data_dir(data.path()).unwrap();
+        assert_eq!(
+            provider
+                .load_diarizer("synthetic-diar", "synthetic-emb")
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_input"
+        );
     }
 
     #[test]

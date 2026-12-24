@@ -397,33 +397,22 @@ impl SettingsView {
     }
 
     pub(super) fn render_status_item(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let locale = i18n::locale(cx);
-        let enabled = self.state.read(cx).config().show_status_item();
-        let control = Switch::new("settings-status-item")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(self.saving.contains("status-item"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                let show = *checked;
-                this.apply_setting(
-                    "status-item",
-                    move |c| c.app.show_status_item = Some(show),
-                    cx,
-                );
-            }));
-        switch_setting(
-            "settings-status-item-title",
-            "settings-status-item-state",
-            i18n::t_in(locale, Key::SettingsGeneralStatusItemTitle),
-            (
+        self.config_switch_row(
+            [
+                "settings-status-item-title",
+                "settings-status-item-state",
                 "settings-status-item-note",
-                i18n::t_in(locale, Key::SettingsGeneralStatusItemNote),
-            ),
-            enabled,
-            control,
+                "settings-status-item",
+            ],
+            "status-item",
+            [
+                Key::SettingsGeneralStatusItemTitle,
+                Key::SettingsGeneralStatusItemNote,
+            ],
+            self.state.read(cx).config().show_status_item(),
+            |config, on| config.app.show_status_item = Some(on),
             cx,
         )
-        .children(self.setting_notice("status-item", cx))
     }
 
     pub(super) fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {

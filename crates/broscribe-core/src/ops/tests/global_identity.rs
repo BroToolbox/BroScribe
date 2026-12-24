@@ -1645,3 +1645,75 @@ fn a_name_that_is_not_saved_leaves_the_profiles_as_they_were() {
     let (people, _) = Index::read_people(&lib, || Ok(())).unwrap();
     assert_eq!(people.len(), 1, "nor does the index know it");
 }
+
+#[test]
+fn precomputed_sample_and_duplicate_norms_stay_bit_exact_and_reject_zero_means() {
+    let a = vec![1.0f32, 3.0];
+    let b = vec![-0.128_916_58f32, 0.991_655_47];
+    let tiny = vec![1e-40f32, 2e-40];
+    let opposite_a = vec![1.0f32, 0.0];
+    let opposite_b = vec![-1.0f32, 0.0];
+
+    let m = meeting(
+        MA,
+        1,
+        vec![spk(1, Some(a.clone())), spk(2, Some(tiny.clone()))],
+    );
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![a.clone()]),
+            (Person::new(pid(BIA), "Bia Example"), vec![b.clone()]),
+            (Person::new(pid(CAI), "Cai Example"), vec![tiny.clone()]),
+            // Opposite samples cancel in `mean_normalized` -> zero mean must be excluded.
+            (
+                Person::new(pid(DAN), "Dan Example"),
+                vec![opposite_a, opposite_b],
+            ),
+        ],
+        vec![m.clone()],
+    );
+
+    // Loaded PeopleSamples precomputes exact norms matching `identity::cosine`.
+    let people = load_person_samples(&lib, MODEL).unwrap();
+    let expected_s1 = identity::rank(&a, &people.for_meeting(&m.id), &[], None, None);
+    let actual_s1 = voice_matches(&people, &m, sid(1), None, None, MODEL, 10).unwrap();
+    assert_eq!(actual_s1.len(), expected_s1.len());
+    for (got, want) in actual_s1.iter().zip(&expected_s1) {
+        assert_eq!(got.person_id, want.person_id);
+        assert_eq!(got.score.to_bits(), want.score.to_bits());
+    }
+    let bench = people.for_benchmark(&mid(MB));
+    let bench_s2 = voice_matches(&bench, &m, sid(2), None, None, MODEL, 10).unwrap();
+    assert_eq!(
+        bench_s2[0].score.to_bits(),
+        identity::cosine(&tiny, &tiny).to_bits()
+    );
+
+    // Duplicate detection uses precomputed norms bit-identically at the 0.90 floor
+    // and rejects the cancelling zero-mean profile at DuplicateVoice creation.
+    let pairs = person_duplicates(&lib, MODEL, None).unwrap();
+    let ab = pairs
+        .iter()
+        .find(|p| p.pair == PersonPair::new(pid(ANA), pid(BIA)))
+        .expect("boundary pair at 0.90");
+    let mean_a = identity::mean_normalized(&[a]).unwrap();
+    let mean_b = identity::mean_normalized(&[b]).unwrap();
+    assert!(ab.score >= 0.90_f32, "expected >= 0.90, got {}", ab.score);
+    assert_eq!(
+        ab.score.to_bits(),
+        identity::cosine(&mean_a, &mean_b).to_bits()
+    );
+    let dan_prints = std::sync::Arc::new(lib.load_voiceprints(&pid(DAN)).unwrap());
+    assert!(
+        super::super::person_merge::duplicate_voice(pid(DAN), dan_prints, MODEL)
+            .unwrap()
+            .is_none(),
+        "cancelling samples must yield no DuplicateVoice"
+    );
+    assert!(
+        pairs
+            .iter()
+            .all(|p| p.pair.0 != pid(DAN) && p.pair.1 != pid(DAN)),
+        "zero mean profile must never appear as a duplicate"
+    );
+}
