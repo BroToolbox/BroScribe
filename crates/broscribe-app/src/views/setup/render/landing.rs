@@ -203,7 +203,9 @@ impl SetupAssistant {
                 i18n::t(Key::SetupFrameVoiceUnavailable, cx),
                 cx,
                 |this, _, cx| this.load_me_exists(cx),
-            ),
+            )
+            .min_w_0()
+            .max_w_full(),
             (None, false) => row().child(kit::status_without_wait_clock(
                 "setup-ready-voice",
                 Pending,
@@ -212,6 +214,8 @@ impl SetupAssistant {
             )),
         };
         let mut status = kit::stack()
+                .w_full()
+                .min_w_0()
                 .children(download.or(fallback_models))
                 .child(kit::status_line(
                     "setup-ready-agent",
@@ -253,16 +257,20 @@ impl SetupAssistant {
                     ));
                 }
                 Some(Err(error)) => {
-                    status = status.child(kit::retry_line(
-                        "setup-ready-permissions-error",
-                        error.text_in(i18n::locale(cx)),
-                        cx,
-                        |this, _, cx| {
-                            if !this.permission_request_pending {
-                                this.refresh_permissions(None, cx);
-                            }
-                        },
-                    ));
+                    status = status.child(
+                        kit::retry_line(
+                            "setup-ready-permissions-error",
+                            error.text_in(i18n::locale(cx)),
+                            cx,
+                            |this, _, cx| {
+                                if !this.permission_request_pending {
+                                    this.refresh_permissions(None, cx);
+                                }
+                            },
+                        )
+                        .min_w_0()
+                        .max_w_full(),
+                    );
                 }
                 Some(Ok(_)) if !self.recording_audio_answered() => {
                     status = status.child(kit::focus_target(self.step_link(
@@ -360,9 +368,13 @@ impl SetupAssistant {
             }
         }
         kit::stack()
+            .w_full()
+            .min_w_0()
             .gap(kit::SPACE_4)
             .child(
                 kit::inset_box("setup-ready-essentials", cx)
+                    .max_w_full()
+                    .min_w_0()
                     .child(crate::ui::heading(
                         "setup-ready-essentials-title",
                         i18n::t(Key::SetupFrameEssentials, cx),
@@ -372,6 +384,8 @@ impl SetupAssistant {
             .child(self.step_summary("setup-ready-recommended", true, cx))
             .child(
                 kit::inset_box("setup-ready-how", cx)
+                    .max_w_full()
+                    .min_w_0()
                     .child(crate::ui::heading(
                         "setup-ready-how-title",
                         i18n::t(Key::SetupFrameHowToStart, cx),
