@@ -8398,25 +8398,40 @@ fn the_bookmark_removed_is_the_one_meant_or_none() {
     assert_eq!(remove(2.001), None);
 }
 
-#[test]
-fn undo_of_a_bookmark_takes_that_very_one_or_none() {
-    // Saving this time and reading it back changes its last bit.
-    let long = 1_234.567_890_123_456_7;
+/// A finished meeting with unlabelled bookmarks at these times.
+fn bookmarked(times: &[f64]) -> (tempfile::TempDir, Library) {
     let mut m = meeting(MA, 10, vec![spk(1, None)]);
     m.duration_s = 2000.0;
-    m.bookmarks = [1.0, 1.0012, long].map(|at_s| bookmark(at_s, None)).into();
-    let (_tmp, lib) = setup(Vec::new(), vec![m]);
-    let edit = |at_s: f64, remove, copies| {
-        with_index(&lib, |tx, index| {
-            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), remove, copies)
-                .map(|(_, copies, _)| copies)
-        })
-        .map_err(|e| e.code().to_owned())
-    };
-    let shown = || {
-        let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
-        marks.iter().map(|mark| mark.at_s).collect::<Vec<_>>()
-    };
+    let mark = |&at_s: &f64| schema::Bookmark { at_s, label: None };
+    m.bookmarks = times.iter().map(mark).collect();
+    setup(Vec::new(), vec![m])
+}
+
+fn bookmark_times(lib: &Library) -> Vec<f64> {
+    let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
+    marks.iter().map(|mark| mark.at_s).collect()
+}
+
+fn edit_bookmark_at(
+    lib: &Library,
+    at_s: f64,
+    remove: bool,
+    copies: Option<usize>,
+) -> std::result::Result<usize, String> {
+    with_index(lib, |tx, index| {
+        edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), remove, copies)
+            .map(|(_, copies, _)| copies)
+    })
+    .map_err(|e| e.code().to_owned())
+}
+
+#[test]
+fn undo_of_a_bookmark_takes_that_very_one_or_none() {
+    // Without `float_roundtrip`, reading this time back changes its last bit.
+    let long = 1_234.567_890_123_456_7;
+    let (_tmp, lib) = bookmarked(&[1.0, 1.0012, long]);
+    let edit = |at_s, remove, copies| edit_bookmark_at(&lib, at_s, remove, copies);
+    let shown = || bookmark_times(&lib);
     let changed = Err("bookmark_changed".to_owned());
 
     // Added and removed elsewhere: not the one beside it.
@@ -8461,34 +8476,53 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
 
 #[test]
 fn a_bookmark_has_the_time_that_the_file_gives_back() {
-    // This one would change with every save.
+    // Without `float_roundtrip`, this one would change with every save.
     let tiny = 1.667_965_492_991_966_6e-9;
     let times = (1..20_000).map(|n| f64::from(n) * 0.123_456_789_012_345_6);
     for at_s in times.chain([tiny, -0.0]) {
         let saved = bookmark(at_s, None);
+        assert_eq!(saved.at_s, at_s);
         let text = serde_json::to_string(&saved).unwrap();
         let read: schema::Bookmark = serde_json::from_str(&text).unwrap();
         assert_eq!(read.at_s.to_bits(), saved.at_s.to_bits(), "{at_s}");
     }
 
     // Another tool wrote a zero with a sign: still the same bookmark.
-    let mut m = meeting(MA, 10, vec![spk(1, None)]);
-    let label = None;
-    m.bookmarks = vec![schema::Bookmark { at_s: -0.0, label }];
-    let (_tmp, lib) = setup(Vec::new(), vec![m]);
-    let edit = |remove, copies| {
-        with_index(&lib, |tx, index| {
-            edit_bookmark(tx, index, &mid(MA), &bookmark(0.0, None), remove, copies)
+    let (_tmp, lib) = bookmarked(&[-0.0]);
+    let changed = Err("bookmark_changed".to_owned());
+    assert_eq!(edit_bookmark_at(&lib, 0.0, false, Some(1)), changed);
+    assert_eq!(edit_bookmark_at(&lib, 0.0, true, None), Ok(1));
+    assert_eq!(edit_bookmark_at(&lib, -0.0, false, Some(1)), Ok(1));
+    let bits: Vec<_> = bookmark_times(&lib).into_iter().map(f64::to_bits).collect();
+    assert_eq!(bits, [0]);
+}
+
+#[test]
+fn a_bookmark_right_after_zero_is_not_the_one_at_zero() {
+    let near = 0.000_000_5;
+    let (_tmp, lib) = bookmarked(&[0.0, near]);
+    assert_eq!(edit_bookmark_at(&lib, near, true, None), Ok(1));
+    assert_eq!(bookmark_times(&lib), [0.0]);
+    // Moved elsewhere: the one that was at zero is gone.
+    lib.write(|tx| {
+        tx.update_meeting(&mid(MA), |m| {
+            m.bookmarks[0].at_s = near;
+            Ok(())
         })
-        .map(|(mark, copies, _)| (mark.at_s.to_bits(), copies))
-        .map_err(|e| e.code().to_owned())
-    };
-    assert_eq!(edit(false, Some(1)), Err("bookmark_changed".into()));
-    assert_eq!(edit(true, None), Ok((0, 1)));
-    assert_eq!(edit(false, Some(1)), Ok((0, 1)));
-    let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
-    assert_eq!(marks.len(), 1);
-    assert_eq!(marks[0].at_s.to_bits(), 0);
+    })
+    .unwrap();
+    let changed = Err("bookmark_changed".to_owned());
+    assert_eq!(edit_bookmark_at(&lib, 0.0, true, Some(1)), changed);
+    assert_eq!(bookmark_times(&lib), [near]);
+}
+
+#[test]
+fn a_bookmark_before_the_start_never_means_zero() {
+    let (_tmp, lib) = bookmarked(&[0.0]);
+    let edits = [false, true].map(|remove| edit_bookmark_at(&lib, -1e-7, remove, None));
+    let refused = ["invalid_input", "bookmark_changed"].map(|code| Err(code.to_owned()));
+    assert_eq!(edits, refused);
+    assert_eq!(bookmark_times(&lib), [0.0]);
 }
 
 // ---- "N speakers to check" ----

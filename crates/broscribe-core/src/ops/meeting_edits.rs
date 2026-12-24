@@ -266,14 +266,9 @@ pub fn edit_action(
     Ok(action)
 }
 
-/// A time as `meeting.json` gives it back. Reading can move the last bit, but
-/// only once, except below a microsecond: that is 0, without a sign.
-fn stored_time(at_s: f64) -> f64 {
-    if at_s.abs() < 1e-6 {
-        return 0.0;
-    }
-    let text = serde_json::to_string(&at_s).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or(at_s)
+/// Zero without its sign, and any other time as it is.
+fn positive_zero(at_s: f64) -> f64 {
+    if at_s == 0.0 { 0.0 } else { at_s }
 }
 
 /// A bookmark with a typed label, saved on one line and only when it has words.
@@ -282,7 +277,7 @@ pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
     let words = words.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     let label = (!words.is_empty()).then(|| words.join(" "));
-    let at_s = stored_time(at_s);
+    let at_s = positive_zero(at_s);
     Bookmark { at_s, label }
 }
 
@@ -291,12 +286,11 @@ pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
 fn find_bookmark(marks: &[Bookmark], mark: &Bookmark) -> Option<usize> {
     let ms = |at_s: f64| (at_s * 1000.0).round();
     let mut near = (0..marks.len()).filter(|&i| {
-        ms(marks[i].at_s) == ms(mark.at_s)
+        mark.at_s >= 0.0
+            && ms(marks[i].at_s) == ms(mark.at_s)
             && bookmark(0.0, marks[i].label.as_deref()).label == mark.label
     });
-    let exact = near
-        .clone()
-        .find(|&i| stored_time(marks[i].at_s) == mark.at_s);
+    let exact = near.clone().find(|&i| marks[i].at_s == mark.at_s);
     exact.or(near.next().filter(|_| near.next().is_none()))
 }
 
@@ -328,8 +322,8 @@ pub fn edit_bookmark(
         _ => None,
     };
     let mut mark = found.map_or(mark, |at| &marks[at]).clone();
-    mark.at_s = stored_time(mark.at_s);
-    let same = |b: &Bookmark| stored_time(b.at_s) == mark.at_s && b.label == mark.label;
+    mark.at_s = positive_zero(mark.at_s);
+    let same = |b: &Bookmark| b.at_s == mark.at_s && b.label == mark.label;
     let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
     if copies.is_some_and(|copies| copies != like) {
         return Err(changed());
