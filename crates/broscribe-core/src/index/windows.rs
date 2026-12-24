@@ -76,7 +76,7 @@ pub fn window_text<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
 /// orders utterances), each with its index in `segments`.
 fn ordered(segments: &[Segment]) -> Vec<(usize, &Segment)> {
     let mut segs: Vec<(usize, &Segment)> = segments.iter().enumerate().collect();
-    segs.sort_by(|(_, a), (_, b)| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
+    segs.sort_by(|(_, a), (_, b)| crate::transcript::compare_segments(a, b));
     segs
 }
 

@@ -118,36 +118,46 @@ impl Scope {
             } => {
                 ops::check_speaker_fence(meeting, fence)?;
                 // The replay must still refer to the same words and recording times.
-                let actual = line_fingerprints(
-                    meeting,
-                    &meeting
-                        .segments
-                        .iter()
-                        .filter(|segment| {
-                            fingerprints.iter().any(|fp| {
-                                fp.track == segment.track
-                                    && fp.start == segment.start
-                                    && fp.end == segment.end
-                            })
-                        })
-                        .map(|segment| segment.id)
-                        .collect::<Vec<_>>(),
-                )
-                .ok_or_else(changed)?;
-                if !fingerprints.iter().all(|fp| actual.contains(fp)) {
+                fn fp_key(fp: &SegmentFingerprint) -> (&str, u64, u64, &str) {
+                    (
+                        fp.track.as_str(),
+                        fp.start.to_bits(),
+                        fp.end.to_bits(),
+                        fp.text_sha256.as_str(),
+                    )
+                }
+                let spans: std::collections::HashSet<_> = fingerprints
+                    .iter()
+                    .map(|fp| (fp.track.as_str(), fp.start.to_bits(), fp.end.to_bits()))
+                    .collect();
+                let actual: Vec<_> = meeting
+                    .segments
+                    .iter()
+                    .filter(|s| {
+                        spans.contains(&(s.track.as_str(), s.start.to_bits(), s.end.to_bits()))
+                    })
+                    .map(ops::segment_fingerprint)
+                    .collect();
+                let actual_keys: std::collections::HashSet<_> = actual.iter().map(fp_key).collect();
+                if !fingerprints
+                    .iter()
+                    .all(|fp| actual_keys.contains(&fp_key(fp)))
+                {
                     return Err(changed());
                 }
+                let wanted: std::collections::HashSet<_> =
+                    fingerprints.iter().map(fp_key).collect();
                 Value::Line(
                     meeting
                         .utterance_people
                         .iter()
-                        .filter(|overlay| {
-                            fingerprints.iter().any(|fp| {
-                                fp.track == overlay.track
-                                    && fp.start == overlay.start
-                                    && fp.end == overlay.end
-                                    && fp.text_sha256 == overlay.text_sha256
-                            })
+                        .filter(|o| {
+                            wanted.contains(&(
+                                o.track.as_str(),
+                                o.start.to_bits(),
+                                o.end.to_bits(),
+                                o.text_sha256.as_str(),
+                            ))
                         })
                         .cloned()
                         .collect(),

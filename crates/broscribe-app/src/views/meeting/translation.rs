@@ -30,6 +30,9 @@ pub(super) struct Reading {
     submissions: BTreeMap<String, Submission>,
     // A missing entry means this entire turn should fall back to the original.
     lines: Option<Vec<Option<String>>>,
+    // Folded translated lines for Find; `None` entries reuse `MeetingData::folded_line_texts`.
+    folded: Option<Vec<Option<String>>>,
+    any_stale: bool,
 }
 
 impl Reading {
@@ -63,23 +66,61 @@ impl Reading {
             .unwrap_or(original)
     }
 
+    pub(super) fn folded_text<'a>(&'a self, ix: usize, original_folded: &'a str) -> &'a str {
+        self.folded
+            .as_ref()
+            .and_then(|lines| lines.get(ix))
+            .and_then(Option::as_deref)
+            .unwrap_or(original_folded)
+    }
+
+    pub(super) fn any_stale(&self) -> bool {
+        self.any_stale
+    }
+
     pub(super) fn refresh(&mut self, data: &MeetingData) {
-        self.lines = View::new(&data.meeting, &self.language).ok().map(|view| {
-            data.lines
-                .iter()
-                .map(|line| {
-                    let mut pieces = Vec::new();
-                    for id in &line.segment_ids {
-                        match view.line(*id) {
-                            Line::Current(s) => pieces.push(s),
-                            Line::Blank => {}
-                            Line::Stale => return None,
+        let mut any_stale = false;
+        let built = View::new(&data.meeting, &self.language).ok().map(|view| {
+            let mut lines = Vec::with_capacity(data.lines.len());
+            let mut folded = Vec::with_capacity(data.lines.len());
+            for line in &data.lines {
+                let mut pieces = Vec::new();
+                let mut stale = false;
+                for id in &line.segment_ids {
+                    match view.line(*id) {
+                        Line::Current(s) => pieces.push(s),
+                        Line::Blank => {}
+                        Line::Stale => {
+                            stale = true;
+                            break;
                         }
                     }
-                    (!pieces.is_empty()).then(|| pieces.join(" "))
-                })
-                .collect()
+                }
+                let translated = (!stale && !pieces.is_empty()).then(|| pieces.join(" "));
+                if translated.is_none() {
+                    any_stale = true;
+                }
+                folded.push(
+                    translated
+                        .as_deref()
+                        .map(broscribe_core::names::fold_search_text),
+                );
+                lines.push(translated);
+            }
+            (lines, folded)
         });
+        match built {
+            Some((lines, folded)) => {
+                self.lines = Some(lines);
+                self.folded = Some(folded);
+                self.any_stale = any_stale;
+            }
+            None => {
+                self.lines = None;
+                self.folded = None;
+                self.any_stale = false;
+            }
+        }
     }
 }
 
@@ -139,10 +180,7 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.translation.submitting
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
-        {
+        if self.translation.submitting || self.line_edit.is_some() {
             return;
         }
         let Some(data) = &self.data else {
@@ -216,20 +254,14 @@ impl MeetingView {
             )
             .compact()
             .disabled(
-                self.translation.submitting
-                    || self.transcript_split_edit.is_some()
-                    || self.transcript_text_edit.is_some()
-                    || self.busy.is_some(),
+                self.translation.submitting || self.line_edit.is_some() || self.busy.is_some(),
             ),
         )
     }
 
     pub(super) fn translation_status(&self, cx: &Context<Self>) -> Option<Div> {
         let lang = &self.translation.language;
-        if lang.is_empty()
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
-        {
+        if lang.is_empty() || self.line_edit.is_some() {
             return None;
         }
         let mut row = div()
@@ -238,8 +270,8 @@ impl MeetingView {
             .flex_wrap()
             .items_center()
             .gap(kit::SPACE_2);
-        if let Some(lines) = &self.translation.lines {
-            if lines.iter().all(Option::is_some) {
+        if self.translation.active() {
+            if !self.translation.any_stale() {
                 return None;
             }
             row = row.child(text_line(
@@ -330,13 +362,8 @@ impl MeetingView {
         if self.translation.language != lang
             || self.busy.is_some()
             || self.translation.submitting
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
-            || self
-                .translation
-                .lines
-                .as_ref()
-                .is_some_and(|lines| lines.iter().all(Option::is_some))
+            || self.line_edit.is_some()
+            || (self.translation.active() && !self.translation.any_stale())
             || self.translation.outcome() == Some(Key::MeetingTranslationQueued)
         {
             return;
@@ -538,7 +565,7 @@ mod tests {
                 .clear();
             view.select_translation("fr", window, cx);
             view.open_transcript_text_edit(0, window, cx);
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             edit.textarea.update(cx, |input, cx| {
                 input.set_value("Synthetic correction", window, cx)
             });
@@ -550,7 +577,7 @@ mod tests {
             assert!(view.translation_status(cx).is_none());
             view.queue_translation("fr", "stale", window, cx);
             assert!(!view.translation.submitting);
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             assert_eq!(
                 edit.textarea.read(cx).value().as_str(),
                 "Synthetic correction"
@@ -558,7 +585,7 @@ mod tests {
             // Another line can open its picker while this edit defers translation.
             view.start_line_naming(1, window, cx);
             assert!(view.naming.is_some());
-            view.cancel_transcript_text_edit(window, cx);
+            view.cancel_line_edit(window, cx);
             assert!(view.naming.is_none());
             assert!(view.translation.text(0, "").starts_with("Traduction"));
             view.start_line_naming(0, window, cx);
@@ -566,7 +593,7 @@ mod tests {
             view.open_transcript_split_edit(0, window, cx);
             view.preview_merge(0, window, cx);
             view.bookmark_line(0, window, cx);
-            assert!(view.transcript_split_edit.is_none() && view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             assert!(view.pending_merge.is_none() && view.naming.is_none());
             assert!(view.bookmark_dialog.is_none());
         });
@@ -594,5 +621,123 @@ mod tests {
             view.select_translation("", w, cx);
             assert!(!view.translation.active());
         });
+    }
+
+    #[gpui::test]
+    fn translated_find_uses_cached_folds_handles_accents_fallbacks_language_switch_and_reloads(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let make_translation = |m: &broscribe_core::schema::Meeting,
+                                lang: &str,
+                                text_for: &dyn Fn(&broscribe_core::schema::Segment) -> String|
+         -> TranscriptTranslation {
+            TranscriptTranslation {
+                target_lang: lang.into(),
+                provider: "fixture".into(),
+                destination: None,
+                model: None,
+                translated_at: broscribe_core::schema::now(),
+                source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+                segments: m
+                    .segments
+                    .iter()
+                    .map(|s| TranslatedSegment {
+                        segment_id: s.id,
+                        track: s.track.clone(),
+                        start: s.start,
+                        end: s.end,
+                        source_text_sha256: sha256_hex(s.text.as_bytes()),
+                        text: text_for(s),
+                    })
+                    .collect(),
+            }
+        };
+        let (meeting, visual, _app, lib, synthetic, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                m.segments[0].text = "First original line".into();
+                m.segments[1].text = "Second original line".into();
+                let fr = make_translation(m, "fr", &|s| match s.id {
+                    id if id == m.segments[0].id => "Café résumé initial".into(),
+                    _ => format!("Autre ligne {}", s.id),
+                });
+                let es = make_translation(m, "es", &|s| match s.id {
+                    id if id == m.segments[0].id => "Señor canción único".into(),
+                    _ => format!("Otra línea {}", s.id),
+                });
+                m.translations.insert("fr".into(), fr);
+                m.translations.insert("es".into(), es);
+            });
+
+        let find = |visual: &mut gpui::VisualTestContext, query: &str| -> Vec<usize> {
+            meeting.update_in(visual, |view, window, cx| {
+                if !view.find_open {
+                    view.open_find(window, cx);
+                }
+                view.find_input.update(cx, |input, cx| {
+                    input.set_value(query.to_owned(), window, cx)
+                });
+                view.update_find(cx);
+                view.find_hits.clone()
+            })
+        };
+
+        // 1) French active: accent/case folding hits line 0; status is clean (not stale).
+        meeting.update_in(visual, |view, w, cx| {
+            view.select_translation("fr", w, cx);
+            assert!(view.translation.active());
+            assert!(!view.translation.any_stale());
+            assert!(view.translation_status(cx).is_none());
+        });
+        assert_eq!(find(visual, "CAFE"), vec![0]);
+        assert_eq!(find(visual, "resume"), vec![0]);
+        assert!(find(visual, "cancion").is_empty());
+
+        // 2) Switching languages updates cached folds immediately.
+        meeting.update_in(visual, |view, w, cx| {
+            view.select_translation("es", w, cx);
+            assert!(!view.translation.any_stale());
+        });
+        assert_eq!(find(visual, "senor"), vec![0]);
+        assert_eq!(find(visual, "cancion"), vec![0]);
+        assert!(find(visual, "resume").is_empty());
+
+        // Switching back to original searches original folded text.
+        meeting.update_in(visual, |view, w, cx| view.select_translation("", w, cx));
+        assert_eq!(find(visual, "first original"), vec![0]);
+        assert!(find(visual, "senor").is_empty());
+
+        // 3) Edit segment 0 on disk: French falls back on line 0, sets any_stale,
+        // and Find matches the edited fallback original (not the stale French text).
+        meeting.update_in(visual, |view, w, cx| view.select_translation("fr", w, cx));
+        let mut edited = lib.load_meeting(&synthetic.meeting).unwrap();
+        edited.segments[0].text = "Éclair fallback edited".into();
+        lib.write(|tx| tx.save_meeting(&edited)).unwrap();
+        meeting.update_in(visual, |view, w, cx| view.reload(w, cx));
+        visual.run_until_parked();
+        meeting.update(visual, |view, cx| {
+            assert!(view.translation.active());
+            assert!(view.translation.any_stale());
+            assert!(view.translation_status(cx).is_some());
+        });
+        assert_eq!(find(visual, "eclair"), vec![0]);
+        assert!(find(visual, "resume").is_empty());
+
+        // 4) Reloading with a refreshed French translation replaces cached hits and clears stale.
+        let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
+        let fr_new = make_translation(&updated, "fr", &|s| match s.id {
+            id if id == updated.segments[0].id => "Nouveau résumé brillant".into(),
+            _ => format!("Autre ligne {}", s.id),
+        });
+        updated.translations.insert("fr".into(), fr_new);
+        lib.write(|tx| tx.save_meeting(&updated)).unwrap();
+        meeting.update_in(visual, |view, w, cx| view.reload(w, cx));
+        visual.run_until_parked();
+        meeting.update(visual, |view, cx| {
+            assert!(view.translation.active());
+            assert!(!view.translation.any_stale());
+            assert!(view.translation_status(cx).is_none());
+        });
+        assert_eq!(find(visual, "brillant"), vec![0]);
+        assert!(find(visual, "eclair").is_empty());
     }
 }

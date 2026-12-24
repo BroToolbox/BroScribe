@@ -1521,6 +1521,20 @@ pub(crate) enum SwitchArg {
 pub(crate) enum ProvidersCmd {
     /// Registered providers with their state and what was detected.
     List,
+    /// Add a disabled OpenAI-compatible HTTP provider under a chronological millisecond ID.
+    Add {
+        /// Optional display name for this server (one line, at most 80 chars).
+        #[arg(long)]
+        name: Option<String>,
+        /// Server base URL (HTTPS or loopback HTTP).
+        #[arg(long)]
+        base_url: String,
+        /// Model name on the server.
+        #[arg(long)]
+        model: String,
+    },
+    /// Remove a user-added OpenAI-compatible HTTP provider and its API key.
+    Remove { id: String },
     /// Set an HTTP provider’s address and model without turning it on.
     Configure {
         id: String,

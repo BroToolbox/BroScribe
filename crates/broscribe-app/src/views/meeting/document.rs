@@ -143,7 +143,7 @@ pub(crate) fn confirm_pending_notes(id: MeetingId, window: &mut Window, cx: &mut
                 if let Some(place) = &mut view.restore_place {
                     place.notes_draft = None;
                 }
-                view.finish_transcript_text_edit(false, window, cx);
+                view.finish_line_edit(false, window, cx);
                 cx.notify();
             });
             let _ = state.update(cx, |state, _| {
@@ -664,7 +664,7 @@ mod tests {
         let meeting = visual.update(|_, cx| cx.global::<OpenNotes>().editor.upgrade().unwrap());
         kit::dialog_gate::click(visual, "line-draft-edit-0", gpui::Role::Button);
         meeting.read_with(visual, |view, cx| {
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             assert_eq!(
                 edit.textarea.read(cx).value().as_str(),
                 "Synthetic correction"

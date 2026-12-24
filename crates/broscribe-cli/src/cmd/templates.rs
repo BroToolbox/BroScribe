@@ -410,7 +410,7 @@ fn run_template(
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     // Nothing goes anywhere without consent; the run checks it again.
-    let registry = ProviderRegistry::load(ctx.data_dir())?;
+    let registry = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
     let selection = llm_confirmation(&config, &registry, provider);
     if let Some(expected) = expect_providers
         && !selection

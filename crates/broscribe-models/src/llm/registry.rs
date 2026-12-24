@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use broscribe_core::config::{Config, is_custom_http_provider_id, normalize_provider_name};
+use broscribe_core::provider_address::normalized_origin;
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +214,10 @@ pub struct ProviderEntry {
     /// HTTP providers use the response's `model` and take no key.
     #[serde(default)]
     pub reported_model: Option<ReportedModel>,
+
+    /// User-added HTTP provider in `config.toml`; skipped when `false` to preserve approval fingerprints.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 impl ProviderEntry {
@@ -229,9 +235,15 @@ impl ProviderEntry {
 
     /// The text shown before enabling the provider (design §8.4 "Terms and consent").
     pub fn consent_text(&self) -> String {
+        self.consent_text_named(&self.name)
+    }
+
+    /// Consent text using `display_name` (used to include a stable prefix when
+    /// multiple custom servers collide on `(name, origin)`).
+    fn consent_text_named(&self, display_name: &str) -> String {
         let mut text = format!(
             "Enabling {} sends meeting transcript text (speaker labels, timestamps and what was said) to {}",
-            self.name, self.vendor
+            display_name, self.vendor
         );
         match self.runtime {
             ProviderRuntime::AgentCli => text.push_str(
@@ -408,16 +420,142 @@ impl ProviderRegistry {
         }
     }
 
-    /// Built-in providers with `[[provider]]` entries of `<data_dir>/models.toml` applied.
+    /// Built-in providers with `<data_dir>/models.toml` and custom HTTP providers of `<data_dir>/config.toml`.
     pub fn load(data_dir: &Path) -> Result<Self> {
+        Self::load_with_config(data_dir, &Config::load(data_dir)?)
+    }
+
+    pub fn load_with_config(data_dir: &Path, config: &Config) -> Result<Self> {
         let mut reg = Self::builtin()?;
+        let template = reg.get("openai-http").cloned();
         let path = data_dir.join(USER_REGISTRY_FILE);
         match std::fs::read_to_string(&path) {
             Ok(text) => reg.merge(Self::parse(&text, &path.display().to_string())?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io_at(&path, e)),
         }
+        let Some(tpl) = template else {
+            return Ok(reg);
+        };
+        for (id, pc) in &config.providers {
+            if !pc.custom {
+                continue;
+            }
+            reg.push_custom_http_with_template(&tpl, id, pc)?;
+        }
         Ok(reg)
+    }
+
+    /// Appends one custom HTTP provider entry to this registry using the
+    /// built-in `openai-http` template without re-reading `models.toml`.
+    pub fn insert_custom_http(
+        &mut self,
+        id: &str,
+        pc: &broscribe_core::config::ProviderConfig,
+    ) -> Result<()> {
+        let Some(tpl) = Self::builtin()?.get("openai-http").cloned() else {
+            return Ok(());
+        };
+        self.push_custom_http_with_template(&tpl, id, pc)
+    }
+
+    fn push_custom_http_with_template(
+        &mut self,
+        tpl: &ProviderEntry,
+        id: &str,
+        pc: &broscribe_core::config::ProviderConfig,
+    ) -> Result<()> {
+        if !is_custom_http_provider_id(id) {
+            return Err(Error::InvalidInput(format!(
+                "custom provider {id} has an invalid ID"
+            )));
+        }
+        if self.get(id).is_some() {
+            return Err(Error::InvalidInput(format!(
+                "custom provider {id} conflicts with a built-in or models.toml provider"
+            )));
+        }
+        let label = pc
+            .name
+            .as_deref()
+            .and_then(|s| normalize_provider_name(s).ok().flatten());
+        self.providers.push(ProviderEntry {
+            id: id.to_owned(),
+            name: label.map_or_else(|| tpl.name.clone(), str::to_owned),
+            custom: true,
+            ..tpl.clone()
+        });
+        Ok(())
+    }
+
+    fn custom_hex_tail(id: &str) -> Option<&str> {
+        is_custom_http_provider_id(id).then(|| &id[id.len() - 12..])
+    }
+
+    /// Shortest trailing hex tag (6..=12 chars) that distinguishes `id` from
+    /// every custom provider ID in `colliding_ids`.
+    fn short_custom_tag<'a>(id: &'a str, colliding_ids: &[&str]) -> Option<&'a str> {
+        let tail = Self::custom_hex_tail(id)?;
+        let peer_tails: Vec<&str> = colliding_ids
+            .iter()
+            .filter_map(|peer| Self::custom_hex_tail(peer))
+            .collect();
+        let len = (6..=12)
+            .find(|&n| {
+                let suffix = &tail[12 - n..];
+                peer_tails.iter().all(|peer| &peer[12 - n..] != suffix)
+            })
+            .unwrap_or(12);
+        Some(&tail[12 - len..])
+    }
+
+    /// Display label for `id` under `config`. When another provider in this
+    /// registry shares the same `(name, normalized_origin)`, prefixes `#<tag> · `
+    /// to custom providers so right-truncating pickers keep them distinct
+    /// without exposing URL paths.
+    pub fn display_name(&self, config: &Config, id: &str) -> String {
+        let Some(entry) = self.get(id) else {
+            return id.to_owned();
+        };
+        let base = match entry.name.trim() {
+            "" => entry.id.as_str(),
+            name => name,
+        };
+        if !entry.custom {
+            return base.to_owned();
+        }
+        let origin_of = |e: &ProviderEntry| {
+            (e.runtime == ProviderRuntime::OpenaiCompatibleHttp)
+                .then(|| {
+                    config
+                        .provider(&e.id)
+                        .and_then(|p| p.base_url.as_deref())
+                        .and_then(|u| normalized_origin(u).ok())
+                })
+                .flatten()
+        };
+        let my_origin = origin_of(entry);
+        let colliding: Vec<&str> = self
+            .providers
+            .iter()
+            .filter(|other| {
+                other.id != entry.id && other.name.trim() == base && origin_of(other) == my_origin
+            })
+            .map(|other| other.id.as_str())
+            .collect();
+        if colliding.is_empty() {
+            return base.to_owned();
+        }
+        match Self::short_custom_tag(&entry.id, &colliding) {
+            Some(tag) => format!("#{tag} · {base}"),
+            None => base.to_owned(),
+        }
+    }
+
+    /// Consent text for `id` using its disambiguated display label under `config`.
+    pub fn consent_text(&self, config: &Config, id: &str) -> Result<String> {
+        let entry = self.require(id)?;
+        Ok(entry.consent_text_named(&self.display_name(config, id)))
     }
 
     pub fn parse(text: &str, what: &str) -> Result<Self> {
@@ -704,5 +842,207 @@ endpoint = "chat/completions"
         for text in &bad {
             assert!(ProviderRegistry::parse(text, "t").is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn builtin_fingerprint_omits_custom_and_load_merges_custom_http_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let builtin = ProviderRegistry::builtin().unwrap();
+        // Existing built-in entries must not serialize `"custom"` so automatic-summary approvals stay valid on upgrade.
+        for entry in &builtin.providers {
+            assert!(!entry.custom, "{}", entry.id);
+            let encoded = serde_json::to_string(entry).unwrap();
+            assert!(!encoded.contains("\"custom\""), "{}: {encoded}", entry.id);
+        }
+        // User models.toml cannot mark an entry as removable (`custom` is ignored on deserialize),
+        // and overriding `openai-http` must not alter the template cloned for config-stored custom servers.
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            r#"
+[[provider]]
+id = "openai-http"
+name = "Overridden Builtin"
+vendor = "Someone Else"
+runtime = "openai-compatible-http"
+endpoint = "custom/path"
+custom = true
+"#,
+        )
+        .unwrap();
+        let custom_id = "openai-http-0123456789ab";
+        let unnamed_id = "openai-http-abcdef012345";
+        let legacy_search_id = "openai-http-111122223333";
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            custom_id.into(),
+            broscribe_core::config::ProviderConfig {
+                custom: true,
+                name: Some("  Local Ollama  ".into()),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("llama3.2".into()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            unnamed_id.into(),
+            broscribe_core::config::ProviderConfig {
+                custom: true,
+                base_url: Some("https://api.example.invalid/v1".into()),
+                model: Some("m".into()),
+                ..Default::default()
+            },
+        );
+        // An unmarked legacy search grant whose ID happens to match the custom
+        // hex pattern must NEVER be synthesized as an LLM provider when models.toml
+        // does not list it.
+        cfg.providers.insert(
+            legacy_search_id.into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some("https://embed.example.invalid/v1".into()),
+                model: Some("text-embedding-3-small".into()),
+                ..Default::default()
+            },
+        );
+        // Orphaned or non-hex IDs without custom=true must never be synthesized.
+        cfg.providers.insert(
+            "agy-cli".into(),
+            broscribe_core::config::ProviderConfig::default(),
+        );
+        cfg.providers.insert(
+            "openai-http-nothex".into(),
+            broscribe_core::config::ProviderConfig::default(),
+        );
+        cfg.save(dir.path()).unwrap();
+
+        let reg = ProviderRegistry::load(dir.path()).unwrap();
+        assert!(!reg.require("openai-http").unwrap().custom);
+        assert!(reg.get("agy-cli").is_none());
+        assert!(reg.get("openai-http-nothex").is_none());
+        assert!(
+            reg.get(legacy_search_id).is_none(),
+            "unmarked legacy grant must not synthesize as a custom LLM provider"
+        );
+
+        let ollama = reg.require(custom_id).unwrap();
+        assert!(ollama.custom);
+        assert_eq!(ollama.name, "Local Ollama");
+        assert_eq!(ollama.runtime, ProviderRuntime::OpenaiCompatibleHttp);
+        assert_eq!(ollama.purpose, ProviderPurpose::Llm);
+        assert_eq!(ollama.endpoint.as_deref(), Some("chat/completions"));
+        assert_eq!(
+            ollama.models.as_ref().map(|m| m.format),
+            Some(ModelListFormat::OpenaiModels)
+        );
+        assert_eq!(
+            ollama.vendor,
+            builtin.require("openai-http").unwrap().vendor
+        );
+
+        let unnamed = reg.require(unnamed_id).unwrap();
+        assert!(unnamed.custom);
+        assert_eq!(unnamed.name, builtin.require("openai-http").unwrap().name);
+
+        // Two unnamed servers sharing an origin disambiguate with a leading tag
+        // without exposing URL paths, while keeping ProviderEntry::name stable.
+        let gw_a = "openai-http-000000aaaaaa";
+        let gw_b = "openai-http-000000bbbbbb";
+        cfg.providers.insert(
+            gw_a.into(),
+            broscribe_core::config::ProviderConfig {
+                custom: true,
+                base_url: Some("https://gateway.example/team-a/v1".into()),
+                model: Some("m".into()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            gw_b.into(),
+            broscribe_core::config::ProviderConfig {
+                custom: true,
+                base_url: Some("https://gateway.example/team-b/v1".into()),
+                model: Some("m".into()),
+                ..Default::default()
+            },
+        );
+        let reg_gw = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
+        let label_a = reg_gw.display_name(&cfg, gw_a);
+        let label_b = reg_gw.display_name(&cfg, gw_b);
+        assert_ne!(label_a, label_b);
+        assert!(label_a.starts_with("#aaaaaa · "), "{label_a}");
+        assert!(label_b.starts_with("#bbbbbb · "), "{label_b}");
+        assert!(!label_a.contains("team-a") && !label_b.contains("team-b"));
+        // Non-colliding custom server keeps its clean label.
+        assert_eq!(reg_gw.display_name(&cfg, custom_id), "Local Ollama");
+
+        // Two colliding custom IDs 16,777,216 ms (0x100_0000) apart share the
+        // last 6 hex digits and widen until distinct; an 80-char shared name
+        // still starts with distinct prefixes so right-truncation never hides them.
+        let long_name = "L".repeat(80);
+        let wide_a = "openai-http-000001aaaaaa";
+        let wide_b = "openai-http-000002aaaaaa";
+        for (id, team) in [(wide_a, "alpha"), (wide_b, "beta")] {
+            cfg.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    name: Some(long_name.clone()),
+                    base_url: Some(format!("https://wide.example/{team}/v1")),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let reg_wide = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
+        let wide_label_a = reg_wide.display_name(&cfg, wide_a);
+        let wide_label_b = reg_wide.display_name(&cfg, wide_b);
+        assert!(wide_label_a.starts_with("#1aaaaaa · "), "{wide_label_a}");
+        assert!(wide_label_b.starts_with("#2aaaaaa · "), "{wide_label_b}");
+        assert_ne!(&wide_label_a[..20], &wide_label_b[..20]);
+
+        // Full 12-hex widening when only the most significant hex digit differs.
+        let top_a = "openai-http-100000cccccc";
+        let top_b = "openai-http-200000cccccc";
+        for id in [top_a, top_b] {
+            cfg.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    name: Some("Top Collision".into()),
+                    base_url: Some("https://top.example/v1".into()),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let reg_top = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
+        assert_eq!(
+            reg_top.display_name(&cfg, top_a),
+            "#100000cccccc · Top Collision"
+        );
+        assert_eq!(
+            reg_top.display_name(&cfg, top_b),
+            "#200000cccccc · Top Collision"
+        );
+
+        // A custom=true ID also claimed by models.toml must fail closed so neither
+        // side can use the other's grant.
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            format!(
+                r#"
+[[provider]]
+id = "{custom_id}"
+name = "Hijacked Search"
+vendor = "Other"
+purpose = "text_embedding"
+runtime = "openai-compatible-http"
+endpoint = "embeddings"
+"#
+            ),
+        )
+        .unwrap();
+        assert!(ProviderRegistry::load_with_config(dir.path(), &cfg).is_err());
     }
 }

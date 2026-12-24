@@ -2153,6 +2153,9 @@ pub(crate) type FakeCliHandler = dyn Fn(
     + Send
     + Sync;
 
+#[cfg(test)]
+type TestCliGate = dyn Fn(&[OsString]) -> Option<oneshot::Receiver<()>> + Send + Sync;
+
 /// Runs one-shot `broscribe --library <lib> --json …` commands.
 #[derive(Clone)]
 pub struct CliRunner {
@@ -2165,6 +2168,8 @@ pub struct CliRunner {
     max_output: usize,
     #[cfg(test)]
     fake: Option<Arc<FakeCliHandler>>,
+    #[cfg(test)]
+    test_gate: Option<Arc<TestCliGate>>,
 }
 
 impl CliRunner {
@@ -2194,6 +2199,8 @@ impl CliRunner {
             max_output: MAX_CLI_OUTPUT,
             #[cfg(test)]
             fake: None,
+            #[cfg(test)]
+            test_gate: None,
         })
     }
 
@@ -2202,6 +2209,25 @@ impl CliRunner {
     pub(crate) fn with_fake(mut self, handler: impl FakeCliFn) -> Self {
         self.fake = Some(Arc::new(handler));
         self
+    }
+
+    /// Hold matching `CliRunner::run` calls on a test-controlled oneshot channel
+    /// so GPUI tests can deterministically interleave in-flight CLI commands.
+    #[cfg(test)]
+    pub(crate) fn with_test_gate(
+        mut self,
+        gate: impl Fn(&[OsString]) -> Option<oneshot::Receiver<()>> + Send + Sync + 'static,
+    ) -> Self {
+        self.test_gate = Some(Arc::new(gate));
+        self
+    }
+
+    #[cfg(test)]
+    async fn await_test_gate(&self, args: &[OsString]) {
+        let rx = self.test_gate.as_ref().and_then(|gate| gate(args));
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
     }
 
     fn profile_command(&self) -> Command {
@@ -2302,7 +2328,11 @@ impl CliRunner {
         executor: &BackgroundExecutor,
     ) -> Task<std::result::Result<serde_json::Value, CliError>> {
         let this = self.clone();
-        executor.spawn(async move { this.run_blocking(&args, kind) })
+        executor.spawn(async move {
+            #[cfg(test)]
+            this.await_test_gate(&args).await;
+            this.run_blocking(&args, kind)
+        })
     }
 
     /// Sends sensitive input through a pipe, never through argv or logs.
@@ -2736,33 +2766,58 @@ fn receive_output(
 /// Every `broscribe` command and its subcommands, as the CLI names them
 /// (`broscribe-cli` `cli.rs`): the only words of argv the log may name.
 const OPERATIONS: &[(&str, &[&str])] = &[
-    ("actions", &["set-status"]),
+    ("actions", &["add", "set", "set-status", "delete"]),
+    ("activity", &[]),
     ("agents", &["status", "install", "uninstall", "refresh"]),
     (
         "app",
         &[
+            "permissions",
+            "show",
             "open-at-login",
+            "status-item",
+            "hide-controls-from-screen-sharing",
             "about",
             "reading-size",
             "live-identity",
             "uncalibrated-me-suggestions",
         ],
     ),
-    ("audio", &["devices", "pin"]),
+    ("audio", &["pin-status", "check-status", "devices", "pin"]),
     ("audio-check", &[]),
-    ("bench", &[]),
+    ("bench", &["excerpt", "run", "worker"]),
+    ("calendar", &["upcoming", "policy"]),
+    ("cleanup", &["list", "retry", "dismiss"]),
     (
         "daemon",
-        &["status", "start", "stop", "install", "uninstall"],
+        &[
+            "watch",
+            "notice",
+            "status",
+            "start",
+            "start-updated-agent",
+            "stop",
+            "install",
+            "uninstall",
+        ],
     ),
+    ("date", &[]),
     ("decisions", &[]),
     ("delete", &[]),
     ("detect", &["status", "policy"]),
     ("diagnostics", &[]),
+    (
+        "dictate",
+        &["status", "start", "warmup", "unload", "recents"],
+    ),
     ("doctor", &[]),
-    ("enrich", &["instructions", "template"]),
+    ("enrich", &["restore", "instructions", "template"]),
     ("export", &[]),
-    ("identity", &["calibrate", "re-resolve", "status"]),
+    ("follow-up", &[]),
+    (
+        "identity",
+        &["edit-session", "calibrate", "re-resolve", "status"],
+    ),
     ("import", &["save-transcript", "export-transcript"]),
     ("index", &["rebuild"]),
     (
@@ -2786,7 +2841,10 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "sync",
         ],
     ),
-    ("library", &["check", "repair"]),
+    (
+        "library",
+        &["switch", "filters", "disk-usage", "check", "repair"],
+    ),
     ("maintenance", &["status", "enable", "disable"]),
     (
         "mcp",
@@ -2799,12 +2857,37 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "unregister",
         ],
     ),
+    (
+        "meeting",
+        &[
+            "check-recording",
+            "prepare-audio",
+            "clip",
+            "timeline",
+            "bookmark",
+            "notes",
+            "review-notes",
+        ],
+    ),
     ("meetings", &[]),
-    ("models", &["list", "pull", "use", "doctor"]),
+    ("models", &["list", "pull", "use", "remove", "doctor"]),
     (
         "people",
         &[
+            "recheck",
+            "keep-identification",
+            "keep-sample",
+            "reopen-identification",
+            "remove-sample",
+            "review",
+            "identify",
+            "merge-preview",
+            "merge",
+            "not-same",
+            "add",
             "list",
+            "samples",
+            "clip",
             "show",
             "lookup",
             "photo",
@@ -2818,6 +2901,11 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         "providers",
         &[
             "list",
+            "add",
+            "remove",
+            "configure",
+            "set-model",
+            "prefer",
             "enable",
             "disable",
             "test",
@@ -2826,15 +2914,30 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "models",
         ],
     ),
-    ("queue", &["work", "status", "discard-setup", "prune"]),
-    ("readers", &[]),
+    (
+        "queue",
+        &[
+            "retry-playback",
+            "repair-translation",
+            "cancel",
+            "dismiss",
+            "work",
+            "status",
+            "discard-setup",
+            "prune",
+        ],
+    ),
+    ("readers", &["dump", "probe"]),
     (
         "record",
         &[
             "start",
             "stop",
             "status",
+            "prompts",
+            "answer",
             "retry",
+            "resolve-journal",
             "pause",
             "resume",
             "lang",
@@ -2853,10 +2956,63 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("reprocess", &[]),
     (
         "retention",
-        &["apply", "policy", "keep", "delete-now", "explain", "older"],
+        &[
+            "apply-publications",
+            "apply",
+            "policy",
+            "keep",
+            "stop-keeping",
+            "delete-now",
+            "explain",
+        ],
     ),
     ("search", &[]),
-    ("setup", &["voice", "try"]),
+    (
+        "settings",
+        &[
+            "manual-actions-on-delete",
+            "text-size",
+            "theme",
+            "app-language",
+            "speaker-grouping",
+            "speaker-naming",
+            "review-min-speech-s",
+            "library-folder",
+            "default-language",
+            "preferred-languages",
+            "word-list",
+            "replace-words",
+            "remove-word",
+            "window",
+            "import-handling",
+            "consent-reminder",
+            "automatic-summaries",
+            "speaker-activity",
+            "visual-fallback",
+            "browser-calls",
+            "notifications",
+            "calendar",
+            "dictation-retention",
+        ],
+    ),
+    (
+        "setup",
+        &[
+            "mic-test",
+            "voice-status",
+            "model-check",
+            "defer",
+            "resume",
+            "recording-access",
+            "audio-check",
+            "summaries",
+            "meeting-apps",
+            "finish",
+            "languages",
+            "voice",
+            "try",
+        ],
+    ),
     ("show", &[]),
     (
         "speakers",
@@ -2864,15 +3020,18 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "review",
             "samples",
             "dismiss",
+            "dismiss-short",
             "restore",
             "name",
             "reject",
+            "unconfirm",
             "matches",
             "merge",
             "unmerge",
             "not-same",
             "duplicates",
             "live-review",
+            "undo-live-name",
             "live-dismiss",
         ],
     ),
@@ -2880,11 +3039,22 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     (
         "templates",
         &[
-            "list", "show", "new", "edit", "delete", "reset", "auto", "run", "result",
+            "restore", "list", "show", "new", "edit", "delete", "reset", "auto", "run", "result",
         ],
     ),
     ("title", &[]),
-    ("transcript", &["attribute", "translate"]),
+    (
+        "transcript",
+        &[
+            "attribute",
+            "edit",
+            "replace",
+            "translate",
+            "split",
+            "merge",
+        ],
+    ),
+    ("uninstall", &[]),
     (
         "update",
         &[
@@ -2898,11 +3068,12 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "admission",
             "recover",
             "settings",
+            "skip",
             "release-key",
             "sign-manifest",
+            "verify-manifest",
         ],
     ),
-    ("uninstall", &[]),
     ("version", &[]),
 ];
 
@@ -3520,6 +3691,124 @@ mod tests {
         );
         assert_eq!(operation_name(&args(&["private-project"])), "command");
         assert_eq!(operation_name(&[]), "command");
+    }
+
+    /// `OPERATIONS` matches `broscribe-cli`'s real clap command tree 1-to-1,
+    /// with no duplicates, missing commands/subcommands, or stale entries.
+    #[test]
+    fn operations_table_matches_the_cli_command_tree() {
+        let mut expected: Vec<(String, Vec<String>)> = Vec::with_capacity(OPERATIONS.len());
+        let mut seen_cmds = std::collections::BTreeSet::new();
+        for &(cmd, subs) in OPERATIONS {
+            assert!(
+                seen_cmds.insert(cmd),
+                "duplicate command in OPERATIONS: {cmd}"
+            );
+            let mut seen_subs = std::collections::BTreeSet::new();
+            for &sub in subs {
+                assert!(
+                    seen_subs.insert(sub),
+                    "duplicate subcommand in OPERATIONS: {cmd} {sub}"
+                );
+            }
+            let mut sorted_subs: Vec<String> = subs.iter().map(|s| (*s).to_owned()).collect();
+            sorted_subs.sort();
+            expected.push((cmd.to_owned(), sorted_subs));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(expected, broscribe_cli::cli_operations());
+    }
+
+    /// Newer CLI commands and subcommands log their static operation name
+    /// without degrading to `"command"` or dropping their subcommand, while
+    /// dynamic values (names, IDs, paths, URLs) and removed subcommands stay
+    /// out of the log.
+    #[test]
+    fn the_failure_log_names_newer_commands_and_hides_dynamic_values() {
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        for (argv, expected) in [
+            (
+                &[
+                    "settings",
+                    "speaker-naming",
+                    "--expected-model",
+                    "synthetic-model",
+                    "custom",
+                ][..],
+                "settings speaker-naming",
+            ),
+            (
+                &["models", "remove", "--yes", "--", "synthetic-model"][..],
+                "models remove",
+            ),
+            (&["people", "add", "--spec-stdin"][..], "people add"),
+            (
+                &[
+                    "enrich",
+                    "restore",
+                    "m-00000a",
+                    "--expect",
+                    "2026-01-01T00:00:00Z",
+                ][..],
+                "enrich restore",
+            ),
+            (
+                &[
+                    "templates",
+                    "restore",
+                    "m-00000a",
+                    "--expect",
+                    "2026-01-01T00:00:00Z",
+                    "--",
+                    "private-template",
+                ][..],
+                "templates restore",
+            ),
+            (
+                &["queue", "cancel", "j-00000a", "--run", "run-token"][..],
+                "queue cancel",
+            ),
+            (
+                &["retention", "apply-publications"][..],
+                "retention apply-publications",
+            ),
+            (
+                &[
+                    "providers",
+                    "add",
+                    "--base-url",
+                    "https://private.example/v1",
+                    "--model",
+                    "private-model",
+                    "--name=Private",
+                ][..],
+                "providers add",
+            ),
+            (&["providers", "remove", "custom-1"][..], "providers remove"),
+            (
+                &["cleanup", "retry", "/synthetic/private/path"][..],
+                "cleanup retry",
+            ),
+            (&["dictate", "recents", "list"][..], "dictate recents"),
+            (&["follow-up", "m-00000a", "preview"][..], "follow-up"),
+            // Removed subcommand is no longer recognized as a known operation.
+            (&["retention", "older"][..], "retention"),
+            // Dynamic values in subcommand or command position are never logged.
+            (&["settings", "Alice Example"][..], "settings"),
+            (
+                &["providers", "https://private.example/v1"][..],
+                "providers",
+            ),
+            (
+                &["people", "/synthetic/users/alice/contacts.csv"][..],
+                "people",
+            ),
+            (&["cleanup", "m-00000a"][..], "cleanup"),
+            (&["https://private.example/v1"][..], "command"),
+            (&["Alice Example"][..], "command"),
+        ] {
+            assert_eq!(operation_name(&args(argv)), expected, "{argv:?}");
+        }
     }
 
     /// WRT-04: an `io` the CLI answered with is a file (or, for a model

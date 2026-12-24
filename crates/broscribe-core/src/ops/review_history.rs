@@ -954,13 +954,10 @@ impl MeetingChange {
         // restore a label whose segment was independently edited or removed.
         if let Some(lines) = &self.lines {
             let (before, after) = lines.sides(redo);
-            for line in after.iter().filter(|line| !before.contains(line)) {
-                if super::transcript_edits::find_segment_by_fingerprint(
-                    meeting,
-                    &SegmentFingerprint::from(line),
-                )
-                .is_none()
-                {
+            let added: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
+            let lookup = super::transcript_edits::SegmentLookup::for_count(meeting, added.len());
+            for line in added {
+                if lookup.find(&SegmentFingerprint::from(line)).is_none() {
                     return Err(changed());
                 }
             }

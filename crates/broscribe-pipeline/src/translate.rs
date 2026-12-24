@@ -398,7 +398,7 @@ fn run_with_providers(
         return Ok(done);
     }
     let (config, _) = Config::load_effective(data_dir)?;
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     let only = Some(input.provider.as_str());
     let expected = input.provider_confirmation.as_deref();
     require_job_confirmation(&config, &registry, only, expected)?;

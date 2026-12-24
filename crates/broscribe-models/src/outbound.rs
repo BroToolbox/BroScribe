@@ -157,14 +157,12 @@ pub fn llm_preview(
             destinations
                 .iter()
                 .map(|(entry, grant, _)| {
-                    // Nobody receives anything unnamed.
-                    let name = match entry.name.trim() {
-                        "" => &entry.id,
-                        name => name,
-                    };
+                    // Nobody receives anything unnamed; colliding custom servers
+                    // include a short ID suffix without exposing URL paths.
+                    let name = registry.display_name(config, &entry.id);
                     match grant.origin() {
                         Some(origin) => format!("{name} ({origin})"),
-                        None => name.to_owned(),
+                        None => name,
                     }
                 })
                 .collect()
@@ -235,8 +233,8 @@ impl OutboundProvider {
         auto: AutoApproval<'_>,
         job: Option<JobApproval<'_>>,
     ) -> Result<Config> {
-        let registry = ProviderRegistry::load(&self.data_dir)?;
         let (current, _) = Config::load_effective(&self.data_dir)?;
+        let registry = ProviderRegistry::load_with_config(&self.data_dir, &current)?;
         if !self.grant.matches(&current) || registry.get(&self.entry.id) != Some(&self.entry) {
             return Err(denied("provider consent or destination changed"));
         }
@@ -1269,5 +1267,107 @@ pub(crate) mod tests {
             .unwrap_err();
             assert_eq!(err.code(), "not_found");
         }
+    }
+
+    #[test]
+    fn custom_provider_addition_keeps_builtin_approval_and_removal_blocks_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let custom_id = "openai-http-0123456789ab";
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("llama3.2".into()),
+                word_list: true,
+                ..Default::default()
+            },
+        );
+        config.save(data).unwrap();
+        let reg_before = ProviderRegistry::load(data).unwrap();
+        let fp_before = recorded_recipients(&config, &reg_before).unwrap();
+        config.approve_recorded(Some(&fp_before));
+        config.save(data).unwrap();
+        assert!(auto_approved(&config, &reg_before, Source::Recording));
+
+        // Adding a disabled custom server leaves the existing recorded-meetings approval intact.
+        config.providers.insert(
+            custom_id.into(),
+            broscribe_core::config::ProviderConfig {
+                custom: true,
+                name: Some("Second Server".into()),
+                base_url: Some("https://api.example.invalid/v1".into()),
+                model: Some("synthetic-chat".into()),
+                ..Default::default()
+            },
+        );
+        config.save(data).unwrap();
+        let reg_disabled = ProviderRegistry::load(data).unwrap();
+        assert_eq!(
+            recorded_recipients(&config, &reg_disabled).unwrap(),
+            fp_before
+        );
+        assert!(auto_approved(&config, &reg_disabled, Source::Recording));
+
+        // Enabling the custom server invalidates the old recorded-meetings approval.
+        let custom = config.providers.get_mut(custom_id).unwrap();
+        custom.enabled = true;
+        custom.consented_at = Some(broscribe_core::schema::now());
+        custom.word_list = true;
+        config.save(data).unwrap();
+        let reg_enabled = ProviderRegistry::load(data).unwrap();
+        assert!(!auto_approved(&config, &reg_enabled, Source::Recording));
+
+        // Removing the custom server immediately blocks any captured outbound binding.
+        let binding = OutboundProvider::capture(
+            data,
+            &config,
+            reg_enabled.require(custom_id).unwrap(),
+            Selection::Explicit,
+            Some("synthetic-chat"),
+        )
+        .unwrap();
+        config.providers.remove(custom_id);
+        config.save(data).unwrap();
+        let err = binding
+            .check(Some("synthetic-chat"), AutoApproval::Manual, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "consent_required");
+
+        // Two unnamed servers sharing an origin render distinct recipient labels
+        // without leaking URL path components.
+        let gw_a = "openai-http-000000111111";
+        let gw_b = "openai-http-000000222222";
+        for (id, path) in [(gw_a, "team-a"), (gw_b, "team-b")] {
+            config.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    enabled: true,
+                    consented_at: Some(broscribe_core::schema::now()),
+                    base_url: Some(format!("https://gateway.example/{path}/v1")),
+                    model: Some("m".into()),
+                    word_list: true,
+                    ..Default::default()
+                },
+            );
+        }
+        config.profile.llm = vec![gw_a.into(), gw_b.into()];
+        let reg_gw = ProviderRegistry::load_with_config(data, &config).unwrap();
+        let preview = llm_preview(&config, &reg_gw, None).unwrap();
+        assert_eq!(preview.label.len(), 2);
+        assert_ne!(preview.label[0], preview.label[1]);
+        assert!(
+            preview.label[0].contains("#111111")
+                && preview.label[0].contains("https://gateway.example")
+        );
+        assert!(
+            preview.label[1].contains("#222222")
+                && preview.label[1].contains("https://gateway.example")
+        );
+        assert!(!preview.label[0].contains("team-a") && !preview.label[1].contains("team-b"));
     }
 }

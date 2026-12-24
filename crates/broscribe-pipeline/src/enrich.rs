@@ -436,25 +436,24 @@ pub fn run_enrich_job(
 ) -> Result<QueuedRun<EnrichOutcome>> {
     let input = parse_job_input(input)?;
     let config = Config::load(data_dir)?;
-    let registry = ProviderRegistry::load(data_dir)?;
-    let auto = if input.auto {
-        let meeting = env.lib.load_meeting(&input.meeting_id)?;
-        if !meeting.import_kind.is_meeting() {
-            return Ok(QueuedRun::Skipped(
-                "Other audio is not summarized automatically.".into(),
-            ));
-        }
-        let confirmation = input.provider_confirmation.as_deref();
-        if let Some(why) = claim_refusal(&config, &registry, meeting.source, confirmation) {
-            env.say(format_args!(
-                "{}: automatic enrichment skipped: {why}",
-                input.meeting_id
-            ));
-            return Ok(QueuedRun::Skipped(why));
-        }
-        AutoApproval::Summary(meeting.source)
-    } else {
-        AutoApproval::Manual
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
+    let auto = match admit_auto_job(
+        env,
+        &input.meeting_id,
+        input.auto,
+        "automatic enrichment",
+        |source| {
+            claim_refusal(
+                &config,
+                &registry,
+                source,
+                input.provider_confirmation.as_deref(),
+            )
+        },
+        AutoApproval::Summary,
+    )? {
+        Ok(auto) => auto,
+        Err(why) => return Ok(QueuedRun::Skipped(why)),
     };
     require_job_confirmation(
         &config,
@@ -600,7 +599,7 @@ pub fn run_enrich_interactive(
     let what = format!("enrichment of {meeting_id}");
     let ran = claim_and_run(env, &job, None, ENRICH_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
-        let registry = ProviderRegistry::load(data_dir)?;
+        let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
         run_with_providers(
             env,
             data_dir,
@@ -837,7 +836,7 @@ pub fn automatic_confirmation(data_dir: &Path, source: Source) -> Result<Option<
     if !config.auto_enriches(source) {
         return Ok(None);
     }
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     if !auto_enrich_applies(&config, &registry, source) {
         return Ok(None);
     }
@@ -1030,24 +1029,9 @@ fn enrich_published(
         ));
     }
     let what = format!("enrichment of {meeting_id}");
-    let go_on = || match cancelled {
-        Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
-        _ => Ok(()),
-    };
     let instructions = instructions.map(str::trim).filter(|i| !i.is_empty());
     let template_body = template.map(|t| t.body.trim());
     let meeting = env.lib.load_meeting(meeting_id)?;
-    let scope = |from_word_list| RequestScope::Transcript {
-        library: env.lib,
-        snapshot: &meeting,
-        job: lease.map(|lease| JobApproval {
-            lease,
-            input: &lease.claimed_job().input,
-        }),
-        auto,
-        cancelled,
-        from_word_list,
-    };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
         return Err(Error::InvalidInput(format!(
@@ -1058,80 +1042,58 @@ fn enrich_published(
     let attribution = attribution_revision(&meeting);
     let speakers = meeting_speakers(&meeting);
     let labels: Vec<String> = line_people.keys().cloned().collect();
-    let duration = meeting_duration(&meeting);
     let ctx = ReplyContext {
         speakers: &speakers,
         line_labels: &labels,
-        duration_s: duration,
+        duration_s: meeting_duration(&meeting),
     };
     let language = meeting.languages.first().map(|l| l.lang.clone());
     let schema = enrichment_schema();
-    let check = |v: &Value| check_enrichment(v, &ctx);
-    // A failure after an interruption is the interruption.
-    let complete = |providers: &[&dyn LlmProvider], prompt: &str, listed, failed: &mut _| {
-        go_on()?;
-        let scope = scope(listed);
-        complete_or_note(providers, prompt, &schema, timeout, &scope, failed, check)
-            .map_err(|e| go_on().err().unwrap_or(e))
-    };
-
     let chunks = chunk_lines(&lines, CHUNK_CHARS);
     env.say(format_args!(
         "{meeting_id}: enriching ({} transcript part(s))",
         chunks.len()
     ));
-    let mut attempts = Vec::new();
-    // Issues of kept but flawed map replies count as much as the reduce's.
-    let mut issues = Vec::new();
     let with_labels = !labels.is_empty();
     let day = date_line(&meeting, &chrono::Local, true);
-    let mut out = if chunks.len() == 1 {
-        let prompt = transcript_prompt(
-            &chunks[0].text,
-            &chunks[0].notes,
-            language.as_deref(),
-            None,
-            with_labels,
-            instructions,
-            template_body,
-            &day,
-        );
-        complete(providers, &prompt, false, &mut attempts)?
-    } else {
-        map_reduce(
-            providers,
-            &chunks,
-            complete,
-            |chunk, part| {
-                transcript_prompt(
-                    &chunk.text,
-                    &chunk.notes,
-                    language.as_deref(),
-                    Some(part),
-                    with_labels,
-                    instructions,
-                    template_body,
-                    &day,
-                )
-            },
-            |reply: &EnrichmentReply| {
-                serde_json::to_string(&CompactReply::from_reply(reply)).map_or(0, |s| s.len())
-            },
-            |parts, stage| {
-                reduce_prompt(
-                    parts,
-                    stage,
-                    language.as_deref(),
-                    instructions,
-                    template_body,
-                )
-            },
-            &mut attempts,
-            &mut issues,
-        )?
-    };
-    attempts.extend(out.attempts);
-    issues.extend(out.issues);
+    let mut out = generate_in_parts(
+        env,
+        &meeting,
+        providers,
+        &chunks,
+        &schema,
+        timeout,
+        lease,
+        cancelled,
+        &what,
+        auto,
+        |v| check_enrichment(v, &ctx),
+        |chunk, part| {
+            transcript_prompt(
+                &chunk.text,
+                &chunk.notes,
+                language.as_deref(),
+                part,
+                with_labels,
+                instructions,
+                template_body,
+                &day,
+            )
+        },
+        |reply: &EnrichmentReply| {
+            serde_json::to_string(&CompactReply::from_reply(reply)).map_or(0, |s| s.len())
+        },
+        |parts, stage| {
+            reduce_prompt(
+                parts,
+                stage,
+                language.as_deref(),
+                instructions,
+                template_body,
+            )
+        },
+    )?;
+    let (attempts, issues) = (out.attempts, out.issues);
     let title = out.value.title.take();
     let mut fresh = to_enrichment(
         out.value,
@@ -1151,7 +1113,7 @@ fn enrich_published(
     fresh.instructions = instructions.map(str::to_owned);
     fresh.template_id = template.map(|t| t.id.clone());
     fresh.template_name = template.map(|t| t.name.clone());
-    go_on()?;
+    check_cancelled(cancelled, &what)?;
 
     let (stored, kept, stale_kept, stale, needs_review, publication) =
         publish(env.lib, lease, |tx| {
@@ -1637,71 +1599,143 @@ pub(crate) fn reduce_batches(
     out
 }
 
-/// Asks for notes of every chunk and merges them ([`reduce_levels`]). Each
-/// reply is checked alike; the final one's provider and model are what the
-/// stored result records. The send gate keeps notes made with the Word list
-/// from a provider that may not have it: when the others fail, such a
-/// provider starts again from the transcript.
+/// Admits a queued automatic summary or template job: loads the meeting,
+/// refuses non-meeting audio, and runs the policy check `refuse` before any
+/// provider opens. Manual jobs skip reading the meeting.
+pub(crate) fn admit_auto_job<'a>(
+    env: &Env<'_>,
+    meeting_id: &MeetingId,
+    auto: bool,
+    label: &str,
+    refuse: impl FnOnce(Source) -> Option<String>,
+    approve: impl FnOnce(Source) -> AutoApproval<'a>,
+) -> Result<std::result::Result<AutoApproval<'a>, String>> {
+    if !auto {
+        return Ok(Ok(AutoApproval::Manual));
+    }
+    let meeting = env.lib.load_meeting(meeting_id)?;
+    if !meeting.import_kind.is_meeting() {
+        return Ok(Err("Other audio is not summarized automatically.".into()));
+    }
+    if let Some(why) = refuse(meeting.source) {
+        env.say(format_args!("{meeting_id}: {label} skipped: {why}"));
+        return Ok(Err(why));
+    }
+    Ok(Ok(approve(meeting.source)))
+}
+
+pub(crate) fn check_cancelled(cancelled: Option<&AtomicBool>, what: &str) -> Result<()> {
+    match cancelled {
+        Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(what)),
+        _ => Ok(()),
+    }
+}
+
+/// Runs a transcript generation over `chunks`: one call for a single chunk,
+/// else chunk notes reduced level by level ([`reduce_levels`]) with the
+/// Word-list fallback loop. Returns the final [`ChainOutput`] with all
+/// intermediate attempts and issues folded in, in order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn map_reduce<T>(
+pub(crate) fn generate_in_parts<T>(
+    env: &Env<'_>,
+    meeting: &Meeting,
     providers: &[&dyn LlmProvider],
     chunks: &[Chunk],
-    complete: impl Fn(&[&dyn LlmProvider], &str, bool, &mut Vec<Attempt>) -> Result<ChainOutput<T>>,
-    map_prompt: impl Fn(&Chunk, Part) -> String,
+    schema: &Value,
+    timeout: Duration,
+    lease: Option<&LeaseHandle>,
+    cancelled: Option<&AtomicBool>,
+    what: &str,
+    auto: AutoApproval<'_>,
+    check: impl Fn(&Value) -> broscribe_models::llm::Verdict<T>,
+    map_prompt: impl Fn(&Chunk, Option<Part>) -> String,
     size: impl Fn(&T) -> usize,
     reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
-    attempts: &mut Vec<Attempt>,
-    issues: &mut Vec<String>,
 ) -> Result<ChainOutput<T>> {
-    let mut writers = providers.to_vec();
-    // Why the earlier round failed, for an error that ends the next one.
-    let mut before = String::new();
-    loop {
-        // Whether the notes that nobody could merge were made with the list.
-        let mut kept = false;
-        let mut failed = Vec::new();
-        let mut pass = || {
-            let mut listed = false;
-            let mut parts = Vec::with_capacity(chunks.len());
-            for (i, chunk) in chunks.iter().enumerate() {
-                let part = Part {
-                    index: i + 1,
-                    count: chunks.len(),
-                    from_s: chunk.from_s,
-                    to_s: chunk.to_s,
+    // A failure after an interruption is the interruption.
+    let complete = |writers: &[&dyn LlmProvider], prompt: &str, from_word_list, failed: &mut _| {
+        check_cancelled(cancelled, what)?;
+        let scope = RequestScope::Transcript {
+            library: env.lib,
+            snapshot: meeting,
+            job: lease.map(|lease| JobApproval {
+                lease,
+                input: &lease.claimed_job().input,
+            }),
+            auto,
+            cancelled,
+            from_word_list,
+        };
+        complete_or_note(writers, prompt, schema, timeout, &scope, failed, &check)
+            .map_err(|e| check_cancelled(cancelled, what).err().unwrap_or(e))
+    };
+    let mut attempts = Vec::new();
+    // Issues of kept but flawed map replies count as much as the reduce's.
+    let mut issues = Vec::new();
+    let mut out = if chunks.len() == 1 {
+        complete(
+            providers,
+            &map_prompt(&chunks[0], None),
+            false,
+            &mut attempts,
+        )?
+    } else {
+        let mut writers = providers.to_vec();
+        // Why the earlier round failed, for an error that ends the next one.
+        let mut before = String::new();
+        loop {
+            // Whether the notes that nobody could merge were made with the list.
+            let mut kept = false;
+            let mut failed = Vec::new();
+            let mut pass = || {
+                let mut listed = false;
+                let mut parts = Vec::with_capacity(chunks.len());
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let part = Part {
+                        index: i + 1,
+                        count: chunks.len(),
+                        from_s: chunk.from_s,
+                        to_s: chunk.to_s,
+                    };
+                    let out =
+                        complete(&writers, &map_prompt(chunk, Some(part)), false, &mut failed)?;
+                    listed |= out.word_list;
+                    attempts.extend(out.attempts);
+                    issues.extend(out.issues);
+                    parts.push(Spanned {
+                        from_s: chunk.from_s,
+                        to_s: chunk.to_s,
+                        value: out.value,
+                    });
+                }
+                let reduce = |parts: &[Spanned<T>], stage| {
+                    kept = listed;
+                    let prompt = reduce_prompt(parts, stage)?;
+                    let out = complete(&writers, &prompt, listed, &mut failed)?;
+                    listed |= out.word_list;
+                    Ok(out)
                 };
-                let out = complete(&writers, &map_prompt(chunk, part), false, &mut failed)?;
-                listed |= out.word_list;
-                attempts.extend(out.attempts);
-                issues.extend(out.issues);
-                parts.push(Spanned {
-                    from_s: chunk.from_s,
-                    to_s: chunk.to_s,
-                    value: out.value,
-                });
-            }
-            let reduce = |parts: &[Spanned<T>], stage| {
-                kept = listed;
-                let prompt = reduce_prompt(parts, stage)?;
-                let out = complete(&writers, &prompt, listed, &mut failed)?;
-                listed |= out.word_list;
-                Ok(out)
+                reduce_levels(parts, &size, reduce, &mut attempts, &mut issues)
             };
-            reduce_levels(parts, &size, reduce, attempts, issues)
-        };
-        let done = pass();
-        attempts.extend(failed);
-        let Err(Error::Inference(why)) = done else {
-            return done;
-        };
-        before.push_str(&why);
-        writers.retain(|p| !p.word_list());
-        if !kept || writers.is_empty() {
-            return Err(Error::Inference(before));
+            let done = pass();
+            attempts.extend(failed);
+            let Err(Error::Inference(why)) = done else {
+                break done?;
+            };
+            before.push_str(&why);
+            writers.retain(|p| !p.word_list());
+            if !kept || writers.is_empty() {
+                return Err(Error::Inference(before));
+            }
+            issues = vec![before.clone()];
+            before.push_str("; without the Word list: ");
         }
-        *issues = vec![before.clone()];
-        before.push_str("; without the Word list: ");
-    }
+    };
+    attempts.extend(out.attempts);
+    issues.extend(out.issues);
+    out.attempts = attempts;
+    out.issues = issues;
+    Ok(out)
 }
 
 /// Reduces `parts` (in time order, at least one) level by level: while

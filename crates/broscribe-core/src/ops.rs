@@ -155,11 +155,12 @@ pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
     MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
     SplitSegmentSpec, SplitSpeakerTarget, TextReplacement, apply_transcript_text_edits,
-    edit_transcript_text, line_restore_fingerprints, line_word_slots, merge_transcript_lines,
-    plan_line_merge, plan_line_split, plan_line_text_edits, plan_meeting_replacement,
-    plan_text_replacement, realign_words, reconfirm_job_key, replace_transcript_text,
-    replacement_matches, restore_transcript_text, speaker_voice_is_forgotten,
-    split_transcript_line, validate_replacement, validate_transcript_text,
+    edit_transcript_text, line_word_slots, line_word_slots_at, merge_transcript_lines,
+    plan_line_merge, plan_line_restore_fingerprints, plan_line_split, plan_line_text_edits,
+    plan_meeting_replacement, plan_text_replacement, realign_words, reconfirm_job_key,
+    replace_transcript_text, replacement_matches, restore_transcript_text,
+    speaker_voice_is_forgotten, split_transcript_line, unique_line_fingerprints,
+    validate_replacement, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
@@ -1017,7 +1018,18 @@ impl TrackedPeopleSamples {
 /// and skipped so one misplaced file cannot block identification for the rest
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
-    load_person_samples_inner(lib, model, false).map(|tracked| tracked.samples)
+    load_person_samples_inner(lib, model, None, false).map(|tracked| tracked.samples)
+}
+
+/// Like [`load_person_samples`], validating `Captions`/`UiActivity`
+/// voiceprints for `current` against that in-memory [`Meeting`] instead of
+/// reading `meeting.json` from disk.
+pub fn load_person_samples_with_meeting(
+    lib: &Library,
+    model: &str,
+    current: Option<&Meeting>,
+) -> Result<PeopleSamples> {
+    load_person_samples_inner(lib, model, current, false).map(|tracked| tracked.samples)
 }
 
 /// Like [`load_person_samples`], also returning bracketed source-meeting stamps
@@ -1025,12 +1037,13 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
 /// the same single directory scan and at most one `meeting.json` parse per
 /// distinct source meeting.
 pub fn load_person_samples_tracked(lib: &Library, model: &str) -> Result<TrackedPeopleSamples> {
-    load_person_samples_inner(lib, model, true)
+    load_person_samples_inner(lib, model, None, true)
 }
 
 fn load_person_samples_inner(
     lib: &Library,
     model: &str,
+    current: Option<&Meeting>,
     track_sources: bool,
 ) -> Result<TrackedPeopleSamples> {
     struct LoadedProfile {
@@ -1079,6 +1092,18 @@ fn load_person_samples_inner(
         Vec::new()
     };
     let mut cacheable = track_sources;
+    if let Some(meeting) = current
+        && let Some(refs) = reader_checks.remove(&meeting.id)
+    {
+        let evidence = UserSpeakerEvidence::of(meeting);
+        for (profile_idx, vp_idx) in refs {
+            let profile = &profiles[profile_idx];
+            let vp = &profile.vps.embeddings[vp_idx];
+            if evidence.allows_voiceprint(meeting, vp, &profile.person_id) {
+                allowed_reader.insert((profile_idx, vp_idx));
+            }
+        }
+    }
     if !reader_checks.is_empty() {
         let lookup = lib.meeting_lookup_tolerant().ok();
         if lookup.as_ref().is_none_or(|l| l.has_skipped_error()) {

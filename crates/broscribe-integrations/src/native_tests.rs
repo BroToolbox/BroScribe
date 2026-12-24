@@ -25,13 +25,13 @@ impl SecretStore for NoSecrets {
         if key == client_secret_key(IntegrationId::Google) {
             return Ok(None);
         }
-        panic!("system calendar read secret {key}")
+        panic!("system calendar unexpectedly read secret store")
     }
-    fn set(&self, key: &str, _: &str) -> broscribe_platform::Result<()> {
-        panic!("system calendar wrote secret {key}")
+    fn set(&self, _: &str, _: &str) -> broscribe_platform::Result<()> {
+        panic!("system calendar unexpectedly wrote secret store")
     }
-    fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
-        panic!("system calendar deleted secret {key}")
+    fn delete(&self, _: &str) -> broscribe_platform::Result<()> {
+        panic!("system calendar unexpectedly deleted from secret store")
     }
 }
 

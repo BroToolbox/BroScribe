@@ -842,23 +842,35 @@ fn render_meeting_md_as(meeting: &Meeting, people: &PeopleLookup, pending: bool)
     out.push_str("---\n\n");
     render_enrichment(&mut out, meeting, people);
     if !meeting.notes.is_empty() || !meeting.bookmarks.is_empty() {
+        enum NoteEntry<'a> {
+            Bookmark(Option<&'a str>),
+            Note(&'a str),
+        }
         out.push_str("## Notes\n\n");
-        let mut notes: Vec<(f64, String)> = meeting
-            .notes
+        let mut entries: Vec<(f64, NoteEntry<'_>)> = meeting
+            .bookmarks
             .iter()
-            .map(|n| (n.at_s, n.text.clone()))
-            .chain(meeting.bookmarks.iter().map(|b| {
-                (
-                    b.at_s,
-                    b.label
-                        .as_ref()
-                        .map_or_else(|| "Bookmark".to_owned(), |l| format!("Bookmark: {l}")),
-                )
-            }))
+            .map(|b| (b.at_s, NoteEntry::Bookmark(b.label.as_deref())))
+            .chain(
+                meeting
+                    .notes
+                    .iter()
+                    .map(|n| (n.at_s, NoteEntry::Note(&n.text))),
+            )
             .collect();
-        notes.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (at_s, text) in notes {
-            out.push_str(&format!("- [{}] {}\n", format_hms(at_s), text));
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (at_s, entry) in entries {
+            match entry {
+                NoteEntry::Bookmark(Some(label)) => {
+                    out.push_str(&format!("- [{}] Bookmark: {label}\n", format_hms(at_s)));
+                }
+                NoteEntry::Bookmark(None) => {
+                    out.push_str(&format!("- [{}] Bookmark\n", format_hms(at_s)));
+                }
+                NoteEntry::Note(text) => {
+                    out.push_str(&format!("- [{}] {text}\n", format_hms(at_s)));
+                }
+            }
         }
         out.push('\n');
     }
@@ -939,7 +951,7 @@ pub(crate) fn transcript_turns_as(
         .zip(attribution)
         .filter(|(s, _)| !s.text.trim().is_empty())
         .collect();
-    segments.sort_by(|a, b| a.0.start.total_cmp(&b.0.start));
+    segments.sort_by(|a, b| crate::transcript::compare_segments(a.0, b.0));
     let shown = |s: &crate::schema::Segment| {
         s.speaker
             .map(|id| crate::ops::effective_speaker(meeting, id))
@@ -1040,32 +1052,26 @@ pub(crate) fn render_template_file_with_revisions(
     window_rev: &str,
     attr_rev: &str,
 ) -> String {
-    let mut out = format!(
-        "# {}\n\n",
-        NameStyle::Markdown.apply(result.template_name.trim())
-    );
-    if crate::ops::generated_is_stale(result, || window_rev, || attr_rev) {
-        out.push_str("> This result predates changes to the transcript.\n\n");
-    }
-    out.push_str(&substitute_speakers_as(
+    render_template_file_as_with_revisions(
         meeting,
-        &result.line_people,
-        result.markdown.trim(),
+        result,
         people,
         NameStyle::Markdown,
-    ));
-    out.push('\n');
-    out
+        window_rev,
+        attr_rev,
+    )
 }
 
-pub(crate) fn render_template_file_as(
+pub(crate) fn render_template_file_as_with_revisions(
     meeting: &Meeting,
     result: &TemplateResult,
     people: &PeopleLookup,
     style: NameStyle,
+    window_rev: &str,
+    attr_rev: &str,
 ) -> String {
     let mut out = format!("# {}\n\n", style.apply(result.template_name.trim()));
-    if crate::ops::template_is_stale(meeting, result) {
+    if crate::ops::generated_is_stale(result, || window_rev, || attr_rev) {
         out.push_str("> This result predates changes to the transcript.\n\n");
     }
     out.push_str(&substitute_speakers_as(
@@ -1803,7 +1809,16 @@ mod name_safety_tests {
             template_result_md(&m, r, &people),
             format!("## Lead\n\n{SHOWN} **owns** it.")
         );
-        let file = render_template_file_as(&m, r, &people, NameStyle::Markdown);
+        let window_rev = crate::index::meeting_window_revision(&m);
+        let attr_rev = crate::ops::attribution_revision(&m);
+        let file = render_template_file_as_with_revisions(
+            &m,
+            r,
+            &people,
+            NameStyle::Markdown,
+            &window_rev,
+            &attr_rev,
+        );
         assert_eq!(headings(&file), [r"# Notes \# Forged", "## Lead"]);
     }
 

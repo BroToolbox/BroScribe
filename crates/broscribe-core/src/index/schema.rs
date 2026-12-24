@@ -501,6 +501,23 @@ pub(super) fn register_start_key(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Rust `str::trim` non-blank predicate for SQLite queries so summary
+/// presence matches the app, Markdown renderer and FTS writer on ASCII and
+/// Unicode whitespace (including existing and read-only indexes).
+pub(super) fn register_has_text(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "has_text",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |args| {
+            Ok(args
+                .get_raw(0)
+                .as_str_or_null()?
+                .is_some_and(|s| !s.trim().is_empty()))
+        },
+    )
+}
+
 /// Upgrades layout `from` (see [`is_migratable`]) to
 /// [`INDEX_SCHEMA_VERSION`] one step at a time, keeping every row and the
 /// completeness mark: the same result as a rebuild. Runs inside the

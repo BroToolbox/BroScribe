@@ -409,10 +409,15 @@ mod tests {
             at_s: 2.0,
             text: "Synthetic note".into(),
         });
+        m.notes.push(Note {
+            at_s: 6.0,
+            text: "Tied note".into(),
+        });
         let rows = markers(&m);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].kind, rows[0].at_s), ("note", 2.0));
         assert_eq!((rows[1].kind, rows[1].text), ("bookmark", None));
+        assert_eq!((rows[2].kind, rows[2].text), ("note", Some("Tied note")));
     }
 
     #[test]
