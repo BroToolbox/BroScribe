@@ -2741,6 +2741,10 @@ struct RecordingFingerprint {
     bytes: u64,
 }
 
+#[cfg(test)]
+type PermissionsReader =
+    Arc<dyn Fn(Option<&'static str>) -> Result<Value, SetupCause> + Send + Sync>;
+
 pub struct SetupAssistant {
     state: Entity<AppState>,
     deps: SetupDeps,
@@ -2811,8 +2815,7 @@ pub struct SetupAssistant {
     permissions_generation: u64,
     permission_request_pending: bool,
     #[cfg(test)]
-    permissions_reader:
-        Option<Arc<dyn Fn(Option<&'static str>) -> Result<Value, SetupCause> + Send + Sync>>,
+    permissions_reader: Option<PermissionsReader>,
     notifier: Arc<dyn broscribe_platform::Notifier>,
     notification_authorization: Option<NotificationAuthorization>,
     notifications_generation: u64,
