@@ -836,6 +836,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
         cx.run_until_parked();
@@ -860,6 +861,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: message.map(str::to_owned),
+            retention_stop: None,
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
         cx.run_until_parked();
@@ -950,7 +952,7 @@ mod tests {
             assert!(posted.body.contains(&title));
             let pending = delivery == NotificationDelivery::Pending;
             host.read_with(cx, |host, _| {
-                assert_eq!(host.fallbacks.contains_key(&posted.id), !pending);
+                assert_eq!(host.fallbacks().contains_key(&posted.id), !pending);
             });
             cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
             let mut expected = posted.clone();
@@ -984,7 +986,7 @@ mod tests {
             for locale in Locale::ALL {
                 cx.update(|cx| i18n::apply_locale(locale, cx));
                 host.read_with(cx, |host, cx| {
-                    let stored = &host.fallbacks[&posted.id];
+                    let stored = &host.fallbacks()[&posted.id];
                     assert!(!stored.body.contains(&title));
                     let notice = host.display_notice(stored, i18n::locale(cx));
                     assert_eq!(notice.id, posted.id);

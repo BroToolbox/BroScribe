@@ -44,6 +44,7 @@ pub mod secret;
 pub mod templates;
 pub mod transcript;
 pub mod translation;
+pub mod uninstall;
 
 pub use error::{Error, Result};
 pub use ids::{MeetingId, PersonId, SpeakerId};

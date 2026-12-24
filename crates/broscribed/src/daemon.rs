@@ -13532,6 +13532,7 @@ pub(crate) mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         assert!(d.shared.reserve_job(progress.clone()));
         let refusal = d
@@ -13576,6 +13577,7 @@ pub(crate) mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         let client = restarted.connect();
         assert_eq!(
@@ -13705,6 +13707,7 @@ pub(crate) mod tests {
             fraction: Some(0.0),
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         let client = d.connect();
         assert!(d.shared.reserve_job(progress.clone()));

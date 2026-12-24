@@ -431,11 +431,7 @@ impl MainWindow {
     ) -> Self {
         follow_reading_size(&state, cx);
         register_main_window(window, cx);
-        let library = cx.new(|cx| {
-            let mut library = LibraryView::new(state.clone(), window, cx);
-            library.embed();
-            library
-        });
+        let library = cx.new(|cx| LibraryView::new_embedded(state.clone(), window, cx));
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
         let update_display = |view: &crate::views::update::UpdateView, cx: &App| {
@@ -664,8 +660,14 @@ impl MainWindow {
                     if let crate::state::AppEvent::MeetingDeleted(id) = event
                         && this.state.read(cx).route().selected_meeting() == Some(id)
                     {
+                        let neighbours = this
+                            .meeting
+                            .as_ref()
+                            .filter(|(shown, _)| shown == id)
+                            .map(|(_, view)| view.read(cx).neighbours())
+                            .unwrap_or_default();
                         this.library.update(cx, |library, cx| {
-                            library.select_after_deleting(id, cx);
+                            library.select_after_deleting(id, neighbours, cx);
                         });
                         this.back
                             .retain(|entry| entry.route.selected_meeting() != Some(id));
@@ -1374,6 +1376,15 @@ impl MainWindow {
                         if let Some(people) = &this.people {
                             people.focus_handle(cx).focus(window, cx);
                         }
+                    }
+                    SidebarPlace::Live => {
+                        this.live_page.focus_handle(cx).focus(window, cx);
+                    }
+                    SidebarPlace::Dictation => {
+                        this.dictation_page.focus_handle(cx).focus(window, cx);
+                    }
+                    SidebarPlace::Activity => {
+                        this.activity.page_focus(cx).focus(window, cx);
                     }
                     SidebarPlace::Today | SidebarPlace::Actions => {
                         this.content_focus.focus(window, cx);
@@ -4812,13 +4823,19 @@ pub fn main_window_command(
                 | AppCommand::Library
                 | AppCommand::ReviewQueue
                 | AppCommand::ActionItems
-                | AppCommand::People => {
+                | AppCommand::People
+                | AppCommand::Live
+                | AppCommand::Dictation
+                | AppCommand::Activity => {
                     let place = match command {
                         AppCommand::Today => SidebarPlace::Today,
                         AppCommand::Library => SidebarPlace::Meetings,
                         AppCommand::ReviewQueue => SidebarPlace::Review,
                         AppCommand::ActionItems => SidebarPlace::Actions,
-                        _ => SidebarPlace::People,
+                        AppCommand::People => SidebarPlace::People,
+                        AppCommand::Live => SidebarPlace::Live,
+                        AppCommand::Dictation => SidebarPlace::Dictation,
+                        _ => SidebarPlace::Activity,
                     };
                     if this.settings_open {
                         this.leave_settings_then(
@@ -7267,6 +7284,9 @@ mod tests {
                     "Review",
                     "Actions",
                     "People",
+                    "Live",
+                    "Dictation",
+                    "Activity",
                 ]
             );
             assert_eq!(
@@ -7296,7 +7316,7 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(
             main.read_with(visual, |main, _| main.shown.route.clone()),
-            Route::people()
+            Route::Activity
         );
         kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
         assert_open(visual, "its button");
@@ -7923,6 +7943,170 @@ mod tests {
     }
 
     #[gpui::test]
+    fn deleting_visible_row_during_held_search_keeps_neighbour_selected(cx: &mut TestAppContext) {
+        use broscribe_core::index::SearchQuery;
+        use broscribe_core::schema::{Meeting, Source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    |_, _| Ok(serde_json::json!({ "results": [] })),
+                ),
+                cx,
+            )
+        });
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let now = broscribe_core::schema::now();
+        let make = |title: &str, days_ago: i64| {
+            let mut m = Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                Source::Import,
+                now - chrono::TimeDelta::days(days_ago),
+            );
+            m.title = Some(title.into());
+            m
+        };
+        let a = make("Alpha meeting", 0);
+        let b = make("Beta meeting", 1);
+        let c = make("Needle C", 2);
+        let d = make("Needle D", 3);
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            for m in [&a, &b, &c, &d] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+        let list = main.read_with(visual, |m, _| m.library.clone());
+
+        // Prime initial index reconciliation so returning to Meetings does not treat
+        // the already-loaded index as an unseen external change and cancel the held search.
+        let rev = broscribe_core::index::Index::open_unmigrated(lib.root())
+            .unwrap()
+            .read_revision()
+            .unwrap();
+        state.update(visual, |s, cx| {
+            s.reconcile_index(lib.root().to_path_buf(), Some(rev), cx)
+        });
+        visual.run_until_parked();
+
+        // Select C in the loaded [A, B, C, D] list.
+        visual.update(|window, cx| {
+            list.update(cx, |view, cx| view.focus_list(window, cx));
+        });
+        for _ in 0..3 {
+            visual.simulate_keystrokes("down");
+        }
+        assert_eq!(
+            list.read_with(visual, |v, _| v.selected_meeting().cloned()),
+            Some(c.id.clone()),
+            "precondition: C is selected in loaded Meetings list"
+        );
+
+        // Start a held text search matching only C and D while [A, B, C, D] remain visible.
+        let held = state.update(visual, |s, cx| {
+            s.hold_search_query_for_test(
+                SearchQuery {
+                    text: Some("Needle".into()),
+                    prefix: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        visual.update(|window, cx| {
+            let input = list.read(cx).test_search_input().clone();
+            input.update(cx, |input, cx| input.set_value("Needle", window, cx));
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            list.read_with(visual, |v, cx| v.filters(cx).text),
+            "Needle",
+            "precondition: search box holds the pending text query"
+        );
+        assert_eq!(
+            state.read_with(visual, |s, _| (
+                s.search().generation(),
+                s.search().loading(),
+                s.search().results().len()
+            )),
+            (
+                held.generation(),
+                Some(crate::views::library::pages::Load::Search),
+                4
+            ),
+            "precondition: held text search is still in flight while [A, B, C, D] remain visible"
+        );
+
+        // Open C from the still-visible rows so Back history captures the Meetings place.
+        visual.update(|window, cx| {
+            list.update(cx, |view, cx| view.focus_list(window, cx));
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |s, _| (
+                s.route().selected_meeting().cloned(),
+                s.search().generation()
+            )),
+            (Some(c.id.clone()), held.generation()),
+            "opening C must keep held search active"
+        );
+
+        // Delete C while the text search is still held.
+        state.update(visual, |s, cx| {
+            s.meeting_deleted(
+                c.id.clone(),
+                Some("Needle C"),
+                0,
+                &serde_json::Value::Null,
+                false,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |s, _| (s.route().clone(), s.search().generation())),
+            (Route::Meetings, held.generation()),
+            "returning to Meetings after delete must keep held search active"
+        );
+
+        // Remove C from the index and release the held search; it finishes with [D]
+        // and D must remain selected.
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            index.remove_meeting(tx, &c.id)?;
+            Ok(())
+        })
+        .unwrap();
+        let generation = held.generation();
+        let outcome = state.read_with(visual, |s, _| held.run(lib.root(), s.cli(), s.config()));
+        let applied = state.update(visual, |s, cx| s.apply_search(generation, outcome, cx));
+        assert!(applied, "held search must still be the active generation");
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            let ids: Vec<_> = s.search().results().iter().map(|h| &h.meeting_id).collect();
+            assert_eq!(ids, vec![&d.id]);
+        });
+        assert_eq!(
+            list.read_with(visual, |v, _| v.selected_meeting().cloned()),
+            Some(d.id.clone()),
+            "deleting visible row C during a held search must keep neighbour D selected"
+        );
+    }
+
+    #[gpui::test]
     fn back_scans_the_library_at_most_once(cx: &mut TestAppContext) {
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
 
@@ -8524,6 +8708,7 @@ mod tests {
                     fraction: Some(0.42),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -10084,6 +10269,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             )
@@ -10801,6 +10987,7 @@ mod tests {
                         fraction: Some(0.42),
                         failure_attempt: None,
                         message: None,
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -11386,6 +11573,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: queue.get(&job).unwrap().failure_attempt(),
                         message: Some(TRANSCRIPT_CHANGED.into()),
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -11405,6 +11593,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: Some("synthetic-transient-attempt".into()),
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -11461,6 +11650,7 @@ mod tests {
                             message: Some(
                                 broscribe_core::learning::LearningReport::default().summary(),
                             ),
+                            retention_stop: None,
                         },
                         cx,
                     );
@@ -12559,6 +12749,95 @@ mod tests {
             assert!(search_focus.is_focused(window));
             assert!(!main.read(cx).content_focus.is_focused(window));
         });
+
+        // Live, Dictation, and Activity commands navigate and focus each page's own focus handle.
+        for (command, expected) in [
+            (crate::menu::AppCommand::Live, Route::Live),
+            (crate::menu::AppCommand::Dictation, Route::Dictation),
+            (crate::menu::AppCommand::Activity, Route::Activity),
+        ] {
+            visual.update(|window, cx| {
+                let toolbar_focus = main.read(cx).toolbar_focus.clone();
+                toolbar_focus.focus(window, cx);
+                main_window_command(root_handle, command, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                assert_eq!(state.read(cx).route(), &expected);
+                let main_ref = main.read(cx);
+                let page_focus = match expected {
+                    Route::Live => main_ref.live_page.focus_handle(cx),
+                    Route::Dictation => main_ref.dictation_page.focus_handle(cx),
+                    Route::Activity => main_ref.activity.page_focus(cx),
+                    _ => unreachable!(),
+                };
+                assert!(
+                    page_focus.is_focused(window),
+                    "{expected:?} command must focus the page's own focus handle"
+                );
+                assert!(main_ref.content_focus.contains_focused(window, cx));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn main_window_opening_on_today_defers_meetings_query_until_meetings_route(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    crate::test_support::native_cli_path(&dir.path().join("no-such-cli")),
+                ),
+                cx,
+            )
+        });
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some("MainWindow deferred meeting".into());
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let (_main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            assert_eq!(s.route(), &Route::Today);
+            assert_eq!(
+                s.search().generation(),
+                0,
+                "opening MainWindow on Today must not run a Meetings query"
+            );
+            assert!(s.search().results().is_empty());
+        });
+
+        state.update(visual, |s, cx| s.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            assert!(s.search().generation() > 0);
+            assert_eq!(s.search().results().len(), 1);
+            assert_eq!(
+                s.search().results()[0].title.as_deref(),
+                Some("MainWindow deferred meeting")
+            );
+        });
     }
 
     #[gpui::test]
@@ -12915,6 +13194,7 @@ mod tests {
                             fraction,
                             failure_attempt: None,
                             message: message.map(str::to_owned),
+                            retention_stop: None,
                         },
                         cx,
                     );
@@ -12953,6 +13233,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -12982,6 +13263,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: Some("inference error: /synthetic/private/response".into()),
+            retention_stop: None,
         };
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
@@ -13094,6 +13376,7 @@ mod tests {
                 fraction: None,
                 failure_attempt,
                 message: Some("synthetic failure".into()),
+                retention_stop: None,
             }
         };
         let publish = |visual: &mut gpui::VisualTestContext, event: &broscribe_ipc::JobProgress| {
@@ -13478,6 +13761,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: draft_attempt.clone(),
                     message: Some("worker exited without completing the job".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13530,6 +13814,7 @@ mod tests {
                     fraction: Some(1.0),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13569,6 +13854,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: import_attempt.clone(),
                     message: Some("worker crashed".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13648,6 +13934,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: Some(kept_attempt.clone()),
                     message: Some("decode error: bad audio".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -14578,6 +14865,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: None,
                         message: message.map(Into::into),
+                        retention_stop: None,
                     },
                     cx,
                 )
@@ -15272,6 +15560,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: None,
                         message: Some(message.into()),
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -15387,6 +15676,7 @@ mod tests {
                         fraction: Some(fraction),
                         failure_attempt: None,
                         message: Some(message.into()),
+                        retention_stop: None,
                     },
                     cx,
                 )
@@ -16988,6 +17278,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                     fraction: Some(0.1),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -17030,6 +17321,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                         fraction: Some(fraction),
                         failure_attempt: None,
                         message: None,
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -17051,6 +17343,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );

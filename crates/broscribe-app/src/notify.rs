@@ -335,7 +335,6 @@ struct Delivery {
 
 pub struct NotificationHost {
     state: FallbackState,
-    pub fallbacks: BTreeMap<String, NotificationRequest>,
     daemon: Entity<DaemonClient>,
     notifier: Box<dyn Notifier>,
     callbacks: mpsc::UnboundedSender<(Option<u64>, NotificationAction)>,
@@ -350,8 +349,14 @@ pub struct NotificationHost {
 }
 impl EventEmitter<NotificationEvent> for NotificationHost {}
 impl NotificationHost {
+    #[cfg(test)]
+    pub fn fallbacks(&self) -> &BTreeMap<String, NotificationRequest> {
+        &self.state.fallbacks
+    }
+
     pub fn has_fallback_ask(&self) -> bool {
-        self.fallbacks
+        self.state
+            .fallbacks
             .values()
             .any(NotificationRequest::is_recording_prompt)
     }
@@ -367,7 +372,7 @@ impl NotificationHost {
         self.state
             .prompt_order
             .iter()
-            .filter_map(|id| self.fallbacks.get(id))
+            .filter_map(|id| self.state.fallbacks.get(id))
     }
 
     pub(crate) fn panel_notices(&self) -> impl Iterator<Item = &NotificationRequest> {
@@ -375,9 +380,9 @@ impl NotificationHost {
             .state
             .opened_prompt
             .as_deref()
-            .filter(|id| !self.fallbacks.contains_key(*id))
+            .filter(|id| !self.state.fallbacks.contains_key(*id))
             .and_then(|id| self.state.pending.get(id));
-        self.fallbacks.values().chain(opened)
+        self.state.fallbacks.values().chain(opened)
     }
 
     pub(crate) fn act_on_prompt(&mut self, id: &str, action: &str, cx: &mut Context<Self>) {
@@ -539,7 +544,6 @@ impl NotificationHost {
             });
             Self {
                 state: FallbackState::default(),
-                fallbacks: BTreeMap::new(),
                 daemon,
                 notifier,
                 callbacks,
@@ -1137,7 +1141,6 @@ impl NotificationHost {
                 self.refresh_retained(request);
             }
             // A privacy change should not surface a waiting recording prompt.
-            self.fallbacks.clone_from(&self.state.fallbacks);
             cx.notify();
         }
     }
@@ -1158,7 +1161,6 @@ impl NotificationHost {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.fallbacks = self.state.fallbacks.clone();
         cx.emit(NotificationEvent::FallbackChanged);
         cx.notify();
     }
@@ -1479,7 +1481,7 @@ mod tests {
         }
         host.read_with(cx, |host, _| {
             assert_eq!(host.state.pending[id], original);
-            assert!(host.fallbacks.is_empty());
+            assert!(host.fallbacks().is_empty());
         });
         daemon.update(cx, |agent, cx| {
             assert!(notifier.act(id, "__delivered"));
@@ -1499,7 +1501,7 @@ mod tests {
         daemon.update(cx, |agent, cx| agent.received(snapshot(Some("Atlas")), cx));
         assert_eq!(notifier.actions.lock().unwrap().len(), 1);
         host.read_with(cx, |host, _| {
-            let alert = &host.fallbacks[id];
+            let alert = &host.fallbacks()[id];
             assert!(!alert.body.contains("Atlas"));
             assert!(FallbackState::accepts(alert, RECORD));
             assert!(FallbackState::accepts(alert, DISMISS));
@@ -1581,7 +1583,7 @@ mod tests {
                     shown.actions[1].label,
                     i18n::t_in(locale, Key::TrayPromptIgnore)
                 );
-                let overlay = &host.fallbacks[crate::views::panel::OVERLAY_NOTICE_ID];
+                let overlay = &host.fallbacks()[crate::views::panel::OVERLAY_NOTICE_ID];
                 assert_eq!(
                     host.display_notice(overlay, current).body,
                     i18n::t_in(locale, Key::NotifyOverlayBody)
@@ -1848,13 +1850,13 @@ mod tests {
             host.update(cx, |host, _| {
                 assert!(host.state.pending.contains_key(id));
                 notifier.act(id, "open");
-                assert!(host.fallbacks.is_empty());
+                assert!(host.fallbacks().is_empty());
             });
             cx.run_until_parked();
             host.read_with(cx, |host, _| {
                 assert!(host.state.dismissed.contains(id));
                 assert!(!host.state.pending.contains_key(id));
-                assert!(host.fallbacks.is_empty());
+                assert!(host.fallbacks().is_empty());
             });
         }
         assert!(matches!(
@@ -2176,7 +2178,7 @@ mod tests {
             daemon.update(cx, |daemon, cx| daemon.received(event, cx));
             cx.run_until_parked();
             host.read_with(cx, |host, _| {
-                host.fallbacks.keys().cloned().collect::<Vec<_>>()
+                host.fallbacks().keys().cloned().collect::<Vec<_>>()
             })
         };
         let notice = |id: &str| {

@@ -832,6 +832,18 @@ pub fn title_tooltip(
     move |window, cx| gpui::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
 }
 
+pub fn action_tooltip(
+    title: impl Into<SharedString>,
+    action: &'static dyn gpui::Action,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let title = title.into();
+    move |window, cx| {
+        gpui::component::tooltip::Tooltip::new(title.clone())
+            .action(action, None)
+            .build(window, cx)
+    }
+}
+
 /// A named GPUI tab list with the shared selection and focus styles.
 pub fn tabs(
     id: impl Into<ElementId>,

@@ -342,33 +342,30 @@ impl IndexRepairScope {
     /// the writer was released. Allow a narrower plan, and report when it
     /// narrows. Refuse new work or revisions of files still in scope.
     pub fn check(&self, current: &Self) -> Result<bool> {
+        use crate::confirmation::RepairPreviewReason as Reason;
         if !current.health.needs_maintenance() {
             return Ok(self.health.needs_maintenance());
         }
-        let changed = |message: &str| Error::Service {
-            code: crate::confirmation::CHANGED_CODE,
-            message: message.into(),
-        };
         if !self.health.rebuild && current.health.rebuild {
-            return Err(changed("The search index now needs a full rebuild."));
+            return Err(Error::RepairPreviewChanged(Reason::FullRebuildNeeded));
         }
         if !self.health.rebuild
             && !self.health.needs_profile_backfill()
             && current.health.needs_profile_backfill()
         {
-            return Err(changed("The search index now needs an upgrade backfill."));
+            return Err(Error::RepairPreviewChanged(Reason::UpgradeBackfillNeeded));
         }
         if !self.health.rebuild
             && !self.health.needs_meeting_backfill()
             && current.health.needs_meeting_backfill()
         {
-            return Err(changed("Saved meetings now need index repair."));
+            return Err(Error::RepairPreviewChanged(Reason::SavedMeetingsNeedRepair));
         }
         if !self.health.rebuild
             && !self.health.needs_manual_actions()
             && current.health.needs_manual_actions()
         {
-            return Err(changed("Manual actions now need index repair."));
+            return Err(Error::RepairPreviewChanged(Reason::ManualActionsNeedRepair));
         }
         // A backfill can leave a skipped profile pending. Require a previewed
         // hash here and compare it with the current file below.
@@ -383,23 +380,21 @@ impl IndexRepairScope {
             && (!current.health.meetings.is_subset(&self.health.meetings)
                 || !current.health.people.iter().all(covered))
         {
-            return Err(changed(
-                "More meetings or people need index repair since the preview.",
-            ));
+            return Err(Error::RepairPreviewChanged(Reason::MoreItemsNeedRepair));
         }
         if !self
             .skipped_meetings
             .intersection(&current.health.meetings)
             .all(|id| current.skipped_meetings.contains(id))
         {
-            return Err(changed("A meeting the preview would skip can now be read."));
+            return Err(Error::RepairPreviewChanged(Reason::SkippedMeetingReadable));
         }
         let mut meetings_changed = false;
         let mut people_changed = false;
         for (path, revision) in &current.files {
             if self.files.get(path) != Some(revision) {
                 if path.ends_with(paths::ACTIONS_JSON) {
-                    return Err(changed("Manual actions changed since the preview."));
+                    return Err(Error::RepairPreviewChanged(Reason::ManualActionsChanged));
                 }
                 if path.ends_with(paths::MEETING_JSON) {
                     meetings_changed = true;
@@ -408,10 +403,10 @@ impl IndexRepairScope {
                 }
             }
         }
-        let message = match (meetings_changed, people_changed) {
-            (true, true) => "Meeting and person files changed since the preview.",
-            (true, false) => "Meeting files changed since the preview.",
-            (false, true) => "Person files changed since the preview.",
+        let reason = match (meetings_changed, people_changed) {
+            (true, true) => Reason::MeetingsAndPeopleChanged,
+            (true, false) => Reason::MeetingsChanged,
+            (false, true) => Reason::PeopleChanged,
             (false, false) => {
                 return Ok((self.health.rebuild && !current.health.rebuild)
                     || (self.health.backfill_pending() && !current.health.backfill_pending())
@@ -421,7 +416,7 @@ impl IndexRepairScope {
                             || current.health.people.len() < self.health.people.len())));
             }
         };
-        Err(changed(message))
+        Err(Error::RepairPreviewChanged(reason))
     }
 }
 

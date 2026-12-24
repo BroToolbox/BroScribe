@@ -8,6 +8,11 @@ use kit::{DialogBody as _, SPACE_1, SPACE_2};
 
 const DISCARD_WAITING: Key = Key::PanelLiveDiscardWaiting;
 
+enum StoppedVisorValue {
+    Progress(String),
+    Retry(u64),
+}
+
 /// Compact floating-pill level bars driven directly by `LiveMeters`.
 pub(in crate::views::panel) struct CompactLiveMeters {
     meters: Entity<crate::daemon::LiveMeters>,
@@ -959,6 +964,49 @@ impl RecordingPanel {
             ),
             Discarding { .. } => self.discard_phase(entry, cx),
         }
+    }
+
+    fn stopped_visor_phase(
+        &self,
+        stopped: &StoppedRecording,
+        failure: Option<SaveFailure>,
+        cx: &App,
+    ) -> (kit::Face, String, Option<StoppedVisorValue>) {
+        if !matches!(failure, Some(SaveFailure::LibraryBlocked { .. }))
+            && !(is_recovery_placeholder(&stopped.state) && failure.is_none())
+        {
+            let locale = i18n::locale(cx);
+            match stopped.state {
+                StoppedRecordingState::Running { fraction } => {
+                    let percent = fraction
+                        .and_then(|value| crate::ui::format::progress_percent_in(locale, value));
+                    let words = if percent.is_some() {
+                        Key::RecordSavingTranscribing
+                    } else {
+                        Key::RecordSavingTranscribingEllipsis
+                    };
+                    return (
+                        kit::Face::Working,
+                        i18n::t_in(locale, words).into(),
+                        percent.map(StoppedVisorValue::Progress),
+                    );
+                }
+                StoppedRecordingState::Retrying { retry_in_s, .. } => {
+                    let remaining = retry_countdown_remaining(
+                        retry_in_s,
+                        self.model(cx).since_state(Instant::now()),
+                    );
+                    return (
+                        kit::Face::Attention,
+                        i18n::t_in(locale, Key::FeedbackAgentRetryIn).into(),
+                        Some(StoppedVisorValue::Retry(remaining)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let (face, words) = self.saving_phase(stopped, failure, cx);
+        (face, words, None)
     }
 
     fn discard_waiting(&self, session: &str, cx: &App) -> bool {
@@ -3444,9 +3492,6 @@ impl RecordingPanel {
                     action,
                 )
             } else if let Some(stopped) = stopped {
-                use StoppedRecordingState::*;
-                let job_running = self.any_job_running(cx);
-                let capture_active = model.recording.is_some() || model.missed_updates.is_some();
                 let failure = save_failure(
                     &stopped.state,
                     model
@@ -3454,87 +3499,25 @@ impl RecordingPanel {
                         .iter()
                         .find(|issue| issue.session_id == stopped.session_id),
                 );
-                let (face, words, busy) =
-                    if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
-                        (
-                            kit::Face::Attention,
-                            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
-                            false,
-                        )
-                    } else if is_recovery_placeholder(&stopped.state) && failure.is_none() {
-                        (
-                            kit::Face::Waiting,
-                            stopped_summary_in(&stopped.state, job_running, capture_active, locale),
-                            false,
-                        )
-                    } else {
-                        match &stopped.state {
-                            Queued { .. } => (
-                                kit::Face::Waiting,
-                                stopped_summary_in(
-                                    &stopped.state,
-                                    job_running,
-                                    capture_active,
-                                    locale,
-                                ),
-                                false,
-                            ),
-                            Running { fraction } => {
-                                let percent = fraction.and_then(|value| {
-                                    crate::ui::format::progress_percent_in(locale, value)
-                                });
-                                let words = if percent.is_some() {
-                                    i18n::t_in(locale, Key::RecordSavingTranscribing)
-                                } else {
-                                    i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis)
-                                };
-                                value = percent.map(|percent| {
-                                    text_line("visor-progress", Role::Label, percent)
-                                        .text_role(TextRole::Visor)
-                                        .flex_none()
-                                        .into_any_element()
-                                });
-                                (kit::Face::Working, words.into(), true)
-                            }
-                            Retrying { retry_in_s, .. } => {
-                                let remaining = retry_countdown_remaining(
-                                    *retry_in_s,
-                                    model.since_state(Instant::now()),
-                                );
-                                value = Some(
-                                    timer_line(
-                                        "visor-retry-countdown",
-                                        i18n::t_in(locale, Key::FeedbackAgentRetryIn),
-                                        crate::ui::format::spoken_seconds_in(locale, remaining),
-                                        crate::ui::format::seconds_in(locale, remaining),
-                                    )
-                                    .text_role(TextRole::Visor)
-                                    .flex_none()
-                                    .into_any_element(),
-                                );
-                                (
-                                    kit::Face::Attention,
-                                    i18n::t_in(locale, Key::FeedbackAgentRetryIn).into(),
-                                    false,
-                                )
-                            }
-                            Failed { .. } => (
-                                kit::Face::Failed,
-                                stopped_summary_in(
-                                    &stopped.state,
-                                    job_running,
-                                    capture_active,
-                                    locale,
-                                ),
-                                false,
-                            ),
-                            Discarding { .. } => {
-                                let (face, words) = self.discard_phase(stopped, cx);
-                                let busy = face == kit::Face::Working;
-                                (face, words, busy)
-                            }
-                        }
-                    };
+                let (face, words, live) = self.stopped_visor_phase(stopped, failure, cx);
+                value = live.map(|live| match live {
+                    StoppedVisorValue::Progress(percent) => {
+                        text_line("visor-progress", Role::Label, percent)
+                            .text_role(TextRole::Visor)
+                            .flex_none()
+                            .into_any_element()
+                    }
+                    StoppedVisorValue::Retry(remaining) => timer_line(
+                        "visor-retry-countdown",
+                        i18n::t_in(locale, Key::FeedbackAgentRetryIn),
+                        crate::ui::format::spoken_seconds_in(locale, remaining),
+                        crate::ui::format::seconds_in(locale, remaining),
+                    )
+                    .text_role(TextRole::Visor)
+                    .flex_none()
+                    .into_any_element(),
+                });
+                let busy = face == kit::Face::Working;
                 let action = (failure == Some(SaveFailure::Manual)).then(|| {
                     let target = stopped.session_id.clone();
                     let session = stopped.session_id.as_str();
@@ -3729,9 +3712,6 @@ impl RecordingPanel {
             );
         }
         if let Some(stopped) = stopped {
-            use StoppedRecordingState::*;
-            let job_running = self.any_job_running(cx);
-            let capture_active = model.recording.is_some() || model.missed_updates.is_some();
             let failure = save_failure(
                 &stopped.state,
                 model
@@ -3739,70 +3719,23 @@ impl RecordingPanel {
                     .iter()
                     .find(|issue| issue.session_id == stopped.session_id),
             );
-            let mut time = None;
-            let (face, words) = if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
-                (
-                    kit::Face::Attention,
-                    i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
-                )
-            } else if is_recovery_placeholder(&stopped.state) && failure.is_none() {
-                (
-                    kit::Face::Waiting,
-                    stopped_summary_in(&stopped.state, job_running, capture_active, locale),
-                )
-            } else {
-                match stopped.state {
-                    Queued { .. } => (
-                        kit::Face::Waiting,
-                        stopped_summary_in(&stopped.state, job_running, capture_active, locale),
-                    ),
-                    Running { fraction } => {
-                        if let Some(percent) = fraction
-                            .and_then(|value| crate::ui::format::progress_percent_in(locale, value))
-                        {
-                            time = Some((
-                                "·",
-                                text_line("visor-progress", Role::Label, percent)
-                                    .into_any_element(),
-                            ));
-                            (
-                                kit::Face::Working,
-                                i18n::t_in(locale, Key::RecordSavingTranscribing).into(),
-                            )
-                        } else {
-                            (
-                                kit::Face::Working,
-                                i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).into(),
-                            )
-                        }
-                    }
-                    Retrying { retry_in_s, .. } => {
-                        let remaining = retry_countdown_remaining(
-                            retry_in_s,
-                            model.since_state(Instant::now()),
-                        );
-                        time = Some((
-                            "",
-                            timer_line(
-                                "visor-retry-countdown",
-                                i18n::t_in(locale, Key::FeedbackAgentRetryIn),
-                                crate::ui::format::spoken_seconds_in(locale, remaining),
-                                crate::ui::format::seconds_in(locale, remaining),
-                            )
-                            .into_any_element(),
-                        ));
-                        (
-                            kit::Face::Attention,
-                            i18n::t_in(locale, Key::FeedbackAgentRetryIn).into(),
-                        )
-                    }
-                    Failed { .. } => (
-                        kit::Face::Failed,
-                        stopped_summary_in(&stopped.state, job_running, capture_active, locale),
-                    ),
-                    Discarding { .. } => self.discard_phase(stopped, cx),
-                }
-            };
+            let (face, words, live) = self.stopped_visor_phase(stopped, failure, cx);
+            let time = live.map(|live| match live {
+                StoppedVisorValue::Progress(percent) => (
+                    "·",
+                    text_line("visor-progress", Role::Label, percent).into_any_element(),
+                ),
+                StoppedVisorValue::Retry(remaining) => (
+                    "",
+                    timer_line(
+                        "visor-retry-countdown",
+                        i18n::t_in(locale, Key::FeedbackAgentRetryIn),
+                        crate::ui::format::spoken_seconds_in(locale, remaining),
+                        crate::ui::format::seconds_in(locale, remaining),
+                    )
+                    .into_any_element(),
+                ),
+            });
             let retry = failure == Some(SaveFailure::Manual);
             return (
                 kit::stack()

@@ -427,6 +427,7 @@ impl Menu {
     }
 
     fn highlight(&mut self, ix: usize, keyboard: bool, cx: &mut Context<Self>) {
+        let changed = self.highlighted != Some(ix) || self.keyboard != keyboard;
         self.keyboard = keyboard;
         if self.highlighted != Some(ix) {
             self.submenu = None;
@@ -435,22 +436,25 @@ impl Menu {
         if keyboard {
             self.scroll.scroll_to_item(ix);
         }
-        cx.notify();
+        if keyboard || changed {
+            cx.notify();
+        }
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let commands: Vec<usize> = self.commands().collect();
-        let at = self
-            .highlighted
-            .and_then(|ix| commands.iter().position(|&command| command == ix));
         // The design's menus stop at their ends.
-        let next = match (at, forward) {
-            (None, true) => commands.first(),
-            (None, false) => commands.last(),
-            (Some(at), true) => commands.get((at + 1).min(commands.len() - 1)),
-            (Some(at), false) => commands.get(at.saturating_sub(1)),
+        let highlighted = self.highlighted.filter(|&ix| self.item(ix).is_some());
+        let next = match (highlighted, forward) {
+            (None, true) => self.commands().next(),
+            (None, false) => self.commands().next_back(),
+            (Some(ix), true) => self.commands().find(|&command| command > ix).or(Some(ix)),
+            (Some(ix), false) => self
+                .commands()
+                .rev()
+                .find(|&command| command < ix)
+                .or(Some(ix)),
         };
-        if let Some(&ix) = next {
+        if let Some(ix) = next {
             self.highlight(ix, true, cx);
         }
     }
@@ -973,7 +977,6 @@ impl Render for Menu {
         let mut place = 0;
         let entries: Vec<AnyElement> = self
             .entries
-            .clone()
             .iter()
             .enumerate()
             .map(|(ix, entry)| match entry {
@@ -1716,6 +1719,19 @@ mod tests {
     #[gpui::test]
     fn kit_menu_keys_reveal_the_commands_a_long_menu_scrolls_to(cx: &mut TestAppContext) {
         let (_, visual) = probe(cx, 40);
+        let notifies = Rc::new(std::cell::Cell::new(0usize));
+        let counted = notifies.clone();
+        visual.update(|_, cx| {
+            cx.observe_new::<Menu>(move |_, _, cx| {
+                let counted = counted.clone();
+                let entity = cx.entity();
+                cx.observe(&entity, move |_, _, _| {
+                    counted.set(counted.get() + 1);
+                })
+                .detach();
+            })
+            .detach();
+        });
         crate::ui::kit::resize(visual, 1440., 900.);
         use_text_size(visual, ReadingSize::Largest);
         click(visual, "probe-trigger", Role::Button);
@@ -1766,6 +1782,32 @@ mod tests {
         });
         visual.simulate_keystrokes("home");
         assert!(shown(command_bounds(visual, "Command 0")));
+
+        // Stationary wheel away after End, then repeat End: the window must be marked
+        // dirty before any draw helper runs so GPUI executes scroll_to_item.
+        visual.simulate_keystrokes("end");
+        assert_eq!(current(visual), "More");
+        assert!(shown(command_bounds(visual, "More")));
+        let position = visual.debug_bounds("kit-menu").unwrap().center();
+        for _ in 0..8 {
+            visual.simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(480.))),
+                ..Default::default()
+            });
+            crate::ui::kit::dialog_gate::draw(visual);
+        }
+        assert!(
+            !shown(command_bounds(visual, "More")),
+            "the stationary wheel moved the selected end item offscreen"
+        );
+        let before = notifies.get();
+        visual.simulate_keystrokes("end");
+        assert!(
+            notifies.get() > before,
+            "repeating End with unchanged index must still notify to scroll back into view"
+        );
+        assert!(shown(command_bounds(visual, "More")));
     }
 
     /// The focus colour's quads painted inside `bounds`.

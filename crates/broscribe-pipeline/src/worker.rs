@@ -151,7 +151,7 @@ pub struct WorkerEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retention_stop: Option<broscribe_core::retention::StopReason>,
+    pub retention_stop: Option<broscribe_ipc::RetentionStop>,
 }
 
 impl WorkerEvent {
@@ -1211,7 +1211,7 @@ fn processing_job(
                 message.push_str(". ");
                 message.push_str(&note);
                 emit(&WorkerEvent {
-                    retention_stop: Some(reason),
+                    retention_stop: Some(broscribe_ipc::RetentionStop::from(&reason)),
                     ..WorkerEvent::job(WorkerEventKind::Progress, job, None, Some(note))
                 });
             }

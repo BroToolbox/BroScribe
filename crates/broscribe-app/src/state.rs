@@ -36,7 +36,7 @@ use crate::generation::{
     NotificationSink, Outcome, WatchedJob, finished_result,
 };
 use crate::i18n;
-use crate::jobs::activity::{ActivityFeed, ActivityProvider};
+use crate::jobs::activity::ActivityFeed;
 use crate::jobs::{
     self, ApplyOutcome, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN,
     JobSource, JobsStatus, MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg,
@@ -1519,6 +1519,33 @@ impl AppState {
         self.jobs.recent_failures.len() != before
     }
 
+    fn retire_and_clear_dismissed(
+        &mut self,
+        job_id: &str,
+        feed_sup: Option<&str>,
+        cached_q: Option<&str>,
+        pending_dis: Option<&str>,
+        read_start_seq: u64,
+    ) -> bool {
+        let mut changed = self.retire_superseded_failure_history(
+            job_id,
+            feed_sup,
+            cached_q,
+            pending_dis,
+            None,
+            Some(read_start_seq),
+            true,
+        );
+        if self.dismissed_job_failures.remove(job_id).is_some() {
+            self.dismissed_failures_revision = self.dismissed_failures_revision.wrapping_add(1);
+            changed = true;
+        }
+        if self.dismissed_failure_watermark.remove(job_id).is_some() {
+            changed = true;
+        }
+        changed
+    }
+
     /// Case (b) disk-authoritative queue snapshot reconciliation.
     /// Mutates ONLY `AppState` fields (never calls `cx.notify()`, never touches
     /// `self.activity`); returns whether visible state changed so the caller
@@ -1568,23 +1595,13 @@ impl AppState {
             if let Some(item) = items_by_id.get(job_id.as_str()) {
                 // Branch 1: `snapshot.items` explicitly contains `job_id`.
                 if item.state != ActivityState::Failed {
-                    changed |= self.retire_superseded_failure_history(
+                    changed |= self.retire_and_clear_dismissed(
                         &job_id,
                         feed_sup,
                         cached_q,
                         pending_dis,
-                        None,
-                        Some(read_start_seq),
-                        true,
+                        read_start_seq,
                     );
-                    if self.dismissed_job_failures.remove(&job_id).is_some() {
-                        self.dismissed_failures_revision =
-                            self.dismissed_failures_revision.wrapping_add(1);
-                        changed = true;
-                    }
-                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
-                        changed = true;
-                    }
                 } else {
                     self.jobs.clear_retired_untokened(&job_id);
                     let new_attempt = item.failure_attempt.as_deref();
@@ -1712,23 +1729,13 @@ impl AppState {
                                 == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
                     });
                 if disappeared_from_disk {
-                    changed |= self.retire_superseded_failure_history(
+                    changed |= self.retire_and_clear_dismissed(
                         &job_id,
                         feed_sup,
                         cached_q,
                         pending_dis,
-                        None,
-                        Some(read_start_seq),
-                        true,
+                        read_start_seq,
                     );
-                    if self.dismissed_job_failures.remove(&job_id).is_some() {
-                        self.dismissed_failures_revision =
-                            self.dismissed_failures_revision.wrapping_add(1);
-                        changed = true;
-                    }
-                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
-                        changed = true;
-                    }
                 }
             }
         }
@@ -2326,6 +2333,7 @@ impl AppState {
                     fraction: progress.fraction,
                     failure_attempt: progress.failure_attempt.clone(),
                     message: progress.message.clone(),
+                    retention_stop: progress.retention_stop.clone(),
                 },
                 JobSource::Daemon,
             )
@@ -2952,8 +2960,17 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn hold_search_for_test(&mut self, cx: &mut Context<Self>) -> PageJob {
+        self.hold_search_query_for_test(SearchQuery::default(), cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_search_query_for_test(
+        &mut self,
+        query: SearchQuery,
+        cx: &mut Context<Self>,
+    ) -> PageJob {
         self.search_refresh_pending = false;
-        let job = self.search.start(SearchQuery::default());
+        let job = self.search.start(query);
         cx.notify();
         job
     }
@@ -2965,11 +2982,11 @@ impl AppState {
         self.run_search(job, cx);
     }
 
-    /// Refreshes the Meetings search, deferring text searches while Meetings
-    /// is off-route or under Settings, so background library churn never
-    /// spawns hidden CLI `broscribe search` subprocesses.
+    /// Refreshes the Meetings search, deferring while Meetings is off-route or
+    /// under Settings so startup and background library churn avoid off-route
+    /// Meetings queries and hidden CLI `broscribe search` subprocesses.
     pub(crate) fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.search.query().text.is_some() && !self.search_shown() {
+        if !self.search_shown() {
             self.search.cancel();
             self.search_refresh_pending = true;
         } else {
@@ -3245,8 +3262,12 @@ impl AppState {
         let changed = self
             .last_index
             .as_ref()
-            // The first page may still be in flight from an older snapshot.
-            .map_or_else(|| self.search.generation() > 0, |last| *last != next);
+            // The first page may still be in flight from an older snapshot, or
+            // deferred while Today/Review already read counts from it.
+            .map_or_else(
+                || self.search.generation() > 0 || self.search_refresh_pending,
+                |last| *last != next,
+            );
         self.last_index = Some(next);
         if changed {
             self.library_changed(
@@ -3670,16 +3691,28 @@ impl AppState {
 
     /// Launch recovery: removes setup Try-it imports (job and staged audio)
     /// a killed or cancelled setup step left behind, whether or not another
-    /// import follows (`broscribe queue discard-setup`). Failures are logged.
+    /// import follows (`broscribe queue discard-setup`). Skips spawning the
+    /// CLI when the queue is proven to contain no setup import candidates, and
+    /// falls back to the CLI on any unreadable queue or uncertainty.
     pub fn discard_abandoned_setup_imports(&self, cx: &App) {
-        let task = self.run_cli(
-            crate::views::settings::args(["queue", "discard-setup"]),
-            ChildKind::Command,
-            cx,
-        );
+        let lib = self.library.clone();
+        let cli = self.cli.clone();
+        let admission = cli.admission();
+        let executor = cx.background_executor().clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(e) = task.await {
+                let _admission = admission;
+                if !needs_setup_import_discard(&lib) {
+                    return;
+                }
+                if let Err(e) = cli
+                    .run(
+                        crate::views::settings::args(["queue", "discard-setup"]),
+                        ChildKind::Command,
+                        &executor,
+                    )
+                    .await
+                {
                     tracing::warn!(code = %e.code, "discarding abandoned setup imports");
                 }
             })
@@ -3782,6 +3815,39 @@ fn read_meetings_count(root: &Path) -> Result<Option<usize>> {
         Err(Error::NotFound(_)) if !Index::path(root).exists() => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Returns `false` only when `.queue/` is proven absent or every readable
+/// job record contains no unfinished setup import candidate. Any unreadable
+/// directory or job falls back to `true` so `broscribe queue discard-setup`
+/// handles it.
+fn needs_setup_import_discard(lib: &Library) -> bool {
+    let queue_dir = lib.root().join(broscribe_core::paths::QUEUE_DIR);
+    match std::fs::symlink_metadata(&queue_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(meta) if !meta.is_dir() => return true,
+        Ok(_) => {}
+    }
+    let queue = match broscribe_core::queue::Queue::open_existing(lib.root()) {
+        Ok(Some(queue)) => queue,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let Ok(snapshot) = queue.snapshot() else {
+        return true;
+    };
+    if !snapshot.invalid.is_empty() {
+        return true;
+    }
+    snapshot.jobs.iter().any(|job| {
+        broscribe_core::queue::is_import_kind(&job.kind)
+            && job.state != broscribe_core::queue::JobState::Done
+            && job
+                .input
+                .get("setup_session")
+                .is_some_and(|session| !session.is_null())
+    })
 }
 
 #[cfg(test)]
@@ -3960,6 +4026,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
         let lib = state.read_with(cx, |s, _| s.library().clone());
         let root = lib.root().to_owned();
         let mut meeting =
@@ -3996,6 +4063,44 @@ mod tests {
         assert!(observe(cx) > generation);
         state.read_with(cx, |s, _| {
             assert_eq!(s.search().results()[0].title.as_deref(), Some("After"))
+        });
+
+        // On Today with a deferred Meetings search (generation == 0), initial
+        // reconcile_index must still refresh Today/Review counts without starting Meetings search.
+        let today_dir = tempfile::tempdir().unwrap();
+        let today_state = new_state(cx, today_dir.path());
+        today_state.update(cx, |s, cx| s.refresh_all(cx));
+        cx.run_until_parked();
+        let today_lib = today_state.read_with(cx, |s, _| s.library().clone());
+        let today_root = today_lib.root().to_owned();
+        let m2 = Meeting::new(
+            today_lib.new_meeting_id().unwrap(),
+            Source::Import,
+            schema::now(),
+        );
+        broscribe_core::ops::with_index(&today_lib, |tx, index| {
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            index.upsert_meeting(tx, &m2)
+        })
+        .unwrap();
+        let rev = Index::open_unmigrated(&today_root)
+            .unwrap()
+            .read_revision()
+            .unwrap();
+        let before_rev = today_state.read_with(cx, |s, _| s.meetings_revision());
+        let refreshed = today_state.update(cx, |s, cx| {
+            s.reconcile_index(today_root.clone(), Some(rev), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            refreshed,
+            "initial reconcile_index on Today must refresh when search is deferred"
+        );
+        today_state.read_with(cx, |s, _| {
+            assert_eq!(s.search().generation(), 0);
+            assert!(s.meetings_revision() > before_rev);
+            assert_eq!(s.meetings_count(), Some(1));
         });
     }
 
@@ -4454,6 +4559,7 @@ mod tests {
             fraction: Some(0.5),
             failure_attempt: None,
             message: Some("Transcribing".into()),
+            retention_stop: None,
         };
         let deliver = |cx: &mut TestAppContext, progress: &broscribe_ipc::JobProgress| {
             state.update(cx, |s, cx| s.daemon_progress(progress, cx));
@@ -4782,5 +4888,130 @@ license = "MIT"
             cx.run_until_parked();
             assert_eq!(search_calls.load(Ordering::SeqCst), 3 + index, "{what}");
         }
+    }
+
+    #[gpui::test]
+    fn off_route_default_meetings_query_defers_until_meetings_is_shown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some("Deferred meeting".into());
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        state.update(cx, |s, cx| s.refresh_all(cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(
+                s.search().results().is_empty(),
+                "default Meetings query must defer while off-route"
+            );
+            assert!(s.search_refresh_pending);
+        });
+
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.search().results().len(), 1);
+            assert_eq!(
+                s.search().results()[0].title.as_deref(),
+                Some("Deferred meeting")
+            );
+            assert!(!s.search_refresh_pending);
+        });
+    }
+
+    #[gpui::test]
+    fn discard_abandoned_setup_imports_skips_cli_when_absent_and_falls_back_when_needed(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::queue::{IMPORT_KIND, JobId, Queue, RECORD_FINAL_KIND};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let run_case = |cx: &mut TestAppContext, setup: &dyn Fn(&Library)| -> usize {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let lib = Library::open(dir.path().join("lib")).unwrap();
+            setup(&lib);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let init =
+                crate::test_support::app_init_fake(paths, Config::default(), lib, move |req, _| {
+                    if req.args.iter().any(|arg| arg == "discard-setup") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(serde_json::json!({ "discarded": [] }))
+                });
+            let state = cx.new(|cx| AppState::new(init, cx));
+            state.read_with(cx, |s, cx| s.discard_abandoned_setup_imports(cx));
+            cx.run_until_parked();
+            calls.load(Ordering::SeqCst)
+        };
+
+        // 1. No .queue directory at all -> skip CLI.
+        assert_eq!(run_case(cx, &|_| {}), 0);
+
+        // 2. .queue exists with only non-setup jobs -> skip CLI.
+        assert_eq!(
+            run_case(cx, &|lib| {
+                let queue = Queue::open(lib.root()).unwrap();
+                lib.write(|tx| {
+                    queue.enqueue(tx, RECORD_FINAL_KIND, "k1", serde_json::json!({}))?;
+                    queue.enqueue(
+                        tx,
+                        IMPORT_KIND,
+                        "k2",
+                        serde_json::json!({ "path": "/synthetic/a.wav" }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }),
+            0
+        );
+
+        // 3. Setup import candidate present -> run CLI.
+        assert_eq!(
+            run_case(cx, &|lib| {
+                let queue = Queue::open(lib.root()).unwrap();
+                lib.write(|tx| {
+                    queue.enqueue(
+                        tx,
+                        IMPORT_KIND,
+                        "k-setup",
+                        serde_json::json!({
+                            "path": "/synthetic/setup.wav",
+                            "setup_session": ["/synthetic/data", "s1"]
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }),
+            1
+        );
+
+        // 4. Corrupt/unreadable job record in .queue -> fall back to CLI.
+        assert_eq!(
+            run_case(cx, &|lib| {
+                let bad_job = lib
+                    .root()
+                    .join(broscribe_core::paths::QUEUE_DIR)
+                    .join(JobId::for_key(IMPORT_KIND, "corrupt").as_str());
+                std::fs::create_dir_all(&bad_job).unwrap();
+                std::fs::write(bad_job.join(broscribe_core::queue::JOB_JSON), b"{bad json")
+                    .unwrap();
+            }),
+            1
+        );
     }
 }

@@ -244,16 +244,6 @@ impl ModelOutcome {
     }
 }
 
-type DoctorRowSnapshot = (String, String, bool, Option<u64>, Vec<String>);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DoctorStateSnapshot {
-    rows: Vec<DoctorRowSnapshot>,
-    profile_models: std::result::Result<Vec<String>, ProfileModelsError>,
-    orphaned_models: Vec<OrphanedModelRow>,
-    orphaned_models_error: Option<String>,
-}
-
 impl ModelsList {
     /// The name model `id` is shown by: the description of the profile whose
     /// speech model it is ("Parakeet TDT 0.6B v3") if its registry name is missing.
@@ -310,25 +300,18 @@ impl ModelsList {
             .is_ok_and(|rows| !rows.is_empty() && rows.iter().all(|row| row.installed()))
     }
 
-    fn doctor_state_snapshot(&self) -> DoctorStateSnapshot {
-        DoctorStateSnapshot {
-            rows: self
-                .rows
-                .iter()
-                .map(|row| {
-                    (
-                        row.id.clone(),
-                        row.state.clone(),
-                        row.has_model_files,
-                        row.disk_bytes,
-                        row.active_for.clone(),
-                    )
-                })
-                .collect(),
-            profile_models: self.profile_models.clone(),
-            orphaned_models: self.orphaned_models.clone(),
-            orphaned_models_error: self.orphaned_models_error.clone(),
-        }
+    fn same_doctor_state(&self, other: &Self) -> bool {
+        self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(|(left, right)| {
+                left.id == right.id
+                    && left.state == right.state
+                    && left.has_model_files == right.has_model_files
+                    && left.disk_bytes == right.disk_bytes
+                    && left.active_for == right.active_for
+            })
+            && self.profile_models == other.profile_models
+            && self.orphaned_models == other.orphaned_models
+            && self.orphaned_models_error == other.orphaned_models_error
     }
 }
 
@@ -1223,9 +1206,8 @@ impl ModelCatalog {
                         Ok(v) => {
                             let next = parse_models_list(&v);
                             let was_loaded = this.revision > 0;
-                            let snapshot_changed = was_loaded
-                                && next.doctor_state_snapshot()
-                                    != this.list.doctor_state_snapshot();
+                            let snapshot_changed =
+                                was_loaded && !next.same_doctor_state(&this.list);
                             if snapshot_changed {
                                 this.invalidate_doctor(cx);
                             }

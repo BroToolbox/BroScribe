@@ -394,6 +394,18 @@ fn job_meeting(state: &AppState, id: Option<&MeetingId>) -> Option<ActivityMeeti
     })
 }
 
+fn retention_stop_key(reason: &broscribe_ipc::RetentionStop) -> Key {
+    use broscribe_ipc::RetentionStop;
+    match reason {
+        RetentionStop::TargetChanged => Key::MaintenanceStopRecording,
+        RetentionStop::PolicyChanged => Key::MaintenanceStopPolicy,
+        RetentionStop::PendingWriteFailed => Key::MaintenanceStopPending,
+        RetentionStop::ProgressWriteFailed => Key::MaintenanceStopProgress,
+        RetentionStop::Failed { code } if code == "library_busy" => Key::MaintenanceStopBusy,
+        RetentionStop::Failed { .. } => Key::MaintenanceStopFailed,
+    }
+}
+
 fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
     let mut seen = HashSet::new();
     state
@@ -408,13 +420,20 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
             kind: job.kind.clone(),
             label: job_label(state, &job.job_id, job.kind.as_deref()),
             meeting: job_meeting(state, job.meeting_id.as_ref()),
-            phase: job
-                .message
-                .as_deref()
-                .filter(|_| job.kind.as_deref() != Some(REIDENTIFY_KIND))
-                .map(str::trim)
-                .filter(|words| !words.is_empty())
-                .map(worker_phase),
+            phase: (job.kind.as_deref() != Some(REIDENTIFY_KIND))
+                .then(|| {
+                    job.retention_stop
+                        .as_ref()
+                        .map(|reason| SemanticText::Static(retention_stop_key(reason)))
+                        .or_else(|| {
+                            job.message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|words| !words.is_empty())
+                                .map(worker_phase)
+                        })
+                })
+                .flatten(),
         })
         .collect()
 }
@@ -434,19 +453,7 @@ fn worker_phase(words: &str) -> SemanticText {
         _ if words.starts_with("retention after completion failed: ") => {
             Key::ActivityPhaseRetentionFailed
         }
-        _ => {
-            return [
-                Key::MaintenanceStopRecording,
-                Key::MaintenanceStopPolicy,
-                Key::MaintenanceStopPending,
-                Key::MaintenanceStopProgress,
-                Key::MaintenanceStopBusy,
-                Key::MaintenanceStopFailed,
-            ]
-            .into_iter()
-            .find(|key| words == i18n::t_in(Locale::EnUs, *key))
-            .map_or_else(|| SemanticText::Raw(words.to_owned()), SemanticText::Static);
-        }
+        _ => return SemanticText::Raw(words.to_owned()),
     };
     SemanticText::Static(key)
 }
@@ -3669,6 +3676,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: Some(0.43),
                         message: None,
+                        retention_stop: None,
                     },
                     JobSource::LocalWorker,
                 );
@@ -3913,26 +3921,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retention_progress_recognizes_worker_sentences_and_hides_diagnostics() {
-        use broscribe_core::retention::StopReason;
-        let failure = |code: &str| StopReason::Failed {
-            code: code.into(),
-            message: String::new(),
-        };
-        for reason in [
-            StopReason::TargetChanged,
-            StopReason::PolicyChanged,
-            StopReason::PendingWriteFailed,
-            StopReason::ProgressWriteFailed,
-            failure("library_busy"),
-            failure("io"),
+    #[gpui::test]
+    fn retention_progress_uses_structured_stop_reason_and_hides_diagnostics(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_ipc::RetentionStop;
+        let (_dir, state) = activity_state(cx);
+        let failure = |code: &str| RetentionStop::Failed { code: code.into() };
+        for (reason, expected) in [
+            (RetentionStop::TargetChanged, Key::MaintenanceStopRecording),
+            (RetentionStop::PolicyChanged, Key::MaintenanceStopPolicy),
+            (
+                RetentionStop::PendingWriteFailed,
+                Key::MaintenanceStopPending,
+            ),
+            (
+                RetentionStop::ProgressWriteFailed,
+                Key::MaintenanceStopProgress,
+            ),
+            (failure("library_busy"), Key::MaintenanceStopBusy),
+            (failure("io"), Key::MaintenanceStopFailed),
         ] {
-            let note = reason.summary(None, []);
-            assert!(
-                matches!(worker_phase(&note), SemanticText::Static(_)),
-                "{note}"
-            );
+            let wire = serde_json::json!({
+                "event": "progress",
+                "job_id": "j-retention",
+                "kind": "import",
+                "message": "reworded retention prose",
+                "retention_stop": reason,
+            })
+            .to_string();
+            let event = crate::jobs::parse_progress_line(&wire).unwrap();
+            assert_eq!(event.retention_stop, Some(reason));
+            state.update(cx, |s, _| {
+                s.jobs_mut().apply(event, JobSource::LocalWorker);
+            });
+            let phase = state.read_with(cx, |s, _| {
+                running_jobs(s, true)
+                    .into_iter()
+                    .find(|j| j.id == "j-retention")
+                    .and_then(|j| j.phase)
+                    .unwrap()
+            });
+            for locale in Locale::ALL {
+                assert_eq!(phase.resolve(locale), i18n::t_in(locale, expected));
+            }
         }
         let failure = worker_phase("retention after completion failed: /private/synthetic");
         for locale in Locale::ALL {
@@ -3941,6 +3973,92 @@ mod tests {
                 i18n::t_in(locale, Key::ActivityPhaseRetentionFailed)
             );
         }
+    }
+
+    #[gpui::test]
+    fn retention_progress_tolerates_unknown_and_clears_on_newer_message(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, state) = activity_state(cx);
+        for (extra, expect_some) in [
+            ("", false),
+            (r#","retention_stop":null"#, false),
+            (r#","retention_stop":"policy_changed""#, true),
+            (
+                r#","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}"#,
+                true,
+            ),
+            (r#","retention_stop":"future_reason""#, false),
+            (r#","retention_stop":{"future_variant":{"x":1}}"#, false),
+        ] {
+            let wire = format!(
+                r#"{{"event":"progress","job_id":"j-tol","kind":"import","message":"Working"{extra}}}"#
+            );
+            let event = crate::jobs::parse_progress_line(&wire)
+                .unwrap_or_else(|| panic!("parse_progress_line dropped {wire}"));
+            assert_eq!(event.message.as_deref(), Some("Working"));
+            assert_eq!(event.retention_stop.is_some(), expect_some, "{extra}");
+        }
+
+        // Apply retention_stop, verify fraction-only heartbeat keeps it, then verify a newer
+        // message clears it (both direct apply and batched merge).
+        let stop = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","message":"Retention stopped.","retention_stop":"policy_changed"}"#,
+        )
+        .unwrap();
+        let heartbeat = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","fraction":0.8}"#,
+        )
+        .unwrap();
+        let next = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","message":"embedding the speaker's turns"}"#,
+        )
+        .unwrap();
+        state.update(cx, |s, _| {
+            s.jobs_mut().apply(stop.clone(), JobSource::LocalWorker);
+            s.jobs_mut()
+                .apply(heartbeat.clone(), JobSource::LocalWorker);
+        });
+        let phase_after_heartbeat = state.read_with(cx, |s, _| {
+            running_jobs(s, true)
+                .into_iter()
+                .find(|j| j.id == "j-clear")
+                .and_then(|j| j.phase)
+                .unwrap()
+        });
+        assert_eq!(
+            phase_after_heartbeat.resolve(Locale::EnUs),
+            i18n::t_in(Locale::EnUs, Key::MaintenanceStopPolicy)
+        );
+        state.update(cx, |s, _| {
+            s.jobs_mut().apply(next.clone(), JobSource::LocalWorker);
+        });
+        let phase_after_next = state.read_with(cx, |s, _| {
+            running_jobs(s, true)
+                .into_iter()
+                .find(|j| j.id == "j-clear")
+                .and_then(|j| j.phase)
+                .unwrap()
+        });
+        assert_eq!(
+            phase_after_next.resolve(Locale::EnUs),
+            i18n::t_in(Locale::EnUs, Key::ActivityPhaseSpeaker)
+        );
+
+        let mut batch = crate::jobs::WorkerBatch::default();
+        batch.push(crate::jobs::WorkerMsg::Progress(stop));
+        batch.push(crate::jobs::WorkerMsg::Progress(next));
+        batch.push(crate::jobs::WorkerMsg::Progress(heartbeat));
+        let drained = batch.into_msgs();
+        assert_eq!(drained.len(), 1);
+        let crate::jobs::WorkerMsg::Progress(merged) = &drained[0] else {
+            panic!("expected merged progress");
+        };
+        assert_eq!(merged.retention_stop, None);
+        assert_eq!(
+            merged.message.as_deref(),
+            Some("embedding the speaker's turns")
+        );
     }
 
     #[gpui::test]
@@ -3986,6 +4104,7 @@ mod tests {
                     failure_attempt: None,
                     fraction: None,
                     message: Some("retention after completion failed: /private/synthetic".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -3998,6 +4117,7 @@ mod tests {
                     failure_attempt: None,
                     fraction: Some(0.5),
                     message: Some("decoding".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -4221,6 +4341,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: Some(0.5),
                         message: Some("Transcribing".into()),
+                        retention_stop: None,
                     },
                     JobSource::Daemon,
                 );
@@ -4234,6 +4355,7 @@ mod tests {
                     failure_attempt: Some("queue:1".into()),
                     fraction: None,
                     message: Some("stale failure".into()),
+                    retention_stop: None,
                 },
                 JobSource::Daemon,
             );

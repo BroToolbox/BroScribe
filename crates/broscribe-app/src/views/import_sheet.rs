@@ -47,7 +47,6 @@ use gpui::{
 };
 pub use transcript::TemporaryTranscript;
 
-use crate::jobs::activity::ActivityProvider;
 use crate::jobs::{ChildKind, CliError, unsendable_path};
 use crate::state::AppState;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -1000,8 +999,8 @@ struct ImportFinished;
 
 impl gpui::EventEmitter<ImportFinished> for ImportRuns {}
 
-impl ActivityProvider for ImportRuns {
-    fn activity_items(&self) -> Vec<ActivityItem> {
+impl ImportRuns {
+    pub(crate) fn activity_items(&self) -> Vec<ActivityItem> {
         self.runs
             .iter()
             .map(|run| {

@@ -950,11 +950,16 @@ impl Render for DateField {
             .outline()
             .track_focus(&self.opener)
             .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)));
-        let today = Local::now().date_naive();
-        let presets = self.presets.as_ref().map(|presets| presets(today));
         // A value in effect, or one end of a range chosen.
         let can_clear = self.applied.start().is_some() || self.calendar.read(cx).date().is_some();
         let open = self.popover.is_open(cx);
+        let presets = open
+            .then(|| {
+                self.presets
+                    .as_ref()
+                    .map(|presets| presets(Local::now().date_naive()))
+            })
+            .flatten();
         let calendar = open.then(|| self.render_calendar(cx));
         let time = self
             .time

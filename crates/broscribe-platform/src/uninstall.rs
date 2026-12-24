@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub use broscribe_core::uninstall::UninstallManualStep;
+
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -9,7 +11,7 @@ pub struct Layout {
     pub installation: Option<PathBuf>,
     pub shell_retry: bool,
     pub desktop_paths: Vec<PathBuf>,
-    pub manual_steps: Vec<&'static str>,
+    pub manual_steps: Vec<UninstallManualStep>,
 }
 
 /// Paths protected against a recursive removal. Home and designated parent

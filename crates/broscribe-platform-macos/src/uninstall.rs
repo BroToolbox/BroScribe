@@ -27,8 +27,8 @@ pub fn layout(executable: &Path) -> Result<Layout> {
     Ok(Layout {
         installation,
         manual_steps: vec![
-            "Review BroScribe’s permissions in System Settings › Privacy & Security.",
-            "Review BroScribe’s entry in System Settings › General › Login Items & Extensions.",
+            broscribe_platform::uninstall::UninstallManualStep::ReviewPermissions,
+            broscribe_platform::uninstall::UninstallManualStep::ReviewLoginItems,
         ],
         ..Layout::default()
     })
