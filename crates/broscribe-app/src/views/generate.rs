@@ -3750,6 +3750,7 @@ mod tests {
             has_key: None,
             origin: None,
             provider_confirmation: Some("synthetic-grant".into()),
+            custom: false,
         }
     }
 

@@ -25,7 +25,8 @@ use std::ffi::OsString;
 use crate::ui::kit::Button;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
-use broscribe_core::config::Config;
+use broscribe_core::config::{Config, normalize_provider_name, validate_model_name};
+use broscribe_core::provider_address::{normalized_origin, validate_provider_address};
 use gpui::assets::IconName;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::input::{InputEvent, InputState};
@@ -121,6 +122,14 @@ fn set_provider_model_command(id: &str, model: Option<&str>) -> Vec<OsString> {
         Some(model) => provider_command("set-model", id, &["--model", model]),
         None => provider_command("set-model", id, &["--default"]),
     }
+}
+
+fn add_provider_command(name: Option<&str>, address: &str, model: &str) -> Vec<OsString> {
+    let mut cmd = args(["providers", "add", "--base-url", address, "--model", model]);
+    if let Some(name) = name {
+        cmd.push(format!("--name={name}").into());
+    }
+    cmd
 }
 
 fn configure_provider_command(id: &str, address: &str, model: &str) -> Vec<OsString> {
@@ -226,6 +235,8 @@ pub struct ProviderRow {
     pub provider_confirmation: Option<String>,
     /// Whether the secret store holds its API key (`None`: unknown).
     pub has_key: Option<bool>,
+    /// User-added OpenAI-compatible HTTP provider (`providers add`).
+    pub custom: bool,
 }
 
 impl ProviderRow {
@@ -238,7 +249,9 @@ impl ProviderRow {
 /// saving or cancelling drops what was typed, so a key typed for one provider
 /// can never be stored for another and no undo history keeps it.
 struct HttpForm {
+    /// Empty when adding a new custom server; otherwise the edited provider ID.
     provider: String,
+    name: Option<Entity<InputState>>,
     address: Entity<InputState>,
     model: Entity<InputState>,
     key: Entity<InputState>,
@@ -322,6 +335,7 @@ pub enum ProviderOp {
     Disable,
     Test,
     DeleteKey,
+    Remove,
 }
 
 /// A control of a provider row. Each shows its wait and last outcome on a
@@ -353,7 +367,7 @@ impl ProviderOp {
     /// The control whose line shows this command's wait and outcome.
     pub fn control(self) -> ProviderControl {
         match self {
-            Self::Enable | Self::Disable => ProviderControl::Consent,
+            Self::Enable | Self::Disable | Self::Remove => ProviderControl::Consent,
             Self::DeleteKey => ProviderControl::Key,
             Self::Test => ProviderControl::Test,
         }
@@ -362,24 +376,17 @@ impl ProviderOp {
     /// The Pending words on its control's line while it runs for the
     /// provider shown as `name`.
     fn waiting(self, locale: Locale, name: &str) -> String {
-        match self {
-            Self::Enable => i18n::fmt_in(
-                locale,
-                Key::SettingsProvidersWaitEnable,
-                &[("provider", name)],
-            ),
-            Self::Disable => i18n::fmt_in(
-                locale,
-                Key::SettingsProvidersWaitDisable,
-                &[("provider", name)],
-            ),
-            Self::Test => i18n::fmt_in(
-                locale,
-                Key::SettingsProvidersWaitTest,
-                &[("provider", name)],
-            ),
-            Self::DeleteKey => i18n::t_in(locale, Key::SettingsProvidersWaitDeleteKey).to_owned(),
-        }
+        use Key::*;
+        let key = match self {
+            Self::Enable => SettingsProvidersWaitEnable,
+            Self::Disable => SettingsProvidersWaitDisable,
+            Self::Test => SettingsProvidersWaitTest,
+            Self::Remove => SettingsProvidersWaitRemove,
+            Self::DeleteKey => {
+                return i18n::t_in(locale, SettingsProvidersWaitDeleteKey).to_owned();
+            }
+        };
+        i18n::fmt_in(locale, key, &[("provider", name)])
     }
 
     fn verb(self) -> &'static str {
@@ -388,6 +395,7 @@ impl ProviderOp {
             Self::Disable => "disable",
             Self::Test => "test",
             Self::DeleteKey => "delete-key",
+            Self::Remove => "remove",
         }
     }
 
@@ -398,6 +406,7 @@ impl ProviderOp {
             Self::Disable => Key::SettingsProvidersFailDisable,
             Self::Test => Key::SettingsProvidersFailTest,
             Self::DeleteKey => Key::SettingsProvidersFailDeleteKey,
+            Self::Remove => Key::SettingsProvidersFailRemove,
         }
     }
 
@@ -428,7 +437,8 @@ pub struct ProvidersView {
     http_form: Option<HttpForm>,
     enable_focus: BTreeMap<String, FocusHandle>,
     setup_focus: BTreeMap<String, FocusHandle>,
-    remove_key_focus: BTreeMap<String, FocusHandle>,
+    remove_focus: BTreeMap<(String, bool), FocusHandle>,
+    add_server_focus: FocusHandle,
     configuring: std::collections::BTreeSet<String>,
     rows: Vec<ProviderRow>,
     error: Option<ProviderCause>,
@@ -576,7 +586,8 @@ impl ProvidersView {
             http_form: None,
             enable_focus: BTreeMap::new(),
             setup_focus: BTreeMap::new(),
-            remove_key_focus: BTreeMap::new(),
+            remove_focus: BTreeMap::new(),
+            add_server_focus: cx.focus_handle(),
             configuring: Default::default(),
             rows: Vec::new(),
             error: None,
@@ -1332,124 +1343,145 @@ impl ProvidersView {
         );
     }
 
-    fn ask_to_remove_key(
+    fn confirm_provider_action(
         &self,
         provider: &ProviderRow,
+        remove_provider: bool,
         opener: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = provider.id.clone();
-        let name = provider.name.clone();
-        let success = self.setup_focus.get(&id).cloned();
+        use Key::*;
+        let (id, name) = (provider.id.clone(), provider.name.clone());
+        let (success, p, actions, cancel, title_k, ok_k, body_k) = if remove_provider {
+            (
+                Some(self.add_server_focus.clone()),
+                "provider-remove",
+                "provider-remove-actions",
+                "provider-remove-cancel",
+                SettingsProvidersRemoveTitle,
+                SettingsProvidersRemoveConfirm,
+                SettingsProvidersRemoveBody,
+            )
+        } else {
+            (
+                self.setup_focus.get(&id).cloned(),
+                "provider-remove-key",
+                "provider-remove-key-actions",
+                "provider-remove-key-cancel",
+                SettingsProvidersRemoveKeyTitle,
+                SettingsProvidersRemoveKeyConfirm,
+                SettingsProvidersRemoveKeyBody,
+            )
+        };
         let view = cx.weak_entity();
         kit::confirm_dialog(
             opener,
             window,
             cx,
             move |cx| {
-                let locale = i18n::locale(cx);
+                let l = i18n::locale(cx);
                 let mut spec = kit::ConfirmSpec::new(
                     kit::confirm_line(
-                        "provider-remove-key-title",
-                        i18n::fmt_in(
-                            locale,
-                            Key::SettingsProvidersRemoveKeyTitle,
-                            &[("provider", &name)],
-                        ),
+                        format!("{p}-title"),
+                        i18n::fmt_in(l, title_k, &[("provider", &name)]),
                     ),
-                    "provider-remove-key",
-                    "provider-remove-key-actions",
-                    "provider-remove-key-cancel",
-                    kit::confirm_line(
-                        "provider-remove-key-confirm",
-                        i18n::t_in(locale, Key::SettingsProvidersRemoveKeyConfirm),
-                    ),
+                    p,
+                    actions,
+                    cancel,
+                    kit::confirm_line(format!("{p}-confirm"), i18n::t_in(l, ok_k)),
                 );
                 spec.success_focus = success.clone();
                 spec.caveat = Some(kit::confirm_line(
-                    "provider-remove-key-consequence",
-                    i18n::t_in(locale, Key::SettingsProvidersRemoveKeyBody),
+                    format!("{p}-consequence"),
+                    i18n::t_in(l, body_k),
                 ));
                 Some(spec)
             },
             |_, _| true,
             move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.remove_api_key(id.clone(), cx));
+                let _ = view.update(cx, |this, cx| {
+                    if remove_provider {
+                        this.run(ProviderOp::Remove, id.clone(), cx)
+                    } else {
+                        this.remove_api_key(id.clone(), cx)
+                    }
+                });
                 true
             },
         );
     }
 
-    fn open_http_form(
+    fn open_http_form<'a>(
         &mut self,
-        provider: &ProviderRow,
+        provider: impl Into<Option<&'a ProviderRow>>,
         opener: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_saving_model_for(&provider.id)
-            || self.is_configuring(&provider.id)
-            || self.state.read(cx).is_provider_writing(&provider.id)
+        let provider = provider.into();
+        let id = provider.map_or("", |p| p.id.as_str());
+        if self.is_saving_model_for(id)
+            || self.is_configuring(id)
+            || self.state.read(cx).is_provider_writing(id)
         {
             return;
         }
         self.reset_drafts(cx);
         // The dialog never opens beside its last save's outcome.
-        self.results
-            .remove(&(provider.id.clone(), ProviderControl::Key));
-        let config = self
-            .state
-            .read(cx)
-            .config()
-            .provider(&provider.id)
-            .cloned()
+        self.results.remove(&(id.to_owned(), ProviderControl::Key));
+        let config = provider
+            .and_then(|p| self.state.read(cx).config().provider(&p.id).cloned())
             .unwrap_or_default();
         let baseline_address = config
             .base_url
-            .filter(|address| {
-                broscribe_core::provider_address::validate_provider_address(address).is_ok()
-            })
-            .map(|address| address.trim().to_owned())
+            .filter(|a| validate_provider_address(a).is_ok())
+            .map(|a| a.trim().to_owned())
             .unwrap_or_default();
         let baseline_model = config
             .model
             .map(|m| m.trim().to_owned())
             .unwrap_or_default();
-        let address = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(provider_placeholder(
-                    Key::SettingsProvidersSetupServerPlaceholder,
-                    window,
-                    cx,
-                ))
-                .default_value(baseline_address.clone())
+        let mut field = |key: Key, val: String, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(provider_placeholder(key, window, cx))
+                    .default_value(val)
+            })
+        };
+        let name_input = provider.is_none().then(|| {
+            field(
+                Key::SettingsProvidersSetupNamePlaceholder,
+                String::new(),
+                cx,
+            )
         });
-        let model = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(provider_placeholder(
-                    Key::SettingsProvidersSetupModelPlaceholder,
-                    window,
-                    cx,
-                ))
-                .default_value(baseline_model.clone())
-        });
+        let address = field(
+            Key::SettingsProvidersSetupServerPlaceholder,
+            baseline_address.clone(),
+            cx,
+        );
+        let model = field(
+            Key::SettingsProvidersSetupModelPlaceholder,
+            baseline_model.clone(),
+            cx,
+        );
         let key = masked_key_input(window, cx);
         let validation = cx.subscribe_in(&address, window, |this, input, event, _, cx| {
             if matches!(event, InputEvent::Blur)
                 && let Some(form) = this.http_form.as_mut()
                 && form.address == *input
             {
-                form.invalid_address = broscribe_core::provider_address::validate_provider_address(
-                    input.read(cx).value().as_ref(),
-                )
-                .is_err();
+                form.invalid_address =
+                    validate_provider_address(input.read(cx).value().as_ref()).is_err();
                 cx.refresh_windows();
             }
         });
+        let first_focus = name_input.clone().unwrap_or_else(|| address.clone());
         self.http_form = Some(HttpForm {
-            provider: provider.id.clone(),
-            address: address.clone(),
+            provider: id.to_owned(),
+            name: name_input,
+            address,
             model,
             key,
             baseline_address,
@@ -1462,19 +1494,18 @@ impl ProvidersView {
         }
         opener.focus(window, cx);
         let view = cx.entity();
-        let name = provider.name.clone();
+        let title_name = provider.map(|p| p.name.clone());
         let initial = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             let locale = i18n::locale(cx);
-            let title = i18n::fmt_in(
-                locale,
-                Key::SettingsProvidersSetupTitle,
-                &[("provider", &name)],
+            let title = title_name.as_deref().map_or_else(
+                || i18n::t_in(locale, Key::SettingsProvidersAddTitle).to_owned(),
+                |n| i18n::fmt_in(locale, Key::SettingsProvidersSetupTitle, &[("provider", n)]),
             );
             // BroScribe's dialogs stand on the popover ground, not the desk.
             let dialog = dialog.bg(gpui::component::ActiveTheme::theme(cx).popover);
             if initial.replace(false) {
-                address.focus_handle(cx).focus(window, cx);
+                first_focus.focus_handle(cx).focus(window, cx);
             }
             let this = view.read(cx);
             let Some(form) = &this.http_form else {
@@ -1512,6 +1543,15 @@ impl ProvidersView {
                     kit::stack()
                         .w_full()
                         .items_stretch()
+                        .when_some(form.name.as_ref(), |el, name_input| {
+                            el.child(kit::field(
+                                "provider-name-title",
+                                i18n::t_in(locale, Key::SettingsProvidersSetupNameLabel),
+                                None,
+                                |label| Input::new(name_input).aria_label(label),
+                                cx,
+                            ))
+                        })
                         .child(kit::field(
                             "provider-address-title",
                             i18n::t_in(locale, Key::SettingsProvidersSetupServerLabel),
@@ -1580,28 +1620,45 @@ impl ProvidersView {
             return;
         };
         let id = form.provider.clone();
+        let adding = id.is_empty();
+        let name_value = form
+            .name
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned());
         let address = form.address.read(cx).value().trim().to_owned();
         let model = form.model.read(cx).value().trim().to_owned();
-        let address_changed = address != form.baseline_address;
-        let model_changed = model != form.baseline_model;
-        if broscribe_core::provider_address::validate_provider_address(&address).is_err() {
+        let key_input = form.key.clone();
+        let (address_changed, model_changed) = (
+            address != form.baseline_address,
+            model != form.baseline_model,
+        );
+        if validate_provider_address(&address).is_err() {
             if let Some(form) = &mut self.http_form {
                 form.invalid_address = true;
             }
+            self.results.remove(&(id, ProviderControl::Key));
             cx.refresh_windows();
             return;
         }
-        if broscribe_core::config::validate_model_name(&model).is_err() {
-            self.tell(
-                id,
-                ProviderControl::Key,
-                Err(ProviderText::Label(Key::SettingsProvidersSetupModelInvalid)),
-            );
+        if let Some(form) = &mut self.http_form {
+            form.invalid_address = false;
+        }
+        let invalid = name_value
+            .as_deref()
+            .is_some_and(|r| normalize_provider_name(r).is_err())
+            .then_some(Key::SettingsProvidersSetupNameInvalid)
+            .or_else(|| {
+                validate_model_name(&model)
+                    .is_err()
+                    .then_some(Key::SettingsProvidersSetupModelInvalid)
+            });
+        if let Some(err_key) = invalid {
+            self.tell(id, ProviderControl::Key, Err(ProviderText::Label(err_key)));
             cx.refresh_windows();
             return;
         }
         // The key goes to `providers set-key` on stdin, never into argv.
-        let key = form.key.read(cx).value().trim().as_bytes().to_vec();
+        let key = key_input.read(cx).value().trim().as_bytes().to_vec();
         let key = (!key.is_empty()).then_some(key);
         if self.is_saving_model_for(&id)
             || self.is_configuring(&id)
@@ -1609,112 +1666,115 @@ impl ProvidersView {
         {
             return;
         }
-        let (live_address, live_model) = {
-            let live = self.state.read(cx).config().provider(&id);
-            let live_address = live
-                .and_then(|p| p.base_url.as_deref())
-                .filter(|addr| {
-                    broscribe_core::provider_address::validate_provider_address(addr).is_ok()
-                })
-                .map(|addr| addr.trim().to_owned());
-            let live_model = live
-                .and_then(|p| p.model.as_deref())
-                .filter(|m| broscribe_core::config::validate_model_name(m).is_ok())
-                .map(|m| m.trim().to_owned());
-            (live_address, live_model)
-        };
-        if !address_changed
-            && let Some(updated_address) = live_address
-                .as_ref()
-                .filter(|live| live.as_str() != address.as_str())
-        {
-            let updated_address = updated_address.clone();
-            let updated_model = (!model_changed)
-                .then(|| live_model.clone())
-                .flatten()
-                .filter(|live| live.as_str() != model.as_str());
-            if let Some(form) = &mut self.http_form {
-                form.address.update(cx, |input, cx| {
-                    input.set_value(updated_address.clone(), window, cx)
-                });
-                form.baseline_address = updated_address;
-                form.invalid_address = false;
-                if let Some(updated_model) = updated_model {
-                    form.model.update(cx, |input, cx| {
-                        input.set_value(updated_model.clone(), window, cx)
-                    });
-                    form.baseline_model = updated_model;
-                }
-            }
-            self.tell(
-                id,
-                ProviderControl::Key,
-                Err(ProviderText::Label(
-                    Key::SettingsProvidersSetupAddressChanged,
-                )),
-            );
-            cx.refresh_windows();
-            return;
-        }
-        let effective_address = address;
-        let effective_model = if model_changed {
-            model
+        let primary_cmd = if adding {
+            Some(add_provider_command(
+                name_value.as_deref().filter(|s| !s.is_empty()),
+                &address,
+                &model,
+            ))
         } else {
-            live_model.clone().unwrap_or(model)
+            let (live_address, live_model) = {
+                let live = self.state.read(cx).config().provider(&id);
+                let live_address = live
+                    .and_then(|p| p.base_url.as_deref())
+                    .filter(|a| validate_provider_address(a).is_ok())
+                    .map(|a| a.trim().to_owned());
+                let live_model = live
+                    .and_then(|p| p.model.as_deref())
+                    .filter(|m| validate_model_name(m).is_ok())
+                    .map(|m| m.trim().to_owned());
+                (live_address, live_model)
+            };
+            if !address_changed
+                && let Some(updated_address) = live_address
+                    .as_ref()
+                    .filter(|l| l.as_str() != address.as_str())
+            {
+                let updated_address = updated_address.clone();
+                let updated_model = (!model_changed)
+                    .then(|| live_model.clone())
+                    .flatten()
+                    .filter(|l| l.as_str() != model.as_str());
+                if let Some(form) = &mut self.http_form {
+                    form.address
+                        .update(cx, |i, cx| i.set_value(updated_address.clone(), window, cx));
+                    form.baseline_address = updated_address;
+                    form.invalid_address = false;
+                    if let Some(updated_model) = updated_model {
+                        form.model
+                            .update(cx, |i, cx| i.set_value(updated_model.clone(), window, cx));
+                        form.baseline_model = updated_model;
+                    }
+                }
+                self.tell(
+                    id,
+                    ProviderControl::Key,
+                    Err(ProviderText::Label(
+                        Key::SettingsProvidersSetupAddressChanged,
+                    )),
+                );
+                cx.refresh_windows();
+                return;
+            }
+            let effective_model = if model_changed {
+                model
+            } else {
+                live_model.clone().unwrap_or(model)
+            };
+            let need_configure = live_address.as_deref() != Some(address.as_str())
+                || live_model.as_deref() != Some(effective_model.as_str());
+            if !need_configure && key.is_none() {
+                self.reset_drafts(cx);
+                window.close_dialog(cx);
+                cx.notify();
+                return;
+            }
+            if !self
+                .state
+                .update(cx, |s, cx| s.try_begin_provider_write(&id, cx))
+            {
+                return;
+            }
+            need_configure.then(|| configure_provider_command(&id, &address, &effective_model))
         };
-        let need_configure = live_address.as_deref() != Some(effective_address.as_str())
-            || live_model.as_deref() != Some(effective_model.as_str());
-        if !need_configure && key.is_none() {
-            self.reset_drafts(cx);
-            window.close_dialog(cx);
-            cx.notify();
-            return;
-        }
-        if !self
-            .state
-            .update(cx, |s, cx| s.try_begin_provider_write(&id, cx))
-        {
-            return;
-        }
         self.configuring.insert(id.clone());
         self.reset_drafts(cx);
         window.close_dialog(cx);
         self.results.remove(&(id.clone(), ProviderControl::Key));
         let key_changed = key.is_some();
-        let expected_origin =
-            broscribe_core::provider_address::normalized_origin(&effective_address).ok();
+        let expected_origin = normalized_origin(&address).ok();
         let state = self.state.clone();
         let cli = state.read(cx).cli().clone();
-        let configure_task = need_configure.then(|| {
-            let command = configure_provider_command(&id, &effective_address, &effective_model);
-            state.read(cx).run_cli(command, ChildKind::Command, cx)
-        });
+        let primary_task =
+            primary_cmd.map(|cmd| state.read(cx).run_cli(cmd, ChildKind::Command, cx));
         cx.spawn(async move |this, cx| {
-            let mut result = match configure_task {
+            let mut result = match primary_task {
                 Some(task) => task.await,
                 None => Ok(serde_json::Value::Null),
             };
+            let added = adding && result.is_ok();
+            let target = added
+                .then(|| result.as_ref().ok().and_then(|v| v["id"].as_str()))
+                .flatten()
+                .map_or_else(|| id.clone(), str::to_owned);
             if let Some(key) = key
                 && result.is_ok()
+                && !target.is_empty()
             {
-                let set_key_args =
-                    provider_args(VERB_SET_KEY, &id, expected_origin.as_deref(), None);
+                let args = provider_args(VERB_SET_KEY, &target, expected_origin.as_deref(), None);
                 result = cli
-                    .run_with_stdin(
-                        set_key_args,
-                        ChildKind::Command,
-                        key,
-                        cx.background_executor(),
-                    )
+                    .run_with_stdin(args, ChildKind::Command, key, cx.background_executor())
                     .await;
             }
             cx.update(|cx| reload_config(&state, cx)).await;
             cx.update(|cx| {
                 state.update(cx, |s, cx| {
-                    if key_changed && result.is_ok() {
-                        s.invalidate_model_lists_for_provider(&id, cx);
+                    if key_changed && result.is_ok() && !target.is_empty() {
+                        s.invalidate_model_lists_for_provider(&target, cx);
                     }
-                    s.end_provider_write(&id, cx);
+                    if !adding {
+                        s.end_provider_write(&id, cx);
+                    }
                 });
             });
             let _ = this.update(cx, |this, cx| {
@@ -1723,17 +1783,31 @@ impl ProvidersView {
                 if key_invalidated {
                     this.prune_stale_model_state(cx);
                 }
+                let (tell_id, ok_k, err_k) = if !adding {
+                    (
+                        id,
+                        Key::SettingsProvidersSetupSaved,
+                        Key::SettingsProvidersSetupSaveFailed,
+                    )
+                } else if added && result.is_err() {
+                    (
+                        target,
+                        Key::SettingsProvidersAddSaved,
+                        Key::SettingsProvidersSetupSaveFailed,
+                    )
+                } else {
+                    (
+                        id,
+                        Key::SettingsProvidersAddSaved,
+                        Key::SettingsProvidersAddFailed,
+                    )
+                };
                 this.tell(
-                    id,
+                    tell_id,
                     ProviderControl::Key,
                     result
-                        .map(|_| ProviderText::Label(Key::SettingsProvidersSetupSaved))
-                        .map_err(|e| {
-                            ProviderText::Failed(
-                                Key::SettingsProvidersSetupSaveFailed,
-                                ProviderCause::command(e),
-                            )
-                        }),
+                        .map(|_| ProviderText::Label(ok_k))
+                        .map_err(|e| ProviderText::Failed(err_k, ProviderCause::command(e))),
                 );
                 let already_reloaded = key_invalidated
                     && this.last_reloaded_key_revision
@@ -1795,6 +1869,13 @@ impl ProvidersView {
     /// Drops the API-key draft and the open consent question (leaving the
     /// page or closing the assistant); nothing typed or pending survives it.
     pub fn reset_drafts(&mut self, cx: &mut Context<Self>) {
+        if self
+            .http_form
+            .as_ref()
+            .is_some_and(|f| f.provider.is_empty())
+        {
+            self.results.remove(&(String::new(), ProviderControl::Key));
+        }
         self.http_form = None;
         self.consent_for = None;
         self.other_model = None;
@@ -1911,7 +1992,8 @@ impl ProvidersView {
             // The child may have changed `config.toml`: the app takes it in
             // even when this view (or the assistant showing it) is gone.
             cx.update(|cx| reload_config(&state, cx)).await;
-            let key_invalidated = op == ProviderOp::DeleteKey && result.is_ok();
+            let key_invalidated =
+                matches!(op, ProviderOp::DeleteKey | ProviderOp::Remove) && result.is_ok();
             if op.changes() {
                 cx.update(|cx| {
                     state.update(cx, |s, cx| {
@@ -1957,7 +2039,15 @@ impl ProvidersView {
                 if key_invalidated {
                     this.prune_stale_model_state(cx);
                 }
-                this.tell(id, op.control(), text);
+                if op == ProviderOp::Remove && text.is_ok() {
+                    this.results.retain(|(row_id, _), _| row_id != &id);
+                    this.enable_focus.remove(&id);
+                    this.setup_focus.remove(&id);
+                    this.remove_focus.retain(|(row_id, _), _| row_id != &id);
+                    this.tell(String::new(), ProviderControl::Key, text);
+                } else {
+                    this.tell(id, op.control(), text);
+                }
                 let already_reloaded = key_invalidated
                     && this.last_reloaded_key_revision
                         == this.state.read(cx).provider_key_revision();
@@ -1992,7 +2082,11 @@ impl ProvidersView {
                 if !self.rows.iter().any(|r| &r.id == id) {
                     rows.push(ProviderRow {
                         id: id.clone(),
-                        name: id.clone(),
+                        name: pc
+                            .name
+                            .as_deref()
+                            .and_then(|s| normalize_provider_name(s).ok().flatten())
+                            .map_or_else(|| id.clone(), str::to_owned),
                         purpose: None,
                         enabled: pc.enabled,
                         consented: pc.consented_at.is_some(),
@@ -2004,6 +2098,7 @@ impl ProvidersView {
                         origin: None,
                         provider_confirmation: None,
                         has_key: None,
+                        custom: false,
                     });
                 }
             }
@@ -2073,6 +2168,7 @@ pub(crate) fn parse_providers(v: &Value) -> Vec<ProviderRow> {
                         _ => ProviderLocation::Unknown,
                     },
                     has_key: r["has_key"].as_bool(),
+                    custom: r["custom"].as_bool().unwrap_or(false),
                     origin: r["origin"].as_str().map(str::to_owned),
                     provider_confirmation: r["provider_confirmation"].as_str().map(str::to_owned),
                     id,
@@ -2361,6 +2457,7 @@ fn provider_summary(op: ProviderOp, tested: &Tested<'_>, v: &Value) -> ProviderR
             Key::SettingsProvidersKeyNoneStored
         }
         ProviderOp::DeleteKey => Key::SettingsProvidersKeyRemovedOk,
+        ProviderOp::Remove => Key::SettingsProvidersRemovedOk,
         ProviderOp::Test => match v["ok"].as_bool() {
             Some(true) => {
                 if let Some(model) = extract_test_model(v) {
@@ -2580,6 +2677,41 @@ impl Render for ProvidersView {
                         cx,
                     )));
                 }
+                let add_focus = self.add_server_focus.clone();
+                let adding = self.is_configuring("");
+                let add_status = if adding {
+                    Some(kit::status_line(
+                        "provider-add-status",
+                        StatusKind::Pending,
+                        i18n::t_in(locale, Key::SettingsProvidersWaitAdd),
+                        cx,
+                    ))
+                } else if self
+                    .http_form
+                    .as_ref()
+                    .is_none_or(|f| !f.provider.is_empty())
+                {
+                    self.control_line("", "", ProviderControl::Key, cx)
+                } else {
+                    None
+                };
+                let add_btn = kit::wrapping_action(
+                    Button::new("provider-add-server").small().outline(),
+                    i18n::t_in(locale, Key::SettingsProvidersAddServer),
+                    kit::CONTROL_SM,
+                )
+                .self_start()
+                .track_focus(&add_focus)
+                .disabled(adding)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_http_form(None, add_focus.clone(), window, cx)
+                }));
+                card = card.child(
+                    settings_card_row(true, cx)
+                        .gap(kit::SPACE_1)
+                        .child(add_btn)
+                        .children(add_status),
+                );
                 group = group.child(settings_section(
                     "provider-summaries",
                     i18n::t_in(locale, Key::SettingsProvidersSummariesHeading),
@@ -2656,7 +2788,7 @@ impl ProvidersView {
         } else {
             let provider_options: Vec<OptionItem> = enabled
                 .iter()
-                .map(|r| OptionItem::new(&r.id, r.name.clone()))
+                .map(|r| OptionItem::new(&r.id, r.name.clone()).detail(effective_origin(r, config)))
                 .collect();
             let selected_provider = active.map_or("", |r| r.id.as_str()).to_owned();
             let any_configuring = enabled.iter().any(|r| self.is_configuring(&r.id));
@@ -3145,26 +3277,45 @@ impl ProvidersView {
                     .track_focus(&opener)
                     .disabled(changing)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_http_form(&setup, opener.clone(), window, cx)
+                        this.open_http_form(Some(&setup), opener.clone(), window, cx)
                     })),
             );
         }
-        if provider.http && provider.has_key == Some(true) {
-            let remove = provider.clone();
-            let remove_focus = self
-                .remove_key_focus
-                .entry(id.to_owned())
+        for (show, rm, prefix, label_k) in [
+            (
+                provider.http && provider.has_key == Some(true),
+                false,
+                "provider-key-delete",
+                Key::SettingsProvidersRemoveKey,
+            ),
+            (
+                provider.custom && !self.hide_unavailable,
+                true,
+                "provider-remove",
+                Key::SettingsProvidersRemove,
+            ),
+        ] {
+            if !show {
+                continue;
+            }
+            let target = provider.clone();
+            let focus = self
+                .remove_focus
+                .entry((id.to_owned(), rm))
                 .or_insert_with(|| cx.focus_handle())
                 .clone();
             actions = actions.child(
-                Button::new(format!("provider-key-delete-{id}"))
-                    .label(i18n::t_in(locale, Key::SettingsProvidersRemoveKey))
+                Button::new(format!("{prefix}-{id}"))
+                    .label(i18n::t_in(locale, label_k))
                     .small()
                     .ghost()
-                    .track_focus(&remove_focus)
+                    .track_focus(&focus)
                     .disabled(changing)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.ask_to_remove_key(&remove, remove_focus.clone(), window, cx)
+                        if rm {
+                            this.reset_drafts(cx);
+                        }
+                        this.confirm_provider_action(&target, rm, focus.clone(), window, cx)
                     })),
             );
         }
@@ -3344,11 +3495,10 @@ pub(crate) mod tests {
                 let shown = consent_words_in(locale, row, &terms);
                 assert_ne!(shown, terms);
                 assert!(shown.contains(&entry.name));
-                let recipient = match entry.id.as_str() {
-                    "openai-http" | "openai-embeddings" => {
-                        i18n::t_in(locale, Key::SettingsProvidersTermsServer)
-                    }
-                    _ => &entry.vendor,
+                let recipient = if entry.runtime == ProviderRuntime::OpenaiCompatibleHttp {
+                    i18n::t_in(locale, Key::SettingsProvidersTermsServer)
+                } else {
+                    &entry.vendor
                 };
                 assert!(shown.contains(recipient));
                 if let Some(url) = &entry.terms_url {
@@ -3639,7 +3789,7 @@ pub(crate) mod tests {
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
                 let row = this.rows().find(|row| row.id == "remote").unwrap().clone();
-                this.ask_to_remove_key(&row, cx.focus_handle(), window, cx);
+                this.confirm_provider_action(&row, false, cx.focus_handle(), window, cx);
             });
         });
         visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
@@ -4674,6 +4824,7 @@ pub(crate) mod tests {
             origin: None,
             provider_confirmation: None,
             has_key: None,
+            custom: false,
         }
     }
 
@@ -6903,5 +7054,208 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert!(!args_log(dir.path()).contains("providers prefer cli-b"));
+    }
+
+    #[gpui::test]
+    fn custom_http_providers_add_list_consent_and_remove_in_settings(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::draw;
+        use broscribe_models::llm::ProviderRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let custom_id = "openai-http-0123456789ab";
+        let added_id = "openai-http-abcdef012345";
+        let mut config = Config::default();
+        config.providers.insert(
+            custom_id.into(),
+            ProviderConfig {
+                name: Some("Local Ollama".into()),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("llama3.2".into()),
+                ..Default::default()
+            },
+        );
+        config.save(&paths.data_dir).unwrap();
+
+        let ollama_terms = ProviderRegistry::load(&paths.data_dir)
+            .unwrap()
+            .require(custom_id)
+            .unwrap()
+            .consent_text();
+        let list_payload = serde_json::json!({
+            "providers": [
+                {
+                    "id": "openai-http",
+                    "name": "OpenAI-compatible API",
+                    "vendor": "the server at the configured base URL",
+                    "runtime": "openai-compatible-http",
+                    "purpose": "llm",
+                    "enabled": false,
+                    "has_key": false,
+                    "custom": false,
+                    "consent_text": ProviderRegistry::builtin().unwrap().require("openai-http").unwrap().consent_text()
+                },
+                {
+                    "id": custom_id,
+                    "name": "Local Ollama",
+                    "vendor": "the server at the configured base URL",
+                    "runtime": "openai-compatible-http",
+                    "purpose": "llm",
+                    "location": "local",
+                    "origin": "http://127.0.0.1:11434",
+                    "enabled": false,
+                    "has_key": false,
+                    "custom": true,
+                    "consent_text": ollama_terms
+                }
+            ]
+        });
+        let log = Arc::new(std::sync::Mutex::new(
+            Vec::<(Vec<String>, Option<String>)>::new(),
+        ));
+        let log_c = log.clone();
+        let payload_c = list_payload.clone();
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed_c = removed.clone();
+        let cli = super::super::tests::TestCli::fake(move |req, _| {
+            let argv: Vec<String> = req.words().into_iter().map(|w| w.into_owned()).collect();
+            let stdin_s = req.stdin.map(|b| String::from_utf8_lossy(b).into_owned());
+            log_c.lock().unwrap().push((argv.clone(), stdin_s));
+            if argv.iter().any(|a| a == "add") {
+                return crate::test_support::cli_result_raw(
+                    0,
+                    serde_json::json!({"id": added_id, "name": "Cloud API", "enabled": false})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+            if argv.iter().any(|a| a == "remove") {
+                removed_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                return crate::test_support::cli_result_raw(
+                    0,
+                    serde_json::json!({"id": custom_id, "removed": true, "key_deleted": false})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+            if argv.iter().any(|a| a == "set-key") {
+                return crate::test_support::cli_result_raw(
+                    0,
+                    br#"{"provider":"openai-http-abcdef012345","stored":true}"#,
+                );
+            }
+            let mut body = payload_c.clone();
+            if removed_c.load(std::sync::atomic::Ordering::SeqCst) {
+                body["providers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|r| r["id"] != custom_id);
+            }
+            crate::test_support::cli_result_raw(0, body.to_string().as_bytes())
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        cx.update(crate::ui::theme::init);
+        let mut entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
+            entity = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        view.update(cx, |this, cx| this.reload(cx));
+        cx.run_until_parked();
+
+        // Translated consent text keeps the custom server's name and translates the generic server vendor.
+        view.read_with(cx, |this, _| {
+            let ollama = this.rows.iter().find(|r| r.id == custom_id).unwrap();
+            assert!(ollama.custom);
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                let text = consent_words_in(locale, ollama, &ollama_terms);
+                assert!(text.contains("Local Ollama"), "{text}");
+                assert!(
+                    text.contains(i18n::t_in(locale, Key::SettingsProvidersTermsServer)),
+                    "{text}"
+                );
+            }
+        });
+
+        // Settings shows "Add server…" and "Remove…" only for custom rows (not built-in openai-http).
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        visual.update(|window, _| {
+            let ids: Vec<String> = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|n| n.path().last().map(|p| p.to_string()))
+                .collect();
+            assert!(ids.iter().any(|id| id == "provider-add-server"));
+            assert!(
+                ids.iter()
+                    .any(|id| id == &format!("provider-remove-{custom_id}"))
+            );
+            assert!(!ids.iter().any(|id| id == "provider-remove-openai-http"));
+        });
+
+        // Add dialog validates name/address/model and sends API key only on stdin with --expect-origin.
+        view.update_in(&mut visual, |this, window, cx| {
+            let opener = this.add_server_focus.clone();
+            this.open_http_form(None, opener, window, cx);
+            let form = this.http_form.as_ref().unwrap();
+            form.name
+                .as_ref()
+                .unwrap()
+                .update(cx, |i, cx| i.set_value("a".repeat(81), window, cx));
+            form.address.update(cx, |i, cx| {
+                i.set_value("https://api.example.invalid/v1", window, cx)
+            });
+            form.model
+                .update(cx, |i, cx| i.set_value("synthetic-chat", window, cx));
+            this.save_http_form(window, cx);
+            assert!(this.http_form.is_some(), "oversized name keeps dialog open");
+
+            let form = this.http_form.as_ref().unwrap();
+            form.name
+                .as_ref()
+                .unwrap()
+                .update(cx, |i, cx| i.set_value("Cloud API", window, cx));
+            form.key
+                .update(cx, |i, cx| i.set_value("sk-synthetic-secret", window, cx));
+            this.save_http_form(window, cx);
+            assert!(this.http_form.is_none());
+        });
+        cx.run_until_parked();
+        {
+            let calls = log.lock().unwrap();
+            assert!(calls.iter().any(|(a, s)| {
+                a.iter().any(|x| x == "add")
+                    && a.iter().any(|x| x == "--name=Cloud API")
+                    && !a.iter().any(|x| x.contains("sk-synthetic-secret"))
+                    && s.is_none()
+            }));
+            assert!(calls.iter().any(|(a, s)| {
+                a.iter().any(|x| x == "set-key")
+                    && a.iter().any(|x| x == added_id)
+                    && a.iter().any(|x| x == "https://api.example.invalid")
+                    && s.as_deref() == Some("sk-synthetic-secret")
+                    && !a.iter().any(|x| x.contains("sk-synthetic-secret"))
+            }));
+        }
+
+        // Removing a custom server runs `providers remove <id>` and removes the row.
+        view.update_in(&mut visual, |this, _, cx| {
+            this.run(ProviderOp::Remove, custom_id.into(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(!this.rows.iter().any(|r| r.id == custom_id));
+            assert_eq!(
+                this.result("", ProviderControl::Key),
+                Some(Ok(i18n::t_in(
+                    Locale::EnUs,
+                    Key::SettingsProvidersRemovedOk
+                )
+                .into()))
+            );
+        });
     }
 }

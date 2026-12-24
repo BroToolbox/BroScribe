@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use broscribe_core::config::{Config, is_custom_http_provider_id, normalize_provider_name};
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +213,10 @@ pub struct ProviderEntry {
     /// HTTP providers use the response's `model` and take no key.
     #[serde(default)]
     pub reported_model: Option<ReportedModel>,
+
+    /// User-added HTTP provider in `config.toml`; skipped when `false` to preserve approval fingerprints.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 impl ProviderEntry {
@@ -408,14 +413,37 @@ impl ProviderRegistry {
         }
     }
 
-    /// Built-in providers with `[[provider]]` entries of `<data_dir>/models.toml` applied.
+    /// Built-in providers with `<data_dir>/models.toml` and custom HTTP providers of `<data_dir>/config.toml`.
     pub fn load(data_dir: &Path) -> Result<Self> {
+        Self::load_with_config(data_dir, &Config::load(data_dir)?)
+    }
+
+    pub fn load_with_config(data_dir: &Path, config: &Config) -> Result<Self> {
         let mut reg = Self::builtin()?;
+        let template = reg.get("openai-http").cloned();
         let path = data_dir.join(USER_REGISTRY_FILE);
         match std::fs::read_to_string(&path) {
             Ok(text) => reg.merge(Self::parse(&text, &path.display().to_string())?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io_at(&path, e)),
+        }
+        let Some(tpl) = template else {
+            return Ok(reg);
+        };
+        for (id, pc) in &config.providers {
+            if !is_custom_http_provider_id(id) || reg.get(id).is_some() {
+                continue;
+            }
+            let label = pc
+                .name
+                .as_deref()
+                .and_then(|s| normalize_provider_name(s).ok().flatten());
+            reg.providers.push(ProviderEntry {
+                id: id.clone(),
+                name: label.map_or_else(|| tpl.name.clone(), str::to_owned),
+                custom: true,
+                ..tpl.clone()
+            });
         }
         Ok(reg)
     }
@@ -704,5 +732,82 @@ endpoint = "chat/completions"
         for text in &bad {
             assert!(ProviderRegistry::parse(text, "t").is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn builtin_fingerprint_omits_custom_and_load_merges_custom_http_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let builtin = ProviderRegistry::builtin().unwrap();
+        // Existing built-in entries must not serialize `"custom"` so automatic-summary approvals stay valid on upgrade.
+        for entry in &builtin.providers {
+            assert!(!entry.custom, "{}", entry.id);
+            let encoded = serde_json::to_string(entry).unwrap();
+            assert!(!encoded.contains("\"custom\""), "{}: {encoded}", entry.id);
+        }
+        // User models.toml cannot mark an entry as removable (`custom` is ignored on deserialize),
+        // and overriding `openai-http` must not alter the template cloned for config-stored custom servers.
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            r#"
+[[provider]]
+id = "openai-http"
+name = "Overridden Builtin"
+vendor = "Someone Else"
+runtime = "openai-compatible-http"
+endpoint = "custom/path"
+custom = true
+"#,
+        )
+        .unwrap();
+        let custom_id = "openai-http-0123456789ab";
+        let unnamed_id = "openai-http-abcdef012345";
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            custom_id.into(),
+            broscribe_core::config::ProviderConfig {
+                name: Some("  Local Ollama  ".into()),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("llama3.2".into()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            unnamed_id.into(),
+            broscribe_core::config::ProviderConfig::default(),
+        );
+        // Orphaned or non-hex IDs must never be synthesized into HTTP providers.
+        cfg.providers.insert(
+            "agy-cli".into(),
+            broscribe_core::config::ProviderConfig::default(),
+        );
+        cfg.providers.insert(
+            "openai-http-nothex".into(),
+            broscribe_core::config::ProviderConfig::default(),
+        );
+        cfg.save(dir.path()).unwrap();
+
+        let reg = ProviderRegistry::load(dir.path()).unwrap();
+        assert!(!reg.require("openai-http").unwrap().custom);
+        assert!(reg.get("agy-cli").is_none());
+        assert!(reg.get("openai-http-nothex").is_none());
+
+        let ollama = reg.require(custom_id).unwrap();
+        assert!(ollama.custom);
+        assert_eq!(ollama.name, "Local Ollama");
+        assert_eq!(ollama.runtime, ProviderRuntime::OpenaiCompatibleHttp);
+        assert_eq!(ollama.purpose, ProviderPurpose::Llm);
+        assert_eq!(ollama.endpoint.as_deref(), Some("chat/completions"));
+        assert_eq!(
+            ollama.models.as_ref().map(|m| m.format),
+            Some(ModelListFormat::OpenaiModels)
+        );
+        assert_eq!(
+            ollama.vendor,
+            builtin.require("openai-http").unwrap().vendor
+        );
+
+        let unnamed = reg.require(unnamed_id).unwrap();
+        assert!(unnamed.custom);
+        assert_eq!(unnamed.name, builtin.require("openai-http").unwrap().name);
     }
 }

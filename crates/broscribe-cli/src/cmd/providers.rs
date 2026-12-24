@@ -12,14 +12,18 @@ use std::io::{IsTerminal, Read};
 use std::panic::resume_unwind;
 use std::time::{Duration, Instant};
 
-use broscribe_core::config::{Config, ProviderConfig};
+use broscribe_core::config::{
+    Config, ProviderConfig, is_custom_http_provider_id, new_custom_http_provider_id,
+    normalize_provider_name, validate_model_name,
+};
 use broscribe_core::index::Index;
+use broscribe_core::provider_address::validate_provider_address;
 use broscribe_core::{Error, Result, SpeakerId, schema};
 use broscribe_models::llm::detect::detect;
 use broscribe_models::llm::{
     ModelSource, ProviderEntry, ProviderPurpose, ProviderRegistry, ProviderRuntime, ReplyContext,
     Verdict, api_key_secret, check_enrichment, enrichment_schema, list_models_scoped,
-    open_provider,
+    normalized_origin, open_provider,
 };
 use broscribe_models::outbound::{OutboundProvider, RequestScope, Selection};
 use broscribe_models::text_embedding::HttpEmbedder;
@@ -63,7 +67,7 @@ fn runtime_str(r: ProviderRuntime) -> &'static str {
 
 pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
-    let reg = registry(ctx)?;
+    let reg = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
     let search = &ctx.deps.agents.search;
     let execution = &ctx.deps.execution;
     // Detection runs only `--version` / `--help`; nothing is sent. The CLIs are
@@ -130,6 +134,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
             "detection": detection,
             "consent_text": e.consent_text(),
             "has_key": has_key,
+            "custom": e.custom,
         }));
     }
     ctx.emit(json!({ "providers": rows }), |out| {
@@ -166,19 +171,125 @@ pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
     })
 }
 
+fn parse_http_target(address: &str, model: &str) -> Result<(String, String)> {
+    let (a, m) = (address.trim().trim_end_matches('/'), model.trim());
+    validate_provider_address(a)?;
+    validate_model_name(m)?;
+    Ok((a.to_owned(), m.to_owned()))
+}
+
+pub(super) fn add(
+    ctx: &mut Ctx<'_>,
+    name: Option<&str>,
+    base_url: Option<&str>,
+    model: Option<&str>,
+) -> Result<()> {
+    let name = name
+        .map(normalize_provider_name)
+        .transpose()?
+        .flatten()
+        .map(str::to_owned);
+    let (address, model) = match (base_url, model) {
+        (Some(a), Some(m)) => {
+            let (a, m) = parse_http_target(a, m)?;
+            (Some(a), Some(m))
+        }
+        (None, None) => (None, None),
+        _ => {
+            return Err(Error::InvalidInput(
+                "Pass --base-url and --model together.".into(),
+            ));
+        }
+    };
+    let builtin = ProviderRegistry::builtin()?;
+    let (_, id) = Config::update(ctx.data_dir(), |config| {
+        ctx.check_request_cancelled()?;
+        let reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
+        let id = std::iter::repeat_with(new_custom_http_provider_id)
+            .find(|id| {
+                !config.providers.contains_key(id)
+                    && reg.get(id).is_none()
+                    && !config.profile.llm.contains(id)
+            })
+            .expect("infinite random IDs");
+        config.providers.insert(
+            id.clone(),
+            ProviderConfig {
+                name: name.clone(),
+                base_url: address.clone(),
+                model: model.clone(),
+                ..Default::default()
+            },
+        );
+        Ok(id)
+    })?;
+    let shown = name
+        .as_deref()
+        .unwrap_or(&builtin.require("openai-http")?.name);
+    ctx.emit(
+        json!({"id": id, "name": shown, "base_url": address, "model": model, "enabled": false}),
+        |out| writeln!(out, "Added provider {id} ({shown})."),
+    )
+}
+
+pub(super) fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+    let secrets = &ctx.deps.secrets;
+    let (_, (key_deleted, unload)) = Config::update(ctx.data_dir(), |config| {
+        ctx.check_request_cancelled()?;
+        let reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
+        let entry = reg.require(id)?;
+        if !entry.custom {
+            return Err(Error::InvalidInput(format!(
+                "provider {id} cannot be removed"
+            )));
+        }
+        let unload = dictation_consented(config, entry);
+        let other_consented_llm = reg.providers.iter().any(|e| {
+            e.id != id
+                && e.purpose == ProviderPurpose::Llm
+                && config
+                    .provider(&e.id)
+                    .is_some_and(ProviderConfig::is_consented)
+        });
+        let deleted = delete_stored_key(secrets.as_ref(), id)?;
+        config.providers.remove(id);
+        // Never empty `profile.llm` while another LLM provider is consented:
+        // an empty list means every consented provider and would silently
+        // widen automatic summaries and dictation to excluded providers.
+        let remaining: Vec<String> = config
+            .profile
+            .llm
+            .iter()
+            .filter(|other| other.as_str() != id)
+            .cloned()
+            .collect();
+        if !remaining.is_empty() || !other_consented_llm {
+            config.profile.llm = remaining;
+        }
+        Ok((deleted, unload))
+    })?;
+    if unload {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
+    ctx.emit(
+        json!({"id": id, "removed": true, "key_deleted": key_deleted}),
+        |out| writeln!(out, "Removed provider {id}."),
+    )
+}
+
 pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str) -> Result<()> {
-    use broscribe_core::provider_address::validate_provider_address;
-    use broscribe_models::llm::normalized_origin;
     let registry = registry(ctx)?;
     let entry = http_provider(&registry, id)?;
-    let address = address.trim().trim_end_matches('/');
-    let model = model.trim();
-    validate_provider_address(address)?;
-    broscribe_core::config::validate_model_name(model)?;
-    let origin = normalized_origin(address)?;
+    let (address, model) = parse_http_target(address, model)?;
+    let origin = normalized_origin(&address)?;
     let secrets = &ctx.deps.secrets;
     let (config, invalidate) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
+        if entry.custom && !config.providers.contains_key(id) {
+            return Err(Error::NotFound(format!(
+                "provider {id} is not in the registry"
+            )));
+        }
         let provider = config.providers.entry(id.to_owned()).or_default();
         let previous = provider.clone();
         if provider
@@ -198,8 +309,8 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
             provider.consented_at = None;
             provider.word_list = false;
         }
-        provider.base_url = Some(address.to_owned());
-        provider.model = Some(model.to_owned());
+        provider.base_url = Some(address.clone());
+        provider.model = Some(model.clone());
         Ok(previous.is_consented() && previous != *provider)
     })?;
     if invalidate && can_use_for_dictation(&config, entry) {
@@ -232,6 +343,11 @@ pub(super) fn set_model(ctx: &mut Ctx<'_>, id: &str, model: Option<&str>) -> Res
     };
     Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
+        if entry.custom && !config.providers.contains_key(id) {
+            return Err(Error::NotFound(format!(
+                "provider {id} is not in the registry"
+            )));
+        }
         match entry.runtime {
             ProviderRuntime::OpenaiCompatibleHttp => {
                 http_origin(config, id)?;
@@ -256,10 +372,10 @@ pub(super) fn set_model(ctx: &mut Ctx<'_>, id: &str, model: Option<&str>) -> Res
 }
 
 pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
-    let registry = registry(ctx)?;
-    registry.require(id)?.require_llm()?;
     let (config, changed) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
+        let registry = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
+        registry.require(id)?.require_llm()?;
         broscribe_pipeline::enrich::llm_provider_ids(config, &registry, Some(id))?;
         let previous = config.profile.llm.clone();
         if config.profile.llm.is_empty()
@@ -267,7 +383,9 @@ pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         {
             config.profile.llm = ids;
         }
-        config.profile.llm.retain(|other| other != id);
+        config.profile.llm.retain(|other| {
+            other != id && !(is_custom_http_provider_id(other) && registry.get(other).is_none())
+        });
         config.profile.llm.insert(0, id.to_owned());
         Ok(config.profile.llm != previous)
     })?;
@@ -282,6 +400,22 @@ pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
 fn can_use_for_dictation(config: &Config, entry: &ProviderEntry) -> bool {
     entry.purpose == ProviderPurpose::Llm
         && (config.profile.llm.is_empty() || config.profile.llm.contains(&entry.id))
+}
+
+fn dictation_consented(config: &Config, entry: &ProviderEntry) -> bool {
+    config
+        .provider(&entry.id)
+        .is_some_and(ProviderConfig::is_consented)
+        && can_use_for_dictation(config, entry)
+}
+
+fn delete_stored_key(secrets: &dyn broscribe_platform::SecretStore, id: &str) -> Result<bool> {
+    let account = api_key_secret(id);
+    let exists = secrets.get(&account)?.is_some();
+    if exists {
+        secrets.delete(&account)?;
+    }
+    Ok(exists)
 }
 
 /// Enables `id` with recorded consent, keeping an earlier consent time;
@@ -335,12 +469,13 @@ pub(super) fn enable(
             "the provider server changed; review its consent again".into(),
         ));
     }
-    let mut consent = entry.consent_text();
-    if expected_consent.is_some_and(|shown| shown != consent) {
+    let initial_consent = entry.consent_text();
+    if expected_consent.is_some_and(|shown| shown != initial_consent) {
         return Err(Error::ConsentRequired(
             "what the provider receives changed; review its consent again".into(),
         ));
     }
+    let mut consent = initial_consent.clone();
     if let Some(origin) = &consent_origin {
         consent.push_str(&format!(" Server: {origin}."));
     }
@@ -360,10 +495,17 @@ pub(super) fn enable(
     }
     let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
+        let current_reg = ProviderRegistry::load_with_config(ctx.data_dir(), c)?;
+        let current_entry = current_reg.require(id)?;
         if let Some(origin) = &consent_origin {
             check_http_origin(c, id, origin)?;
         }
-        Ok(grant_consent(c, id, entry.purpose))
+        if current_entry.consent_text() != initial_consent {
+            return Err(Error::ConsentRequired(
+                "what the provider receives changed; review its consent again".into(),
+            ));
+        }
+        Ok(grant_consent(c, id, current_entry.purpose))
     })?;
     if changed && can_use_for_dictation(&config, entry) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
@@ -395,20 +537,21 @@ pub(super) fn enable(
 }
 
 pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
-    let registry = registry(ctx)?;
-    let entry = registry.get(id);
-    let (config, changed) = Config::update(ctx.data_dir(), |c| {
+    let (_, unload) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
+        let reg = ProviderRegistry::load_with_config(ctx.data_dir(), c)?;
+        let entry = reg.get(id);
         // Consent can outlive its provider: then its whole entry goes.
         if entry.is_none() {
             return match c.providers.remove(id) {
-                Some(_) => Ok(true),
-                None => registry.require(id).map(|_| false),
+                Some(_) => Ok(false),
+                None => reg.require(id).map(|_| false),
             };
         }
-        Ok(withdraw_consent(c, id))
+        let changed = withdraw_consent(c, id);
+        Ok(changed && entry.is_some_and(|e| can_use_for_dictation(c, e)))
     })?;
-    if changed && entry.is_some_and(|entry| can_use_for_dictation(&config, entry)) {
+    if unload {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
     }
     ctx.emit(json!({ "id": id, "enabled": false }), |out| {
@@ -524,9 +667,7 @@ fn set_key_from(
         check_http_origin(current, id, &origin)?;
         ctx.deps.secrets.set(&api_key_secret(id), &key)
     })?;
-    if can_use_for_dictation(&config, entry)
-        && config.provider(id).is_some_and(|p| p.is_consented())
-    {
+    if dictation_consented(&config, entry) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
     }
     ctx.emit(json!({ "provider": id, "stored": true }), |out| {
@@ -538,16 +679,9 @@ fn set_key_from(
 pub(super) fn delete_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
     let entry = http_provider(&registry, id)?;
-    let account = api_key_secret(id);
-    let deleted = ctx.deps.secrets.get(&account)?.is_some();
-    if deleted {
-        ctx.deps.secrets.delete(&account)?;
-        let config = ctx.config()?;
-        if can_use_for_dictation(&config, entry)
-            && config.provider(id).is_some_and(|p| p.is_consented())
-        {
-            super::dictate::unload_for_model_change(ctx.data_dir())?;
-        }
+    let deleted = delete_stored_key(ctx.deps.secrets.as_ref(), id)?;
+    if deleted && dictation_consented(&ctx.config()?, entry) {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
     }
     ctx.emit(json!({ "provider": id, "deleted": deleted }), |out| {
         if deleted {
@@ -565,7 +699,7 @@ pub(super) fn delete_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
 /// reply that can't be used fails as `inference`.
 pub(super) fn test(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let config = ctx.config()?;
-    let reg = registry(ctx)?;
+    let reg = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
     let entry = reg.require(id)?;
     let pc = config
         .provider(id)
@@ -681,7 +815,7 @@ pub(super) fn test(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
 /// from the library index only.
 pub(super) fn models(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let config = ctx.config()?;
-    let reg = registry(ctx)?;
+    let reg = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
     let entry = reg.require(id)?;
     entry.require_llm()?;
     let pc = config
@@ -1274,5 +1408,255 @@ mod tests {
             serde_json::from_str::<Value>(&output).unwrap(),
             json!({ "provider": "openai-http", "stored": true })
         );
+    }
+
+    struct FailingSecretStore;
+    impl SecretStore for FailingSecretStore {
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            Err(Error::Internal("keychain locked".into()))
+        }
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Err(Error::Internal("keychain locked".into()))
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Err(Error::Internal("keychain locked".into()))
+        }
+    }
+
+    #[test]
+    fn add_list_enable_and_remove_custom_http_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let deps = deps(tmp.path(), secrets.clone());
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+
+        // Invalid inputs are refused without writing config.
+        for bad in [
+            &["providers", "add", "--name", "bad\nline"][..],
+            &[
+                "providers",
+                "add",
+                "--base-url",
+                "http://127.0.0.1:11434/v1",
+            ],
+            &[
+                "providers",
+                "add",
+                "--base-url",
+                "http://remote.example.invalid/v1",
+                "--model",
+                "m",
+            ],
+            &[
+                "providers",
+                "add",
+                "--base-url",
+                "https://api.example.invalid/v1",
+                "--model",
+                "-bad",
+            ],
+        ] {
+            assert_ne!(run_json(&deps, bad).0, 0, "{bad:?}");
+        }
+
+        // Add two OpenAI-compatible servers: local Ollama and cloud OpenRouter.
+        let (code, ollama_out) = run_json(
+            &deps,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Local Ollama",
+                "--base-url",
+                "http://127.0.0.1:11434/v1/",
+                "--model",
+                "llama3.2",
+            ],
+        );
+        assert_eq!(code, 0, "{ollama_out}");
+        let ollama_id = ollama_out["id"].as_str().unwrap().to_owned();
+        assert!(broscribe_core::config::is_custom_http_provider_id(
+            &ollama_id
+        ));
+        assert_eq!(ollama_out["name"], "Local Ollama");
+        assert_eq!(ollama_out["base_url"], "http://127.0.0.1:11434/v1");
+        assert_eq!(ollama_out["enabled"], false);
+
+        let (code, cloud_out) = run_json(
+            &deps,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Cloud API",
+                "--base-url",
+                "https://api.example.invalid/v1",
+                "--model",
+                "synthetic-chat",
+            ],
+        );
+        assert_eq!(code, 0, "{cloud_out}");
+        let cloud_id = cloud_out["id"].as_str().unwrap().to_owned();
+        assert_ne!(ollama_id, cloud_id);
+
+        // Both appear in `providers list` with custom=true, distinct origins, and consent text.
+        let (code, listed) = run_json(&deps, &["providers", "list"]);
+        assert_eq!(code, 0);
+        let rows = listed["providers"].as_array().unwrap();
+        let find_row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!(find_row("openai-http")["custom"], false);
+        let cloud_row = find_row(&cloud_id);
+        assert_eq!(cloud_row["custom"], true);
+        assert_eq!(cloud_row["name"], "Cloud API");
+        assert_eq!(cloud_row["location"], "cloud");
+        assert_eq!(cloud_row["origin"], "https://api.example.invalid");
+        assert_eq!(find_row(&ollama_id)["location"], "local");
+
+        // Store key pinned to origin, verify --expect-consent mismatch refusal, then enable + prefer.
+        set_key_json_with_origin(
+            &deps,
+            &cloud_id,
+            Some("https://api.example.invalid"),
+            &format!("{KEY}\n"),
+            false,
+        )
+        .0
+        .unwrap();
+        assert_ne!(
+            run_json(
+                &deps,
+                &[
+                    "providers",
+                    "enable",
+                    &cloud_id,
+                    "--accept",
+                    "--expect-origin",
+                    "https://api.example.invalid",
+                    "--expect-consent",
+                    "wrong text",
+                ]
+            )
+            .0,
+            0
+        );
+        let consent = cloud_row["consent_text"].as_str().unwrap();
+        let (code, _) = run_json(
+            &deps,
+            &[
+                "providers",
+                "enable",
+                &cloud_id,
+                "--accept",
+                "--expect-origin",
+                "https://api.example.invalid",
+                "--expect-consent",
+                consent,
+            ],
+        );
+        assert_eq!(code, 0);
+        assert!(
+            Config::load(&data)
+                .unwrap()
+                .provider(&cloud_id)
+                .unwrap()
+                .word_list
+        );
+        assert_eq!(run_json(&deps, &["providers", "prefer", &cloud_id]).0, 0);
+        assert_eq!(
+            Config::load(&data).unwrap().profile.llm,
+            vec![cloud_id.clone()]
+        );
+
+        // Built-in and models.toml entries cannot be removed.
+        assert_ne!(
+            run_json(&deps, &["providers", "remove", "openai-http"]).0,
+            0
+        );
+        assert_ne!(run_json(&deps, &["providers", "remove", "claude-cli"]).0, 0);
+        std::fs::write(
+            data.join("models.toml"),
+            "[[provider]]\nid = \"from-toml\"\nname = \"From TOML\"\nvendor = \"V\"\nruntime = \"openai-compatible-http\"\nendpoint = \"chat/completions\"\n",
+        )
+        .unwrap();
+        assert_ne!(run_json(&deps, &["providers", "remove", "from-toml"]).0, 0);
+
+        // If SecretStore fails during removal, config keeps the provider so no secret is stranded.
+        let mut locked_deps = self::deps(tmp.path(), secrets.clone());
+        locked_deps.secrets = Arc::new(FailingSecretStore);
+        assert_ne!(
+            run_json(&locked_deps, &["providers", "remove", &cloud_id]).0,
+            0
+        );
+        assert!(Config::load(&data).unwrap().provider(&cloud_id).is_some());
+
+        // Removing the custom provider cleans up its SecretStore key, config entry, and profile.llm.
+        let (code, rm) = run_json(&deps, &["providers", "remove", &cloud_id]);
+        assert_eq!(code, 0, "{rm}");
+        assert_eq!(
+            rm,
+            json!({"id": cloud_id, "removed": true, "key_deleted": true})
+        );
+        assert!(secrets.get(&api_key_secret(&cloud_id)).unwrap().is_none());
+        let after = Config::load(&data).unwrap();
+        assert!(after.provider(&cloud_id).is_none());
+        assert!(!after.profile.llm.contains(&cloud_id));
+        // Ollama remains untouched.
+        assert!(after.provider(&ollama_id).is_some());
+
+        // Removing again or configuring the removed custom ID fails cleanly without resurrecting it.
+        assert_ne!(run_json(&deps, &["providers", "remove", &cloud_id]).0, 0);
+        assert_ne!(
+            run_json(
+                &deps,
+                &[
+                    "providers",
+                    "configure",
+                    &cloud_id,
+                    "--base-url",
+                    "https://api.example.invalid/v1",
+                    "--model",
+                    "m",
+                ]
+            )
+            .0,
+            0
+        );
+        assert!(Config::load(&data).unwrap().provider(&cloud_id).is_none());
+
+        // Re-adding a server with the same name gets a fresh random ID.
+        let (code, readded) = run_json(&deps, &["providers", "add", "--name", "Cloud API"]);
+        assert_eq!(code, 0);
+        assert_ne!(readded["id"].as_str().unwrap(), cloud_id);
+
+        // Removing the sole provider in `profile.llm` must not silently widen automatic
+        // summaries to another consented provider that was excluded from `profile.llm`.
+        assert_eq!(
+            run_json(&deps, &["providers", "enable", &ollama_id, "--accept"]).0,
+            0
+        );
+        assert_eq!(run_json(&deps, &["providers", "prefer", &ollama_id]).0, 0);
+        assert_eq!(
+            run_json(&deps, &["providers", "enable", "claude-cli", "--accept"]).0,
+            0
+        );
+        assert_eq!(run_json(&deps, &["providers", "remove", &ollama_id]).0, 0);
+        let guarded = Config::load(&data).unwrap();
+        let guarded_reg = ProviderRegistry::load_with_config(&data, &guarded).unwrap();
+        assert!(
+            broscribe_pipeline::enrich::llm_provider_ids(&guarded, &guarded_reg, None).is_err(),
+            "excluded claude-cli must not become an automatic summary provider"
+        );
+        assert_eq!(
+            broscribe_pipeline::enrich::llm_provider_ids(
+                &guarded,
+                &guarded_reg,
+                Some("claude-cli")
+            )
+            .unwrap(),
+            vec!["claude-cli"]
+        );
+        // Explicitly preferring claude-cli cleans out the removed custom ID.
+        assert_eq!(run_json(&deps, &["providers", "prefer", "claude-cli"]).0, 0);
+        assert_eq!(Config::load(&data).unwrap().profile.llm, vec!["claude-cli"]);
     }
 }

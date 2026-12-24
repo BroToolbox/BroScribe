@@ -1098,6 +1098,9 @@ pub struct ProviderConfig {
     /// consents: such a provider never receives the list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub word_list: bool,
+    /// Optional label for an OpenAI-compatible server added by the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ProviderConfig {
@@ -1205,6 +1208,26 @@ impl ProviderConsent {
         crate::schema::sha256_json(value)
             .map_err(|_| Error::Internal("could not encode provider consent".into()))
     }
+}
+
+pub fn is_custom_http_provider_id(id: &str) -> bool {
+    id.strip_prefix("openai-http-")
+        .is_some_and(|h| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+pub fn new_custom_http_provider_id() -> String {
+    let n = rand::random::<u64>() & 0xffff_ffff_ffff;
+    format!("openai-http-{n:012x}")
+}
+
+/// Optional custom provider label (`None` when blank; one line, ≤ 80 chars).
+pub fn normalize_provider_name(name: &str) -> Result<Option<&str>> {
+    let err =
+        || Error::InvalidInput("Provider name must be one line of at most 80 characters.".into());
+    let Some(t) = Config::hotword_text(name).map_err(|_| err())? else {
+        return Ok(None);
+    };
+    (t.chars().count() <= 80).then_some(Some(t)).ok_or_else(err)
 }
 
 /// Checks that `id` is usable as a model folder name: a single path

@@ -165,7 +165,9 @@ fn check_command(command: &Command) -> Result<()> {
                     | TemplatesCmd::Run { .. }
             }
             | Command::Providers {
-                action: ProvidersCmd::Enable { .. }
+                action: ProvidersCmd::Add { .. }
+                    | ProvidersCmd::Remove { .. }
+                    | ProvidersCmd::Enable { .. }
                     | ProvidersCmd::SetKey { .. }
                     | ProvidersCmd::DeleteKey { .. }
             }
@@ -551,6 +553,8 @@ mod tests {
             ],
             &["models", "pull", "synthetic", "--allow-unverified-license"],
             &["models", "remove", "synthetic", "--yes"],
+            &["providers", "add", "--name", "Synthetic"],
+            &["providers", "remove", "openai-http-0123456789ab"],
         ] {
             let crate::cli::Parsed::Run(cli) = crate::cli::parse(
                 ["broscribe"]

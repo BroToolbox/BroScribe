@@ -251,7 +251,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             // Fails when nobody can say who receives them; the inner result
             // is an error when that is nobody.
             let resolve = |config: &Config| {
-                let registry = ProviderRegistry::load(ctx.data_dir())?;
+                let registry = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
                 Ok::<_, Error>(llm_confirmation(config, &registry, None).and_then(
                     |(names, token)| Ok((names, token, recorded_recipients(config, &registry)?)),
                 ))
