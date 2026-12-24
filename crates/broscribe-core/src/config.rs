@@ -1101,6 +1101,9 @@ pub struct ProviderConfig {
     /// Optional label for an OpenAI-compatible server added by the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// True only for OpenAI-compatible HTTP providers created by `providers add`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 impl ProviderConfig {
@@ -1215,9 +1218,17 @@ pub fn is_custom_http_provider_id(id: &str) -> bool {
         .is_some_and(|h| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-pub fn new_custom_http_provider_id() -> String {
-    let n = rand::random::<u64>() & 0xffff_ffff_ffff;
-    format!("openai-http-{n:012x}")
+/// Allocates a chronological 48-bit millisecond custom HTTP provider ID
+/// (`openai-http-<12 hex>`), advancing by `+1 ms` while `taken` reports a collision.
+pub fn next_custom_http_provider_id(mut taken: impl FnMut(&str) -> bool) -> String {
+    let mut ms = (crate::schema::now().timestamp_millis().max(0) as u64) & 0xffff_ffff_ffff;
+    loop {
+        let id = format!("openai-http-{ms:012x}");
+        if !taken(&id) {
+            return id;
+        }
+        ms = ms.wrapping_add(1) & 0xffff_ffff_ffff;
+    }
 }
 
 /// Optional custom provider label (`None` when blank; one line, ≤ 80 chars).

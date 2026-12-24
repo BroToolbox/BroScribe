@@ -247,7 +247,7 @@ pub fn run_template_interactive(
     let what = format!("template {template_id} of {meeting_id}");
     let ran = claim_and_run(env, &job, None, TEMPLATE_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
-        let registry = ProviderRegistry::load(data_dir)?;
+        let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
         let template = templates::get(data_dir, &input.template_id)?;
         run_with_providers(
             env,
@@ -284,7 +284,7 @@ pub fn run_template_job(
 ) -> Result<QueuedRun<TemplateOutcome>> {
     let input = parse_job_input(input)?;
     let config = Config::load(data_dir)?;
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     let auto = if input.auto {
         let meeting = env.lib.load_meeting(&input.meeting_id)?;
         if !meeting.import_kind.is_meeting() {
@@ -740,7 +740,7 @@ pub(crate) fn queue_auto_templates_bound(
         return Ok(Vec::new());
     }
     let meeting = lib.load_meeting(meeting_id)?;
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     if !meeting.import_kind.is_meeting() || !auto_enrich_applies(&config, &registry, meeting.source)
     {
         return Ok(Vec::new());

@@ -1130,11 +1130,15 @@ impl AppState {
             && !config.notifications.show_meeting_title;
         if self.config.providers != config.providers {
             self.providers_revision += 1;
-            fn custom_entries(c: &Config) -> impl Iterator<Item = (&String, Option<&str>)> {
+            fn custom_entries(
+                c: &Config,
+            ) -> impl Iterator<Item = (&String, Option<&str>, Option<&str>)> {
                 c.providers
                     .iter()
-                    .filter(|(id, _)| broscribe_core::config::is_custom_http_provider_id(id))
-                    .map(|(id, pc)| (id, pc.name.as_deref()))
+                    .filter(|(id, pc)| {
+                        pc.custom && broscribe_core::config::is_custom_http_provider_id(id)
+                    })
+                    .map(|(id, pc)| (id, pc.name.as_deref(), pc.base_url.as_deref()))
             }
             if custom_entries(&self.config).ne(custom_entries(&config)) {
                 self.provider_key_revision += 1;
@@ -2181,8 +2185,19 @@ impl AppState {
         provider: &str,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.invalidate_model_lists_for_provider_if(provider, true, cx)
+    }
+
+    pub fn invalidate_model_lists_for_provider_if(
+        &mut self,
+        provider: &str,
+        bump_key_revision: bool,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let rev = self.model_lists.invalidate_provider(provider);
-        self.provider_key_revision += 1;
+        if bump_key_revision {
+            self.provider_key_revision += 1;
+        }
         cx.notify();
         rev
     }

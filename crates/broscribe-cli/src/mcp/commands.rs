@@ -553,7 +553,16 @@ mod tests {
             ],
             &["models", "pull", "synthetic", "--allow-unverified-license"],
             &["models", "remove", "synthetic", "--yes"],
-            &["providers", "add", "--name", "Synthetic"],
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Synthetic",
+                "--base-url",
+                "https://api.example.invalid/v1",
+                "--model",
+                "m",
+            ],
             &["providers", "remove", "openai-http-0123456789ab"],
         ] {
             let crate::cli::Parsed::Run(cli) = crate::cli::parse(

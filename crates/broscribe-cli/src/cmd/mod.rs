@@ -636,7 +636,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 name,
                 base_url,
                 model,
-            } => providers::add(ctx, name.as_deref(), base_url.as_deref(), model.as_deref()),
+            } => providers::add(ctx, name.as_deref(), &base_url, &model),
             ProvidersCmd::Remove { id } => providers::remove(ctx, &id),
             ProvidersCmd::Configure {
                 id,

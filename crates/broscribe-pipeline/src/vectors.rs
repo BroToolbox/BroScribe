@@ -66,7 +66,7 @@ pub fn search_destination(config: &Config, data_dir: &Path) -> Result<SearchDest
     if is_text_embedding_off(id) || Registry::load(data_dir)?.get(id).is_some() {
         return Ok(SearchDestination::local());
     }
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, config)?;
     Ok(registry
         .get(id)
         .filter(|entry| entry.purpose == ProviderPurpose::TextEmbedding)
@@ -222,7 +222,7 @@ pub fn text_model(
     if let Some(entry) = registry.get(id) {
         return local_text_model_from_entry(entry, data_dir);
     }
-    let providers = ProviderRegistry::load(data_dir)?;
+    let providers = ProviderRegistry::load_with_config(data_dir, config)?;
     let Some(entry) = providers.get(id) else {
         return Err(Error::InvalidInput(format!(
             "text_embedding {id} is neither a registry model nor a provider"

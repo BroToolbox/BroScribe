@@ -436,7 +436,7 @@ pub fn run_enrich_job(
 ) -> Result<QueuedRun<EnrichOutcome>> {
     let input = parse_job_input(input)?;
     let config = Config::load(data_dir)?;
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     let auto = if input.auto {
         let meeting = env.lib.load_meeting(&input.meeting_id)?;
         if !meeting.import_kind.is_meeting() {
@@ -837,7 +837,7 @@ pub fn automatic_confirmation(data_dir: &Path, source: Source) -> Result<Option<
     if !config.auto_enriches(source) {
         return Ok(None);
     }
-    let registry = ProviderRegistry::load(data_dir)?;
+    let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
     if !auto_enrich_applies(&config, &registry, source) {
         return Ok(None);
     }

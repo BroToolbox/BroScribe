@@ -157,14 +157,12 @@ pub fn llm_preview(
             destinations
                 .iter()
                 .map(|(entry, grant, _)| {
-                    // Nobody receives anything unnamed.
-                    let name = match entry.name.trim() {
-                        "" => &entry.id,
-                        name => name,
-                    };
+                    // Nobody receives anything unnamed; colliding custom servers
+                    // include a short ID suffix without exposing URL paths.
+                    let name = registry.display_name(config, &entry.id);
                     match grant.origin() {
                         Some(origin) => format!("{name} ({origin})"),
-                        None => name.to_owned(),
+                        None => name,
                     }
                 })
                 .collect()
@@ -1299,6 +1297,7 @@ pub(crate) mod tests {
         config.providers.insert(
             custom_id.into(),
             broscribe_core::config::ProviderConfig {
+                custom: true,
                 name: Some("Second Server".into()),
                 base_url: Some("https://api.example.invalid/v1".into()),
                 model: Some("synthetic-chat".into()),
@@ -1337,5 +1336,38 @@ pub(crate) mod tests {
             .check(Some("synthetic-chat"), AutoApproval::Manual, None)
             .unwrap_err();
         assert_eq!(err.code(), "consent_required");
+
+        // Two unnamed servers sharing an origin render distinct recipient labels
+        // without leaking URL path components.
+        let gw_a = "openai-http-000000111111";
+        let gw_b = "openai-http-000000222222";
+        for (id, path) in [(gw_a, "team-a"), (gw_b, "team-b")] {
+            config.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    enabled: true,
+                    consented_at: Some(broscribe_core::schema::now()),
+                    base_url: Some(format!("https://gateway.example/{path}/v1")),
+                    model: Some("m".into()),
+                    word_list: true,
+                    ..Default::default()
+                },
+            );
+        }
+        config.profile.llm = vec![gw_a.into(), gw_b.into()];
+        let reg_gw = ProviderRegistry::load_with_config(data, &config).unwrap();
+        let preview = llm_preview(&config, &reg_gw, None).unwrap();
+        assert_eq!(preview.label.len(), 2);
+        assert_ne!(preview.label[0], preview.label[1]);
+        assert!(
+            preview.label[0].contains("#111111")
+                && preview.label[0].contains("https://gateway.example")
+        );
+        assert!(
+            preview.label[1].contains("#222222")
+                && preview.label[1].contains("https://gateway.example")
+        );
+        assert!(!preview.label[0].contains("team-a") && !preview.label[1].contains("team-b"));
     }
 }

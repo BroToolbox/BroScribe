@@ -550,7 +550,7 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
     let deps = ctx.deps;
     // Pin the destination before a requested import begins.
     let requested_confirmation = if a.enrich {
-        let providers = ProviderRegistry::load(ctx.data_dir())?;
+        let providers = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
         Some(broscribe_pipeline::enrich::llm_confirmation(&config, &providers, None)?.1)
     } else {
         None
