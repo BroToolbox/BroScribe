@@ -29,6 +29,30 @@ mod query;
 
 pub use cmd::update::UpdateDeps;
 
+/// Every static top-level CLI command paired with its immediate subcommands
+/// (sorted, excluding clap's synthetic `"help"`). Used by `broscribe-app`
+/// tests to keep the failure log's operation allowlist aligned with the CLI.
+#[cfg(any(test, feature = "test-support"))]
+pub fn cli_operations() -> Vec<(String, Vec<String>)> {
+    use clap::CommandFactory as _;
+
+    let mut ops: Vec<(String, Vec<String>)> = cli::Cli::command()
+        .get_subcommands()
+        .filter(|cmd| cmd.get_name() != "help")
+        .map(|cmd| {
+            let mut subs: Vec<String> = cmd
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+                .map(|sub| sub.get_name().to_owned())
+                .collect();
+            subs.sort();
+            (cmd.get_name().to_owned(), subs)
+        })
+        .collect();
+    ops.sort_by(|a, b| a.0.cmp(&b.0));
+    ops
+}
+
 /// Everything a command needs from the outside world.
 pub struct Deps {
     pub paths: Box<dyn AppPaths>,
