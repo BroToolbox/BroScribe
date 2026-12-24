@@ -945,21 +945,26 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         remote.cache.events,
         &mut active.calendar_mark,
     );
+    let start = active.started_at.with_timezone(&chrono::Utc);
+    let matched =
+        write_result.map(|cache| matching_event(cache, start, now, active.app.as_deref()));
+    let event = matched.as_ref().ok().and_then(Option::as_ref);
+    let title = event
+        .and_then(|event| event.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    let mut publish = active.calendar_title != title;
+    active.calendar_title = title;
     // Invitees off: clear the live expected roster even if the journal copy
     // failed to write, while still attempting the snapshot for titles/hotwords.
-    let mut publish = false;
     if !invitees {
         if !active.expected_roster.is_empty() {
             active.expected_roster.clear();
             publish = true;
         }
-    } else if let Ok(cache) = &write_result {
-        let expected = expected_roster(
-            cache,
-            active.started_at.with_timezone(&chrono::Utc),
-            now,
-            active.app.as_deref(),
-        );
+    } else if matched.is_ok() {
+        let expected = event.map(expected_roster).unwrap_or_default();
         if active.expected_roster != expected {
             active.expected_roster = expected;
             publish = true;
@@ -969,24 +974,31 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
     if publish {
         shared.publish_state();
     }
-    write_result.map(|_| ())
+    matched.map(|_| ())
 }
 
-/// The invitees of the one calendar event a recording running from `start`
-/// to `now` matches, as the recording window lists them: expected names,
-/// never confirmations. Nobody when no single event matches.
-fn expected_roster(
-    cache: &broscribe_integrations::CalendarCache,
+/// The one calendar event a recording running from `start` to `now` matches.
+/// Only the overlap looks ahead, to the first 15 minutes: so far it favours a
+/// meeting that is just ending over the one about to start.
+fn matching_event(
+    mut cache: broscribe_integrations::CalendarCache,
     start: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     app: Option<&str>,
+) -> Option<broscribe_integrations::CalendarEvent> {
+    let quarter = chrono::TimeDelta::minutes(15);
+    cache.events.retain(|event| event.start <= now + quarter);
+    let events = cache
+        .match_recording(start, now.max(start + quarter), None, app)
+        .ok()??;
+    events.first().map(|event| (*event).clone())
+}
+
+/// The invitees of the event a recording matches, as the recording window
+/// lists them: expected names, never confirmations.
+fn expected_roster(
+    event: &broscribe_integrations::CalendarEvent,
 ) -> Vec<broscribe_readers::RosterMember> {
-    let Ok(Some(events)) = cache.match_recording(start, now.max(start), None, app) else {
-        return Vec::new();
-    };
-    let Some(event) = events.first() else {
-        return Vec::new();
-    };
     event
         .attendees
         .iter()
@@ -4797,10 +4809,13 @@ mod tests {
             ical_uid: None,
             occurrence_id: None,
         };
-        let cache = broscribe_integrations::CalendarCache {
-            events: vec![event.clone()],
+        let matched = |events: &[&broscribe_integrations::CalendarEvent], start, app| {
+            let events = events.iter().map(|event| (*event).clone()).collect();
+            let cache = broscribe_integrations::CalendarCache { events };
+            matching_event(cache, start, start + chrono::Duration::seconds(30), app)
         };
-        let roster = expected_roster(&cache, now - chrono::Duration::minutes(1), now, None);
+        let minutes = chrono::Duration::minutes;
+        let roster = expected_roster(&matched(&[&event], now, None).unwrap());
         let member = |name: &str, email: Option<&str>, is_self| broscribe_readers::RosterMember {
             name: name.into(),
             email: email.map(Into::into),
@@ -4815,17 +4830,29 @@ mod tests {
             ]
         );
         // A recording long after the event matches nothing.
-        let later = now + chrono::Duration::hours(3);
-        assert!(expected_roster(&cache, later, later, None).is_empty());
+        assert!(matched(&[&event], now + minutes(180), None).is_none());
+        let other =
+            |id: &str, start, length, app: Option<&str>| broscribe_integrations::CalendarEvent {
+                id: id.into(),
+                start,
+                end: start + minutes(length),
+                app: app.map(Into::into),
+                ..event.clone()
+            };
         // Two equally good events: no single invitee list.
-        let twin = broscribe_integrations::CalendarEvent {
-            id: "f".into(),
-            ..event
-        };
-        let tied = broscribe_integrations::CalendarCache {
-            events: vec![cache.events[0].clone(), twin],
-        };
-        assert!(expected_roster(&tied, now - chrono::Duration::minutes(1), now, None).is_empty());
+        let twin = other("twin", event.start, 65, None);
+        assert!(matched(&[&event, &twin], now, None).is_none());
+        // Joined a minute early, the next meeting is matched, not the one ending.
+        let next = other("next", event.end, 60, None);
+        let found = matched(&[&event, &next], event.end - minutes(1), None);
+        assert_eq!(found.unwrap().id, "next");
+        // One further off than 15 minutes is no match yet, alone or over a
+        // meeting that is on, whatever its app.
+        assert!(matched(&[&next], next.start - minutes(29), None).is_none());
+        let short = other("short", now, 20, None);
+        let later = other("later", now + minutes(25), 60, Some("zoom"));
+        let found = matched(&[&short, &later], now, Some("zoom"));
+        assert_eq!(found.unwrap().id, "short");
     }
 
     #[test]

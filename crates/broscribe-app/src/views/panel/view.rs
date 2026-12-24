@@ -400,6 +400,8 @@ impl RecordingPanel {
             details_focus: cx.focus_handle(),
             details_back_focus: cx.focus_handle(),
             last_shown_session: None,
+            old_notes: Vec::new(),
+            old_notes_copied: false,
             urgent_control: cx.focus_handle(),
             following_visible: true,
             start_refusal: None,
@@ -805,6 +807,7 @@ impl RecordingPanel {
 
     pub(crate) fn has_unsaved_edits(&self, cx: &App) -> bool {
         self.has_unsent_drafts(cx)
+            || !self.old_notes.is_empty()
             || self.titles.values().any(|editor| {
                 editor.input.read(cx).value().trim() != editor.seen.as_deref().unwrap_or("")
             })
@@ -880,6 +883,7 @@ impl RecordingPanel {
             });
         }
         self.reset_live_title(window, cx);
+        self.old_notes.clear();
         self.clear_unsent_drafts(window, cx);
     }
 
@@ -2027,7 +2031,14 @@ impl RecordingPanel {
             call,
             window,
             cx,
-            move |this, value, _, _, cx| {
+            move |this, value, _, window, cx| {
+                if value["status"] != "already_saved" {
+                    this.old_notes.retain(|(old, _)| *old != session);
+                    this.old_notes_copied = false;
+                    if this.last_shown_session.as_ref() == Some(&session) {
+                        this.clear_unsent_drafts(window, cx);
+                    }
+                }
                 let mut status = discard_outcome(&value);
                 if !this.library_link_is_current(library, cx) {
                     Self::remove_unverified_meeting_link(&mut status);
@@ -3147,6 +3158,13 @@ impl RecordingPanel {
             self.live_revision += 1;
             self.start_refusal = None;
             if let Some(session) = &active {
+                let note = self.drafts.note.read(cx).value().trim().to_owned();
+                if let Some(old) = self.last_shown_session.take()
+                    && !note.is_empty()
+                {
+                    self.old_notes.push((old, note));
+                    self.old_notes_copied = false;
+                }
                 self.drafts = DraftInputs::new(Some(session), window, cx);
                 self.picker = None;
                 self.watching_stop = None;

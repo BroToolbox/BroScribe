@@ -592,13 +592,7 @@ impl StatusItem for LinuxStatusItem {
     }
     /// The waveform glyph for `icon`; the title says the state in words.
     fn set_icon(&mut self, icon: StatusIcon) -> Result<()> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.icon == icon {
-                return Ok(());
-            }
-            state.icon = icon;
-        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).icon = icon;
         self.connection
             .emit_signal(
                 None::<&str>,
@@ -612,13 +606,10 @@ impl StatusItem for LinuxStatusItem {
     }
     fn set_badge_count(&mut self, n: usize) -> Result<()> {
         let needs_attention = n > 0;
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.needs_attention == needs_attention {
-                return Ok(());
-            }
-            state.needs_attention = needs_attention;
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .needs_attention = needs_attention;
         self.connection
             .emit_signal(
                 None::<&str>,

@@ -391,7 +391,7 @@ fn show_quit_prompt(
     let kind = match recording {
         None => QuitPromptKind::LibrarySwitchOnly,
         Some(recording) => QuitPromptKind::Recording {
-            title: recording.title.clone(),
+            title: recording.shown_title().map(str::to_owned),
             paused: recording.status == broscribe_ipc::RecordingStatus::Paused,
             library_switch,
         },

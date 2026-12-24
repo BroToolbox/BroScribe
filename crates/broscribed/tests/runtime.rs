@@ -875,6 +875,8 @@ async fn record_reader_launches_accessory_restarts_after_exit_and_publishes_obse
     );
     let d = daemon_with_accessory(tmp.path(), Some(accessory));
     d.set_reader_monitor(Arc::new(MeetingMic));
+    // A client that only looks (`daemon watch`) never stands in for the app.
+    let _watcher = d.watch();
     let result = d
         .handle(Request::new(Call::RecordStart(RecordStartParams {
             app: Some("teams".into()),
@@ -1737,6 +1739,7 @@ async fn app_show_reaches_each_subscriber_once_per_call_and_counts_them() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
     let show = || d.handle(Request::new(Call::AppShow));
+    let _watcher = d.watch();
     assert_eq!(
         show().await.outcome.unwrap(),
         serde_json::json!({ "subscribers": 0 })

@@ -80,8 +80,7 @@ pub(crate) fn new_incarnation(s: &Shared, active: &mut Active) -> u64 {
 /// stopped it after a failed snapshot or abandoned it without a word has
 /// forgotten it, so the announcement restarts it through `reader.attach`
 /// from the incarnation that is current now; a host running it ignores
-/// it. Opens the accessory host when a reader should run and no host is
-/// subscribed.
+/// it. Opens the accessory host when a reader should run and no app is open.
 pub(crate) fn tick(s: &Shared) {
     tick_at(s, Instant::now());
 }
@@ -89,6 +88,7 @@ pub(crate) fn tick(s: &Shared) {
 /// [`tick`] as of `now`: the one instant an announcement is measured
 /// against and stamped with.
 pub(crate) fn tick_at(s: &Shared, now: Instant) {
+    recover(s, now);
     let (started, changed, again) = lock(&s.session).as_mut().map_or((false, false, None), |a| {
         (
             matches!(event(a), Some(Event::StartReader { .. })),
@@ -102,7 +102,7 @@ pub(crate) fn tick_at(s: &Shared, now: Instant) {
     if changed {
         s.publish_state();
     }
-    if started && s.bus.subscriber_count() == 0 {
+    if started {
         s.launch_accessory();
     }
 }
@@ -147,26 +147,33 @@ fn recovery_may_be_needed(active: &Active, now: Instant) -> bool {
 /// runs on (the user's `detect.toml` when it loaded, else what detection
 /// fell back to), never a second, independent load of `detect.toml` that
 /// a broken file would make fail. Without a detector: the built-in rules.
-/// Called under the session mutex (session → detector → monitor order).
-pub(crate) fn resolve_for(s: &Shared, app: Option<&str>) -> Option<(String, u32)> {
+/// Locks in session → detector → monitor order.
+pub(crate) fn resolve_for(s: &Shared, app: Option<&str>, again: bool) -> Option<(String, u32)> {
     let app = app?;
     let rules = match lock(&s.detector).as_ref() {
         Some(detector) => detector.rules().clone(),
         None => DetectRules::builtin().ok()?,
     };
     let monitor = lock(&s.reader_monitor).clone();
-    resolve(app, &rules, monitor.as_ref())
+    resolve(app, &rules, monitor.as_ref(), again)
 }
 
+/// `again`: the call is under way, so its process is taken only when the mic
+/// alone proves it: one process, of a rule known to mean one app.
 pub(crate) fn resolve(
     app: &str,
     rules: &DetectRules,
     monitor: &dyn broscribe_platform::MicUsageMonitor,
+    again: bool,
 ) -> Option<(String, u32)> {
     let rule = rules.app(app).or_else(|| rules.app_for_bundle(app))?;
+    // Only an unchanged built-in rule without a window title is known to.
+    if again && (rule.needs_title() || DetectRules::builtin().ok()?.app(&rule.id) != Some(rule)) {
+        return None;
+    }
     let users = monitor.mic_users().ok()?;
     let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
-    users.iter().find_map(|u| {
+    let mut found = users.iter().filter_map(|u| {
         let native = rules.resolve_app_bundle(u)?;
         if !rule.matches_bundle(&native) {
             return None;
@@ -175,7 +182,47 @@ pub(crate) fn resolve(
         // names all select AX/AT-SPI/UIA rules; anything else gets no reader.
         let reader = readers.iter().find(|r| r.matches_app(&native))?;
         Some((reader.id.clone(), u.responsible_pid.unwrap_or(u.pid)))
-    })
+    });
+    let first = found.next()?;
+    (!again || found.all(|other| other == first)).then_some(first)
+}
+
+/// Looks again for the reader of a linked call that had none on the
+/// microphone when it was looked for (the list could not be read, say), at
+/// most once per [`READER_SILENT`]. The rest of [`tick_at`] opens the app
+/// and publishes the state.
+fn recover(s: &Shared, now: Instant) {
+    let wanted = lock(&s.session).as_mut().and_then(|a| {
+        if a.reader.is_some()
+            || a.handle.status().status == RecordingStatus::Paused
+            || now.saturating_duration_since(a.reader_announced) <= READER_SILENT
+        {
+            return None;
+        }
+        let app = a.auto_stop.app()?.app_id.clone();
+        a.reader_announced = now;
+        Some((app, a.auto_stop.reader_generation()))
+    });
+    let Some((app, generation)) = wanted else {
+        return;
+    };
+    // Outside the session lock: a slow microphone list never holds capture.
+    let Some(reader) = resolve_for(s, Some(&app), true) else {
+        return;
+    };
+    let mut session = lock(&s.session);
+    // A pause, resume, relink or another recording issued a newer one.
+    let Some(active) = session
+        .as_mut()
+        .filter(|a| a.auto_stop.reader_generation() == generation)
+    else {
+        return;
+    };
+    active.reader = Some(reader);
+    new_incarnation(s, active);
+    if let Some(start) = event(active) {
+        s.bus.publish(start);
+    }
 }
 
 pub(crate) fn lifecycle(s: &Shared, active: &Active) {
@@ -616,7 +663,7 @@ mod tests {
             ("webex", "ptoneclk.exe", None),
         ] {
             let monitor = FakeMicUsageMonitor::new(vec![user(native)]);
-            let resolved = resolve(detected, &rules, &monitor);
+            let resolved = resolve(detected, &rules, &monitor, false);
             assert_eq!(
                 resolved,
                 expected.map(|id| (id.to_owned(), 4242)),
@@ -646,11 +693,43 @@ mod tests {
                 responsible_bundle_id: Some(browser.into()),
             }]);
             assert_eq!(
-                resolve("meet", &rules, &monitor),
+                resolve("meet", &rules, &monitor, false),
                 Some((expected.to_owned(), 5000)),
                 "{helper}"
             );
         }
+    }
+
+    /// The first look follows any rule, also a user's own with a `*`. The
+    /// second one follows only a built-in rule that means one app.
+    #[test]
+    fn only_a_builtin_rule_for_one_app_is_looked_for_again() {
+        use broscribe_platform::{MicUser, fakes::FakeMicUsageMonitor};
+        let builtin = broscribe_detect::DetectRules::builtin().unwrap();
+        let mut own = builtin.clone();
+        let rules = r#"apps = [
+            { id = "zoom", name = "Zoom", policy = "auto", bundle_ids = ["us.zoom.*"] },
+            { id = "meet", name = "Meet", policy = "auto",
+              bundle_ids = ["com.google.Chrome*", "com.microsoft.edgemac"] }]"#;
+        own.apply_override(rules, "synthetic").unwrap();
+        let found = [
+            (&builtin, "teams", "com.microsoft.teams2"),
+            (&builtin, "zoom", "us.zoom.xos"),
+            (&builtin, "discord", "discord.exe"),
+            (&builtin, "webex", "CiscoCollabHost.exe"),
+            (&own, "zoom", "us.zoom.xos"),
+            (&own, "meet", "com.microsoft.edgemac"),
+        ]
+        .map(|(rules, app, native)| {
+            let monitor = FakeMicUsageMonitor::new(vec![MicUser {
+                pid: 7,
+                bundle_id: Some(native.into()),
+                ..Default::default()
+            }]);
+            [false, true].map(|again| resolve(app, rules, &monitor, again).is_some())
+        });
+        let (both, first) = ([true, true], [true, false]);
+        assert_eq!(found, [both, both, both, both, first, first]);
     }
 
     #[test]

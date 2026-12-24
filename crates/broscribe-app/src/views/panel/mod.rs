@@ -722,7 +722,7 @@ impl PanelModel {
     pub fn title_targets(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.recording
             .iter()
-            .map(|r| (r.session_id.as_str(), r.title.as_deref()))
+            .map(|r| (r.session_id.as_str(), r.shown_title()))
             .chain(
                 self.stopped
                     .iter()
@@ -2032,6 +2032,11 @@ pub struct RecordingPanel {
     details_focus: gpui::FocusHandle,
     details_back_focus: gpui::FocusHandle,
     last_shown_session: Option<String>,
+    /// Notes typed for earlier recordings (by session) and never sent, in
+    /// memory only, until the person clears them or discards the recording.
+    old_notes: Vec<(String, String)>,
+    /// Copy text was pressed for the notes shown now.
+    old_notes_copied: bool,
     urgent_control: gpui::FocusHandle,
     following_visible: bool,
     start_refusal: Option<crate::daemon::StartRefusal>,

@@ -628,7 +628,7 @@ fn digest_due(fired_on: Option<NaiveDate>, checked: Option<Instant>, now: DateTi
 
 fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
     // Nobody would get them: the next pass looks again.
-    if s.bus.subscriber_count() == 0 {
+    if !s.bus.app_open() {
         return;
     }
     let settings = &config.notifications;
@@ -675,7 +675,7 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
     }
 }
 
-/// Posts a digest and saves its day, unless no subscriber was there to receive it.
+/// Posts a digest and saves its day, unless no app was open to show it.
 fn announce(s: &Shared, notice: NotificationRequest, mark: impl FnOnce(&mut Watermarks)) {
     if s.bus.publish(Event::Notification(notice)) == 0 {
         return;
@@ -1161,6 +1161,8 @@ mod tests {
         })
         .unwrap();
         let config = Config::default();
+        // A client that only looks shows nobody the digest.
+        let _watcher = s.bus.watch();
         digests(s, &config, nine);
         assert_eq!(lock(&s.reminders).marks.actions_on, None);
         let app = s.bus.subscribe();

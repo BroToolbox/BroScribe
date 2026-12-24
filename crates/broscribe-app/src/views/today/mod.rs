@@ -99,7 +99,7 @@ impl Capture {
         let model = &daemon.panel;
         let live = model.recording.as_ref().map(|recording| Live {
             id: recording.session_id.clone(),
-            title: recording.title.clone(),
+            title: recording.shown_title().map(str::to_owned),
             status: recording.status,
             auto_stop: recording.auto_stop.clone(),
         });

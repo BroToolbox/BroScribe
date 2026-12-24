@@ -198,6 +198,10 @@ pub(crate) struct Active {
     pub handle: Box<dyn SessionHandle>,
     pub(crate) started_at: DateTime<FixedOffset>,
     title: Option<String>,
+    /// `title` is the user's own, not the call window's.
+    title_typed: bool,
+    /// The matching calendar event's title: shown while recording, never stored.
+    pub calendar_title: Option<String>,
     marks: VecDeque<RecordingMark>,
     pub app: Option<String>,
     pub reader: Option<(String, u32)>,
@@ -613,6 +617,7 @@ impl Shared {
                 language: st.language,
                 app: a.app.clone(),
                 title: a.title.clone(),
+                calendar_title: a.calendar_title.clone().filter(|_| !a.title_typed),
                 setup: st.setup,
                 participants: st.participants,
                 observed_roster: a.observed_roster.clone(),
@@ -865,7 +870,7 @@ impl Shared {
     }
 
     fn launch_accessory_with_reason(&self, at_login: bool) {
-        if self.bus.subscriber_count() != 0 {
+        if self.bus.app_open() {
             return;
         }
         let mut attempted = lock(&self.accessory_attempt);
@@ -1412,6 +1417,10 @@ impl Daemon {
         self.shared.bus.subscribe()
     }
 
+    pub fn watch(&self) -> Subscriber {
+        self.shared.bus.watch()
+    }
+
     pub fn trigger_shutdown(&self) {
         self.shared.shutdown.trigger();
     }
@@ -1693,7 +1702,7 @@ impl Daemon {
                 )),
             };
         }
-        if matches!(call, Call::Subscribe)
+        if matches!(call, Call::Subscribe | Call::Watch)
             && connection
                 .is_some_and(|client| self.shared.dictation.has_dictation_for(client.lifetime.id))
         {
@@ -1782,9 +1791,9 @@ impl Daemon {
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
             )),
-            Call::Status => blocking(move || to_value(&s.state())).await,
+            Call::Status => blocking(move || to_value(&s.state().without_calendar_title())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
-            Call::Subscribe => Ok(json!({ "subscribed": true })),
+            Call::Subscribe | Call::Watch => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
                 "subscribers": s.bus.publish(Event::ShowMainWindow),
             })),
@@ -1827,7 +1836,7 @@ impl Daemon {
             Call::RecordStop { session_id } => stop_recording(s, Some(session_id)).await,
             Call::RecordStatus => {
                 blocking(move || {
-                    let state = s.state();
+                    let state = s.state().without_calendar_title();
                     let mut reply = json!({ "recording": state.recording });
                     if !state.discard_left_in_place.is_empty() {
                         reply["discard_left_in_place"] = json!(state.discard_left_in_place);
@@ -2546,7 +2555,7 @@ fn record_auto_stop(s: &Arc<Shared>, params: RecordAutoStopParams) -> Result<Val
             // The linked call's reader replaces any earlier one; without one
             // the status reports the microphone fallback only.
             let app = active.auto_stop.app().map(|a| a.app_id.clone());
-            active.reader = crate::readers::resolve_for(s, app.as_deref());
+            active.reader = crate::readers::resolve_for(s, app.as_deref(), false);
             crate::readers::new_incarnation(s, active);
             if active.reader.is_none() {
                 s.bus.publish(Event::StopReader {
@@ -2690,6 +2699,8 @@ fn refresh_session_title(s: &Shared, session_id: &str) -> Result<Value, IpcError
             .filter(|a| a.handle.session_id() == session_id)
         {
             active.title.clone_from(&latest);
+            // Only an edit of the title is ever followed by a refresh.
+            active.title_typed = true;
             known = true;
         }
         if let Some(stopped) = lock(&s.stopped)
@@ -4732,9 +4743,11 @@ fn start_recording(
     *session = Some(Active {
         handle,
         started_at,
+        title_typed: params.title.is_some() && !params.title_detected,
         title: params.title,
+        calendar_title: None,
         marks: VecDeque::new(),
-        reader: crate::readers::resolve_for(s, params.app.as_deref()),
+        reader: crate::readers::resolve_for(s, params.app.as_deref(), false),
         app: params.app,
         observed_roster: Vec::new(),
         expected_roster: Vec::new(),
@@ -8160,31 +8173,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// "Synthetic sync", under way, with one invitee.
+    fn current_event(invitee: &str) -> broscribe_integrations::CalendarEvent {
+        let now = chrono::Utc::now();
+        serde_json::from_value(json!({
+            "id": invitee,
+            "integration": "google",
+            "title": "Synthetic sync",
+            "start": now - chrono::TimeDelta::minutes(5),
+            "end": now + chrono::TimeDelta::hours(1),
+            "app": null,
+            "attendees": [{ "name": invitee, "email": null, "is_self": false }],
+            "google": { "generation": 1, "selection_generation": 1 },
+        }))
+        .unwrap()
+    }
+
+    /// The matching event's title is shown while it records, also with
+    /// invitee suggestions off, in place of the call window's but never of
+    /// the user's own, and only while the calendar still has it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_shows_its_calendar_title_until_the_user_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        std::fs::write(
+            d.shared.cfg.data_dir.join("config.toml"),
+            "[calendar]\nuse_invitees_for_suggestions = false\n",
+        )
+        .unwrap();
+        let calendar = Arc::new(CachedCalendar(
+            Mutex::new(vec![current_event("Ana Example")]),
+            Mutex::default(),
+        ));
+        *lock(&d.shared.integrations) = Some(calendar.clone());
+        let params = RecordStartParams {
+            title: Some("Synthetic call window".into()),
+            title_detected: true,
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let shown = || {
+            crate::integrations::snapshot_calendar(&d.shared).unwrap();
+            let recording = d.state().recording.unwrap();
+            recording.shown_title().unwrap().to_owned()
+        };
+        assert_eq!(shown(), "Synthetic sync");
+        let recording = d.state().recording.unwrap();
+        assert!(recording.expected_roster.is_empty());
+        assert_eq!(recording.title.as_deref(), Some("Synthetic call window"));
+
+        let events = std::mem::take(&mut *lock(&calendar.0));
+        assert_eq!(shown(), "Synthetic call window");
+        *lock(&calendar.0) = events;
+        assert_eq!(shown(), "Synthetic sync");
+
+        d.handle(title(&recording.session_id, "Synthetic own name"))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(shown(), "Synthetic own name");
+        d.finish().await;
+    }
+
     async fn late_calendar_read(next_recording: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let event = |invitee: &str| -> broscribe_integrations::CalendarEvent {
-            let now = chrono::Utc::now();
-            serde_json::from_value(json!({
-                "id": invitee,
-                "integration": "google",
-                "title": "Synthetic sync",
-                "start": now - chrono::TimeDelta::minutes(5),
-                "end": now + chrono::TimeDelta::hours(1),
-                "app": null,
-                "attendees": [{ "name": invitee, "email": null, "is_self": false }],
-                "google": { "generation": 1, "selection_generation": 1 },
-            }))
-            .unwrap()
-        };
         let calendar = Arc::new(CachedCalendar(
-            Mutex::new(vec![event("Ana Example")]),
+            Mutex::new(vec![current_event("Ana Example")]),
             Mutex::default(),
         ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let first = start(&d).await;
         // While the read is under way the calendar changes and is read again.
-        let (daemon, changed, next) = (d.clone(), calendar.clone(), event("Bruno Example"));
+        let (daemon, changed, next) = (d.clone(), calendar.clone(), current_event("Bruno Example"));
         let runtime = tokio::runtime::Handle::current();
         *lock(&calendar.1) = Some(Box::new(move || {
             runtime.block_on(async {
@@ -11862,6 +11926,130 @@ pub(crate) mod tests {
             Some(current_reader(&d).1),
             issued["reader_generation"].as_u64()
         );
+        d.finish().await;
+    }
+
+    /// The reader's state after the check of `now`, 11 s later each time,
+    /// with only `users` (process, app) on the microphone.
+    fn looked_again(
+        d: &Daemon,
+        now: &mut Instant,
+        users: &[(u32, &str)],
+    ) -> Option<broscribe_ipc::ReaderStatus> {
+        let users = users.iter().map(|(pid, app)| broscribe_platform::MicUser {
+            pid: *pid,
+            bundle_id: Some((*app).into()),
+            ..Default::default()
+        });
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(users.collect()),
+        ));
+        *now += Duration::from_secs(11);
+        crate::readers::tick_at(&d.shared, *now);
+        d.state().recording.unwrap().reader
+    }
+
+    /// A linked call whose reader was not found at the start (the
+    /// microphone list failed) gets it once the list shows its process:
+    /// never a guess between two, and never while paused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_call_gets_the_reader_its_start_could_not_find() {
+        use broscribe_ipc::ReaderStatus;
+        const ZOOM: &str = "us.zoom.xos";
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let mut now = Instant::now();
+        assert_eq!(
+            looked_again(&d, &mut now, &[]),
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (8, ZOOM)]),
+            Some(ReaderStatus::Unavailable)
+        );
+        let pause = Call::RecordPause {
+            session_id: session_id.clone(),
+        };
+        d.handle(Request::new(pause)).await.outcome.unwrap();
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM)]),
+            Some(ReaderStatus::Paused)
+        );
+        let resume = Call::RecordResume { session_id };
+        d.handle(Request::new(resume)).await.outcome.unwrap();
+        assert_eq!(
+            d.state().recording.unwrap().reader,
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (7, ZOOM)]),
+            Some(ReaderStatus::Starting)
+        );
+        assert_eq!(current_reader(&d).0.1, 7);
+        d.finish().await;
+    }
+
+    /// A later call of the app a reminder named is not this recording's
+    /// until it is linked, and a browser on the microphone may be on any
+    /// site: neither gets a reader by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlinked_or_browser_call_never_gets_a_reader_later() {
+        use broscribe_ipc::{AutoStopApp, ReaderStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        let params = RecordStartParams {
+            app: Some("zoom".into()),
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let mut now = Instant::now();
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, "us.zoom.xos")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        if let Some(active) = lock(&d.shared.session).as_mut() {
+            let meet = AutoStopApp {
+                app_id: "meet".into(),
+                app_name: "Google Meet".into(),
+            };
+            active.auto_stop =
+                crate::autostop::AutoStop::new(Some(meet), active.auto_stop.reader_generation());
+        }
+        assert_eq!(
+            looked_again(&d, &mut now, &[(8, "com.microsoft.edgemac")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        d.finish().await;
+    }
+
+    /// A poll holds the detector while it reads the microphone and the
+    /// windows. A start looks for its reader under the session lock: without
+    /// an app it has nothing to wait for there.
+    #[tokio::test]
+    async fn a_reader_lookup_without_an_app_never_waits_for_a_detector_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _calls = Calls::install(&d);
+        let (send, answered) = std::sync::mpsc::channel();
+        let poll = lock(&d.shared.detector);
+        let s = Arc::clone(&d.shared);
+        std::thread::spawn(move || send.send(crate::readers::resolve_for(&s, None, false)));
+        let answer = answered.recv_timeout(Duration::from_secs(5));
+        drop(poll);
+        assert_eq!(answer, Ok(None));
         d.finish().await;
     }
 

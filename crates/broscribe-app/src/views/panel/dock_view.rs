@@ -89,6 +89,7 @@ impl RecordingPanel {
                 .map(|p| KnownPerson {
                     has_voice: voices.contains(p.id.as_str()),
                     id: p.id.as_str().to_owned(),
+                    folded: broscribe_core::names::folded_name(&p.name),
                     name: p.name,
                     emails: p.emails,
                     is_self: p.is_self,
