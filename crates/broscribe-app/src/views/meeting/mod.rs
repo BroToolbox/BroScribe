@@ -16590,12 +16590,15 @@ mod tests {
         let source_audio = audio_dir.path().join("synthetic.m4a");
         std::fs::write(&source_audio, b"synthetic").unwrap();
         let export_dir = tempfile::tempdir().unwrap();
+        let published_file = export_dir.path().join("late-published.wav");
         let canonical_published = export_dir
             .path()
             .canonicalize()
             .unwrap()
             .join("late-published.wav");
         let cancelled_json = r#"{"error":{"code":"cancelled","message":"The clip was canceled."}}"#;
+        let exists_json =
+            r#"{"error":{"code":"already_exists","message":"Destination already exists."}}"#;
         let oor_json = r#"{"error":{"code":"invalid_input","message":"clip range falls outside the recording"}}"#;
         let published_json = json!({
             "path": canonical_published.to_str().unwrap(),
@@ -16605,11 +16608,11 @@ mod tests {
         .to_string();
 
         // Real script CLI that honors stdin-EOF cancel for `cancel-case.wav`,
-        // publishes before exit for `late-publish.wav`, and returns `invalid_input`
-        // for `oor-case.wav`.
+        // publishes before waiting/exiting for `late-publish*.wav`, returns `already_exists`
+        // for `exists-case.wav`, and returns `invalid_input` for `oor-case.wav`.
         let ready_file = dir.path().join("clip-cancel-ready");
         let ready_sh = ready_file.to_str().unwrap().replace('\'', "'\\''");
-        let pub_path_sh = canonical_published.to_str().unwrap().replace('\'', "'\\''");
+        let pub_path_sh = published_file.to_str().unwrap().replace('\'', "'\\''");
         let sh = format!(
             "case \"$*\" in\n\
              *'meeting clip '*)\n\
@@ -16620,10 +16623,18 @@ mod tests {
                    cat >/dev/null\n\
                    echo '{cancelled_json}'\n\
                    exit 1;;\n\
+                 *late-publish-live.wav*)\n\
+                   printf 'RIFF' > '{pub_path_sh}'\n\
+                   cat >/dev/null\n\
+                   echo '{published_json}'\n\
+                   exit 0;;\n\
                  *late-publish.wav*)\n\
                    printf 'RIFF' > '{pub_path_sh}'\n\
                    echo '{published_json}'\n\
                    exit 0;;\n\
+                 *exists-case.wav*)\n\
+                   echo '{exists_json}'\n\
+                   exit 1;;\n\
                  *oor-case.wav*)\n\
                    echo '{oor_json}'\n\
                    exit 1;;\n\
@@ -16635,13 +16646,18 @@ mod tests {
             "if($all -clike '*meeting clip *'){{\
              $spec=[Console]::In.ReadLine();\
              if($spec -like '*cancel-case.wav*'){{[IO.File]::WriteAllText({},'ready');fx_drain_stdin;fx_echo {};exit 1}}\
+             elseif($spec -like '*late-publish-live.wav*'){{[IO.File]::WriteAllText({},'RIFF');fx_drain_stdin;fx_echo {};exit 0}}\
              elseif($spec -like '*late-publish.wav*'){{[IO.File]::WriteAllText({},'RIFF');fx_echo {};exit 0}}\
+             elseif($spec -like '*exists-case.wav*'){{fx_echo {};exit 1}}\
              elseif($spec -like '*oor-case.wav*'){{fx_echo {};exit 1}}\
              }}else{{fx_echo '{{}}'}}",
             crate::test_support::ps_str(ready_file.to_str().unwrap()),
             crate::test_support::ps_str(cancelled_json),
-            crate::test_support::ps_str(canonical_published.to_str().unwrap()),
+            crate::test_support::ps_str(published_file.to_str().unwrap()),
             crate::test_support::ps_str(&published_json),
+            crate::test_support::ps_str(published_file.to_str().unwrap()),
+            crate::test_support::ps_str(&published_json),
+            crate::test_support::ps_str(exists_json),
             crate::test_support::ps_str(oor_json),
         );
         let cli_path =
@@ -16698,8 +16714,10 @@ mod tests {
             .find(|n| n.role == "MenuItem" && n.name.contains("Save audio clip"))
             .expect("Save audio clip menu item");
         assert!(
-            !save_item.description.is_empty(),
-            "Save audio clip must show its disabled reason while Saving: {save_item:?}"
+            save_item
+                .description
+                .contains("Another meeting action is in progress"),
+            "Save audio clip must show the meeting-busy disabled reason while Saving: {save_item:?}"
         );
 
         // Request cooperative cancel before the child finishes: UI waits for truthful reply.
@@ -16746,7 +16764,7 @@ mod tests {
                 live_attach.attach(pipe);
             })
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready_file.is_file() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -16761,8 +16779,51 @@ mod tests {
             .expect_err("cooperative stdin EOF must cancel live child");
         assert_eq!(live_err.code, "cancelled");
 
-        // 2. Late cancel after publication: child returns Ok -> UI truthfully shows Saved + Reveal
-        // using the CLI's canonical path, and the published file stays intact.
+        // 2a. Real concurrent late cancel after publication: child writes WAV first,
+        // then receives stdin EOF and still returns Ok with the canonical path intact.
+        let _ = std::fs::remove_file(&published_file);
+        let late_cli = app.read_with(visual, |st, _| st.cli().clone());
+        let late_cancel = saved_transcript::ClipCancel::default();
+        let late_attach = late_cancel.clone();
+        let late_live_target = export_dir.path().join("late-publish-live.wav");
+        let late_spec = format!("{}\n", json!({"out": late_live_target.to_str().unwrap()}));
+        let late_args: Vec<std::ffi::OsString> = [
+            "meeting",
+            "clip",
+            id.as_str(),
+            "--from",
+            "10",
+            "--to",
+            "13.5",
+            "--spec-stdin",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        let late_worker = std::thread::spawn(move || {
+            late_cli.run_blocking_cooperative_stdin(&late_args, late_spec.as_bytes(), |pipe| {
+                late_attach.attach(pipe);
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !published_file.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not publish WAV before late cancel"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        late_cancel.request();
+        let late_ok = late_worker
+            .join()
+            .expect("late worker thread panicked")
+            .expect("late cancel after publication must preserve Ok outcome");
+        assert_eq!(late_ok["path"], canonical_published.to_str().unwrap());
+        assert!(published_file.is_file());
+
+        // 2b. MeetingView late cancel synchronized AFTER publication on disk:
+        // drive background work until WAV is published while UI is still Saving,
+        // then press Cancel -> UI truthfully shows Saved + Reveal with canonical path.
+        let _ = std::fs::remove_file(&published_file);
         let late_target = export_dir.path().join("late-publish.wav");
         handle.update_in(visual, |view, window, cx| {
             view.open_line_clip(1, window, cx);
@@ -16772,6 +16833,21 @@ mod tests {
                 panic!("expected Confirm");
             };
             view.start_line_clip_save(target, late_target, cx);
+        });
+        while !published_file.is_file() {
+            assert!(
+                visual.background_executor.tick(),
+                "background clip task did not publish WAV before UI delivery"
+            );
+        }
+        handle.update_in(visual, |view, window, cx| {
+            assert!(
+                matches!(
+                    view.line_clip,
+                    Some(saved_transcript::LineClipState::Saving { .. })
+                ),
+                "UI must still be Saving when late Cancel is triggered after publication"
+            );
             view.cancel_line_clip(window, cx);
         });
         visual.run_until_parked();
@@ -16792,7 +16868,44 @@ mod tests {
             ))
         );
 
-        // 3. Non-destination invalid_input (out-of-range) does NOT show MeetingClipOutside.
+        // 3. Collision after speaker filter hides target line reports error without restoring Confirm.
+        let exists_target = export_dir.path().join("exists-case.wav");
+        handle.update_in(visual, |view, window, cx| {
+            view.open_line_clip(1, window, cx);
+            let Some(saved_transcript::LineClipState::Confirm { target, .. }) =
+                view.line_clip.take()
+            else {
+                panic!("expected Confirm");
+            };
+            view.start_line_clip_save(target, exists_target, cx);
+            let other = view
+                .data
+                .as_ref()
+                .unwrap()
+                .transcript_speaker_keys
+                .iter()
+                .find(|(_, line_ix)| *line_ix != 1)
+                .unwrap()
+                .0
+                .clone();
+            view.set_transcript_speaker(&other, window, cx);
+        });
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.read(tree.find("line-clip-status"))
+                .1
+                .contains("already exists")
+        );
+        assert!(
+            tree.all("line-clip-choose").is_empty(),
+            "already_exists after hiding target line must not restore a hidden retry target"
+        );
+        handle.update_in(visual, |view, window, cx| {
+            view.set_transcript_speaker("", window, cx);
+        });
+
+        // 4. Non-destination invalid_input (out-of-range) does NOT show MeetingClipOutside.
         let oor_target = export_dir.path().join("oor-case.wav");
         handle.update_in(visual, |view, window, cx| {
             view.open_line_clip(1, window, cx);

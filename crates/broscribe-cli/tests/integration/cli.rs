@@ -12384,7 +12384,32 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     );
     assert!(!swapped_owned_out.exists());
 
-    // Owned recording replaced with a symlink to valid audio -> recording_changed.
+    // Destination-only --spec-stdin (`{"out": ...}` with no optional digest/line checks)
+    // still verifies owned library recordings on disk -> recording_changed.
+    let dest_only_swapped = out_dir.join("dest-only-swapped.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "0.5",
+            "--spec-stdin",
+        ],
+        &json!({ "out": dest_only_swapped }).to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "recording_changed"
+    );
+    assert!(!dest_only_swapped.exists());
+
+    // Owned recording replaced with a symlink to valid audio -> recording_changed
+    // (both with full checks and with destination-only --spec-stdin).
     #[cfg(unix)]
     {
         std::fs::remove_file(&owned_audio).unwrap();
@@ -12418,6 +12443,28 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
             "recording_changed"
         );
         assert!(!link_owned_out.exists());
+
+        let dest_only_link = out_dir.join("dest-only-link.wav");
+        let (code, stdout, _) = f.run_stdin(
+            &[
+                "--json",
+                "meeting",
+                "clip",
+                copy_id,
+                "--from",
+                "0",
+                "--to",
+                "0.5",
+                "--spec-stdin",
+            ],
+            &json!({ "out": dest_only_link }).to_string(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+            "recording_changed"
+        );
+        assert!(!dest_only_link.exists());
         std::fs::remove_file(&owned_audio).unwrap();
     }
     std::fs::write(&owned_audio, &owned_backup).unwrap();

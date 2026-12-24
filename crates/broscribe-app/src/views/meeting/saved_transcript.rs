@@ -2906,9 +2906,31 @@ impl MeetingView {
                 matches!(
                     &data.audio,
                     AudioSource::Available { sha256, .. } if sha256 == &target.recording_sha256
-                ) && unchanged_line(data, &target.segment_ids, &target.fingerprints)
-                    .is_some_and(|ix| self.transcript_row(ix).is_some())
+                ) && data.unique_line_fingerprints_match(&target.segment_ids, &target.fingerprints)
+                    && data
+                        .lines
+                        .iter()
+                        .position(|line| line.segment_ids == target.segment_ids)
+                        .is_some_and(|ix| self.transcript_row(ix).is_some())
             })
+    }
+
+    fn restore_line_clip_confirm(
+        &mut self,
+        target: LineClipTarget,
+        error: Option<Key>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if self.clip_target_still_current(&target) {
+            Some(LineClipState::Confirm {
+                target,
+                picking: false,
+                error,
+            })
+        } else {
+            error.map(LineClipState::failed)
+        };
+        self.set_line_clip(next, cx);
     }
 
     pub(super) fn choose_line_clip_path(&mut self, cx: &mut Context<Self>) {
@@ -2940,25 +2962,16 @@ impl MeetingView {
                 if this.line_clip_generation != generation {
                     return;
                 }
-                this.line_clip = Some(match choice {
-                    Ok(Some(path)) => return this.start_line_clip_save(target, path, cx),
-                    Ok(None) => LineClipState::Confirm {
-                        target,
-                        picking: false,
-                        error: None,
-                    },
-                    Err(export::ExportError::NoFolder) => LineClipState::Confirm {
-                        target,
-                        picking: false,
-                        error: Some(Key::ExportNoFolder),
-                    },
-                    Err(_) => LineClipState::Confirm {
-                        target,
-                        picking: false,
-                        error: Some(Key::ExportSaveDialog),
-                    },
-                });
-                cx.notify();
+                match choice {
+                    Ok(Some(path)) => this.start_line_clip_save(target, path, cx),
+                    Ok(None) => this.restore_line_clip_confirm(target, None, cx),
+                    Err(export::ExportError::NoFolder) => {
+                        this.restore_line_clip_confirm(target, Some(Key::ExportNoFolder), cx)
+                    }
+                    Err(_) => {
+                        this.restore_line_clip_confirm(target, Some(Key::ExportSaveDialog), cx)
+                    }
+                }
             });
         })
         .detach();
@@ -3060,29 +3073,34 @@ impl MeetingView {
                 if this.line_clip_generation != generation {
                     return;
                 }
-                this.line_clip = Some(match result {
-                    Ok(_) => LineClipState::Saved(saved_path.clone().expect("ok result")),
+                match result {
+                    Ok(_) => this.set_line_clip(
+                        Some(LineClipState::Saved(saved_path.clone().expect("ok result"))),
+                        cx,
+                    ),
                     Err(e) => match e.code.as_str() {
-                        "cancelled" => {
-                            LineClipState::Notice(StatusKind::Attention, Key::MeetingClipCanceled)
+                        "cancelled" => this.set_line_clip(
+                            Some(LineClipState::Notice(
+                                StatusKind::Attention,
+                                Key::MeetingClipCanceled,
+                            )),
+                            cx,
+                        ),
+                        "recording_changed" | "line_changed" | "not_found" => this.set_line_clip(
+                            Some(LineClipState::failed(Key::MeetingClipChanged)),
+                            cx,
+                        ),
+                        "already_exists" => {
+                            this.restore_line_clip_confirm(target, Some(Key::MeetingClipExists), cx)
                         }
-                        "recording_changed" | "line_changed" | "not_found" => {
-                            LineClipState::failed(Key::MeetingClipChanged)
-                        }
-                        "already_exists" => LineClipState::Confirm {
+                        "destination_inside_profile" => this.restore_line_clip_confirm(
                             target,
-                            picking: false,
-                            error: Some(Key::MeetingClipExists),
-                        },
-                        "destination_inside_profile" => LineClipState::Confirm {
-                            target,
-                            picking: false,
-                            error: Some(Key::MeetingClipOutside),
-                        },
-                        _ => LineClipState::FailedCli(e),
+                            Some(Key::MeetingClipOutside),
+                            cx,
+                        ),
+                        _ => this.set_line_clip(Some(LineClipState::FailedCli(e)), cx),
                     },
-                });
-                cx.notify();
+                }
             });
             if let Some(saved_path) = saved_path {
                 let bg = cx.background_executor().clone();
@@ -3894,7 +3912,7 @@ impl MeetingView {
                             .icon(IconName::Download)
                             .disabled(saving_clip)
                             .when(saving_clip, |item| {
-                                item.detail(i18n::t_in(locale, Key::ActionsMeetingBusy))
+                                item.detail(i18n::t_in(locale, Key::MenuReasonMeetingBusy))
                             }),
                         )
                     })

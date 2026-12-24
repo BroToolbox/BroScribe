@@ -1145,7 +1145,7 @@ mod tests {
         FakeTrustStore,
     };
 
-    fn deps() -> Deps {
+    pub(crate) fn deps() -> Deps {
         Deps {
             paths: Box::new(FakePaths::new("/nonexistent/broscribe-test")),
             updates: crate::UpdateDeps::with_transport(

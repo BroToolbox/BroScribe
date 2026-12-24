@@ -37,6 +37,115 @@ fn prepared_file_refuses_a_write_between_publication_attempts() {
 }
 
 #[test]
+fn publish_in_read_failure_cleans_up_scratch_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StoreRoot::open(tmp.path()).unwrap().unwrap();
+    let dest = tmp.path().join("clip.wav");
+    let mut prepared = store
+        .prepare_verified_file(&dest, |file| {
+            file.write_all(b"private-audio").unwrap();
+            Ok(crate::ledger::bytes_mark(b"private-audio"))
+        })
+        .unwrap();
+    // Replace the open scratch handle with a write-only handle to the exact same
+    // file so directory stamp verification succeeds while `handle_mark` fails to read.
+    let scratch_path = prepared.scratch.as_ref().unwrap().path().to_path_buf();
+    let temp_path = prepared.scratch.take().unwrap().into_temp_path();
+    let write_only = fs::OpenOptions::new()
+        .write(true)
+        .open(&scratch_path)
+        .unwrap();
+    prepared.scratch = Some(tempfile::NamedTempFile::from_parts(write_only, temp_path));
+
+    let err = prepared.publish(&store, &dest).unwrap_err();
+    assert!(matches!(err, Error::Io { .. }), "{err:?}");
+    drop(prepared);
+    assert!(!dest.exists());
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed verification read must still delete scratch file on drop: {leftovers:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn prepare_verified_file_handles_post_write_identity_change_and_cleans_up_on_error() {
+    // Simulate filesystems (macOS exFAT/FAT32) that assign a new inode on first write:
+    // replace the empty scratch entry with a fresh inode at the same name inside write_verified.
+    let swap_scratch_inode = |folder: &Path, file: &mut fs::File, payload: &[u8]| {
+        let scratch_path = fs::read_dir(folder)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".broscribe-copy-"))
+            })
+            .expect("scratch entry");
+        // Keep the old inode occupied briefly so the OS allocates a distinct inode.
+        let _hold = fs::File::open(&scratch_path).unwrap();
+        let placeholder = folder.join(".inode-hold");
+        fs::write(&placeholder, b"x").unwrap();
+        fs::remove_file(&scratch_path).unwrap();
+        let mut fresh = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&scratch_path)
+            .unwrap();
+        fresh.write_all(payload).unwrap();
+        let _ = fs::remove_file(&placeholder);
+        *file = fresh;
+    };
+
+    // 1. Success path: post-write identity matches the entry and publishes cleanly.
+    let tmp = tempfile::tempdir().unwrap();
+    let canon = tmp.path().canonicalize().unwrap();
+    let dir = Dir::open(&canon).unwrap();
+    let dest = canon.join("exfat-clip.wav");
+    publish_verified_file(dir, &dest, |file| {
+        swap_scratch_inode(&canon, file, b"exfat-audio");
+        Ok(crate::ledger::bytes_mark(b"exfat-audio"))
+    })
+    .unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"exfat-audio");
+    let leftovers: Vec<_> = fs::read_dir(&canon)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("broscribe-copy"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover scratch files: {leftovers:?}"
+    );
+
+    // 2. Error path after first write: cleanup reads the post-write identity and unlinks scratch.
+    let tmp_err = tempfile::tempdir().unwrap();
+    let canon_err = tmp_err.path().canonicalize().unwrap();
+    let dir_err = Dir::open(&canon_err).unwrap();
+    let dest_err = canon_err.join("exfat-fail.wav");
+    let err = publish_verified_file(dir_err, &dest_err, |file| {
+        swap_scratch_inode(&canon_err, file, b"partial-audio");
+        Err(Error::Internal("simulated failure after write".into()))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated failure"));
+    let leftovers: Vec<_> = fs::read_dir(&canon_err)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "error cleanup must unlink scratch after post-write inode change: {leftovers:?}"
+    );
+}
+
+#[test]
 fn r65_interrupted_enrollment_copy_can_retry_at_the_same_name() {
     let (_tmp, lib) = library();
     let store = StoreRoot::open(lib.root()).unwrap().unwrap();

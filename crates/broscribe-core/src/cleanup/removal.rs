@@ -2449,13 +2449,13 @@ impl PreparedFile {
         {
             return Err(super::unproven(label, "changed while copying"));
         }
-        let Some(mut scratch) = self.scratch.take() else {
+        let Some(scratch) = self.scratch.as_mut() else {
             return Err(Error::Internal("prepared file already published".into()));
         };
         if crate::ledger::handle_mark(label, scratch.as_file_mut())? != self.mark {
-            self.scratch = Some(scratch);
             return Err(super::unproven(label, "changed while copying"));
         }
+        let scratch = self.scratch.take().expect("checked above");
         let target_dir = dest_dir.unwrap_or(&self.dir);
         let name = at.file_name().expect("contained name");
         let identity = match persist(scratch, at) {
@@ -2514,10 +2514,12 @@ fn prepare_verified_file(
         })
         .map_err(io)?;
     let name = scratch.path().file_name().expect("scratch name").to_owned();
-    let identity = FileIdentity::from_file(scratch.as_file()).map_err(io)?;
     let result = (|| {
         let mark = write_verified(scratch.as_file_mut())?;
         crate::fsutil::sync_file(scratch.as_file()).map_err(io)?;
+        // Read identity after the first write: macOS exFAT/FAT32 assigns a new
+        // inode upon initial cluster allocation.
+        let identity = FileIdentity::from_file(scratch.as_file()).map_err(io)?;
         let current = Dir::open(folder).map_err(io)?;
         let stamp = current.entry(&name).map_err(io)?;
         if current.stamp().map_err(io)?.identity() != dir.stamp().map_err(io)?.identity()
@@ -2537,7 +2539,8 @@ fn prepare_verified_file(
             mark,
         }),
         Err(error) => {
-            if let Ok(stamp) = dir.entry(&name)
+            if let Ok(identity) = FileIdentity::from_file(scratch.as_file())
+                && let Ok(stamp) = dir.entry(&name)
                 && stamp.identity() == identity
             {
                 let _ = dir.unlink(&name, stamp);
