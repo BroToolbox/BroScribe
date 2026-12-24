@@ -1088,12 +1088,16 @@ impl Index {
     /// [`crate::fsutil::LibraryBreakdown::meeting_audio`]. A folder that isn't
     /// the home of an indexed meeting is passed over; no record is read. None
     /// without an index, or with one that is a link (`skip_link`, as for the
-    /// breakdown): it could name the meetings of another library.
+    /// breakdown): it could name the meetings of another library. Without
+    /// folders the index is not opened.
     pub fn largest_meetings_at(
         root: &Path,
         folders: &[(PathBuf, u64)],
         skip_link: &dyn Fn(&fs::Metadata) -> bool,
     ) -> Result<Vec<MeetingAudioUse>> {
+        if folders.is_empty() {
+            return Ok(Vec::new());
+        }
         for path in [root.join(crate::paths::INDEX_DIR), Self::path(root)] {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if skip_link(&meta) => return Ok(Vec::new()),

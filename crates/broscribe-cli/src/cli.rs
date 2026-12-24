@@ -3511,7 +3511,8 @@ pub(crate) struct SetupArgs {
     /// Model profile.
     #[arg(long)]
     pub profile: Option<String>,
-    /// Recognition hint words, one per line.
+    /// Recognition hint words, one per line, without control characters such
+    /// as tabs.
     #[arg(long, value_name = "FILE")]
     pub words_file: Option<PathBuf>,
     /// Contacts to seed people from (CSV or vCard; names and e-mails only).

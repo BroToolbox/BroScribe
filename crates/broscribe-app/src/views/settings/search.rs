@@ -91,6 +91,7 @@ pub(super) fn landing_heading(id: &'static str, heading: Stateful<Div>, cx: &App
     let (scroll, top) = (target.scroll.clone(), target.top.clone());
     let side = px(-4.);
     let ring = div().absolute().inset_0().left(side).right(side);
+    let ring = ring.debug_selector(|| "landing-heading-ring".into());
     let heading = heading
         .on_prepaint(move |bounds, _, _| top.set(bounds.top() - scroll.offset().y))
         .track_focus(&target.focus)
@@ -409,18 +410,20 @@ mod tests {
         main.update_in(visual, |main, window, cx| {
             main.open_settings_result(&checks, window, cx)
         });
-        // Where the heading is in the page, and whether it is in view.
+        // Where the heading is in the page, and whether all of its ring is
+        // in view.
         let settle = |visual: &mut VisualTestContext| {
             for _ in 0..3 {
                 visual.run_until_parked();
                 visual.update(frame);
             }
             assert_eq!(focused(visual), "recording-system-checks");
+            let ring = visual.debug_bounds("landing-heading-ring").unwrap();
+            let ring = ring.dilate(crate::ui::kit::RING_OUTSET);
             view.read_with(visual, |view, cx| {
-                let top = cx.global::<LandingHeading>().top.get();
-                let shown = top + view.page_scroll.offset().y;
                 let pane = view.page_scroll.bounds();
-                (top, pane.top() <= shown && shown < pane.bottom())
+                let shown = pane.top() <= ring.top() && ring.bottom() <= pane.bottom();
+                (cx.global::<LandingHeading>().top.get(), shown)
             })
         };
         let (before, shown) = settle(visual);

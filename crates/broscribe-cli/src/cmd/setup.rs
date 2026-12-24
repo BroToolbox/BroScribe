@@ -624,15 +624,17 @@ fn seed_people(
     Ok((created, updated))
 }
 
-/// The words of a words file: one per line; blank lines and `#` comments skipped.
+/// The words of a words file: one per line; blank lines and `#` comments
+/// skipped, a control character in a word refused.
 fn read_word_list(path: &Path) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io_at(path, e))?;
-    Ok(text
+    let words: Vec<String> = text
         .lines()
         .map(str::trim)
-        .filter(|w| !w.is_empty() && !w.starts_with('#'))
+        .filter(|w| !w.starts_with('#'))
         .map(str::to_owned)
-        .collect())
+        .collect();
+    Config::normalize_hotwords(&words)
 }
 
 /// `--enroll-me <meeting|file> --range a-b`: embeds the range outside the

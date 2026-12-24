@@ -1599,6 +1599,9 @@ fn recreated_index_with_only_people_stays_incomplete() {
     fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
     Index::open(lib.root()).unwrap();
     assert!(Index::open_readonly(lib.root()).is_err());
+    // Without audio there is no name to look up, so disk use still answers.
+    let largest = Index::largest_meetings_at(lib.root(), &[], &|_| false);
+    assert_eq!(largest.unwrap(), []);
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert!(Index::open_readonly(lib.root()).is_ok());
 }

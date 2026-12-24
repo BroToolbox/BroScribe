@@ -7859,6 +7859,23 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
     assert!(out.contains("model_missing"), "{out}{err}");
     assert_eq!(speaker(&f), "wespeaker-resnet34-lm");
 
+    // A refused word stops the setup before the download: every model is
+    // still to install below.
+    let words = f.tmp.path().join("words.txt");
+    std::fs::write(&words, "Acorn Labs\nAcorn\trelease\n").unwrap();
+    let (code, out, err) = f.run(&[
+        "--json",
+        "setup",
+        "--non-interactive",
+        "--profile",
+        "default",
+        "--pull-models",
+        "--words-file",
+        words.to_str().unwrap(),
+    ]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(out.contains("invalid_input"), "{out}{err}");
+
     let v = f.json(&[
         "setup",
         "--non-interactive",
