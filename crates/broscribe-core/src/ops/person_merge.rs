@@ -188,6 +188,7 @@ pub(super) fn read_optional<T: serde::de::DeserializeOwned>(
 struct DuplicateVoice {
     id: PersonId,
     voice: Vec<f32>,
+    norm: f64,
     prints: Arc<Voiceprints>,
     sample: Option<VoiceprintSource>,
 }
@@ -390,7 +391,7 @@ fn visit_duplicates(
             if a.voice.len() != b.voice.len() {
                 continue;
             }
-            let score = identity::cosine(&a.voice, &b.voice);
+            let score = identity::cosine_with_norms(&a.voice, a.norm, &b.voice, b.norm);
             if score < min {
                 continue;
             }
@@ -451,10 +452,11 @@ fn duplicate_voice(
         }
     }
     Ok(identity::mean_normalized(&voices)
-        .filter(|voice| voice.iter().any(|x| *x != 0.0))
-        .map(|voice| DuplicateVoice {
+        .and_then(identity::vector_with_norm)
+        .map(|(voice, norm)| DuplicateVoice {
             id,
             voice,
+            norm,
             prints,
             sample,
         }))
